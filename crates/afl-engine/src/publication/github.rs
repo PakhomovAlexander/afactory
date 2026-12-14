@@ -8,6 +8,18 @@ use serde_json::{Value, json};
 pub trait GitHubIo {
     fn get(&mut self, endpoint: &str) -> Result<Value>;
     fn post(&mut self, endpoint: &str, body: &Value) -> Result<Value>;
+
+    /// Check authority after preparing the write and immediately before sending it.
+    fn post_mutation(
+        &mut self,
+        endpoint: &str,
+        body: &Value,
+        authorize_send: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
+        authorize_send()?;
+        self.post(endpoint, body)
+    }
+
     fn publisher_login(&mut self) -> Result<String>;
 
     /// The independently admitted, dedicated actor for this repository's merge effects.
@@ -21,7 +33,12 @@ pub trait GitHubIo {
 
     /// Send a leased Git push to the named repository only. The remote must
     /// compare the expected old object with zero before creating the ref.
-    fn push_create(&mut self, subject: &Subject, full_ref: &str) -> Result<()>;
+    fn push_create(
+        &mut self,
+        subject: &Subject,
+        full_ref: &str,
+        authorize_send: &dyn Fn() -> Result<()>,
+    ) -> Result<()>;
 }
 
 pub struct GitHub<'a, T> {
@@ -111,6 +128,10 @@ impl<'a, T: GitHubIo> GitHub<'a, T> {
         let response = self
             .io
             .post("graphql", &json!({"query": query, "variables": variables}))?;
+        Self::graph_data(response)
+    }
+
+    fn graph_data(response: Value) -> Result<Value> {
         match response.get("errors") {
             None => {}
             Some(Value::Array(errors)) if errors.is_empty() => {}
@@ -339,7 +360,11 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
         }
     }
 
-    fn open(&mut self, target: &OpenMutation) -> Result<()> {
+    fn open(
+        &mut self,
+        target: &OpenMutation,
+        authorize_send: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         self.scope(&target.subject)?;
         let branch = open_branch(target)?;
         if self.io.publisher_login()? != target.publisher_login {
@@ -348,7 +373,8 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
         if self.base(&target.subject)? != target.subject.base_sha {
             return Err(Error::BaseMoved);
         }
-        self.io.push_create(&target.subject, &target.head_ref)?;
+        self.io
+            .push_create(&target.subject, &target.head_ref, authorize_send)?;
         if self.base(&target.subject)? != target.subject.base_sha {
             return Err(Error::BaseMoved);
         }
@@ -362,7 +388,7 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
             "head": branch,
             "base": target.subject.base_branch,
         });
-        self.io.post(&endpoint, &body)?;
+        self.io.post_mutation(&endpoint, &body, authorize_send)?;
         Ok(())
     }
 
@@ -374,27 +400,36 @@ impl<T: GitHubIo> Remote for GitHub<'_, T> {
         self.io.merge_actor().map(Some)
     }
 
-    fn merge_cas(&mut self, target: &MergeMutation) -> Result<()> {
+    fn merge_cas(
+        &mut self,
+        target: &MergeMutation,
+        authorize_send: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         if !af_contracts::is_digest(&target.idempotency_key) {
             return Err(Error::Invalid("GitHub effect identity"));
         }
         let pr = &target.pr;
         let repository_id = self.merge_preflight(pr)?;
         let subject = &pr.subject;
-        let data = self.graph(
-            "mutation AfMerge($input:UpdateRefsInput!) {
-                updateRefs(input:$input) { clientMutationId }
-            }",
-            json!({"input": {
-                "repositoryId": repository_id,
-                "clientMutationId": target.idempotency_key,
-                "refUpdates": [
-                    {"name": pr.head_ref, "beforeOid": subject.head_sha, "afterOid": subject.head_sha, "force": false},
-                    {"name": format!("refs/heads/{}", subject.base_branch),
-                     "beforeOid": subject.base_sha, "afterOid": subject.head_sha, "force": false}
-                ]
-            }}),
+        let response = self.io.post_mutation(
+            "graphql",
+            &json!({
+                "query": "mutation AfMerge($input:UpdateRefsInput!) {
+                    updateRefs(input:$input) { clientMutationId }
+                }",
+                "variables": {"input": {
+                    "repositoryId": repository_id,
+                    "clientMutationId": target.idempotency_key,
+                    "refUpdates": [
+                        {"name": pr.head_ref, "beforeOid": subject.head_sha, "afterOid": subject.head_sha, "force": false},
+                        {"name": format!("refs/heads/{}", subject.base_branch),
+                         "beforeOid": subject.base_sha, "afterOid": subject.head_sha, "force": false}
+                    ]
+                }}
+            }),
+            authorize_send,
         )?;
+        let data = Self::graph_data(response)?;
         if data
             .pointer("/updateRefs/clientMutationId")
             .and_then(Value::as_str)

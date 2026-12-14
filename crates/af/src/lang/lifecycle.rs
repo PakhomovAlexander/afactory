@@ -10,7 +10,7 @@ use afl_engine::{
     approval::{self, Proof, RunContext, VerifiedTrust},
     reducer::{
         self, Program,
-        execution::{AdmittedExecution, DecisionResponse, builtin_review},
+        execution::{AdmittedExecution, DecisionResponse, builtin_bench, builtin_review},
     },
     storage::{DecisionKey, FrameKey, Store},
 };
@@ -145,6 +145,7 @@ pub(crate) struct Decide {
 
 type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Debug)]
 struct Failure {
     exit: i32,
     message: String,
@@ -407,7 +408,9 @@ impl LoadedPin {
             .map_err(refused)?;
         for op in &program.ir().opcodes {
             if let Some(operation) = op.operands["operation"].as_str().filter(|operation| {
-                local_git::handles(operation) || builtin_review(operation).is_some()
+                local_git::handles(operation)
+                    || builtin_review(operation).is_some()
+                    || builtin_bench(operation).is_some()
             }) {
                 verified
                     .check_execution_operation(operation)

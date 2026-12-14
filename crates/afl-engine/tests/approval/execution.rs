@@ -3,8 +3,8 @@ use af_connector::{Connector, Operation, protocol, schema_digest};
 use afl_engine::reducer::{
     Error as ReduceError, Outcome as RunOutcome, Program, Result,
     execution::{
-        Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind, ExecutionPolicy,
-        Host, Observation, OperationPin, builtin_review,
+        Adapter, Allowance, Call, ClockEvidence, ClockSample, DecisionResponse, DispatchKind,
+        ExecutionPolicy, Host, Observation, OperationPin, builtin_review,
     },
 };
 use afl_engine::storage::EffectRequest;
@@ -184,7 +184,7 @@ impl Host for TestHost<'_> {
     fn trust(&self) -> &VerifiedTrust {
         &self.trust
     }
-    fn clock(&self) -> Result<ClockEvidence> {
+    fn clock(&self) -> Result<ClockSample> {
         let mut clock = self.pin.origin.clone();
         match self.mode {
             "elapsed" => clock.boot_ms += 360_001,
@@ -192,7 +192,10 @@ impl Host for TestHost<'_> {
             "rebooted" => clock.boot_id = "fixture-reboot".into(),
             _ => {}
         }
-        Ok(clock)
+        Ok(ClockSample {
+            evidence: clock,
+            observed_utc_ms: NOW,
+        })
     }
     fn revoked(&self) -> Result<BTreeSet<String>> {
         let mut revoked = BTreeSet::new();
@@ -974,8 +977,11 @@ workflow provider_call {
         fn trust(&self) -> &VerifiedTrust {
             &self.trust
         }
-        fn clock(&self) -> Result<ClockEvidence> {
-            Ok(self.pin.origin.clone())
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: self.pin.origin.clone(),
+                observed_utc_ms: NOW,
+            })
         }
         fn revoked(&self) -> Result<BTreeSet<String>> {
             Ok(BTreeSet::new())
@@ -1141,8 +1147,11 @@ workflow provider_call {
         fn trust(&self) -> &VerifiedTrust {
             &self.trust
         }
-        fn clock(&self) -> Result<ClockEvidence> {
-            Ok(self.pin.origin.clone())
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: self.pin.origin.clone(),
+                observed_utc_ms: NOW,
+            })
         }
         fn revoked(&self) -> Result<BTreeSet<String>> {
             Ok(BTreeSet::new())

@@ -43,15 +43,27 @@ struct DevTrust {
 
 impl Host {
     pub(super) fn load() -> Result<Self> {
+        Ok(Self::read()?.unwrap_or_default())
+    }
+
+    pub(super) fn publication_revocations(&self) -> Result<BTreeSet<String>> {
+        let mut current = Self::read()?
+            .ok_or_else(|| refused("publication host admission is unavailable"))?
+            .revoked_principals;
+        current.extend(self.revoked_principals.iter().cloned());
+        Ok(current)
+    }
+
+    fn read() -> Result<Option<Self>> {
         #[cfg(test)]
         if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
             let file = File::open(path).map_err(refused)?;
-            return toml::from_str(&text(file)?).map_err(refused);
+            return toml::from_str(&text(file)?).map(Some).map_err(refused);
         }
         let path = match fs::canonicalize(HOST_ADMISSION) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(None);
             }
             Err(error) => return Err(refused(error)),
         };
@@ -67,7 +79,7 @@ impl Host {
                 "host admission requires a root-controlled regular file",
             ));
         }
-        toml::from_str(&text(file)?).map_err(refused)
+        toml::from_str(&text(file)?).map(Some).map_err(refused)
     }
 
     pub(super) fn actor(&self, unsafe_local: bool) -> Result<String> {

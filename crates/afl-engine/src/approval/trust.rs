@@ -51,13 +51,13 @@ pub struct WorkflowPolicy {
     pub protected_paths: BTreeSet<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Identity {
     pubkey: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PackagePolicy {
     allowed_ops: BTreeSet<String>,
@@ -70,7 +70,7 @@ struct PackagePolicy {
     allowed_attestations: BTreeSet<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
     schema: String,
@@ -89,6 +89,7 @@ struct Body {
     requester_delegates: BTreeMap<String, BTreeSet<String>>,
 }
 
+#[derive(Clone)]
 pub struct VerifiedTrust {
     body: Body,
     pub(super) digest: String,
@@ -394,6 +395,17 @@ impl VerifiedTrust {
             .get(&format!("github:{}", login.to_ascii_lowercase()))
             .map(String::as_str)
             .ok_or(Error::Trust("unmapped GitHub identity"))
+    }
+
+    /// Check whether any of the given repository-relative paths match the signed
+    /// workflow or package protected-path patterns for `op_id`.
+    pub fn touches_protected_paths(
+        &self,
+        workflow: &str,
+        op_id: &str,
+        paths: &[String],
+    ) -> Result<bool> {
+        self.protected(workflow, op_id, paths)
     }
 
     pub(super) fn protected(&self, workflow: &str, op_id: &str, paths: &[String]) -> Result<bool> {

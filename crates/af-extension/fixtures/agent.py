@@ -9,8 +9,8 @@ import time
 
 channel = None
 if sys.argv[2:] == ["--rpc-fd", "0"]:
-    channel = socket.socket(fileno=0)
-    wire = channel.makefile("rwb", buffering=0)
+    channel = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, fileno=0)
+    wire = os.fdopen(os.dup(channel.fileno()), "r+b", buffering=0)
     reader = writer = wire
 else:
     reader, writer = sys.stdin.buffer, sys.stdout.buffer
@@ -50,7 +50,7 @@ if mode == "error":
     print("Authorization: Bearer ghp_synthetic", file=sys.stderr)
     write("error", "Authorization: Bearer ghp_synthetic")
     sys.exit(1)
-if mode == "descriptor":
+if mode in ("descriptor", "benchmark"):
     mount, = call["mounts"]
     assert mount["transport"] == {
         "kind": "unix_scm_rights_fd", "ancillary_index": 0, "verified_ro": True,
@@ -102,4 +102,6 @@ else:
     write("req.consume_permit", token)
     assert read()["params"] == {"status": "denied"}
     write("result", allowed["body"])
-assert not reader.read(1)
+# Benchmark evaluators exit after emitting the result.
+if mode != "benchmark":
+    assert not reader.read(1)

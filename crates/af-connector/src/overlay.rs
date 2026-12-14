@@ -1,5 +1,7 @@
-use crate::{Error, Invocation, Operation, UnixMount};
-use af_extension::{OverlayInvocation, OverlayOutput, artifact_digest as digest};
+use af_extension::{
+    Error, Invocation, Operation, OverlayInvocation, OverlayOutput, UnixMount,
+    artifact_digest as digest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +12,10 @@ use std::sync::{
 };
 use std::time::Instant;
 use tempfile::TempDir;
+
+#[path = "overlay/benchmark.rs"]
+mod benchmark;
+pub use benchmark::{BenchmarkBaseline, BenchmarkInput, BenchmarkTree};
 
 const EXEC: &str = "@std/exec.run@1";
 const APPLY: &str = "@af/git.apply_patch@1";
@@ -23,7 +29,7 @@ pub(crate) fn is_local_operation(name: &str) -> bool {
     matches!(name, EXEC | APPLY | SEAL)
 }
 
-/// The host pins the base commit and its self-contained Git pack, plus exact
+/// The host pins the base commit and its Git pack, plus exact
 /// repository-relative paths the caller is authorized to change.
 pub struct OverlayScope {
     pub base_tree_ref: String,
@@ -44,6 +50,7 @@ pub struct CheckProfile {
 /// The host owns the executable, scratch directory and all profile declarations.
 pub struct Overlay {
     scope: OverlayScope,
+    shallow_base: bool,
     git: PathBuf,
     scratch: PathBuf,
     profiles: BTreeMap<String, CheckProfile>,
@@ -102,7 +109,7 @@ impl Overlay {
         profiles: BTreeMap<String, CheckProfile>,
         operations: impl IntoIterator<Item = Operation>,
     ) -> Result<Self, Error> {
-        use crate::protocol::EffectClass::{CasMutation, SandboxExec};
+        use af_extension::protocol::EffectClass::{CasMutation, SandboxExec};
         if !is_digest(&scope.base_tree_ref)
             || !is_oid(&scope.base_sha)
             || !scope.changed_paths.iter().all(|path| valid_path(path))
@@ -141,6 +148,7 @@ impl Overlay {
         }
         Ok(Self {
             scope,
+            shallow_base: false,
             git,
             scratch,
             profiles,
@@ -149,6 +157,12 @@ impl Overlay {
             #[cfg(test)]
             fixture_execute: None,
         })
+    }
+
+    /// Admit a snapshot pack whose only history boundary is the pinned base commit.
+    pub fn with_shallow_base(mut self) -> Self {
+        self.shallow_base = true;
+        self
     }
 
     /// Read the exact canonical bytes named by an emitted patch, diff or tree reference.
@@ -433,6 +447,14 @@ impl Run<'_> {
     }
 
     fn unpack(&self, pack: Vec<u8>) -> Result<Repository<'_>, Error> {
+        self.unpack_selected(pack, None)
+    }
+
+    fn unpack_selected(
+        &self,
+        pack: Vec<u8>,
+        trial_base: Option<&str>,
+    ) -> Result<Repository<'_>, Error> {
         if pack.len() > MAX_PACK || digest(&pack) != self.overlay.scope.base_tree_ref {
             return Err(Error::MountUnavailable);
         }
@@ -450,22 +472,26 @@ impl Run<'_> {
         if !init.status.success() {
             return Err(Error::ConfinementUnavailable);
         }
-        repository.git(&["index-pack", "--stdin", "--strict"], Some(pack))?;
         let base = &self.overlay.scope.base_sha;
-        let commit = repository
-            .git(
-                &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-                None,
-            )
-            .map_err(|error| {
-                if error == Error::AgentFailed {
-                    Error::PermitDenied
-                } else {
-                    error
+        let trial_base = trial_base.filter(|selected| *selected != base);
+        if self.overlay.shallow_base {
+            // Boundary IDs come from the host's bindings. Git must still check
+            // every selected commit's tree and all reachable trees and blobs.
+            let mut shallow = format!("{base}\n");
+            if let Some(selected) = trial_base {
+                if !is_oid(selected) {
+                    return Err(Error::InvalidArguments);
                 }
-            })?;
-        if oid(&commit)? != *base {
-            return Err(Error::PermitDenied);
+                shallow.push_str(selected);
+                shallow.push('\n');
+            }
+            std::fs::write(repository.directory.path().join(".git/shallow"), shallow)
+                .map_err(|_| Error::AgentFailed)?;
+        }
+        repository.git(&["index-pack", "--stdin", "--strict"], Some(pack))?;
+        repository.verify_commit(base)?;
+        if let Some(selected) = trial_base {
+            repository.verify_commit(selected)?;
         }
         repository.git(&["read-tree", base], None)?;
         Ok(repository)
@@ -478,6 +504,25 @@ struct Repository<'a> {
 }
 
 impl Repository<'_> {
+    fn verify_commit(&self, commit: &str) -> Result<(), Error> {
+        let resolved = self
+            .git(
+                &["rev-parse", "--verify", &format!("{commit}^{{commit}}")],
+                None,
+            )
+            .map_err(|error| {
+                if error == Error::AgentFailed {
+                    Error::PermitDenied
+                } else {
+                    error
+                }
+            })?;
+        if oid(&resolved)? != commit {
+            return Err(Error::PermitDenied);
+        }
+        Ok(())
+    }
+
     fn restore(&self, tree: &OverlayTree, diff: &[u8]) -> Result<(), Error> {
         let scope = &self.run.overlay.scope;
         if tree.schema != "afl-local-tree/1"
@@ -624,36 +669,8 @@ impl Repository<'_> {
         let (commit_sha, diff) = if capture_base {
             (base_sha.clone(), Vec::new())
         } else {
-            let commit_sha = oid(&self.git(
-                &[
-                    "commit-tree",
-                    &git_tree_sha,
-                    "-p",
-                    base_sha,
-                    "-m",
-                    "AFL sealed snapshot",
-                ],
-                None,
-            )?)?;
-            let diff = self.git(
-                &[
-                    "diff",
-                    "--no-color",
-                    "--no-renames",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-indent-heuristic",
-                    "--diff-algorithm=myers",
-                    "--binary",
-                    "--full-index",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    base_sha,
-                    &commit_sha,
-                    "--",
-                ],
-                None,
-            )?;
+            let commit_sha = self.sealed_commit(&git_tree_sha)?;
+            let diff = self.canonical_diff(&commit_sha)?;
             (commit_sha, diff)
         };
         let tree = OverlayTree {
@@ -673,8 +690,28 @@ impl Repository<'_> {
         })
     }
 
-    fn check(&self, profile: &CheckProfile) -> Result<CheckResult, Error> {
-        self.validate_index()?;
+    fn sealed_commit(&self, tree: &str) -> Result<String, Error> {
+        oid(&self.git(
+            &[
+                "commit-tree",
+                tree,
+                "-p",
+                &self.run.overlay.scope.base_sha,
+                "-m",
+                "AFL sealed snapshot",
+            ],
+            None,
+        )?)
+    }
+
+    fn canonical_diff(&self, head: &str) -> Result<Vec<u8>, Error> {
+        self.git(
+            &super::canonical_patch_args(&self.run.overlay.scope.base_sha, head),
+            None,
+        )
+    }
+
+    fn materialize_index(&self) -> Result<PathBuf, Error> {
         let worktree = self.directory.path().join("worktree");
         std::fs::create_dir(&worktree).map_err(|_| Error::AgentFailed)?;
         // Materialize staged bytes without attributes expanding or transcoding the blobs.
@@ -686,6 +723,12 @@ impl Repository<'_> {
         )
         .map_err(|_| Error::AgentFailed)?;
         self.git(&["checkout-index", "--all", "--prefix=worktree/"], None)?;
+        Ok(worktree)
+    }
+
+    fn check(&self, profile: &CheckProfile) -> Result<CheckResult, Error> {
+        self.validate_index()?;
+        let worktree = self.materialize_index()?;
         let arguments: Vec<_> = profile.arguments.iter().map(String::as_str).collect();
         let output = self.execute(OverlayInvocation {
             program: &profile.program,
@@ -754,6 +797,3 @@ fn lower_hex(value: &str) -> bool {
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
-
-#[cfg(test)]
-mod tests;

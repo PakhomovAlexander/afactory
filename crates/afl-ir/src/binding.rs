@@ -124,7 +124,14 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
 fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
     let wrapper = match ty {
         "Bool" if value.is_boolean() => return Ok(value.clone()),
-        "Text" | "@af/git@1.RepoSlug" | "@af/git@1.Branch" if value.is_string() => {
+        "Text"
+        | "@af/git@1.RepoSlug"
+        | "@af/git@1.Branch"
+        | "@std/types@1.Email"
+        | "@std/types@1.Slug"
+        | "@std/types@1.DateIso"
+            if value.is_string() =>
+        {
             return Ok(value.clone());
         }
         "Int" | "Duration" | "Timestamp" => {
@@ -204,6 +211,47 @@ fn normalize_uri(uri: &str) -> Result<String, &'static str> {
     url::Url::parse(&normalized)
         .map(Into::into)
         .map_err(|_| INVALID)
+}
+
+/// Verify that every promoted output field of `@std/agent@1.triage_untrusted@1`
+/// is byte-identical in canonical RFC 8785 JCS to its endorsed input argument.
+pub fn verify_triage_promotion(
+    promoted_fields: &Value,
+    arg_types: &Value,
+    result_type: &Value,
+    args: &serde_json::Map<String, Value>,
+    output: &serde_json::Map<String, Value>,
+) -> Result<(), &'static str> {
+    let promoted = promoted_fields
+        .as_object()
+        .ok_or("missing triage_untrusted promoted_fields metadata")?;
+    let out_types = result_type["value"]
+        .as_object()
+        .ok_or("invalid triage_untrusted result_type")?;
+    for (out_field, in_arg_value) in promoted {
+        let in_arg = in_arg_value
+            .as_str()
+            .ok_or("invalid triage_untrusted promoted field mapping")?;
+        let in_ty = arg_types
+            .get(in_arg)
+            .and_then(|entry| entry.get("ty"))
+            .ok_or("missing triage_untrusted input type")?;
+        let out_ty = out_types
+            .get(out_field)
+            .ok_or("missing triage_untrusted output type")?;
+        let in_val = args
+            .get(in_arg)
+            .ok_or("missing endorsed triage_untrusted input argument")?;
+        let out_val = output
+            .get(out_field)
+            .ok_or("missing promoted triage_untrusted output field")?;
+        let in_jcs = canonical(&encode_v3(in_ty, in_val)?)?;
+        let out_jcs = canonical(&encode_v3(out_ty, out_val)?)?;
+        if in_jcs != out_jcs {
+            return Err("triage_untrusted promoted field differs from endorsed canonical JCS");
+        }
+    }
+    Ok(())
 }
 
 /// Serialize JSON with UTF-16 key order and ECMAScript number notation.

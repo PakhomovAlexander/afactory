@@ -61,6 +61,13 @@ mod self_managed;
 mod self_optimizer;
 mod self_update_check;
 mod setup_docs;
+#[cfg(unix)]
+use af_connector::canonical_patch_args;
+#[cfg(unix)]
+mod snapshot_packs;
+// Keep the included reader's public fixture API reachable in this test crate.
+#[cfg(unix)]
+pub use snapshot_packs::{BenchmarkBaseline, BenchmarkInput, BenchmarkTree, Overlay};
 mod storage_budget;
 mod storage_roots;
 mod store_release;

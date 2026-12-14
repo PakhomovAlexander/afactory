@@ -82,7 +82,12 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         | "@af/review@1.evaluate_gate@1"
         | "@af/review@1.verify_goal@1" => EffectClass::ReadOnly,
         "@af/git@1.apply_patch@1" | "@af/git@1.seal_snapshot@1" => EffectClass::CasMutation,
-        "@std/exec@1.run@1" | "@std/agent@1.run@1" => EffectClass::SandboxExec,
+        "@std/exec@1.run@1"
+        | "@std/agent@1.run@1"
+        | "@std/agent@1.triage_untrusted@1"
+        | "@af/bench@1.run_suite@1"
+        | "@af/bench@1.run_patch@1"
+        | "@af/bench@1.evaluate_delta@1" => EffectClass::SandboxExec,
         "@std/notify@1.send@1" => EffectClass::IdempotentNotify,
         _ => return None,
     })
@@ -279,8 +284,18 @@ impl VerifiedTrust {
     }
 
     pub(crate) fn allows_observation(&self, operation: &str) -> bool {
+        self.allows_attestation(operation, "observation")
+    }
+
+    pub(crate) fn allows_attestation(&self, operation: &str, kind: &str) -> bool {
         self.operation_ceiling(operation)
-            .is_ok_and(|ceiling| ceiling.allowed_attestations.contains("observation"))
+            .is_ok_and(|ceiling| ceiling.allowed_attestations.contains(kind))
+    }
+
+    pub(crate) fn max_output_trust(&self, operation: &str) -> Option<Trust> {
+        self.operation_ceiling(operation)
+            .ok()
+            .and_then(|ceiling| ceiling.max_output_trust)
     }
 
     /// Lower the authenticated path policy into each affected call. The ordinary
@@ -414,7 +429,10 @@ impl VerifiedTrust {
                     opcode.path
                 ));
             }
-            if let Some(repo) = opcode.operands["args"].get("repo") {
+            if let Some(repo) = opcode.operands["args"]
+                .get("repo")
+                .or_else(|| opcode.operands["args"].get("repo_ref"))
+            {
                 let mut expression = &repo["expression"];
                 for _ in 0..bindings.len() {
                     let Some(next) = expression["ref"]
@@ -424,6 +442,18 @@ impl VerifiedTrust {
                         break;
                     };
                     expression = next;
+                }
+                if let Some(step) = expression["ref"]
+                    .as_str()
+                    .and_then(|name| name.strip_suffix(".verified_repo"))
+                    && let Some(origin) = ir.opcodes.iter().find(|op| {
+                        op.op == "call"
+                            && op.path == step
+                            && op.operands["operation"] == "@af/bench@1.run_suite@1"
+                    })
+                    && let Some(origin_repo) = origin.operands["args"].get("repo_ref")
+                {
+                    expression = &origin_repo["expression"];
                 }
                 let contained = if let Some(repo) = expression["literal"].as_str() {
                     workflow.repositories.contains(repo)
@@ -462,28 +492,75 @@ impl VerifiedTrust {
                 serde_json::from_value(opcode.operands["completion"].clone())
                     .map_err(|_| "invalid verified operation completion trust")?
             };
-            let output_trust = if opcode.op == "decide" {
-                completion
+            let (output_trust, promoted_trust) = if opcode.op == "decide" {
+                (completion, None)
             } else {
-                let pc = serde_json::from_value(opcode.operands["pc_entry"].clone())
+                let pc: Trust = serde_json::from_value(opcode.operands["pc_entry"].clone())
                     .map_err(|_| "invalid verified operation control trust")?;
-                let observed = operation
-                    .rsplit_once('.')
-                    .and_then(|(package, local)| {
-                        let (name, version) = local.rsplit_once('@')?;
-                        catalog::operation(package, name, version)
-                    })
-                    .is_some_and(|signature| !signature.verified_fields.is_empty());
-                if observed && ceiling.allowed_attestations.contains("observation") {
-                    Trust::VerifiedOp.meet(pc)
+                let signature = operation.rsplit_once('.').and_then(|(package, local)| {
+                    let (name, version) = local.rsplit_once('@')?;
+                    catalog::operation(package, name, version)
+                });
+                let promoted = if let Some(signature) = signature {
+                    if signature.observation
+                        && !signature.verified_fields.is_empty()
+                        && ceiling.allowed_attestations.contains("observation")
+                    {
+                        if operation == "@af/bench@1.run_suite@1" {
+                            Some(Trust::VerifiedOp.meet(pc).meet(completion))
+                        } else {
+                            Some(Trust::VerifiedOp.meet(pc))
+                        }
+                    } else if !signature.attested_independent_of.is_empty()
+                        && !signature.verified_fields.is_empty()
+                        && ceiling
+                            .allowed_attestations
+                            .contains(catalog::attestation_kind(operation))
+                    {
+                        let non_candidate_args_trust = if !opcode.operands["endorse_with"].is_null()
+                        {
+                            Trust::HumanSigned
+                        } else {
+                            let args = opcode.operands["args"]
+                                .as_object()
+                                .ok_or("invalid verified operation arguments")?;
+                            let mut trust = Trust::Top;
+                            for (key, value) in args {
+                                if signature.attested_independent_of.contains(&key.as_str()) {
+                                    continue;
+                                }
+                                let arg_trust: Trust =
+                                    serde_json::from_value(value["trust"].clone())
+                                        .map_err(|_| "invalid verified argument trust")?;
+                                trust = trust.meet(arg_trust);
+                            }
+                            trust
+                        };
+                        let package_ceiling = ceiling.max_output_trust.unwrap_or(Trust::Top);
+                        Some(
+                            Trust::VerifiedOp
+                                .meet(pc)
+                                .meet(package_ceiling)
+                                .meet(non_candidate_args_trust),
+                        )
+                    } else {
+                        None
+                    }
+                } else if operation == "@std/agent@1.triage_untrusted@1"
+                    && opcode.operands["promoted_fields"]
+                        .as_object()
+                        .is_some_and(|fields| !fields.is_empty())
+                {
+                    Some(Trust::VerifiedOp.meet(pc))
                 } else {
-                    completion.meet(pc)
-                }
+                    None
+                };
+                (completion.meet(pc), promoted)
             };
-            if ceiling
-                .max_output_trust
-                .is_some_and(|max| !max.satisfies(output_trust))
-            {
+            if ceiling.max_output_trust.is_some_and(|max| {
+                !max.satisfies(output_trust)
+                    || promoted_trust.is_some_and(|promoted| !max.satisfies(promoted))
+            }) {
                 return Err(format!(
                     "{operation} exceeds signed output trust ceiling at {}",
                     opcode.path
@@ -868,4 +945,342 @@ fn verify_signature(key: &str, signature: &str, bytes: &[u8]) -> Result<()> {
     verifying_key(key)?
         .verify_strict(bytes, &signature)
         .map_err(|_| INVALID.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bench_trust(
+        max_output_trust: Option<Trust>,
+        allowed_attestations: &[&str],
+    ) -> VerifiedTrust {
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "@af/bench@1".into(),
+            PackagePolicy {
+                allowed_ops: ["run_suite", "run_patch", "evaluate_delta"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                allowed_effect_classes: [EffectClass::SandboxExec].into_iter().collect(),
+                allowed_attestations: allowed_attestations
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                max_output_trust,
+                protected_paths: BTreeSet::new(),
+            },
+        );
+        packages.insert(
+            "@std/agent@1".into(),
+            PackagePolicy {
+                allowed_ops: ["triage_untrusted"].into_iter().map(String::from).collect(),
+                allowed_effect_classes: [EffectClass::SandboxExec].into_iter().collect(),
+                allowed_attestations: BTreeSet::new(),
+                max_output_trust: None,
+                protected_paths: BTreeSet::new(),
+            },
+        );
+        packages.insert(
+            "@std/control@1".into(),
+            PackagePolicy {
+                allowed_ops: ["decide"].into_iter().map(String::from).collect(),
+                allowed_effect_classes: [EffectClass::Pure].into_iter().collect(),
+                allowed_attestations: BTreeSet::new(),
+                max_output_trust: None,
+                protected_paths: BTreeSet::new(),
+            },
+        );
+        let mut owners = BTreeMap::new();
+        owners.insert(
+            "team".into(),
+            ["principal:alice@acme.example".into()]
+                .into_iter()
+                .collect(),
+        );
+        let mut workflows = BTreeMap::new();
+        workflows.insert(
+            "bench_ceiling_test".into(),
+            WorkflowPolicy {
+                allowed_ops: [
+                    "@af/bench@1.run_suite@1",
+                    "@af/bench@1.run_patch@1",
+                    "@af/bench@1.evaluate_delta@1",
+                    "@std/agent@1.triage_untrusted@1",
+                    "@std/control@1.decide@1",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                repositories: ["acme/af-engine"].into_iter().map(String::from).collect(),
+                quorum_group: "team".into(),
+                minimum_quorum: 1,
+                required_groups: BTreeSet::new(),
+                all_of_groups: BTreeSet::new(),
+                allow_self_approval: true,
+                sole_operator: None,
+                protected_paths: BTreeSet::new(),
+                protected_group: None,
+            },
+        );
+        VerifiedTrust {
+            body: Body {
+                schema: "afl-trust/1".into(),
+                serial: 1,
+                expires_at: "2030-01-01T00:00:00Z".into(),
+                principals: BTreeMap::new(),
+                owners: owners.clone(),
+                identity_directory: BTreeMap::new(),
+                payee_directory: BTreeMap::new(),
+                requester_delegates: BTreeMap::new(),
+                packages,
+                workflows,
+            },
+            document_digest:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            owners,
+            simulation_repositories: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn measurement_attestation_enforces_max_output_trust_ceiling() {
+        let task_output_source = r#"afl 1
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+import "@std/agent@1" as ag
+
+workflow bench_ceiling_test {
+  inputs {
+    objective_metric: Identifier within policy.allowed_metrics
+    patch_ref: ArtifactRef
+  }
+  limits {
+    max_active_wall: 2h
+    max_wall: 3h
+  }
+  step sanitized = call ag.triage_untrusted@1(
+    objective_metric: in.objective_metric
+    timeout: 5m
+  ) with approval(policy.team, quorum: 1, expires: 10m)
+  step trial = call bench.run_patch@1(
+    repo_ref: "acme/af-engine"
+    origin_base_sha: "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa"
+    base_ref: "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa"
+    patch_ref: in.patch_ref
+    metric: sanitized.objective_metric
+    expected_worker_fingerprint: "hw:epyc-9354-linux-x86_64:rev4"
+    timeout: 25m
+  )
+  outputs {
+    score: trial.score
+    harness_integrity_digest: trial.harness_integrity_digest
+  }
+}"#;
+        let verified_sink_source = r#"afl 1
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+import "@std/agent@1" as ag
+
+workflow bench_ceiling_test {
+  inputs {
+    objective_metric: Identifier within policy.allowed_metrics
+    patch_ref: ArtifactRef
+  }
+  limits {
+    max_active_wall: 2h
+    max_wall: 3h
+  }
+  step sanitized = call ag.triage_untrusted@1(
+    objective_metric: in.objective_metric
+    timeout: 5m
+  ) with approval(policy.team, quorum: 1, expires: 10m)
+  step trial = call bench.run_patch@1(
+    repo_ref: "acme/af-engine"
+    origin_base_sha: "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa"
+    base_ref: "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa"
+    patch_ref: in.patch_ref
+    metric: sanitized.objective_metric
+    expected_worker_fingerprint: "hw:epyc-9354-linux-x86_64:rev4"
+    timeout: 25m
+  )
+  branch trial.score < 100 {
+    true => {
+      step tagged = call git.tag@1(
+        repo: "acme/af-engine"
+        sha: "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa"
+        timeout: 5m
+      )
+    }
+    false => {}
+  }
+  outputs {
+    score: trial.score
+  }
+}"#;
+        let allowed_repos = vec!["acme/af-engine".to_string()];
+
+        // When allowed_attestations includes "measurement" and max_output_trust is TaskOutput,
+        // promoted measurement fields are capped at TaskOutput: consuming them at TaskOutput trust
+        // compiles cleanly and passes trust admission.
+        let strict_trust = bench_trust(Some(Trust::TaskOutput), &["observation", "measurement"]);
+        let compiled_task_output = crate::compile_resolved(
+            "ceiling.afl",
+            task_output_source,
+            Some(strict_trust.owners()),
+            &BTreeMap::new(),
+            Some(&strict_trust),
+        )
+        .expect("workflow consuming measurement fields at TaskOutput trust compiles cleanly");
+        let outputs_op = compiled_task_output
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "outputs")
+            .expect("outputs opcode");
+        for output in outputs_op.operands.as_array().expect("outputs array") {
+            assert_eq!(
+                output["value"]["trust"], "TaskOutput",
+                "promoted measurement field must be capped at TaskOutput: {output}"
+            );
+        }
+        strict_trust
+            .check_program(&compiled_task_output.ir, Some(&allowed_repos))
+            .expect("capped measurement outputs pass TaskOutput trust ceiling");
+
+        // Attempting to pass those capped measurement fields into a VerifiedOp sink is rejected.
+        let diag = crate::compile_resolved(
+            "ceiling_sink.afl",
+            verified_sink_source,
+            Some(strict_trust.owners()),
+            &BTreeMap::new(),
+            Some(&strict_trust),
+        )
+        .expect_err("TaskOutput-capped measurement fields must be rejected by VerifiedOp sink");
+        assert!(
+            diag.diagnostics.iter().any(|d| d.code == "E0401"),
+            "expected E0401 trust error, got: {diag:?}"
+        );
+
+        // When max_output_trust is VerifiedOp, measurement fields remain VerifiedOp and pass
+        // both compilation and trust admission.
+        let ok_trust = bench_trust(Some(Trust::VerifiedOp), &["observation", "measurement"]);
+        let compiled_task_output_ok = crate::compile_resolved(
+            "ceiling.afl",
+            task_output_source,
+            Some(ok_trust.owners()),
+            &BTreeMap::new(),
+            Some(&ok_trust),
+        )
+        .expect("VerifiedOp ceiling compiles workflow consuming measurement fields");
+        let ok_outputs = compiled_task_output_ok
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "outputs")
+            .expect("outputs opcode");
+        for output in ok_outputs.operands.as_array().expect("outputs array") {
+            assert_eq!(
+                output["value"]["trust"], "VerifiedOp",
+                "VerifiedOp ceiling preserves VerifiedOp trust on measurement fields: {output}"
+            );
+        }
+        ok_trust
+            .check_program(&compiled_task_output_ok.ir, Some(&allowed_repos))
+            .expect("VerifiedOp ceiling allows measurement attestation");
+    }
+
+    #[test]
+    fn run_suite_observation_caps_completion_at_max_output_trust() {
+        let source = r#"afl 1
+import "@af/bench@1" as bench
+import "@std/agent@1" as ag
+
+workflow bench_ceiling_test {
+  inputs {
+    objective_metric: Identifier within policy.allowed_metrics
+  }
+  limits {
+    max_active_wall: 2h
+    max_wall: 3h
+  }
+  step sanitized = call ag.triage_untrusted@1(
+    objective_metric: in.objective_metric
+    timeout: 5m
+  ) with approval(policy.team, quorum: 1, expires: 10m)
+  step baseline = call bench.run_suite@1(
+    repo_ref: "acme/af-engine"
+    branch: "main"
+    metric: sanitized.objective_metric
+    timeout: 10m
+  )
+  outputs {
+    score: baseline.score
+    resolved_commit: baseline.resolved_commit
+  }
+}"#;
+        let allowed_repos = vec!["acme/af-engine".to_string()];
+
+        // Under max_output_trust = TaskOutput, run_suite with trusted args compiles cleanly,
+        // caps both completion and promoted outputs at TaskOutput, and passes check_program.
+        let strict_trust = bench_trust(Some(Trust::TaskOutput), &["observation"]);
+        let compiled = crate::compile_resolved(
+            "run_suite_ceiling.afl",
+            source,
+            Some(strict_trust.owners()),
+            &BTreeMap::new(),
+            Some(&strict_trust),
+        )
+        .expect("run_suite with trusted args compiles cleanly under TaskOutput ceiling");
+        let run_suite_call = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "call" && op.operands["operation"] == "@af/bench@1.run_suite@1")
+            .expect("run_suite call opcode");
+        assert_eq!(
+            run_suite_call.operands["completion"], "TaskOutput",
+            "run_suite completion must be capped at package max_output_trust"
+        );
+        let outputs_op = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "outputs")
+            .expect("outputs opcode");
+        for output in outputs_op.operands.as_array().expect("outputs array") {
+            assert_eq!(
+                output["value"]["trust"], "TaskOutput",
+                "run_suite promoted field must be capped at TaskOutput: {output}"
+            );
+        }
+        strict_trust
+            .check_program(&compiled.ir, Some(&allowed_repos))
+            .expect("TaskOutput-capped run_suite passes VerifiedTrust::check_program");
+
+        // Under max_output_trust = VerifiedOp, run_suite completion and promoted outputs stay VerifiedOp.
+        let ok_trust = bench_trust(Some(Trust::VerifiedOp), &["observation"]);
+        let compiled_ok = crate::compile_resolved(
+            "run_suite_ceiling.afl",
+            source,
+            Some(ok_trust.owners()),
+            &BTreeMap::new(),
+            Some(&ok_trust),
+        )
+        .expect("run_suite compiles cleanly under VerifiedOp ceiling");
+        let run_suite_call_ok = compiled_ok
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "call" && op.operands["operation"] == "@af/bench@1.run_suite@1")
+            .expect("run_suite call opcode");
+        assert_eq!(
+            run_suite_call_ok.operands["completion"], "VerifiedOp",
+            "VerifiedOp ceiling preserves VerifiedOp completion on run_suite"
+        );
+        ok_trust
+            .check_program(&compiled_ok.ir, Some(&allowed_repos))
+            .expect("VerifiedOp ceiling allows run_suite observation");
+    }
 }

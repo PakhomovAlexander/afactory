@@ -18,6 +18,9 @@ pub use monitor::{
     MonitorEpochState, MonitorMode, MonitorOutcome, MonitorPhase, MonitorPollSchedule,
 };
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use schema::create_fixture;
+
 #[cfg(test)]
 mod tests;
 
@@ -331,12 +334,7 @@ impl Store {
         bytes: &[u8],
     ) -> Result<()> {
         let tx = self.writer()?;
-        if tx.execute(
-            "INSERT INTO checkpoints VALUES (?1, ?2, ?3) ON CONFLICT (run_id, frame_key) DO NOTHING",
-            params![run_id, frame.as_str(), bytes],
-        )? == 0 && read_checkpoint(&tx, run_id, frame)?.as_deref() != Some(bytes) {
-            return Err(Error::Conflict("checkpoint"));
-        }
+        write_checkpoint(&tx, run_id, frame, bytes)?;
         tx.commit()?;
         Ok(())
     }
@@ -550,7 +548,7 @@ impl Store {
 
     /// Reserves an effect that requires no decision receipt according to the reducer.
     pub fn reserve_effect(&mut self, effect: &EffectRequest) -> Result<Reservation> {
-        self.reserve(effect, None, None)
+        self.reserve(effect, None, None, None)
     }
 
     /// Consumes the exact receipt and reserves its effect in one durable transaction.
@@ -562,8 +560,9 @@ impl Store {
         effect: &EffectRequest,
         now_ms: i64,
         budget: Option<AttemptBudget>,
+        checkpoint: Option<(&FrameKey, &[u8])>,
     ) -> Result<Reservation> {
-        self.reserve(effect, Some((receipt, now_ms)), budget)
+        self.reserve(effect, Some((receipt, now_ms)), budget, checkpoint)
     }
 
     fn reserve(
@@ -571,6 +570,7 @@ impl Store {
         effect: &EffectRequest,
         endorsement: Option<(&DecisionReceipt, i64)>,
         budget: Option<AttemptBudget>,
+        checkpoint: Option<(&FrameKey, &[u8])>,
     ) -> Result<Reservation> {
         let tx = self.writer()?;
         let recorded = read_effect(&tx, &effect.key)?;
@@ -653,6 +653,9 @@ impl Store {
         if let Some((receipt, now_ms)) = endorsement {
             bind_receipt(&tx, receipt, effect, now_ms, recorded.is_some())?;
         }
+        if let Some((frame, bytes)) = checkpoint {
+            write_checkpoint(&tx, &effect.run_id, frame, bytes)?;
+        }
 
         tx.commit()?;
         Ok(match recorded {
@@ -666,7 +669,7 @@ impl Store {
         effect: &EffectRequest,
         budget: AttemptBudget,
     ) -> Result<Reservation> {
-        self.reserve(effect, None, Some(budget))
+        self.reserve(effect, None, Some(budget), None)
     }
 
     /// A committed entitlement may be claimed after restart. Once claimed it
@@ -835,6 +838,38 @@ impl Store {
         Ok(read_effect(self.connection(), key)?.map(|saved| (saved.request, saved.state)))
     }
 
+    pub(crate) fn completed_run_effects(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<(EffectRequest, Vec<u8>)>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT e.authority_id, e.effect_id, e.run_id, e.frame_key, e.idem, e.op_id, e.args_jcs, e.result
+             FROM effects e
+             JOIN operation_attempts a USING (authority_id, effect_id)
+             WHERE e.run_id = ?1 AND e.state = 'completed' AND a.launched = 1 AND e.result IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| {
+            Ok((
+                EffectRequest {
+                    key: EffectKey {
+                        authority_instance_id: row.get(0)?,
+                        effect_id: row.get(1)?,
+                    },
+                    run_id: row.get(2)?,
+                    frame: FrameKey(row.get(3)?),
+                    idempotency_key: row.get(4)?,
+                    consumer: ConsumerBinding {
+                        op_id: row.get(5)?,
+                        args_jcs: row.get(6)?,
+                    },
+                },
+                row.get::<_, Vec<u8>>(7)?,
+            ))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     /// Records a remote observation without granting permission to send. Competing
     /// inconclusive observations cannot replace each other, and a definitive result
     /// can settle any unresolved state. A settled result is immutable.
@@ -945,6 +980,23 @@ fn read_run(conn: &Connection, run_id: &str) -> Result<Option<RunHeader>> {
             },
         )
         .optional()?)
+}
+
+fn write_checkpoint(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    frame: &FrameKey,
+    bytes: &[u8],
+) -> Result<()> {
+    if tx.execute(
+        "INSERT INTO checkpoints VALUES (?1, ?2, ?3) ON CONFLICT (run_id, frame_key) DO NOTHING",
+        params![run_id, frame.as_str(), bytes],
+    )? == 0
+        && read_checkpoint(tx, run_id, frame)?.as_deref() != Some(bytes)
+    {
+        return Err(Error::Conflict("checkpoint"));
+    }
+    Ok(())
 }
 
 fn read_checkpoint(conn: &Connection, run_id: &str, frame: &FrameKey) -> Result<Option<Vec<u8>>> {

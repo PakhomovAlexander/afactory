@@ -37,9 +37,10 @@ pub(crate) fn only(props: &Props<'_>, names: &[&str]) -> Result<()> {
     for (&key, expr) in props {
         if !names.contains(&key) {
             return Err(error(
-                if key == "execution_mode"
-                    && (string(expr).as_deref() == Some("suspend_wait")
-                        || matches!(&expr.kind, ExpressionKind::Name(name) if name.kind == "suspend_wait"))
+                if key == "placement"
+                    || (key == "execution_mode"
+                        && (string(expr).as_deref() == Some("suspend_wait")
+                            || matches!(&expr.kind, ExpressionKind::Name(name) if name.kind == "suspend_wait")))
                 {
                     "E0901"
                 } else {

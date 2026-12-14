@@ -161,7 +161,11 @@ impl Remote for PrepareHost<'_> {
         unreachable!()
     }
 
-    fn open(&mut self, _: &afl_engine::publication::OpenMutation) -> Result<(), Error> {
+    fn open(
+        &mut self,
+        _: &afl_engine::publication::OpenMutation,
+        _: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         unreachable!()
     }
 }

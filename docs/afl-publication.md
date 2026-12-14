@@ -19,9 +19,22 @@ and includes the opening decision's sponsors in the exclusions. The workflow's
 signed sole-operator rule can exempt that operator from self-exclusion.
 Protected paths still require the signed protected-path group.
 
-The Store records the exact dispatch payload before consuming the verified
-vote and reserving the effect in one transaction. The payload records the
-original request, so subsequent calls reconcile it even after the base moves.
+The Store records the exact dispatch payload, consumes the verified vote and
+reserves the effect in one transaction. The payload records the original
+request, so subsequent calls reconcile it even after the base moves.
+The host samples observed UTC after dispatch preflight for the signed report.
+The calibrated UTC upper bound governs approval expiry and the run's wall
+budget. Both readings must be nondecreasing through preparation and dispatch
+preflight. At reservation and each remote write, the dispatch sample must be
+less than five seconds old by elapsed time and by advances in either reading.
+This includes time spent signing, preparing the transport and reading remote
+state between the branch push and PR creation. Independent verification uses
+its current UTC reading to reject reports dated in the future.
+
+Merge rechecks the signed opening decision using its pinned trust and
+fresh revocations at reservation and before the branch update. The opening
+vote is evaluated at its signed dispatch time. The separate merge vote and
+both runs' trust use the live authorization bound.
 An uncertain or empty lookup leaves an ambiguous effect. Recovery never sends
 the mutation again.
 
@@ -97,6 +110,12 @@ hands the opened PR and full cumulative diff to the unchanged review workflow.
 The workflow reaches the review panel and reports an unavailable required
 adapter when the Gemini and Claude routes are absent. Resuming either run
 leaves the fixture with one push and one PR creation.
+
+The publication adapter regression starts a signed run with a public workflow
+Pin, seals a patch for `docs/50%-off.md` and passes the returned
+`docs/50%25-off.md` path to the opening adapter. It verifies the signed PR
+report before merging with typed `sha1:` commit IDs. The opening adapter
+rejects both the raw and double-encoded path at the snapshot binding.
 
 ## Standalone GitHub opening on the publication host
 

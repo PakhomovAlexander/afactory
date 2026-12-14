@@ -61,6 +61,19 @@ impl Fixture {
     }
 
     fn trust_document(&self) -> String {
+        self.trust_document_with_pr_read(false)
+    }
+
+    fn trust_document_with_pr_read(&self, read_pr: bool) -> String {
+        let (workflow_read, package_read, effect_read) = if read_pr {
+            (
+                r#", "@af/git@1.fetch_pr@1""#,
+                r#", "fetch_pr""#,
+                r#", "read_only""#,
+            )
+        } else {
+            ("", "", "")
+        };
         let body = format!(
             r#"
 schema = "afl-trust/1"
@@ -104,7 +117,7 @@ protected_paths = []
 
 [workflows.reference]
 repositories = ["{REPO}"]
-allowed_ops = ["{OPEN}", "{MERGE}"]
+allowed_ops = ["{OPEN}", "{MERGE}"{workflow_read}]
 allow_self_approval = false
 quorum_group = "maintainers"
 minimum_quorum = 1
@@ -166,8 +179,8 @@ allowed_ops = ["send"]
 allowed_effect_classes = ["idempotent_notify"]
 
 [packages."@af/git@1"]
-allowed_ops = ["open_pr", "tag", "merge", "seal_snapshot"]
-allowed_effect_classes = ["reconcilable_mutation", "cas_mutation"]
+allowed_ops = ["open_pr", "tag", "merge", "seal_snapshot"{package_read}]
+allowed_effect_classes = ["reconcilable_mutation", "cas_mutation"{effect_read}]
 protected_paths = [".github/**", "build.rs", ".cargo/**"]
 "#,
             pubkey(&self.owner),

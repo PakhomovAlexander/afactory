@@ -16,6 +16,7 @@ dependencies = [
  "af-check",
  "af-connector",
  "af-contracts",
+ "af-extension",
  "af-graph",
  "af-pipeline-config",
  "af-process",

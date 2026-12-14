@@ -39,6 +39,14 @@ pub struct ClockEvidence {
     pub utc_lower_ms: i64,
 }
 
+/// One live sample from the trusted host. Only its conservative evidence
+/// belongs in the signed execution policy.
+#[derive(Debug, Clone)]
+pub struct ClockSample {
+    pub evidence: ClockEvidence,
+    pub observed_utc_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchKind {
@@ -281,9 +289,70 @@ pub struct DecisionResponse {
     pub receipt: SignedDecision,
 }
 
+/// Explicit optimization direction for an allowed benchmark metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricDirection {
+    LowerIsBetter,
+    HigherIsBetter,
+}
+
+impl MetricDirection {
+    pub fn is_improvement(self, candidate_score: i64, best_score: i64) -> bool {
+        match self {
+            Self::LowerIsBetter => candidate_score < best_score,
+            Self::HigherIsBetter => candidate_score > best_score,
+        }
+    }
+
+    pub fn delta(self, candidate_score: i64, best_score: i64) -> i64 {
+        match self {
+            Self::LowerIsBetter => best_score.saturating_sub(candidate_score),
+            Self::HigherIsBetter => candidate_score.saturating_sub(best_score),
+        }
+    }
+
+    pub fn compare_better(self, a: i64, b: i64) -> std::cmp::Ordering {
+        match self {
+            Self::LowerIsBetter => b.cmp(&a),
+            Self::HigherIsBetter => a.cmp(&b),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LowerIsBetter => "lower_is_better",
+            Self::HigherIsBetter => "higher_is_better",
+        }
+    }
+}
+
+/// Host-admitted trust anchor for an isolated benchmark harness executing
+/// `@af/bench@1.run_suite@1`, `@af/bench@1.run_patch@1`, and `@af/bench@1.evaluate_delta@1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchHarnessAnchor {
+    pub verifying_key: [u8; 32],
+    /// Captured binding of the evaluator, candidate, mounts and other adapter settings.
+    pub adapter_digest: String,
+    /// SHA-256 of the host-verified evaluator executable.
+    pub harness_integrity_digest: String,
+    /// Trusted metric catalog binding each allowed metric identifier to its
+    /// explicit optimization direction. Metrics absent from this map are rejected.
+    pub metric_directions: BTreeMap<String, MetricDirection>,
+}
+
+impl BenchHarnessAnchor {
+    pub fn metric_direction(&self, metric: &str) -> Result<MetricDirection> {
+        self.metric_directions
+            .get(metric)
+            .copied()
+            .ok_or(Error::Invalid("undeclared benchmark metric direction"))
+    }
+}
+
 pub trait Host {
     fn trust(&self) -> &VerifiedTrust;
-    fn clock(&self) -> Result<ClockEvidence>;
+    fn clock(&self) -> Result<ClockSample>;
     fn revoked(&self) -> Result<BTreeSet<String>>;
     fn cancellation(&self) -> &AtomicBool;
 
@@ -314,6 +383,15 @@ pub trait Host {
         1024 * 1024
     }
 
+    /// Return the admitted isolated benchmark harness trust anchor (Ed25519
+    /// verifying key and pinned harness integrity digest). Fails closed unless
+    /// explicitly supplied by the embedding host.
+    fn bench_harness_anchor(&self, _call: &Call<'_>) -> Result<BenchHarnessAnchor> {
+        Err(Error::Invalid(
+            "missing admitted benchmark harness trust anchor",
+        ))
+    }
+
     /// Optional per-operation remote clock contract for NTP slew + `err_remote` retention bounds.
     fn clock_contract(&self, _operation: &str) -> Option<ClockContract> {
         None
@@ -329,7 +407,7 @@ pub struct PublicationCall<'a> {
     pub call: &'a Call<'a>,
     pub gate: Option<&'a FrameKey>,
     pub deadline: Instant,
-    pub dispatched_at_ms: i64,
+    pub timing: &'a crate::publication::PublicationTiming<'a>,
 }
 
 pub trait PublicationAdapter {
@@ -438,6 +516,63 @@ pub fn builtin_review(operation: &str) -> Option<OperationPin> {
             tokens: 0,
         },
     })
+}
+
+/// Declaration of the shipped, deterministic benchmark evaluation operation.
+pub fn builtin_bench(operation: &str) -> Option<OperationPin> {
+    super::bench::registered(operation).then(|| OperationPin {
+        adapter_digest: hash(format!("afl/native-bench@1\0sandbox_exec\0{operation}").as_bytes()),
+        authority_instance_id: "afl-native-bench".into(),
+        kind: DispatchKind::Local,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        },
+    })
+}
+
+/// Sign a canonical Stage 4B benchmark harness attestation receipt for
+/// `@af/bench@1.run_suite@1` or `@af/bench@1.run_patch@1`.
+pub fn sign_bench_attestation(
+    signing_key: &[u8; 32],
+    run_id: &str,
+    frame: &str,
+    operation: &str,
+    arguments: &Value,
+    output: &Value,
+    metric_direction: MetricDirection,
+) -> Result<String> {
+    super::bench::sign_attestation(
+        signing_key,
+        run_id,
+        frame,
+        operation,
+        arguments,
+        output,
+        metric_direction,
+    )
+}
+
+/// Verify a canonical Stage 4B benchmark harness attestation receipt for
+/// `@af/bench@1.run_suite@1` or `@af/bench@1.run_patch@1`.
+pub fn verify_bench_attestation(
+    anchor: &BenchHarnessAnchor,
+    run_id: &str,
+    frame: &str,
+    operation: &str,
+    arguments: &Value,
+    output: &Value,
+    metric_direction: MetricDirection,
+) -> Result<()> {
+    super::bench::verify_attestation(
+        anchor,
+        run_id,
+        frame,
+        operation,
+        arguments,
+        output,
+        metric_direction,
+    )
 }
 
 impl Program {
@@ -554,15 +689,93 @@ impl Program {
             "$owners".into(),
             serde_json::to_value(host.trust().groups())?,
         );
-        self.reduce(store, &run_id, state, None, Some(execution))
+        self.reduce(store, &run_id, state, None, Some(&execution))
     }
 }
 
+fn utc_upper_bound(pin: &ExecutionPolicy, sample: &ClockSample) -> Result<i64> {
+    let now = &sample.evidence;
+    let origin = &pin.origin;
+    if sample.observed_utc_ms < 0
+        || sample.observed_utc_ms > now.utc_upper_ms
+        || origin.boot_id.is_empty()
+        || origin.boot_id != now.boot_id
+        || origin.utc_upper_ms < 0
+    {
+        return Err(Error::Deadline);
+    }
+    let elapsed = now
+        .boot_ms
+        .checked_sub(origin.boot_ms)
+        .ok_or(Error::Deadline)?;
+    let adjustment = (u128::from(elapsed) * u128::from(pin.max_slew_ppm)).div_ceil(1_000_000);
+    let projected = i64::try_from(u128::from(elapsed) + adjustment)
+        .ok()
+        .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+        .ok_or(Error::Deadline)?;
+    Ok(projected.max(now.utc_upper_ms))
+}
+
+#[cfg(test)]
+#[test]
+fn calibrated_clock_keeps_observed_time_distinct_from_expiry_bound() {
+    let origin = ClockEvidence {
+        boot_id: "boot-1".into(),
+        boot_ms: 100_000,
+        utc_upper_ms: 1_796_000_000_020,
+        utc_lower_ms: 1_795_999_999_980,
+    };
+    let pin = ExecutionPolicy {
+        origin: origin.clone(),
+        max_slew_ppm: 100_500,
+        run_ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        },
+        operations: BTreeMap::new(),
+        providers: BTreeMap::new(),
+    };
+    let mut sample = ClockSample {
+        evidence: ClockEvidence {
+            boot_ms: origin.boot_ms + 30_000,
+            utc_upper_ms: origin.utc_upper_ms + 30_000,
+            ..origin
+        },
+        observed_utc_ms: 1_796_000_030_000,
+    };
+    assert_eq!(utc_upper_bound(&pin, &sample).unwrap(), 1_796_000_033_035);
+    let mut preflight = sample.clone();
+    preflight.evidence.boot_ms = pin.origin.boot_ms + 950;
+    preflight.evidence.utc_upper_ms = pin.origin.utc_upper_ms + 950;
+    preflight.observed_utc_ms = preflight.evidence.utc_upper_ms - 20;
+    assert_eq!(
+        utc_upper_bound(&pin, &preflight).unwrap() - pin.origin.utc_upper_ms,
+        1046,
+    );
+    sample.evidence.boot_ms = pin.origin.boot_ms - 1;
+    assert!(matches!(
+        utc_upper_bound(&pin, &sample),
+        Err(Error::Deadline)
+    ));
+    sample.evidence.boot_ms = pin.origin.boot_ms + 30_000;
+    sample.observed_utc_ms = sample.evidence.utc_upper_ms + 1;
+    assert!(matches!(
+        utc_upper_bound(&pin, &sample),
+        Err(Error::Deadline)
+    ));
+}
+
 impl Execution<'_> {
-    fn observe_clock(&self, saved: Option<&RunClock>) -> Result<(RunClock, i64)> {
-        let now = self.host.clock()?;
+    fn observe_clock(
+        &self,
+        saved: Option<&RunClock>,
+        sampled: ClockSample,
+    ) -> Result<(RunClock, i64)> {
+        let now = &sampled.evidence;
         let origin = &self.pin.origin;
-        if origin.boot_id.is_empty()
+        if sampled.observed_utc_ms < now.utc_lower_ms
+            || sampled.observed_utc_ms > now.utc_upper_ms
+            || origin.boot_id.is_empty()
             || now.boot_id.is_empty()
             || origin.utc_lower_ms < 0
             || origin.utc_upper_ms < origin.utc_lower_ms
@@ -583,7 +796,7 @@ impl Execution<'_> {
                 .ok()
                 .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
                 .ok_or(Error::Deadline)?;
-            let utc_hi = projected_hi.max(now.utc_upper_ms);
+            let utc_hi = projected_hi.max(utc_upper_bound(self.pin, &sampled)?);
             let raw_projected = i64::try_from(elapsed)
                 .ok()
                 .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
@@ -635,7 +848,7 @@ impl Execution<'_> {
         }
         Ok((
             RunClock {
-                boot_id: now.boot_id,
+                boot_id: now.boot_id.clone(),
                 boot_ms,
                 elapsed_ms,
                 utc_upper_ms,
@@ -647,8 +860,9 @@ impl Execution<'_> {
     fn clock_bounds(&self, store: &mut Store) -> Result<(i64, i64, Duration)> {
         // Commit the evidence before applying either deadline so a refusal also
         // survives reopen.
-        let (clock, utc) =
-            store.update_run_clock(&self.run.run_id, |saved| self.observe_clock(saved))?;
+        let (clock, utc) = store.update_run_clock(&self.run.run_id, |saved| {
+            self.observe_clock(saved, self.host.clock()?)
+        })?;
         let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
@@ -690,6 +904,75 @@ impl Execution<'_> {
         )
     }
 
+    // Pin the persisted bounds before the publication transaction borrows the store.
+    // The timing callback performs the first live read and tracks later samples.
+    pub(super) fn publication_clock(&self, store: &mut Store) -> Result<RunClock> {
+        let (clock, ()) = store.update_run_clock(&self.run.run_id, |saved| {
+            saved
+                .cloned()
+                .map(|clock| (clock, ()))
+                .ok_or(Error::Deadline)
+        })?;
+        Ok(clock)
+    }
+
+    fn publication_remaining(&self, clock: &RunClock) -> Result<Duration> {
+        let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
+        let remaining = self
+            .wall_ms
+            .checked_sub(elapsed)
+            .filter(|ms| *ms > 0)
+            .ok_or(Error::Deadline)?;
+        Ok(Duration::from_millis(remaining).min(self.remaining_wall(clock.utc_upper_ms)?))
+    }
+
+    pub(super) fn remaining_wall(&self, utc: i64) -> Result<Duration> {
+        self.wall_ms
+            .checked_sub(utc.abs_diff(self.pin.origin.utc_upper_ms))
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+            .ok_or(Error::Deadline)
+    }
+
+    fn sample_admission(&self, saved: &RunClock) -> Result<crate::publication::LiveAdmission<'_>> {
+        let revoked = self.host.revoked()?;
+        let trust = self.host.trust();
+        let sampled = self.host.clock()?;
+        let observed_utc_ms = sampled.observed_utc_ms;
+        let (clock, _) = self.observe_clock(Some(saved), sampled)?;
+        self.publication_remaining(&clock)?;
+        let now_ms = clock.utc_upper_ms;
+        check_run(&self.run, trust, &revoked, now_ms)?;
+        if self
+            .host
+            .cancellation()
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Error::Deadline);
+        }
+        Ok(crate::publication::LiveAdmission {
+            trust,
+            revoked,
+            now_ms,
+            observed_utc_ms,
+        })
+    }
+
+    pub(super) fn publication_sample(
+        &self,
+        call: &Call<'_>,
+        saved: Option<&RunClock>,
+    ) -> std::result::Result<crate::publication::LiveAdmission<'_>, crate::publication::Error> {
+        self.authorize(call)
+            .map_err(|_| crate::publication::Error::Invalid("live operation authority"))?;
+        let saved = saved.ok_or(crate::publication::Error::Invalid("publication clock"))?;
+        self.sample_admission(saved).map_err(|error| match error {
+            Error::Approval(error) => crate::publication::Error::Approval(error),
+            Error::Deadline => crate::publication::Error::Deadline,
+            _ => crate::publication::Error::Invalid("live admission"),
+        })
+    }
+
     pub(super) fn authorize(&self, call: &Call<'_>) -> Result<()> {
         let trust = self.host.trust();
         if !trust.allows_workflow_operation(
@@ -703,6 +986,7 @@ impl Execution<'_> {
         if call
             .arguments
             .get("repo")
+            .or_else(|| call.arguments.get("repo_ref"))
             .is_some_and(|repo| repo.as_str() != Some(&self.run.repository))
         {
             return Err(Error::Invalid(
@@ -713,6 +997,11 @@ impl Execution<'_> {
             && (&builtin != call.pin || call.provider.is_some())
         {
             return Err(Error::Invalid("pinned native review declaration"));
+        }
+        if let Some(builtin) = builtin_bench(call.operation)
+            && (&builtin != call.pin || call.provider.is_some())
+        {
+            return Err(Error::Invalid("pinned native bench declaration"));
         }
         self.host.authorize(&self.run, call)
     }

@@ -381,16 +381,19 @@ impl Host for MonitorHost<'_> {
         self.trust
     }
 
-    fn clock(&self) -> Result<ClockEvidence> {
+    fn clock(&self) -> Result<afl_engine::reducer::execution::ClockSample> {
         let boot_ms = self.boot_ms.load(Ordering::SeqCst);
         let utc_delta = self.utc_offset_ms.load(Ordering::SeqCst);
-        Ok(ClockEvidence {
-            boot_id: self.boot_id.lock().unwrap().clone(),
-            boot_ms,
-            utc_upper_ms: self.pin.origin.utc_upper_ms + utc_delta,
-            utc_lower_ms: self
-                .utc_lower_override
-                .unwrap_or(self.pin.origin.utc_lower_ms + utc_delta),
+        Ok(afl_engine::reducer::execution::ClockSample {
+            observed_utc_ms: self.pin.origin.utc_upper_ms + utc_delta,
+            evidence: ClockEvidence {
+                boot_id: self.boot_id.lock().unwrap().clone(),
+                boot_ms,
+                utc_upper_ms: self.pin.origin.utc_upper_ms + utc_delta,
+                utc_lower_ms: self
+                    .utc_lower_override
+                    .unwrap_or(self.pin.origin.utc_lower_ms + utc_delta),
+            },
         })
     }
 
