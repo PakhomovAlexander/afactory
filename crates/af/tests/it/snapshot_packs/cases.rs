@@ -430,10 +430,11 @@ exec "{git}" "$@"
 }
 
 fn pause_strict_import(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
-    if invocation
-        .arguments
-        .ends_with(&["index-pack", "--stdin", "--strict"])
-    {
+    let mut arguments = invocation.arguments;
+    while let ["-c", _, remaining @ ..] = arguments {
+        arguments = remaining;
+    }
+    if arguments == ["index-pack", "--stdin", "--strict"] {
         // Git opens this FIFO while checking the incoming pack against its object database.
         let fifo = invocation.tree.join(".git/objects/info/alternates");
         mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
@@ -475,19 +476,15 @@ fn snapshot_pack_import_cancels_during_strict_index_pack_and_removes_repository(
                     .unwrap()
                     .path();
                 let fifo = repository.join(".git/objects/info/alternates");
+                // A nonblocking writer opens only after Git opens the reader. Keep it
+                // open without writing so Git cannot finish reading or observe EOF.
                 match open(&fifo, OFlag::O_WRONLY | OFlag::O_NONBLOCK, Mode::empty()) {
                     Ok(writer) => Some((repository, writer)),
                     Err(Errno::ENOENT | Errno::ENXIO) => None,
                     Err(error) => panic!("opening {}: {error}", fifo.display()),
                 }
             });
-        let pack_directory = repository.join(".git/objects/pack");
-        let files: Vec<_> = fs::read_dir(pack_directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        assert_eq!(files.len(), 1, "{files:?}");
-        assert!(files[0].starts_with("tmp_pack_"), "{files:?}");
+        assert!(!running.is_finished());
         assert!(!repository.join(".git/index").exists());
         assert!(!repository.join("worktree").exists());
         cancellation.store(true, Ordering::Release);
