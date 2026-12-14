@@ -294,6 +294,37 @@ fn node() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+fn stage_node(source: &Path, directory: &Path) -> PathBuf {
+    // The CI tool cache can expose a group-writable Node binary even through a canonical path.
+    // Pin a private fixture copy with explicit permissions instead of changing that installation.
+    let staged = directory.join("node");
+    fs::copy(source, &staged).unwrap();
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+    staged.canonicalize().unwrap()
+}
+
+#[test]
+fn signed_kimi_cli_stages_node_without_inheriting_tool_cache_permissions() {
+    let cache = tempfile::tempdir().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let source = cache.path().join("node");
+    let link = cache.path().join("path-node");
+    fs::write(&source, b"fixture runtime").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o775)).unwrap();
+    std::os::unix::fs::symlink(&source, &link).unwrap();
+
+    let staged = stage_node(&link, fixture.path());
+    assert_eq!(staged, fixture.path().canonicalize().unwrap().join("node"));
+    let metadata = fs::symlink_metadata(&staged).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::read(staged).unwrap(), fs::read(&source).unwrap());
+    assert_eq!(
+        fs::metadata(source).unwrap().permissions().mode() & 0o777,
+        0o775
+    );
+}
+
 fn confined_node(node: &Path) -> bool {
     let home = tempfile::tempdir().unwrap();
     let entry = home.path().join("probe.mjs");
@@ -343,6 +374,8 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
         eprintln!("Kimi CLI coverage unavailable: Node was not found");
         return;
     };
+    let runtime = tempfile::tempdir().unwrap();
+    let node = stage_node(&node, runtime.path());
     let confined = confined_node(&node);
     for mode in [
         "success",
@@ -454,6 +487,7 @@ fn signed_kimi_cli_applies_the_declared_patch_in_an_isolated_overlay() {
     };
     let f = Fixture::new();
     let dir = f.dir.path();
+    let node = stage_node(&node, dir);
     let repo = dir.join("original");
     let patches = dir.join("patches");
     fs::create_dir(&repo).unwrap();

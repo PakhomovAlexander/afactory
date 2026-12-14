@@ -136,9 +136,12 @@ through each turn. An unresolved attempt keeps at least its original
 reservation in the budget ledger.
 
 The root-controlled provider declaration uses `kimi_cli.binding` for the backend,
-selector, effort and pricing. Set the harness executable and digest to the Node
-runtime, and set `kimi_cli.entrypoint`, `entrypoint_digest` and `profile` to the
-installed CLI entrypoint, its digest and the canonical CLI profile directory.
+selector, effort and pricing. Set the harness executable and digest to the canonical
+absolute path and digest of the installed Node binary. The binary must be executable
+and root-owned. Its parent directories must also be root-owned, and the binary and
+directories must deny group and world writes. Set `kimi_cli.entrypoint`,
+`entrypoint_digest` and `profile` to the installed CLI entrypoint, its digest and the
+canonical CLI profile directory.
 For a provider shared by review and repair, the harness result schema admits
 both `ReviewReport` and `PatchCandidate`. The broker uses each read-only step's
 declared type to request and validate its reply. File-backed OAuth credentials

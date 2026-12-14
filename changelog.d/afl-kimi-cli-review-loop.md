@@ -12,6 +12,8 @@
   observed usage from rejected model turns and direct Kimi CLI replies in `afl/store@29`.
 - The signed Kimi patch fixture checks that valid content passes in isolation and that incomplete
   check evidence rejects the patch on macOS.
+- The signed Kimi review and patch fixtures pin a private Node copy with explicit executable
+  permissions so the CI tool cache's file modes do not affect harness admission.
 - The prior Linux acceptance reported successful focused catalog, direct adapter, and strict
   scenario runs. The implementation sandbox reported the following from `uname -a`.
 
