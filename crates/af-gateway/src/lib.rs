@@ -507,6 +507,20 @@ mod tests {
             tok1_bytes + tok2_bytes + one_record_bytes
         );
 
+        // Wait reconciliation is scoped to the token and the host's UTC deadline.
+        assert_eq!(store.wait_callback("tok_1", 999, 1024).unwrap(), None);
+        assert_eq!(store.wait_callback("tok_2", 1_000, 1024).unwrap(), None);
+        assert!(matches!(
+            store.wait_callback("tok_1", 1_000, 1),
+            Err(GatewayError::PayloadTooLarge { .. })
+        ));
+        for _ in 0..2 {
+            assert_eq!(
+                store.wait_callback("tok_1", 1_000, 1024).unwrap(),
+                Some(rec1.payload.to_vec())
+            );
+        }
+
         // 4. Second distinct delivery must be refused with CapacityExhausted("total").
         let h2 = compute_h_redelivery(
             IngressKind::Webhook,

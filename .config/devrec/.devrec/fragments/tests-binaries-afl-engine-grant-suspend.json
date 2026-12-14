@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-afl-engine-grant-suspend",
+  "name": "tests-binaries-afl-engine-grant-suspend",
+  "kind": "docs",
+  "title": "tests-binaries afl-engine::grant_suspend",
+  "body": "\"functional\"",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "afl-engine::grant_suspend"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

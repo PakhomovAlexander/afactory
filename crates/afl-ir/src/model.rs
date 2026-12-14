@@ -45,6 +45,7 @@ pub enum Type {
     Schema(String, BTreeMap<String, Type>),
     Union(Vec<Type>),
     Receipt,
+    Grant,
     Context,
     Group,
     Empty,
@@ -102,7 +103,7 @@ impl Type {
             Self::List(ty) | Self::Optional(ty) => ty.bindable(),
             Self::Record(fields) | Self::Schema(_, fields) => fields.values().all(Self::bindable),
             Self::Tuple(items) | Self::Union(items) => items.iter().all(Self::bindable),
-            Self::Group | Self::Receipt | Self::Context => false,
+            Self::Group | Self::Receipt | Self::Grant | Self::Context => false,
         }
     }
 
@@ -170,6 +171,8 @@ pub struct Value {
     #[serde(skip)]
     pub(crate) receipt: Option<String>,
     #[serde(skip)]
+    pub(crate) grant: Option<String>,
+    #[serde(skip)]
     pub(crate) traps: bool,
     #[serde(skip)]
     pub(crate) key_provenance: KeyProvenance,
@@ -187,6 +190,7 @@ impl Value {
             within: None,
             range: None,
             receipt: None,
+            grant: None,
             traps: false,
             key_provenance: KeyProvenance::None,
             escaped_entry_handle: false,
@@ -297,6 +301,8 @@ impl Bound {
 pub(crate) struct Scope {
     pub values: BTreeMap<String, Value>,
     pub memories: BTreeMap<String, crate::memory::MemoryBinding>,
+    pub grants: BTreeMap<String, crate::grant::GrantBinding>,
+    pub obligations: BTreeSet<String>,
     pub memory_accesses: Vec<crate::memory::MemoryAccess>,
     pub hook_accesses: Vec<Vec<crate::memory::MemoryAccess>>,
     pub deferred_outbox: bool,
@@ -333,6 +339,8 @@ impl Default for Scope {
         Self {
             values: BTreeMap::new(),
             memories: BTreeMap::new(),
+            grants: BTreeMap::new(),
+            obligations: BTreeSet::new(),
             memory_accesses: Vec::new(),
             hook_accesses: Vec::new(),
             deferred_outbox: false,
@@ -415,6 +423,7 @@ impl Opcode {
                 self.op.as_str(),
                 "call"
                     | "decide"
+                    | "grant"
                     | "parallel"
                     | "branch"
                     | "match"

@@ -68,15 +68,16 @@ fn installed_watch_terminal_reply_validates_value_and_preserves_usage() {
             invocation(&cancellation),
             Transport::Pipes,
             None,
+            None,
             fixture(mode),
         )
     };
-    let completed = invoke("watch_completed").unwrap();
+    let completed = invoke("watch_completed").unwrap().unwrap();
     assert!(matches!(
         completed.outcome,
         WatchOutcome::Completed { value } if value == "original value"
     ));
-    let failed = invoke("watch_failed").unwrap();
+    let failed = invoke("watch_failed").unwrap().unwrap();
     assert!(matches!(failed.outcome, WatchOutcome::ReadFailed {}));
     for usage in [completed.usage, failed.usage] {
         let usage = usage.unwrap();
@@ -212,13 +213,45 @@ fn agent_negotiates_then_consumes_exactly_one_host_read() {
                     request,
                     Transport::RpcFd(Vec::new()),
                     None,
+                    None,
                     fixture("allow")
                 )
                 .unwrap(),
-            json!("scoped")
+            Some(json!("scoped"))
         );
         server.join().unwrap();
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn suspend_initiation_uses_closed_private_socket_exchange() {
+    let connector = connector(python(), EffectClass::ReadOnly);
+    let cancellation = AtomicBool::new(false);
+    let identity = WaitIdentity {
+        host_wait_token: "wt1-fixture",
+        idempotency_key: "fixture-effect",
+        deadline_anchor_utc_hi_ms: 1234,
+    };
+    for (mode, wait, expected) in [
+        (
+            "suspend_complete",
+            Some(identity),
+            Ok(Some(json!("completed"))),
+        ),
+        ("suspend_pending", Some(identity), Ok(None)),
+        ("suspend_invalid", Some(identity), Err(Error::InvalidResult)),
+        ("suspend_sync", None, Err(Error::InvalidResult)),
+    ] {
+        let result = connector.invoke_inner(
+            invocation(&cancellation),
+            Transport::RpcFd(Vec::new()),
+            None,
+            wait,
+            fixture(mode),
+        );
+        assert_eq!(result, expected, "{mode}");
+    }
 }
 
 #[cfg(unix)]
@@ -257,6 +290,7 @@ fn unix_mount_checks_digest_and_transfers_read_only_descriptor() {
             invocation(&cancellation),
             Transport::RpcFd(vec![mount(source, bad_digest).unwrap()]),
             None,
+            None,
             fixture("descriptor"),
         ),
         Err(Error::MountUnavailable)
@@ -269,10 +303,11 @@ fn unix_mount_checks_digest_and_transfers_read_only_descriptor() {
                 invocation(&cancellation),
                 Transport::RpcFd(vec![mount(source, expected_digest).unwrap()]),
                 None,
+                None,
                 fixture("descriptor"),
             )
             .unwrap(),
-        json!(String::from_utf8(bytes).unwrap())
+        Some(json!(String::from_utf8(bytes).unwrap()))
     );
 }
 

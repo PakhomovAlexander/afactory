@@ -37,15 +37,7 @@ pub(crate) fn only(props: &Props<'_>, names: &[&str]) -> Result<()> {
     for (&key, expr) in props {
         if !names.contains(&key) {
             return Err(error(
-                if key == "placement"
-                    || (key == "execution_mode"
-                        && (string(expr).as_deref() == Some("suspend_wait")
-                            || matches!(&expr.kind, ExpressionKind::Name(name) if name.kind == "suspend_wait")))
-                {
-                    "E0901"
-                } else {
-                    "E0201"
-                },
+                if key == "placement" { "E0901" } else { "E0201" },
                 expr.span,
                 format!("unsupported property `{key}`"),
             ));
@@ -378,6 +370,12 @@ impl<'s> Compiler<'s> {
                             return Err(invalid());
                         }
                         Type::Receipt
+                    }
+                    ("Grant", [item]) => {
+                        if !matches!(item.kind, TypeArgument::String(_) | TypeArgument::Type(_)) {
+                            return Err(invalid());
+                        }
+                        Type::Grant
                     }
                     ("Int", [range]) => {
                         int_range(range)?;
@@ -792,6 +790,37 @@ impl<'s> Compiler<'s> {
                     }
                     step_count
                 }
+            };
+            // An iteration can register a drain hook even if it executes no
+            // calls of its own. Account for every enclosing loop's epochs.
+            let fires = if event == "on_drain" {
+                let registrations = self
+                    .opcodes
+                    .iter()
+                    .filter(|parent| {
+                        matches!(parent.op.as_str(), "for_each" | "for" | "revise")
+                            && op
+                                .path
+                                .strip_prefix(&parent.path)
+                                .is_some_and(|tail| tail.starts_with('/'))
+                            && (prefix.is_empty()
+                                || parent
+                                    .path
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|tail| tail.starts_with('/')))
+                    })
+                    .try_fold(1u64, |count, parent| {
+                        let epochs = parent.operands["upper_bound"]
+                            .as_u64()
+                            .expect("compiled loop bound");
+                        count.checked_mul(epochs)
+                    })
+                    .ok_or_else(|| {
+                        error("E0701", span, "drain hook registration bound overflows")
+                    })?;
+                fires.max(registrations)
+            } else {
+                fires
             };
             bound = bound.add(self.hook_bounds[&op.path].multiply(fires, span)?, span)?;
         }

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-structural-checkpoint:2",
+  "$id": "urn:af:schema:afl-structural-checkpoint:4",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9,7 +9,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/structural-checkpoint@2"
+      "const": "afl/structural-checkpoint@4"
     },
     "control": {
       "oneOf": [
@@ -188,6 +188,135 @@
               }
             }
           }
+        }
+      }
+    },
+    "obligations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "name",
+          "on_mode",
+          "frame",
+          "captured"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "on_mode": {
+            "enum": [
+              "always",
+              "cancel",
+              "escalate",
+              "error"
+            ]
+          },
+          "frame": {
+            "type": "string",
+            "pattern": "^fk1:.+"
+          },
+          "captured": {
+            "$ref": "#/$defs/captured_state"
+          }
+        }
+      }
+    },
+    "drain_hooks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "captured"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "captured": {
+            "$ref": "#/$defs/captured_state"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "captured_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "values",
+        "settled",
+        "obligation_frames",
+        "settled_obligations",
+        "path",
+        "epochs",
+        "hook_trigger"
+      ],
+      "properties": {
+        "values": {
+          "type": "object"
+        },
+        "settled": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "obligation_frames": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^fk1:.+"
+          }
+        },
+        "settled_obligations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^fk1:.+"
+          },
+          "uniqueItems": true
+        },
+        "path": {
+          "type": "string"
+        },
+        "epochs": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer",
+                "minimum": 0
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "hook_trigger": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^fk1:.+"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     }

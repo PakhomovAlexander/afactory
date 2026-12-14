@@ -1,0 +1,921 @@
+//! Stage 5B bounded grant issuance, obligation/hook dispatch helpers,
+//! and two-phase `suspend_wait` clock & deadline accounting.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use super::{
+    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, Reducer, Result, State, Step, array,
+    effects::bindable,
+    execution::{
+        Adapter, Call, Observation, SuspendInitiateOutcome, SuspendResumeOutcome, recorded_response,
+    },
+    string,
+};
+use crate::{
+    approval::{
+        self, Bindable, Consumer, DecisionSpec, Quorum,
+        encoding::{canonical, hash},
+    },
+    storage::{
+        DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey, GrantRecord,
+        InitiateSuspendWait, SuspendProbePhase, SuspendWaitIdentity, SuspendWaitKey,
+        SuspendWaitPhase, SuspendWaitRecord,
+    },
+};
+
+/// Conservative local clock slew error: `ceil(d * rho_local / (1 - rho_local))`
+/// where `rho_local = max_slew_ppm / 1_000_000`.
+pub(crate) fn err_local_ms(duration_ms: u64, max_slew_ppm: u32) -> Result<u64> {
+    if duration_ms == 0 || max_slew_ppm == 0 {
+        return Ok(0);
+    }
+    let ppm = u128::from(max_slew_ppm);
+    if ppm >= 1_000_000 {
+        return Err(Error::Deadline);
+    }
+    let denom = 1_000_000u128 - ppm;
+    let err = (u128::from(duration_ms) * ppm).div_ceil(denom);
+    u64::try_from(err).map_err(|_| Error::Deadline)
+}
+
+/// Deterministic `reconcile_active_bound = (retries + 1) * (reconcile_timeout + cancel_grace)`
+/// for reconcilable operations (`0` otherwise).
+pub(crate) fn reconcile_active_bound_ms(timing: &Value) -> u64 {
+    if let Some(bound) = timing["reconcile_active_bound_ms"].as_u64() {
+        return bound;
+    }
+    let reconcile_timeout_ms = timing["reconcile_timeout_ms"].as_u64().unwrap_or(0);
+    if reconcile_timeout_ms == 0 {
+        return 0;
+    }
+    let retries = timing["retries"].as_u64().unwrap_or(0);
+    let cancel_grace_ms = timing["cancel_grace_ms"].as_u64().unwrap_or(0);
+    retries
+        .saturating_add(1)
+        .saturating_mul(reconcile_timeout_ms.saturating_add(cancel_grace_ms))
+}
+
+fn suspend_wait_identity<'a>(
+    step: Step<'_>,
+    effect: &'a EffectRequest,
+) -> Result<SuspendWaitIdentity<'a>> {
+    let timing = &step.operands["timing"];
+    let reconcile_timeout_ms = timing["reconcile_timeout_ms"].as_u64().unwrap_or(0);
+    let host_wait_token = format!(
+        "wt1-{}",
+        hash(&canonical(&json!([
+            "afl/wait-token@1",
+            &effect.run_id,
+            effect.frame.as_str(),
+            &effect.key.effect_id,
+        ]))?)
+        .trim_start_matches("sha256:")
+    );
+    Ok(SuspendWaitIdentity {
+        run_id: &effect.run_id,
+        frame: &effect.frame,
+        op_id: &effect.consumer.op_id,
+        host_wait_token,
+        reconcile_active_bound_ms: reconcile_active_bound_ms(timing),
+        reconcile_timeout_ms,
+        reconcile_cancel_grace_ms: if reconcile_timeout_ms > 0 {
+            timing["cancel_grace_ms"].as_u64().unwrap_or(0)
+        } else {
+            0
+        },
+    })
+}
+
+/// Deterministic `initiate_active_bound = timeout * (1 + retries) + retries * retry_backoff + retries * (reconcile_timeout + cancel_grace)`.
+pub(crate) fn initiate_active_bound_ms(timing: &Value) -> u64 {
+    if let Some(bound) = timing["initiate_active_bound_ms"].as_u64() {
+        return bound;
+    }
+    let timeout_ms = timing["timeout_ms"].as_u64().unwrap_or(0);
+    let retries = timing["retries"].as_u64().unwrap_or(0);
+    let retry_backoff_ms = timing["retry_backoff_ms"].as_u64().unwrap_or(0);
+    let reconcile_timeout_ms = timing["reconcile_timeout_ms"].as_u64().unwrap_or(0);
+    let cancel_grace_ms = timing["cancel_grace_ms"].as_u64().unwrap_or(0);
+    let reconcile_per_attempt = if reconcile_timeout_ms > 0 {
+        reconcile_timeout_ms.saturating_add(cancel_grace_ms)
+    } else {
+        0
+    };
+    timeout_ms
+        .saturating_mul(retries.saturating_add(1))
+        .saturating_add(retries.saturating_mul(retry_backoff_ms))
+        .saturating_add(retries.saturating_mul(reconcile_per_attempt))
+}
+
+impl Reducer {
+    pub(super) fn grant_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let args = step.operands;
+        let grant_name = string(&args["name"])?;
+        let scope_val = self.values(&args["scope"], state)?;
+        let scope_obj = scope_val
+            .as_object()
+            .filter(|map| !map.is_empty())
+            .ok_or(Error::Invalid("grant scope"))?;
+        let targets: Vec<String> = array(&args["targets"])?
+            .iter()
+            .map(|v| Ok(string(v)?.to_owned()))
+            .collect::<Result<_>>()?;
+        if targets.is_empty() {
+            return Err(Error::Invalid("grant targets"));
+        }
+        let max_sends = self.eval(&args["max_sends"]["expression"], state)?;
+        let max_sends = max_sends
+            .as_u64()
+            .filter(|n| {
+                *n >= 1
+                    && args["max_sends_upper_bound"]
+                        .as_u64()
+                        .is_some_and(|upper| *n <= upper)
+            })
+            .ok_or(Error::Invalid("grant max_sends"))?;
+        let expires_ms = args["expires_ms"]
+            .as_i64()
+            .filter(|ms| *ms > 0)
+            .ok_or(Error::Invalid("grant expires_ms"))?;
+
+        let authority = &args["authority"];
+        let authority_kind = string(&authority["kind"])?;
+        let frame = state.frame(step.path)?;
+        let Some(Journal {
+            execution: Some(exec),
+            ..
+        }) = journal.as_ref()
+        else {
+            return Err(Error::Invalid(
+                "grant requires verified execution authority",
+            ));
+        };
+        let trust = exec.host.trust();
+        for target in &targets {
+            if !trust.allows_workflow_operation(&exec.run.workflow, &exec.run.repository, target)? {
+                return Err(Error::Invalid("grant target outside signed workflow scope"));
+            }
+            trust.check_execution_operation(target)?;
+        }
+        let delegation = trust.grant_delegation(&exec.run.workflow, grant_name);
+        if matches!(authority_kind, "owner_group" | "all_of") {
+            let group = string(&authority["group"])?;
+            if trust
+                .groups()
+                .get(group)
+                .is_none_or(|members| members.is_empty())
+            {
+                return Err(Error::Reference(group.into()));
+            }
+            if let Some(delegation) = delegation {
+                if delegation.authority_group != group
+                    || max_sends > delegation.max_sends
+                    || targets
+                        .iter()
+                        .any(|target| !delegation.allowed_ops.contains(target))
+                    || delegation.scope_keys.len() != scope_obj.len()
+                    || delegation
+                        .scope_keys
+                        .iter()
+                        .any(|key| !scope_obj.contains_key(key))
+                {
+                    return Err(Error::Invalid("grant violates signed trust delegation"));
+                }
+            } else if authority_kind == "owner_group" {
+                return Err(Error::Invalid("grant requires a signed trust delegation"));
+            }
+        }
+        let consumer = if matches!(authority_kind, "all_of" | "receipt") {
+            let typed_scope = scope_obj
+                .iter()
+                .map(|(name, value)| {
+                    Ok((name.clone(), bindable(&args["scope"][name]["ty"], value)?))
+                })
+                .collect::<Result<_>>()?;
+            Some(Consumer {
+                frame: frame.clone(),
+                op_id: afl_ir::ISSUE_GRANT_OP.into(),
+                args: BTreeMap::from([
+                    (
+                        "targets".into(),
+                        Bindable::List(targets.iter().cloned().map(Bindable::Text).collect()),
+                    ),
+                    ("scope".into(), Bindable::Record(typed_scope)),
+                    (
+                        "max_sends".into(),
+                        Bindable::Int(
+                            i64::try_from(max_sends)
+                                .map_err(|_| Error::Invalid("grant max_sends"))?,
+                        ),
+                    ),
+                    ("expires".into(), Bindable::Duration(expires_ms)),
+                ]),
+                git: None,
+                memory_snapshots: Vec::new(),
+            })
+        } else {
+            None
+        };
+        let (key, bound_choice) = match authority_kind {
+            "owner_group" => (None, None),
+            "all_of" => {
+                let policy = trust.workflow(&exec.run.workflow, &exec.run.repository)?;
+                let mut all_of_groups = policy.all_of_groups.clone();
+                all_of_groups.insert(string(&authority["group"])?.into());
+                let spec = DecisionSpec {
+                    run_id: exec.run.run_id.clone(),
+                    frame: frame.clone(),
+                    step_id: grant_name.into(),
+                    expires_at_ms: 0,
+                    choices: ["approve".into(), "deny".into()].into(),
+                    authorized_choices: ["approve".into()].into(),
+                    quorum: Quorum {
+                        group: policy.quorum_group.clone(),
+                        k: policy.minimum_quorum,
+                    },
+                    require_groups: policy.required_groups.clone(),
+                    all_of_groups,
+                    exclude_principals: Default::default(),
+                    prompt_digest: hash(&canonical(&json!(["issue_grant", grant_name]))?),
+                    consumer: consumer.clone().expect("all_of grant consumer"),
+                };
+                let Some(prepared) =
+                    self.request_decision(ops, &spec, expires_ms, journal, |_, _, _| None)?
+                else {
+                    return Ok(super::decision::unsatisfiable());
+                };
+                (Some(prepared.key()?), None)
+            }
+            "receipt" => {
+                let expression = &authority["receipt"];
+                let path = string(&expression["ref"])?;
+                let value = self.eval(expression, state)?;
+                (
+                    Some(DecisionKey {
+                        run_id: exec.run.run_id.clone(),
+                        frame: state.frame(path)?,
+                        step_id: path
+                            .rsplit('/')
+                            .next()
+                            .ok_or(Error::Invalid("grant decision step"))?
+                            .into(),
+                        nonce: string(&value["$nonce"])?.into(),
+                    }),
+                    Some(string(&value["choice"])?.to_owned()),
+                )
+            }
+            _ => return Err(Error::Invalid("grant authority kind")),
+        };
+        let Some(Journal {
+            store,
+            execution: Some(exec),
+            ..
+        }) = journal.as_mut()
+        else {
+            return Err(Error::Invalid("grant execution journal"));
+        };
+        exec.with_admission(store, |store, admission, _| {
+            let endorsement = if let Some((key, consumer)) = key.as_ref().zip(consumer.as_ref()) {
+                if store
+                    .current_decision_key(&key.run_id, &key.frame, &key.step_id)?
+                    .as_ref()
+                    != Some(key)
+                {
+                    return Err(Error::Invalid("grant receipt is not the current decision"));
+                }
+                let (prepared, status) = approval::inspect(store, key)?;
+                prepared.check_consumer(consumer, &exec.run, admission.trust)?;
+                match status {
+                    crate::storage::DecisionStatus::Denied => {
+                        return Ok(Control::Cancelled(approval::DECLINED.into()));
+                    }
+                    crate::storage::DecisionStatus::Pending => {}
+                    _ => return Err(Error::Invalid("grant decision already settled")),
+                }
+                let Some(response) = (match recorded_response(store, key)? {
+                    Some(response) => Some(response),
+                    None => exec.host.decision(&prepared)?,
+                }) else {
+                    return Err(Error::Waiting(key.clone()));
+                };
+                if bound_choice
+                    .as_ref()
+                    .is_some_and(|choice| *choice != response.choice)
+                {
+                    return Err(Error::Invalid("grant decision choice changed"));
+                }
+                if !prepared.verify(&response.choice, &response.receipt, &exec.run, admission)? {
+                    store.deny_decision(key, admission.now_ms, &canonical(&response.receipt)?)?;
+                    return Ok(Control::Cancelled(approval::DECLINED.into()));
+                }
+                let receipt = prepared.verified_receipt(&response.receipt, &exec.run)?;
+                let effect_id = hash(&canonical(&json!([
+                    afl_ir::ISSUE_GRANT_OP,
+                    &exec.run.run_id,
+                    frame.as_str()
+                ]))?);
+                let effect = EffectRequest {
+                    key: EffectKey {
+                        authority_instance_id: "afl-core".into(),
+                        effect_id: effect_id.clone(),
+                    },
+                    run_id: exec.run.run_id.clone(),
+                    frame: frame.clone(),
+                    idempotency_key: effect_id,
+                    consumer: receipt.consumer.clone(),
+                };
+                Some((receipt, effect))
+            } else {
+                None
+            };
+            let expires_at_ms = admission
+                .now_ms
+                .checked_add(expires_ms)
+                .ok_or(Error::Invalid("grant expiry overflow"))?;
+            let record = GrantRecord {
+                run_id: exec.run.run_id.clone(),
+                frame: frame.clone(),
+                grant_name: grant_name.to_owned(),
+                authority_json: canonical(authority)?,
+                scope_jcs: canonical(&scope_val)?,
+                targets_json: canonical(&json!(targets))?,
+                max_sends,
+                expires_at_ms,
+            };
+            let checkpoint = Checkpoint {
+                schema: CHECKPOINT_SCHEMA.into(),
+                control: Control::Bind(json!({
+                    "$grant_frame": frame.as_str(),
+                    "name": grant_name,
+                    "scope": scope_val,
+                    "targets": targets,
+                    "max_sends": max_sends,
+                    "expires_at_ms": expires_at_ms,
+                })),
+                deferred_writes: None,
+                obligations: Vec::new(),
+                drain_hooks: Vec::new(),
+            };
+            store.issue_grant(
+                &record,
+                &serde_json::to_vec(&checkpoint)?,
+                endorsement
+                    .as_ref()
+                    .map(|(receipt, effect)| (receipt, effect, admission.now_ms)),
+            )?;
+            Ok(checkpoint.control)
+        })
+    }
+
+    pub(super) fn enforce_grant_for_call(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        nested: &State,
+        arguments: &Value,
+        effect: &EffectRequest,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Option<Control>> {
+        let call_frame = &effect.frame;
+        let operation = &effect.consumer.op_id;
+        let grant_expr = &step.operands["grant"];
+        if grant_expr.is_null() {
+            return Ok(None);
+        }
+        let grant_val = self.eval(grant_expr, nested)?;
+        let grant_frame = FrameKey::new(string(&grant_val["$grant_frame"])?)?;
+        let grant_name = string(&grant_val["name"])?.to_owned();
+
+        let (run_id, now_ms) = {
+            let entry = journal
+                .as_ref()
+                .ok_or(Error::Invalid("grant execution journal"))?;
+            let now_ms = if let Some(exec) = &entry.execution {
+                exec.clock(entry.store)?.0.utc_upper_ms
+            } else if let Some(admission) = entry.admission {
+                admission.now_ms
+            } else {
+                0
+            };
+            (entry.run_id.to_owned(), now_ms)
+        };
+
+        let record = journal
+            .as_ref()
+            .ok_or(Error::Invalid("grant execution journal"))?
+            .store
+            .grant(&run_id, &grant_frame)?
+            .ok_or(Error::Invalid("missing persisted grant record"))?;
+
+        let targets: Vec<String> = serde_json::from_slice(&record.targets_json)?;
+        if !targets.iter().any(|t| t == operation) {
+            return Err(Error::Invalid("operation not authorized by grant"));
+        }
+
+        let scope: Value = serde_json::from_slice(&record.scope_jcs)?;
+        let scope_obj = scope.as_object().ok_or(Error::Invalid("grant scope"))?;
+        let args_obj = arguments
+            .as_object()
+            .ok_or(Error::Invalid("call arguments"))?;
+        for (key, expected) in scope_obj {
+            if args_obj.get(key) != Some(expected) {
+                return Err(Error::Invalid("call argument violates grant scope"));
+            }
+        }
+
+        let identity = (step.operands["timing"]["execution_mode"] == "suspend_wait")
+            .then(|| suspend_wait_identity(step, effect))
+            .transpose()?;
+        let charge = journal
+            .as_mut()
+            .ok_or(Error::Invalid("grant execution journal"))?
+            .store
+            .charge_grant_for_call(effect, &grant_frame, now_ms, identity.as_ref());
+        match charge {
+            Ok(_) => Ok(None),
+            Err(crate::storage::Error::GrantExhausted) => {
+                self.fire_hooks(ops, "on_exhaust", &grant_name, call_frame, nested, journal)?;
+                Ok(Some(Control::Escalated("grant_exhausted".into())))
+            }
+            Err(crate::storage::Error::GrantExpired) => Ok(Some(
+                self.expire_grant_call(ops, step, nested, call_frame, journal)?,
+            )),
+            Err(err) => Err(Error::Store(err)),
+        }
+    }
+
+    pub(super) fn expire_grant_call(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        frame: &FrameKey,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let grant = self.eval(&step.operands["grant"], state)?;
+        self.fire_hooks(
+            ops,
+            "on_timeout",
+            string(&grant["name"])?,
+            frame,
+            state,
+            journal,
+        )?;
+        Ok(Control::Escalated("grant_expired".into()))
+    }
+
+    /// Fire registered hooks for `event` (`on_exhaust`, `on_drain`, `on_timeout`)
+    /// strictly non-reentrantly at `depth == 0` (`state.hook_trigger.is_none()`).
+    pub(super) fn fire_hooks(
+        &self,
+        ops: &[Step<'_>],
+        event: &str,
+        target_id: &str,
+        trigger_frame: &FrameKey,
+        caller_state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        if caller_state.hook_trigger.is_some() {
+            return Ok(());
+        }
+        let Some(entry) = journal.as_ref() else {
+            return Ok(());
+        };
+        let hooks: Vec<_> = if event == "on_drain" {
+            entry
+                .drain_hooks
+                .iter()
+                .map(|hook| (hook.path.clone(), hook.captured.clone()))
+                .collect()
+        } else {
+            entry
+                .event_hooks
+                .iter()
+                .filter(|(_, kind, _)| kind == event)
+                .map(|(path, _, state)| (path.clone(), state.clone()))
+                .collect()
+        };
+        for (path, mut captured) in hooks {
+            let hook = ops
+                .iter()
+                .find(|op| op.path == path && op.opcode == "hook" && op.operands["event"] == event)
+                .ok_or(Error::Invalid("registered hook"))?;
+            let args = hook.operands;
+            if args["target"]
+                .as_str()
+                .is_some_and(|target| target != target_id)
+            {
+                continue;
+            }
+            if !args["filter"].is_null() && self.eval(&args["filter"], &captured)? != true {
+                continue;
+            }
+            captured.hook_trigger = Some(trigger_frame.clone());
+            if !matches!(
+                self.block(ops, &path, &mut captured, journal)?,
+                Control::Next
+            ) {
+                return Err(Error::Invalid("event hook exit"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Two-phase `Initiating(deadline_anchor) -> Suspended(min(deadline_anchor, suspended_at + suspend_timeout))`
+    /// execution for `execution_mode = "suspend_wait"` calls with `reconcile_active_bound` Phase-2 accounting.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_suspend_wait(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        call: &mut Call<'_>,
+        effect: &EffectRequest,
+        approval: Option<&DecisionKey>,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let host = journal
+            .as_ref()
+            .and_then(|entry| entry.execution.as_ref())
+            .ok_or(Error::Invalid("suspend_wait execution"))?
+            .host;
+        let (adapter, declaration) = host.adapter(call)?;
+        if declaration != call.pin {
+            return Err(Error::Invalid(
+                "live adapter differs from pinned declaration",
+            ));
+        }
+        let timing = &step.operands["timing"];
+        let suspend_timeout_ms = timing["suspend_timeout_ms"]
+            .as_u64()
+            .filter(|ms| *ms > 0)
+            .ok_or(Error::Invalid("suspend_timeout_ms"))?;
+        let identity = suspend_wait_identity(step, effect)?;
+        let initiate_active_ms = initiate_active_bound_ms(timing);
+        let total_d_ms = initiate_active_ms
+            .checked_add(suspend_timeout_ms)
+            .ok_or(Error::Deadline)?;
+
+        let (clock, max_slew_ppm) = {
+            let entry = journal
+                .as_ref()
+                .ok_or(Error::Invalid("suspend_wait journal"))?;
+            let exec = entry
+                .execution
+                .as_ref()
+                .ok_or(Error::Invalid("suspend_wait execution"))?;
+            (exec.clock(entry.store)?.0, exec.pin.max_slew_ppm)
+        };
+
+        let d_err_ms = err_local_ms(total_d_ms, max_slew_ppm)?;
+        let deadline_anchor_boot_ms = clock
+            .boot_ms
+            .checked_add(total_d_ms)
+            .ok_or(Error::Deadline)?;
+        let anchor_utc_delta =
+            i64::try_from(total_d_ms.checked_add(d_err_ms).ok_or(Error::Deadline)?)
+                .map_err(|_| Error::Deadline)?;
+        let deadline_anchor_utc_hi_ms = clock
+            .utc_upper_ms
+            .checked_add(anchor_utc_delta)
+            .ok_or(Error::Deadline)?;
+
+        // Phase 1: Persist Initiating BEFORE RPC dispatch. On crash recovery,
+        // returns the existing durable row with original anchors and token.
+        let mut record = journal
+            .as_mut()
+            .ok_or(Error::Invalid("suspend_wait journal"))?
+            .store
+            .initiate_suspend_wait(&InitiateSuspendWait {
+                key: &effect.key,
+                run_id: identity.run_id,
+                frame: identity.frame,
+                op_id: identity.op_id,
+                host_wait_token: &identity.host_wait_token,
+                boot_id: &clock.boot_id,
+                deadline_anchor_boot_ms,
+                deadline_anchor_utc_hi_ms,
+                reconcile_active_bound_ms: identity.reconcile_active_bound_ms,
+                reconcile_timeout_ms: identity.reconcile_timeout_ms,
+                reconcile_cancel_grace_ms: identity.reconcile_cancel_grace_ms,
+            })?;
+
+        if record.phase == SuspendWaitPhase::Completed {
+            let bytes = record
+                .result
+                .as_deref()
+                .ok_or(Error::Invalid("completed suspend_wait result"))?;
+            let value: Value = serde_json::from_slice(bytes)?;
+            let store = &mut journal
+                .as_mut()
+                .ok_or(Error::Invalid("suspend_wait journal"))?
+                .store;
+            if !matches!(
+                store.effect(&effect.key)?,
+                Some((_, EffectState::Completed(_)))
+            ) {
+                store.complete_operation(effect, bytes.to_vec(), None)?;
+            }
+            return super::effects::result(step, value);
+        }
+
+        if record.phase == SuspendWaitPhase::TimedOut {
+            return self.suspend_wait_timeout(ops, step, state, call, &record, journal);
+        }
+
+        if record.phase == SuspendWaitPhase::Initiating
+            && record.timeout_reconciliation.attempts == 0
+            && !record.remaining(&clock).is_zero()
+        {
+            adapter.prepare_suspend_wait(call, &record)?;
+            if let SuspendResumeOutcome::Completed(value) =
+                adapter.poll_suspend_wait(call, effect, &record)?
+            {
+                return self.complete_suspend_wait_value(step, effect, value, journal);
+            }
+
+            let entry = journal
+                .as_mut()
+                .ok_or(Error::Invalid("suspend_wait journal"))?;
+            let exec = entry
+                .execution
+                .as_ref()
+                .ok_or(Error::Invalid("suspend_wait execution"))?;
+            let initiate_timeout = call.timeout;
+            let launch = exec.with_admission(entry.store, |store, _, remaining| {
+                exec.authorize(call)?;
+                let (launch_clock, launch_remaining) = exec.clock(store)?;
+                call.timeout = initiate_timeout
+                    .min(remaining)
+                    .min(launch_remaining)
+                    .min(record.remaining(&launch_clock));
+                if store.launch_recorded(&effect.key)? {
+                    return Ok((Ok(false), launch_clock.utc_upper_ms));
+                }
+                if call.timeout.is_zero() {
+                    return Err(Error::Deadline);
+                }
+                if let Some(key) = approval {
+                    let (prepared, _) = crate::approval::inspect(store, key)?;
+                    prepared.remaining_ms(launch_clock.utc_upper_ms)?;
+                }
+                let grant_time =
+                    (!step.operands["grant"].is_null()).then_some(launch_clock.utc_upper_ms);
+                Ok((
+                    store.claim_operation_launch(&effect.key, grant_time),
+                    launch_clock.utc_upper_ms,
+                ))
+            })?;
+            let launch = match launch {
+                (Err(crate::storage::Error::GrantExpired), now_ms) => {
+                    let grant = self.eval(&step.operands["grant"], state)?;
+                    let grant_frame = FrameKey::new(string(&grant["$grant_frame"])?)?;
+                    entry.store.timeout_expired_grant_wait(
+                        effect,
+                        &identity,
+                        &grant_frame,
+                        now_ms,
+                    )?;
+                    return self.expire_grant_call(ops, step, state, call.frame, journal);
+                }
+                (other, _) => other?,
+            };
+            if launch {
+                match adapter.initiate_suspend_wait(call, effect, &record) {
+                    Ok(SuspendInitiateOutcome::Completed(value)) => {
+                        return self.complete_suspend_wait_value(step, effect, value, journal);
+                    }
+                    Ok(SuspendInitiateOutcome::Suspended) => {}
+                    Err(source) => {
+                        entry.store.note_unknown(&effect.key)?;
+                        return Err(Error::UncertainDispatch {
+                            frame: call.frame.as_str().into(),
+                            source: Box::new(source),
+                        });
+                    }
+                }
+            } else if identity.reconcile_timeout_ms > 0 {
+                // A claimed send can have escaped before a crash. Reconcile it and
+                // retain its original wait identity even when the outcome is unknown.
+                if let Some(Observation::Completed(value)) = reconcile_suspend_wait(
+                    entry.store,
+                    exec,
+                    call,
+                    effect,
+                    adapter,
+                    &record,
+                    SuspendProbePhase::Initiating,
+                )? {
+                    return self.complete_suspend_wait_value(step, effect, value, journal);
+                }
+            }
+            call.timeout = initiate_timeout;
+            let (suspended_clock, _) = exec.clock(entry.store)?;
+            let err_susp_ms = err_local_ms(suspend_timeout_ms, max_slew_ppm)?;
+            record = entry.store.mark_suspend_wait_suspended(
+                &effect.key,
+                &suspended_clock,
+                suspend_timeout_ms,
+                err_susp_ms,
+            )?;
+        }
+
+        // Callback reads are replayable and do not launch a connector process.
+        if let SuspendResumeOutcome::Completed(value) =
+            adapter.poll_suspend_wait(call, effect, &record)?
+        {
+            return self.complete_suspend_wait_value(step, effect, value, journal);
+        }
+
+        let entry = journal
+            .as_ref()
+            .ok_or(Error::Invalid("suspend_wait journal"))?;
+        let exec = entry
+            .execution
+            .as_ref()
+            .ok_or(Error::Invalid("suspend_wait execution"))?;
+        let (now, _) = exec.clock(entry.store)?;
+        let suspend_deadline_boot_ms = record
+            .suspend_deadline_boot_ms
+            .unwrap_or(record.deadline_anchor_boot_ms);
+        let suspend_deadline_utc_hi_ms = record
+            .suspend_deadline_utc_hi_ms
+            .unwrap_or(record.deadline_anchor_utc_hi_ms);
+        if record.timeout_reconciliation.attempts == 0 && !record.remaining(&now).is_zero() {
+            return Err(Error::Suspended(Box::new(SuspendWaitKey {
+                authority_instance_id: effect.key.authority_instance_id.clone(),
+                effect_id: effect.key.effect_id.clone(),
+                run_id: identity.run_id.to_owned(),
+                frame: call.frame.clone(),
+                host_wait_token: record.host_wait_token,
+                suspend_deadline_boot_ms,
+                suspend_deadline_utc_hi_ms,
+            })));
+        }
+
+        // The final probe is independent of the elapsed suspended span.
+        let entry = journal
+            .as_mut()
+            .ok_or(Error::Invalid("suspend_wait journal"))?;
+        if record.reconcile_active_bound_ms > 0 && entry.store.launch_recorded(&effect.key)? {
+            let exec = entry
+                .execution
+                .as_ref()
+                .ok_or(Error::Invalid("suspend_wait execution"))?;
+            if let Some(Observation::Completed(value)) = reconcile_suspend_wait(
+                entry.store,
+                exec,
+                call,
+                effect,
+                adapter,
+                &record,
+                SuspendProbePhase::Timeout,
+            )? {
+                return self.complete_suspend_wait_value(step, effect, value, journal);
+            }
+        }
+        entry.store.timeout_suspend_wait(&effect.key)?;
+        self.suspend_wait_timeout(ops, step, state, call, &record, journal)
+    }
+
+    fn suspend_wait_timeout(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        call: &Call<'_>,
+        record: &SuspendWaitRecord,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let step_name = step.path.rsplit('/').next().unwrap_or(step.path);
+        self.fire_hooks(ops, "on_timeout", step_name, call.frame, state, journal)?;
+        if record.reconcile_active_bound_ms > 0 {
+            return Err(Error::UnknownOutcome(call.frame.as_str().into()));
+        }
+        Ok(Control::Escalated("suspend_wait_timeout".into()))
+    }
+
+    fn complete_suspend_wait_value(
+        &self,
+        step: Step<'_>,
+        effect: &EffectRequest,
+        value: Value,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let bytes = canonical(&value)?;
+        let transition = super::effects::result(step, value)?;
+        let store = &mut journal
+            .as_mut()
+            .ok_or(Error::Invalid("suspend_wait journal"))?
+            .store;
+        store.complete_suspend_wait(&effect.key, bytes.clone())?;
+        store.complete_operation(effect, bytes, None)?;
+        Ok(transition)
+    }
+}
+
+fn reconcile_suspend_wait(
+    store: &mut crate::storage::Store,
+    exec: &super::execution::Execution<'_>,
+    call: &mut Call<'_>,
+    effect: &EffectRequest,
+    adapter: &dyn Adapter,
+    wait: &SuspendWaitRecord,
+    phase: SuspendProbePhase,
+) -> Result<Option<Observation>> {
+    exec.with_admission(store, |store, _, remaining| {
+        exec.authorize(call)?;
+        let (clock, current_remaining) = exec.clock(store)?;
+        let remaining = remaining.min(current_remaining);
+        let remaining = match phase {
+            SuspendProbePhase::Initiating => remaining.min(call.timeout),
+            SuspendProbePhase::Timeout => remaining,
+        };
+        let Some(timeout) = store.reserve_suspend_probe(effect, phase, &clock, remaining)? else {
+            return Ok(None);
+        };
+        // Store contention can consume time after admission. The committed
+        // reservation is still spent if the refreshed deadline prevents entry.
+        let (clock, remaining) = exec.clock(store)?;
+        let remaining = match phase {
+            SuspendProbePhase::Initiating => remaining.min(wait.remaining(&clock)),
+            SuspendProbePhase::Timeout => remaining,
+        };
+        let timeout = timeout.min(remaining.saturating_sub(std::time::Duration::from_millis(
+            wait.reconcile_cancel_grace_ms,
+        )));
+        if call.cancellation.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
+        if timeout.is_zero() {
+            return Ok(None);
+        }
+        let previous_timeout = std::mem::replace(&mut call.timeout, timeout);
+        let observation = adapter.reconcile(call, effect);
+        call.timeout = previous_timeout;
+        observation
+            .map(Some)
+            .map_err(|source| Error::UncertainDispatch {
+                frame: call.frame.as_str().into(),
+                source: Box::new(source),
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{reducer::execution::ClockEvidence, storage::EffectKey};
+    use std::time::Duration;
+
+    #[test]
+    fn suspend_wait_uses_persisted_clamped_deadline_on_either_clock() {
+        let mut wait = SuspendWaitRecord {
+            key: EffectKey {
+                authority_instance_id: "authority".into(),
+                effect_id: "effect".into(),
+            },
+            run_id: "run".into(),
+            frame: FrameKey::new("fk1:wait").unwrap(),
+            op_id: "fixture".into(),
+            host_wait_token: "wt1-fixture".into(),
+            phase: SuspendWaitPhase::Initiating,
+            boot_id: "original".into(),
+            deadline_anchor_boot_ms: 5_000,
+            deadline_anchor_utc_hi_ms: 15_000,
+            suspend_deadline_boot_ms: None,
+            suspend_deadline_utc_hi_ms: None,
+            reconcile_active_bound_ms: 0,
+            reconcile_timeout_ms: 0,
+            reconcile_cancel_grace_ms: 0,
+            initiate_reconciliation: Default::default(),
+            timeout_reconciliation: Default::default(),
+            result: None,
+        };
+        let mut clock = ClockEvidence {
+            boot_id: "original".into(),
+            boot_ms: 1_000,
+            utc_upper_ms: 11_000,
+            utc_lower_ms: 11_000,
+        };
+
+        assert_eq!(wait.remaining(&clock), Duration::from_secs(4));
+        wait.phase = SuspendWaitPhase::Suspended;
+        wait.suspend_deadline_boot_ms = Some(3_000);
+        wait.suspend_deadline_utc_hi_ms = Some(14_000);
+        assert_eq!(wait.remaining(&clock), Duration::from_secs(2));
+
+        clock.boot_id = "different".into();
+        assert_eq!(wait.remaining(&clock), Duration::from_secs(3));
+        clock.utc_upper_ms = 14_000;
+        assert_eq!(wait.remaining(&clock), Duration::ZERO);
+    }
+}

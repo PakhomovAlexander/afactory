@@ -220,7 +220,7 @@ fn deferrals_and_unknown_operations_fail_closed() {
     );
     reject(
         &tagged().replace("timeout: 2m", "timeout: 2m, execution_mode: suspend_wait"),
-        "E0901",
+        "E0702",
     );
     reject(&tagged().replace("git.tag@1", "git.unknown@1"), "E0201");
     reject(
@@ -231,6 +231,14 @@ fn deferrals_and_unknown_operations_fail_closed() {
         &QUICKSTART.replace("report.blockers", "report.nonexistent"),
         "E0201",
     );
+}
+
+#[test]
+fn calendar_import_deferral_is_exact_and_requires_valid_syntax() {
+    let source = "afl 1\nimport \"@af/calendar@1\" as cal\nworkflow calendar_flow {}";
+    reject(source, "E0901");
+    reject(&source.replace("@af/calendar@1", "@af/calendar@2"), "E0102");
+    reject(source.strip_suffix('}').unwrap(), "E0101");
 }
 
 #[test]
@@ -2620,4 +2628,196 @@ workflow watch_settled {
         serde_json::json!({"settled": "ticket"})
     );
     assert_eq!(by_member.operands["until_uses_event"], false);
+}
+
+#[test]
+fn stage5b_grant_verification_and_lowering() {
+    let valid = r#"afl 1
+import "@af/git@1" as git
+
+workflow grant_ok {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    sha: git.Sha
+  }
+  limits {
+    max_active_wall: 10m
+    max_wall: 1h
+    max_cost_usd: 1
+  }
+  step fetched = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: 1, timeout: 1m)
+  step tag_grant = grant(policy.owners) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 30m
+  }
+  step tagged = call git.tag@1(
+    repo: in.repo
+    sha: fetched.base_sha
+    grant: tag_grant
+    timeout: 2m
+  )
+  outputs { commit: tagged.commit_sha }
+}
+"#;
+    let compiled = verify(valid);
+    let grant_op = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "grant")
+        .expect("grant opcode");
+    assert_eq!(grant_op.operands["name"], "tag_grant");
+    assert_eq!(grant_op.operands["max_sends_upper_bound"], 2);
+    assert_eq!(grant_op.operands["expires_ms"], 1_800_000);
+    let call_op = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "tagged")
+        .expect("tagged call");
+    assert_eq!(call_op.operands["grant_path"], "tag_grant");
+
+    // Untrusted scope value must fail closed with E0401.
+    reject(
+        &valid.replace("scope: { repo: in.repo }", "scope: { repo: in.sha }"),
+        "E0401",
+    );
+    // Empty scope must fail closed with E0401.
+    reject(
+        &valid.replace("scope: { repo: in.repo }", "scope: {}"),
+        "E0401",
+    );
+    // Target op mismatch must fail closed with E0401.
+    reject(
+        &valid.replace("targets: [git.tag@1]", "targets: [git.release_worktree@1]"),
+        "E0401",
+    );
+    // max_sends == 0 must fail closed with E0701.
+    reject(&valid.replace("max_sends: 2", "max_sends: 0"), "E0701");
+    // Copying a grant handle via let must fail closed with E0501.
+    reject(
+        &valid.replace(
+            "  step tagged =",
+            "  let copied = tag_grant\n  step tagged =",
+        ),
+        "E0501",
+    );
+}
+
+#[test]
+fn nested_drain_hooks_count_each_epoch_toward_compiled_limits() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow drain_epochs {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  step outer = for_each item in in.items with (max_items: 2) {
+    step inner = for_each message in in.items with (max_items: 3) {
+      hook cleanup_epoch on_drain() for drain_epochs {
+        step alert = call notify.send@1(recipient: policy.owners, message: message, timeout: 1s)
+      }
+      yield message
+    }
+    yield inner
+  }
+  outputs { items: outer }
+}
+"#;
+    let compiled = verify(source);
+    let limits = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "$limits")
+        .unwrap();
+    assert_eq!(limits.operands["bound"]["active_ms"], 6_000);
+    reject(
+        &source.replace("max_active_wall: 1m", "max_active_wall: 5s"),
+        "E0701",
+    );
+}
+
+#[test]
+fn stage5b_obligation_settled_hooks_and_suspend_wait_bounds() {
+    let valid = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow suspend_and_hooks {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits {
+    max_active_wall: 15m
+    max_wall: 35m
+    max_cost_usd: 1
+  }
+  obligation release_wt(on: always) {
+    step alert = call notify.send@1(recipient: policy.owners, message: "cleanup", timeout: 30s)
+  }
+  hook on_ex on_exhaust(target: loop_step) for suspend_and_hooks {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhaust", timeout: 30s)
+  }
+  hook on_dr on_drain() for suspend_and_hooks {
+    step alert = call notify.send@1(recipient: policy.owners, message: "drain", timeout: 30s)
+  }
+  hook on_to on_timeout(target: wait_tag) for suspend_and_hooks {
+    step alert = call notify.send@1(recipient: policy.owners, message: "timeout", timeout: 30s)
+  }
+  step fetched = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: 1, timeout: 1m)
+  step tag_grant = grant(policy.owners) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 20m
+  }
+  step loop_step = revise(initial: { count: 0 }, max_iterations: 2, on_exhaust: emit_state) state {
+    continue { count: state.count + 1 }
+  }
+  step wait_tag = call git.tag@1(
+    repo: in.repo
+    sha: fetched.base_sha
+    grant: tag_grant
+    execution_mode: "suspend_wait"
+    suspend_timeout: 15m
+    timeout: 2m
+  )
+  let settled_flag = release_wt.settled || settled("wait_tag")
+  outputs { done: settled_flag }
+}
+"#;
+    let compiled = verify(valid);
+    assert!(compiled.ir.opcodes.iter().any(|op| op.op == "obligation"));
+    let wait_op = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "wait_tag")
+        .expect("wait_tag op");
+    assert_eq!(wait_op.operands["timing"]["execution_mode"], "suspend_wait");
+    assert_eq!(wait_op.operands["timing"]["suspend_timeout_ms"], 900_000);
+
+    // suspend_timeout without execution_mode: "suspend_wait" fails with E0702.
+    reject(
+        &valid.replace("execution_mode: \"suspend_wait\"\n", ""),
+        "E0702",
+    );
+    // max_wall too small to cover active + suspend_timeout fails Gate 6 with E0701.
+    reject(&valid.replace("max_wall: 35m", "max_wall: 20m"), "E0701");
+    // suspend_wait inside obligation fails with E0701.
+    reject(
+        &valid.replace(
+            "message: \"cleanup\", timeout: 30s",
+            "message: \"cleanup\", execution_mode: \"suspend_wait\", suspend_timeout: 1m, timeout: 30s",
+        ),
+        "E0701",
+    );
 }

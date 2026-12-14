@@ -142,6 +142,16 @@ pub struct Call {
     pub permits: Vec<String>,
 }
 
+/// Initiation metadata is supplied by the host, outside the workflow arguments.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuspendInitiation {
+    pub call: Call,
+    pub host_wait_token: String,
+    pub idempotency_key: String,
+    pub deadline_anchor_utc_hi_ms: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum HostMessage {
@@ -149,6 +159,8 @@ pub enum HostMessage {
     Hello(Hello),
     #[serde(rename = "call")]
     Call(Call),
+    #[serde(rename = "suspend/initiate")]
+    SuspendInitiate(SuspendInitiation),
     #[serde(rename = "permit/result")]
     PermitResult(PermitResult),
     #[serde(rename = "inference/result")]
@@ -164,6 +176,8 @@ pub enum AgentMessage {
     Hello(Hello),
     #[serde(rename = "result")]
     Result(Value),
+    #[serde(rename = "suspend/pending")]
+    SuspendPending,
     #[serde(rename = "error")]
     Error(String),
     #[serde(rename = "watch.result@1")]

@@ -4,6 +4,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef FIXTURE_EARLY_CALLBACK
+#include <signal.h>
+#include <sys/prctl.h>
+#endif
+
 #define CHECK(condition) do { if (!(condition)) _exit(__LINE__); } while (0)
 
 static void transfer(void *buffer, size_t size, int writing) {
@@ -61,6 +66,27 @@ int main(int argc, char **argv) {
         CHECK(strstr(frame, "\"recipient\":[\"principal:approver\"]"));
         send_frame("{\"method\":\"result\",\"params\":{}}");
         return 0;
+    }
+
+    if (strstr(frame, "\"method\":\"suspend/initiate\"")) {
+        CHECK(strstr(frame, "@af/github@2.fetch_issue@2"));
+        CHECK(strstr(frame, "\"host_wait_token\":\"wt1-"));
+        CHECK(strstr(frame, "\"idempotency_key\":"));
+        CHECK(strstr(frame, "\"deadline_anchor_utc_hi_ms\":"));
+        if (strstr(frame, "\"issue_number\":5")) {
+#ifdef FIXTURE_EARLY_CALLBACK
+            // Let the test observe this worker stopped before it releases the pending reply.
+            CHECK(prctl(PR_SET_NAME, FIXTURE_EARLY_CALLBACK, 0L, 0L, 0L) == 0);
+            CHECK(raise(SIGSTOP) == 0);
+#else
+            // Drop the initiation reply. The gateway can still settle the recorded token.
+            _exit(55);
+#endif
+        }
+        if (!strstr(frame, "\"issue_number\":1")) {
+            send_frame("{\"method\":\"suspend/pending\"}");
+            return 0;
+        }
     }
 
     if (strstr(frame, "@af/github@2.fetch_issue@2")) {
