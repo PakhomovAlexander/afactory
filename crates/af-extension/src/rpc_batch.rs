@@ -2,13 +2,23 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
+#[cfg(unix)]
 use af_process::{ExitPolicy, run_supervised_duplex_signals};
 use serde_json::Value;
 
 use crate::protocol::{MAX_FRAME_BYTES, read_frame};
+
+const WORKER_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct BatchOutput {
+    status: ExitStatus,
+    input: io::Result<()>,
+    response: io::Result<Vec<u8>>,
+    stderr: Vec<u8>,
+}
 
 /// One bounded exchange with an offline extension worker over anonymous pipes.
 pub struct ConfinedWorkerBatch(Command);
@@ -46,24 +56,7 @@ impl ConfinedWorkerBatch {
             return Err("request batch too large".into());
         }
 
-        let output = run_supervised_duplex_signals(
-            &mut self.0,
-            Duration::from_secs(20),
-            ExitPolicy::KillProcessGroup,
-            &[],
-            |stdin| {
-                stdin.write_all(prefix)?;
-                stdin.write_all(&request)
-            },
-            |stdout| {
-                let mut bytes = Vec::new();
-                stdout
-                    .take((MAX_FRAME_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)?;
-                Ok::<_, io::Error>(bytes)
-            },
-        )
-        .map_err(|error| format!("worker supervision failed: {error:?}"))?;
+        let output = exchange_pipes(&mut self.0, prefix, &request, WORKER_TIMEOUT)?;
         if !output.status.success() {
             return Err(format!(
                 "confined worker exited with {}: {}",
@@ -73,7 +66,7 @@ impl ConfinedWorkerBatch {
             .into());
         }
         output.input?;
-        let response = output.output?;
+        let response = output.response?;
         if response.len() > MAX_FRAME_BYTES {
             return Err("response batch too large".into());
         }
@@ -83,6 +76,65 @@ impl ConfinedWorkerBatch {
         }
         Ok(response)
     }
+}
+
+#[cfg(unix)]
+fn exchange_pipes(
+    command: &mut Command,
+    prefix: &[u8],
+    request: &[u8],
+    timeout: Duration,
+) -> Result<BatchOutput, Box<dyn Error>> {
+    let output = run_supervised_duplex_signals(
+        command,
+        timeout,
+        ExitPolicy::KillProcessGroup,
+        &[],
+        |stdin| {
+            stdin.write_all(prefix)?;
+            stdin.write_all(request)
+        },
+        read_response,
+    )
+    .map_err(|error| format!("worker supervision failed: {error:?}"))?;
+    Ok(BatchOutput {
+        status: output.status,
+        input: output.input,
+        response: output.output,
+        stderr: output.stderr,
+    })
+}
+
+#[cfg(windows)]
+fn exchange_pipes(
+    command: &mut Command,
+    prefix: &[u8],
+    request: &[u8],
+    timeout: Duration,
+) -> Result<BatchOutput, Box<dyn Error>> {
+    let output = af_process::run_launcher_pipes(
+        command,
+        [prefix, request].concat(),
+        timeout,
+        (MAX_FRAME_BYTES + 1) as u64,
+        64 * 1024,
+    )
+    .map_err(|error| format!("worker supervision failed: {error}"))?;
+    Ok(BatchOutput {
+        status: output.status,
+        input: output.input,
+        response: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+#[cfg(unix)]
+fn read_response(stdout: &mut dyn Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stdout
+        .take((MAX_FRAME_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

@@ -332,3 +332,58 @@ pub enum InferenceUsage {
         output_tokens: u64,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn frame_limit_and_read_only_mount_discriminants_fail_closed() {
+        let oversized = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
+        assert_eq!(
+            read_frame::<Value>(&mut oversized.as_slice()),
+            Err(Error::Frame)
+        );
+        let mut destination = Vec::new();
+        assert_eq!(
+            write_frame(&mut destination, &"x".repeat(MAX_FRAME_BYTES)),
+            Err(Error::Frame)
+        );
+        assert!(destination.is_empty());
+
+        let mut transport = json!({
+            "kind": "unix_scm_rights_fd",
+            "ancillary_index": 0,
+            "verified_ro": true
+        });
+        let mount = serde_json::from_value::<MountTransport>(transport.clone()).unwrap();
+        assert_eq!(serde_json::to_value(mount).unwrap(), transport);
+        transport["verified_ro"] = json!(false);
+        assert!(serde_json::from_value::<MountTransport>(transport).is_err());
+        assert!(
+            serde_json::from_value::<MountTransport>(json!({"kind":"path","path":"/tmp/file"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn agents_accept_only_matching_protocols_and_nonce_shapes() {
+        let protocol = Protocol::rc1(
+            format!("sha256:{}", "a".repeat(64)),
+            format!("sha256:{}", "b".repeat(64)),
+        )
+        .unwrap();
+        let hello = Hello {
+            protocol: protocol.clone(),
+            launch_nonce: "a".repeat(64),
+        };
+        assert_eq!(hello.clone().accept(&protocol), Ok(hello.clone()));
+        let mut wrong = hello.clone();
+        wrong.protocol.wit_world_digest = format!("sha256:{}", "f".repeat(64));
+        assert_eq!(wrong.accept(&protocol), Err(Error::ProtocolMismatch));
+        let mut wrong = hello;
+        wrong.launch_nonce = "A".repeat(64);
+        assert_eq!(wrong.accept(&protocol), Err(Error::ProtocolMismatch));
+    }
+}

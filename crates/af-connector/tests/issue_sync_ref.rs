@@ -170,6 +170,10 @@ fn sync_request(key: &str, state: &str) -> Value {
 }
 
 fn host_exchange(scope: &Path, worker: &str, request: &Value, approved: bool) -> Output {
+    host_exchange_batch(scope, worker, std::slice::from_ref(request), approved)
+}
+
+fn host_exchange_batch(scope: &Path, worker: &str, requests: &[Value], approved: bool) -> Output {
     let mut host = Command::new(env!("CARGO_BIN_EXE_issue-sync-ref-host"))
         .arg(worker)
         .args(approved.then_some("--approve-sync"))
@@ -180,7 +184,11 @@ fn host_exchange(scope: &Path, worker: &str, request: &Value, approved: bool) ->
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    write_frame(&mut host.stdin.take().unwrap(), request).unwrap();
+    let mut stdin = host.stdin.take().unwrap();
+    for request in requests {
+        write_frame(&mut stdin, request).unwrap();
+    }
+    drop(stdin);
     host.wait_with_output().unwrap()
 }
 
@@ -282,6 +290,29 @@ fn native_host_preserves_the_status_boundary_across_restarts() {
     assert_eq!(serde_json::to_vec(&fetched).unwrap().len(), 65_536);
     assert_eq!(std::fs::read(&database).unwrap(), committed);
     assert_eq!(scope.path().read_dir().unwrap().count(), 1);
+
+    // Exercise the installed launcher with a multi-frame reply larger than a pipe buffer.
+    let mut second_status = status.clone();
+    second_status["id"] = json!(3);
+    let batch = host_exchange_batch(
+        scope.path(),
+        worker,
+        &[status.clone(), second_status],
+        false,
+    );
+    assert!(
+        batch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let mut replies = batch.stdout.as_slice();
+    for id in [2, 3] {
+        let reply: Value = read_frame(&mut replies).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"], fetched);
+    }
+    assert!(replies.is_empty());
+    assert_eq!(std::fs::read(&database).unwrap(), committed);
 
     let past_boundary = format!("{boundary}x");
     assert_eq!(

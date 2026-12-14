@@ -45,11 +45,12 @@ that loses publication can retry against the committed database.
 The reference keeps committed revisions and keys indefinitely in that scope, exceeding the
 manifest's 86,400,000 ms minimum. Retain the scope and its database to preserve that guarantee.
 
-On Windows the host
-operator supplies the absolute path of the separately built launcher in
+On Windows the host operator supplies the absolute path of the separately built launcher in
 `AF_WIN_CONFINEMENT_HELPER`. The
 [native CI workflow](../../../../../../.github/workflows/afl-native-reference.yml) builds this
-launcher with MSVC. It requires permission to provision an AppContainer
+launcher with MSVC. On Windows the host supervises the launcher over anonymous pipes using the
+same 20-second exchange deadline and retains a bounded stderr prefix. Unix workers keep their
+existing process-group supervision. The launcher requires permission to provision an AppContainer
 and install Windows Filtering Platform rules. It applies the rules before resuming the worker
 in a kill-on-close JobObject. A requested mapping is inherited with read-only access. Linux
 uses Bubblewrap and macOS uses Seatbelt. On Ubuntu runners with restricted user namespaces, CI

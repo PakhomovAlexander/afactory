@@ -1,7 +1,9 @@
 use crate::Error;
 #[cfg(unix)]
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A host-admitted read-only directory or regular file exposed inside the confined
