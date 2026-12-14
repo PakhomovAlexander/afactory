@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-connector-bin-issue-sync-ref-host-510a77e32d3c",
+  "name": "tests-binaries-af-connector-bin-issue-sync-ref-host-510a77e32d3c",
+  "kind": "docs",
+  "title": "tests-binaries af-connector::bin/issue-sync-ref-host",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-connector::bin/issue-sync-ref-host"
+  }
+}

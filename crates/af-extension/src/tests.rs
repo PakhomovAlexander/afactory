@@ -138,11 +138,13 @@ fn admission_rejects_undeclared_effects_inputs_and_permits_before_launch() {
         agent.invoke_using(request, no_launch),
         Err(Error::PermitDenied)
     );
-    let gate = connector("/fixture".into(), EffectClass::CasMutation);
-    assert_eq!(
-        gate.invoke_using(invocation(&cancellation), no_launch),
-        Err(Error::OperationUnavailable)
-    );
+    for mutation in [EffectClass::CasMutation, EffectClass::ReconcilableMutation] {
+        let gate = connector("/fixture".into(), mutation);
+        assert_eq!(
+            gate.invoke_using(invocation(&cancellation), no_launch),
+            Err(Error::OperationUnavailable)
+        );
+    }
     let reader = connector("/fixture".into(), EffectClass::ReadOnly);
     let mut request = invocation(&cancellation);
     request.resource = Some("changed");

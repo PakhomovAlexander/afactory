@@ -1,11 +1,17 @@
 //! Public contract for one-shot AFL connectors. The trusted host selects the executable,
 //! declares operations, and supplies resource and egress authority.
 
+pub mod domain_packs;
+pub use af_extension::ext_test_report;
 pub use af_extension::protocol;
+pub use af_extension::windows_confinement;
 pub use af_extension::{
-    ArtifactMount, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
-    InferenceEndpoint, InferenceGrant, InferencePermit, InferenceTransport,
-    InferenceTransportError, Invocation, Operation, ReadPermit, schema_digest,
+    AppContainerProfile, ArtifactMount, EXT_TEST_REPORT_SCHEMA, Error, ExtTestReport,
+    HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
+    InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError, Invocation,
+    JobObjectPolicy, LockedTargetKey, LockedTargetResult, Operation, OsPlatform,
+    PlatformTestResult, ReadPermit, TargetTestStatus, WfpBlockAllPolicy, WinMappingAccess,
+    WinRoMapping, WindowsSandboxSpec, schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{

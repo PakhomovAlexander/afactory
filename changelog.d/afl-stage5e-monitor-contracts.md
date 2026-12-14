@@ -1,0 +1,2 @@
+- Keep simulated AFL tick monitors on their original cadence after watches and handlers.
+- Require verified grant scope expressions and control context when AFL monitors issue grants.

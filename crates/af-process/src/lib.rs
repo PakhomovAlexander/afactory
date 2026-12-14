@@ -841,10 +841,21 @@ impl Leader {
     }
 
     /// Kill the leader's process group unless the leader has already been reaped.
+    #[cfg(not(windows))]
     pub(crate) fn kill_group(&self) {
         let state = self.lock();
         if matches!(*state, LeaderState::Unreaped(_)) {
             kill_process_group(self.pid);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn kill_group(&self) {
+        // The native extension launcher passes its lifetime handle to the resource
+        // owner. Terminating the launcher signals the owner to close its JobObject
+        // and clean up after the confined child exits.
+        if let LeaderState::Unreaped(child) = &mut *self.lock() {
+            let _ = child.kill();
         }
     }
 

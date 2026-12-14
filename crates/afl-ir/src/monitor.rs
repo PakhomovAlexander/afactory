@@ -1,12 +1,13 @@
 //! Static verification and lowering of two-phase `monitor` statements (`MonitorEpoch`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use afl_lang::{Span, ast::*};
 use serde_json::{Value as Json, json};
 
+use crate::authority::list;
 use crate::catalog;
-use crate::compiler::{Compiler, Props, duration, only, properties, required};
+use crate::compiler::{Compiler, Props, duration, integer, only, properties, required};
 use crate::control::join;
 use crate::model::{Bound, Scope};
 use crate::steps::{TIMING, Timing, named};
@@ -36,13 +37,6 @@ impl<'s> Compiler<'s> {
                 "E0701",
                 span,
                 "monitor is forbidden inside cleanup or hook blocks",
-            ));
-        }
-        if let Some(grant) = &monitor.grant {
-            return Err(error(
-                "E0901",
-                grant.span,
-                "Grant inside monitor is deferred beyond Stage 5A",
             ));
         }
 
@@ -181,37 +175,132 @@ impl<'s> Compiler<'s> {
         };
 
         let handler_path = monitor.handler.as_ref().map(|_| join(path, "on_event"));
-        self.emit(
-            path,
-            "monitor",
+        let mut nested = scope.clone();
+        // Parse optional scoped grant block.
+        let grant_json = if let Some(grant_node) = &monitor.grant {
+            let grant = &grant_node.kind;
+            let gprops = properties(&grant.properties)?;
+            only(
+                &gprops,
+                &["authority", "scope", "targets", "max_sends", "expires"],
+            )?;
+            let authority_expr = required(&gprops, "authority", grant_node.span, "E0406")?;
+            let authority = self.owner_group(scope, authority_expr)?;
+            if self
+                .owners
+                .is_some_and(|owners| !owners.contains_key(&authority))
+            {
+                return Err(error(
+                    "E0406",
+                    authority_expr.span,
+                    "unknown grant authority group",
+                ));
+            }
+            let scope_expr = required(&gprops, "scope", grant_node.span, "E0506")?;
+            let ExpressionKind::Record(scope_fields) = &scope_expr.kind else {
+                return Err(error(
+                    "E0506",
+                    scope_expr.span,
+                    "grant scope must be a record",
+                ));
+            };
+            let mut scope_keys = BTreeSet::new();
+            let mut scope_values = BTreeMap::new();
+            for field in scope_fields {
+                let val = self.expr(scope, &field.kind.value)?;
+                if !val.ty.bindable() {
+                    return Err(error(
+                        "E0506",
+                        field.span,
+                        "grant scope field must be bindable",
+                    ));
+                }
+                if !val.trust.meet(scope.pc).satisfies(Trust::VerifiedOp) {
+                    return Err(error(
+                        "E0401",
+                        field.kind.value.span,
+                        "grant scope field requires VerifiedOp data and control",
+                    ));
+                }
+                scope_keys.insert(field.kind.name.kind.to_owned());
+                scope_values.insert(field.kind.name.kind.to_owned(), val);
+            }
+            let targets_expr = required(&gprops, "targets", grant_node.span, "E0406")?;
+            let mut targets = BTreeSet::new();
+            for item in list(Some(targets_expr), targets_expr.span, "E0406")? {
+                let ExpressionKind::Operation(target_op) = &item.kind else {
+                    return Err(error(
+                        "E0406",
+                        item.span,
+                        "grant target must be a versioned operation",
+                    ));
+                };
+                let (pkg, name, ver) = self.operation_ref(target_op)?;
+                if crate::catalog::operation(pkg, &name, &ver).is_none() {
+                    return Err(error("E0201", item.span, "unknown grant target operation"));
+                }
+                targets.insert(format!("{pkg}.{name}@{ver}"));
+            }
+            if targets.is_empty() {
+                return Err(error(
+                    "E0406",
+                    targets_expr.span,
+                    "grant must authorize at least one target operation",
+                ));
+            }
+            let max_sends_expr = required(&gprops, "max_sends", grant_node.span, "E0701")?;
+            let max_sends = integer(max_sends_expr)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| error("E0701", max_sends_expr.span, "max_sends must be positive"))?;
+            let expires_ms = duration(required(&gprops, "expires", grant_node.span, "E0702")?)?;
+            nested.grants.insert(
+                grant.name.kind.to_owned(),
+                crate::model::GrantBinding {
+                    targets: targets.clone(),
+                    scope_keys,
+                },
+            );
             json!({
-                "name": monitor.name.kind,
-                "mode": mode,
-                "every_ms": every_ms,
-                "max_events": max_events,
-                "max_events_upper": max_events_upper,
-                "max_polls": max_polls,
-                "max_polls_upper": max_polls_upper,
-                "watch": {
-                    "operation": watch_id,
-                    "arguments": watch_args,
-                    "timing": watch_timing,
-                    "return_type": watch_result.ty,
-                },
-                "event_binding": event_binding,
-                "handler_path": handler_path,
-                "until": until_expr_json,
-                "until_uses_event": until_uses_event,
-                "on_exhaust": {
-                    "action": exhaust_action,
-                    "reason": exhaust_reason,
-                },
-            }),
-            span,
-        )?;
+                "name": grant.name.kind,
+                "authority": authority,
+                "scope": scope_values,
+                "targets": targets,
+                "max_sends": max_sends,
+                "expires_ms": expires_ms,
+            })
+        } else {
+            Json::Null
+        };
+
+        let mut operands = json!({
+            "name": monitor.name.kind,
+            "mode": mode,
+            "every_ms": every_ms,
+            "max_events": max_events,
+            "max_events_upper": max_events_upper,
+            "max_polls": max_polls,
+            "max_polls_upper": max_polls_upper,
+            "watch": {
+                "operation": watch_id,
+                "arguments": watch_args,
+                "timing": watch_timing,
+                "return_type": watch_result.ty,
+            },
+            "event_binding": event_binding,
+            "handler_path": handler_path,
+            "until": until_expr_json,
+            "until_uses_event": until_uses_event,
+            "on_exhaust": {
+                "action": exhaust_action,
+                "reason": exhaust_reason,
+            },
+        });
+        if !grant_json.is_null() {
+            operands["grant"] = grant_json;
+        }
+        self.emit(path, "monitor", operands, span)?;
 
         let handler_bound = if let Some(handler) = &monitor.handler {
-            let mut nested = scope.clone();
             nested.loop_depth += 1;
             nested.pc = scope.pc.meet(watch_result.trust);
             nested.back_edge = None;

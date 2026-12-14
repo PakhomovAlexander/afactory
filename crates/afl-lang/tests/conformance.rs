@@ -19,11 +19,7 @@ fn quickstart_and_all_blueprints_parse() {
         (DEV_ISSUE, "develop_af_issue_rc1", &[][..]),
         (REVIEW, "diverse_code_review_and_merge", &[][..]),
         (RESEARCH, "autoresearch_loop", &[][..]),
-        (
-            PODCAST,
-            "produce_podcast_episode",
-            &[DeferredFeature::Grant, DeferredFeature::HookEvent][..],
-        ),
+        (PODCAST, "produce_podcast_episode", &[][..]),
         (
             PARQUET,
             "high_throughput_parquet_etl",

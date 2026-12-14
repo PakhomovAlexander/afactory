@@ -19,6 +19,10 @@ defaults @af/calendar@1 {
 }
 
 workflow produce_podcast_episode {
+  policy {
+    org_ns: Text
+  }
+
   inputs {
     episode_slug: std.Slug
     topic: Text<1..500>
@@ -128,7 +132,7 @@ workflow produce_podcast_episode {
           )
         }
         "confirmed" => { }
-        else => { escalate("Booking stalled for " + sanitized_brief.guest_name) }
+        else => { escalate("Booking stalled for " + sanitized_brief.episode_slug) }
       }
     }
   }

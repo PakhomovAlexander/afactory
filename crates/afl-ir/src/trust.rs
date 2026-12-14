@@ -72,7 +72,7 @@ pub enum EffectClass {
 /// The effect class of a bundled operation at signed admission and dispatch.
 pub fn effect_class(id: &str) -> Option<EffectClass> {
     Some(match id {
-        "@std/control@1.decide@1" => EffectClass::Pure,
+        "@std/control@1.decide@1" | "@af/podcast@1.script_outline@1" => EffectClass::Pure,
         op if is_remote_mutation(op) => EffectClass::ReconcilableMutation,
         "@af/git@1.fetch_pr@1"
         | "@af/github@2.fetch_issue@2"
@@ -80,8 +80,16 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         | "@af/git@1.release_worktree@1"
         | "@af/review@1.summarize_reviews@1"
         | "@af/review@1.evaluate_gate@1"
-        | "@af/review@1.verify_goal@1" => EffectClass::ReadOnly,
-        "@af/git@1.apply_patch@1" | "@af/git@1.seal_snapshot@1" => EffectClass::CasMutation,
+        | "@af/review@1.verify_goal@1"
+        | "@af/calendar@1.event_status@1"
+        | "@af/ledger@1.lookup_tx@1"
+        | "@af/release@1.prepare@1"
+        | "@af/release@1.verify_artifacts@1"
+        | "@ext/issue_sync_ref@1.fetch_status@1" => EffectClass::ReadOnly,
+        "@af/git@1.apply_patch@1"
+        | "@af/git@1.seal_snapshot@1"
+        | "@af/media@1.mix_and_master@1"
+        | "@af/media@1.generate_art@1" => EffectClass::CasMutation,
         "@std/exec@1.run@1"
         | "@std/agent@1.run@1"
         | "@std/agent@1.triage_untrusted@1"

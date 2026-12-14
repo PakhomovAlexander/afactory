@@ -12,10 +12,53 @@ use std::path::PathBuf;
 const MISSING: &str = include_str!("../../../afl-ir/tests/fixtures/missing-authorized-choices.afl");
 
 #[test]
+fn shipped_domain_effects_match_compiler_and_reference_manifest() {
+    use af_connector::domain_packs::{ExecutionMode, catalog};
+    use af_connector::protocol::EffectClass;
+
+    let manifest: toml::Table = toml::from_str(include_str!(
+        "../../../../docs/design/afl-v1/scenarios/ext/issue-sync-ref/afl-ext.toml"
+    ))
+    .unwrap();
+    let manifest_ops = manifest["ops"].as_table().unwrap();
+    let mut reference_ops = std::collections::BTreeSet::new();
+    for spec in catalog() {
+        let id = spec.id();
+        let operation = spec.to_operation().unwrap();
+        let effect = operation.descriptor().effect_class;
+        let compiler = afl_ir::trust::effect_class(&id)
+            .unwrap_or_else(|| panic!("missing compiler effect for {id}"));
+        let serialized = serde_json::to_value(effect).unwrap();
+        assert_eq!(serialized, serde_json::to_value(compiler).unwrap(), "{id}");
+        assert_eq!(
+            spec.reconcilable,
+            effect == EffectClass::ReconcilableMutation,
+            "{id}"
+        );
+        assert_eq!(spec.reconcilable, afl_ir::is_remote_mutation(&id), "{id}");
+        if spec.package == "@ext/issue_sync_ref@1" {
+            let declared = &manifest_ops[spec.name];
+            assert_eq!(
+                declared["effect_class"].as_str(),
+                serialized.as_str(),
+                "{id}"
+            );
+            assert_eq!(spec.execution_mode, ExecutionMode::Active, "{id}");
+            assert_eq!(declared["execution_mode"].as_str(), Some("active"), "{id}");
+            reference_ops.insert(spec.name);
+        }
+    }
+    assert_eq!(
+        reference_ops,
+        manifest_ops.keys().map(String::as_str).collect()
+    );
+}
+
+#[test]
 fn frozen_workflows_reach_the_public_stage_one_boundary() {
     let dir = tempfile::tempdir().unwrap();
     let diagnostics = validator("afl-diagnostics-v1.json");
-    let compilation = validator("afl-compilation-v4.json");
+    let compilation = validator("afl-compilation-v5.json");
     for (name, source, supported) in [
         (
             "af-dev-issue",
@@ -36,7 +79,7 @@ fn frozen_workflows_reach_the_public_stage_one_boundary() {
         (
             "podcast-episode",
             include_str!("../../../afl-lang/tests/fixtures/podcast-episode.afl"),
-            false,
+            true,
         ),
     ] {
         let file = format!("{name}.afl");
@@ -345,10 +388,10 @@ fn check_and_compile_quickstart_are_offline() {
     let fresh = tempfile::tempdir().unwrap();
     std::fs::write(fresh.path().join("quick.ir.json"), &compile.stdout).unwrap();
     let compile: Value = serde_json::from_str(&out(&compile)).unwrap();
-    valid(&validator("afl-compilation-v4.json"), &compile);
-    valid(&validator("afl-ir-v3.json"), &compile["ir"]);
+    valid(&validator("afl-compilation-v5.json"), &compile);
+    valid(&validator("afl-ir-v4.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
-    assert_eq!(compile["ir"]["schema"], "afl/ir@3");
+    assert_eq!(compile["ir"]["schema"], "afl/ir@4");
     assert_eq!(
         compile["source_map"]["source_digest"],
         check["source_digest"]
@@ -515,9 +558,15 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
         selectors,
         [
             "@af/bench@1",
+            "@af/calendar@1",
             "@af/git@1",
             "@af/github@2",
+            "@af/ledger@1",
+            "@af/media@1",
+            "@af/podcast@1",
+            "@af/release@1",
             "@af/review@1",
+            "@ext/issue_sync_ref@1",
             "@std/agent@1",
             "@std/exec@1",
             "@std/notify@1",
@@ -672,7 +721,7 @@ native_deps_cas = []
     success(check());
     let compiled = success(lang(root, &["compile", "workflow/quick.afl"]));
     let compiled: Value = serde_json::from_str(&compiled).unwrap();
-    let schema = validator("afl-compilation-v4.json");
+    let schema = validator("afl-compilation-v5.json");
     valid(&schema, &compiled);
     let portable = tempfile::tempdir().unwrap();
     let detached = portable.path().join("quick.ir.json");
@@ -713,6 +762,7 @@ native_deps_cas = []
         "afl/compilation@1",
         "afl/compilation@2",
         "afl/compilation@3",
+        "afl/compilation@4",
     ] {
         let mut old = compiled.clone();
         old["schema"] = legacy.into();
@@ -722,7 +772,7 @@ native_deps_cas = []
             refuses(
                 lang(portable.path(), &[verb, "quick.ir.json"]),
                 1,
-                "expected afl/compilation@4",
+                "expected afl/compilation@5",
             );
         }
     }
@@ -1209,7 +1259,7 @@ fn compiled_review_merges_reserve_reconciliation_in_gate6() {
             &["compile", "review.afl", "--json"],
         )))
         .unwrap();
-        valid(&validator("afl-compilation-v4.json"), &artifact);
+        valid(&validator("afl-compilation-v5.json"), &artifact);
         artifact
     };
     let bound = |artifact: &Value, reconcile_ms| {
@@ -1843,18 +1893,40 @@ fn simulation_preserves_static_error_exit_and_rejects_reversed_seeds() {
 
 #[test]
 fn compiled_on_tick_monitor_round_trips_offline() {
-    compiled_monitor_round_trips_offline("on_tick", "");
+    compiled_monitor_round_trips_offline("on_tick", "", true);
 }
 
 #[test]
 fn compiled_on_diff_monitor_round_trips_offline() {
-    compiled_monitor_round_trips_offline("on_diff", "max_polls: 2");
+    compiled_monitor_round_trips_offline("on_diff", "max_polls: 2", false);
+    let suite = simulated_call_suite(
+        "monitor.afl",
+        serde_json::json!({
+            "issue#poll@0": {"title": "initial", "settled_observations": {"released": false}},
+            "issue#poll@1/attempt@1": {"title": "closed"}
+        }),
+        serde_json::json!({"status": "succeeded"}),
+    );
+    valid(&validator("afl-sim-suite-v1.json"), &suite);
+    afl_sim::Suite::parse(&suite.to_string()).unwrap();
 }
 
-fn compiled_monitor_round_trips_offline(mode: &str, polls: &str) {
+fn compiled_monitor_round_trips_offline(mode: &str, polls: &str, with_grant: bool) {
+    let grant = if with_grant {
+        r#"grant permitted {
+      authority: policy.maintainers
+      scope: { event_id: "id" }
+      targets: [cal.remind_guest@1]
+      max_sends: 1
+      expires: 1m
+    }"#
+    } else {
+        ""
+    };
     let source = format!(
         r#"afl 1
 import "@af/git@1" as git
+import "@af/calendar@1" as cal
 import "@af/github@2" as github
 workflow watch_issue {{
   inputs {{ repo: git.RepoSlug within policy.allowed_repos }}
@@ -1866,6 +1938,7 @@ workflow watch_issue {{
     {polls}
     max_events: 1
     until: ev.title == "closed"
+    {grant}
   }}
   outputs {{ complete: true }}
 }}
@@ -1878,7 +1951,10 @@ workflow watch_issue {{
         &["compile", "monitor.afl"],
     ));
     let mut compilation: Value = serde_json::from_str(&encoded).unwrap();
-    valid(&validator("afl-ir-v3.json"), &compilation["ir"]);
+    let schema = validator("afl-compilation-v5.json");
+    valid(&schema, &compilation);
+    valid(&validator("afl-ir-v4.json"), &compilation["ir"]);
+    assert_eq!(compilation["ir"]["afl_version"], 1);
     let monitor_index = compilation["ir"]["opcodes"]
         .as_array()
         .unwrap()
@@ -1907,6 +1983,44 @@ workflow watch_issue {{
     let ir = &compilation["ir"];
     let parsed = afl_ir::Ir::parse_identity(&ir.to_string()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), *ir);
+
+    if with_grant {
+        let mut substituted = compilation.clone();
+        let operands = substituted["ir"]["opcodes"][monitor_index]["operands"]
+            .as_object_mut()
+            .unwrap();
+        assert_eq!(operands["grant"]["name"], "permitted");
+        operands.remove("grant");
+        rehash_ir(&mut substituted);
+        valid(&schema, &substituted);
+        std::fs::write(&path, substituted.to_string()).unwrap();
+        let rejected = inspect("check");
+        assert_eq!(inspect("validate"), rejected);
+        assert_eq!(rejected.0, Some(1), "{}", rejected.1);
+        assert_eq!(
+            rejected.1["diagnostics"][0]["message"],
+            "IR does not match verified identity lowering of the embedded source"
+        );
+
+        let mut malformed = compilation.clone();
+        malformed["ir"]["opcodes"][monitor_index]["operands"]["grant"] = true.into();
+        rehash_ir(&mut malformed);
+        assert!(!schema.is_valid(&malformed));
+        std::fs::write(&path, malformed.to_string()).unwrap();
+        let rejected = inspect("check");
+        assert_eq!(inspect("validate"), rejected);
+        assert_eq!(rejected.0, Some(1));
+        assert_eq!(
+            rejected.1["diagnostics"][0]["message"],
+            "invalid monitor operands"
+        );
+    } else {
+        assert!(
+            compilation["ir"]["opcodes"][monitor_index]["operands"]
+                .get("grant")
+                .is_none()
+        );
+    }
 
     compilation["ir"]["opcodes"][monitor_index]["op"] = "unknown_monitor".into();
     rehash_ir(&mut compilation);
@@ -1950,6 +2064,13 @@ fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents()
     write(&compilation);
     assert_eq!(check_ir("check"), check_ir("validate"));
     assert_eq!(check_ir("check").0, Some(0));
+
+    let mut old_ir = compilation.clone();
+    old_ir["ir"]["schema"] = "afl/ir@3".into();
+    rehash_ir(&mut old_ir);
+    assert!(!validator("afl-compilation-v5.json").is_valid(&old_ir));
+    write(&old_ir);
+    refused_by_both("expected afl/ir@4");
 
     let duplicate = serde_json::to_string(&compilation).unwrap().replacen(
         r#""op":"call""#,
@@ -3025,7 +3146,7 @@ fn pure_workflow_without_limits_compiles_and_simulates() {
     std::fs::write(root.join("pure.afl"), source).unwrap();
     let compiled: Value =
         serde_json::from_str(&success(lang(root, &["compile", "pure.afl"]))).unwrap();
-    valid(&validator("afl-compilation-v4.json"), &compiled);
+    valid(&validator("afl-compilation-v5.json"), &compiled);
     assert!(
         compiled["ir"]["opcodes"]
             .as_array()
@@ -3061,27 +3182,63 @@ fn public_hook_entries_and_diagnostic_examples_compile_as_advertised() {
         assert_eq!(output.status.code(), Some(1), "{}", out(&output));
         let diag: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(diag["diagnostics"][0]["code"], code, "{diag}");
+        diag
     };
     let help: Value =
         serde_json::from_str(&success(lang(root, &["help", "hook", "--json"]))).unwrap();
+    valid(&validator("afl-help-v1.json"), &help);
     let variants = help["enum_variants"].as_array().unwrap();
     let events: Vec<_> = variants.iter().filter(|v| v["field"] == "event").collect();
-    assert_eq!(events.len(), 8);
-    for entry in events {
-        let event = entry["value"].as_str().unwrap();
-        let deferred = matches!(event, "on_exhaust" | "on_drain" | "on_timeout");
+    let expected_events = [
+        "on_step_start",
+        "on_step_complete",
+        "on_error",
+        "on_budget_threshold",
+        "on_decision_requested",
+        "on_exhaust",
+        "on_drain",
+        "on_timeout",
+    ];
+    assert_eq!(events.len(), expected_events.len());
+    for event in expected_events {
+        let entry = events.iter().find(|entry| entry["value"] == event).unwrap();
+        let deferred = matches!(event, "on_drain" | "on_timeout");
         assert_eq!(
             entry["availability"],
             if deferred { "stage_5" } else { "rc1" }
         );
+        if deferred {
+            assert_eq!(entry["unsupported_error_code"], "E0901");
+        } else {
+            assert!(entry.get("unsupported_error_code").is_none(), "{entry}");
+        }
         let filters: Vec<_> = variants
             .iter()
             .filter(|variant| variant["field"] == event)
             .collect();
         assert_eq!(
-            filters.len(),
-            if event == "on_budget_threshold" { 2 } else { 3 }
+            filters
+                .iter()
+                .map(|filter| filter["value"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            if event == "on_budget_threshold" {
+                &["none", "expression"][..]
+            } else {
+                &["none", "target", "expression"]
+            }
         );
+        let monitor = if event == "on_exhaust" {
+            r#"  monitor calendar_watch {
+    watch: cal.event_status@1(event_id: "fixture", timeout: 1ms)
+    mode: on_tick
+    every: 1ms
+    until: false
+    max_events: 1
+    on_exhaust: escalate("stalled")
+  }"#
+        } else {
+            ""
+        };
         for filter in filters {
             assert_eq!(filter["availability"], entry["availability"]);
             assert_eq!(
@@ -3090,6 +3247,7 @@ fn public_hook_entries_and_diagnostic_examples_compile_as_advertised() {
             );
             let expression = match filter["value"].as_str().unwrap() {
                 "none" => "",
+                "target" if event == "on_exhaust" => "target: calendar_watch",
                 "target" => "target: vote",
                 "expression" if event == "on_budget_threshold" => "percent >= 90",
                 "expression" => "true",
@@ -3097,19 +3255,28 @@ fn public_hook_entries_and_diagnostic_examples_compile_as_advertised() {
             };
             let source = format!(
                 r#"afl 1
+import "@af/calendar@1" as cal
 workflow guide {{
-  limits {{ max_active_wall: 10ms, max_wall: 20ms, max_cost_usd: 1 }}
+  limits {{ max_active_wall: 2m, max_wall: 3m, max_cost_usd: 1 }}
   hook h {event}({expression}) for guide {{ let x = 1 }}
+{monitor}
   step vote = decide(choice: ["ok"], authorized_choices: ["ok"], quorum: 1 of policy.owners, expires: 1ms)
 }}
 "#
             );
             let output = compile(&source);
             if deferred {
-                assert_eq!(entry["unsupported_error_code"], "E0901");
                 check_diagnostic(output, "E0901");
             } else {
                 success(output);
+                if event == "on_exhaust" && filter["value"] == "target" {
+                    let invalid = source.replace("target: calendar_watch", "target: vote");
+                    let diag = check_diagnostic(compile(&invalid), "E0301");
+                    assert_eq!(
+                        diag["diagnostics"][0]["message"],
+                        "on_exhaust hook target must identify a monitor"
+                    );
+                }
             }
         }
     }
@@ -3613,7 +3780,7 @@ fn compile_and_simulate_values(source: &str, inputs: Value, expected: Value) {
     std::fs::write(root.join("values.afl"), source).unwrap();
     let compilation: Value =
         serde_json::from_str(&success(lang(root, &["compile", "values.afl"]))).unwrap();
-    valid(&validator("afl-compilation-v4.json"), &compilation);
+    valid(&validator("afl-compilation-v5.json"), &compilation);
 
     let mut suite = simulated_call_suite(
         "values.afl",
@@ -3912,7 +4079,7 @@ workflow urls {
     .unwrap();
     let output = lang(root, &["compile", "urls.afl", "--json"]);
     let compilation: Value = serde_json::from_str(&success(output)).unwrap();
-    valid(&validator("afl-compilation-v4.json"), &compilation);
+    valid(&validator("afl-compilation-v5.json"), &compilation);
     for (url, allowed) in [
         ("https://data.example/etl/daily/file.parquet", true),
         ("https://other.example/etl/file.parquet", false),
@@ -4272,7 +4439,7 @@ workflow exhaustion {
         std::fs::write(root.join("revise.afl"), source.replace("ACTION", action)).unwrap();
         let compilation: Value =
             serde_json::from_str(&success(lang(root, &["compile", "revise.afl"]))).unwrap();
-        valid(&validator("afl-compilation-v4.json"), &compilation);
+        valid(&validator("afl-compilation-v5.json"), &compilation);
         for early in [false, true] {
             let (status, outputs, detail) = if early {
                 ("succeeded", json!({"result": 7}), None)
@@ -4334,7 +4501,7 @@ workflow optional_yield {
     std::fs::write(root.join("items.afl"), source).unwrap();
     let compilation: Value =
         serde_json::from_str(&success(lang(root, &["compile", "items.afl"]))).unwrap();
-    valid(&validator("afl-compilation-v4.json"), &compilation);
+    valid(&validator("afl-compilation-v5.json"), &compilation);
     assert_eq!(
         compilation["ir"]["outputs"][0]["value"]["ty"],
         json!({"kind": "list", "value": {"kind": "empty"}})
@@ -4882,7 +5049,7 @@ workflow spend {{
         "quorum: 2 of policy.owners, expires: 7ms, max_pauses: 2",
     );
     let compiled: Value = serde_json::from_str(&success(two_pauses)).unwrap();
-    valid(&validator("afl-compilation-v4.json"), &compiled);
+    valid(&validator("afl-compilation-v5.json"), &compiled);
     let limits = compiled["ir"]["opcodes"]
         .as_array()
         .unwrap()

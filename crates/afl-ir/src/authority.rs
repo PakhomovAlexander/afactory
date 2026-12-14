@@ -408,13 +408,14 @@ impl<'s> Compiler<'s> {
         for item in list(expr, span, "E0507")? {
             let value = self.expr(scope, item)?;
             let principal = Type::scalar("Principal");
-            if !(value.ty == principal || value.ty == Type::list(principal))
+            let email = Type::scalar(crate::catalog::EMAIL);
+            if !(value.ty == principal || value.ty == Type::list(principal) || value.ty == email)
                 || !value.trust.satisfies(Trust::VerifiedOp)
             {
                 return Err(error(
                     "E0507",
                     item.span,
-                    "exclude must contain verified principals or principal lists",
+                    "exclude must contain verified principals, principal lists, or payee emails",
                 ));
             }
             if let Some((path, field)) = value.expression["ref"]
@@ -487,7 +488,12 @@ impl<'s> Compiler<'s> {
         Ok((quorum, group))
     }
 
-    fn named_owner_group(&self, scope: &Scope, name: &str, span: Span) -> Result<String> {
+    pub(crate) fn named_owner_group(
+        &self,
+        scope: &Scope,
+        name: &str,
+        span: Span,
+    ) -> Result<String> {
         let group = name
             .strip_prefix("policy.")
             .filter(|group| !group.contains('.'))

@@ -18,6 +18,7 @@ pub(crate) const TIMING: &[&str] = &[
     "retry_backoff",
     "cancel_grace",
     "reconcile_timeout",
+    "suspend_timeout",
 ];
 const AGENT_PROPS: &[&str] = &[
     "provider",
@@ -77,10 +78,25 @@ pub(crate) struct Timing {
     retry_backoff_ms: u64,
     cancel_grace_ms: u64,
     reconcile_timeout_ms: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    suspend_timeout_ms: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Timing {
     pub(crate) fn new(props: &Props<'_>, span: Span, reconcile: bool) -> Result<Self> {
+        Self::with_suspend(props, span, reconcile, false)
+    }
+
+    fn with_suspend(
+        props: &Props<'_>,
+        span: Span,
+        reconcile: bool,
+        suspend_wait: bool,
+    ) -> Result<Self> {
         validate_timing(props)?;
         let timeout_ms = duration(required(props, "timeout", span, "E0702")?)?;
         let time = |name| props.get(name).map(|expr| duration(expr)).transpose();
@@ -91,6 +107,18 @@ impl Timing {
                 "reconcile_timeout requires a reconcilable operation",
             ));
         }
+        if !suspend_wait && props.contains_key("suspend_timeout") {
+            return Err(error(
+                "E0702",
+                span,
+                "suspend_timeout requires a suspend_wait operation",
+            ));
+        }
+        let suspend_timeout_ms = if suspend_wait {
+            duration(required(props, "suspend_timeout", span, "E0702")?)?
+        } else {
+            0
+        };
         Ok(Self {
             timeout_ms,
             retries: props
@@ -104,6 +132,7 @@ impl Timing {
             } else {
                 0
             },
+            suspend_timeout_ms,
         })
     }
 
@@ -132,6 +161,7 @@ impl Timing {
             .ok_or_else(overflow)?;
         Ok(Bound {
             active_ms,
+            wait_ms: self.suspend_timeout_ms,
             agent_attempts: if agent { attempts } else { 0 },
             ..Bound::default()
         })
@@ -274,6 +304,7 @@ impl<'s> Compiler<'s> {
             }
         }
         let endorsement = props.remove("endorse_with");
+        let grant_expr = props.remove("grant");
         let allowed = op.args.iter().map(|(key, _)| *key).collect::<Vec<_>>();
         only(&props, &allowed)?;
         let mut args = BTreeMap::new();
@@ -376,9 +407,37 @@ impl<'s> Compiler<'s> {
                 ));
             }
         };
+        let grant_name = if let Some(expr) = grant_expr {
+            let name = name_value(expr)?;
+            let binding = scope
+                .grants
+                .get(name)
+                .ok_or_else(|| error("E0406", expr.span, format!("unknown grant `{name}`")))?;
+            if !binding.targets.contains(&id) {
+                return Err(error(
+                    "E0406",
+                    expr.span,
+                    format!("grant `{name}` does not authorize `{id}`"),
+                ));
+            }
+            for key in &binding.scope_keys {
+                if !args.contains_key(key) {
+                    return Err(error(
+                        "E0506",
+                        expr.span,
+                        format!("grant `{name}` requires scoped argument `{key}`"),
+                    ));
+                }
+            }
+            Some(name.to_owned())
+        } else {
+            None
+        };
         let effective_pc = if let Some(receipt) = &receipt {
             self.consume(scope, receipt, &id, &args, op.exclusion, span)?;
             Trust::HumanSigned
+        } else if grant_name.is_some() {
+            Trust::VerifiedOp
         } else {
             scope.pc
         };
@@ -390,6 +449,7 @@ impl<'s> Compiler<'s> {
             ));
         }
         if receipt.is_none()
+            && grant_name.is_none()
             && op.min_pc == Trust::VerifiedOp
             && args
                 .values()
@@ -487,7 +547,7 @@ impl<'s> Compiler<'s> {
             })
             .collect();
         let result = Value::record(field_values).reference(path);
-        let timing = Timing::new(&timing, span, op.reconcile)?;
+        let timing = Timing::with_suspend(&timing, span, op.reconcile, op.suspend_wait)?;
         let bound = timing.bound(span, false)?.add(wait, span)?;
         let completion = if op.observation && !observation_attested {
             Trust::Untrusted
@@ -507,6 +567,9 @@ impl<'s> Compiler<'s> {
             operands["attested_independent_of"] = json!(op.attested_independent_of);
             operands["attestation_backed_by"] = json!("harness_integrity_digest");
             operands["attested_fields"] = json!(op.verified_fields);
+        }
+        if let Some(grant) = grant_name {
+            operands["grant"] = json!(grant);
         }
         self.emit(path, "call", operands, span)?;
         scope.depend_on(completion);
@@ -822,7 +885,10 @@ impl<'s> Compiler<'s> {
             if version != "1"
                 || !matches!(
                     (package, operation.as_str()),
-                    (catalog::EXEC, "run") | (catalog::GIT, "apply_patch")
+                    (catalog::EXEC, "run")
+                        | (catalog::GIT, "apply_patch")
+                        | (catalog::PODCAST, "script_outline")
+                        | (catalog::MEDIA, "generate_art")
                 )
                 || read_only && package == catalog::GIT
             {
@@ -839,12 +905,13 @@ impl<'s> Compiler<'s> {
             tools.push(id);
         }
         let mut args = BTreeMap::new();
-        for (key, ty) in [
-            ("provider", Type::scalar("Provider")),
-            ("context", Type::Context),
-        ] {
-            let expr = required(&props, key, span, "E0201")?;
-            args.insert(key, self.expected_expr(scope, expr, &ty)?);
+        let provider_expr = required(&props, "provider", span, "E0201")?;
+        args.insert(
+            "provider",
+            self.expected_expr(scope, provider_expr, &Type::scalar("Provider"))?,
+        );
+        if let Some(expr) = props.get("context") {
+            args.insert("context", self.expected_expr(scope, expr, &Type::Context)?);
         }
         for key in ["model", "role"] {
             if let Some(expr) = props.get(key) {
@@ -923,7 +990,8 @@ impl<'s> Compiler<'s> {
             )
         })?;
         let overflow = required(&props, "on_overflow", span, "E0201")?;
-        if name_value(overflow)? != "fail" {
+        let overflow_mode = name_value(overflow)?;
+        if !matches!(overflow_mode, "fail" | "truncate_tail") {
             return Err(error(
                 "E0201",
                 overflow.span,
@@ -933,7 +1001,7 @@ impl<'s> Compiler<'s> {
         let trust = include
             .iter()
             .fold(mounts.trust, |trust, value| trust.meet(value.trust));
-        self.emit(path, "context", json!({"include": include, "mounts": mounts, "max_tokens": max_tokens, "on_overflow": "fail"}), span)?;
+        self.emit(path, "context", json!({"include": include, "mounts": mounts, "max_tokens": max_tokens, "on_overflow": overflow_mode}), span)?;
         Ok(Value::new(Type::Context, trust.meet(scope.pc), Json::Null).reference(path))
     }
 

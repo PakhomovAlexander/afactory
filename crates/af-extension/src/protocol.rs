@@ -121,6 +121,7 @@ pub enum EffectClass {
     Inference,
     SandboxExec,
     CasMutation,
+    ReconcilableMutation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -101,6 +101,40 @@ impl Execution<'_> {
         let operands = &op.operands;
         let operation = text(&operands["operation"]);
         let args = self.values(&operands["args"], scope, &op.path)?;
+        let grant = if let Some(name) = operands["grant"].as_str() {
+            let grant = self
+                .grants
+                .get(name)
+                .ok_or_else(|| denied("E0406", format!("{frame}: no issued grant `{name}`")))?
+                .clone();
+            if self.clock.boot >= grant.expires_at
+                || !grant.targets.contains(operation)
+                || !grant
+                    .scope
+                    .iter()
+                    .all(|(key, subject)| args.get(key) == Some(subject))
+            {
+                self.shared.borrow_mut().report.grant_limit_exceeded = true;
+                return Err(denied(
+                    "E0406",
+                    format!(
+                        "{frame}: grant `{name}` does not authorize `{operation}` with these arguments"
+                    ),
+                ));
+            }
+            let sends = grant.sends.borrow();
+            if sends.len() as u64 >= grant.max_sends && !sends.contains(frame) {
+                self.shared.borrow_mut().report.grant_limit_exceeded = true;
+                return Err(denied(
+                    "E0701",
+                    format!("{frame}: grant `{name}` exceeded max_sends"),
+                ));
+            }
+            drop(sends);
+            Some((name, grant))
+        } else {
+            None
+        };
         let mock = self.mock(frame)?;
         validate_call(mock, frame, &args, grace.is_some())?;
         let agent = operands["harness"] == "afl-harness@1";
@@ -116,12 +150,12 @@ impl Execution<'_> {
             return Err(self.optional_absent(frame));
         }
         let optional_read = !mutable && grace.is_some();
-        let reconcile_timeout = number(&timing["reconcile_timeout_ms"]);
+        let reconcile_timeout = timing["reconcile_timeout_ms"].as_u64().unwrap_or(0);
         let reconcilable = mutable && reconcile_timeout > 0;
-        let cancel_grace = number(&timing["cancel_grace_ms"]);
+        let cancel_grace = timing["cancel_grace_ms"].as_u64().unwrap_or(0);
         let lose_completion =
             reconcilable && self.shared.borrow().connector.allow_late_completion(frame);
-        let retries = number(&timing["retries"]);
+        let retries = timing["retries"].as_u64().unwrap_or(0);
 
         // Keep the raw fixture response until the caller actually observes it.
         let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
@@ -196,6 +230,12 @@ impl Execution<'_> {
             let optional_absent = optional_read
                 && (missing || timed_out && (attempt == retries || remaining == Some(capped)));
             self.check_call_start(agent, wait)?;
+            if let Some((name, grant)) = &grant
+                && !optional_absent
+                && self.clock.boot >= grant.expires_at
+            {
+                return Err(denied("E0406", format!("{frame}: grant `{name}` expired")));
+            }
             let cost = if agent {
                 let cost = self
                     .costs
@@ -210,6 +250,12 @@ impl Execution<'_> {
             };
             {
                 let mut shared = self.shared.borrow_mut();
+                if let Some((_, grant)) = &grant
+                    && !optional_absent
+                    && grant.sends.borrow_mut().insert(frame.to_owned())
+                {
+                    shared.report.grant_sends += 1;
+                }
                 shared.report.counts.effect_calls += 1;
                 shared.report.counts.agent_attempts += u64::from(agent);
             }
@@ -355,7 +401,7 @@ impl Execution<'_> {
             let remaining = self.arm_time_left()?;
             self.check_call_start(agent, wait)?;
             self.event(frame, "retry_backoff");
-            let backoff = number(&timing["retry_backoff_ms"]);
+            let backoff = timing["retry_backoff_ms"].as_u64().unwrap_or(0);
             let elapsed = remaining.map_or(backoff, |grace| grace.min(backoff));
             self.call_time(elapsed).await?;
             if remaining == Some(elapsed) {
@@ -390,7 +436,7 @@ impl Execution<'_> {
         .min_by_key(|(remaining, _)| *remaining)
     }
 
-    async fn call_time(&mut self, elapsed: u64) -> StepResult<()> {
+    pub(super) async fn call_time(&mut self, elapsed: u64) -> StepResult<()> {
         self.check_limits()?;
         if let Some((remaining, key)) = self.call_budget()
             && elapsed > remaining
@@ -633,6 +679,9 @@ fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<
             format!("{frame}: optional value must be a record"),
         ));
     }
+    if ty.is_null() && operation.starts_with("@std/memory@1.") {
+        return Ok(response);
+    }
     let mut fields = object(response);
     // Wire observations in the normative fixtures include these connector
     // acknowledgments. Their projections are intentionally absent from the IR result.
@@ -682,6 +731,9 @@ fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<
             "E0803",
             format!("{frame}: missing, unknown or invalid mock output field"),
         ));
+    }
+    if operation == "@std/agent@1.triage_untrusted@1" {
+        return values::normalize(output, ty, &Value::Null);
     }
     Ok(output)
 }

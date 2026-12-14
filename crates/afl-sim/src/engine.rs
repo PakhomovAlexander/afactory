@@ -78,6 +78,9 @@ impl<'a> Plan<'a> {
                 valid_quorum_count: 0,
                 events: Vec::new(),
                 failures: Vec::new(),
+                monitor_events_observed: 0,
+                grant_sends: 0,
+                grant_limit_exceeded: false,
             },
         }));
         let mut run = Execution {
@@ -91,6 +94,7 @@ impl<'a> Plan<'a> {
             timeline: None,
             arm_deadline: None,
             iterations: BTreeMap::new(),
+            grants: BTreeMap::new(),
             hooks: Vec::new(),
             in_hook: false,
         };
@@ -219,8 +223,26 @@ struct Execution<'a> {
     timeline: Option<Rc<Timeline>>,
     arm_deadline: Option<u64>,
     iterations: BTreeMap<String, selectors::Occurrence>,
-    hooks: Vec<(&'a Opcode, Object)>,
+    grants: Grants,
+    hooks: Vec<Hook<'a>>,
     in_hook: bool,
+}
+
+type Grants = BTreeMap<String, Rc<Grant>>;
+
+struct Grant {
+    scope: Object,
+    targets: BTreeSet<String>,
+    max_sends: u64,
+    expires_at: u64,
+    sends: RefCell<BTreeSet<String>>,
+}
+
+#[derive(Clone)]
+struct Hook<'a> {
+    op: &'a Opcode,
+    scope: Object,
+    grants: Grants,
 }
 
 struct Shared<'a> {
@@ -238,6 +260,7 @@ struct Cleanup<'a> {
     op: &'a Opcode,
     scope: Object,
     iterations: BTreeMap<String, selectors::Occurrence>,
+    grants: Grants,
     in_hook: bool,
 }
 
@@ -415,6 +438,7 @@ impl<'a> Execution<'a> {
             let Some(mut cleanup) = cleanup else { break };
             self.in_hook = cleanup.in_hook;
             self.iterations = cleanup.iterations;
+            self.grants = cleanup.grants;
             let outcome = self.block(&cleanup.op.path, &mut cleanup.scope).await;
             result = select_result(result, outcome.map(|_| ()));
         }
@@ -522,8 +546,8 @@ impl<'a> Execution<'a> {
             return Ok(());
         }
         for index in 0..self.hooks.len() {
-            let (hook, captured) = &self.hooks[index];
-            let hook = *hook;
+            let captured = &self.hooks[index];
+            let hook = captured.op;
             let args = &hook.operands;
             if args["event"] != event
                 || args["target"].as_str().is_some_and(|name| target != name)
@@ -535,7 +559,7 @@ impl<'a> Execution<'a> {
             {
                 continue;
             }
-            let mut scope = captured.clone();
+            let mut scope = captured.scope.clone();
             if let Some(percent) = percent {
                 if args["filter"].is_null()
                     && percent
@@ -557,7 +581,9 @@ impl<'a> Execution<'a> {
                     .insert(&hook.path);
             }
             self.in_hook = true;
+            let previous = std::mem::replace(&mut self.grants, captured.grants.clone());
             let result = self.block(&hook.path, &mut scope).await;
+            self.grants = previous;
             self.in_hook = false;
             result?;
         }
@@ -622,9 +648,17 @@ impl<'a> Execution<'a> {
         let args = &op.operands;
         let frame = selectors::path(path, &self.iterations);
         let value = match op.op.as_str() {
-            "policy" | "limits" => return Ok(Flow::Next),
+            "policy" | "limits" | "memory" => return Ok(Flow::Next),
             "hook" => {
-                self.hooks.push((op, scope.clone()));
+                self.hooks.push(Hook {
+                    op,
+                    scope: scope.clone(),
+                    grants: self.grants.clone(),
+                });
+                return Ok(Flow::Next);
+            }
+            "monitor" => {
+                self.monitor(op, scope).await?;
                 return Ok(Flow::Next);
             }
             "cleanup" => {
@@ -632,6 +666,7 @@ impl<'a> Execution<'a> {
                     op,
                     scope: scope.clone(),
                     iterations: self.iterations.clone(),
+                    grants: self.grants.clone(),
                     in_hook: self.in_hook,
                 });
                 return Ok(Flow::Next);
@@ -701,6 +736,269 @@ impl<'a> Execution<'a> {
         };
         scope.insert(path.into(), value);
         Ok(Flow::Next)
+    }
+
+    async fn monitor_watch(
+        &mut self,
+        watch: &Value,
+        scope: &Object,
+        frame: &str,
+    ) -> StepResult<(Value, &'a crate::Mock)> {
+        let timing = &watch["timing"];
+        let timeout = number(&timing["timeout_ms"]);
+        let retries = number(&timing["retries"]);
+        let backoff = number(&timing["retry_backoff_ms"]);
+        let mut mock = self.mock(frame)?;
+        for attempt in 0..=retries {
+            if attempt > 0 {
+                self.call_time(backoff).await?;
+                let retry = format!("{frame}/attempt@{attempt}");
+                if let Some((key, response)) = selectors::select(&self.case.mocks, &retry)? {
+                    self.shared.borrow_mut().used.insert(key);
+                    mock = response;
+                }
+            }
+            if let Some(expected) = &mock.expect_input
+                && self.values(&watch["arguments"], scope, frame)? != *expected
+            {
+                return Err(
+                    fail("E0803", format!("{frame}: monitor watch arguments differ")).into(),
+                );
+            }
+            let latency = mock.latency_ms.unwrap_or(0);
+            self.call_time(latency.min(timeout)).await?;
+            if latency > timeout {
+                // A missing completion does not confirm a read failure.
+                return Err(failed(
+                    FailureCode::Connector("E0702".into()),
+                    format!("{frame}: monitor watch timed out"),
+                ));
+            }
+            if mock.error.as_deref() == Some("read_failed") && attempt < retries {
+                continue;
+            }
+            if let Some(code) = &mock.error {
+                return Err(failed(
+                    FailureCode::Connector(code.clone()),
+                    format!("{frame}: monitor watch failed"),
+                ));
+            }
+            if mock.present == Some(false) {
+                return Err(failed(
+                    FailureCode::Connector("E0702".into()),
+                    format!("{frame}: monitor watch completion missing"),
+                ));
+            }
+            let value = mock.value.clone().unwrap_or_else(|| json!(mock.fields));
+            if !typed(
+                &value,
+                &watch["return_type"],
+                self.suite.mocks_mode == crate::Mode::Strict,
+            ) {
+                return Err(fail(
+                    "E0803",
+                    format!("{frame}: monitor watch result does not match schema"),
+                )
+                .into());
+            }
+            return Ok((value, mock));
+        }
+        unreachable!("watch has at least one attempt")
+    }
+
+    async fn monitor(&mut self, op: &'a Opcode, scope: &mut Object) -> StepResult<()> {
+        let path = &op.path;
+        let args = &op.operands;
+        let name = text(&args["name"]);
+        let every_ms = number(&args["every_ms"]);
+        let max_events = self
+            .value(&args["max_events"], scope, path)?
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= number(&args["max_events_upper"]))
+            .ok_or_else(|| denied("E0701", format!("{path}: invalid monitor bound")))?;
+        let on_diff = args["mode"] == "on_diff";
+        let max_polls = if args["max_polls"].is_null() {
+            max_events
+        } else {
+            self.value(&args["max_polls"], scope, path)?
+                .as_u64()
+                .filter(|n| *n > 0 && *n <= number(&args["max_polls_upper"]))
+                .ok_or_else(|| denied("E0701", format!("{path}: invalid monitor poll bound")))?
+        };
+        let last_poll = if on_diff {
+            max_polls
+        } else {
+            max_polls.min(max_events) - 1
+        };
+        let monitor_frame = selectors::path(path, &self.iterations);
+        let watch = &args["watch"];
+        let ev_key = text(&args["event_binding"]);
+
+        let issued = if !args["grant"].is_null() {
+            let grant = &args["grant"];
+            let grant_name = text(&grant["name"]);
+            let grant_max = number(&grant["max_sends"]);
+            let delegation = self
+                .suite
+                .trust
+                .grant_delegations
+                .get(grant_name)
+                .ok_or_else(|| {
+                    denied(
+                        "E0406",
+                        format!("{path}: missing delegation for grant `{grant_name}`"),
+                    )
+                })?;
+            let auth = format!("policy.{}", text(&grant["authority"]));
+            let grant_scope = self.values(&grant["scope"], scope, path)?;
+            let scope_ok = delegation
+                .scope_keys
+                .iter()
+                .all(|key| grant_scope.contains_key(key));
+            let targets = list(&grant["targets"])
+                .iter()
+                .map(|target| text(target).to_owned())
+                .collect::<BTreeSet<_>>();
+            if delegation.authority_group != auth
+                || delegation.max_sends < grant_max
+                || !scope_ok
+                || !targets.iter().all(|target| delegation.allows(target))
+            {
+                return Err(denied(
+                    "E0406",
+                    format!("{path}: grant `{grant_name}` delegation mismatch"),
+                ));
+            }
+            let expires_at = self
+                .clock
+                .boot
+                .checked_add(number(&grant["expires_ms"]))
+                .ok_or_else(|| denied("E0701", "grant expiry overflow"))?;
+            Some((
+                grant_name,
+                Rc::new(Grant {
+                    scope: grant_scope,
+                    targets,
+                    max_sends: grant_max,
+                    expires_at,
+                    sends: RefCell::default(),
+                }),
+            ))
+        } else {
+            None
+        };
+
+        let anchor = self.clock.boot;
+        let mut previous_value = None;
+        let mut epoch = 0u64;
+        for poll in 0..=last_poll {
+            if !on_diff || poll != 0 {
+                let elapsed = self.clock.boot - anchor;
+                // Stay on the original cadence, skipping the current slot if it just elapsed.
+                let wait = every_ms - elapsed % every_ms;
+                self.advance(wait, false).await?;
+                self.check_limits()?;
+            }
+            let watch_frame = if on_diff {
+                format!("{monitor_frame}#poll@{poll}")
+            } else {
+                format!("{monitor_frame}@{poll}")
+            };
+            let (value, mock) = self.monitor_watch(watch, scope, &watch_frame).await?;
+            let mut nested = scope.clone();
+            nested.insert("$settled".into(), json!(mock.settled_observations));
+            if on_diff {
+                let quiet = previous_value
+                    .as_ref()
+                    .is_none_or(|previous| previous == &value);
+                previous_value = Some(value.clone());
+                if quiet {
+                    if args["until_uses_event"] == false
+                        && !args["until"].is_null()
+                        && eval(&args["until"], &nested, &watch_frame)? == true
+                    {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+
+            let event_frame = format!("{monitor_frame}@{epoch}");
+            self.shared.borrow_mut().report.monitor_events_observed += 1;
+            self.event(&event_frame, "monitor_event");
+            nested.insert(ev_key.to_owned(), value);
+            let index =
+                usize::try_from(epoch).map_err(|_| fail("E0803", "monitor epoch out of range"))?;
+            self.iterations
+                .insert(path.clone(), selectors::Occurrence::new(index, None));
+            let previous = issued
+                .as_ref()
+                .map(|(name, grant)| self.grants.insert((*name).to_owned(), grant.clone()));
+            let body_result = match args["handler_path"].as_str() {
+                Some(handler) => self.block(handler, &mut nested).await,
+                None => Ok(Flow::Next),
+            };
+            if let Some(((name, _), previous)) = issued.as_ref().zip(previous) {
+                if let Some(grant) = previous {
+                    self.grants.insert((*name).to_owned(), grant);
+                } else {
+                    self.grants.remove(*name);
+                }
+            }
+            self.iterations.remove(path);
+            body_result?;
+
+            if !args["until"].is_null() && eval(&args["until"], &nested, &event_frame)? == true {
+                return Ok(());
+            }
+            epoch += 1;
+            if epoch == max_events {
+                break;
+            }
+        }
+
+        // Fire `on_exhaust` hooks targeting this monitor, including hooks declared after it
+        // in the same parent block.
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+        let registered_before = self.hooks.len();
+        for sibling in self.plan.blocks.get(parent).into_iter().flatten().copied() {
+            if sibling.op == "hook"
+                && sibling.operands["event"] == "on_exhaust"
+                && sibling.operands["target"].as_str() == Some(name)
+                && !self.hooks.iter().any(|hook| hook.op.path == sibling.path)
+            {
+                self.hooks.push(Hook {
+                    op: sibling,
+                    scope: scope.clone(),
+                    grants: self.grants.clone(),
+                });
+            }
+        }
+        let hook_result = self.fire_hooks("on_exhaust", name, None).await;
+        self.hooks.truncate(registered_before);
+        hook_result?;
+
+        let on_exhaust = &args["on_exhaust"];
+        match text(&on_exhaust["action"]) {
+            "escalate" => {
+                let detail = eval(&on_exhaust["reason"], scope, path)?;
+                Err(terminal(
+                    Status::Escalated,
+                    Some(Reason::MonitorExhausted),
+                    detail.as_str().map(str::to_owned),
+                ))
+            }
+            "cancel" => {
+                let detail = eval(&on_exhaust["reason"], scope, path)?;
+                Err(terminal(
+                    Status::Cancelled,
+                    Some(Reason::MonitorExhausted),
+                    detail.as_str().map(str::to_owned),
+                ))
+            }
+            "emit_state" => Ok(()),
+            _ => Err(fail("E0803", format!("{path}: invalid monitor on_exhaust")).into()),
+        }
     }
 
     async fn dispatch(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Flow> {
@@ -925,19 +1223,29 @@ fn fields(
             let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
             let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;
             let policy_key = allowlist.strip_prefix("policy.").ok_or_else(invalid)?;
-            let allowed_type = match policy_decls.iter().find(|decl| decl["name"] == policy_key) {
-                Some(decl) => {
-                    serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?
-                }
-                None => afl_ir::policy_value_type(policy_key).ok_or_else(invalid)?,
-            };
+            let owner_group = scope
+                .get("$owners")
+                .and_then(|owners| owners.get(policy_key))
+                .cloned();
+            let (allowed_type, allowed_raw) =
+                if let Some(decl) = policy_decls.iter().find(|decl| decl["name"] == policy_key) {
+                    (
+                        serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?,
+                        lookup(scope, allowlist)?,
+                    )
+                } else if let Some(builtin) = afl_ir::policy_value_type(policy_key) {
+                    (builtin, lookup(scope, allowlist)?)
+                } else if let Some(members) = owner_group {
+                    (
+                        Type::List(Box::new(Type::Scalar("Principal".into()))),
+                        members,
+                    )
+                } else {
+                    return Err(invalid().into());
+                };
             let (kind, target) = ty.within_operation(&allowed_type).ok_or_else(invalid)?;
             let comparable = values::normalize(normalized.clone(), &json!(target), &decl["type"])?;
-            let allowed = values::normalize(
-                lookup(scope, allowlist)?,
-                &json!(allowed_type),
-                &Value::Null,
-            )?;
+            let allowed = values::normalize(allowed_raw, &json!(allowed_type), &Value::Null)?;
             if !within(&comparable, &allowed, kind) {
                 return Err(denied(
                     "E0401",

@@ -96,8 +96,13 @@ name = "af-connector"
 version = "0.15.4"
 dependencies = [
  "af-extension",
+ "cc",
+ "libsqlite3-sys",
+ "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tempfile",
 ]
 

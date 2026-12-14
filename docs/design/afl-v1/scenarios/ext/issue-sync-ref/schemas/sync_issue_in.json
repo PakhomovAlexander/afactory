@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "issue_key",
+    "title",
+    "state"
+  ],
+  "properties": {
+    "issue_key": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "state": {
+      "type": "string"
+    }
+  }
+}

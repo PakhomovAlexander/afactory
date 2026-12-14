@@ -2,11 +2,26 @@
 
 mod broker;
 mod confinement;
+pub mod ext_test_report;
 mod inference;
+mod offline;
+mod rpc_batch;
+pub mod windows_confinement;
 #[cfg(unix)]
 pub use confinement::{
     ConfinedInvocation, ConfinedOutput, OverlayInvocation, OverlayOutput, ReadOnlyMount,
     ReadWriteMount,
+};
+pub use ext_test_report::{
+    EXT_TEST_REPORT_SCHEMA, ExtTestReport, ExtTestReportAuthority, LockedTargetKey,
+    LockedTargetResult, OsPlatform, PlatformTestResult, TargetTestStatus,
+};
+pub use offline::OfflineConnector;
+pub use rpc_batch::ConfinedWorkerBatch;
+pub use windows_confinement::{
+    AppContainerProfile, DENIED_NETWORK_CAPABILITIES, JobObjectPolicy, MAX_MAPPING_HANDLE_ID_LEN,
+    MAX_WIN_RO_MAPPING_BYTES, WFP_BLOCK_ALL_LAYERS, WfpBlockAllPolicy, WinMappingAccess,
+    WinRoMapping, WindowsSandboxSpec, default_windows_sandbox, validate_mapping_handle_id,
 };
 pub mod protocol;
 #[cfg(unix)]
