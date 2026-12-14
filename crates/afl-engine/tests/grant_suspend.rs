@@ -1219,6 +1219,32 @@ fn nested_drain_hooks_replay_each_epoch_after_suspend_wait() {
     let validator = jsonschema::validator_for(&schema).unwrap();
     assert!(validator.is_valid(&checkpoint), "{checkpoint}");
     assert_eq!(checkpoint["drain_hooks"].as_array().unwrap().len(), 2);
+
+    let mut with_roots = checkpoint.clone();
+    with_roots["drain_hooks"][0]["captured"]["bench_roots"] = json!({ "step": "fk1:suite" });
+    with_roots["drain_hooks"][0]["captured"]["exit_bench_roots"] = json!({ "$exit": "fk1:suite" });
+    assert!(validator.is_valid(&with_roots), "{with_roots}");
+
+    for field in ["bench_roots", "exit_bench_roots"] {
+        let mut missing = checkpoint.clone();
+        missing["drain_hooks"][0]["captured"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(!validator.is_valid(&missing), "accepted missing {field}");
+
+        let mut non_string = checkpoint.clone();
+        non_string["drain_hooks"][0]["captured"][field] = json!({ "step": 42 });
+        assert!(
+            !validator.is_valid(&non_string),
+            "accepted a non-string value in {field}"
+        );
+    }
+
+    let mut unknown = checkpoint.clone();
+    unknown["drain_hooks"][0]["captured"]["unknown"] = json!({});
+    assert!(!validator.is_valid(&unknown), "accepted an unknown key");
+
     let mut malformed = checkpoint;
     malformed["drain_hooks"][0]["captured"]
         .as_object_mut()

@@ -259,7 +259,9 @@
         "settled_obligations",
         "path",
         "epochs",
-        "hook_trigger"
+        "hook_trigger",
+        "bench_roots",
+        "exit_bench_roots"
       ],
       "properties": {
         "values": {
@@ -317,6 +319,18 @@
               "type": "null"
             }
           ]
+        },
+        "bench_roots": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "exit_bench_roots": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     }
