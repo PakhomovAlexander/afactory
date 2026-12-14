@@ -93,6 +93,14 @@ fn configure_kimi(
     node: &Path,
     repo: Option<Value>,
 ) -> (UnixListener, std::net::TcpListener) {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    write_kimi_host(f, node, repo, port.local_addr().unwrap().port());
+    let listener = UnixListener::bind(f.dir.path().join("provider.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    (listener, port)
+}
+
+fn write_kimi_host(f: &Fixture, node: &Path, repo: Option<Value>, denied_network_port: u16) {
     let dir = f.dir.path();
     let profile_path = dir.join("kimi-profile").canonicalize().unwrap_or_else(|_| {
         fs::create_dir(dir.join("kimi-profile")).unwrap();
@@ -144,7 +152,6 @@ credential_ref = "fixture://kimi-personal"
     );
     let entry = dir.join("fake-kimi.mjs");
     f.write("outside-secret", "test-only outside secret");
-    let port = TcpListener::bind("127.0.0.1:0").unwrap();
     f.write(
         "fake-kimi.mjs",
         &FIXTURE
@@ -152,7 +159,7 @@ credential_ref = "fixture://kimi-personal"
                 "OUTSIDE_SECRET",
                 &json!(dir.join("outside-secret")).to_string(),
             )
-            .replace("TEST_PORT", &port.local_addr().unwrap().port().to_string()),
+            .replace("TEST_PORT", &denied_network_port.to_string()),
     );
     let key = dir.join("kimi-signer.key");
     let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
@@ -241,9 +248,6 @@ credential_ref = "fixture://kimi-personal"
         host["execution"]["local_repositories"] = repo;
     }
     f.write("host.toml", &toml::to_string(&host).unwrap());
-    let listener = UnixListener::bind(dir.join("provider.sock")).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    (listener, port)
 }
 
 fn fixture_reply(listener: &UnixListener, reply: impl FnOnce() -> Option<String>) -> Option<Value> {
@@ -365,6 +369,74 @@ fn confined_node(node: &Path) -> bool {
     assert!(output.status.success(), "confined Node probe: {output:?}");
     assert_eq!(output.stdout, b"ready\n");
     true
+}
+
+#[test]
+fn signed_kimi_cli_reports_the_mismatched_provider_field() {
+    let f = Fixture::new();
+    // Challenge admission must refuse before launching the configured executable.
+    let executable = Path::new("/usr/bin/true").canonicalize().unwrap();
+    write_kimi_host(&f, &executable, None, 0);
+    f.write("inputs.json", "{}");
+    let pin = f.pin(WORKFLOW, true);
+    let host: Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    for (path, value, field) in [
+        ("/endpoint/path", json!("/fixture-other"), "endpoint route"),
+        ("/kimi_cli/binding/model", json!("fixture-other"), "model"),
+        ("/kimi_cli/binding/effort", json!("fixture-other"), "effort"),
+        (
+            "/credential_ref",
+            json!("fixture://other"),
+            "credential_ref",
+        ),
+        (
+            "/environment_digest",
+            json!(digest(b"other")),
+            "environment_digest",
+        ),
+        (
+            "/harness/ceiling/cost_microusd",
+            json!(249999),
+            "harness.ceiling.cost_microusd",
+        ),
+        (
+            "/harness/ceiling/tokens",
+            json!(0),
+            "harness.ceiling.tokens",
+        ),
+        (
+            "/harness/operation/effect_class",
+            json!("read_only"),
+            "harness.operation.effect_class",
+        ),
+        ("/max_request_bytes", json!(0), "max_request_bytes"),
+        ("/max_response_bytes", json!(0), "max_response_bytes"),
+    ] {
+        let mut changed = host.clone();
+        *changed["execution"]["providers"]["kimi_cli"]
+            .pointer_mut(path)
+            .unwrap() = value;
+        f.write("host.toml", &toml::to_string(&changed).unwrap());
+        let failure = f.json(
+            &[
+                "auth-challenge",
+                &pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            3,
+            None,
+        );
+        assert_eq!(
+            failure["error"],
+            format!(
+                "{pin}: AFL provider route or ceiling differs from the pinned environment: {field}"
+            )
+        );
+    }
 }
 
 #[test]

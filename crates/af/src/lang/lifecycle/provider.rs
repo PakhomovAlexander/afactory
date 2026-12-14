@@ -202,38 +202,57 @@ impl Configuration {
         );
         let hard = matches!(provider.budget_enforcement, BudgetEnforcement::Hard);
         let cost = (provider.max_attempt_cost_usd.get_ref() * 1_000_000.0).ceil();
-        if ((self.codex_artifact_directory.is_some() || self.codex_implementer.is_some())
-            && self.codex.is_none())
-            || self.bearer_file.is_none() != self.kimi_cli.is_some()
-            || self.harness.operation.name != AGENT
-            || self.harness.operation.effect_class != EffectClass::Inference
-            || self.harness.authority_instance_id.is_empty()
-            || expected_route != route
-            || (concrete.is_none() && !hard)
-            || concrete.is_some_and(|(route, _)| {
-                route.model != provider.model
-                    || route.effort != provider.reasoning_effort
-                    || !route.pricing.valid()
-            })
-            || (self.pi.is_some()
-                && (self.hard_cost_cap_microusd != 0
-                    || self.max_output_tokens > kimi::MAX_OUTPUT_TOKENS))
-            || provider.credential_ref != self.credential_ref
-            || pin.pin.environment_digest != self.environment_digest
-            || cost >= i64::MAX as f64
-            || (hard && self.hard_cost_cap_microusd == 0)
-            || self.hard_cost_cap_microusd > cost as u64
-            || self.harness.ceiling.cost_microusd != cost as u64
-            || self.harness.ceiling.tokens == 0
-            || self.max_output_tokens == 0
-            || !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024)
-                .contains(&self.max_request_bytes)
-            || !(1..=(af_connector::protocol::MAX_FRAME_BYTES - 1024) / 4)
-                .contains(&self.max_response_bytes)
-        {
-            return Err(refused(
-                "AFL provider route or ceiling differs from the pinned environment",
-            ));
+        let mismatch = match () {
+            () if self.codex_artifact_directory.is_some() && self.codex.is_none() => {
+                "codex_artifact_directory"
+            }
+            () if self.codex_implementer.is_some() && self.codex.is_none() => "codex_implementer",
+            () if self.bearer_file.is_none() != self.kimi_cli.is_some() => "bearer_file",
+            () if self.harness.operation.name != AGENT => "harness.operation.name",
+            () if self.harness.operation.effect_class != EffectClass::Inference => {
+                "harness.operation.effect_class"
+            }
+            () if self.harness.authority_instance_id.is_empty() => "harness.authority_instance_id",
+            () if expected_route != route => "endpoint route",
+            () if concrete.is_none() && !hard => "budget_enforcement",
+            () if concrete.is_some_and(|(route, _)| route.model != provider.model) => "model",
+            () if concrete.is_some_and(|(route, _)| route.effort != provider.reasoning_effort) => {
+                "effort"
+            }
+            () if concrete.is_some_and(|(route, _)| !route.pricing.valid()) => "pricing",
+            () if self.pi.is_some() && self.hard_cost_cap_microusd != 0 => "hard_cost_cap_microusd",
+            () if self.pi.is_some() && self.max_output_tokens > kimi::MAX_OUTPUT_TOKENS => {
+                "max_output_tokens"
+            }
+            () if provider.credential_ref != self.credential_ref => "credential_ref",
+            () if pin.pin.environment_digest != self.environment_digest => "environment_digest",
+            () if cost >= i64::MAX as f64 => "max_attempt_cost_usd",
+            () if (hard && self.hard_cost_cap_microusd == 0)
+                || self.hard_cost_cap_microusd > cost as u64 =>
+            {
+                "hard_cost_cap_microusd"
+            }
+            () if self.harness.ceiling.cost_microusd != cost as u64 => {
+                "harness.ceiling.cost_microusd"
+            }
+            () if self.harness.ceiling.tokens == 0 => "harness.ceiling.tokens",
+            () if self.max_output_tokens == 0 => "max_output_tokens",
+            () if !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024)
+                .contains(&self.max_request_bytes) =>
+            {
+                "max_request_bytes"
+            }
+            () if !(1..=(af_connector::protocol::MAX_FRAME_BYTES - 1024) / 4)
+                .contains(&self.max_response_bytes) =>
+            {
+                "max_response_bytes"
+            }
+            () => "",
+        };
+        if !mismatch.is_empty() {
+            return Err(refused(format!(
+                "AFL provider route or ceiling differs from the pinned environment: {mismatch}"
+            )));
         }
         let bytes = if self.kimi_cli.is_some() {
             serde_json::to_vec(&("afl/kimi-cli@1", self, repository)).map_err(refused)?

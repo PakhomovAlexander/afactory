@@ -271,6 +271,9 @@ signing key. The generic `backend = "afl-https-inference"` route uses the broker
 JSON request and requires `budget_enforcement = "hard"` with an upstream endpoint
 that enforces the configured per-request cost cap.
 
+If a provider binding fails the shared admission checks, the refusal names the first
+mismatched field. It omits the configured and expected values.
+
 For `backend = "codex-personal"`, the host registers a `codex` table inside the
 same entry. Its `backend`, `model` and `effort` must match the signed environment.
 Its `pricing` table supplies `input`, `cached_input` and `output` rates in
