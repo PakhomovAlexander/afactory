@@ -13,9 +13,9 @@ use afl_engine::{
     reducer::{
         Error as ReduceError, Outcome as RunOutcome, Program, Result as ReduceResult,
         execution::{
-            Adapter, AdmittedExecution, Allowance, Call, ClockEvidence, DecisionResponse,
-            DispatchKind, ExecutionPolicy, Host, Observation, OperationPin, SuspendInitiateOutcome,
-            SuspendResumeOutcome,
+            Adapter, AdmittedExecution, Allowance, Call, ClockEvidence, ClockSample,
+            DecisionResponse, DispatchKind, ExecutionPolicy, Host, Observation, OperationPin,
+            SuspendInitiateOutcome, SuspendResumeOutcome,
         },
     },
     storage::{
@@ -417,8 +417,12 @@ impl Host for MockHost {
         &self.trust
     }
 
-    fn clock(&self) -> ReduceResult<ClockEvidence> {
-        Ok(self.clock.borrow().clone())
+    fn clock(&self) -> ReduceResult<ClockSample> {
+        let evidence = self.clock.borrow().clone();
+        Ok(ClockSample {
+            observed_utc_ms: evidence.utc_upper_ms,
+            evidence,
+        })
     }
 
     fn revoked(&self) -> ReduceResult<BTreeSet<String>> {

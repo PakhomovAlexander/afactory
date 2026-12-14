@@ -248,7 +248,7 @@ impl Reducer {
                     consumer: consumer.clone().expect("all_of grant consumer"),
                 };
                 let Some(prepared) =
-                    self.request_decision(ops, &spec, expires_ms, journal, |_, _, _| None)?
+                    self.request_decision(ops, &spec, expires_ms, journal, |_, _| None)?
                 else {
                     return Ok(super::decision::unsatisfiable());
                 };

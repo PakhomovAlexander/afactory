@@ -1053,6 +1053,7 @@ mod tests {
                 requester_delegates: BTreeMap::new(),
                 packages,
                 workflows,
+                grants: BTreeMap::new(),
             },
             document_digest:
                 "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),

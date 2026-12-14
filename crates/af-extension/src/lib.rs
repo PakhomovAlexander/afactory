@@ -296,9 +296,14 @@ impl Connector {
         ro_mounts: Vec<ReadOnlyMount>,
         rw_mounts: Vec<ReadWriteMount>,
     ) -> Result<Value, Error> {
-        self.invoke_inner(invocation, Transport::RpcFd(mounts), None, move |program| {
-            confinement::command_with_mounts(program, &ro_mounts, &rw_mounts)
-        })
+        self.invoke_inner(
+            invocation,
+            Transport::RpcFd(mounts),
+            None,
+            None,
+            move |program| confinement::command_with_mounts(program, &ro_mounts, &rw_mounts),
+        )?
+        .ok_or(Error::InvalidResult)
     }
 
     /// Collect a terminal watch reply through the same confined descriptor transport.

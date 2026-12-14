@@ -225,6 +225,38 @@ fn agent_negotiates_then_consumes_exactly_one_host_read() {
 
 #[cfg(unix)]
 #[test]
+fn mounted_rpc_enforces_shared_mount_names_and_cancellation() {
+    let connector = connector(python(), EffectClass::ReadOnly);
+    let cancellation = AtomicBool::new(false);
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let ro = ReadOnlyMount::directory("input", root.clone()).unwrap();
+    let rw = ReadWriteMount::directory("input", root.clone()).unwrap();
+    assert_eq!(
+        connector.invoke_rpc_fd_with_mounts(
+            invocation(&cancellation),
+            Vec::new(),
+            vec![ro.clone()],
+            vec![rw],
+        ),
+        Err(Error::InvalidDeclaration)
+    );
+
+    cancellation.store(true, Ordering::Release);
+    let rw = ReadWriteMount::directory("output", root).unwrap();
+    assert_eq!(
+        connector.invoke_rpc_fd_with_mounts(
+            invocation(&cancellation),
+            Vec::new(),
+            vec![ro],
+            vec![rw],
+        ),
+        Err(Error::Cancelled)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn suspend_initiation_uses_closed_private_socket_exchange() {
     let connector = connector(python(), EffectClass::ReadOnly);
     let cancellation = AtomicBool::new(false);
@@ -332,10 +364,11 @@ fn benchmark_rpc_returns_result_and_transfers_read_only_descriptor() {
             invocation(&cancellation),
             Transport::RpcFd(vec![mount]),
             None,
+            None,
             fixture("benchmark"),
         )
         .unwrap();
-    assert_eq!(result, json!("benchmark input\n"));
+    assert_eq!(result, Some(json!("benchmark input\n")));
 }
 
 #[cfg(unix)]

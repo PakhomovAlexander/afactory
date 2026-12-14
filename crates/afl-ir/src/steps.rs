@@ -131,7 +131,7 @@ impl Timing {
             return Err(error(
                 "E0701",
                 span,
-                "suspend_wait is forbidden in hooks, cleanups, obligations, and pure blocks",
+                "suspend_wait is forbidden for synchronous-only operations and in hooks, cleanups, obligations, and pure blocks",
             ));
         }
         let suspend_timeout_ms = if is_suspend_wait {
@@ -803,7 +803,7 @@ impl<'s> Compiler<'s> {
             }
         }
         let result = Value::record(field_values).reference(path);
-        let timing = Timing::new(&timing, span, false)?;
+        let timing = Timing::new(&timing, span, false, true)?;
         let bound = timing.bound(span, false)?.add(wait, span)?;
         let completion = Trust::VerifiedOp;
         self.emit(

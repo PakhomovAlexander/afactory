@@ -2356,6 +2356,8 @@ workflow triage_flow {
         .iter()
         .find(|op| op.path == "sanitized" && op.op == "call")
         .expect("sanitized opcode");
+    assert_eq!(call.operands["timing"]["timeout_ms"], 600_000);
+    assert!(call.operands["timing"].get("execution_mode").is_none());
     assert_eq!(
         call.operands["promoted_fields"],
         serde_json::json!({
@@ -2369,6 +2371,21 @@ workflow triage_flow {
 
     // Calling triage_untrusted without endorse_with fails closed.
     reject(&source.replace("    endorse_with: approve\n", ""), "E0401");
+
+    reject(
+        &source.replace(
+            "    timeout: 10m",
+            "    timeout: 10m\n    execution_mode: \"suspend_wait\"\n    suspend_timeout: 1m",
+        ),
+        "E0701",
+    );
+    reject(
+        &source.replace(
+            "    timeout: 10m",
+            "    timeout: 10m\n    reconcile_timeout: 1m",
+        ),
+        "E0702",
+    );
 
     // Omitting a business argument from decide.bind fails closed.
     reject(&source.replace(", in.sponsor_fee_cents", ""), "E0506");

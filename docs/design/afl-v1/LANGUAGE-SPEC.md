@@ -220,6 +220,7 @@ workflow quick_pr_check {
        `sha1:<hex>` commit IDs and normalize them to the Git object IDs used in signed evidence.
   - **Loop Rule (`ReviseExit`, `SeqFor`, `for_each`, `for_batch`):** `revise(max_iterations: e)` sets `pc_body = pc_entry ⊓ Trust(e)` and carries per-field state + `pc_trust` across iterations; `SeqFor`, `for_each`, and `for_batch` likewise meet `Trust(PathExpr)` into **`pc_body` and `pc_after`** (when `len(list) == 0`, `SeqFor` emits `initial` under `pc_entry ⊓ Trust(PathExpr)`). Every `ReviseExit` terminal (`continue`, `break`, `abort`) computes its outgoing trust from exact statement continuation **`pc_stmt`**, carrying `pc_after = pc_stmt`. Executing `continue { next_state }` on final iteration `N - 1` atomically updates `state := next_state` before `on_exhaust: emit_state` emits `(state, pc_after)` (`break` on iteration `N - 1` takes normal exit precedence; `max_iterations == 0` emits `initial` under `pc_entry ⊓ Trust(e)`).
   - **Triage Promotion Contract (`@std/agent.triage_untrusted@1`):** Promoted identity/config fields (`VerifiedOp`) are verified at compile & runtime to be byte-identical (by canonical JCS) to arguments endorsed by `endorse_with` (`consumer_binding`); all LLM-synthesized text stays `TaskOutput`.
+    Triage executes synchronously and rejects `suspend_wait` and `reconcile_timeout`.
 
 For the local benchmark harness, `harness_integrity_digest` is the SHA-256 of the host-verified
 evaluator executable. The captured adapter pin separately binds the evaluator, candidate and
