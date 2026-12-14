@@ -5,6 +5,7 @@ import importlib.util
 import itertools
 import json
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -50,6 +51,23 @@ def copy_catalog_sources(root):
     shutil.copytree(ROOT / 'scripts/vendor/devrec', root / 'scripts/vendor/devrec')
     shutil.copyfile(ROOT / 'scripts/devrec_records.py', root / 'scripts/devrec_records.py')
     shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
+
+
+def copy_task_policy_sources(root, *, copy_schemas=True):
+    for name in ('.af/code-policy.toml', '.af/report-policy.toml', '.af/task-catalog.toml',
+                 'fixtures/issue-workflows/approved-code-policy.toml',
+                 'fixtures/issue-workflows/approved-report-policy.toml',
+                 'fixtures/issue-workflows/replacement-catalog.toml',
+                 'schemas/code-task-policy-v1.json', 'schemas/task-catalog-v2.json',
+                 'schemas/task-primitives-v1.json', 'schemas/task-provider-contracts-v1.json',
+                 'schemas/task-planner-settings-v1.json'):
+        if not copy_schemas and name.startswith('schemas/'):
+            continue
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, path)
+    for path in ('.af/task-packages', 'fixtures/issue-workflows/task-packages'):
+        shutil.copytree(ROOT / path, root / path)
 
 
 def copy_aflip_sources(root):
@@ -703,7 +721,7 @@ if mode == 'malformed':
             root = Path(tmp)
             scripts = root / 'scripts'
             scripts.mkdir()
-            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py'):
+            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'ci-step.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
             shutil.copy2(ROOT / 'scripts/test-classes.py', scripts / 'test-classes.py')
             for source in (ROOT / 'scripts').glob('test-*.py'):
@@ -783,8 +801,7 @@ if mode == 'malformed':
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             observed = tc.read(calls)
             task_plan = Path(observed['run']) / 'test-plan.json'
-            self.assertEqual(observed['args'], ['test-build', 'task-gate-check',
-                                                f'TEST_PLAN={task_plan}'])
+            self.assertEqual(observed['args'], ['task-local-check', f'TEST_PLAN={task_plan}'])
             self.assertEqual(observed['skip_file'], observed['run'] + '/skip-release-steps.txt')
             self.assertEqual(observed['skip_release_steps'], ' '.join(expected_skip))
             self.assertEqual({key: tc.read(task_plan)[key]
@@ -810,8 +827,7 @@ if mode == 'malformed':
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 observed = tc.read(calls)
                 task_plan = Path(observed['run']) / 'test-plan.json'
-                self.assertEqual(observed['args'], ['test-build', 'task-gate-check',
-                                                    f'TEST_PLAN={task_plan}'])
+                self.assertEqual(observed['args'], ['task-local-check', f'TEST_PLAN={task_plan}'])
                 self.assertEqual(observed['skip_release_steps'], want_skip)
                 self.assertEqual({key: tc.read(task_plan)[key]
                                   for key in ('profile', 'context', 'selected')},
@@ -1012,6 +1028,7 @@ if mode == 'malformed':
             shutil.copytree(ROOT / 'scripts', root / 'scripts')
             for directory in ('.config', 'schemas', '.github'):
                 shutil.copytree(ROOT / directory, root / directory)
+            copy_task_policy_sources(root, copy_schemas=False)
             # AF snapshots are read-only; this disposable fixture rewrites copied files.
             for path in root.rglob('*'):
                 if path.is_file() and not path.is_symlink():
@@ -2064,6 +2081,120 @@ class Metrics(unittest.TestCase):
 
 
 class TaskGateConfig(unittest.TestCase):
+    def test_policy_checks_review_settings_in_both_catalogs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            for relative in ('.af/task-catalog.toml',
+                             'fixtures/issue-workflows/replacement-catalog.toml'):
+                path = root / relative
+                original = path.read_text()
+                for old, new, diagnostic in (
+                    ('"gate" = "major"', '"gate" = "invalid"', r'review\.gate'),
+                    ('"gate" = "major"', '"gate" = []', r'review\.gate'),
+                    ('"bugs" = "advisory"', '"bugs" = "optional"', r'review\.reviewers\.bugs'),
+                    ('"bugs" = "advisory"', '"bugs" = true', r'review\.reviewers\.bugs'),
+                    ('"bugs" = "advisory"', '"source" = "advisory"', r'review\.reviewers name'),
+                    ('"max_rounds" = 2', '"max_rounds" = 17', 'review settings'),
+                    ('"clean_rounds" = 1', '"clean_rounds" = true', r'review\.clean_rounds'),
+                    ('"generation" = 2', '"extra" = 2', 'unknown member "extra"'),
+                    ('"generation" = 2', '"generation" = 2.0', 'review settings'),
+                ):
+                    with self.subTest(catalog=relative, replacement=new):
+                        self.assertIn(old, original)
+                        path.write_text(original.replace(old, new, 1))
+                        with self.assertRaisesRegex(ValueError, diagnostic) as failed:
+                            tc.audit_task_policy(root)
+                        self.assertIn(path.name, str(failed.exception))
+                for gate in ('minor', 'major', 'blocker'):
+                    path.write_text(original.replace('"gate" = "major"', f'"gate" = "{gate}"')
+                                    .replace('"bugs" = "advisory"', '"bugs" = "required"'))
+                    tc.audit_task_policy(root)
+                path.write_text(original)
+
+    def test_policy_checks_closed_catalog_shape_in_both_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            for relative in ('.af/task-catalog.toml',
+                             'fixtures/issue-workflows/replacement-catalog.toml'):
+                path = root / relative
+                original = path.read_text()
+                for old, new, diagnostic in (
+                    ('"no_match" = "refuse"', '"unexpected" = true', 'unknown member'),
+                    ('"no_match" = "refuse"', '', 'unexpected catalog fields'),
+                    ('["packages"."backlog/triage"]', '["packages"."bad package"]', 'invalid member name'),
+                    ('["packages"."backlog/triage"]', '["packages"."backlog//triage"]',
+                     'invalid native package name'),
+                    ('"digest" = "sha256:', '"digest" = "sha999:', 'packages.backlog/triage.digest'),
+                    ('"distinct_models" = true', '"unknown" = true', 'missing distinct_models'),
+                    ('"command_workers_by_package" = true', '"command_workers_by_package" = 1',
+                     'independence.command_workers_by_package'),
+                    ('["kinds"]', '["kinds"', 'Expected'),
+                    ('"triage" = "backlog/triage-kind"', '"triage" = "backlog/triage"', 'kinds.triage'),
+                    ('"tokens" = 32768', '"tokens" = 9007199254740992', 'provider_admission.tokens'),
+                    ('"wall_ms" = 45000', '"wall_ms" = true', 'provider_admission.wall_ms'),
+                    ('"backlog/triage-author" = "codex-personal"', '"backlog/triage-author" = "../account"',
+                     'providers.backlog/triage-author'),
+                ):
+                    with self.subTest(catalog=relative, replacement=new):
+                        self.assertIn(old, original)
+                        path.write_text(original.replace(old, new, 1))
+                        with self.assertRaisesRegex(ValueError, re.escape(diagnostic)) as failed:
+                            tc.audit_task_policy(root)
+                        self.assertIn(path.name, str(failed.exception))
+                path.write_text(original)
+
+            (root / 'fixtures/issue-workflows/approved-report-policy.toml').unlink()
+            with self.assertRaisesRegex(ValueError, r'replacement-catalog.toml: report_policy'):
+                tc.audit_task_policy(root)
+
+    def test_policy_parity_allows_operator_bindings_and_refuses_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            # The live and fixture catalogs already bind kimi-implementer differently.
+            tc.audit_task_policy(root)
+            live = root / '.af/task-catalog.toml'
+            original = live.read_text()
+            live.write_text(original.replace('"allow_targeted_repairs" = false',
+                                             '"allow_targeted_repairs" = true'))
+            with self.assertRaisesRegex(ValueError, 'allow_targeted_repairs differs'):
+                tc.audit_task_policy(root)
+            live.write_text(original.replace('"af.task-catalog/2"', '"af.task-catalog/99"'))
+            with self.assertRaisesRegex(ValueError, 'task-catalog.toml.schema'):
+                tc.audit_task_policy(root)
+            live.write_text(original)
+            (root / '.af/code-policy.toml').write_text('schema = "af.code-task-policy/1"\n')
+            with self.assertRaisesRegex(ValueError, 'differs from approved-code-policy'):
+                tc.audit_task_policy(root)
+
+    def test_policy_refuses_identical_invalid_code_policies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            copy_task_policy_sources(root)
+            paths = [root / '.af/code-policy.toml',
+                     root / 'fixtures/issue-workflows/approved-code-policy.toml']
+            original = paths[0].read_text()
+            for old, new, error in (
+                ('check_wall_ms = 5400000', 'check_wall_ms = 5400001', 'check_wall_ms'),
+                ('require_container = false', 'require_container = true', 'excluded shape|no value'),
+                ('required = true', 'required = false', 'both be required'),
+                ('name = "kernel"', 'name = "other"', 'must match its table key'),
+                ('offline = true', 'offline = false', 'checks.markdownlint.offline'),
+                ('"npm_cache"', '"cargo_target"', 'duplicate|not unique'),
+                ('hard_max_bytes = 34359738368', 'hard_max_bytes = 1', 'below warm.max_bytes'),
+                ('checks = ["kernel"]', 'checks = ["absent"]', 'must name local checks'),
+                ('metric = "elapsed_ms"', 'metric = "absent"', 'unknown measure or metric'),
+                ('provenance = "literal"', 'provenance = "untrusted"', 'invalid program or argument'),
+            ):
+                with self.subTest(replacement=new):
+                    self.assertIn(old, original)
+                    for path in paths:
+                        path.write_text(original.replace(old, new))
+                    with self.assertRaisesRegex(ValueError, error):
+                        tc.audit_task_policy(root)
+
     def test_task_gate_presets_and_checked_in_config_invariants(self):
         self.assertIn('task-gate-v1.json', tc.schema_documents())
         # Validate general invariants on the live repo config so operators can reconfigure
@@ -2163,20 +2294,25 @@ class TaskGateConfig(unittest.TestCase):
             shutil.copyfile(ROOT / 'Makefile', root / 'Makefile')
             copy_aflip_sources(root)
             for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'ci-step.py',
-                         'test-class-python.py'):
+                         'test-class-python.py', 'gate_test_evidence.py'):
                 shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
             for shell_name in ('verify.sh', 'verify-body.sh'):
                 (scripts / shell_name).chmod(0o755)
             shutil.copyfile(ROOT / 'scripts/test-classes.py', scripts / 'real-test-classes.py')
             (root / '.config').mkdir()
             copy_catalog_sources(root)
+            copy_task_policy_sources(root)
+            shutil.copytree(ROOT / 'scripts/performance/perflab/_vendor',
+                            scripts / 'performance/perflab/_vendor')
             tc.write(root / '.config/test-quarantine.json', EMPTY_QUARANTINE)
             tc.write(root / '.config/task-gate.json', {
                 'schema': 'af.task-gate/1',
                 'labels': ['release:fast', 'no-e2e'],
                 'exclude_release_steps': ['dev-release-tests'],
             })
-            (root / 'schemas').mkdir()
+            for name in ('json_subset.py', 'values.py'):
+                shutil.copyfile(ROOT / 'scripts/performance/perflab' / name,
+                                scripts / 'performance/perflab' / name)
             for name in tc.schema_documents():
                 shutil.copyfile(ROOT / 'schemas' / name, root / 'schemas' / name)
             for source in (ROOT / 'crates').glob('*/tests/it/main.rs'):
@@ -2200,11 +2336,20 @@ class TaskGateConfig(unittest.TestCase):
             for name in sorted(payloads):
                 path = scripts / name
                 path.parent.mkdir(exist_ok=True)
-                path.write_text(sample if name in unittest_wrapped else 'pass\n')
+                if name == 'test-test-classes.py':
+                    path.write_text(
+                        'import unittest\nclass TaskGateConfig(unittest.TestCase):\n'
+                        '    def test_task_gate_presets_and_checked_in_config_invariants(self): pass\n'
+                        '    def test_task_gate_schema_and_reader_reject_empty_and_unknown_labels(self): pass\n'
+                        'if __name__ == "__main__": unittest.main()\n')
+                else:
+                    path.write_text(sample if name in unittest_wrapped else 'pass\n')
+            (scripts / 'contract-inventory.py').write_text(
+                'import os\nraise SystemExit(97 if os.getenv("FAIL_INVENTORY") else 0)\n')
             (scripts / 'test-classes.py').write_text(
                 'import json, pathlib, subprocess, sys\n'
                 'cmd = sys.argv[1]\n'
-                'if cmd in ("plan", "task-gate"):\n'
+                'if cmd in ("plan", "task-gate", "non-rust-only", "policy", "audit"):\n'
                 '    raise SystemExit(subprocess.call([sys.executable, "scripts/real-test-classes.py", *sys.argv[1:]]))\n'
                 'if cmd == "execute":\n'
                 '    plan = json.loads(pathlib.Path(sys.argv[sys.argv.index("--plan") + 1]).read_text())\n'
@@ -2216,7 +2361,8 @@ class TaskGateConfig(unittest.TestCase):
             tools.mkdir()
             (tools / 'python3').symlink_to(sys.executable)
             cargo = tools / 'cargo'
-            cargo.write_text(f'#!{sys.executable}\nimport sys\nsys.exit(0)\n')
+            cargo.write_text(f'#!{sys.executable}\nimport os, sys\n'
+                             'sys.exit(96 if sys.argv[1] == "fmt" and os.getenv("FAIL_FMT") else 0)\n')
             cargo.chmod(0o755)
             hostile_skip = root / 'hostile-skip.txt'
             hostile_skip.write_text('dev-release-tests\naf-pin\n')
@@ -2268,6 +2414,152 @@ class TaskGateConfig(unittest.TestCase):
                         class_labels = [r['label'] for r in records
                                         if r['stage'] == 'tests' and r['label'].startswith('class-')]
                         self.assertEqual(class_labels, want_classes)
+                    if cmd[-2:] == ['--profile', 'task']:
+                        labels = [r['label'] for r in records]
+                        self.assertEqual(labels[:5], [
+                            'fmt', 'test-catalog', 'task-policy', 'contract-inventory', 'test-build'])
+                        self.assertEqual(labels.count('contract-inventory'), 1)
+                        self.assertEqual(labels.count('test-catalog'), 1)
+                        evidence = [json.loads(line.removeprefix('test evidence '))
+                                    for line in result.stdout.splitlines() if line.startswith('test evidence ')]
+                        self.assertTrue(any(row['counts'] == dict(passed=1, failed=0, skipped=0)
+                                            for row in evidence))
+
+            task = ['bash', str(scripts / 'verify.sh'), '--profile', 'task']
+            snapshot = 'sha256:' + 'a' * 64
+            config_scope = dict(AF_CHECK_SOURCE_SNAPSHOT=snapshot,
+                                AF_CHECK_TASK_GATE_WHITESPACE_ONLY='1',
+                                AF_CHECK_CHANGED_FILES_LIST='.config/task-gate.json')
+
+            def run_task(overrides=(), **settings):
+                report.unlink(missing_ok=True)
+                result = subprocess.run(task + list(overrides), cwd=root, env=dict(
+                    base_env, AF_CHECK_REPORT=str(report), **settings), capture_output=True,
+                    text=True, timeout=20)
+                return result, [json.loads(line)['label'] for line in report.read_text().splitlines()
+                                if 'label' in json.loads(line)]
+
+            # Fresh invocations revalidate even after success under the same shared Cargo target.
+            failed, labels = run_task(FAIL_FMT='1')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(labels, ['fmt'])
+            failed, labels = run_task(FAIL_INVENTORY='1')
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy', 'contract-inventory'])
+            for relative in ('.af/task-catalog.toml',
+                             'fixtures/issue-workflows/replacement-catalog.toml'):
+                catalog = root / relative
+                original = catalog.read_text()
+                author = '"backlog/triage-author"'
+                child = '"issue-internal/review"'
+                alias = 'Codex_local-2'.ljust(128, 'X')
+
+                def without_pin(name):
+                    updated, count = re.subn(
+                        rf'(?m)^\["packages"\.{re.escape(name)}\]\n[^\[]*', '', original)
+                    self.assertEqual(count, 1)
+                    return updated
+
+                cases = (
+                    ('"gate" = "major"', '"gate" = "invalid"', 'review.gate'),
+                    ('"version" = "1.0.1"', '"version" = "1.0"', 'packages.backlog/triage.version'),
+                    ('"version" = "1.0.1"', '"version" = "9.0.0"', 'disagrees with its pin'),
+                    ('".af/task-packages/backlog/triage"', '"../outside"', 'packages.backlog/triage.path'),
+                    ('"triage" = "backlog/triage-kind"', '"triage" = "absent"', 'kinds.triage'),
+                    ('"tokens" = 32768', '"tokens" = 0', 'provider_admission.tokens'),
+                    ('"backlog/triage-author" = "codex-personal"', '"absent" = "codex-personal"',
+                     'providers: expected bindings'),
+                    ('"codex-personal"', f'"{alias}X"', 'invalid Provider alias'),
+                    ('"codex-personal"', '"_codex-local"', 'invalid Provider alias'),
+                )
+                invalid_catalogs = []
+                for old, new, diagnostic in cases:
+                    self.assertIn(old, original)
+                    invalid_catalogs.append((new, original.replace(old, new, 1), diagnostic))
+                invalid_catalogs.extend((
+                    ('missing worker and provider', without_pin(author).replace(
+                        f'{author} = "codex-personal"\n', '', 1),
+                     "Pipeline backlog/triage slot author: expected pinned Worker 'backlog/triage-author'"),
+                    ('missing child pipeline', without_pin(child),
+                     "expected pinned child Pipeline 'issue-internal/review'"),
+                ))
+                triage = catalog.parent / 'task-packages/backlog/triage/pipeline.toml'
+                caller = catalog.parent / 'task-packages/impl/default-codex/pipeline.toml'
+                invalid_manifests = (
+                    (triage, f'worker = {author}', 'worker = "backlog/triage-kind"',
+                     "expected pinned Worker 'backlog/triage-kind'"),
+                    (caller, f'"pipeline" = {child}', f'"pipeline" = {author}',
+                     "expected pinned child Pipeline 'backlog/triage-author'"),
+                )
+
+                def assert_rejected(diagnostic):
+                    failed, labels = run_task()
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(catalog.name, failed.stderr)
+                    self.assertIn(diagnostic, failed.stderr)
+                    self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
+                    report.unlink()
+                    failed = subprocess.run(['make', 'check-config'], cwd=root,
+                                            env=dict(base_env, AF_CHECK_REPORT=str(report)),
+                                            capture_output=True, text=True, timeout=20)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn(catalog.name, failed.stderr)
+                    self.assertIn(diagnostic, failed.stderr)
+                    self.assertEqual([json.loads(line)['label']
+                                      for line in report.read_text().splitlines()],
+                                     ['task-policy'])
+
+                for case, text, diagnostic in invalid_catalogs:
+                    with self.subTest(catalog=relative, case=case):
+                        catalog.write_text(text)
+                        assert_rejected(diagnostic)
+                catalog.write_text(original)
+                for manifest, old, new, diagnostic in invalid_manifests:
+                    with self.subTest(catalog=relative, replacement=new):
+                        contents = manifest.read_text()
+                        self.assertIn(old, contents)
+                        # copytree preserves modes from the sealed source on this private copy.
+                        manifest.chmod(manifest.stat().st_mode | stat.S_IWUSR)
+                        manifest.write_text(contents.replace(old, new, 1))
+                        try:
+                            assert_rejected(diagnostic)
+                        finally:
+                            manifest.write_text(contents)
+
+                # The real fixtures include forward references and empty lists. An operator
+                # can bind a different alias at the native length limit in each catalog.
+                catalog.write_text(original.replace('"codex-personal"', f'"{alias}"', 1))
+                result, labels = run_task()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('test-build', labels)
+                result = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                catalog.write_text(original)
+            for scope, overrides in (
+                (config_scope, ()),
+                ({'AF_CHECK_CHANGED_FILES_LIST': 'docs/ordinary.md'}, ()),
+                (dict(config_scope, AF_CHECK_CHANGED_FILES_LIST='.config/task-gate.json\nCargo.toml'), ()),
+                (dict(config_scope, AF_CHECK_SOURCE_SNAPSHOT=''), ()),
+                (dict(config_scope, AF_CHECK_TASK_GATE_WHITESPACE_ONLY=''), ()),
+                (config_scope, ('--label', 'test:functional')),
+            ):
+                with self.subTest(scope=scope, overrides=overrides):
+                    result, labels = run_task(overrides, **scope)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    skipped = (scope == config_scope and not overrides
+                               or scope.get('AF_CHECK_CHANGED_FILES_LIST') == 'docs/ordinary.md')
+                    self.assertEqual('rust-build-not-run' in labels, skipped)
+                    self.assertEqual('fmt' in labels, not skipped)
+                    self.assertEqual('test-build' in labels, not skipped)
+                    self.assertEqual(labels.count('contract-inventory'), 1)
+
+            tc.write(root / '.config/task-gate.json', {
+                'schema': 'af.task-gate/1', 'labels': ['invalid'], 'exclude_release_steps': [],
+            })
+            failed, labels = run_task()
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual(labels, ['fmt', 'test-catalog'])
 
     def test_task_gate_check_omits_excluded_step_without_faking_pass_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -471,12 +471,75 @@ regression does not establish that outer-run admission or independent goal evalu
 `verify.sh` retains the native ownership wrapper; `verify-body.sh` owns the complete gate body.
 With no arguments or `--profile full` it runs full `make check`; `--profile fast` writes
 a gate-context `release:fast` plan into the private run directory, then runs `test-build` before
-`check-classes`; `--profile task` (or `--gate-config CONFIG.json`, with optional `--label`,
-`--exclude-release-step` and `--include-release-step` overrides) resolves `.config/task-gate.json`
-through `scripts/test-classes.py task-gate` and passes any configured
-`AF_GATE_SKIP_RELEASE_STEPS` to `check-classes`.
+`check-classes`. For `--profile task`, the wrapper checks applicable Rust formatting before
+resolving `.config/task-gate.json`. The local Make graph then checks policy parity and the
+required contract inventory before compilation. Release checks in that graph use the same
+inventory execution, and profile resolution supplies the base catalog audit. Every new
+invocation validates its inputs again.
+The profile accepts `--config CONFIG.json`, `--label`, `--exclude-release-step` and
+`--include-release-step`. The standalone `--gate-config CONFIG.json` keeps its existing route.
 Explicit `--test-plan PLAN.json` selects `check-classes` as before, keeping its evidence
 beneath the existing private gate output.
+
+For an intermediate configuration repair, run `make check-config` from the checkout. It checks
+the test catalog, Task gate config and contract inventory, and runs focused Python contract tests.
+Both this command and the local Task profile validate the installed and staged Task catalogs
+against the published schema and the project's authority layout. Each catalog resolves every
+Pipeline slot to a pinned Worker and every call to a pinned child Pipeline, including references
+to packages listed later. Provider aliases can differ across catalogs and must match the native
+ASCII name grammar and 128-byte limit. Native capture still verifies package digests and
+validates manifests. Exact Task compilation checks Pipeline contracts, and native admission
+resolves aliases against the operator's configuration. The preflight also validates the approved
+code policy against its contract and checks byte parity and targeted-repair setting parity.
+For package or reviewer catalog edits that affect native admission, also run the affected Rust
+fixtures:
+
+```sh
+cargo nextest run --workspace --locked --profile ci --no-tests fail -E 'binary_id(=af-runner::contract_inventory) | (binary_id(=af::it) & test(/^catalog_digest::|^issue_workflows::/))'
+```
+
+The ordinary AF Task gate, PR checks, and full release verification still apply. The local gate
+also uses the audited Rust-independent route when the kernel proves the entire diff consists
+of outer whitespace in the regular file `.config/task-gate.json` and there are no profile
+overrides. Content changes, missing proof, and mixed diffs use the applicable normal gate.
+See [the local verification decision](adr/2026-12-13-order-local-task-verification.md).
+
+Task-profile check logs include bounded `test evidence` JSON lines for nextest runs and wrapped
+Python tests. Review both retained stdout and stderr with the Task check receipt and its
+confinement evidence when available. In `af task show TASK_ID --json`, the check report names
+its `receipt_id`. In the Task Store, that receipt's `payload.checks` map names each check result,
+which in turn names its `stdout` and `stderr` blobs. The Store places each object beneath
+`cas/objects/<first two hex digits>/<remaining hex digits>`.
+Each `test evidence` line identifies the source Snapshot when AF supplies it, the argv and
+its SHA-256 digest, the underlying exit, harness case names and outcomes, and nextest's
+observed selection counts where available. Small records keep `argv` and `cases` inline.
+For a larger record, read the following `test-evidence-chunk` lines in the same stdout blob,
+up to the next `test evidence` line. Reassemble each field in zero-based `index` order:
+
+- When `argv_chunks` is positive, concatenate the decoded `argv_json` strings, verify the
+  UTF-8 bytes against `argv_sha256`, then parse the concatenation as the exact argv array.
+- When `case_chunks` is present, concatenate the chunks' `cases` arrays in order.
+
+Use the advertised chunk counts to detect missing records. The log bounds each line to
+8 KiB, accepts up to 512 KiB of encoded argv JSON, and emits up to 256 case chunks per
+invocation. `argv_truncated` or `names_truncated` marks evidence omitted at a bound.
+The `junit` state and `selected_without_case` distinguish missing reports and unobserved
+cases from an empty selection. Test bodies that return early can still report harness
+success. Assertion execution remains unobserved. To capture the same observations for a focused nextest run
+from a writable checkout, use the wrapper with the exact same selection:
+
+```sh
+AF_FOCUSED_TEST_EVIDENCE=1 python3 scripts/nextest-gate.py --workspace --locked --profile ci --no-tests fail -E 'binary_id(=af-runner::contract_inventory)'
+```
+
+That manual invocation has no AF Snapshot or kernel confinement receipt. The existing
+nextest JUnit and filter files remain available in their normal output locations.
+
+The offline AFL trust cases run through the production CLI on hosts without a machine anchor.
+On provisioned hosts the CLI tests assert machine-anchor precedence. The `lang::trust::tests`
+cases run the complete owner-anchor assertions on either host through the unit-test executable
+with a private admission file, including the unsigned trust scaffold refusal.
+
 Native `execute` explicitly passes `--build-scope plan`: every selected variant compiles before
 the first successful build-stage receipt. Independent hosted `run` defaults to
 `--build-scope class`: functional, e2e and uix compile the default workspace inventory only,

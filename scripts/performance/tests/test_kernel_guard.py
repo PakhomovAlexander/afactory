@@ -341,7 +341,8 @@ class Staged(support.TempDir):
         original = self.repin(root) + "\n"
         repo.commit("protected source")
         clean = self.path("clean")
-        repo.git("clone", "-q", "--local", root, clean)
+        # Use Git transport so auto-maintenance cannot remove loose objects during hardlinking.
+        repo.git("clone", "-q", "--no-local", root, clean)
         self.assertEqual(self.harness(clean, "--check").stdout, original)
         self.assertEqual(self.harness(root, "--write").stdout, original)
         self.assertEqual(self.exports(root), self.exports(clean))
