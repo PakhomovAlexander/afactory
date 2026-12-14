@@ -18,6 +18,9 @@ pub use monitor::{
     MonitorEpochState, MonitorMode, MonitorOutcome, MonitorPhase, MonitorPollSchedule,
 };
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use schema::create_fixture;
+
 #[cfg(test)]
 mod tests;
 

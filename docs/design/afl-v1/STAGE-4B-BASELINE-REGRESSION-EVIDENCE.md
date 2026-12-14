@@ -251,3 +251,92 @@ zero ignored or skipped, and exit 0 in 0.569 s wall time. The changelog note che
 in 0.052 s. Markdown lint checked three files with zero errors and exit 0 in 0.603 s wall
 time using an offline copy of the npm cache. The regressions inherit the existing functional
 classification for `afl-engine`.
+
+## 4B29 current rooted winner repeated in a later epoch
+
+The supplied full AF review of 79 paths at `af0a968f2f32` returned `changes_requested`.
+Bugs reported the current-baseline blocker in `bench.rs`. Correctness reported no findings,
+and the Kernel and Markdown checks passed. That verdict stands.
+
+The fixture-only run used Task Snapshot
+`sha256:1ce5d49a895c66772e625c8a1115ae699c4ee5cd79f9efb353e1e4f6bd575cef`.
+The sandbox has no Git metadata to verify the review's commit independently.
+A byte comparison confirmed that the fixture-only run kept the captured production reducer
+intact. These hashes are the raw SHA-256 of the source bytes.
+
+| Source | SHA-256 |
+| --- | --- |
+| Captured `bench.rs` | `a8c514d09bc4e580ef338a0a718b5179746a45b1d83bad4fa75341598ff59bc2` |
+| Captured and fixture-only `bench.rs` before the test module | `2268f803e0d549c113ab0edfa7d500097bae629a988324b567feed5806e6c007` |
+| Initial fixture-only `bench.rs` | `204ba569235964717f5955547a9afc03b19cda14a63e72e462f37edc57338cea` |
+| Paired fixture-only `bench.rs` | `d06c1aac304ccd77b0553f8f8c4813b0cdc7da2900e3661a783736bbd5b9faec` |
+| Fixed `bench.rs` | `dde7dec13a4a1d308ed2342bf43b13d0953b8bfd0ede76eec945d084f1916c6b` |
+| Paired `storage/mod.rs` (both runs) | `64086fa0e330ea48d1e6b44a2574358243b394e78a981f9cc49ea33cc3477839` |
+| Paired `storage/schema.rs` (both runs) | `11f8f6600e65ac09ffca24449a6e94d5dbac16d2c92769586133286440e5c378` |
+
+The two `rooted_winner_ignores_later_repeat_*` tests admit three signed trial receipts
+through `verify_run_patch`. Native `evaluate_delta` accepts the rooted epoch-0 winner
+with score 80 against the suite's 100 and supplies its recorded delta digest. The epoch-1
+repeat has the same root, report digest, score, worker fingerprint, harness, base and commit.
+The fixture stores the trial receipts in both insertion orders and explicitly exercises both
+orders at the lookup boundary. A distinct epoch-2 trial uses the accepted epoch-0 commit as
+its base. The tests assert that the lookup selects `fk1:search@0/successor_b` and that native
+evaluation returns `is_improvement = true`, `measured_score = 70` and report digest
+`sha256:805e38e4922c191ed46716bcd8860d7d6fb295969b34e0db0ef505bbf7fec726`.
+After admitting all the trials and evaluating epoch 0, both fixture-only tests returned
+`ambiguous attested benchmark trial` for the lookup and epoch-2 evaluation. Both assertions
+pass after the fix with identical regression fixture code. Nextest reported 0.040 s and
+0.054 s for the two fixture-only failures and 0.043 s and 0.048 s for the corresponding passes.
+
+The ancestor and outer-pair tests retain suite A's baseline and refuse suite B's genuine
+ambiguity in both orders. The later-only control requires
+`attested benchmark trial is later than its delta` when both matches are from a later
+iteration. The incomparable control retains `ambiguous attested benchmark trial` when one
+of two possible producers belongs to a different loop. Same-epoch producer pairs, current
+and stale lineage, unproven chains, and superseded-baseline controls remain in the selection.
+
+Both runs used the pinned Rust 1.88.0 and cargo-nextest 0.9.132 from the repository root.
+
+```sh
+export PATH="/home/lab/.cargo/bin:/home/lab/.local/bin:$PATH" RUSTUP_HOME=/home/lab/.rustup CARGO_HOME=/home/lab/.cargo
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=3 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+time cargo nextest run --workspace --lib --locked --profile ci -E 'binary_id(=afl-engine) & test(/^reducer::bench::tests::/)'
+time cargo nextest run --workspace --lib --locked --profile ci -E 'binary_id(=afl-engine) & test(/^reducer::bench::tests::root(less|ed)_winner_/)'
+```
+
+| Run | Selected | Passed | Failed | Ignored in selection | Skipped tests | Skipped binaries | Exit | Nextest time | Command wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial fixture, full benchmark module | 42 | 24 | 18 | 0 | 42 | 29 | 100 | 0.422 s | 234.171 s |
+| Paired fixture only | 23 | 21 | 2 | 0 | 61 | 29 | 100 | 0.271 s | 8.783 s |
+| With reducer fix | 24 | 24 | 0 | 0 | 61 | 29 | 0 | 0.240 s | 2.743 s |
+
+All selected tests ran. Nextest's skip counts cover tests and binaries outside the filter.
+Command wall time includes building and listing. The initial broader run refused 18 Store
+creations with `NotPrivate`, including the two new cases, because the sandbox filesystem
+root reports UID 65534 for the UID 1000 test process. The paired runs use the existing
+private-directory Store fixture for the two new reducer tests and leave public Store admission
+and its tests intact. The broader run remains an environment-limited failure. The fixed
+selection has one additional test because the previously combined later-only and incomparable
+controls now assert distinct errors. The new tests inherit the functional inventory entry for
+the `afl-engine` library binary.
+
+```sh
+time cargo fmt --all
+time cargo fmt --all -- --check
+time cargo clippy --workspace --all-targets -- -D warnings
+time python3 -I scripts/test-changelog-notes.py
+time python3 -I scripts/changelog-notes.py --check
+export npm_config_cache="$PWD/target/4b29-npm-cache" npm_config_offline=true
+time npx --yes markdownlint-cli2@0.22.1 docs/design/afl-v1/STAGE-4B-BASELINE-REGRESSION-EVIDENCE.md docs/design/afl-v1/LANGUAGE-SPEC.md changelog.d/afl-benchmark-current-winner-chronology.md
+```
+
+Fixture-only formatting exited 0 in 11.409 s. Candidate formatting completed in 5.526 s
+and its check in 5.682 s, both with exit 0.
+Workspace Clippy completed in 126.703 s with exit 0. The changelog tests ran 13 tests with
+13 passes, zero failures, zero ignored or skipped, and exit 0 in 1.392 s wall time. The
+changelog note check exited 0 in 0.095 s. Markdown lint used a local copy of the npm cache
+and checked three files with zero errors and exit 0 in 1.712 s.
+
+The `review_or_targeted_fixes` path retains independent fix verification, both Bugs and
+Correctness reviews after checks, evaluation and all mandatory gates. This evidence records
+local implementation checks. Stage 6 remains deferred.

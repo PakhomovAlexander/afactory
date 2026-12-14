@@ -1006,7 +1006,6 @@ fn trial_has_current_suite_baseline(
             history,
             trial.lineage(),
             &scope,
-            true,
             |prior, root| {
                 frame_epoch_order(&prior.frame) < trial_epoch
                     && proves_disjoint_root(proofs, prior, root)
@@ -1102,18 +1101,16 @@ fn prove_disjoint_suite_baseline(
     // earlier epochs. It cannot re-enter a proof for the same ambiguity.
     let mut proofs = Vec::new();
     for delta in earlier.into_iter().chain(std::iter::once(target)) {
-        let trials = matching_recorded_trials(
+        let possible_producers = matching_recorded_trials(
             patches,
             None,
             &delta.candidate_report,
             delta.measured_score,
             &delta.worker_fingerprint,
             &delta.harness_integrity_digest,
-        );
-        let possible_producers = trials
-            .clone()
-            .filter(|trial| !trial_is_later_than_delta(trial, delta));
-        if select_recorded_trial(trials).is_err()
+        )
+        .filter(|trial| !trial_is_later_than_delta(trial, delta));
+        if select_recorded_trial(possible_producers.clone()).is_err()
             && let Some(roots) = possible_producers
                 .map(|trial| {
                     let root = trial.root_suite_frame.as_deref()?;
@@ -1121,7 +1118,6 @@ fn prove_disjoint_suite_baseline(
                         .then_some(root)
                 })
                 .collect::<Option<Vec<_>>>()
-            && !roots.is_empty()
         {
             proofs.push((delta, roots));
         }
@@ -1143,7 +1139,6 @@ fn current_winning_baseline<'a, 'b>(
         deltas.iter(),
         lineage,
         scope,
-        false,
         |delta, root| prove_disjoint_suite_baseline(suites, patches, deltas, delta, root),
     )?;
     Ok(select_winning_baseline(&winners, direction))
@@ -1155,7 +1150,6 @@ fn recorded_winners<'a, 'b>(
     deltas: impl Iterator<Item = &'b RecordedDelta> + Clone,
     lineage: BenchLineage<'_>,
     scope: &SearchScope,
-    reconstructing_history: bool,
     mut skip_ambiguity: impl FnMut(&'b RecordedDelta, &str) -> bool,
 ) -> Result<Vec<(&'b RecordedDelta, &'a RecordedMeasurement)>> {
     let (loop_prefix, root) = match scope {
@@ -1176,7 +1170,7 @@ fn recorded_winners<'a, 'b>(
         }
         // A historical delta can omit the root even when its producing trial
         // recorded it. The current search's root cannot identify that trial.
-        let matching = matching_recorded_trials(
+        let mut matching = matching_recorded_trials(
             patches,
             delta_root,
             &delta.candidate_report,
@@ -1184,14 +1178,13 @@ fn recorded_winners<'a, 'b>(
             &delta.worker_fingerprint,
             &delta.harness_integrity_digest,
         );
-        // The current lookup uses ambiguity to trigger the disjointness
-        // proof. Inside that proof, reconstruct each winner using trials
-        // that could have produced its historical delta.
+        // Apply chronology to each delta before deciding whether its producer
+        // is unique or needs a disjointness proof.
         let possible = matching
             .clone()
-            .filter(|trial| !reconstructing_history || !trial_is_later_than_delta(trial, delta));
+            .filter(|trial| !trial_is_later_than_delta(trial, delta));
         let patch = match select_recorded_trial(possible) {
-            Ok(None) if matching.clone().next().is_some() => {
+            Ok(None) if matching.next().is_some() => {
                 return Err(Error::Invalid(
                     "attested benchmark trial is later than its delta",
                 ));
@@ -2204,12 +2197,12 @@ mod tests {
         assert_eq!(eval1_via_patch["is_improvement"], true);
         assert_eq!(eval1_via_patch["measured_score"], 580);
 
-        // The legacy trial has no explicit root. A later equal report cannot
-        // borrow its winning evaluation, even if only the original base fits.
+        // The legacy trial has no explicit root. A same-epoch duplicate
+        // leaves its winning evaluation ambiguous even if only the original base fits.
         record_completed_effect(
             &mut store,
             &exec,
-            "fk1:search@1/duplicate",
+            "fk1:search@0/duplicate",
             RUN_PATCH,
             json!({
                 "repo_ref": "acme/af-engine",
@@ -5680,7 +5673,7 @@ mod tests {
         ([suite_a, suite_b], trial_b, delta_b)
     }
 
-    fn assert_signed_rootless_winner_trial(trial: &RecordedMeasurement) {
+    fn signed_winner_trial_receipt(trial: &RecordedMeasurement) -> (Value, Value) {
         let patch_ref = format!("artifact:{}@text/x-patch:10", hash(b"patch input"));
         let diff_digest = hash(b"cumulative diff");
         let args = json!({
@@ -5716,6 +5709,11 @@ mod tests {
             )
             .unwrap()
         );
+        (args, output)
+    }
+
+    fn assert_signed_rootless_winner_trial(trial: &RecordedMeasurement) {
+        let (args, output) = signed_winner_trial_receipt(trial);
         verify_attestation(
             &test_anchor(&trial.harness_integrity_digest),
             "run-bench-1",
@@ -5765,6 +5763,177 @@ mod tests {
                 .frame,
             patches[0].frame
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn check_rooted_winner_with_later_repeat(reverse: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::storage::create_fixture(&dir, "bench.store").unwrap();
+        let pin = test_pin();
+        let policy = stub_policy(&pin);
+        let anchor = test_anchor(&pin.adapter_digest);
+        let host = StubHost {
+            anchor: Some(anchor.clone()),
+            cancel: AtomicBool::new(false),
+        };
+        let exec = stub_exec(&host, &policy);
+        let ([_, mut suite], _, _) = rootless_winner_fixture();
+        suite
+            .harness_integrity_digest
+            .clone_from(&pin.adapter_digest);
+        let (winner, accepted) = signed_rooted_successor(&suite, &suite.report_digest, 0, 80);
+        let repeat = RecordedMeasurement {
+            frame: "fk1:search@1/repeat_b".into(),
+            ..winner.clone()
+        };
+        let (candidate, next) = signed_rooted_successor(&winner, &accepted.report_digest, 2, 70);
+
+        let record_suite = |store: &mut Store| {
+            record_completed_effect(
+                store,
+                &exec,
+                &suite.frame,
+                RUN_SUITE,
+                json!({ "repo_ref": suite.repo_ref, "metric": suite.metric }),
+                json!({
+                    "verified_repo": suite.repo_ref,
+                    "verified_metric": suite.metric,
+                    "resolved_commit": suite.commit_sha,
+                    "score": suite.score,
+                    "report_digest": suite.report_digest,
+                    "worker_fingerprint": suite.worker_fingerprint,
+                    "harness_integrity_digest": suite.harness_integrity_digest,
+                }),
+            );
+        };
+
+        let evaluate = |store: &Store, delta: &RecordedDelta, best_score| {
+            let args = json!({
+                "_root_suite_frame": delta.root_suite_frame,
+                "baseline_report": delta.baseline_report,
+                "candidate_report": delta.candidate_report,
+                "expected_worker_fingerprint": delta.worker_fingerprint,
+                "actual_worker_fingerprint": delta.worker_fingerprint,
+                "harness_integrity_digest": delta.harness_integrity_digest,
+                "candidate_score": delta.measured_score,
+                "best_score": best_score,
+            });
+            let result = dispatch(
+                &[],
+                &State::default(),
+                store,
+                &exec,
+                &Call {
+                    frame: &FrameKey::new(&delta.frame).unwrap(),
+                    operation: EVALUATE_DELTA,
+                    arguments: &args,
+                    provider: None,
+                    pin: &policy.operations[EVALUATE_DELTA],
+                    timeout: Duration::from_secs(60),
+                    tools: &[],
+                    read_only: false,
+                    result_type: &json!({}),
+                    cancellation: &host.cancel,
+                    memory_bindings: Vec::new(),
+                    memory_snapshots: Vec::new(),
+                },
+            );
+            (args, result)
+        };
+        let record_trial = |store: &mut Store, trial: &RecordedMeasurement| {
+            let (args, mut output) = signed_winner_trial_receipt(trial);
+            verify_run_patch(
+                Step {
+                    path: "trial",
+                    opcode: "call",
+                    operands: &json!({
+                        "attested_independent_of": ["base_ref", "patch_ref"],
+                        "attestation_backed_by": "harness_integrity_digest",
+                    }),
+                },
+                &exec,
+                &Call {
+                    frame: &FrameKey::new(&trial.frame).unwrap(),
+                    operation: RUN_PATCH,
+                    arguments: &args,
+                    provider: None,
+                    pin: &pin,
+                    timeout: Duration::from_secs(60),
+                    tools: &[],
+                    read_only: false,
+                    result_type: &json!({}),
+                    cancellation: &host.cancel,
+                    memory_bindings: Vec::new(),
+                    memory_snapshots: Vec::new(),
+                },
+                &mut output,
+            )
+            .unwrap();
+            record_completed_effect(store, &exec, &trial.frame, RUN_PATCH, args, output);
+        };
+
+        record_suite(&mut store);
+        record_trial(&mut store, &winner);
+        let (args, result) = evaluate(&store, &accepted, suite.score);
+        let result = result.expect("epoch 0 evaluation accepts the rooted winner");
+        assert_eq!(result["is_improvement"], true);
+        assert_eq!(result["report_digest"], accepted.report_digest);
+
+        if reverse {
+            store = crate::storage::create_fixture(&dir, "reverse.store").unwrap();
+            record_suite(&mut store);
+            record_trial(&mut store, &repeat);
+            record_trial(&mut store, &winner);
+        }
+        record_completed_effect(
+            &mut store,
+            &exec,
+            &accepted.frame,
+            EVALUATE_DELTA,
+            args,
+            result,
+        );
+        if !reverse {
+            record_trial(&mut store, &repeat);
+        }
+        record_trial(&mut store, &candidate);
+
+        let (suites, mut patches, deltas) = load_recorded_receipts(&store, &exec, &anchor).unwrap();
+        // SQLite does not promise insertion order. Exercise each order at the lookup boundary.
+        patches.sort_by(|a, b| a.frame.cmp(&b.frame));
+        if reverse {
+            patches.reverse();
+        }
+        let lookup = rootless_winner(&suites, &patches, &deltas, &suite)
+            .map(|trial| trial.map(|trial| trial.frame.as_str()))
+            .map_err(|error| error.to_string());
+        let (_, evaluation) = evaluate(&store, &next, winner.score);
+        assert_eq!(
+            (
+                lookup,
+                evaluation.map_err(|error| error.to_string()).map(|result| (
+                    result["is_improvement"].clone(),
+                    result["measured_score"].clone(),
+                    result["report_digest"].clone(),
+                ))
+            ),
+            (
+                Ok(Some(winner.frame.as_str())),
+                Ok((json!(true), json!(70), json!(next.report_digest)))
+            ),
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rooted_winner_ignores_later_repeat_first_order() {
+        check_rooted_winner_with_later_repeat(false);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rooted_winner_ignores_later_repeat_reverse_order() {
+        check_rooted_winner_with_later_repeat(true);
     }
 
     fn check_rootless_winner_pair(other_root: Option<usize>, base_root: usize, reverse: bool) {
@@ -6235,25 +6404,24 @@ mod tests {
     }
 
     #[test]
-    fn rootless_winner_refuses_missing_or_unordered_producers() {
+    fn rootless_winner_refuses_later_only_producers() {
         let (suites, [winner, mut first, mut second], deltas) = prior_winner_pair_fixture();
         first.frame = "fk1:search@2/trial_b".into();
         second.frame = "fk1:search@2/sibling_trial_b".into();
         assert_signed_rootless_winner_trial(&first);
         assert_signed_rootless_winner_trial(&second);
         assert!(matches!(
-            rootless_winner(
-                &suites,
-                &[winner.clone(), first.clone(), second.clone()],
-                &deltas,
-                &suites[0]
-            ),
-            Err(Error::Invalid("ambiguous attested benchmark trial"))
+            rootless_winner(&suites, &[winner, first, second], &deltas, &suites[0]),
+            Err(Error::Invalid(
+                "attested benchmark trial is later than its delta"
+            ))
         ));
+    }
 
-        first.frame = "fk1:search@1/trial_b".into();
+    #[test]
+    fn rootless_winner_refuses_incomparable_producers() {
+        let (suites, [winner, first, mut second], deltas) = prior_winner_pair_fixture();
         second.frame = "fk1:other_search@2/sibling_trial_b".into();
-        assert_signed_rootless_winner_trial(&first);
         assert_signed_rootless_winner_trial(&second);
         assert!(matches!(
             rootless_winner(&suites, &[winner, first, second], &deltas, &suites[0]),

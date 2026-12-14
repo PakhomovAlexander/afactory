@@ -231,13 +231,14 @@ admitted trial receipts. A report digest identifies report content and can recur
 signed trials with different frames, bases or commits. A known root suite rules out trials
 recorded under other roots. Historical receipts without a recorded root remain eligible.
 Multiple matching receipts normally cause the evaluation to fail before source-lineage checks.
+For each historical winning delta, the evaluator excludes matching trials in strictly later
+iterations of the same loop before checking producer uniqueness. Trials whose order is
+uncertain remain eligible, and a delta with only later matches is refused.
 During winning-baseline lookup for a known suite, the evaluator can skip an ambiguous historical
 delta with no recorded root when it has at least one possible producer and every possible
 producer records a different suite as its root. Each producer's signed lineage and base must
-agree with that suite's attested baseline. A matching trial in a strictly later iteration of
-the same loop cannot produce the earlier delta. Matching trials whose order is uncertain
-remain eligible for the check. The check uses each trial's root and exact source binding even
-when suites share report content.
+agree with that suite's attested baseline. The check uses each trial's root and exact source
+binding even when suites share report content.
 A trial can use the suite's initial measurement or the commit from a uniquely resolved
 winning evaluation whose own report is the trial's baseline. Each prior winning evaluation
 in that proof must precede the dependent trial in an earlier iteration of the same loop.
