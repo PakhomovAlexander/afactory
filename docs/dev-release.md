@@ -53,7 +53,14 @@ There is no background daemon.
 ## Cutting RCs and promoting to stable
 
 From published stable `X.Y.Z` on fetched main, `make release` starts the next patch line at
-`X.Y.(Z+1)-rc.1` when unused. When main carries an RC, the next RC stays on that line.
+`X.Y.(Z+1)-rc.1` when unused. An explicit `VERSION=X.(Y+1).0-rc.N` can start the next
+minor line on the same major. For example, from published `0.15.4` with its pin merged:
+
+```sh
+make release VERSION=0.16.0-rc.1
+```
+
+When main carries an RC, subsequent RCs stay on that line.
 Tags and GitHub release records, including drafts, reserve their versions. The controller chooses
 an RC number above the workspace RC and all reserved RCs on the selected line. An existing release
 branch or PR for the selected version requires reconciliation before a new run can use it.

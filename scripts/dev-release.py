@@ -1060,6 +1060,9 @@ class Controller:
         if rc is None:
             self.require_published_source(source, current, tags, releases, prerelease=False)
             base = f'{major}.{minor}.{int(patch) + 1}'
+            next_minor = (major, str(int(minor) + 1), '0')
+            if selected is not None and selected[4] is not None and selected.groups()[:3] == next_minor:
+                base = '.'.join(next_minor)
         if 'v' + base in used:
             raise Refusal('version_conflict: stable version on the selected line is already reserved')
         numbers = [int(match[1]) for tag in used
