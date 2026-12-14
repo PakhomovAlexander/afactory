@@ -10,7 +10,5 @@
 - Admit read-only memory as the only provider context. Bound complete Codex and
   Pi requests by the reserved input allowance before signing, and retain
   observed usage from rejected model turns and direct Kimi CLI replies in `afl/store@29`.
-- Use the current implementation input contract for the installed repairer and
-  validate the independent fix verifier's model pin. The signed Kimi patch
-  fixture checks that valid content passes in isolation and that incomplete
+- The signed Kimi patch fixture checks that valid content passes in isolation and that incomplete
   check evidence rejects the patch on macOS.
