@@ -12,3 +12,18 @@
   observed usage from rejected model turns and direct Kimi CLI replies in `afl/store@29`.
 - The signed Kimi patch fixture checks that valid content passes in isolation and that incomplete
   check evidence rejects the patch on macOS.
+- The prior Linux acceptance reported successful focused catalog, direct adapter, and strict
+  scenario runs. The implementation sandbox reported the following from `uname -a`.
+
+  ```text
+  Linux task-604 6.12.115+deb13.1-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.115-2 (2026-11-01) x86_64 GNU/Linux
+  ```
+
+  ```sh
+  cargo nextest run --locked -p af --test it catalog_digest::
+  cargo nextest run --locked -p af --bin af lang::lifecycle::tests::kimi_cli_cases
+  cargo nextest run --locked -p af --test it kimi_cli_review_loop_simulates_one_bounded_repair_and_disposes_worktrees
+  ```
+
+  The sandbox rerun passed the catalog and strict scenario tests. Both direct adapter fixtures
+  stopped at loopback socket setup with `Operation not permitted`.
