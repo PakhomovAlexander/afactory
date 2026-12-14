@@ -36,9 +36,12 @@ admitted requests, declared schemas and read-only reconciliation results. It com
 revisions and their key bindings together before releasing any replies. A failed launch or invalid
 worker reply rolls back the staged changes. If a reply is lost after commit, another approved
 exchange using the same scope, key and arguments can reconcile and return the committed result.
+If a matching lookup confirms absence after a worker rejection, the host returns the original
+JSON-RPC error. The refused mutation leaves the key available for retry, and any later status read
+in the batch observes the last successful revision.
 For a fresh scope, the host stages the schema, revisions and keys in memory. It publishes the
-complete database after validating the exchange. A competing first write that loses publication
-can retry against the committed database.
+complete database only after validating an exchange that adds a revision. A competing first write
+that loses publication can retry against the committed database.
 The reference keeps committed revisions and keys indefinitely in that scope, exceeding the
 manifest's 86,400,000 ms minimum. Retain the scope and its database to preserve that guarantee.
 

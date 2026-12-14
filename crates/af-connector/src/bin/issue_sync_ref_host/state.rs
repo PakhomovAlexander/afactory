@@ -22,6 +22,14 @@ pub(super) struct Store {
 impl Store {
     pub(super) fn publish(&self) -> Result<(), Box<dyn Error>> {
         if let Some(path) = &self.unpublished {
+            let has_effects =
+                self.connection
+                    .query_row("SELECT EXISTS (SELECT 1 FROM effects)", [], |row| {
+                        row.get::<_, bool>(0)
+                    })?;
+            if !has_effects {
+                return Ok(());
+            }
             let parent = path.parent().expect("issue-sync database has a parent");
             let file = tempfile::NamedTempFile::new_in(parent)?;
             self.connection
@@ -186,8 +194,8 @@ fn load_context(
             context.effects.insert(key, effect);
         }
     }
-    // A new write only needs the last revision. Include the previous state text
-    // only if a fetch observes it before this batch's first new write.
+    // A new write only needs the last revision. Any fetch may need the previous
+    // state text if a preceding mutation is refused.
     let mut issues = BTreeMap::new();
     for request in requests {
         let args = &request["params"];
@@ -212,7 +220,7 @@ fn load_context(
                 let id = args["external_id"]
                     .as_str()
                     .ok_or("missing admitted external ID")?;
-                issues.entry(id.to_owned()).or_insert(true);
+                issues.insert(id.to_owned(), true);
             }
             _ => {}
         }
@@ -230,8 +238,8 @@ fn load_context(
             })
             .optional()?
         {
-            // These states will each appear in a reply. Stop before loading data
-            // that cannot fit the response budget, even from a large store.
+            // Bound the state text included in the context frame, even from a
+            // large store.
             state_bytes += state.len();
             if state_bytes > MAX_FRAME_BYTES {
                 return Err("response batch too large".into());
@@ -242,8 +250,8 @@ fn load_context(
     Ok(context)
 }
 
-/// Stage one batch in the host-owned transaction. A worker rejection, bad lookup,
-/// malformed reply or failed commit leaves both the issue and its key untouched.
+/// Stage the successful new effects in one host-owned transaction. The connector
+/// must validate the complete exchange before the caller commits.
 pub(super) fn stage<'a>(
     store: Option<&'a Store>,
     writes: bool,
@@ -271,42 +279,35 @@ pub(super) fn stage<'a>(
         },
     )?;
 
-    let mut expected = Vec::new();
+    preflight(&runtime, status_operation, requests)?;
+    let replies = launch(&prefix)?;
+    if replies.len() > MAX_FRAME_BYTES {
+        return Err("response batch too large".into());
+    }
+    let mut actual = replies.as_slice();
     for request in requests {
+        let reply = read_frame::<Value>(&mut actual)?;
         let key = request["idempotency_key"]
             .as_str()
             .map(IssueSyncState::effect_key);
-        let existing = key
-            .as_ref()
-            .is_some_and(|key| runtime.effects.contains_key(key));
-        let reply = runtime.handle_jsonrpc(request);
-        if let Some(key) = key {
-            if reply.get("error").is_some() {
-                return Err(af_extension::Error::InvalidArguments.into());
-            }
-            if !existing {
-                let effect = &runtime.effects[&key];
-                // A committed revision must remain readable in a later exchange.
-                status_operation.validate_result(&runtime.status_result(&effect.external_id))?;
-                let state = &runtime.records[&effect.external_id].0;
-                transaction.as_ref().ok_or("mutation requires issue-sync state")?.execute(
-                    "INSERT INTO effects (key_digest, arguments_digest, external_id, revision, state)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    (&key, &effect.arguments_digest, &effect.external_id, effect.revision, state),
-                )?;
-            }
+        let new_key = key.filter(|key| !runtime.effects.contains_key(key));
+        if new_key.is_some() && reply.get("error").is_some() {
+            // Leave the host model unchanged. The next generated lookup must
+            // match that model, and the connector checks the error and absence
+            // envelopes together before releasing the original reply.
+            continue;
         }
-        write_frame(&mut expected, &reply)?;
-        if expected.len() > MAX_FRAME_BYTES {
-            return Err("response batch too large".into());
-        }
-    }
-
-    let replies = launch(&prefix)?;
-    let (mut actual, mut expected) = (replies.as_slice(), expected.as_slice());
-    while !expected.is_empty() {
-        if read_frame::<Value>(&mut actual)? != read_frame::<Value>(&mut expected)? {
+        if reply != runtime.handle_jsonrpc(request) {
             return Err(af_extension::Error::InvalidResult.into());
+        }
+        if let Some(key) = new_key {
+            let effect = &runtime.effects[&key];
+            let state = &runtime.records[&effect.external_id].0;
+            transaction.as_ref().ok_or("mutation requires issue-sync state")?.execute(
+                "INSERT INTO effects (key_digest, arguments_digest, external_id, revision, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (&key, &effect.arguments_digest, &effect.external_id, effect.revision, state),
+            )?;
         }
     }
     if !actual.is_empty() {
@@ -315,10 +316,46 @@ pub(super) fn stage<'a>(
     Ok((transaction, replies))
 }
 
+fn preflight(
+    runtime: &IssueSyncState,
+    status_operation: &Operation,
+    requests: &[Value],
+) -> Result<(), Box<dyn Error>> {
+    // Check conflicts and size limits before launch using the all-success path.
+    // Any new revision in the actual exchange can only be lower.
+    let mut projected = IssueSyncState {
+        records: runtime.records.clone(),
+        effects: runtime.effects.clone(),
+    };
+    let mut expected = Vec::new();
+    for request in requests {
+        let key = request["idempotency_key"]
+            .as_str()
+            .map(IssueSyncState::effect_key);
+        let new_key = key
+            .as_ref()
+            .filter(|key| !projected.effects.contains_key(*key));
+        let reply = projected.handle_jsonrpc(request);
+        if key.is_some() && reply.get("error").is_some() {
+            return Err(af_extension::Error::InvalidArguments.into());
+        }
+        if let Some(key) = new_key {
+            let effect = &projected.effects[key];
+            // A committed revision must remain readable in a later exchange.
+            status_operation.validate_result(&projected.status_result(&effect.external_id))?;
+        }
+        write_frame(&mut expected, &reply)?;
+        if expected.len() > MAX_FRAME_BYTES {
+            return Err("response batch too large".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use af_connector::domain_packs::find_operation;
+    use af_connector::domain_packs::{ISSUE_SYNC_RECONCILE, find_operation};
     use af_extension::protocol::RPC_VERSION;
     use serde_json::json;
 
@@ -376,6 +413,197 @@ mod tests {
             .map(|request| runtime.handle_jsonrpc(request))
             .collect::<Vec<_>>();
         batch(&replies)
+    }
+
+    fn host(
+        directory: &Path,
+        input: &[Value],
+        launch: impl FnOnce(&[u8], Vec<Value>) -> Vec<u8>,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        crate::exchange_batch(
+            &std::env::current_exe()?,
+            directory,
+            true,
+            &mut batch(input).as_slice(),
+            |prefix, frames| Ok(launch(prefix, requests(frames)?)),
+        )
+    }
+
+    fn rejection(request: &Value) -> Value {
+        json!({
+            "jsonrpc": "2.0", "id": request["id"],
+            "error": {"code": -32602, "message": "worker refused the mutation"},
+        })
+    }
+
+    fn assert_lookup(lookup: &Value, mutation: &Value) {
+        assert_eq!(
+            lookup,
+            &json!({
+                "jsonrpc": "2.0", "protocol": RPC_VERSION, "id": mutation["id"],
+                "method": ISSUE_SYNC_RECONCILE,
+                "params": {
+                    "idempotency_key": mutation["idempotency_key"],
+                    "arguments": mutation["params"],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn forwards_confirmed_rejection_without_publishing_a_fresh_store() {
+        let scope = scope();
+        let mutation = sync("Reference", "retry", "open");
+        let error = batch(&[rejection(&mutation)]);
+        let output = host(
+            scope.path(),
+            std::slice::from_ref(&mutation),
+            |prefix, frames| {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[0], mutation);
+                assert_lookup(&frames[1], &mutation);
+                let mut replies = error.clone();
+                replies.extend(worker(prefix, &frames[1..]));
+                replies
+            },
+        )
+        .unwrap();
+        assert_eq!(output, error);
+        assert_eq!(scope.path().read_dir().unwrap().count(), 0);
+        let status = host(scope.path(), &[status()], |prefix, frames| {
+            worker(prefix, &frames)
+        })
+        .unwrap();
+        assert_eq!(
+            requests(&status).unwrap()[0]["result"],
+            json!({"state": "unknown", "revision": 0})
+        );
+        let retry = host(scope.path(), &[mutation], |prefix, frames| {
+            worker(prefix, &frames)
+        })
+        .unwrap();
+        assert_eq!(requests(&retry).unwrap()[0]["result"]["revision"], 1);
+    }
+
+    #[test]
+    fn confirmed_rejection_preserves_prior_state_and_allows_same_key_retry() {
+        let scope = scope();
+        let initial = sync("Reference", "initial", "open");
+        let accepted = |prefix: &[u8], frames: Vec<Value>| worker(prefix, &frames);
+        let original = host(scope.path(), std::slice::from_ref(&initial), accepted).unwrap();
+        let database = scope.path().join("issue-sync.sqlite3");
+        let before = std::fs::read(&database).unwrap();
+        let close = sync("Reference", "retry", "closed");
+        let status = status();
+        let input = [close.clone(), status.clone(), initial.clone()];
+        let output = host(scope.path(), &input, |prefix, frames| {
+            assert_lookup(&frames[1], &close);
+            let mut replies = batch(&[rejection(&close)]);
+            replies.extend(worker(prefix, &frames[1..]));
+            replies
+        })
+        .unwrap();
+        let replies = requests(&output).unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0], rejection(&close));
+        assert_eq!(replies[1]["id"], status["id"]);
+        assert_eq!(
+            replies[1]["result"],
+            json!({"state": "open", "revision": 1})
+        );
+        assert_eq!(batch(&replies[2..]), original);
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+
+        let retry = host(scope.path(), std::slice::from_ref(&close), accepted).unwrap();
+        assert_eq!(requests(&retry).unwrap()[0]["result"]["revision"], 2);
+        assert_eq!(host(scope.path(), &[close], accepted).unwrap(), retry);
+        assert_eq!(host(scope.path(), &[initial], accepted).unwrap(), original);
+        let output = host(scope.path(), &[status], accepted).unwrap();
+        assert_eq!(
+            requests(&output).unwrap()[0]["result"],
+            json!({"state": "closed", "revision": 2})
+        );
+    }
+
+    #[test]
+    fn invalid_rejection_or_lookup_rolls_back_a_successful_sibling() {
+        let scope = scope();
+        let mut seed = sync("Existing issue", "seed", "open");
+        seed["params"]["issue_key"] = json!("AF-24");
+        exchange(scope.path(), &[seed]);
+        let database = scope.path().join("issue-sync.sqlite3");
+        let before = std::fs::read(&database).unwrap();
+        let sibling = sync("Reference", "sibling", "open");
+        let mut refused = sync("Reference", "refused", "closed");
+        refused["id"] = json!(3);
+        let input = [sibling.clone(), refused.clone(), status()];
+        let committed = json!({
+            "committed": {
+                "external_id": IssueSyncState::external_id("AF-23"),
+                "revision": 2,
+                "synced": true,
+            },
+        });
+        for (field, value) in [
+            ("result", json!({"ambiguous": true})),
+            ("result", committed),
+            ("id", json!(4)),
+            ("protocol", json!("wrong")),
+            ("shm", json!(true)),
+        ] {
+            let result = host(scope.path(), &input, |prefix, mut frames| {
+                assert_lookup(&frames[3], &refused);
+                frames.remove(2);
+                let mut replies = requests(&worker(prefix, &frames)).unwrap();
+                replies[2][field] = value;
+                replies.insert(2, rejection(&refused));
+                batch(&replies)
+            });
+            assert!(result.is_err(), "accepted invalid lookup field {field}");
+            assert_eq!(std::fs::read(&database).unwrap(), before);
+        }
+        for lookup in [None, Some(rejection(&refused))] {
+            let result = host(scope.path(), &input, |prefix, mut frames| {
+                frames.remove(2);
+                let mut replies = requests(&worker(prefix, &frames)).unwrap();
+                replies.splice(2..3, [rejection(&refused)].into_iter().chain(lookup));
+                batch(&replies)
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&database).unwrap(), before);
+        }
+
+        let result = host(scope.path(), &input, |prefix, mut frames| {
+            frames.remove(2);
+            let mut replies = requests(&worker(prefix, &frames)).unwrap();
+            let mut malformed = rejection(&refused);
+            malformed["error"]["code"] = json!("-32602");
+            replies.insert(2, malformed);
+            batch(&replies)
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+
+        let output = host(scope.path(), &input, |prefix, mut frames| {
+            frames.remove(2);
+            let mut replies = requests(&worker(prefix, &frames)).unwrap();
+            replies.insert(2, rejection(&refused));
+            batch(&replies)
+        })
+        .unwrap();
+        let replies = requests(&output).unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["result"]["revision"], 1);
+        assert_eq!(replies[1], rejection(&refused));
+        assert_eq!(
+            replies[2]["result"],
+            json!({"state": "open", "revision": 1})
+        );
+        let replay = host(scope.path(), &[sibling], |prefix, frames| {
+            worker(prefix, &frames)
+        })
+        .unwrap();
+        assert_eq!(replay, batch(&replies[..1]));
     }
 
     fn exchange(directory: &Path, requests: &[Value]) -> Vec<Value> {
