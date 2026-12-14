@@ -2351,6 +2351,80 @@ class ReleaseCLI(unittest.TestCase):
         self.assertEqual((self.state / 'run.json').read_bytes(), before)
         self.assertEqual(json.loads(self.cli('plan', '--new').stdout)['plan']['version'], '0.15.3-rc.1')
 
+    def test_published_stable_allows_explicit_next_minor_rc(self):
+        self.set_published_main('0.15.4')
+        self.assertEqual(json.loads(self.cli('plan').stdout)['plan']['version'], '0.15.5-rc.1')
+        self.assertEqual(json.loads(self.cli('plan', '--state', str(self.base / 'minor-state'),
+                                             '--version', '0.16.0-rc.1').stdout)['plan']['version'],
+                         '0.16.0-rc.1')
+
+    def test_next_minor_respects_selected_line_inventory_on_plan_and_revalidation(self):
+        self.set_published_main('0.15.4')
+        published = self.data()['releases']
+        self.git('--git-dir', self.remote, 'tag', 'v0.15.5-rc.9', 'main')
+        self.git('--git-dir', self.remote, 'tag', 'v0.16.0-rc.2', 'main')
+        draft = {'id': 2, 'tag_name': 'v0.16.0-rc.4', 'draft': True}
+        release = {'id': 3, 'tag_name': 'v0.16.0-rc.6', 'draft': False, 'prerelease': True}
+        stable = {'id': 4, 'tag_name': 'v0.16.0', 'draft': True}
+        for version, additions, message in (
+                ('0.16.0-rc.2', [], 'higher than all reserved RCs'),
+                ('0.16.0-rc.3', [draft], 'higher than all reserved RCs'),
+                ('0.16.0-rc.6', [release], 'higher than all reserved RCs'),
+                ('0.16.0-rc.7', [stable], 'stable version on the selected line is already reserved')):
+            with self.subTest(version=version, additions=additions):
+                self.data(releases=[*published, *additions])
+                self.assertIn(message, self.cli('plan', '--version', version, ok=False).stderr)
+                self.assertFalse((self.state / 'run.json').exists())
+
+        version = '0.16.0-rc.7'
+        self.data(releases=[*published, draft, release], checks='pending')
+        self.cli('plan', '--version', version)
+        self.cli('rc')
+        self.assertEqual(self.state_value()['stage'], 'checks')
+        self.data(checks='pass', releases=[*published, draft, release, stable])
+        self.assertIn('stable version on the selected line is already reserved',
+                      self.cli('resume', ok=False).stderr)
+        self.assertEqual(self.state_value()['plan']['version'], version)
+        self.assertNotIn('merge', self.data()['effects'])
+
+    def test_next_minor_refuses_other_lines_direct_stable_and_unpublished_main(self):
+        self.set_published_main('0.15.4')
+        for version in ('0.17.0-rc.1', '1.0.0-rc.1', '0.16.1-rc.1', '0.15.4-rc.1',
+                        '0.14.0-rc.1', '0.16.0-rc.01'):
+            with self.subTest(version=version):
+                self.assertIn('version_conflict', self.cli('plan', '--version', version, ok=False).stderr)
+        self.assertIn('promotion_prerequisite',
+                      self.cli('plan', '--version', '0.16.0', ok=False).stderr)
+        self.data(releases=[])
+        self.assertIn('fetched main must contain a published v0.15.4',
+                      self.cli('plan', '--version', '0.16.0-rc.1', ok=False).stderr)
+        self.assertFalse((self.state / 'run.json').exists())
+        self.assertEqual(self.data().get('effects', []), [])
+
+    def test_next_minor_stays_on_line_through_stable_promotion(self):
+        self.set_published_main('0.15.4')
+        previous = '0.15.4'
+        for run_id, version in enumerate(('0.16.0-rc.1', '0.16.0-rc.2', '0.16.0'), 1):
+            with self.subTest(version=version):
+                self.data(release_run_id=run_id)
+                if run_id == 1:
+                    self.cli('rc', '--version', version)
+                elif run_id == 2:
+                    self.assertIn('version_conflict',
+                                  self.cli('plan', '--state', str(self.base / 'other-state'),
+                                           '--version', '0.17.0-rc.1', ok=False).stderr)
+                    self.cli('rc', '--new')
+                else:
+                    self.cli('rc', '--new', '--version', version)
+                waiting = self.state_value()
+                self.assertEqual(waiting['plan']['version'], version)
+                self.publish_assets(waiting)
+                self.cli('resume')
+                self.assertTrue(self.state_value()['published'])
+                self.merge_release_pin(previous, version, self.base / 'assets')
+                shutil.rmtree(self.base / 'assets')
+                previous = version
+
     def test_next_patch_respects_inventory_and_preserves_a_late_draft(self):
         self.set_published_main('0.15.1')
         published = self.data()['releases']
