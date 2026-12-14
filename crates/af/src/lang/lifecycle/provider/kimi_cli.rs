@@ -224,9 +224,6 @@ impl Configuration {
         let input_limit = arguments["context"]["max_tokens"]
             .as_u64()
             .ok_or(Error::InvalidArguments)?;
-        if prompt.len() > config.max_request_bytes || prompt.len() as u64 > input_limit {
-            return Err(Error::InvalidArguments.into());
-        }
 
         self.verify_entrypoint()
             .map_err(|error| reducer::Error::Reference(error.message))?;
@@ -249,6 +246,7 @@ impl Configuration {
         let cli = command("kimi", &prompt, Some(&staged.alias))
             .and_then(|command| command.resolve().map_err(|error| error.to_string()))
             .map_err(|_| Error::InvalidArguments)?;
+        let arguments = bind_prompt(arguments, &cli, config.max_request_bytes, input_limit)?;
         fs::write(private.path().join("bridge.cjs"), BRIDGE)
             .map_err(|_| Error::ConfinementUnavailable)?;
         let runtime = &config.harness.executable;
@@ -291,8 +289,9 @@ impl Configuration {
             timeout: deadline.saturating_duration_since(Instant::now()),
             cancellation: call.cancellation,
         };
-        let (output, success) = permit.native(&invocation, runtime, |scope| {
-            run(&mut command, scope, |request| {
+        let mut capture = Capture::default();
+        let execution = permit.native(&invocation, runtime, |scope| {
+            run(&mut command, scope, &mut capture, &self.binding, |request| {
                 let body = admitted_body(&request, &endpoint, &staged.upstream_model, input_limit, scope)?;
                 if body.contains(&staged.bearer)
                     || request.headers.values().any(|value| value.contains(&staged.bearer))
@@ -317,19 +316,18 @@ impl Configuration {
                 }
                 String::from_utf8(bytes).map_err(|_| Error::InvalidResult)
             })
-        })?;
+        });
 
-        let turn = Turn::parse(&output);
+        let Capture { turn, observed } = capture;
         let model_matches = turn
             .reported_model
             .as_ref()
             .is_none_or(|model| model == &staged.upstream_model || model == &staged.alias);
-        let observed = model_matches.then(|| observed_usage(&turn)).flatten();
-        let usage = observed
-            .as_ref()
-            .map(|usage| usage.allowance(&self.binding))
-            .transpose()?;
+        // The broker already pinned the request model. CLI model metadata can reject
+        // the result without invalidating usage observed after the relay.
+        let usage = observed.as_ref().map(|(_, allowance)| *allowance);
         let result = (|| {
+            let (output, success) = execution?;
             if !success {
                 return Err(Error::AgentFailed.into());
             }
@@ -339,7 +337,7 @@ impl Configuration {
                 || turn.tool_events
                 || carries_auth_material(&output)
                 || String::from_utf8_lossy(&output).contains(&staged.bearer)
-                || observed.as_ref().is_some_and(|usage| {
+                || observed.as_ref().is_some_and(|(usage, _)| {
                     usage.prompt_tokens > input_limit
                         || usage.completion_tokens > u64::from(max_output_tokens)
                 })
@@ -363,6 +361,28 @@ impl Configuration {
         })();
         super::with_observed_usage(result, usage)
     }
+}
+
+fn bind_prompt(
+    arguments: Value,
+    cli: &[String],
+    max_request_bytes: usize,
+    input_limit: u64,
+) -> Result<Value, Error> {
+    let [flag, prompt, ..] = cli else {
+        return Err(Error::InvalidArguments);
+    };
+    // One byte per token is the conservative input bound used by the native relay.
+    if flag != "-p" || prompt.len() > max_request_bytes || prompt.len() as u64 > input_limit {
+        return Err(Error::InvalidArguments);
+    }
+    // The permit signs the validated operation arguments and the digest of the very argv
+    // string passed to Node, after the runner has added the typed-reply instructions.
+    Ok(json!({
+        "arguments": arguments,
+        "prompt_digest": digest(prompt.as_bytes()),
+        "input_token_limit": input_limit,
+    }))
 }
 
 struct ModuleBudget {
@@ -639,6 +659,8 @@ fn text_content(content: &Value) -> bool {
 fn run(
     command: &mut std::process::Command,
     scope: InferenceContext<'_>,
+    capture: &mut Capture,
+    route: &Route,
     relay: impl FnOnce(NativeRequest) -> Result<String, Error> + Send,
 ) -> Result<(Vec<u8>, bool), Error> {
     let (send, receive) = mpsc::channel();
@@ -685,6 +707,9 @@ fn run(
                         .send(result)
                         .map_err(|_| Error::Frame)?;
                 } else {
+                    // The line is complete and individually bounded even if it crosses
+                    // the aggregate limit. Capture its counters before rejecting stdout.
+                    capture.push_line(&line, send.is_none(), route);
                     if output.len() + line.len() > scope.binding.max_response_bytes {
                         return Err(Error::Frame);
                     }
@@ -745,14 +770,39 @@ fn reply(turn: &Turn, schema: &Value, bearer: &str) -> Result<Value, Error> {
     Ok(value)
 }
 
-fn observed_usage(turn: &Turn) -> Option<Usage> {
-    match turn.usage_frames.as_slice() {
-        [usage] => serde_json::from_value(usage.clone()).ok(),
-        _ => None,
+#[derive(Default)]
+struct Capture {
+    turn: Turn,
+    observed: Option<(Usage, Allowance)>,
+}
+
+impl Capture {
+    fn push_line(&mut self, line: &[u8], relayed: bool, route: &Route) {
+        self.turn.push_line(line);
+        let frame = self.turn.usage_frames.pop();
+        // The response sender is consumed only after the broker has relayed inference.
+        if !relayed {
+            return;
+        }
+        let Some(usage) = frame.and_then(|frame| serde_json::from_value::<Usage>(frame).ok())
+        else {
+            return;
+        };
+        let Ok(allowance) = usage.allowance(route) else {
+            self.turn.malformed = true;
+            return;
+        };
+        // One inference produces one charge. Keep the first valid tuple. Identical
+        // repeats are harmless and conflicting tuples invalidate the result.
+        if let Some((first, _)) = &self.observed {
+            self.turn.malformed |= *first != usage;
+        } else {
+            self.observed = Some((usage, allowance));
+        }
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Usage {
     prompt_tokens: u64,
@@ -782,10 +832,28 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        process::Command,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::Duration,
+    };
 
-    #[test]
-    fn native_egress_binds_url_model_text_and_output_limit() {
-        let binding = af_connector::InferenceBinding {
+    fn fixture_route() -> Route {
+        Route {
+            backend: BACKEND.into(),
+            model: "fixture".into(),
+            effort: "default".into(),
+            pricing: super::super::Pricing {
+                input: 2_000_000,
+                cached_input: 1_000_000,
+                output: 5_000_000,
+            },
+        }
+    }
+
+    fn fixture_binding() -> af_connector::InferenceBinding {
+        af_connector::InferenceBinding {
             operation: AGENT.into(),
             resource: "kimi_cli".into(),
             arguments_digest: digest(b"args"),
@@ -805,11 +873,174 @@ mod tests {
             max_output_tokens: 80,
             deadline_unix_ms: 1,
             attempts: 1,
-        };
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        }
+    }
+
+    #[test]
+    fn signed_prompt_ceiling_includes_typed_reply_instructions() {
+        let request = WorkerRequest::new(
+            "Read the captured memory.",
+            Default::default(),
+            vec![],
+            [("result".into(), json!({"type":"object"}))].into(),
+        );
+        let request = serde_json::to_string(&request).unwrap();
+        let cli = command("kimi", &request, Some("fixture"))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        let prompt = &cli[1];
+        assert!(prompt.ends_with(&request));
+        assert!(prompt.len() > request.len());
+        let bytes = prompt.len();
+        let tokens = bytes as u64;
+        assert!(bind_prompt(json!({}), &cli, bytes - 1, tokens).is_err());
+        assert!(bind_prompt(json!({}), &cli, bytes, tokens - 1).is_err());
+        let arguments = json!({"context":{"max_tokens":tokens}});
+        let signed = bind_prompt(arguments.clone(), &cli, bytes, tokens).unwrap();
+        assert_eq!(signed["prompt_digest"], digest(prompt.as_bytes()));
+        assert_eq!(signed["input_token_limit"], tokens);
+        assert_eq!(signed["arguments"], arguments);
+    }
+
+    #[test]
+    fn failed_stdout_keeps_usage_from_complete_frames() {
+        let binding = fixture_binding();
+        let route = fixture_route();
+        let usage = r#"printf '%s\n' '{"role":"usage","prompt_tokens":12,"completion_tokens":8,"prompt_cache_hit_tokens":2}'"#;
+        let invalid = r#"printf '%s\n' '{"role":"usage","prompt_tokens":12,"unknown":2}'"#;
+        for (frames, tail, expected) in [
+            (
+                format!("{usage}\n{invalid}"),
+                r#"printf '%s' '{"role":'"#,
+                Error::Frame,
+            ),
+            (format!("printf '%1000s\\n' ''\n{usage}"), "", Error::Frame),
+            (usage.into(), "printf '%1024s\\n' ''", Error::Frame),
+            (
+                format!("{usage}\n{invalid}"),
+                "exec sleep 60",
+                Error::Cancelled,
+            ),
+            (
+                format!("{usage}\n{invalid}"),
+                "exec sleep 60",
+                Error::TimedOut,
+            ),
+        ] {
+            let cancel = matches!(expected, Error::Cancelled);
+            let cancellation = AtomicBool::new(false);
+            let private = tempfile::tempdir().unwrap();
+            let ready = private.path().join("ready");
+            let scope = InferenceContext {
+                binding: &binding,
+                deadline: Instant::now()
+                    + Duration::from_secs(if matches!(expected, Error::TimedOut) {
+                        2
+                    } else {
+                        5
+                    }),
+                cancellation: &cancellation,
+            };
+            let mut child = Command::new("/bin/sh");
+            child
+                .arg("-c")
+                .arg(format!(
+                    r#"printf '%s\n' 'AF_KIMI_REQUEST {{"url":"fixture","body":"{{}}","headers":{{}}}}'
+read -r response || exit 1
+{frames}
+: > "$1"
+{tail}"#,
+                ))
+                .arg("kimi-fixture")
+                .arg(&ready);
+            let mut capture = Capture::default();
+            let result = thread::scope(|threads| {
+                if cancel {
+                    threads.spawn(|| {
+                        while !ready.exists() && Instant::now() < scope.deadline {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        assert!(ready.exists());
+                        cancellation.store(true, Ordering::Release);
+                    });
+                }
+                run(&mut child, scope, &mut capture, &route, |_| {
+                    Ok(String::new())
+                })
+            });
+            let error = result.unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected),
+                "{error:?}"
+            );
+            let (usage, allowance) = capture.observed.unwrap();
+            assert_eq!(
+                (
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.prompt_cache_hit_tokens
+                ),
+                (12, 8, 2),
+            );
+            assert_eq!(
+                allowance,
+                Allowance {
+                    tokens: 20,
+                    cost_microusd: 62
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn usage_before_inference_is_ignored_on_refusal_and_after_relay() {
+        let binding = fixture_binding();
+        let route = fixture_route();
+        let cancellation = AtomicBool::new(false);
+        let request = r#"{"url":"fixture","body":"{}","headers":{}}"#;
+        for (request, accepted) in [("", false), (request, false), (request, true)] {
+            let scope = InferenceContext {
+                binding: &binding,
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancellation: &cancellation,
+            };
+            let mut child = Command::new("/bin/sh");
+            child.arg("-c").arg(
+                r#"printf '%s\n' '{"role":"usage","prompt_tokens":9,"completion_tokens":1,"prompt_cache_hit_tokens":0}'
+if [ -n "$1" ]; then
+    printf 'AF_KIMI_REQUEST %s\n' "$1"
+    if read -r response; then
+        printf '%s\n' '{"role":"usage","prompt_tokens":12,"completion_tokens":8,"prompt_cache_hit_tokens":2}'
+    fi
+fi"#,
+            ).arg("kimi-fixture").arg(request);
+            let mut capture = Capture::default();
+            let result = run(&mut child, scope, &mut capture, &route, |_| {
+                if accepted {
+                    Ok(String::new())
+                } else {
+                    Err(Error::PermitDenied)
+                }
+            });
+            if accepted {
+                assert!(result.unwrap().1);
+                assert_eq!(capture.observed.unwrap().1.tokens, 20);
+            } else {
+                assert!(matches!(result, Err(Error::PermitDenied)));
+                assert!(capture.observed.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn native_egress_binds_url_model_text_and_output_limit() {
+        let binding = fixture_binding();
+        let cancel = AtomicBool::new(false);
         let scope = InferenceContext {
             binding: &binding,
-            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            deadline: Instant::now() + Duration::from_secs(5),
             cancellation: &cancel,
         };
         let url = "https://fixture.invalid/chat/completions";
@@ -854,7 +1085,7 @@ mod tests {
         let turn = Turn::parse(frame.to_string().as_bytes());
         let value = reply(&turn, &schema, "admitted-secret").unwrap();
         assert_eq!(value, json!({"blockers":0}));
-        assert!(observed_usage(&turn).is_none());
+        assert!(turn.usage_frames.is_empty());
 
         let wrong_port = json!({"role":"assistant", "content":
             r#"{"schema":"af.worker-reply/1","outputs":{"extra":[{"blockers":0}]}}"#});
@@ -883,11 +1114,14 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(usage.as_object().unwrap().clone());
-            let turn = Turn::parse(format!("{assistant}\n{frame}").as_bytes());
-            reply(&turn, &schema, "admitted-secret").unwrap();
-            let observed = observed_usage(&turn);
+            let mut capture = Capture::default();
+            let route = fixture_route();
+            capture.push_line(assistant.to_string().as_bytes(), true, &route);
+            capture.push_line(frame.to_string().as_bytes(), true, &route);
+            reply(&capture.turn, &schema, "admitted-secret").unwrap();
+            let observed = capture.observed;
             assert_eq!(
-                observed.map(|usage| (
+                observed.map(|(usage, _)| (
                     usage.prompt_tokens,
                     usage.completion_tokens,
                     usage.prompt_cache_hit_tokens
@@ -895,5 +1129,21 @@ mod tests {
                 known.then_some((12, 8, 2)),
             );
         }
+    }
+
+    #[test]
+    fn repeated_usage_settles_once_and_conflicting_counters_reject_the_result() {
+        let route = fixture_route();
+        let mut capture = Capture::default();
+        let first = br#"{"role":"usage","prompt_tokens":12,"completion_tokens":8,"prompt_cache_hit_tokens":2}"#;
+        capture.push_line(first, true, &route);
+        capture.push_line(first, true, &route);
+        assert_eq!(capture.observed.as_ref().unwrap().1.tokens, 20);
+        assert!(!capture.turn.malformed);
+
+        let conflicting = br#"{"role":"usage","prompt_tokens":13,"completion_tokens":8,"prompt_cache_hit_tokens":2}"#;
+        capture.push_line(conflicting, true, &route);
+        assert!(capture.turn.malformed);
+        assert_eq!(capture.observed.unwrap().1.tokens, 20);
     }
 }

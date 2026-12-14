@@ -399,10 +399,21 @@ outside the CLI sandbox. Renew OAuth credentials through the admitted profile
 before execution when needed. The broker admits neither a refresh request
 nor an alternative endpoint.
 
+Before signing the invocation, the host checks the final CLI prompt, including
+the typed-reply instructions, against the request byte ceiling and the input
+token allowance using a conservative one-byte-per-token bound. The signed
+invocation binds the digest of that exact prompt.
+
 The CLI emits stream-json in the network-denied sandbox. The host validates
 the typed reply and mediates only the workflow's declared tools. Repair calls
 can declare `git.apply_patch` and `exec.run` for the bound local tree and
-`task` check profile. When the CLI omits chargeable usage, AFL records unknown
+`task` check profile. Only usage frames read after the broker relays inference
+are eligible for settlement. AFL charges the first complete, valid counter tuple
+once. Identical repeats carry no additional charge, and conflicting valid tuples
+reject the result while retaining the first observation. Complete valid usage
+remains available when later output is malformed or truncated, when the usage
+frame itself crosses the aggregate stdout bound, or when the invocation is
+cancelled or times out. When the CLI omits chargeable usage, AFL records unknown
 usage and settles the reserved ceiling. Source support, release availability,
 and validation with a real model are separate claims.
 

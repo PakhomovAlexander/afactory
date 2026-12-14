@@ -48,6 +48,10 @@ assert.equal(await new Promise(resolve => {
     socket.on('connect', () => { socket.destroy(); resolve(true); });
 }), false);
 await assert.rejects(fetch('https://other.invalid/coding/v1/chat/completions', { method: 'POST' }));
+if (prompt.includes('fixture-no-relay')) {
+    fs.writeSync(1, '{"role":"usage","prompt_tokens":12,"completion_tokens":8,"prompt_cache_hit_tokens":2}\n');
+    process.exit(0);
+}
 const reply = await fetch(process.env.AF_KIMI_ENDPOINT, {
     method: 'POST',
     body: JSON.stringify({ model: 'fixture-upstream', stream: true, max_completion_tokens: 500,
@@ -67,10 +71,21 @@ const request = JSON.parse(prompt.slice(prompt.indexOf(marker) + marker.length))
 assert.deepEqual(Object.keys(request.output_schemas.result.properties).sort(),
                  Object.keys(result).sort());
 const typed = JSON.stringify({ schema: 'af.worker-reply/1', outputs: { result: [result] } });
-console.log(JSON.stringify({ role: 'assistant', content: '\x60\x60\x60json\n' + typed + '\n\x60\x60\x60' }));
+if (prompt.includes('fixture-crossing')) console.log(' '.repeat(4050));
+else console.log(JSON.stringify({ role: 'assistant', content: '\x60\x60\x60json\n' + typed + '\n\x60\x60\x60' }));
 console.log(JSON.stringify({ role: 'meta', type: 'turn.usage',
     prompt_tokens: prompt.includes('fixture-overreported') ? 34000 : 12,
     completion_tokens: 8, prompt_cache_hit_tokens: 2 }));
+if (prompt.includes('fixture-truncated')) {
+    console.log('{"role":"usage","prompt_tokens":12,"unknown":2}');
+    process.stdout.write('{"role":');
+}
+if (prompt.includes('fixture-oversized')) console.log(' '.repeat(4096));
+if (prompt.includes('fixture-wrong-model')) {
+    const version = JSON.stringify({ role: 'meta', type: 'system.version', model: 'other-model' });
+    // With the newline this frame alone fits the aggregate bound.
+    console.log(prompt.includes('fixture-wrong-model-crossing') ? version.padEnd(4095) : version);
+}
 "#;
 
 fn configure_kimi(
@@ -329,7 +344,19 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
         return;
     };
     let confined = confined_node(&node);
-    for mode in ["success", "malformed", "nonzero", "cancel", "overreported"] {
+    for mode in [
+        "success",
+        "malformed",
+        "truncated",
+        "oversized",
+        "crossing",
+        "wrong-model",
+        "wrong-model-crossing",
+        "no-relay",
+        "nonzero",
+        "cancel",
+        "overreported",
+    ] {
         let f = Fixture::new();
         let (listener, _denied_network_target) = configure_kimi(&f, &node, None);
         f.write("inputs.json", "{}");
@@ -354,6 +381,13 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
         let pid = nix::unistd::Pid::from_raw(child.id().try_into().unwrap());
         let (finish, finished) = std::sync::mpsc::channel();
         let service = std::thread::spawn(move || {
+            if mode == "no-relay" {
+                finished.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(
+                    matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+                );
+                return None;
+            }
             fixture_reply(&listener, || {
                 if mode == "cancel" {
                     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
@@ -366,15 +400,17 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
         });
         let output = child.wait_with_output().unwrap();
         let _ = finish.send(());
-        let request = service
-            .join()
-            .unwrap()
-            .unwrap_or_else(|| panic!("{output:?}"));
-        assert_eq!(request["model"], "fixture-upstream");
-        assert_eq!(request["max_completion_tokens"], 80);
-        assert!(!request.to_string().contains("fixture-private-key"));
-        let prompt = request["messages"][0]["content"].as_str().unwrap();
-        assert!(prompt.contains("Read-only memory review_notes (key_value, min_trust=TaskOutput)"));
+        let request = service.join().unwrap();
+        if mode != "no-relay" {
+            let request = request.unwrap_or_else(|| panic!("{output:?}"));
+            assert_eq!(request["model"], "fixture-upstream");
+            assert_eq!(request["max_completion_tokens"], 80);
+            assert!(!request.to_string().contains("fixture-private-key"));
+            let prompt = request["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                prompt.contains("Read-only memory review_notes (key_value, min_trust=TaskOutput)")
+            );
+        }
         let saved = attempt(&f, run);
         assert_eq!(saved.0, 1);
         if mode == "success" {
@@ -397,7 +433,7 @@ fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
                 .unwrap();
             let observed = observed.map(|value| serde_json::from_str::<Value>(&value).unwrap());
             let expected = match mode {
-                "cancel" => None,
+                "cancel" | "no-relay" => None,
                 "overreported" => {
                     assert_eq!(saved.2, 34008);
                     Some(json!({"cost_microusd": 68038, "tokens": 34008}))
