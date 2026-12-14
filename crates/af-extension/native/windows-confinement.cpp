@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <fwpmu.h>
+#include <KnownFolders.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <userenv.h>
