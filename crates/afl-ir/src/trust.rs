@@ -106,6 +106,16 @@ struct PackagePolicy {
     allowed_attestations: BTreeSet<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantDelegation {
+    pub authority_group: String,
+    pub allowed_ops: BTreeSet<String>,
+    pub max_sends: u64,
+    #[serde(default)]
+    pub scope_keys: BTreeSet<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
@@ -122,6 +132,9 @@ struct Body {
     payee_directory: BTreeMap<String, String>,
     #[serde(default)]
     requester_delegates: BTreeMap<String, BTreeSet<String>>,
+    // An absent or empty map has no grant authority and keeps the no-grants preimage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    grants: BTreeMap<String, BTreeMap<String, GrantDelegation>>,
 }
 
 pub struct VerifiedTrust {
@@ -221,6 +234,10 @@ impl VerifiedTrust {
     pub fn with_host_repository_captures(mut self, captures: Vec<RepositoryCapture>) -> Self {
         self.simulation_repositories = captures;
         self
+    }
+
+    pub fn grant_delegation(&self, workflow: &str, name: &str) -> Option<&GrantDelegation> {
+        self.body.grants.get(workflow)?.get(name)
     }
 
     pub fn has_repository_capture(
@@ -1036,6 +1053,7 @@ mod tests {
                 requester_delegates: BTreeMap::new(),
                 packages,
                 workflows,
+                grants: BTreeMap::new(),
             },
             document_digest:
                 "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),

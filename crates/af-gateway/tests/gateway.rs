@@ -859,6 +859,129 @@ fn workspace_dependency_isolation_for_afl_connector_and_gateway() {
 }
 
 #[test]
+fn signed_callback_replays_through_the_runtime_store() {
+    use af_contracts::afl_callback;
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("gateway.sqlite");
+    let cfg = test_config();
+    let clock = Arc::new(TestClock::new(UtcInterval::new(1_000, 1_100)));
+    let gateway =
+        GatewayService::new(cfg.clone(), clock, GatewayStore::open(&database).unwrap()).unwrap();
+
+    let token = "early_wait";
+    let mut runtime = afl_callback::attach(&database).unwrap();
+    afl_callback::register_wait_token(
+        &mut runtime,
+        token,
+        2_000,
+        35_000,
+        cfg.max_total_stored_bytes,
+    )
+    .unwrap();
+    assert_eq!(
+        afl_callback::wait_callback(&runtime, token, 2_000, 1024).unwrap(),
+        None
+    );
+    drop(runtime);
+
+    let path = format!("/v1/webhooks/{token}");
+    let body = br#"{"status":"complete"}"#.to_vec();
+    let sig = sign_request(
+        &cfg.signing_secret,
+        "POST",
+        &path,
+        1_050,
+        None,
+        Some("application/json"),
+        &body,
+    );
+    let ingress = gateway.handle_request(&HttpRequest {
+        method: "POST".into(),
+        path,
+        query: None,
+        headers: vec![
+            (HEADER_SIGNATURE.into(), sig),
+            (HEADER_TIMESTAMP_MS.into(), "1050".into()),
+            ("content-type".into(), "application/json".into()),
+        ],
+        body: body.clone(),
+    });
+    assert_eq!(ingress.status, 202);
+
+    for _ in 0..2 {
+        let runtime = afl_callback::attach(&database).unwrap();
+        assert_eq!(
+            afl_callback::wait_callback(&runtime, token, 1_099, 1024).unwrap(),
+            None
+        );
+        assert!(matches!(
+            afl_callback::wait_callback(&runtime, token, 1_100, 1),
+            Err(afl_callback::Error::PayloadTooLarge { .. })
+        ));
+        assert_eq!(
+            afl_callback::wait_callback(&runtime, token, 1_100, 1024)
+                .unwrap()
+                .as_deref(),
+            Some(body.as_slice())
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess helper for the installed AFL suspend-wait tests"]
+fn suspend_wait_ingress_process() {
+    use std::io::BufRead;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let database = std::env::var_os("AF_FIXTURE_GATEWAY_DB").expect("private gateway database");
+    let clock = Arc::new(TestClock::new(UtcInterval::new(0, 0)));
+    let service = GatewayService::new(
+        test_config(),
+        clock.clone(),
+        GatewayStore::open(Path::new(&database)).unwrap(),
+    )
+    .unwrap();
+    let handle = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), service)
+        .unwrap()
+        .spawn()
+        .unwrap();
+    println!("gateway-fixture:ready");
+    for request in std::io::stdin().lock().lines() {
+        let request: serde_json::Value = serde_json::from_str(&request.unwrap()).unwrap();
+        let token = request["token"].as_str().unwrap();
+        let authenticated = request["authenticated"].as_bool().unwrap();
+        let now = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        clock.set(UtcInterval::centered(now, 1));
+        let body = serde_json::to_vec(&request["body"]).unwrap();
+        let raw = build_signed_request_bytes_with_secret(
+            if authenticated {
+                TEST_SECRET
+            } else {
+                TEST_RUNTIME_SECRET
+            },
+            "POST",
+            &format!("/v1/webhooks/{token}"),
+            now,
+            Some("suspend-wait-fixture"),
+            &[],
+            &body,
+        );
+        let (status, _, body) = send_raw_http(handle.local_addr(), &raw);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        println!("gateway-fixture:{}", serde_json::json!([status, body]));
+    }
+    handle.shutdown().unwrap();
+}
+
+#[test]
 fn daemon_horizon_registration_payload_delivery_consume_and_slew_pruning_boundary() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("daemon-runtime.sqlite");

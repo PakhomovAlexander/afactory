@@ -21,7 +21,8 @@ pub(crate) fn known_package(package: &str) -> bool {
 }
 
 pub(crate) fn deferred(name: &str) -> bool {
-    name.starts_with("@std/bytestore@")
+    name == "@af/calendar@1"
+        || name.starts_with("@std/bytestore@")
         || name.starts_with("@std/memory@")
         || name.starts_with("@std/calendar@")
         || name.starts_with("@std/control@")

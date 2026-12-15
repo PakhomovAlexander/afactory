@@ -350,7 +350,7 @@ impl<'s> Compiler<'s> {
             ));
         }
 
-        let watch_timing = Timing::new(&timing, watch_expr.span, false)?;
+        let watch_timing = Timing::new(&timing, watch_expr.span, false, true)?;
         let watch_bound = watch_timing.bound(watch_expr.span, false)?;
 
         let arg_trust = args

@@ -491,7 +491,29 @@ impl PreparedDecision {
     }
 
     fn check_quorum(&self, trust: &VerifiedTrust, eligible: &BTreeSet<String>) -> Result<()> {
-        check_quorum(&self.preimage.authority, trust, eligible)
+        check_quorum(
+            &self.preimage.authority,
+            trust,
+            eligible,
+            &self.preimage.consumer_binding.op_id,
+        )
+    }
+
+    /// Build the storage receipt after verifying the signed preimage and live authority.
+    pub(crate) fn verified_receipt(
+        &self,
+        receipt: &SignedDecision,
+        run: &RunContext,
+    ) -> Result<DecisionReceipt> {
+        Ok(DecisionReceipt {
+            receipt_id: hash(receipt.canonical_preimage_jcs.as_bytes()),
+            signed_bytes: canonical(receipt)?,
+            decision: self.key()?,
+            pin_digest: run.pin_digest.clone(),
+            expires_at_ms: self.preimage.expires_at_ms.0,
+            prepared_choice: self.preimage.choice.clone(),
+            consumer: (&self.preimage.consumer_binding).into(),
+        })
     }
 
     pub(crate) fn check_consumer(
@@ -592,13 +614,21 @@ fn check_quorum(
     authority: &WireAuthority,
     trust: &VerifiedTrust,
     eligible: &BTreeSet<String>,
+    op_id: &str,
 ) -> Result<()> {
     let quorum = trust.group(&authority.quorum.group)?;
     let k = usize::try_from(authority.quorum.k.0).map_err(|_| Error::Invalid("quorum size"))?;
     if k == 0 || k > quorum.len() {
         return Err(Error::Unsatisfiable);
     }
-    let mut slots = vec![quorum.intersection(eligible).collect::<Vec<_>>(); k];
+    // An unanimous grant decision already fills the quorum of that same group.
+    let mut slots = if op_id == afl_ir::ISSUE_GRANT_OP
+        && authority.all_of_groups.contains(&authority.quorum.group)
+    {
+        Vec::new()
+    } else {
+        vec![quorum.intersection(eligible).collect::<Vec<_>>(); k]
+    };
     for group in &authority.require_groups {
         slots.push(trust.group(group)?.intersection(eligible).collect());
     }
@@ -719,7 +749,7 @@ pub(crate) fn check_spec_quorum(
 ) -> Result<()> {
     let (authority, excludes) = decision_authority(spec, run, admission)?;
     let eligible = eligible(&authority, &spec.consumer.op_id, &excludes, run, admission)?;
-    check_quorum(&authority, admission.trust, &eligible)
+    check_quorum(&authority, admission.trust, &eligible, &spec.consumer.op_id)
 }
 
 fn prepare_inner(
@@ -1045,23 +1075,13 @@ fn record_verified(
         store.deny_decision(&key, admission.now_ms, &signed_bytes)?;
         return Ok(Outcome::Denied);
     }
-    let consumer = ConsumerBinding::from(&prepared.preimage.consumer_binding);
+    let receipt = prepared.verified_receipt(request.receipt, run)?;
     let effect = EffectRequest {
         key: request.effect,
         run_id: run.run_id.clone(),
         frame: request.frame,
         idempotency_key: request.idempotency_key,
-        consumer: consumer.clone(),
-    };
-    // Identity is independent of signature ordering or proof representation.
-    let receipt = DecisionReceipt {
-        receipt_id: hash(request.receipt.canonical_preimage_jcs.as_bytes()),
-        signed_bytes,
-        decision: key,
-        pin_digest: run.pin_digest.clone(),
-        expires_at_ms: prepared.preimage.expires_at_ms.0,
-        prepared_choice: prepared.preimage.choice.clone(),
-        consumer,
+        consumer: receipt.consumer.clone(),
     };
     Ok(Outcome::Approved(store.consume_and_reserve(
         &receipt,

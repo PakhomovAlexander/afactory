@@ -264,6 +264,10 @@ root = "{}"
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
+        let clock = self.dir.path().join("test-clock.json");
+        if clock.is_file() {
+            command.env("AF_TEST_AFL_CLOCK_FILE", clock);
+        }
         command
             .args([
                 "--nocapture",
@@ -1599,6 +1603,8 @@ mod effects {
         },
         time::{Duration, Instant},
     };
+    #[cfg(target_os = "linux")]
+    mod installed_suspend_wait;
     mod local_git_cases;
 
     const LOCAL: &str = "@std/notify@1.send@1";
@@ -3287,6 +3293,340 @@ workflow unavailable {
         assert_eq!(attempt(&f, run).0, 2);
         assert_eq!(f.json(&["resume", run], 0, None), done);
         assert_eq!(attempt(&f, run).0, 2);
+    }
+
+    #[test]
+    fn signed_cli_grant_expires_after_reservation_without_a_first_send() {
+        let f = Fixture::new();
+        write_fixture_host(&f, "afl-https-inference", None);
+        // Keep the signed connector declaration but leave its gateway offline for the first run.
+        // Preparing the wait then fails after reservation and before any launch claim.
+        let mut host: toml::Table =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        host["execution"]["connectors"][READ]
+            .as_table_mut()
+            .unwrap()
+            .insert(
+                "gateway".into(),
+                toml::Value::try_from(json!({
+                    "database": f.dir.path().join("gateway.sqlite"),
+                    "max_total_stored_bytes": 256 * 1024 * 1024,
+                    "max_clock_width_ms": 5000,
+                }))
+                .unwrap(),
+            );
+        f.write("host.toml", &toml::to_string(&host).unwrap());
+        f.write(
+            "policy.toml",
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+        );
+        f.write("inputs.json", r#"{"repo":"local/example"}"#);
+        let trust = fs::read_to_string(f.dir.path().join("trust.toml")).unwrap();
+        let mut trust: toml::Table = toml::from_str(&trust).unwrap();
+        trust.remove("root_signatures");
+        trust.remove("policy_admin_signatures");
+        trust["packages"]["@std/control@1"]["allowed_ops"]
+            .as_array_mut()
+            .unwrap()
+            .push("issue_grant".into());
+        trust["workflows"]["unavailable"]["allowed_ops"]
+            .as_array_mut()
+            .unwrap()
+            .push(afl_ir::ISSUE_GRANT_OP.into());
+        f.sign_trust(&toml::to_string(&trust).unwrap());
+        let source = READ_WORKFLOW
+            .replace(
+                "  step issue",
+                r#"  obligation cleanup_issue(on: always) { let done = true }
+  step permission = grant(authority: all of policy.reviewers) {
+    scope: { repo: in.repo }
+    targets: [github.fetch_issue@2]
+    max_sends: 1
+    expires: 5s
+  }
+  step issue"#,
+            )
+            .replace(
+                "issue_number: 1, timeout",
+                "issue_number: 1, grant: permission, execution_mode: \"suspend_wait\", suspend_timeout: 5s, timeout",
+            );
+        let pin = f.pin(&source, true);
+        let challenge = f.requester_challenge(&pin);
+        let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let doc: Value = serde_json::from_str(preimage).unwrap();
+        let run = doc["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, preimage.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+        let started = f.json(&start, 0, None);
+        assert_eq!(started["status"], "waiting_decision");
+        let decision = &started["pending_decisions"][0];
+        assert_eq!(decision["consumer_op_id"], afl_ir::ISSUE_GRANT_OP);
+        assert_eq!(decision["authority"]["all_of_groups"], json!(["reviewers"]));
+        let preimage =
+            fixture_jcs(&decision["choice_preimages"]["approve"]["canonical_jcs_object"]);
+        let receipt = json!({
+            "schema": "afl/signed-decision@3",
+            "canonical_preimage_jcs": preimage,
+            "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+        });
+
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let submit = ["decide", run, "--step", "permission", "--choice", "approve"];
+        let interrupted = f.json(&submit, 3, Some(&receipt));
+        assert!(
+            interrupted["error"]
+                .as_str()
+                .unwrap()
+                .contains("no confirmed outcome")
+        );
+        let expiry: i64 = db
+            .query_row(
+                "SELECT expires_at_ms FROM grants WHERE run_id = ?1",
+                [run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let launch_recorded = || {
+            db.query_row(
+                "SELECT launched FROM operation_attempts WHERE run_id = ?1",
+                [run],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(!launch_recorded());
+
+        let current = now().unwrap_or_else(|error| panic!("{}", error.message));
+        std::thread::sleep(Duration::from_millis(
+            u64::try_from(expiry.saturating_sub(current)).unwrap_or(0) + 10,
+        ));
+        let done = f.json(&["resume", run], 0, None);
+        assert_eq!(done["reason"], "grant_expired");
+        assert_eq!(f.json(&["resume", run], 0, None), done);
+        f.json(&submit, 3, Some(&receipt));
+        assert!(!launch_recorded());
+        let counts: (i64, i64, bool) = db.query_row(
+            "SELECT (SELECT count(*) FROM decision_uses WHERE run_id = ?1),
+                    (SELECT count(*) FROM grant_ledger WHERE run_id = ?1),
+                    (SELECT settled FROM obligations WHERE run_id = ?1 AND obligation_name = 'cleanup_issue')",
+            [run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        let phase: String = db
+            .query_row(
+                "SELECT phase FROM suspend_waits WHERE run_id = ?1",
+                [run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(phase, "timed_out");
+        assert_eq!(counts, (1, 1, true));
+    }
+
+    #[test]
+    fn signed_cli_suspend_wait_reopens_gateway_and_run_records() {
+        use af_contracts::afl_callback;
+        use afl_engine::storage::ClockEvidence;
+
+        let f = Fixture::new();
+        let utc = 1_700_000_000_000;
+        write_fixture_host(&f, "afl-https-inference", None);
+        f.write(
+            "policy.toml",
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+        );
+        let db_path = f.dir.path().join("gateway.sqlite");
+        let mut callback_db = rusqlite::Connection::open(&db_path).unwrap();
+        afl_callback::initialize(&mut callback_db).unwrap();
+        let mut host: toml::Table =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        let utc_error_ms = host["execution"]["clock"]["utc_error_ms"]
+            .as_integer()
+            .unwrap();
+        let set_clock = |boot_id: &str, boot_ms: u64, utc_upper_ms: i64| {
+            let sample = ClockEvidence {
+                boot_id: boot_id.into(),
+                boot_ms,
+                utc_upper_ms,
+                utc_lower_ms: utc_upper_ms - 2 * utc_error_ms,
+            };
+            f.write("test-clock.json", &serde_json::to_string(&sample).unwrap());
+        };
+        let declaration = &mut host["execution"]["connectors"][READ];
+        let operation = &mut declaration["operation"];
+        operation["args_schema"]["properties"]["issue_number"] =
+            toml::Value::try_from(json!({"enum":[1, 2, 4, 5]})).unwrap();
+        let schema = serde_json::to_value(&operation["args_schema"]).unwrap();
+        operation["args_schema_digest"] = af_connector::schema_digest(&schema).unwrap().into();
+        declaration["ceiling"] =
+            toml::Value::try_from(json!({"cost_microusd": 7, "tokens": 3})).unwrap();
+        declaration.as_table_mut().unwrap().insert(
+            "gateway".into(),
+            toml::Value::try_from(json!({
+                "database": db_path,
+                "max_total_stored_bytes": 256 * 1024 * 1024,
+                "max_clock_width_ms": 5000,
+            }))
+            .unwrap(),
+        );
+        f.write("host.toml", &toml::to_string(&host).unwrap());
+
+        let can_launch = can_confine();
+        assert!(can_launch || std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+        let source = READ_WORKFLOW
+            .replace("repo: git.RepoSlug within policy.allowed_repos", "repo: git.RepoSlug within policy.allowed_repos, number: Int<1..5>")
+            .replace("issue_number: 1, timeout: 1m", "issue_number: in.number, timeout: 10s, execution_mode: \"suspend_wait\", suspend_timeout: 5s")
+            .replace("  step issue", r#"  obligation cleanup_wait(on: always) { let done = true }
+  hook timeout_marker on_timeout(target: issue) for unavailable { let fired = true }
+  step issue"#);
+        set_clock("original-boot", 1_000_000, utc);
+        let pin = f.pin(&source, true);
+
+        for number in [1, 2, 4, 5] {
+            set_clock("original-boot", 1_000_000, utc);
+            if number == 1 && !can_launch {
+                continue;
+            }
+            f.write(
+                "inputs.json",
+                &json!({"repo":"local/example","number":number}).to_string(),
+            );
+            let challenge = f.requester_challenge(&pin);
+            let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+            let document: Value = serde_json::from_str(preimage).unwrap();
+            let run = document["run"]["run_id"].as_str().unwrap();
+            let resume = ["resume", run];
+            let proof = sign(&f.starter, preimage.as_bytes());
+            let start = Fixture::signed_args(&pin, &challenge, &proof);
+            let lost_reply = number == 5 || !can_launch;
+            let started = f.json(&start, if lost_reply { 3 } else { 0 }, None);
+
+            let db =
+                rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+            let wait = || {
+                db.query_row(
+                    "SELECT phase, host_wait_token, deadline_anchor_boot_ms, suspend_deadline_boot_ms,
+                            deadline_anchor_utc_hi_ms, suspend_deadline_utc_hi_ms
+                     FROM suspend_waits WHERE run_id = ?1",
+                    [run],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                              row.get::<_, i64>(2)?, row.get::<_, Option<i64>>(3)?,
+                              row.get::<_, i64>(4)?, row.get::<_, Option<i64>>(5)?)),
+                ).unwrap()
+            };
+            let settled = || {
+                db.query_row(
+                    "SELECT settled FROM obligations WHERE run_id = ?1 AND obligation_name = 'cleanup_wait'",
+                    [run],
+                    |row| row.get::<_, bool>(0),
+                ).unwrap()
+            };
+            let token = wait().1;
+            if number == 1 {
+                assert_eq!(started["outputs"]["title"], "Read-only connector answered");
+            } else {
+                assert!(!settled());
+                if number == 5 {
+                    assert_eq!(wait().0, "initiating");
+                } else {
+                    let parked = if lost_reply {
+                        f.json(&resume, 0, None)
+                    } else {
+                        started
+                    };
+                    assert_eq!(parked["status"], "suspended_call");
+                    let first = wait();
+                    assert_eq!(first.0, "suspended");
+                    assert!(first.3.unwrap() <= first.2);
+                    assert!(first.5.unwrap() <= first.4);
+                    set_clock("rolled-back-boot", 3, utc - 1);
+                    assert!(
+                        f.json(&resume, 3, None)["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("boot continuity")
+                    );
+                    assert_eq!(wait(), first);
+                    set_clock("second-boot", 4, utc + 1_000);
+                    assert_eq!(f.json(&resume, 0, None), parked);
+                    assert_eq!(wait(), first);
+                    assert!(!settled());
+                }
+
+                let buffer_callback = |timestamp: i64| {
+                    let body = serde_json::to_vec(&json!({
+                        "author": APPROVER, "editors": [APPROVER], "title": "Gateway callback",
+                        "requirements_ref": "artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200"
+                    })).unwrap();
+                    // Reproduce the daemon's committed callback at the SQLite boundary.
+                    // Authenticated HTTP delivery to that boundary is exercised in af-gateway.
+                    assert_eq!(
+                        callback_db
+                            .execute(
+                                "INSERT INTO buffered_callbacks (
+                                callback_id, host_wait_token, h_redelivery, content_type,
+                                payload, payload_sha256, signed_timestamp_ms, received_utc_ms,
+                                retention_until_utc_ms
+                             )
+                             SELECT ?1, host_wait_token, ?1, 'application/json', ?2, ?3, ?4, ?4,
+                                    retention_until_utc_ms
+                             FROM wait_tokens WHERE host_wait_token = ?1",
+                                rusqlite::params![token, body, digest(&body), timestamp],
+                            )
+                            .unwrap(),
+                        1
+                    );
+                };
+                let done = if number == 4 {
+                    let deadline = wait().5.unwrap();
+                    buffer_callback(deadline + 1);
+                    // Both ends of the sampled UTC interval must be past the deadline.
+                    set_clock("third-boot", 2, deadline + 2 * utc_error_ms + 1);
+                    let done = f.json(&resume, 0, None);
+                    assert_eq!(done["reason"], "suspend_wait_timeout");
+                    assert_eq!(wait().0, "timed_out");
+                    done
+                } else {
+                    let timestamp = utc + 2_000;
+                    set_clock("callback-boot", 1, timestamp);
+                    buffer_callback(timestamp);
+                    let done = f.json(&resume, 0, None);
+                    assert_eq!(done["outputs"]["title"], "Gateway callback");
+                    done
+                };
+                assert!(settled());
+                let settled_wait = wait();
+                assert_eq!(f.json(&resume, 0, None), done);
+                assert_eq!(wait(), settled_wait);
+                if number == 4 {
+                    let hook_checkpoints: i64 = db.query_row(
+                        "SELECT count(*) FROM checkpoints WHERE run_id = ?1 AND frame_key LIKE '%/$hook/timeout_marker/fired'",
+                        [run],
+                        |row| row.get(0),
+                    ).unwrap();
+                    assert_eq!(hook_checkpoints, 1);
+                }
+            }
+            assert!(settled());
+            assert_eq!(
+                wait().0,
+                if number == 4 {
+                    "timed_out"
+                } else {
+                    "completed"
+                }
+            );
+            let usage = attempt(&f, run);
+            assert_eq!((usage.0, usage.1, usage.2), (1, 7, 3));
+            assert_eq!(usage.4.is_some(), number != 4);
+            let launched: bool = db
+                .query_row(
+                    "SELECT launched FROM operation_attempts WHERE run_id = ?1",
+                    [run],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(launched);
+        }
     }
 
     #[test]

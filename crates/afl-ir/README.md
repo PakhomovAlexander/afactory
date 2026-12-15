@@ -121,6 +121,8 @@ leave workflow references symbolic and accept optional configuration for
 offline validation. For recognized Stage 1 deferrals, the commands skip
 local package lookup when no lock exists. After validating any existing
 lock and supplied configuration, the static verifier reports `E0901`.
+On standalone Stage 5B, the frozen podcast workflow reaches this diagnostic
+at its `@af/calendar@1` import because the calendar package is still deferred.
 Supported workflows with local imports require their packages and a matching lock.
 
 ```sh

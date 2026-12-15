@@ -165,6 +165,44 @@ impl<'s> Compiler<'s> {
                     bound = bound.add(cost, stmt.span)?;
                     continue;
                 }
+                StatementKind::Obligation {
+                    name,
+                    properties: props,
+                    body,
+                } => {
+                    let props = properties(props)?;
+                    only(&props, &["on"])?;
+                    let on = required(&props, "on", stmt.span, "E0301")?;
+                    let on_mode = match &on.kind {
+                        ExpressionKind::Name(mode)
+                            if matches!(mode.kind, "always" | "cancel" | "escalate" | "error") =>
+                        {
+                            mode.kind
+                        }
+                        _ => {
+                            return Err(error(
+                                "E0301",
+                                on.span,
+                                "obligation `on` must be always, cancel, escalate, or error",
+                            ));
+                        }
+                    };
+                    let mut nested = scope.clone();
+                    nested.pc = Trust::Untrusted;
+                    nested.restrict_decisions = true;
+                    nested.loop_depth += 1;
+                    let path = join(prefix, name.kind);
+                    self.emit(
+                        &path,
+                        "obligation",
+                        json!({"name": name.kind, "on": on_mode}),
+                        stmt.span,
+                    )?;
+                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    scope.obligations.insert(name.kind.to_owned());
+                    bound = bound.add(cost, stmt.span)?;
+                    continue;
+                }
                 StatementKind::Hook {
                     name,
                     event,
@@ -229,13 +267,6 @@ impl<'s> Compiler<'s> {
                     scope.hook_accesses.push(nested.memory_accesses);
                     scope.hook_accesses.extend(nested.hook_accesses);
                     continue;
-                }
-                _ => {
-                    return Err(error(
-                        "E0901",
-                        stmt.span,
-                        "statement is deferred beyond RC1",
-                    ));
                 }
             };
             if let Some(previous) = previous {

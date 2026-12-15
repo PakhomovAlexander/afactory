@@ -21,7 +21,7 @@ impl Reducer {
         &self,
         expression: &Value,
         state: &State,
-        host: Option<&dyn Host>,
+        host: Option<Option<&dyn Host>>,
     ) -> Result<Value> {
         let invalid = Error::Invalid("expression");
         let fields = expression
@@ -115,8 +115,12 @@ impl Reducer {
                     return Err(Error::Invalid("settled target"));
                 }
                 let settled = match host {
-                    Some(host) => host.settled_observation(name)?,
-                    None => return Err(Error::SettlementUnavailable(name.into())),
+                    Some(Some(host)) => host.settled_observation(name)?,
+                    Some(None) => return Err(Error::SettlementUnavailable(name.into())),
+                    None => state.obligation_frames.get(name).map_or_else(
+                        || state.settled.contains(name),
+                        |frame| state.settled_obligations.contains(frame),
+                    ),
                 };
                 Ok(json!(settled))
             }

@@ -1985,7 +1985,7 @@ mod tests {
             run: exec.run_ceiling,
         };
         let _ = store.reserve_operation(&effect, budget).unwrap();
-        assert!(store.claim_launch(&effect.key).unwrap());
+        assert!(store.claim_operation_launch(&effect.key, None).unwrap());
         store
             .complete_operation(&effect, canonical(&result).unwrap(), None)
             .unwrap();

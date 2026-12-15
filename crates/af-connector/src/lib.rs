@@ -5,7 +5,7 @@ pub use af_extension::protocol;
 pub use af_extension::{
     ArtifactMount, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
     InferenceEndpoint, InferenceGrant, InferencePermit, InferenceTransport,
-    InferenceTransportError, Invocation, Operation, ReadPermit, schema_digest,
+    InferenceTransportError, Invocation, Operation, ReadPermit, WaitIdentity, schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{
@@ -82,6 +82,22 @@ impl Connector {
             return Err(Error::OperationUnavailable);
         }
         self.subprocess.invoke_watch(invocation)
+    }
+
+    #[cfg(unix)]
+    pub fn initiate_wait(
+        &self,
+        invocation: Invocation<'_>,
+        identity: WaitIdentity<'_>,
+    ) -> Result<Option<Value>, Error> {
+        if overlay::is_local_operation(invocation.operation) {
+            return Err(Error::OperationUnavailable);
+        }
+        self.subprocess.initiate_wait(invocation, identity)
+    }
+
+    pub fn validate_arguments(&self, operation: &str, value: &Value) -> Result<(), Error> {
+        self.subprocess.validate_arguments(operation, value)
     }
 
     pub fn validate_result(&self, operation: &str, value: &Value) -> Result<(), Error> {

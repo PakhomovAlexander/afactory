@@ -112,32 +112,6 @@ impl ContiguousWindow {
     }
 }
 
-/// Conservative local clock slew error `err_local(duration_ms)` from `LANGUAGE-SPEC.md`:
-/// `ceil(duration_ms * rho_local / (1 - rho_local))`, where `rho_local = max_slew_ppm / 1_000_000`.
-///
-/// Fails closed if `max_slew_ppm >= 1_000_000` or if the result overflows `u64`.
-pub fn err_local_ms(duration_ms: u64, max_slew_ppm: u64) -> Result<u64> {
-    if max_slew_ppm >= 1_000_000 {
-        return Err(GatewayError::InvalidConfig(format!(
-            "max_slew_ppm {max_slew_ppm} must be strictly less than 1_000_000"
-        )));
-    }
-    if duration_ms == 0 || max_slew_ppm == 0 {
-        return Ok(0);
-    }
-    let denom = 1_000_000u128 - u128::from(max_slew_ppm);
-    let product = u128::from(duration_ms)
-        .checked_mul(u128::from(max_slew_ppm))
-        .ok_or_else(|| {
-            GatewayError::InvalidConfig("err_local_ms numerator overflow".to_string())
-        })?;
-    let rounded = product
-        .checked_add(denom - 1)
-        .ok_or_else(|| GatewayError::InvalidConfig("err_local_ms rounding overflow".to_string()))?;
-    u64::try_from(rounded / denom)
-        .map_err(|_| GatewayError::InvalidConfig("err_local_ms overflows u64".to_string()))
-}
-
 /// Parameters for buffering early callbacks through the full `suspend_wait` reconciliation horizon
 /// from `LANGUAGE-SPEC.md`:
 /// `deadline_anchor_utc_hi_ms + (reconcile_timeout_ms + cancel_grace_ms + grace_g_ms) + err_local(...) + max_clock_width_ms`.
@@ -155,18 +129,24 @@ pub struct RetentionHorizon {
 impl RetentionHorizon {
     /// Compute the conservative UTC millisecond timestamp until which callbacks MUST be retained.
     pub fn retain_until_utc_ms(&self) -> Result<u64> {
-        let tail_ms = self
-            .reconcile_timeout_ms
-            .checked_add(self.cancel_grace_ms)
-            .and_then(|v| v.checked_add(self.grace_g_ms))
-            .ok_or_else(|| GatewayError::InvalidConfig("retention tail overflow".to_string()))?;
-        let slew_margin_ms = err_local_ms(tail_ms, self.max_slew_ppm)?;
-        self.deadline_anchor_utc_hi_ms
-            .checked_add(tail_ms)
-            .and_then(|v| v.checked_add(slew_margin_ms))
-            .and_then(|v| v.checked_add(self.max_clock_width_ms))
-            .ok_or_else(|| GatewayError::InvalidConfig("retention horizon overflow".to_string()))
+        Ok(af_contracts::afl_callback::RetentionHorizon {
+            deadline_anchor_utc_hi_ms: self.deadline_anchor_utc_hi_ms,
+            reconcile_timeout_ms: self.reconcile_timeout_ms,
+            cancel_grace_ms: self.cancel_grace_ms,
+            grace_g_ms: self.grace_g_ms,
+            max_slew_ppm: self.max_slew_ppm,
+            max_clock_width_ms: self.max_clock_width_ms,
+        }
+        .retain_until_utc_ms()?)
     }
+}
+
+/// Compute the conservative local clock slew error in milliseconds.
+pub fn err_local_ms(duration_ms: u64, max_slew_ppm: u64) -> Result<u64> {
+    Ok(af_contracts::afl_callback::err_local_ms(
+        duration_ms,
+        max_slew_ppm,
+    )?)
 }
 
 /// Clock source supplying bounded UTC intervals to the gateway.

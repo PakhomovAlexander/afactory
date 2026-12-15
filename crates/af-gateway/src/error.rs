@@ -68,6 +68,35 @@ pub enum GatewayError {
     Sqlite(#[from] rusqlite::Error),
 }
 
+impl From<af_contracts::afl_callback::Error> for GatewayError {
+    fn from(error: af_contracts::afl_callback::Error) -> Self {
+        use af_contracts::afl_callback::Error;
+        match error {
+            Error::InvalidConfig(message) => Self::InvalidConfig(message),
+            Error::InvalidWaitToken => Self::InvalidWaitToken,
+            Error::UnrecognizedStore => Self::UnrecognizedStore,
+            Error::PayloadTooLarge {
+                actual_bytes,
+                limit_bytes,
+            } => Self::PayloadTooLarge {
+                actual_bytes,
+                limit_bytes,
+            },
+            Error::CapacityExhausted {
+                current_bytes,
+                incoming_bytes,
+                limit_bytes,
+            } => Self::CapacityExhausted {
+                scope: "total",
+                current_bytes,
+                incoming_bytes,
+                limit_bytes,
+            },
+            Error::Sqlite(source) => Self::Sqlite(source),
+        }
+    }
+}
+
 /// Wire JSON error payload returned by the HTTP daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ErrorBody {

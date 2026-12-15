@@ -547,15 +547,27 @@ fn pin_budget_deadline_and_signed_denial_refuse_before_dispatch() {
         assert_remote(path, 0, false);
     }
 
+    {
+        // The expired run persists its clock observation before refusing execution.
+        let deadline_dir = tempdir().unwrap();
+        let deadline_path = deadline_dir.path();
+        let (deadline_program, mut deadline_store) =
+            setup(deadline_path, REMOTE_SOURCE, REMOTE, &limited);
+        let host = TestHost::new(deadline_path, &limited, "elapsed");
+        assert!(matches!(
+            execute(&deadline_program, &mut deadline_store, &host, REMOTE),
+            Err(ReduceError::Deadline)
+        ));
+        assert_remote(deadline_path, 0, false);
+    }
+
     // Exercise decision and budget admission on a new, unexpired run.
     let dir = tempdir().unwrap();
     let path = dir.path();
     let (program, mut store) = setup(path, REMOTE_SOURCE, REMOTE, &limited);
     let host = TestHost::new(path, &limited, "pending");
-    assert!(matches!(
-        execute(&program, &mut store, &host, REMOTE),
-        Ok(RunOutcome::Waiting(_))
-    ));
+    let pending = execute(&program, &mut store, &host, REMOTE).unwrap();
+    assert!(matches!(pending, RunOutcome::Waiting(_)), "{pending:?}");
     let host = TestHost::new(path, &limited, "resume");
     assert!(matches!(
         execute(&program, &mut store, &host, REMOTE),

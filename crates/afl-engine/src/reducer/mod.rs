@@ -8,13 +8,13 @@ mod decision;
 mod effects;
 pub mod execution;
 mod expression;
+mod grant;
 mod memory;
 mod monitor;
 mod review;
 
 pub use monitor::MonitorWait;
-
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use afl_ir::{Ir, package::LoadedSource};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     approval,
-    storage::{self, BarrierOutbox, DecisionKey, FrameKey, RunHeader, Store},
+    storage::{self, BarrierOutbox, DecisionKey, FrameKey, RunHeader, Store, SuspendWaitKey},
 };
 use expression::{array, boolean};
 
@@ -41,6 +41,10 @@ pub enum Error {
     Waiting(DecisionKey),
     #[error("AFL run awaits the next monitor poll deadline")]
     WaitingMonitor(MonitorWait),
+    #[error("AFL run is suspended awaiting external callback")]
+    Suspended(Box<SuspendWaitKey>),
+    #[error("required AFL obligation `{0}` did not settle")]
+    ObligationUnsettled(String),
     #[error(transparent)]
     Approval(#[from] approval::Error),
     #[error("E0901: AFL opcode {0} is unavailable in this reducer")]
@@ -313,7 +317,10 @@ impl Program {
             execution,
             admission,
             cleanups: Vec::new(),
+            obligations: Vec::new(),
             decision_hooks: Vec::new(),
+            event_hooks: Vec::new(),
+            drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
         });
@@ -321,19 +328,80 @@ impl Program {
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
+            Err(Error::Suspended(key)) => return Ok(Outcome::Suspended(*key)),
             Err(
                 error @ (Error::DecisionRequired(_)
                 | Error::Store(_)
                 | Error::Json(_)
+                | Error::Invalid("checkpoint schema")
                 | Error::Approval(_)
                 | Error::UnknownOutcome(_)
                 | Error::UncertainDispatch { .. }
                 | Error::Deadline
-                | Error::PinMismatch),
+                | Error::PinMismatch
+                | Error::ObligationUnsettled(_)),
             ) => return Err(error),
             terminal => {
+                let terminal_kind = match &terminal {
+                    Ok(Control::Cancelled(_)) => "cancel",
+                    Ok(Control::Escalated(_)) => "escalate",
+                    Err(_) => "error",
+                    Ok(_) => "succeeded",
+                };
+                let drain_frame = FrameKey::new("fk1:$drain")?;
+                Reducer.fire_hooks(
+                    &ops,
+                    "on_drain",
+                    &self.ir.workflow_id,
+                    &drain_frame,
+                    &state,
+                    &mut journal,
+                )?;
+                let obligations =
+                    std::mem::take(&mut journal.as_mut().expect("run journal").obligations);
+                for obligation in obligations.into_iter().rev() {
+                    let Obligation {
+                        path,
+                        name,
+                        on_mode,
+                        frame,
+                        mut captured,
+                    } = obligation;
+                    if on_mode != "always" && on_mode != terminal_kind {
+                        continue;
+                    }
+                    let already_settled = journal
+                        .as_ref()
+                        .expect("run journal")
+                        .store
+                        .obligation_settled(run_id, &frame)?
+                        .ok_or(crate::storage::Error::Missing("obligation"))?;
+                    if already_settled {
+                        state.settled_obligations.insert(frame);
+                        continue;
+                    }
+                    captured.settled.extend(state.settled.iter().cloned());
+                    captured
+                        .settled_obligations
+                        .extend(state.settled_obligations.iter().cloned());
+                    match Reducer.block(&ops, &path, &mut captured, &mut journal) {
+                        Ok(Control::Next) => {
+                            journal
+                                .as_mut()
+                                .expect("run journal")
+                                .store
+                                .mark_obligation_settled(run_id, &frame)?;
+                            state.settled_obligations.insert(frame);
+                        }
+                        Ok(_) | Err(_) => return Err(Error::ObligationUnsettled(name)),
+                    }
+                }
                 let cleanups = std::mem::take(&mut journal.as_mut().expect("run journal").cleanups);
                 for (path, mut captured) in cleanups.into_iter().rev() {
+                    captured.settled.extend(state.settled.iter().cloned());
+                    captured
+                        .settled_obligations
+                        .extend(state.settled_obligations.iter().cloned());
                     if !matches!(
                         Reducer.block(&ops, &path, &mut captured, &mut journal)?,
                         Control::Next
@@ -423,16 +491,22 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
 pub enum Outcome {
     Waiting(DecisionKey),
     WaitingMonitor(MonitorWait),
+    Suspended(SuspendWaitKey),
     Succeeded(Value),
     Cancelled(String),
     Escalated(String),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct State {
     values: BTreeMap<String, Value>,
+    settled: BTreeSet<String>,
+    obligation_frames: BTreeMap<String, FrameKey>,
+    settled_obligations: BTreeSet<FrameKey>,
     path: String,
     epochs: Vec<(String, u64)>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     hook_trigger: Option<FrameKey>,
     /// Maps completed benchmark step paths (`run_suite`, `run_patch`, `evaluate_delta`)
     /// and derived binding/field paths (`let`, `revise` `$state`, `subflow` `$args`, etc.)
@@ -490,9 +564,13 @@ struct Checkpoint {
     control: Control,
     #[serde(skip_serializing_if = "Option::is_none")]
     deferred_writes: Option<crate::storage::BarrierOutbox>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    obligations: Vec<Obligation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    drain_hooks: Vec<DrainHook>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@2";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@4";
 
 struct BarrierScope {
     epoch: u64,
@@ -538,13 +616,34 @@ impl BarrierScope {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Obligation {
+    path: String,
+    name: String,
+    on_mode: String,
+    frame: FrameKey,
+    captured: State,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrainHook {
+    path: String,
+    captured: State,
+}
+
 struct Journal<'a, 'host> {
     store: &'a mut Store,
     run_id: &'a str,
     admission: Option<&'a approval::Admission<'a>>,
     execution: Option<&'host execution::Execution<'host>>,
     cleanups: Vec<(String, State)>,
+    obligations: Vec<Obligation>,
     decision_hooks: Vec<(String, State)>,
+    event_hooks: Vec<(String, String, State)>,
+    // Like obligations, terminal drain hooks outlive the block that registered them.
+    drain_hooks: Vec<DrainHook>,
     barriers: Vec<BarrierScope>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
 }
@@ -569,9 +668,13 @@ impl Reducer {
         let hook_count = journal
             .as_ref()
             .map_or(0, |entry| entry.decision_hooks.len());
+        let event_hook_count = journal.as_ref().map_or(0, |entry| entry.event_hooks.len());
         let result = self.block_steps(ops, prefix, state, journal);
         if let Some(entry) = journal {
             entry.decision_hooks.truncate(hook_count);
+            if !prefix.is_empty() {
+                entry.event_hooks.truncate(event_hook_count);
+            }
         }
         result
     }
@@ -595,13 +698,56 @@ impl Reducer {
             if local.contains('/') {
                 continue;
             }
-            if step.opcode == "hook" && step.operands["event"] == "on_decision_requested" {
+            if step.opcode == "hook" {
+                let event = string(&step.operands["event"])?;
                 if let Some(journal) = journal.as_mut()
                     && state.hook_trigger.is_none()
                 {
+                    if event == "on_decision_requested" {
+                        journal
+                            .decision_hooks
+                            .push((step.path.into(), state.clone()));
+                    } else if event == "on_drain" {
+                        journal.drain_hooks.push(DrainHook {
+                            path: step.path.into(),
+                            captured: state.clone(),
+                        });
+                    } else if matches!(event, "on_exhaust" | "on_timeout") {
+                        journal.event_hooks.push((
+                            step.path.into(),
+                            event.to_owned(),
+                            state.clone(),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if step.opcode == "obligation" {
+                let name = string(&step.operands["name"])?;
+                let on_mode = string(&step.operands["on"])?;
+                if let Some(journal) = journal.as_mut() {
+                    let frame = state.frame(step.path)?;
                     journal
-                        .decision_hooks
-                        .push((step.path.into(), state.clone()));
+                        .store
+                        .register_obligation(journal.run_id, name, &frame, on_mode)?;
+                    if journal
+                        .store
+                        .obligation_settled(journal.run_id, &frame)?
+                        .unwrap_or(false)
+                    {
+                        state.settled_obligations.insert(frame.clone());
+                    }
+                    let captured = state.clone();
+                    state
+                        .obligation_frames
+                        .insert(name.to_owned(), frame.clone());
+                    journal.obligations.push(Obligation {
+                        path: step.path.to_owned(),
+                        name: name.to_owned(),
+                        on_mode: on_mode.to_owned(),
+                        frame,
+                        captured,
+                    });
                 }
                 continue;
             }
@@ -690,6 +836,8 @@ impl Reducer {
                         _ => {}
                     }
                     state.values.insert(step.path.into(), value);
+                    let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                    state.settled.insert(short.to_owned());
                 }
                 terminal => {
                     if matches!(step.opcode, "continue" | "break" | "emit" | "yield") {
@@ -728,12 +876,16 @@ impl Reducer {
             {
                 barrier.restore_outbox(outbox);
             }
+            journal.obligations.extend(checkpoint.obligations);
+            journal.drain_hooks.extend(checkpoint.drain_hooks);
             return Ok(checkpoint.control);
         }
         let barrier_snapshot = journal
             .as_ref()
             .and_then(|j| j.barriers.last())
             .map(|b| (b.outbox.kv_puts.len(), b.outbox.event_appends.len()));
+        let obligation_start = journal.as_ref().map_or(0, |entry| entry.obligations.len());
+        let drain_hook_start = journal.as_ref().map_or(0, |entry| entry.drain_hooks.len());
         let mut child = state.clone();
         child.path = step.path.into();
         child.exit_bench_roots.clear();
@@ -760,6 +912,8 @@ impl Reducer {
                 schema: CHECKPOINT_SCHEMA.into(),
                 control,
                 deferred_writes,
+                obligations: journal.obligations[obligation_start..].to_vec(),
+                drain_hooks: journal.drain_hooks[drain_hook_start..].to_vec(),
             };
             let bytes = serde_json::to_vec(&checkpoint)?;
             if let Some(outbox) = journal.pending_barrier_commit.take() {
@@ -796,6 +950,7 @@ impl Reducer {
             "policy" | "limits" => Control::Next,
             "memory" => self.memory_decl(args, state, journal)?,
             "monitor" => self.monitor(ops, step, state, journal)?,
+            "grant" => self.grant_step(ops, step, state, journal)?,
             "let" => Control::Bind(expression()?),
             "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
                 Control::Bind(self.context(args, state)?)
@@ -1035,6 +1190,16 @@ impl Reducer {
                 _ => return Err(Error::Invalid("revise exit")),
             }
         }
+        let target_name = path.rsplit('/').next().unwrap_or(path);
+        let trigger_frame = state.frame(path)?;
+        self.fire_hooks(
+            ops,
+            "on_exhaust",
+            target_name,
+            &trigger_frame,
+            state,
+            journal,
+        )?;
         match string(&args["on_exhaust"])? {
             "emit_state" => {
                 state.exit_bench_roots.clear();

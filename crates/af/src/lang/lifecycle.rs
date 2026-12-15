@@ -183,6 +183,11 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
 }
 
 fn now() -> Result<i64> {
+    #[cfg(test)]
+    if let Some(clock) = execution::fixture_clock().map_err(refused)? {
+        // Keep CLI admission on the same timeline as the reducer's clock bounds.
+        return Ok(clock.utc_lower_ms.midpoint(clock.utc_upper_ms));
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(refused)?
@@ -871,6 +876,11 @@ fn advance<'a>(
                 active_frames: vec![wait.frame_key.as_str().into()],
                 ..Status::new(context, "waiting_monitor")
             });
+        }
+        Ok(reducer::Outcome::Suspended(key)) => {
+            let mut status = Status::new(context, "suspended_call");
+            status.active_frames.push(key.frame.as_str().to_owned());
+            return Ok(status);
         }
         Err(reducer::Error::DecisionRequired(path)) => {
             let key = approval::waiting_decision(store, run)
