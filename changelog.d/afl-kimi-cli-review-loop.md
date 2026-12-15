@@ -10,6 +10,8 @@
 - Admit read-only memory as the only provider context. Bound complete Codex and
   Pi requests by the reserved input allowance before signing, and retain
   observed usage from rejected model turns and direct Kimi CLI replies in `afl/store@29`.
+- Retain measured provider usage when AFL rejects benchmark attestations or endorsed triage
+  output. Reopening the Store preserves the observation and the original dispatch fence.
 - The signed Kimi patch fixture checks that valid content passes in isolation and that incomplete
   check evidence rejects the patch on macOS.
 - The signed Kimi review and patch fixtures pin a private Node copy with explicit executable

@@ -647,26 +647,20 @@ impl Reducer {
                 }
             }
         };
-        if operation == super::bench::RUN_SUITE {
-            if let Err(err) = super::bench::verify_run_suite(exec, &call, &mut value) {
-                store.note_unknown(&effect.key)?;
-                return Err(err);
+        let validation = match operation {
+            super::bench::RUN_SUITE => super::bench::verify_run_suite(exec, &call, &mut value),
+            super::bench::RUN_PATCH => {
+                super::bench::verify_run_patch(step, exec, &call, &mut value)
             }
-        } else if operation == super::bench::RUN_PATCH {
-            if let Err(err) = super::bench::verify_run_patch(step, exec, &call, &mut value) {
-                store.note_unknown(&effect.key)?;
-                return Err(err);
-            }
-        } else if operation == super::bench::TRIAGE_UNTRUSTED
-            && let Err(err) =
+            super::bench::TRIAGE_UNTRUSTED => {
                 super::bench::verify_triage_output(step, &call, &value, endorsement.is_some())
-        {
-            store.note_unknown(&effect.key)?;
-            return Err(err);
-        }
-        let outcome = canonical(&value)
-            .map_err(Error::from)
-            .and_then(|bytes| result(step, value).map(|transition| (bytes, transition)));
+            }
+            _ => Ok(()),
+        };
+        let outcome = validation.and_then(|()| {
+            let bytes = canonical(&value)?;
+            Ok((bytes, result(step, value)?))
+        });
         match outcome {
             Ok((bytes, transition)) => {
                 store.complete_operation(&effect, bytes, usage)?;
