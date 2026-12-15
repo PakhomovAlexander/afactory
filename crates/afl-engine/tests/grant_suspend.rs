@@ -1242,15 +1242,23 @@ fn nested_drain_hooks_replay_each_epoch_after_suspend_wait() {
     }
 
     let mut no_decision = checkpoint.clone();
-    no_decision["drain_hooks"][0]["captured"].as_object_mut().unwrap().remove("decision_hook");
+    no_decision["drain_hooks"][0]["captured"]
+        .as_object_mut()
+        .unwrap()
+        .remove("decision_hook");
     assert!(!validator.is_valid(&no_decision));
-    for bad_trigger in [json!("approve"), json!(["notify","wrong"]), json!([1,"fk1:approve"]), json!(["notify","fk1:approve",true])] {
+    for bad_trigger in [
+        json!("approve"),
+        json!(["notify", "wrong"]),
+        json!([1, "fk1:approve"]),
+        json!(["notify", "fk1:approve", true]),
+    ] {
         let mut bad = checkpoint.clone();
         bad["drain_hooks"][0]["captured"]["decision_hook"] = bad_trigger;
         assert!(!validator.is_valid(&bad));
     }
     let mut known = checkpoint.clone();
-    known["drain_hooks"][0]["captured"]["decision_hook"] = json!(["notify","fk1:approve"]);
+    known["drain_hooks"][0]["captured"]["decision_hook"] = json!(["notify", "fk1:approve"]);
     assert!(validator.is_valid(&known));
     let mut unknown = checkpoint.clone();
     unknown["drain_hooks"][0]["captured"]["unknown"] = json!({});

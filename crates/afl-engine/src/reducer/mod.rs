@@ -776,7 +776,10 @@ impl Reducer<'_> {
                 if let Some(replay) = &self.replay
                     && event == "on_decision_requested"
                 {
-                    replay.hooks.borrow_mut().push((step.path.into(), state.clone()));
+                    replay
+                        .hooks
+                        .borrow_mut()
+                        .push((step.path.into(), state.clone()));
                 }
                 if let Some(journal) = journal.as_mut() {
                     if event == "on_decision_requested" {

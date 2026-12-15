@@ -1375,7 +1375,11 @@ fn operation_budget_counts_committed_lineage_once_after_reopen() {
             Err(Error::Budget)
         ));
         assert!(store.effect(&final_effect.key).unwrap().is_none());
-        assert!(!store.claim_operation_launch(&final_effect.key, None).unwrap());
+        assert!(
+            !store
+                .claim_operation_launch(&final_effect.key, None)
+                .unwrap()
+        );
     }
     assert_eq!(
         store
@@ -1383,8 +1387,16 @@ fn operation_budget_counts_committed_lineage_once_after_reopen() {
             .unwrap(),
         Reservation::Send
     );
-    assert!(store.claim_operation_launch(&final_effect.key, None).unwrap());
-    assert!(!store.claim_operation_launch(&final_effect.key, None).unwrap());
+    assert!(
+        store
+            .claim_operation_launch(&final_effect.key, None)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_operation_launch(&final_effect.key, None)
+            .unwrap()
+    );
 }
 
 #[test]
@@ -1500,28 +1512,54 @@ fn granted_first_launch_waits_for_migration_abort() {
     drop(store);
 
     let mut store = Store::open(&path).unwrap();
-    let pending = store.begin_migration_cutover(&super::NewMigrationRow {
-        migration_id: "suspend".into(),
-        source_run_id: request.run_id.clone(),
-        target_run_id: "restarted".into(),
-        old_pin_digest: header().pin_digest,
-        new_pin_digest: header().pin_digest,
-        from_step: "first".into(),
-        fence_owner_id: "owner".into(),
-        now_ms: 499,
-    }).unwrap();
+    let pending = store
+        .begin_migration_cutover(&super::NewMigrationRow {
+            migration_id: "suspend".into(),
+            source_run_id: request.run_id.clone(),
+            target_run_id: "restarted".into(),
+            old_pin_digest: header().pin_digest,
+            new_pin_digest: header().pin_digest,
+            from_step: "first".into(),
+            fence_owner_id: "owner".into(),
+            now_ms: 499,
+        })
+        .unwrap();
     drop(store);
     let mut store = Store::open(&path).unwrap();
-    assert!(!store.claim_operation_launch(&request.key, Some(499)).unwrap());
+    assert!(
+        !store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
     assert!(!store.launch_recorded(&request.key).unwrap());
-    let active = store.transition_migration_reconciling("suspend", "owner", pending.fence_epoch, 499).unwrap();
-    assert!(!store.claim_operation_launch(&request.key, Some(499)).unwrap());
+    let active = store
+        .transition_migration_reconciling("suspend", "owner", pending.fence_epoch, 499)
+        .unwrap();
+    assert!(
+        !store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
     assert!(!store.launch_recorded(&request.key).unwrap());
-    let aborted = store.abort_migration_with_unlaunched_effects("suspend", "owner", active.fence_epoch, 499).unwrap().unwrap();
+    let aborted = store
+        .abort_migration_with_unlaunched_effects("suspend", "owner", active.fence_epoch, 499)
+        .unwrap()
+        .unwrap();
     assert_eq!(aborted.state, super::CutoverState::AbortedUnfenced);
     drop(store);
     let mut store = Store::open(&path).unwrap();
-    assert!(store.claim_operation_launch(&request.key, Some(499)).unwrap());
-    assert!(!store.claim_operation_launch(&request.key, Some(499)).unwrap());
-    assert_eq!(store.grant_usage(&request.run_id, &grant_frame).unwrap(), Some((1, 1)));
+    assert!(
+        store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
+    assert_eq!(
+        store.grant_usage(&request.run_id, &grant_frame).unwrap(),
+        Some((1, 1))
+    );
 }

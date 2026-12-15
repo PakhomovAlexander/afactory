@@ -664,7 +664,14 @@ impl Reducer<'_> {
         } else {
             let arguments = self.values(&binding["args"], state)?;
             let consumer_frame = spec.consumer.frame.clone();
-            let mut call = make_call(exec.pin, exec.host.cancellation(), *target, state, &consumer_frame, &arguments)?;
+            let mut call = make_call(
+                exec.pin,
+                exec.host.cancellation(),
+                *target,
+                state,
+                &consumer_frame,
+                &arguments,
+            )?;
             let publication = exec.host.publication(&call);
             if publication.is_none() {
                 let (_, remaining) = exec.time(store)?;
@@ -695,7 +702,8 @@ impl Reducer<'_> {
                     Some((sink, deadline, publication_gate(ops, state, &call)?))
                 }
                 _ => {
-                    spec.consumer = consumer(&call, &binding["args"], || exec.host.git_subject(&call))?;
+                    spec.consumer =
+                        consumer(&call, &binding["args"], || exec.host.git_subject(&call))?;
                     None
                 }
             };
