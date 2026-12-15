@@ -13,7 +13,7 @@ mod config;
 mod github;
 mod guide;
 mod lifecycle;
-pub(crate) use lifecycle::inference_harness;
+pub(crate) use lifecycle::{inference_harness, journal_worker_main};
 mod run_report;
 mod scaffold;
 mod simulation;

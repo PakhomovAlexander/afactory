@@ -53,13 +53,14 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let state = State::locate(false)?;
     let mut store = state.store(false)?;
     let host = host::Host::load()?;
-    let (context, pin, inputs) = run_pin(
+    let clustered = super::cluster_slot::bound(&state, &args.run.run_id)?;
+    let (context, mut pin, mut inputs) = run_pin(
         &state,
         &mut store,
         &args.run.run_id,
         &host,
         false,
-        !args.inspect,
+        !args.inspect && !clustered,
     )?;
     if terminal(&store, &context)?.is_some() {
         return Err(refused("run is already terminal"));
@@ -95,6 +96,10 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             &document,
             &serde_json::to_string_pretty(&document).map_err(invalid)?,
         );
+    }
+    let slot = super::cluster_slot::Slot::open(&state, &mut store, &context, &host)?;
+    if slot.is_some() {
+        (_, pin, inputs) = run_pin(&state, &mut store, &context.run_id, &host, false, true)?;
     }
     if approval::inspect(&store, &key).map_err(refused)?.1 != DecisionStatus::Pending {
         return Err(refused("decision is already settled"));
@@ -138,6 +143,15 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         }
         None
     };
-    advance(&state, &mut store, &context, &pin, &inputs, &host, response)?
-        .execution_result(args.run.json)
+    advance(
+        &state,
+        &mut store,
+        &context,
+        &pin,
+        &inputs,
+        &host,
+        slot.as_ref(),
+        response,
+    )?
+    .execution_result(args.run.json)
 }

@@ -6,12 +6,21 @@
 
 mod clock;
 mod grant;
+mod journal;
+#[cfg(test)]
+#[path = "../../../af/src/lang/lifecycle/cluster_slot/journal_executor.rs"]
+mod journal_executor;
+#[doc(hidden)]
+pub mod journal_protocol;
 mod memory;
 mod monitor;
 mod path;
 mod schema;
 mod wal;
 
+use crate::cluster::OwnerFence;
+#[cfg(test)]
+use crate::{cluster, storage};
 pub use clock::ClockEvidence;
 pub use grant::{
     GrantChargeOutcome, GrantChargeRequest, GrantRecord, InitiateSuspendWait, SuspendProbeUsage,
@@ -25,6 +34,8 @@ pub use memory::{
 pub use monitor::{
     MonitorEpochState, MonitorMode, MonitorOutcome, MonitorPhase, MonitorPollSchedule,
 };
+#[doc(hidden)]
+pub use schema::JournalTarget;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use schema::create_fixture;
@@ -33,11 +44,11 @@ pub(crate) use schema::create_fixture;
 mod tests;
 
 use nix::sys::stat::FileStat;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@31";
+pub const STORE_ID: &str = "afl/store@32";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -51,7 +62,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@31 database")]
+    #[error("unrecognized or malformed afl/store@32 database")]
     Unrecognized,
     #[error("invalid or rolled back run clock")]
     InvalidClock,
@@ -71,6 +82,10 @@ pub enum Error {
     StaleDecision,
     #[error("decision or receipt has already been consumed")]
     ReceiptUsed,
+    #[error("AFL journal publication lost its ownership fence")]
+    JournalFence,
+    #[error("AFL journal changed before publication could be materialized")]
+    JournalConflict,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -211,6 +226,8 @@ pub struct Store {
     location: path::Location,
     identity: FileStat,
     lease: schema::LiveLease,
+    journal: Option<journal::Journal>,
+    staging: Option<Connection>,
 }
 
 impl Drop for Store {
@@ -266,6 +283,50 @@ impl Store {
         schema::open(path.as_ref())
     }
 
+    /// Recover the last quorum-published transaction before enabling fenced writes.
+    #[cfg(test)]
+    pub(super) fn fence_journal(
+        &mut self,
+        run_id: &str,
+        epoch: u64,
+        published: Option<&str>,
+        publish: impl Fn(&str) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let conn = self.conn.as_mut().expect("Store connection");
+        self.journal = Some(journal::Journal::open(
+            conn, run_id, epoch, published, publish, None,
+        )?);
+        Ok(())
+    }
+
+    /// Fence an installed process whose local writes must finish even if that
+    /// process stops. The command runs one local SQLite operation and exits.
+    pub fn fence_journal_with_worker(
+        &mut self,
+        run_id: &str,
+        fence: OwnerFence,
+        published: Option<&str>,
+        publish: impl Fn(&str) -> Result<()> + Send + 'static,
+        command: impl Fn(&Path) -> std::process::Command + Send + 'static,
+    ) -> Result<()> {
+        let epoch = fence.owner_epoch;
+        let worker = journal::JournalWorker {
+            command: Box::new(command),
+            location: self.location.clone(),
+            identity: self.identity,
+            fence,
+        };
+        self.journal = Some(journal::Journal::open(
+            self.conn.as_mut().expect("Store connection"),
+            run_id,
+            epoch,
+            published,
+            publish,
+            Some(worker),
+        )?);
+        Ok(())
+    }
+
     pub fn record_run(&mut self, run_id: &str, header: &RunHeader) -> Result<()> {
         let tx = self.writer()?;
         if tx.execute(
@@ -302,14 +363,25 @@ impl Store {
         Ok(retained.unwrap_or(observed_ms))
     }
 
+    /// Read the last admitted UTC bound without writing before slot acquisition.
+    pub fn run_utc_upper(&self, run_id: &str, observed_ms: i64) -> Result<i64> {
+        let retained = self
+            .connection()
+            .query_row(
+                "SELECT max(utc_upper_ms, ?2) FROM run_clocks WHERE run_id = ?1",
+                params![run_id, observed_ms],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(retained.unwrap_or(observed_ms))
+    }
+
     pub(crate) fn update_run_clock<T, E: From<Error>>(
-        &self,
+        &mut self,
         run_id: &str,
         advance: impl FnOnce(Option<&RunClock>, bool, bool) -> std::result::Result<(RunClock, T), E>,
     ) -> std::result::Result<(RunClock, T), E> {
-        let tx =
-            rusqlite::Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)
-                .map_err(Error::from)?;
+        let tx = self.writer()?;
         let saved = tx
             .query_row(
                 "SELECT boot_id, boot_ms, elapsed_ms, utc_upper_ms, anchor_boot_ms, anchor_utc_ms, last_raw_utc_ms
@@ -361,7 +433,7 @@ impl Store {
             )
             .map_err(Error::from)?;
         }
-        tx.commit().map_err(Error::from)?;
+        tx.commit()?;
         Ok((clock, observation))
     }
 
@@ -1027,12 +1099,12 @@ impl Store {
         self.conn.as_ref().expect("Store connection")
     }
 
-    fn writer(&mut self) -> Result<rusqlite::Transaction<'_>> {
-        Ok(self
-            .conn
-            .as_mut()
-            .expect("Store connection")
-            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    fn writer(&mut self) -> Result<journal::Writer<'_>> {
+        journal::Writer::open(
+            self.conn.as_mut().expect("Store connection"),
+            &mut self.staging,
+            self.journal.as_ref(),
+        )
     }
 }
 

@@ -1255,6 +1255,251 @@ fn provider_usage_settles_once_and_ambiguous_attempt_keeps_its_ceiling() {
 }
 
 #[test]
+fn clustered_journal_refuses_publication_prepared_before_lease_loss() {
+    use crate::cluster::{ClusterCoordinator, EtcdBackend, InMemoryEtcd, RunRootHeader};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    let mut old = Store::create(&path).unwrap();
+    old.record_run("run-1", &header()).unwrap();
+    let mut coordinator = ClusterCoordinator::new(InMemoryEtcd::default(), Default::default());
+    coordinator.init_depth_quotas(&Default::default()).unwrap();
+    coordinator
+        .register_run(
+            &RunRootHeader::new("run-1", 0, None, format!("sha256:{}", "a".repeat(64)), 1).unwrap(),
+        )
+        .unwrap();
+    let lease = coordinator.backend_mut().grant_lease(30).unwrap();
+    let fence = coordinator
+        .acquire_slot("run-1", "root", "first", 0, Some(lease))
+        .unwrap();
+    let epoch = fence.owner_epoch;
+    let coordinator = Arc::new(Mutex::new(coordinator));
+    let publication_coordinator = Arc::clone(&coordinator);
+    let expire = Arc::new(AtomicBool::new(false));
+    let publication_expire = Arc::clone(&expire);
+    old.fence_journal("run-1", epoch, None, move |token| {
+        let mut coordinator = publication_coordinator.lock().unwrap();
+        let prepared = coordinator
+            .prepare_root_journal("run-1", &fence, token)
+            .unwrap();
+        if publication_expire.load(Ordering::Acquire) {
+            coordinator.backend_mut().revoke_lease(lease).unwrap();
+        }
+        coordinator
+            .publish_root_journal(prepared)
+            .map_err(|_| Error::JournalFence)
+    })
+    .unwrap();
+    old.record_checkpoint("run-1", &frame(), b"first").unwrap();
+    let head = coordinator
+        .lock()
+        .unwrap()
+        .root_journal_head("run-1")
+        .unwrap();
+    assert!(head.is_some());
+
+    expire.store(true, Ordering::Release);
+    let next = FrameKey::new("fk1:next").unwrap();
+    assert!(matches!(
+        old.record_checkpoint("run-1", &next, b"stale"),
+        Err(Error::JournalFence)
+    ));
+    let mut coordinator = coordinator.lock().unwrap();
+    assert_eq!(coordinator.root_journal_head("run-1").unwrap(), head);
+    let lease = coordinator.backend_mut().grant_lease(30).unwrap();
+    let fence = coordinator
+        .acquire_slot("run-1", "root", "second", 0, Some(lease))
+        .unwrap();
+    let mut resumed = Store::open(&path).unwrap();
+    resumed
+        .fence_journal("run-1", fence.owner_epoch, head.as_deref(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(resumed.checkpoint("run-1", &next).unwrap(), None);
+    assert_eq!(
+        resumed.checkpoint("run-1", &frame()).unwrap().as_deref(),
+        Some(b"first".as_slice())
+    );
+    resumed
+        .record_checkpoint("run-1", &next, b"resumed")
+        .unwrap();
+    assert_eq!(
+        resumed.checkpoint("run-1", &next).unwrap().as_deref(),
+        Some(b"resumed".as_slice())
+    );
+}
+
+#[test]
+fn clustered_journal_recovers_only_quorum_published_redo() {
+    use std::sync::{Arc, Mutex};
+
+    for committed in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("runs.sqlite");
+        let mut old = Store::create(&path).unwrap();
+        old.record_run("run-1", &header()).unwrap();
+        let head = Arc::new(Mutex::new(None));
+        let quorum = Arc::clone(&head);
+        old.fence_journal("run-1", 1, None, move |token| {
+            if committed {
+                *quorum.lock().unwrap() = Some(token.to_owned());
+            }
+            // Model losing authority or the reply before materialization.
+            Err(Error::JournalFence)
+        })
+        .unwrap();
+        assert!(matches!(
+            old.record_checkpoint("run-1", &frame(), b"checkpoint\0with binary bytes"),
+            Err(Error::JournalFence)
+        ));
+        let mut successor = Store::open(&path).unwrap();
+        assert_eq!(successor.checkpoint("run-1", &frame()).unwrap(), None);
+        let published = head.lock().unwrap();
+        successor
+            .fence_journal("run-1", 2, published.as_deref(), |_| Ok(()))
+            .unwrap();
+        let expected = committed.then(|| b"checkpoint\0with binary bytes".to_vec());
+        assert_eq!(successor.checkpoint("run-1", &frame()).unwrap(), expected);
+        let stale_frame = FrameKey::new("fk1:stale").unwrap();
+        assert!(matches!(
+            old.record_checkpoint("run-1", &stale_frame, b"stale"),
+            Err(Error::JournalFence)
+        ));
+        assert_eq!(successor.checkpoint("run-1", &stale_frame).unwrap(), None);
+        let mut recovered = Store::open(&path).unwrap();
+        recovered
+            .fence_journal("run-1", 3, published.as_deref(), |_| Ok(()))
+            .unwrap();
+        assert_eq!(recovered.checkpoint("run-1", &frame()).unwrap(), expected);
+    }
+}
+
+#[test]
+fn clustered_entity_appends_allocate_sequences_in_projection_order() {
+    use super::{EventLogAppend, EventLogAppendResult, MemoryScopeKey};
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("runs.sqlite");
+    let mut first = Store::create(&path).unwrap();
+    first.record_run("first", &header()).unwrap();
+    first.record_run("second", &header()).unwrap();
+    let scope = MemoryScopeKey::for_entity("tenant", br#""entity""#).unwrap();
+    let frame = frame();
+    let entry = |run_id, payload| EventLogAppend {
+        run_id,
+        scope: &scope,
+        memory_name: "shared",
+        idempotency_key: "append",
+        join_barrier_epoch: 0,
+        canonical_frame_key: &frame,
+        local_seq: 0,
+        payload,
+    };
+    let first_head = Arc::new(Mutex::new(None));
+    let second_head = Arc::new(Mutex::new(None));
+    let first_token = Arc::clone(&first_head);
+    let second_token = Arc::clone(&second_head);
+    let peer_path = path.clone();
+    let peer_scope = scope.clone();
+    let peer_frame = frame.clone();
+    first
+        .fence_journal("first", 1, None, move |token| {
+            *first_token.lock().unwrap() = Some(token.to_owned());
+            // The first snapshot has allocated sequence 1 and staged its redo,
+            // but the shared journal still exposes the same empty entity sequence.
+            let mut peer = Store::open(&peer_path)?;
+            assert!(
+                peer.memory_event_log_recent(&peer_scope, "shared", 2)?
+                    .is_empty()
+            );
+            let second_token = Arc::clone(&second_token);
+            peer.fence_journal("second", 1, None, move |token| {
+                *second_token.lock().unwrap() = Some(token.to_owned());
+                Ok(())
+            })?;
+            let second = peer.memory_event_log_append(&EventLogAppend {
+                run_id: "second",
+                scope: &peer_scope,
+                memory_name: "shared",
+                idempotency_key: "append",
+                join_barrier_epoch: 0,
+                canonical_frame_key: &peer_frame,
+                local_seq: 0,
+                payload: b"second",
+            })?;
+            assert_eq!(
+                second,
+                EventLogAppendResult {
+                    seq: 1,
+                    replayed: false
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        first
+            .memory_event_log_append(&entry("first", b"first"))
+            .unwrap(),
+        EventLogAppendResult {
+            seq: 2,
+            replayed: false
+        }
+    );
+    drop(first);
+
+    let revision = || {
+        Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT revision FROM store_identity", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(revision(), 4);
+    let mut reopened = Store::open(&path).unwrap();
+    for (run, payload, seq, head) in [
+        ("first", b"first".as_slice(), 2, first_head),
+        ("second", b"second".as_slice(), 1, second_head),
+    ] {
+        reopened
+            .fence_journal(run, 2, head.lock().unwrap().as_deref(), |_| {
+                panic!("replayed append must not publish")
+            })
+            .unwrap();
+        assert_eq!(
+            reopened
+                .memory_event_log_append(&entry(run, payload))
+                .unwrap(),
+            EventLogAppendResult {
+                seq,
+                replayed: true
+            }
+        );
+        assert!(matches!(
+            reopened.memory_event_log_append(&entry(run, b"different")),
+            Err(Error::Conflict("memory event_log idempotency key"))
+        ));
+    }
+    let entries = reopened
+        .memory_event_log_recent(&scope, "shared", 10)
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.seq, e.payload.as_slice()))
+            .collect::<Vec<_>>(),
+        [(1, b"second".as_slice()), (2, b"first".as_slice())]
+    );
+    assert_eq!(revision(), 4);
+}
+
+#[test]
 fn granted_first_launch_checks_expiry_again_after_reserving() {
     use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
 
