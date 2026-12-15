@@ -514,6 +514,7 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
     assert_eq!(
         selectors,
         [
+            "@af/bench@1",
             "@af/git@1",
             "@af/github@2",
             "@af/review@1",

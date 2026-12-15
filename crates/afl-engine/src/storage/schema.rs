@@ -205,6 +205,11 @@ pub(super) fn create(path: &Path) -> Result<Store> {
     create_admitted(&Location::admit(path)?)
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn create_fixture(parent: &tempfile::TempDir, name: &str) -> Result<Store> {
+    create_admitted(&Location::fixture_parent(parent.path(), name)?)
+}
+
 fn create_admitted(location: &Location) -> Result<Store> {
     for suffix in std::iter::once("").chain(SIDECARS) {
         if location.stat(suffix)?.is_some() {

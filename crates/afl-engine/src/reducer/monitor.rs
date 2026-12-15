@@ -125,7 +125,7 @@ impl Reducer {
                     Some(existing) => existing,
                     None => {
                         let _ = exec.time(j.store)?;
-                        let now = exec.host.clock()?;
+                        let now = exec.host.clock()?.evidence;
                         validate_poll_clock(&now)?;
                         let anchor_boot_ns =
                             now.boot_ms.checked_mul(1_000_000).ok_or(Error::Deadline)?;
@@ -151,7 +151,7 @@ impl Reducer {
                     let exec = j.execution.as_ref().expect("verified execution");
                     exec.time(j.store)?;
                     if let Some(schedule) = &epoch.next_poll_at
-                        && !poll_is_due(schedule, &exec.host.clock()?)?
+                        && !poll_is_due(schedule, &exec.host.clock()?.evidence)?
                     {
                         return Err(Error::WaitingMonitor(MonitorWait {
                             frame_key: monitor_frame,
@@ -248,7 +248,7 @@ impl Reducer {
                                     &epoch,
                                     next_poll_index,
                                     every_ms,
-                                    &exec.host.clock()?,
+                                    &exec.host.clock()?.evidence,
                                     exec.pin.max_slew_ppm,
                                 )?;
                                 j.store.commit_monitor_quiet_poll(
@@ -389,7 +389,7 @@ impl Reducer {
                         &epoch,
                         epoch.poll_count,
                         every_ms,
-                        &exec.host.clock()?,
+                        &exec.host.clock()?.evidence,
                         exec.pin.max_slew_ppm,
                     )?;
                     j.store.complete_monitor_phase2(

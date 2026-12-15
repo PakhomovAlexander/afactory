@@ -333,7 +333,7 @@ workflow mem_ok {
     org_ns: Text
   }
   inputs {
-    metric: Text within policy.allowed_metrics
+    metric: Identifier within policy.allowed_metrics
   }
   limits {
     max_active_wall: 1h
@@ -792,8 +792,8 @@ workflow alias_entity_rw {
     org_ns: Text
   }
   inputs {
-    a_metric: Text within policy.allowed_metrics
-    b_metric: Text within policy.allowed_metrics
+    a_metric: Identifier within policy.allowed_metrics
+    b_metric: Identifier within policy.allowed_metrics
   }
   step par = parallel(max_concurrency: 2) {
     a: branch true {
@@ -906,7 +906,7 @@ workflow entity_scope_taints_get {
     org_ns: Text
   }
   inputs {
-    metric: Text within policy.allowed_metrics
+    metric: Identifier within policy.allowed_metrics
   }
   memory src : KeyValue<Text, Text> {
     scope: entity((policy.org_ns, in.metric))
@@ -936,7 +936,7 @@ workflow entity_scope_taints_recent {
     org_ns: Text
   }
   inputs {
-    metric: Text within policy.allowed_metrics
+    metric: Identifier within policy.allowed_metrics
   }
   memory log : EventLog<Text> {
     scope: entity((policy.org_ns, in.metric))
@@ -961,7 +961,7 @@ workflow entity_scope_taints_cas {
     org_ns: Text
   }
   inputs {
-    metric: Text within policy.allowed_metrics
+    metric: Identifier within policy.allowed_metrics
   }
   memory src : KeyValue<Text, Text> {
     scope: entity((policy.org_ns, in.metric))
@@ -1200,7 +1200,7 @@ workflow untrusted_entity_scope_put_into_verified_op {
   policy {
     org_ns: Text
   }
-  inputs { metric: Text within policy.allowed_metrics }
+  inputs { metric: Identifier within policy.allowed_metrics }
   memory kv : KeyValue<Text, Text> {
     scope: entity((policy.org_ns, in.metric))
     min_trust: VerifiedOp
@@ -1234,7 +1234,7 @@ workflow untrusted_entity_scope_append_into_verified_op {
   policy {
     org_ns: Text
   }
-  inputs { metric: Text within policy.allowed_metrics }
+  inputs { metric: Identifier within policy.allowed_metrics }
   memory log : EventLog<Text> {
     scope: entity((policy.org_ns, in.metric))
     min_trust: VerifiedOp
@@ -2080,6 +2080,297 @@ workflow kv_get_then_put_in_parallel_arm_ok {
 }
 "#,
     );
+}
+
+#[test]
+fn bench_run_patch_records_attested_independent_of_and_keeps_patch_untrusted() {
+    let source = r#"afl 1
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+
+workflow bench_eval {
+  inputs {
+    repo_ref: git.RepoSlug within policy.allowed_repos
+    target_branch: git.Branch
+    objective_metric: Identifier within policy.allowed_metrics
+    patch_ref: ArtifactRef
+  }
+  limits {
+    max_active_wall: 2h
+    max_wall: 2h
+  }
+  step baseline = call bench.run_suite@1(
+    repo_ref: in.repo_ref
+    branch: "main"
+    metric: in.objective_metric
+    timeout: 20m
+  )
+  step trial = call bench.run_patch@1(
+    repo_ref: baseline.verified_repo
+    origin_base_sha: baseline.resolved_commit
+    base_ref: baseline.resolved_commit
+    patch_ref: in.patch_ref
+    metric: baseline.verified_metric
+    expected_worker_fingerprint: baseline.worker_fingerprint
+    timeout: 25m
+  )
+  step eval = call bench.evaluate_delta@1(
+    baseline_report: baseline.report_digest
+    candidate_report: trial.report_digest
+    expected_worker_fingerprint: baseline.worker_fingerprint
+    actual_worker_fingerprint: trial.worker_fingerprint
+    harness_integrity_digest: trial.harness_integrity_digest
+    candidate_score: trial.score
+    best_score: baseline.score
+    timeout: 5m
+  )
+  outputs {
+    improved: eval.is_improvement
+    score: eval.measured_score
+    report_digest: eval.report_digest
+    harness_integrity_digest: trial.harness_integrity_digest
+  }
+}"#;
+    let artifact = verify(source);
+    let trial = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "trial" && op.op == "call")
+        .expect("trial opcode");
+    assert_eq!(
+        trial.operands["attested_independent_of"],
+        serde_json::json!(["base_ref", "patch_ref"])
+    );
+    assert_eq!(
+        trial.operands["attestation_backed_by"],
+        serde_json::json!("harness_integrity_digest")
+    );
+    let attested = trial.operands["attested_fields"]
+        .as_array()
+        .expect("attested fields");
+    for field in [
+        "score",
+        "report_digest",
+        "touches_protected_paths",
+        "harness_integrity_digest",
+        "worker_fingerprint",
+    ] {
+        assert!(attested.iter().any(|item| item == field));
+    }
+    for unattested in [
+        "patch_sha",
+        "tree_ref",
+        "diff_ref",
+        "diff_digest",
+        "changed_paths",
+    ] {
+        assert!(!attested.iter().any(|item| item == unattested));
+    }
+
+    // Unallowlisted repo_ref or metric must fail closed at compile time.
+    reject(&source.replace(" within policy.allowed_repos", ""), "E0401");
+    reject(
+        &source.replace(" within policy.allowed_metrics", ""),
+        "E0401",
+    );
+
+    // Patched repo code (trial.patch_sha) stays untrusted and cannot feed a VerifiedOp sink.
+    let untrusted_sink = source.replace(
+        "  outputs {",
+        "  step bad_tag = call git.tag@1(repo: baseline.verified_repo, sha: trial.patch_sha, timeout: 1m)\n  outputs {",
+    );
+    reject(&untrusted_sink, "E0401");
+}
+
+#[test]
+fn run_suite_branch_trust_bounds_observation_outputs() {
+    // Trusted branch literal allows run_suite observation fields to stay VerifiedOp
+    // and feed a VerifiedOp sink (git.tag@1).
+    let trusted_branch = r#"afl 1
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+
+workflow bench_trusted_branch {
+  inputs {
+    repo_ref: git.RepoSlug within policy.allowed_repos
+    objective_metric: Identifier within policy.allowed_metrics
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 1h
+  }
+  step baseline = call bench.run_suite@1(
+    repo_ref: in.repo_ref
+    branch: "main"
+    metric: in.objective_metric
+    timeout: 20m
+  )
+  step tagged = call git.tag@1(
+    repo: baseline.verified_repo
+    sha: baseline.resolved_commit
+    timeout: 1m
+  )
+  outputs {
+    commit_sha: tagged.commit_sha
+    harness_integrity_digest: baseline.harness_integrity_digest
+  }
+}"#;
+    verify(trusted_branch);
+
+    // Untrusted input branch bounds run_suite observation fields to Untrusted,
+    // so baseline.resolved_commit cannot steer a VerifiedOp sink (git.tag@1)
+    // and baseline.verified_repo cannot satisfy run_patch's VerifiedOp repo check.
+    let untrusted_branch = r#"afl 1
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+
+workflow bench_untrusted_branch {
+  inputs {
+    repo_ref: git.RepoSlug within policy.allowed_repos
+    target_branch: git.Branch
+    objective_metric: Identifier within policy.allowed_metrics
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 1h
+  }
+  step baseline = call bench.run_suite@1(
+    repo_ref: in.repo_ref
+    branch: in.target_branch
+    metric: in.objective_metric
+    timeout: 20m
+  )
+  step tagged = call git.tag@1(
+    repo: in.repo_ref
+    sha: baseline.resolved_commit
+    timeout: 1m
+  )
+  outputs {
+    commit_sha: tagged.commit_sha
+  }
+}"#;
+    reject(untrusted_branch, "E0401");
+
+    let untrusted_branch_to_run_patch = r#"afl 1
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+
+workflow bench_untrusted_branch_patch {
+  inputs {
+    repo_ref: git.RepoSlug within policy.allowed_repos
+    target_branch: git.Branch
+    objective_metric: Identifier within policy.allowed_metrics
+    patch_ref: ArtifactRef
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 1h
+  }
+  step baseline = call bench.run_suite@1(
+    repo_ref: in.repo_ref
+    branch: in.target_branch
+    metric: in.objective_metric
+    timeout: 20m
+  )
+  step trial = call bench.run_patch@1(
+    repo_ref: baseline.verified_repo
+    origin_base_sha: baseline.resolved_commit
+    base_ref: baseline.resolved_commit
+    patch_ref: in.patch_ref
+    metric: baseline.verified_metric
+    expected_worker_fingerprint: baseline.worker_fingerprint
+    timeout: 25m
+  )
+  outputs {
+    score: trial.score
+  }
+}"#;
+    reject(untrusted_branch_to_run_patch, "E0401");
+}
+
+#[test]
+fn triage_untrusted_enforces_endorsement_and_keeps_text_task_output() {
+    let source = r#"afl 1
+import "@std/types@1" as std
+import "@std/agent@1" as std_agent
+
+workflow triage_flow {
+  inputs {
+    episode_slug: std.Slug
+    host_owner: Principal
+    guest_email: std.Email
+    topic: Text
+    sponsor_fee_cents: Int<0..500000> = 0
+    target_release_at: Timestamp
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2d
+  }
+  step approve = decide(
+    choice: ["approve", "reject"]
+    authorized_choices: ["approve"]
+    quorum: 1 of policy.producers
+    exclude: [run.started_by]
+    expires: 1d
+    bind: [in.episode_slug, in.host_owner, in.guest_email, in.topic, in.sponsor_fee_cents, in.target_release_at]
+  )
+  require approve is "approve" else cancel("rejected")
+  step sanitized = call std_agent.triage_untrusted@1(
+    episode_slug: in.episode_slug
+    host_owner: in.host_owner
+    guest_email: in.guest_email
+    topic: in.topic
+    sponsor_fee_cents: in.sponsor_fee_cents
+    target_release_at: in.target_release_at
+    endorse_with: approve
+    timeout: 10m
+  )
+  step next = decide(
+    choice: ["ok", "no"]
+    authorized_choices: ["ok"]
+    quorum: 1 of policy.producers
+    exclude: [sanitized.verified_host, run.started_by]
+    expires: 12h
+    bind: [sanitized.verified_host, sanitized.episode_slug]
+  )
+  outputs {
+    host: sanitized.verified_host
+    topic: sanitized.topic
+    decision: next.choice
+  }
+}"#;
+    let artifact = verify(source);
+    let call = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "sanitized" && op.op == "call")
+        .expect("sanitized opcode");
+    assert_eq!(
+        call.operands["promoted_fields"],
+        serde_json::json!({
+            "episode_slug": "episode_slug",
+            "verified_host": "host_owner",
+            "guest_email": "guest_email",
+            "sponsor_fee_cents": "sponsor_fee_cents",
+            "target_release_at": "target_release_at",
+        })
+    );
+
+    // Calling triage_untrusted without endorse_with fails closed.
+    reject(&source.replace("    endorse_with: approve\n", ""), "E0401");
+
+    // Omitting a business argument from decide.bind fails closed.
+    reject(&source.replace(", in.sponsor_fee_cents", ""), "E0506");
+
+    // Free-form Text stays TaskOutput and cannot bypass VerifiedOp gates.
+    let text_bypass = source.replace(
+        "  outputs {",
+        "  step bad = call std_agent.triage_untrusted@1(topic: sanitized.topic, timeout: 1m)\n  outputs {",
+    );
+    reject(&text_bypass, "E0401");
 }
 
 #[test]

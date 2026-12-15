@@ -2,6 +2,7 @@
 use crate::model::{Trust, Type};
 
 pub(crate) const AGENT: &str = "@std/agent@1";
+pub(crate) const BENCH: &str = "@af/bench@1";
 pub(crate) const GIT: &str = "@af/git@1";
 pub(crate) const GITHUB: &str = "@af/github@2";
 pub(crate) const REVIEW: &str = "@af/review@1";
@@ -13,15 +14,14 @@ pub(crate) const REPO: &str = "@af/git@1.RepoSlug";
 pub(crate) const SHA: &str = "@af/git@1.Sha";
 pub(crate) const BRANCH: &str = "@af/git@1.Branch";
 
-pub(crate) const PACKAGES: &[&str] = &[AGENT, GIT, GITHUB, REVIEW, EXEC, NOTIFY, TYPES];
+pub(crate) const PACKAGES: &[&str] = &[AGENT, BENCH, GIT, GITHUB, REVIEW, EXEC, NOTIFY, TYPES];
 
 pub(crate) fn known_package(package: &str) -> bool {
     PACKAGES.contains(&package) || package == "@std/control@1"
 }
 
 pub(crate) fn deferred(name: &str) -> bool {
-    name.starts_with("@af/bench@")
-        || name.starts_with("@std/bytestore@")
+    name.starts_with("@std/bytestore@")
         || name.starts_with("@std/memory@")
         || name.starts_with("@std/calendar@")
         || name.starts_with("@std/control@")
@@ -29,10 +29,6 @@ pub(crate) fn deferred(name: &str) -> bool {
                 .split('.')
                 .next_back()
                 .is_some_and(|op| op.split('@').next() == Some("spawn_subrun"))
-        || matches!(
-            name,
-            "@std/agent@1.triage_untrusted" | "@std/agent@1.triage_untrusted@1"
-        )
 }
 
 pub(crate) fn domain(package: &str, name: &str) -> Option<Type> {
@@ -57,12 +53,27 @@ pub(crate) fn ty(spec: &str) -> Type {
 pub(crate) const REPORT: &str = "@std/agent@1/ReviewReport";
 pub(crate) const EVAL: &str = "@std/agent@1/EvalVerdict";
 pub(crate) const PATCH: &str = "@af/git@1/PatchCandidate";
+pub(crate) const PATCH_PROPOSAL: &str = "@af/bench@1/PatchProposal";
+pub(crate) const EXPERIMENT_METRIC: &str = "@af/bench@1/ExperimentMetric";
+pub(crate) const HYPOTHESIS_NOTE: &str = "@af/bench@1/HypothesisNote";
 
 pub(crate) fn schema(id: &str) -> Option<Type> {
     let fields = match id {
         REPORT => &[("blockers", "Int"), ("summary", "Text")][..],
         EVAL => &[("accepted", "Bool"), ("reason", "Text")],
         PATCH => &[("patch_ref", "ArtifactRef")],
+        PATCH_PROPOSAL => &[("hypothesis", "Text"), ("patch_ref", "ArtifactRef")],
+        EXPERIMENT_METRIC => &[
+            ("iter", "Int"),
+            ("score", "Int"),
+            ("report_digest", "Digest"),
+            ("worker_fingerprint", "Text"),
+        ],
+        HYPOTHESIS_NOTE => &[
+            ("iter", "Int"),
+            ("metric_seq", "Int"),
+            ("hypothesis", "Text"),
+        ],
         _ => return None,
     };
     Some(Type::Schema(
@@ -74,11 +85,26 @@ pub(crate) fn schema(id: &str) -> Option<Type> {
     ))
 }
 
+/// Non-prose identity and configuration types eligible for JCS-verified promotion
+/// in `@std/agent@1.triage_untrusted@1`. Free-form `Text` remains `TaskOutput`.
+pub(crate) fn is_promotable_triage_type(ty: &Type) -> bool {
+    match ty {
+        Type::Scalar(name) => name != "Text" && name != "Provider",
+        Type::List(inner) | Type::Optional(inner) => is_promotable_triage_type(inner),
+        Type::Tuple(items) => !items.is_empty() && items.iter().all(is_promotable_triage_type),
+        Type::Record(fields) | Type::Schema(_, fields) => {
+            !fields.is_empty() && fields.values().all(is_promotable_triage_type)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) struct Operation {
     pub args: &'static [(&'static str, &'static str)],
     pub optional: &'static [&'static str],
     pub fields: &'static [(&'static str, &'static str)],
     pub verified_fields: &'static [&'static str],
+    pub attested_independent_of: &'static [&'static str],
     pub observation: bool,
     pub monitor_watch: bool,
     pub completion: Trust,
@@ -98,6 +124,7 @@ impl Operation {
             optional: &[],
             fields,
             verified_fields: &[],
+            attested_independent_of: &[],
             observation: false,
             monitor_watch: false,
             completion: Trust::TaskOutput,
@@ -115,6 +142,17 @@ impl Operation {
         self
     }
 
+    fn independent(
+        mut self,
+        args: &'static [&'static str],
+        fields: &'static [&'static str],
+    ) -> Self {
+        self.attested_independent_of = args;
+        self.verified_fields = fields;
+        self.completion = Trust::TaskOutput;
+        self
+    }
+
     fn monitor_watch(mut self) -> Self {
         self.monitor_watch = true;
         self
@@ -127,6 +165,14 @@ impl Operation {
         self.remote_mutation = true;
         self.completion = Trust::VerifiedOp;
         self
+    }
+}
+
+pub(crate) fn attestation_kind(operation: &str) -> &'static str {
+    if operation == "@af/bench@1.run_patch@1" {
+        "measurement"
+    } else {
+        "independent"
     }
 }
 
@@ -279,6 +325,91 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
             ],
         ),
         (NOTIFY, "send", "1") => Op::new(&[("recipient", "Principal"), ("message", "Text")], &[]),
+        (BENCH, "run_suite", "1") => Op::new(
+            &[
+                ("repo_ref", REPO),
+                ("branch", BRANCH),
+                ("metric", "Identifier"),
+            ],
+            &[
+                ("verified_repo", REPO),
+                ("verified_metric", "Identifier"),
+                ("resolved_commit", SHA),
+                ("tree_ref", "ArtifactRef"),
+                ("empty_diff_ref", "ArtifactRef"),
+                ("empty_diff_digest", "Digest"),
+                ("score", "Int"),
+                ("report_digest", "Digest"),
+                ("worker_fingerprint", "Text"),
+                ("harness_integrity_digest", "Digest"),
+                ("profile_ref", "ArtifactRef"),
+            ],
+        )
+        .observer(&[
+            "verified_repo",
+            "verified_metric",
+            "resolved_commit",
+            "tree_ref",
+            "empty_diff_ref",
+            "empty_diff_digest",
+            "score",
+            "report_digest",
+            "worker_fingerprint",
+            "harness_integrity_digest",
+            "profile_ref",
+        ]),
+        (BENCH, "run_patch", "1") => Op::new(
+            &[
+                ("repo_ref", REPO),
+                ("origin_base_sha", SHA),
+                ("base_ref", SHA),
+                ("patch_ref", "ArtifactRef"),
+                ("metric", "Identifier"),
+                ("expected_worker_fingerprint", "Text"),
+            ],
+            &[
+                ("patch_sha", SHA),
+                ("tree_ref", "ArtifactRef"),
+                ("diff_ref", "ArtifactRef"),
+                ("diff_digest", "Digest"),
+                ("changed_paths", "[]Text"),
+                ("report_digest", "Digest"),
+                ("worker_fingerprint", "Text"),
+                ("harness_integrity_digest", "Digest"),
+                ("score", "Int"),
+                ("touches_protected_paths", "Bool"),
+            ],
+        )
+        .independent(
+            &["base_ref", "patch_ref"],
+            &[
+                "score",
+                "report_digest",
+                "touches_protected_paths",
+                "harness_integrity_digest",
+                "worker_fingerprint",
+            ],
+        ),
+        (BENCH, "evaluate_delta", "1") => {
+            let mut op = Op::new(
+                &[
+                    ("baseline_report", "Digest"),
+                    ("candidate_report", "Digest"),
+                    ("expected_worker_fingerprint", "Text"),
+                    ("actual_worker_fingerprint", "Text"),
+                    ("harness_integrity_digest", "Digest"),
+                    ("candidate_score", "Int"),
+                    ("best_score", "Int"),
+                ],
+                &[
+                    ("is_improvement", "Bool"),
+                    ("measured_score", "Int"),
+                    ("report_digest", "Digest"),
+                ],
+            );
+            op.completion = Trust::VerifiedOp;
+            op
+        }
         _ => return None,
     })
 }

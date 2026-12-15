@@ -278,6 +278,33 @@ fn unix_mount_checks_digest_and_transfers_read_only_descriptor() {
 
 #[cfg(unix)]
 #[test]
+fn benchmark_rpc_returns_result_and_transfers_read_only_descriptor() {
+    let bytes = b"benchmark input\n";
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), bytes).unwrap();
+    let mount = UnixMount::bind(
+        "patch".into(),
+        format!("sha256:{}", hex(&Sha256::digest(bytes))),
+        bytes.len() as u64,
+        None,
+        std::fs::File::open(file.path()).unwrap(),
+    )
+    .unwrap();
+    let cancellation = AtomicBool::new(false);
+    let agent = connector(python(), EffectClass::Pure);
+    let result = agent
+        .invoke_inner(
+            invocation(&cancellation),
+            Transport::RpcFd(vec![mount]),
+            None,
+            fixture("benchmark"),
+        )
+        .unwrap();
+    assert_eq!(result, json!("benchmark input\n"));
+}
+
+#[cfg(unix)]
+#[test]
 fn receive_descriptors_checks_the_count_and_marks_files_close_on_exec() {
     use rustix::io::{FdFlags, fcntl_getfd};
     use std::fs::File;
@@ -307,7 +334,7 @@ fn receive_descriptors_checks_the_count_and_marks_files_close_on_exec() {
     assert_eq!(received, bytes);
 
     let (host, worker) = UnixStream::pair().unwrap();
-    (&host).write_all(b"M").unwrap();
+    rpc_fd::FrameWriter(&host).write_all(b"M").unwrap();
     assert!(matches!(
         receive_descriptors(&worker, &[handle]),
         Err(Error::MountUnavailable)

@@ -8,12 +8,22 @@ pub use af_extension::{
     InferenceTransportError, Invocation, Operation, ReadPermit, schema_digest,
 };
 #[cfg(unix)]
-pub use af_extension::{UnixMount, node_prompt, receive_descriptors};
-#[cfg(unix)]
+pub use af_extension::{
+    ConfinedInvocation, ConfinedOutput, ReadOnlyMount, ReadWriteMount, UnixMount, node_prompt,
+    receive_descriptors,
+};
+#[cfg(all(unix, not(test)))]
 mod overlay;
+#[cfg(all(unix, test))]
+mod overlay {
+    include!("overlay.rs");
+
+    mod tests;
+}
 #[cfg(unix)]
 pub use overlay::{
-    CheckProfile, CheckResult, MAX_DIFF, MAX_PACK, Overlay, OverlayScope, OverlayTree,
+    BenchmarkBaseline, BenchmarkInput, BenchmarkTree, CheckProfile, CheckResult, MAX_DIFF,
+    MAX_PACK, Overlay, OverlayScope, OverlayTree,
 };
 
 use protocol::Protocol;
@@ -97,11 +107,23 @@ impl Connector {
         invocation: Invocation<'_>,
         mounts: Vec<UnixMount>,
     ) -> Result<Value, Error> {
+        self.invoke_with_mounts(invocation, mounts, Vec::new(), Vec::new())
+    }
+
+    #[cfg(unix)]
+    pub fn invoke_with_mounts(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        ro_mounts: Vec<ReadOnlyMount>,
+        rw_mounts: Vec<ReadWriteMount>,
+    ) -> Result<Value, Error> {
         if overlay::is_local_operation(invocation.operation) {
             let overlay = self.overlay.as_ref().ok_or(Error::OperationUnavailable)?;
             return overlay.invoke(invocation, mounts);
         }
-        self.subprocess.invoke_rpc_fd(invocation, mounts)
+        self.subprocess
+            .invoke_rpc_fd_with_mounts(invocation, mounts, ro_mounts, rw_mounts)
     }
 }
 
@@ -196,4 +218,36 @@ mod tests {
         assert_eq!(error, Error::ProviderTransportUnavailable);
         assert!(error.to_string().contains("signed inference broker"));
     }
+}
+
+/// Git's canonical binary patch for a pair of admitted trees or commits.
+pub fn canonical_patch_args<'a>(base: &'a str, head: &'a str) -> [&'a str; 26] {
+    [
+        "-c",
+        "core.quotePath=true",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "diff-tree",
+        "--no-commit-id",
+        "-r",
+        "--patch",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--diff-algorithm=myers",
+        "--no-indent-heuristic",
+        "-U3",
+        "--inter-hunk-context=0",
+        "--ignore-submodules=none",
+        "--submodule=short",
+        base,
+        head,
+        "--",
+    ]
 }

@@ -2,13 +2,15 @@ use super::lifecycle::digest;
 use afl_engine::{
     approval::{Admission, PreparedDecision, SignedDecision, TrustAnchor, VerifiedTrust},
     publication::{
-        Approval, GitHub, Pin, Publication, Publisher, RunReport, Subject, Target, UnsignedReport,
-        Verification, VerifiedReport,
+        Approval, Error as PublicationError, GitHub, LiveAdmission, Pin, Publication,
+        PublicationTiming, Publisher, RunReport, Subject, Target, UnsignedReport, Verification,
+        VerifiedReport,
     },
     storage::{FrameKey, Store},
 };
 use clap::{Args, Subcommand};
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -174,7 +176,8 @@ fn execute(command: &Command) -> Result<Vec<u8>> {
                 .into_bytes())
         }
         Command::Verify(args) => {
-            Evidence::load(&args.inputs)?.verify(args)?;
+            let evidence = Evidence::load(&args.inputs)?;
+            evidence.verify(args, &evidence.revoked)?;
             Ok(b"Verified afl/run-report@1\n".to_vec())
         }
     }
@@ -183,7 +186,7 @@ fn execute(command: &Command) -> Result<Vec<u8>> {
 struct Evidence {
     now_ms: i64,
     trust: VerifiedTrust,
-    revoked: std::collections::BTreeSet<String>,
+    revoked: BTreeSet<String>,
     subject: Subject,
 }
 
@@ -206,7 +209,32 @@ impl Evidence {
         })
     }
 
-    fn verify(&self, args: &Verify) -> Result<VerifiedReport> {
+    fn publication_sample(
+        &self,
+        inputs: &Inputs,
+    ) -> std::result::Result<LiveAdmission<'_>, PublicationError> {
+        let invalid = |_| PublicationError::Invalid("live publication revocations");
+        let bytes = read(&inputs.revoked)
+            .map_err(|_| PublicationError::Invalid("live publication revocations"))?;
+        let mut revoked: BTreeSet<String> = serde_json::from_slice(&bytes).map_err(invalid)?;
+        revoked.extend(self.revoked.iter().cloned());
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| PublicationError::Deadline)?;
+        let observed_utc_ms =
+            i64::try_from(elapsed.as_millis()).map_err(|_| PublicationError::Deadline)?;
+        if observed_utc_ms < self.now_ms {
+            return Err(PublicationError::Deadline);
+        }
+        Ok(LiveAdmission {
+            trust: &self.trust,
+            revoked,
+            now_ms: observed_utc_ms,
+            observed_utc_ms,
+        })
+    }
+
+    fn verify(&self, args: &Verify, revoked: &BTreeSet<String>) -> Result<VerifiedReport> {
         let report = RunReport::from_body(&String::from_utf8(read(&args.body)?)?)?;
         let inputs = &args.inputs;
         let verified = report.verify(&Verification {
@@ -216,7 +244,7 @@ impl Evidence {
             pin_digest: &inputs.pin_digest,
             subject: &self.subject,
             trust: &self.trust,
-            revoked: &self.revoked,
+            revoked,
             publisher_key: String::from_utf8(read(&inputs.publisher_key)?)?.trim(),
             publisher_login: &inputs.publisher_login,
             now_ms: self.now_ms,
@@ -261,7 +289,12 @@ fn publication_result(operation: &str, result: Result<String>) -> i32 {
 
 fn execute_merge(args: &Merge) -> Result<String> {
     let evidence = Evidence::load(&args.evidence.inputs)?;
-    let report = evidence.verify(&args.evidence)?;
+    let sample = || evidence.publication_sample(&args.evidence.inputs);
+    let timing = PublicationTiming::new(&sample, None);
+    timing.sample()?;
+    // The sink applies live revocations to new merges. Reconciliation checks
+    // the exact durable request and its historical opening report.
+    let report = evidence.verify(&args.evidence, &BTreeSet::new())?;
     let prepared: PreparedDecision = serde_json::from_slice(&read(&args.prepared)?)?;
     let signed: SignedDecision = serde_json::from_slice(&read(&args.signed)?)?;
     let mut store = Store::open(&args.store)?;
@@ -294,6 +327,7 @@ fn execute_merge(args: &Merge) -> Result<String> {
         },
         None,
         &mut remote,
+        &timing,
     )?;
     Ok(serde_json::to_string(&receipt)?)
 }
@@ -303,6 +337,9 @@ fn execute_open(args: &OpenPr) -> Result<String> {
 
     let inputs = &args.inputs;
     let evidence = Evidence::load(inputs)?;
+    let sample = || evidence.publication_sample(inputs);
+    let timing = PublicationTiming::new(&sample, None);
+    timing.sample()?;
     let pin: Pin = serde_json::from_slice(&read(&args.pin)?)?;
     if pin.digest()? != inputs.pin_digest
         || pin.source_digest != digest(&read(&inputs.source)?)
@@ -355,9 +392,9 @@ fn execute_open(args: &OpenPr) -> Result<String> {
             login: &inputs.publisher_login,
             public_key: key.trim(),
             sign: &sign,
-            dispatched_at_ms: None,
         }),
         &mut remote,
+        &timing,
     )?;
     Ok(serde_json::to_string(&receipt)?)
 }

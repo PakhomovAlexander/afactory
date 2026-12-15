@@ -1,11 +1,155 @@
 use crate::Error;
-use std::path::Path;
+#[cfg(unix)]
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// A host-admitted read-only directory or regular file exposed inside the confined
+/// connector sandbox at a deterministic mount path.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct ReadOnlyMount {
+    name: String,
+    host_path: PathBuf,
+    is_dir: bool,
+}
+
+#[cfg(unix)]
+impl ReadOnlyMount {
+    pub fn directory(name: impl Into<String>, path: PathBuf) -> Result<Self, Error> {
+        let name = validate_mount_name(name.into())?;
+        let host_path = validate_mount_path(&path, true)?;
+        Ok(Self {
+            name,
+            host_path,
+            is_dir: true,
+        })
+    }
+
+    pub fn file(name: impl Into<String>, path: PathBuf) -> Result<Self, Error> {
+        let name = validate_mount_name(name.into())?;
+        let host_path = validate_mount_path(&path, false)?;
+        Ok(Self {
+            name,
+            host_path,
+            is_dir: false,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn guest_path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            PathBuf::from(format!("/mnt/{}", self.name))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.host_path.clone()
+        }
+    }
+}
+
+/// A host-admitted read-write directory exposed inside the confined connector
+/// sandbox at a deterministic mount path.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct ReadWriteMount {
+    name: String,
+    host_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl ReadWriteMount {
+    pub fn directory(name: impl Into<String>, path: PathBuf) -> Result<Self, Error> {
+        let name = validate_mount_name(name.into())?;
+        let host_path = validate_mount_path(&path, true)?;
+        Ok(Self { name, host_path })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn guest_path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            PathBuf::from(format!("/mnt/{}", self.name))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.host_path.clone()
+        }
+    }
+}
+
+#[cfg(unix)]
+const MAX_PATH_MOUNTS: usize = 16;
+
+#[cfg(unix)]
+fn validate_mount_name(name: String) -> Result<String, Error> {
+    if !(1..=64).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(Error::InvalidDeclaration);
+    }
+    Ok(name)
+}
+
+#[cfg(unix)]
+fn validate_mount_path(path: &Path, is_dir: bool) -> Result<PathBuf, Error> {
+    if !path.is_absolute() {
+        return Err(Error::InvalidDeclaration);
+    }
+    let canonical = path.canonicalize().map_err(|_| Error::MountUnavailable)?;
+    if canonical != path {
+        return Err(Error::InvalidDeclaration);
+    }
+    if (is_dir && !canonical.is_dir()) || (!is_dir && !canonical.is_file()) {
+        return Err(Error::MountUnavailable);
+    }
+    Ok(canonical)
+}
 
 /// Launchers are selected by the host, with no PATH lookup or unconfined fallback.
 pub(crate) fn command(program: &Path) -> Result<Command, Error> {
     let program = executable(program)?;
     let mut command = platform_command(&program)?;
+    command.env_clear().current_dir("/");
+    Ok(command)
+}
+
+#[cfg(unix)]
+pub(crate) fn command_with_mounts(
+    program: &Path,
+    ro_mounts: &[ReadOnlyMount],
+    rw_mounts: &[ReadWriteMount],
+) -> Result<Command, Error> {
+    if ro_mounts.is_empty() && rw_mounts.is_empty() {
+        return command(program);
+    }
+    if ro_mounts.len().saturating_add(rw_mounts.len()) > MAX_PATH_MOUNTS {
+        return Err(Error::InvalidDeclaration);
+    }
+    let mut names = BTreeSet::new();
+    for mount in ro_mounts {
+        if !names.insert(mount.name.as_str()) {
+            return Err(Error::InvalidDeclaration);
+        }
+        let _ = validate_mount_path(&mount.host_path, mount.is_dir)?;
+    }
+    for mount in rw_mounts {
+        if !names.insert(mount.name.as_str()) {
+            return Err(Error::InvalidDeclaration);
+        }
+        let _ = validate_mount_path(&mount.host_path, true)?;
+    }
+    let program = executable(program)?;
+    let mut command = platform_command_with_mounts(&program, ro_mounts, rw_mounts)?;
     command.env_clear().current_dir("/");
     Ok(command)
 }
@@ -99,6 +243,56 @@ impl OverlayInvocation<'_> {
     }
 }
 
+/// One bounded, confined child-process invocation with explicit read-only and read-write
+/// mounts, a cleared environment, no network access, and no inherited RPC descriptors.
+#[cfg(unix)]
+pub struct ConfinedInvocation<'a> {
+    pub program: &'a Path,
+    pub ro_mounts: &'a [ReadOnlyMount],
+    pub rw_mounts: &'a [ReadWriteMount],
+    pub arguments: &'a [&'a str],
+    pub deadline: std::time::Instant,
+    pub cancellation: &'a std::sync::atomic::AtomicBool,
+    pub output_limit: usize,
+}
+
+#[cfg(unix)]
+pub struct ConfinedOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub complete: bool,
+}
+
+#[cfg(unix)]
+impl ConfinedInvocation<'_> {
+    pub fn run(self) -> Result<ConfinedOutput, Error> {
+        use af_process::{ExitPolicy, SupervisedError, run_supervised_captured_bounded_until};
+
+        let mut command = command_with_mounts(self.program, self.ro_mounts, self.rw_mounts)?;
+        command.args(self.arguments);
+        let output = run_supervised_captured_bounded_until(
+            &mut command,
+            None,
+            self.deadline,
+            ExitPolicy::KillProcessGroup,
+            Some(self.cancellation),
+            self.output_limit,
+        )
+        .into_result()
+        .map_err(|error| match error {
+            SupervisedError::Spawn(_) => Error::ConfinementUnavailable,
+            SupervisedError::Cancelled => Error::Cancelled,
+            SupervisedError::TimedOut { .. } => Error::TimedOut,
+            _ => Error::AgentFailed,
+        })?;
+        Ok(ConfinedOutput {
+            status: output.status,
+            stdout: output.stdout,
+            complete: !output.stderr_held && output.truncation.stdout.is_none(),
+        })
+    }
+}
+
 #[cfg(unix)]
 fn directory(path: &Path) -> Result<std::path::PathBuf, Error> {
     if !path.is_absolute() {
@@ -109,6 +303,30 @@ fn directory(path: &Path) -> Result<std::path::PathBuf, Error> {
         return Err(Error::InvalidDeclaration);
     }
     Ok(path)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn descriptor_clean_command(program: &str, descriptor_directory: &str) -> Command {
+    // The platform launchers can pass inherited descriptors through to the worker.
+    // Close them in the trusted launcher while keeping the three stdio streams.
+    const CLOSE_DESCRIPTORS: &str = r#"
+use POSIX ();
+my $directory = shift @ARGV;
+opendir(my $fds, $directory) or die "cannot enumerate descriptors: $!";
+my $directory_fd = fileno($fds);
+$! = 0;
+my @entries = readdir($fds);
+die "cannot read descriptor directory: $!" if $!;
+closedir($fds) or die "cannot close descriptor directory: $!";
+for my $fd (@entries) {
+    next unless $fd =~ /^[0-9]+$/ && $fd > 2 && $fd != $directory_fd;
+    defined POSIX::close($fd) or die "cannot close descriptor $fd: $!";
+}
+exec { $ARGV[0] } @ARGV or die "cannot start sandbox: $!";
+"#;
+    let mut command = Command::new("/usr/bin/perl");
+    command.args(["-e", CLOSE_DESCRIPTORS, "--", descriptor_directory, program]);
+    command
 }
 
 /// Launch a host-selected Node entrypoint with private stdio and a disposable home.
@@ -136,7 +354,7 @@ fn platform_node_prompt(
     modules: Option<&Path>,
     home: &Path,
 ) -> Result<Command, Error> {
-    let mut command = bubblewrap();
+    let mut command = bubblewrap()?;
     command.env_clear().current_dir("/");
     if let Some(modules) = modules {
         command.arg("--ro-bind").arg(modules).arg("/node_modules");
@@ -220,8 +438,11 @@ fn platform_node_prompt(_: &Path, _: &Path, _: Option<&Path>, _: &Path) -> Resul
 }
 
 #[cfg(target_os = "linux")]
-fn bubblewrap() -> Command {
-    let mut command = Command::new("/usr/bin/bwrap");
+fn bubblewrap() -> Result<Command, Error> {
+    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/perl").is_file() {
+        return Err(Error::ConfinementUnavailable);
+    }
+    let mut command = descriptor_clean_command("/usr/bin/bwrap", "/proc/self/fd");
     command.args([
         "--unshare-all",
         "--unshare-user",
@@ -238,16 +459,59 @@ fn bubblewrap() -> Command {
             command.args(["--ro-bind", path, path]);
         }
     }
-    command
+    Ok(command)
 }
 
 #[cfg(target_os = "linux")]
 fn platform_command(program: &Path) -> Result<Command, Error> {
-    let mut command = bubblewrap();
+    platform_command_with_mounts(program, &[], &[])
+}
+
+#[cfg(target_os = "linux")]
+fn platform_command_with_mounts(
+    program: &Path,
+    ro_mounts: &[ReadOnlyMount],
+    rw_mounts: &[ReadWriteMount],
+) -> Result<Command, Error> {
+    let mut command = bubblewrap()?;
+    command.arg("--clearenv");
+    let env_program = "/usr/bin/env";
+    if !rw_mounts.is_empty() {
+        if !Path::new(env_program).is_file() {
+            return Err(Error::ConfinementUnavailable);
+        }
+        // Expose standard read-only toolchain binaries and kernel entropy when a confined
+        // benchmark harness has admitted writable workspace/staging mounts, while keeping
+        // `--unshare-all` (CLONE_NEWNET) network isolation intact.
+        for path in ["/usr/bin", "/bin"] {
+            if Path::new(path).is_dir() {
+                command.args(["--ro-bind", path, path]);
+            }
+        }
+        command.args(["--dev-bind", "/dev/urandom", "/dev/urandom"]);
+    }
+    for mount in ro_mounts {
+        command
+            .arg("--ro-bind")
+            .arg(&mount.host_path)
+            .arg(mount.guest_path());
+    }
+    for mount in rw_mounts {
+        command
+            .arg("--bind")
+            .arg(&mount.host_path)
+            .arg(mount.guest_path());
+    }
     command
         .arg("--ro-bind")
         .arg(program)
-        .args(["/worker", "--chdir", "/", "--", "/worker"]);
+        .args(["/worker", "--chdir", "/", "--"]);
+    if !rw_mounts.is_empty() {
+        // Bubblewrap sets PWD after --clearenv. Clear it inside the sandbox
+        // using env from the already admitted read-only toolchain mount.
+        command.args([env_program, "-i"]);
+    }
+    command.arg("/worker");
     Ok(command)
 }
 
@@ -258,7 +522,7 @@ fn platform_overlay(
     vendor: Option<&Path>,
     git_entropy: bool,
 ) -> Result<Command, Error> {
-    let mut command = bubblewrap();
+    let mut command = bubblewrap()?;
     if git_entropy {
         // Bubblewrap adds nodev on regular binds and on --remount-ro.
         // Git needs an operable kernel entropy device for temporary files.
@@ -299,17 +563,77 @@ const DYLD: &str = r#"
 
 #[cfg(target_os = "macos")]
 fn platform_command(program: &Path) -> Result<Command, Error> {
-    // Deny fork as well as network: the one-process harness cannot leave descendants holding
-    // its pipes or escape the supervisor's process group. Grant only the runtime and binary.
-    const PROFILE: &str = r#"
+    platform_command_with_mounts(program, &[], &[])
+}
+
+#[cfg(target_os = "macos")]
+fn build_seatbelt_mounts_profile<'a>(
+    ro_mounts: &'a [ReadOnlyMount],
+    rw_mounts: &'a [ReadWriteMount],
+) -> (String, Vec<(String, &'a Path)>) {
+    // Deny fork as well as network for single-process connectors. When host-admitted
+    // read-write workspace mounts are provided (e.g. benchmark harness), allow bounded
+    // workspace writes, read-only toolchain execution under `/usr/bin` and `/bin`, and
+    // candidate binary execution inside the bounded `work` directory while strictly
+    // preserving `(deny network*)`.
+    let mut profile = String::from(
+        r#"
 (version 1)
 (deny default)
 (allow file-read* file-test-existence (literal (param "WORKER") "/dev/null")
                   (subpath "/usr/lib" "/System/Library"))
 (allow process-exec (literal (param "WORKER")))
 (deny network*)
-"#;
-    seatbelt(PROFILE, program, &[])
+"#,
+    );
+    if !rw_mounts.is_empty() {
+        profile.push_str(
+            "(allow file-write-data (literal \"/dev/null\"))\n\
+             (allow file-read* file-test-existence (literal \"/dev/urandom\") (subpath \"/usr/bin\" \"/bin\"))\n\
+             (allow process-fork)\n\
+             (allow process-exec (subpath \"/usr/bin\" \"/bin\"))\n",
+        );
+    }
+    let mut params: Vec<(String, &Path)> = Vec::with_capacity(ro_mounts.len() + rw_mounts.len());
+    for (index, mount) in ro_mounts.iter().enumerate() {
+        let key = format!("RO_{index}");
+        let matcher = if mount.is_dir { "subpath" } else { "literal" };
+        profile.push_str(&format!(
+            "(allow file-read* file-test-existence ({matcher} (param \"{key}\")))\n\
+             (allow file-read-metadata file-test-existence (path-ancestors (param \"{key}\")))\n"
+        ));
+        if !rw_mounts.is_empty() && mount.is_dir && mount.name.starts_with("toolchain_") {
+            profile.push_str(&format!(
+                "(allow process-exec file-map-executable (subpath (param \"{key}\")))\n"
+            ));
+        }
+        params.push((key, mount.host_path.as_path()));
+    }
+    for (index, mount) in rw_mounts.iter().enumerate() {
+        let key = format!("RW_{index}");
+        profile.push_str(&format!(
+            "(allow file-read* file-write* file-test-existence (subpath (param \"{key}\")))\n\
+             (allow file-read-metadata file-test-existence (path-ancestors (param \"{key}\")))\n"
+        ));
+        if mount.name == "work" {
+            profile.push_str(&format!(
+                "(allow process-exec file-map-executable (subpath (param \"{key}\")))\n"
+            ));
+        }
+        params.push((key, mount.host_path.as_path()));
+    }
+    (profile, params)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_command_with_mounts(
+    program: &Path,
+    ro_mounts: &[ReadOnlyMount],
+    rw_mounts: &[ReadWriteMount],
+) -> Result<Command, Error> {
+    let (profile, params) = build_seatbelt_mounts_profile(ro_mounts, rw_mounts);
+    let param_refs: Vec<(&str, &Path)> = params.iter().map(|(k, p)| (k.as_str(), *p)).collect();
+    seatbelt(&profile, program, &param_refs)
 }
 
 #[cfg(target_os = "macos")]
@@ -349,19 +673,8 @@ fn platform_overlay(
 #[cfg(target_os = "macos")]
 fn seatbelt(profile: &str, program: &Path, paths: &[(&str, &Path)]) -> Result<Command, Error> {
     let program = program.to_str().ok_or(Error::InvalidDeclaration)?;
-    // sandbox-exec does not close inherited descriptors. Close them in the trusted launcher
-    // before loading the profile, so the agent has only the three anonymous stdio pipes.
-    const CLOSE_DESCRIPTORS: &str = r#"
-use POSIX ();
-opendir(my $fds, '/dev/fd') or die "cannot enumerate descriptors";
-my @fds = grep { /^[0-9]+$/ && $_ > 2 } readdir($fds);
-closedir($fds) or die "cannot close descriptor directory";
-POSIX::close($_) for @fds;
-exec { $ARGV[0] } @ARGV or die "cannot start sandbox";
-"#;
-    let mut command = Command::new("/usr/bin/perl");
+    let mut command = descriptor_clean_command("/usr/bin/sandbox-exec", "/dev/fd");
     command
-        .args(["-e", CLOSE_DESCRIPTORS, "--", "/usr/bin/sandbox-exec"])
         .arg("-p")
         .arg(format!("{profile}{DYLD}"))
         .arg("-D")
@@ -380,6 +693,157 @@ fn platform_command(_: &Path) -> Result<Command, Error> {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn platform_command_with_mounts(
+    _: &Path,
+    _: &[ReadOnlyMount],
+    _: &[ReadWriteMount],
+) -> Result<Command, Error> {
+    Err(Error::ConfinementUnavailable)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn platform_overlay(_: &Path, _: &Path, _: Option<&Path>, _: bool) -> Result<Command, Error> {
     Err(Error::ConfinementUnavailable)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_bench_seatbelt_profile_permits_work_dir_exec_while_preserving_restrictions() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let repo_dir = root.path().join("repo");
+        let toolchain_dir = root.path().join("toolchain");
+        let work_dir = root.path().join("work");
+        let artifact_out_dir = root.path().join("artifact_out");
+        for dir in [&repo_dir, &toolchain_dir, &work_dir, &artifact_out_dir] {
+            std::fs::create_dir(dir).expect("create mount dir");
+        }
+        let repo_dir = std::fs::canonicalize(repo_dir).expect("canonical repo");
+        let toolchain_dir = std::fs::canonicalize(toolchain_dir).expect("canonical toolchain");
+        let work_dir = std::fs::canonicalize(work_dir).expect("canonical work");
+        let artifact_out_dir =
+            std::fs::canonicalize(artifact_out_dir).expect("canonical artifact_out");
+
+        let ro_mounts = vec![
+            ReadOnlyMount::directory("repo", repo_dir.clone()).expect("repo mount"),
+            ReadOnlyMount::directory("toolchain_0", toolchain_dir.clone())
+                .expect("toolchain mount"),
+        ];
+        let rw_mounts = vec![
+            ReadWriteMount::directory("work", work_dir.clone()).expect("work mount"),
+            ReadWriteMount::directory("artifact_out", artifact_out_dir.clone())
+                .expect("artifact_out mount"),
+        ];
+
+        let (profile, params) = build_seatbelt_mounts_profile(&ro_mounts, &rw_mounts);
+
+        // Retains deny-default and deny-network restrictions.
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(deny network*)"));
+
+        // Work directory (RW_0) permits read/write plus process-exec and file-map-executable
+        // so candidate binaries built in the bounded work directory can execute.
+        assert!(
+            profile.contains(
+                "(allow file-read* file-write* file-test-existence (subpath (param \"RW_0\")))"
+            ),
+            "work dir must be read-write:\n{profile}"
+        );
+        assert!(
+            profile.contains("(allow process-exec file-map-executable (subpath (param \"RW_0\")))"),
+            "work dir must permit process-exec and file-map-executable:\n{profile}"
+        );
+
+        // artifact_out (RW_1) remains writable but NOT executable.
+        assert!(
+            profile.contains(
+                "(allow file-read* file-write* file-test-existence (subpath (param \"RW_1\")))"
+            ),
+            "artifact_out must be read-write:\n{profile}"
+        );
+        assert!(
+            !profile.contains("process-exec file-map-executable (subpath (param \"RW_1\"))"),
+            "artifact_out must NOT permit process-exec/file-map-executable:\n{profile}"
+        );
+
+        // Repository mount (RO_0) stays strictly read-only and non-executable.
+        assert!(
+            profile.contains("(allow file-read* file-test-existence (subpath (param \"RO_0\")))"),
+            "repo mount must be readable:\n{profile}"
+        );
+        assert!(
+            !profile.contains("file-write* (subpath (param \"RO_0\"))")
+                && !profile.contains(
+                    "file-read* file-write* file-test-existence (subpath (param \"RO_0\"))"
+                ),
+            "repo mount must NOT be writable:\n{profile}"
+        );
+        assert!(
+            !profile.contains("process-exec file-map-executable (subpath (param \"RO_0\"))"),
+            "repo mount must NOT permit process-exec/file-map-executable:\n{profile}"
+        );
+
+        // Toolchain mount (RO_1) permits execution without write access.
+        assert!(
+            profile.contains("(allow process-exec file-map-executable (subpath (param \"RO_1\")))"),
+            "toolchain mount must permit process-exec/file-map-executable:\n{profile}"
+        );
+        assert!(
+            !profile.contains("file-write* file-test-existence (subpath (param \"RO_1\"))"),
+            "toolchain mount must NOT be writable:\n{profile}"
+        );
+
+        assert_eq!(
+            params,
+            vec![
+                ("RO_0".to_owned(), repo_dir.as_path()),
+                ("RO_1".to_owned(), toolchain_dir.as_path()),
+                ("RW_0".to_owned(), work_dir.as_path()),
+                ("RW_1".to_owned(), artifact_out_dir.as_path()),
+            ]
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use af_process::{ExitPolicy, run_supervised_socket};
+    use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn descriptor_launcher_closes_high_fds_and_preserves_duplex_stdio() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let inherited = fcntl_dupfd_cloexec(&file, 64).unwrap();
+        fcntl_setfd(&inherited, FdFlags::empty()).unwrap();
+        let mut command = descriptor_clean_command("/bin/sh", "/proc/self/fd");
+        command
+            .env_clear()
+            .args([
+                "-c",
+                r#"test ! -e "/proc/self/fd/$1" && IFS= read -r request && printf 'reply:%s' "$request" >&0"#,
+                "--",
+                &inherited.as_raw_fd().to_string(),
+            ]);
+        let result = run_supervised_socket(
+            &mut command,
+            Instant::now() + Duration::from_secs(5),
+            ExitPolicy::KillProcessGroup,
+            &[],
+            |socket| crate::rpc_fd::FrameWriter(socket).write_all(b"bench\n"),
+            |socket| {
+                let mut reply = [0; 11];
+                socket.read_exact(&mut reply).map(|()| reply)
+            },
+        )
+        .expect("run descriptor launcher");
+        assert!(result.status.success(), "{:?}", result.stderr);
+        result.input.expect("send request");
+        assert_eq!(&result.output.expect("read reply"), b"reply:bench");
+    }
 }

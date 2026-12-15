@@ -208,6 +208,10 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
 - **Concrete Deliverables:**
   - Linearizable `EventLog<T>` and `KeyValue<K, V>` `Memory` in `afl-engine` + `afl/store@20`: atomic `cas_put` + `E_idem` + result replay before CAS precondition check, conservative `E0407` across scopes, deterministic `(join_barrier_epoch, canonical_frame_key, local_seq)` `EventLog` ordering, SHA-256 tenant scope keys.
   - `@af/bench@1` (`run_suite@1`, `run_patch@1` with `attested_independent_of` backed by `harness_integrity_digest`, `evaluate_delta@1`) and `@std/agent.triage_untrusted@1` JCS promotion checks.
+    On Linux the local harness uses `/usr/bin/perl` to close inherited descriptors above
+    standard I/O before launching `/usr/bin/bwrap`. The evaluator's private RPC socket is
+    passed as standard input and carries both protocol frames and read-only descriptor transfers.
+    Candidate process failures report the operation and exit status.
   - Homelab worker pool dispatch in `afl.env.toml` (`afl-env/1`, e.g., `env.bench_pool` obeying `launch.lock`, worker readiness & disk floor).
 - **What It Adds:** Stateful multi-iteration memory across crashes and reproducible remote benchmark execution without trusting patched repo code.
 - **Why Unnecessary for RC1:** Code-fix and review pipelines (`af-dev-issue`, `review-pipeline`) pass explicit state cleanly inside `revise` loop variables without shared `Memory` or hardware-pinned benchmark sandboxes.

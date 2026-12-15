@@ -4,7 +4,10 @@ mod broker;
 mod confinement;
 mod inference;
 #[cfg(unix)]
-pub use confinement::{OverlayInvocation, OverlayOutput, node_prompt};
+pub use confinement::{
+    ConfinedInvocation, ConfinedOutput, OverlayInvocation, OverlayOutput, ReadOnlyMount,
+    ReadWriteMount, node_prompt,
+};
 pub mod protocol;
 #[cfg(unix)]
 mod rpc_fd;
@@ -235,6 +238,34 @@ impl Connector {
             None,
             confinement::command,
         )
+    }
+
+    /// Invoke a one-shot worker on a private connected Unix socket, advertised as
+    /// `--rpc-fd 0`, exposing host-admitted read-only path mounts inside confinement.
+    #[cfg(unix)]
+    pub fn invoke_rpc_fd_with_ro_mounts(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        ro_mounts: Vec<ReadOnlyMount>,
+    ) -> Result<Value, Error> {
+        self.invoke_rpc_fd_with_mounts(invocation, mounts, ro_mounts, Vec::new())
+    }
+
+    /// Invoke a one-shot worker on a private connected Unix socket, advertised as
+    /// `--rpc-fd 0`, exposing host-admitted read-only and read-write path mounts inside
+    /// confinement.
+    #[cfg(unix)]
+    pub fn invoke_rpc_fd_with_mounts(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        ro_mounts: Vec<ReadOnlyMount>,
+        rw_mounts: Vec<ReadWriteMount>,
+    ) -> Result<Value, Error> {
+        self.invoke_inner(invocation, Transport::RpcFd(mounts), None, move |program| {
+            confinement::command_with_mounts(program, &ro_mounts, &rw_mounts)
+        })
     }
 
     /// Collect a terminal watch reply through the same confined descriptor transport.
@@ -544,11 +575,12 @@ impl Connector {
                     ExitPolicy::KillProcessGroup,
                     &signals,
                     |socket| {
-                        write_bytes(socket, &hello_frame)?;
+                        let mut writer = rpc_fd::FrameWriter(socket);
+                        write_bytes(&mut writer, &hello_frame)?;
                         let call = receive.recv().map_err(|_| Error::Frame)?;
-                        write_bytes(socket, &call)?;
-                        rpc_fd::send_descriptors(&*socket, &mounts)?;
-                        write_remaining(socket, receive)
+                        write_bytes(&mut writer, &call)?;
+                        rpc_fd::send_descriptors(socket, &mounts)?;
+                        write_remaining(&mut writer, receive)
                     },
                     |socket| reader(socket),
                 )

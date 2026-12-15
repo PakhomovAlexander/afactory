@@ -22,8 +22,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    time::{Duration, Instant},
 };
 
 pub const OPEN: &str = "@af/git@1.open_pr@1";
@@ -41,6 +43,8 @@ pub enum Error {
     Invalid(&'static str),
     #[error("cannot read complete local Git evidence")]
     Git,
+    #[error("publication deadline, cancellation or clock check failed")]
+    Deadline,
     #[error("BaseMoved")]
     BaseMoved,
     #[error("HeadMoved")]
@@ -55,6 +59,25 @@ pub enum Error {
     WrongPullRequest,
     #[error("missing or invalid signed run report")]
     Report,
+}
+
+/// Fresh host evidence after preflight. The bound governs authorization and
+/// the observed time is used for portable timestamps.
+pub struct LiveAdmission<'a> {
+    pub trust: &'a approval::VerifiedTrust,
+    pub revoked: BTreeSet<String>,
+    pub now_ms: i64,
+    pub observed_utc_ms: i64,
+}
+
+impl LiveAdmission<'_> {
+    pub fn admission(&self) -> Admission<'_> {
+        Admission {
+            trust: self.trust,
+            revoked: &self.revoked,
+            now_ms: self.now_ms,
+        }
+    }
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
@@ -135,7 +158,12 @@ pub trait Remote {
     fn issue_actors(&mut self, repository: &str, issue: i64) -> Result<BTreeSet<String>>;
     fn pull_request(&mut self, repository: &str, number: i64) -> Result<PullRequest>;
     fn find_open(&mut self, target: &OpenMutation) -> Result<Option<PullRequest>>;
-    fn open(&mut self, target: &OpenMutation) -> Result<()>;
+    /// Invoke the authority check before each remote write after transport preflight.
+    fn open(
+        &mut self,
+        target: &OpenMutation,
+        authorize_send: &dyn Fn() -> Result<()>,
+    ) -> Result<()>;
 
     /// Query capability and required checks from the service, under this
     /// operation's admission. The service must enforce them again at update.
@@ -151,7 +179,11 @@ pub trait Remote {
 
     /// Atomically compare base and PR head, enforce branch requirements and
     /// advance the base to the approved head. REST merge alone cannot do this.
-    fn merge_cas(&mut self, _mutation: &MergeMutation) -> Result<()> {
+    fn merge_cas(
+        &mut self,
+        _mutation: &MergeMutation,
+        _authorize_send: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         Err(Error::UnsupportedAtomicBaseCas)
     }
 
@@ -421,7 +453,7 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         remote: &mut impl Remote,
     ) -> Result<PreparedDecision> {
-        let spec = self.bind_decision(store, spec, admission, remote)?;
+        let spec = self.bind_decision(store, spec, admission, remote, &|| Ok(()))?;
         Ok(approval::prepare(store, &spec, admission)?)
     }
 
@@ -430,14 +462,26 @@ impl Publication<'_> {
         &self,
         store: &mut Store,
         spec: DecisionSpec,
-        admission: &Admission<'_>,
         remote: &mut impl Remote,
         ttl_ms: i64,
         record: bool,
+        timing: &PublicationTiming<'_>,
     ) -> Result<PreparedDecision> {
-        let spec = self.bind_decision(store, spec, admission, remote)?;
+        let initial = timing.sample()?;
+        let spec = self.bind_decision(store, spec, &initial.admission(), remote, &|| {
+            timing.sample().map(drop)
+        })?;
+        let sample = timing.sample()?;
+        if let Target::Merge { report, .. } = self.target {
+            report.check_opening_authority(&sample)?;
+        }
         Ok(approval::prepare_relative(
-            store, spec, admission, ttl_ms, record,
+            store,
+            spec,
+            &sample.admission(),
+            sample.observed_utc_ms,
+            ttl_ms,
+            record,
         )?)
     }
 
@@ -447,15 +491,19 @@ impl Publication<'_> {
         mut spec: DecisionSpec,
         admission: &Admission<'_>,
         remote: &mut impl Remote,
+        check_clock: &dyn Fn() -> Result<()>,
     ) -> Result<DecisionSpec> {
         let run = approval::requester::read_run(store, &spec.run_id, admission.trust)?;
         let current = self.current(store, &run, admission, remote)?;
+        check_clock()?;
         self.check_base(remote)?;
+        check_clock()?;
         if let Some(pr) = &current.pr {
             if !pr.open {
                 return Err(Error::WrongPullRequest);
             }
             remote.check_merge(pr)?;
+            check_clock()?;
         }
         let choice = if current.pr.is_some() {
             "merge"
@@ -537,6 +585,47 @@ struct Dispatch {
     mutation: Mutation,
 }
 
+// Bound the age of the dispatch observation through signing, reservation and
+// transport preflight. Compare clock advances, independently of the calibrated
+// offset between observed UTC and the policy bound.
+const MAX_DISPATCH_AGE: Duration = Duration::from_secs(5);
+
+pub struct PublicationTiming<'a> {
+    read: &'a dyn Fn() -> Result<LiveAdmission<'a>>,
+    deadline: Option<Instant>,
+    last: Cell<Option<(i64, i64)>>,
+}
+
+impl<'a> PublicationTiming<'a> {
+    pub fn new(read: &'a dyn Fn() -> Result<LiveAdmission<'a>>, deadline: Option<Instant>) -> Self {
+        Self {
+            read,
+            deadline,
+            last: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
+
+    pub fn sample(&self) -> Result<LiveAdmission<'a>> {
+        let sample = (self.read)()?;
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            || !(0..=sample.now_ms).contains(&sample.observed_utc_ms)
+            || self.last.get().is_some_and(|(observed, bound)| {
+                sample.observed_utc_ms < observed || sample.now_ms < bound
+            })
+        {
+            return Err(Error::Deadline);
+        }
+        self.last.set(Some((sample.observed_utc_ms, sample.now_ms)));
+        Ok(sample)
+    }
+}
+
 impl Publication<'_> {
     /// Executes or reconciles one selected consumer. After reservation,
     /// recovery uses the original request and performs only remote reads.
@@ -547,6 +636,7 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         publisher: Option<&Publisher<'_>>,
         remote: &mut impl Remote,
+        timing: &PublicationTiming<'_>,
     ) -> Result<Receipt> {
         let run = approval::requester::read_run(store, &approval.key.run_id, admission.trust)?;
         let (prepared, status) = approval::inspect(store, approval.key)?;
@@ -597,57 +687,100 @@ impl Publication<'_> {
             return settle(store, &request, dispatch.mutation.lookup(remote)?);
         }
 
+        timing.sample()?;
         let current = self.current(store, &run, admission, remote)?;
+        timing.sample()?;
         self.check_base(remote)?;
-        prepared.check_consumer(&current.consumer, &run, admission.trust)?;
-        prepared.check_github_exclusions(&run, &current.sponsors, admission.trust)?;
-        if !prepared.verify(choice, approval.signed, &run, admission)? {
-            return Err(Error::Invalid("publication approval"));
-        }
-        if let Some(pr) = &current.pr {
+        timing.sample()?;
+        let merge_actor = if let Some(pr) = &current.pr {
             if !pr.open {
                 return Err(Error::WrongPullRequest);
             }
             remote.check_merge(pr)?;
-        }
-        let dispatch = if let Some(saved) = load_dispatch(store)? {
-            if let Mutation::Open { target } = &saved.mutation {
-                RunReport::from_body(&target.body)?
-                    .check_publisher(publisher.ok_or(Error::Report)?, admission.trust)?;
-            }
-            saved
+            timing.sample()?;
+            remote.merge_identity()?
         } else {
-            let mutation = if let Some(pr) = current.pr.clone() {
-                Mutation::Merge {
-                    target: MergeMutation {
-                        pr,
-                        idempotency_key: idem.clone(),
-                    },
-                }
-            } else {
-                let target = report::prepare_report(
-                    report::Draft {
-                        run: &run,
-                        prepared: &prepared,
-                        signed: approval.signed,
-                        subject: self.subject,
-                        current: &current,
-                        idempotency_key: &idem,
-                    },
-                    admission,
-                    publisher.ok_or(Error::Report)?,
-                )?;
-                Mutation::Open { target }
-            };
-            let dispatch = Dispatch {
-                schema: "afl/git-dispatch@1".into(),
-                decision_digest: decision_digest.clone(),
-                mutation,
-            };
-            store.record_checkpoint(&run.run_id, &checkpoint, &canonical(&dispatch)?)?;
-            dispatch
+            None
         };
-        let outcome = approval::consume(
+
+        let check = |sample: &LiveAdmission<'_>| -> Result<()> {
+            let admission = sample.admission();
+            prepared.check_consumer(&current.consumer, &run, admission.trust)?;
+            prepared.check_github_exclusions(&run, &current.sponsors, admission.trust)?;
+            if !prepared.verify(choice, approval.signed, &run, &admission)? {
+                return Err(Error::Invalid("publication approval"));
+            }
+            prepared.check_observed_issuance(sample.observed_utc_ms)?;
+            if let Target::Merge { report, .. } = self.target {
+                report.check_opening_authority(sample)?;
+            }
+            Ok(())
+        };
+        let observation_started = Instant::now();
+        let sampled = timing.sample()?;
+        check(&sampled)?;
+        let mutation = if let Some(pr) = current.pr.clone() {
+            Mutation::Merge {
+                target: MergeMutation {
+                    pr,
+                    idempotency_key: idem.clone(),
+                },
+            }
+        } else {
+            let target = report::prepare_report(
+                report::Draft {
+                    run: &run,
+                    prepared: &prepared,
+                    signed: approval.signed,
+                    subject: self.subject,
+                    current: &current,
+                    idempotency_key: &idem,
+                },
+                &sampled.admission(),
+                publisher.ok_or(Error::Report)?,
+                sampled.observed_utc_ms,
+            )?;
+            Mutation::Open { target }
+        };
+        let dispatch = Dispatch {
+            schema: "afl/git-dispatch@1".into(),
+            decision_digest: decision_digest.clone(),
+            mutation,
+        };
+        let bytes = canonical(&dispatch)?;
+        let authorize_send = || {
+            let live = timing.sample()?;
+            check(&live)?;
+            let final_sample = timing.sample()?;
+            prepared.remaining_ms(final_sample.now_ms)?;
+            approval::check_run(
+                &run,
+                final_sample.trust,
+                &final_sample.revoked,
+                final_sample.now_ms,
+            )?;
+            if live.revoked != final_sample.revoked
+                || live.trust.digest() != final_sample.trust.digest()
+                || observation_started.elapsed() >= MAX_DISPATCH_AGE
+                || Duration::from_millis(final_sample.now_ms.abs_diff(sampled.now_ms))
+                    >= MAX_DISPATCH_AGE
+                || Duration::from_millis(
+                    final_sample
+                        .observed_utc_ms
+                        .abs_diff(sampled.observed_utc_ms),
+                ) >= MAX_DISPATCH_AGE
+            {
+                return Err(Error::Deadline);
+            }
+            if let Target::Merge { report, .. } = self.target {
+                report.check_opening_run(&final_sample)?;
+            }
+            Ok(final_sample)
+        };
+        // Signing can take time. Persist the newly signed bytes and consume the
+        // vote together, so a crash before this point leaves no dispatch to reuse.
+        let reserving = authorize_send()?;
+        let outcome = approval::consume_with_checkpoint(
             store,
             approval::Consumption {
                 key: approval.key,
@@ -657,7 +790,8 @@ impl Publication<'_> {
                 effect: key.clone(),
                 idempotency_key: idem,
             },
-            admission,
+            &reserving.admission(),
+            (&checkpoint, &bytes),
         )?;
         let approval::Outcome::Approved(reservation) = outcome else {
             return Err(Error::Invalid("publication approval"));
@@ -667,15 +801,21 @@ impl Publication<'_> {
             .ok_or(Error::Invalid("missing reservation"))?
             .0;
         if let Target::Merge { report, .. } = self.target {
-            let actor = remote.merge_identity()?;
             if reservation == Reservation::Send {
-                report.claim_merge(store, &request.idempotency_key, actor.as_deref())?;
+                report.claim_merge(store, &request.idempotency_key, merge_actor.as_deref())?;
             } else {
-                report.check_merge_claim(store, &request.idempotency_key, actor.as_deref())?;
+                report.check_merge_claim(
+                    store,
+                    &request.idempotency_key,
+                    merge_actor.as_deref(),
+                )?;
             }
         }
         if reservation == Reservation::Send {
-            dispatch.mutation.send(remote).or_else(uncertain)?;
+            dispatch
+                .mutation
+                .send(remote, &|| authorize_send().map(drop))
+                .or_else(uncertain)?;
         }
         settle(store, &request, dispatch.mutation.lookup(remote)?)
     }
@@ -698,10 +838,14 @@ impl Publication<'_> {
 }
 
 impl Mutation {
-    fn send(&self, remote: &mut impl Remote) -> Result<()> {
+    fn send(
+        &self,
+        remote: &mut impl Remote,
+        authorize_send: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         match self {
-            Self::Open { target, .. } => remote.open(target),
-            Self::Merge { target } => remote.merge_cas(target),
+            Self::Open { target, .. } => remote.open(target, authorize_send),
+            Self::Merge { target } => remote.merge_cas(target, authorize_send),
         }
     }
 

@@ -9,7 +9,7 @@ use super::{
     Control, Error, Journal, Reducer, Result, State, Step, array,
     execution::{
         AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, Observation,
-        PublicationCall, WatchObservation, builtin_review, capture_memory_snapshots,
+        PublicationCall, WatchObservation, builtin_bench, builtin_review, capture_memory_snapshots,
         memory_snapshot_digest, recorded_response,
     },
     monitor::{MonitorWait, poll_is_due, retry_poll_at},
@@ -20,6 +20,7 @@ use crate::{
         self, Bindable, Consumer, Consumption, DecisionSpec, Quorum,
         encoding::{canonical, hash},
     },
+    publication::{self, PublicationTiming},
     storage::{
         AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey,
         MemoryScopeKey, MonitorEpochState, Reservation,
@@ -57,6 +58,7 @@ impl Reducer {
             let operation = string(&step.operands["consumer_binding"]["op_id"])?;
             return Err(Error::AdapterUnavailable(operation.into()));
         };
+        let exec = *exec;
         let mut consumers = ops.iter().filter(|op| {
             op.opcode == "call" && op.operands["endorse_with"]["ref"].as_str() == Some(step.path)
         });
@@ -149,11 +151,24 @@ impl Reducer {
         let arguments = self.values(&binding["args"], state)?;
         let consumer_frame = spec.consumer.frame.clone();
         let mut call = make_call(exec, *target, state, &consumer_frame, &arguments)?;
-        let (_, remaining) = exec.time(store)?;
-        call.timeout = call.timeout.min(remaining);
-        exec.authorize(&call)?;
         let publication = exec.host.publication(&call);
-        if publication.is_none() && builtin_review(call.operation).is_none() {
+        if publication.is_none() {
+            let (_, remaining) = exec.time(store)?;
+            call.timeout = call.timeout.min(remaining);
+        }
+        exec.authorize(&call)?;
+        let saved = publication
+            .map(|_| exec.publication_clock(store))
+            .transpose()?;
+        let sample = || exec.publication_sample(&call, saved.as_ref());
+        let mut timing = PublicationTiming::new(&sample, None);
+        let publication_deadline = publication
+            .map(|_| publication_deadline(exec, &mut timing, call.timeout))
+            .transpose()?;
+        if publication.is_none()
+            && builtin_review(call.operation).is_none()
+            && builtin_bench(call.operation).is_none()
+        {
             let (_, declaration) = exec.host.adapter(&call)?;
             if declaration != call.pin {
                 return Err(Error::Invalid(
@@ -164,25 +179,32 @@ impl Reducer {
         let duration = args["expires_ms"]
             .as_i64()
             .ok_or(Error::Invalid("decision expiry"))?;
-        let gate = if publication.is_some() {
-            publication_gate(ops, state, &call)?
-        } else {
-            spec.consumer = consumer(&call, &binding["args"], exec, None)?;
-            None
-        };
-        let (dispatched_at_ms, _) = exec.time(store)?;
-        let call = PublicationCall {
-            call: &call,
-            gate: gate.as_ref(),
-            deadline: Instant::now()
-                .checked_add(call.timeout)
-                .ok_or(Error::Deadline)?,
-            dispatched_at_ms,
+        let publication = match (publication, publication_deadline) {
+            (Some(sink), Some(deadline)) => {
+                Some((sink, deadline, publication_gate(ops, state, &call)?))
+            }
+            _ => {
+                spec.consumer = consumer(&call, &binding["args"], exec, None)?;
+                None
+            }
         };
         let Some(prepared) =
-            self.request_decision(ops, &spec, duration, journal, |store, admission, record| {
-                publication.map(|sink| {
-                    sink.prepare(store, &call, spec.clone(), admission, duration, record)
+            self.request_decision(ops, &spec, duration, journal, |store, record| {
+                publication.as_ref().map(|(sink, deadline, gate)| {
+                    let live = timing.sample().map_err(publication_error)?;
+                    sink.prepare(
+                        store,
+                        &PublicationCall {
+                            call: &call,
+                            gate: gate.as_ref(),
+                            timing: &timing,
+                            deadline: *deadline,
+                        },
+                        spec.clone(),
+                        &live.admission(),
+                        duration,
+                        record,
+                    )
                 })
             })?
         else {
@@ -235,7 +257,7 @@ impl Reducer {
             .iter()
             .find(|op| op.path == approval_path && op.opcode == "decide")
         {
-            let value = match self.frame(ops, *inline, state, journal)? {
+            let value = match self.frame(ops, *inline, &mut nested, journal)? {
                 Control::Bind(value) => value,
                 exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
                 _ => return Err(Error::Invalid("inline approval transition")),
@@ -256,7 +278,14 @@ impl Reducer {
             return Err(Error::AdapterUnavailable(operation.into()));
         };
         let frame = state.frame(step.path)?;
-        let arguments = self.values(&step.operands["args"], &nested)?;
+        let mut arguments = self.values(&step.operands["args"], &nested)?;
+        if (operation == super::bench::RUN_PATCH || operation == super::bench::EVALUATE_DELTA)
+            && let Some(root) =
+                super::bench_root_from_args(&step.operands["args"], &nested.bench_roots)
+            && let Some(obj) = arguments.as_object_mut()
+        {
+            obj.insert("_root_suite_frame".into(), Value::String(root));
+        }
         let mut call = make_call(exec, step, &nested, &frame, &arguments)?;
         if !barriers.is_empty()
             && call
@@ -284,6 +313,15 @@ impl Reducer {
             ));
         }
         exec.authorize(&call)?;
+        let publication = exec.host.publication(&call);
+        let saved = publication
+            .map(|_| exec.publication_clock(store))
+            .transpose()?;
+        let sample = || exec.publication_sample(&call, saved.as_ref());
+        let mut timing = PublicationTiming::new(&sample, None);
+        let publication_deadline = publication
+            .map(|_| publication_deadline(exec, &mut timing, call.timeout))
+            .transpose()?;
         let endorsed = &step.operands["endorse_with"];
         let endorsement = if endorsed.is_null() {
             if call.pin.kind == DispatchKind::RemoteMutation {
@@ -314,35 +352,30 @@ impl Reducer {
             }
             Some((key, response))
         };
-        if let Some(sink) = exec.host.publication(&call) {
+        if let (Some(sink), Some(deadline)) = (publication, publication_deadline) {
             let (key, response) = endorsement
                 .as_ref()
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
             let gate = publication_gate(ops, state, &call)?;
-            let (dispatched_at_ms, _) = exec.time(store)?;
-            let value = exec.with_admission(store, |store, admission, remaining| {
-                call.timeout = call.timeout.min(remaining);
-                sink.publish(
-                    store,
-                    &PublicationCall {
-                        call: &call,
-                        gate: gate.as_ref(),
-                        deadline: Instant::now()
-                            .checked_add(call.timeout)
-                            .ok_or(Error::Deadline)?,
-                        dispatched_at_ms,
-                    },
-                    crate::publication::Approval {
-                        key,
-                        choice: &response.choice,
-                        signed: &response.receipt,
-                    },
-                    admission,
-                )
-            })?;
+            let live = timing.sample().map_err(publication_error)?;
+            let value = sink.publish(
+                store,
+                &PublicationCall {
+                    call: &call,
+                    gate: gate.as_ref(),
+                    timing: &timing,
+                    deadline,
+                },
+                publication::Approval {
+                    key,
+                    choice: &response.choice,
+                    signed: &response.receipt,
+                },
+                &live.admission(),
+            )?;
             return result(step, value);
         }
-        let adapter = if builtin_review(operation).is_some() {
+        let adapter = if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
             None
         } else {
             let (adapter, declaration) = exec.host.adapter(&call)?;
@@ -433,7 +466,7 @@ impl Reducer {
             }
             Ok(store.claim_launch(&effect.key)?)
         })?;
-        let (value, usage) = match (adapter, launch) {
+        let (mut value, usage) = match (adapter, launch) {
             (Some(adapter), true) => {
                 exec.with_admission(store, |store, admission, remaining| {
                     exec.authorize(&call)?;
@@ -502,23 +535,48 @@ impl Reducer {
             (None, _) => {
                 // These deterministic reads can be recomputed after a crash
                 // between claiming the launch and recording completion.
-                let (value, evidence) = exec.with_admission(store, |store, _, _| {
-                    exec.authorize(&call)?;
-                    super::review::dispatch(ops, state, store, exec, &call)
-                })?;
-                if let Some(gate) = evidence {
-                    // This checkpoint is the kernel's journal of the read, for later
-                    // publication admission. The operation only reads admitted evidence.
-                    crate::publication::GateEvidence::review_frame(call.frame)
-                        .and_then(|frame| gate.record(store, &exec.run.run_id, &frame))
-                        .map_err(|error| match error {
-                            crate::publication::Error::Store(error) => Error::Store(error),
-                            _ => Error::Invalid("publication evidence checkpoint"),
-                        })?;
+                if builtin_bench(operation).is_some() {
+                    let value = exec.with_admission(store, |store, _, _| {
+                        exec.authorize(&call)?;
+                        super::bench::dispatch(ops, state, store, exec, &call)
+                    })?;
+                    (value, None)
+                } else {
+                    let (value, evidence) = exec.with_admission(store, |store, _, _| {
+                        exec.authorize(&call)?;
+                        super::review::dispatch(ops, state, store, exec, &call)
+                    })?;
+                    if let Some(gate) = evidence {
+                        // This checkpoint is the kernel's journal of the read, for later
+                        // publication admission. The operation only reads admitted evidence.
+                        crate::publication::GateEvidence::review_frame(call.frame)
+                            .and_then(|frame| gate.record(store, &exec.run.run_id, &frame))
+                            .map_err(|error| match error {
+                                crate::publication::Error::Store(error) => Error::Store(error),
+                                _ => Error::Invalid("publication evidence checkpoint"),
+                            })?;
+                    }
+                    (value, None)
                 }
-                (value, None)
             }
         };
+        if operation == super::bench::RUN_SUITE {
+            if let Err(err) = super::bench::verify_run_suite(exec, &call, &mut value) {
+                store.note_unknown(&effect.key)?;
+                return Err(err);
+            }
+        } else if operation == super::bench::RUN_PATCH {
+            if let Err(err) = super::bench::verify_run_patch(step, exec, &call, &mut value) {
+                store.note_unknown(&effect.key)?;
+                return Err(err);
+            }
+        } else if operation == super::bench::TRIAGE_UNTRUSTED
+            && let Err(err) =
+                super::bench::verify_triage_output(step, &call, &value, endorsement.is_some())
+        {
+            store.note_unknown(&effect.key)?;
+            return Err(err);
+        }
         let outcome = canonical(&value)
             .map_err(Error::from)
             .and_then(|bytes| result(step, value).map(|transition| (bytes, transition)));
@@ -743,7 +801,7 @@ fn consumer(
     let fields = fields
         .as_object()
         .ok_or(Error::Invalid("compiled argument types"))?;
-    let args = fields
+    let mut args: std::collections::BTreeMap<String, Bindable> = fields
         .iter()
         .map(|(name, field)| {
             let ty = field.get("ty").unwrap_or(&field["type"]);
@@ -763,6 +821,14 @@ fn consumer(
             Ok((name.clone(), bound))
         })
         .collect::<Result<_>>()?;
+    if (call.operation == super::bench::RUN_PATCH || call.operation == super::bench::EVALUATE_DELTA)
+        && let Some(root) = call
+            .arguments
+            .get("_root_suite_frame")
+            .and_then(Value::as_str)
+    {
+        args.insert("_root_suite_frame".into(), Bindable::Text(root.to_owned()));
+    }
     let git = if approval::GIT_OPS.contains(&call.operation) {
         let subject = match recorded {
             Some(subject) => subject,
@@ -824,11 +890,11 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
             "Digest" => Bindable::Digest(text()?),
             "@af/git@1.Sha" => {
                 let sha = text()?;
-                if !matches!(sha.len(), 40 | 64)
-                    || !sha
+                let raw_hex = matches!(sha.len(), 40 | 64)
+                    && sha
                         .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if !(raw_hex || afl_ir::valid_git_sha(&sha)) {
                     return Err(invalid);
                 }
                 Bindable::Text(sha)
@@ -849,7 +915,11 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
                 }
                 Bindable::Text(repo)
             }
-            "Text" | "@af/git@1.Branch" => Bindable::Text(text()?),
+            "Text"
+            | "@af/git@1.Branch"
+            | "@std/types@1.Email"
+            | "@std/types@1.Slug"
+            | "@std/types@1.DateIso" => Bindable::Text(text()?),
             _ => return Err(invalid),
         },
         "list" => Bindable::List(
@@ -879,6 +949,29 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
         }
         _ => return Err(invalid),
     })
+}
+
+fn publication_deadline(
+    exec: &Execution<'_>,
+    timing: &mut PublicationTiming<'_>,
+    timeout: Duration,
+) -> Result<Instant> {
+    let start = Instant::now();
+    let sample = timing.sample().map_err(publication_error)?;
+    let remaining = exec.remaining_wall(sample.now_ms)?;
+    let deadline = start
+        .checked_add(timeout.min(remaining))
+        .ok_or(Error::Deadline)?;
+    timing.set_deadline(deadline);
+    Ok(deadline)
+}
+
+fn publication_error(error: publication::Error) -> Error {
+    match error {
+        publication::Error::Deadline => Error::Deadline,
+        publication::Error::Approval(error) => Error::Approval(error),
+        error => Error::Reference(error.to_string()),
+    }
 }
 
 /// Execute one logical poll using separately reserved, bounded read attempts.
@@ -994,7 +1087,7 @@ pub(super) fn dispatch_watch_call(
             Ok(Duration::from_millis(timeout_ms).min(remaining))
         };
         if saved.started.is_none() {
-            let now = exec.host.clock()?;
+            let now = exec.host.clock()?.evidence;
             let prepared = exec.with_admission(store, |store, admission, remaining| {
                 admit(admission, remaining)?;
                 Ok(store.claim_operation_launch(&effect.key, Some(now.utc_lower_ms))?)
@@ -1083,7 +1176,7 @@ pub(super) fn dispatch_watch_call(
                 Observation::ReadFailed => {
                     let completed_at = match completed_at {
                         Some(clock) => clock,
-                        None => exec.host.clock()?,
+                        None => exec.host.clock()?.evidence,
                     };
                     let at = retry_poll_at(&completed_at, backoff_ms, exec.pin.max_slew_ppm)?;
                     store.record_watch_failure(&effect.key, &at, usage)?;
@@ -1096,7 +1189,7 @@ pub(super) fn dispatch_watch_call(
             return Err(Error::WatchReadFailed(poll_frame.as_str().into()));
         }
         exec.time(store)?;
-        if !poll_is_due(&retry_at, &exec.host.clock()?)? {
+        if !poll_is_due(&retry_at, &exec.host.clock()?.evidence)? {
             return Err(Error::WaitingMonitor(MonitorWait {
                 frame_key: monitor_frame.clone(),
                 poll_count: epoch.poll_count,

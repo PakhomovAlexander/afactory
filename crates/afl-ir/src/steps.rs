@@ -261,6 +261,9 @@ impl<'s> Compiler<'s> {
         if package == AGENT && name == "run" && version == "1" && approval.is_none() {
             return self.run(scope, path, props, span);
         }
+        if package == AGENT && name == "triage_untrusted" && version == "1" {
+            return self.triage_untrusted(scope, path, props, approval, span);
+        }
         let op = catalog::operation(&package, &name, &version)
             .ok_or_else(|| error("E0201", target.span, "unknown RC1 operation or version"))?;
         let id = format!("{package}.{name}@{version}");
@@ -296,7 +299,8 @@ impl<'s> Compiler<'s> {
             }
             args.insert(key.into(), value);
         }
-        if let (true, Some(repo)) = (op.observation, args.get("repo"))
+        if op.observation
+            && let Some(repo) = args.get("repo").or_else(|| args.get("repo_ref"))
             && !repo.trust.meet(scope.pc).satisfies(Trust::VerifiedOp)
             && repo.within.as_deref() != Some("policy.allowed_repos")
         {
@@ -304,6 +308,29 @@ impl<'s> Compiler<'s> {
                 "E0401",
                 span,
                 "credentialed repo requires VerifiedOp or within policy.allowed_repos",
+            ));
+        }
+        if !op.attested_independent_of.is_empty()
+            && let Some(repo) = args.get("repo").or_else(|| args.get("repo_ref"))
+            && !repo.trust.satisfies(Trust::VerifiedOp)
+            && repo.within.as_deref() != Some("policy.allowed_repos")
+        {
+            return Err(error(
+                "E0401",
+                span,
+                "credentialed repo requires VerifiedOp or within policy.allowed_repos",
+            ));
+        }
+        if op.observation
+            && package == catalog::BENCH
+            && let Some(metric) = args.get("metric")
+            && !metric.trust.meet(scope.pc).satisfies(Trust::VerifiedOp)
+            && metric.within.as_deref() != Some("policy.allowed_metrics")
+        {
+            return Err(error(
+                "E0401",
+                span,
+                "benchmark metric requires VerifiedOp or within policy.allowed_metrics",
             ));
         }
         let (receipt, wait) = match (approval, endorsement) {
@@ -382,15 +409,45 @@ impl<'s> Compiler<'s> {
         };
         let observation_attested =
             op.observation && self.trust.is_none_or(|trust| trust.allows_observation(&id));
-        let completion_inputs = if observation_attested
-            && args
+        let attestation_kind = catalog::attestation_kind(&id);
+        let independent_attested = !op.attested_independent_of.is_empty()
+            && self
+                .trust
+                .is_none_or(|trust| trust.allows_attestation(&id, attestation_kind));
+        let package_ceiling = self
+            .trust
+            .and_then(|trust| trust.max_output_trust(&id))
+            .unwrap_or(Trust::Top);
+        let non_candidate_args_trust = if !op.attested_independent_of.is_empty() {
+            if receipt.is_some() {
+                Trust::HumanSigned
+            } else {
+                args.iter()
+                    .filter(|(key, _)| !op.attested_independent_of.contains(&key.as_str()))
+                    .fold(Trust::Top, |trust, (_, value)| trust.meet(value.trust))
+            }
+        } else {
+            args_trust
+        };
+        let completion_inputs = if observation_attested && receipt.is_none() {
+            let repo_discharged = args
                 .get("repo")
-                .is_some_and(|repo| repo.within.as_deref() == Some("policy.allowed_repos"))
-            && receipt.is_none()
-        {
-            args.iter()
-                .filter(|(key, _)| key.as_str() != "repo")
-                .fold(scope.pc, |trust, (_, value)| trust.meet(value.trust))
+                .or_else(|| args.get("repo_ref"))
+                .is_some_and(|repo| repo.within.as_deref() == Some("policy.allowed_repos"));
+            let metric_discharged = package == catalog::BENCH
+                && args.get("metric").is_some_and(|metric| {
+                    metric.within.as_deref() == Some("policy.allowed_metrics")
+                });
+            if repo_discharged || metric_discharged {
+                args.iter()
+                    .filter(|(key, _)| {
+                        !(repo_discharged && matches!(key.as_str(), "repo" | "repo_ref")
+                            || metric_discharged && key.as_str() == "metric")
+                    })
+                    .fold(scope.pc, |trust, (_, value)| trust.meet(value.trust))
+            } else {
+                args_trust
+            }
         } else {
             args_trust
         };
@@ -400,9 +457,25 @@ impl<'s> Compiler<'s> {
             .map(|&(name, kind)| {
                 let trust = if op.observation {
                     if observation_attested && op.verified_fields.contains(&name) {
-                        Trust::VerifiedOp.meet(effective_pc)
+                        if id == "@af/bench@1.run_suite@1" {
+                            Trust::VerifiedOp
+                                .meet(effective_pc)
+                                .meet(package_ceiling)
+                                .meet(completion_inputs)
+                        } else {
+                            Trust::VerifiedOp.meet(effective_pc)
+                        }
                     } else {
                         Trust::Untrusted
+                    }
+                } else if !op.attested_independent_of.is_empty() {
+                    if independent_attested && op.verified_fields.contains(&name) {
+                        Trust::VerifiedOp
+                            .meet(effective_pc)
+                            .meet(package_ceiling)
+                            .meet(non_candidate_args_trust)
+                    } else {
+                        Trust::TaskOutput.meet(effective_pc).meet(args_trust)
                     }
                 } else {
                     op.completion.meet(effective_pc).meet(args_trust)
@@ -418,13 +491,155 @@ impl<'s> Compiler<'s> {
         let bound = timing.bound(span, false)?.add(wait, span)?;
         let completion = if op.observation && !observation_attested {
             Trust::Untrusted
+        } else if id == "@af/bench@1.run_suite@1" {
+            Trust::VerifiedOp
+                .meet(package_ceiling)
+                .meet(effective_pc)
+                .meet(completion_inputs)
         } else {
             op.completion.meet(completion_inputs)
         };
-        self.emit(path, "call", json!({
+        let mut operands = json!({
             "operation": id, "args": args, "timing": timing, "endorse_with": receipt.map(|v| v.expression),
             "pc_entry": effective_pc, "completion": completion, "result_type": result.ty,
-        }), span)?;
+        });
+        if !op.attested_independent_of.is_empty() {
+            operands["attested_independent_of"] = json!(op.attested_independent_of);
+            operands["attestation_backed_by"] = json!("harness_integrity_digest");
+            operands["attested_fields"] = json!(op.verified_fields);
+        }
+        self.emit(path, "call", operands, span)?;
+        scope.depend_on(completion);
+        Ok((result, bound))
+    }
+
+    fn triage_untrusted(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        mut props: Props<'s>,
+        approval: Option<&'s Node<Vec<Argument<'s>>>>,
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        const ID: &str = "@std/agent@1.triage_untrusted@1";
+        let mut timing = self.defaults.get(AGENT).cloned().unwrap_or_default();
+        for key in TIMING {
+            if let Some(value) = props.remove(key) {
+                timing.insert(key, value);
+            }
+        }
+        let endorsement = props.remove("endorse_with");
+        if props.is_empty() {
+            return Err(error(
+                "E0201",
+                span,
+                format!("{ID} requires at least one business argument"),
+            ));
+        }
+        let mut args = BTreeMap::new();
+        for (key, expr) in props {
+            let value = self.expr(scope, expr)?;
+            if !value.ty.bindable() {
+                return Err(error(
+                    "E0506",
+                    expr.span,
+                    "unsupported business argument type",
+                ));
+            }
+            args.insert(key.into(), value);
+        }
+        let (receipt, wait) = match (approval, endorsement) {
+            (Some(approval), None) => {
+                let Some((first, rest)) = approval.kind.split_first() else {
+                    return Err(error("E0406", span, "approval requires an owner group"));
+                };
+                let ArgumentKind::Positional(group) = &first.kind else {
+                    return Err(error(
+                        "E0406",
+                        first.span,
+                        "first approval argument must name the owner group",
+                    ));
+                };
+                let approval_path = format!("{path}/approval");
+                let approval_span = approval.span;
+                let (receipt, wait) = self.decide(
+                    scope,
+                    &approval_path,
+                    DecisionRequest {
+                        props: Props::new(),
+                        approval: Some((group, named(rest)?)),
+                        span: approval_span,
+                    },
+                    Some(&args),
+                )?;
+                self.emit(&format!("{approval_path}/require"), "require", json!({
+                    "condition": {"binary": "receipt_is", "lhs": receipt.expression, "rhs": {"literal": "approve"}},
+                    "failure": {"action": "cancel", "reason": {"literal": "approval declined"}}
+                }), approval_span)?;
+                self.edge(&approval_path, &format!("{approval_path}/require"));
+                self.edge(&format!("{approval_path}/require"), path);
+                scope.choices.insert(approval_path, "approve".into());
+                (receipt, wait)
+            }
+            (None, Some(expr)) => (self.expr(scope, expr)?, Bound::default()),
+            (None, None) => {
+                return Err(error(
+                    "E0401",
+                    span,
+                    format!("{ID} requires an exact decision endorsement"),
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(error(
+                    "E0506",
+                    span,
+                    "call cannot specify both with approval and endorse_with",
+                ));
+            }
+        };
+        self.consume(scope, &receipt, ID, &args, false, span)?;
+        let effective_pc = Trust::HumanSigned;
+        let mut field_values = BTreeMap::new();
+        let mut promoted_fields = BTreeMap::new();
+        for (arg_name, value) in &args {
+            let out_name = if arg_name == "host_owner" && value.ty == Type::scalar("Principal") {
+                "verified_host".to_owned()
+            } else {
+                arg_name.clone()
+            };
+            let promotable = catalog::is_promotable_triage_type(&value.ty);
+            let trust = if promotable {
+                promoted_fields.insert(out_name.clone(), arg_name.clone());
+                Trust::VerifiedOp.meet(effective_pc)
+            } else {
+                Trust::TaskOutput.meet(effective_pc)
+            };
+            if field_values
+                .insert(out_name, Value::new(value.ty.clone(), trust, Json::Null))
+                .is_some()
+            {
+                return Err(error("E0102", span, format!("duplicate {ID} output field")));
+            }
+        }
+        let result = Value::record(field_values).reference(path);
+        let timing = Timing::new(&timing, span, false)?;
+        let bound = timing.bound(span, false)?.add(wait, span)?;
+        let completion = Trust::VerifiedOp;
+        self.emit(
+            path,
+            "call",
+            json!({
+                "operation": ID,
+                "args": args,
+                "timing": timing,
+                "endorse_with": receipt.expression,
+                "pc_entry": effective_pc,
+                "completion": completion,
+                "result_type": result.ty,
+                "promoted_fields": promoted_fields,
+            }),
+            span,
+        )?;
         scope.depend_on(completion);
         Ok((result, bound))
     }

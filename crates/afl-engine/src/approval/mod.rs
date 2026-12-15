@@ -415,6 +415,13 @@ impl PreparedDecision {
         self.verify_inner(choice, receipt, run, admission, true)
     }
 
+    pub(crate) fn check_observed_issuance(&self, observed_utc_ms: i64) -> Result<()> {
+        if observed_utc_ms < self.issued_at_ms.0 {
+            return Err(Error::Expired);
+        }
+        Ok(())
+    }
+
     fn verify_inner(
         &self,
         choice: &str,
@@ -658,18 +665,22 @@ pub fn prepare(
     spec: &DecisionSpec,
     admission: &Admission<'_>,
 ) -> Result<PreparedDecision> {
-    prepare_inner(store, spec, admission, None, true)
+    prepare_inner(store, spec, admission, admission.now_ms, None, true)
 }
 
 pub(crate) fn prepare_relative(
     store: &mut Store,
     mut spec: DecisionSpec,
     admission: &Admission<'_>,
+    issued_at_ms: i64,
     ttl_ms: i64,
     record: bool,
 ) -> Result<PreparedDecision> {
-    spec.expires_at_ms = admission.now_ms.checked_add(ttl_ms).ok_or(Error::Expired)?;
-    prepare_inner(store, &spec, admission, Some(ttl_ms), record)
+    if !(0..=admission.now_ms).contains(&issued_at_ms) {
+        return Err(Error::Expired);
+    }
+    spec.expires_at_ms = issued_at_ms.checked_add(ttl_ms).ok_or(Error::Expired)?;
+    prepare_inner(store, &spec, admission, issued_at_ms, Some(ttl_ms), record)
 }
 
 fn decision_authority(
@@ -715,6 +726,7 @@ fn prepare_inner(
     store: &mut Store,
     spec: &DecisionSpec,
     admission: &Admission<'_>,
+    issued_at_ms: i64,
     ttl_ms: Option<i64>,
     record: bool,
 ) -> Result<PreparedDecision> {
@@ -749,7 +761,7 @@ fn prepare_inner(
         },
         choices: spec.choices.clone(),
         exclude_principals: excludes,
-        issued_at_ms: Int(admission.now_ms),
+        issued_at_ms: Int(issued_at_ms),
     };
     let recover =
         |store: &Store, mut proposed: PreparedDecision| -> Result<Option<PreparedDecision>> {
@@ -776,7 +788,8 @@ fn prepare_inner(
                     current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
                 }
                 if status == DecisionStatus::Pending
-                    && admission.now_ms >= current.preimage.expires_at_ms.0
+                    && (issued_at_ms < current.issued_at_ms.0
+                        || admission.now_ms >= current.preimage.expires_at_ms.0)
                 {
                     return Err(Error::Expired);
                 }
@@ -844,6 +857,7 @@ pub fn apply_structural_decision(
                 effect_id: effect_id.clone(),
             },
             idempotency_key: effect_id,
+            checkpoint: None,
         },
         admission,
         None,
@@ -960,6 +974,25 @@ pub(crate) fn consume_with_budget(
     admission: &Admission<'_>,
     budget: Option<crate::storage::AttemptBudget>,
 ) -> Result<Outcome> {
+    consume_inner(store, request, admission, budget, None)
+}
+
+pub(crate) fn consume_with_checkpoint(
+    store: &mut Store,
+    request: Consumption<'_>,
+    admission: &Admission<'_>,
+    checkpoint: (&FrameKey, &[u8]),
+) -> Result<Outcome> {
+    consume_inner(store, request, admission, None, Some(checkpoint))
+}
+
+fn consume_inner(
+    store: &mut Store,
+    request: Consumption<'_>,
+    admission: &Admission<'_>,
+    budget: Option<crate::storage::AttemptBudget>,
+    checkpoint: Option<(&FrameKey, &[u8])>,
+) -> Result<Outcome> {
     let (prepared, status) = inspect(store, request.key)?;
     let run = requester::read_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
@@ -973,6 +1006,7 @@ pub(crate) fn consume_with_budget(
             frame: request.current.frame.clone(),
             effect: request.effect,
             idempotency_key: request.idempotency_key,
+            checkpoint,
         },
         admission,
         budget,
@@ -981,6 +1015,7 @@ pub(crate) fn consume_with_budget(
 }
 
 struct VerifiedConsumption<'a> {
+    checkpoint: Option<(&'a FrameKey, &'a [u8])>,
     choice: &'a str,
     receipt: &'a SignedDecision,
     frame: FrameKey,
@@ -1033,5 +1068,6 @@ fn record_verified(
         &effect,
         admission.now_ms,
         budget,
+        request.checkpoint,
     )?))
 }

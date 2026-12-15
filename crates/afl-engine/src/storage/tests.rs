@@ -739,17 +739,17 @@ fn receipt_rejects_changed_arguments_and_stale_decisions_without_reserving() {
     let mut changed = request.clone();
     changed.consumer.args_jcs = br#"{"base_sha":"xyz","pr_body":"different text"}"#.to_vec();
     assert!(matches!(
-        store.consume_and_reserve(&original_receipt, &changed, 400, None),
+        store.consume_and_reserve(&original_receipt, &changed, 400, None, None),
         Err(Error::BindingMismatch)
     ));
     let mut rejected = original_receipt.clone();
     rejected.prepared_choice = "reject".into();
     assert!(matches!(
-        store.consume_and_reserve(&rejected, &request, 400, None),
+        store.consume_and_reserve(&rejected, &request, 400, None, None),
         Err(Error::BindingMismatch)
     ));
     assert!(matches!(
-        store.consume_and_reserve(&original_receipt, &request, 500, None),
+        store.consume_and_reserve(&original_receipt, &request, 500, None, None),
         Err(Error::StaleDecision)
     ));
     let other = Store::open(&path).unwrap();
@@ -773,13 +773,13 @@ fn receipt_rejects_changed_arguments_and_stale_decisions_without_reserving() {
         .record_pending_decision(&pending, b"test preimage")
         .unwrap();
     assert!(matches!(
-        store.consume_and_reserve(&original_receipt, &request, 400, None),
+        store.consume_and_reserve(&original_receipt, &request, 400, None, None),
         Err(Error::StaleDecision)
     ));
     assert_eq!(other.effect(&request.key).unwrap(), None);
     assert_eq!(
         store
-            .consume_and_reserve(&receipt(&replacement), &request, 400, None)
+            .consume_and_reserve(&receipt(&replacement), &request, 400, None, None)
             .unwrap(),
         Reservation::Send,
     );
@@ -799,7 +799,7 @@ fn reservation_and_completion_replay_without_second_send() {
         .unwrap();
     assert_eq!(
         store
-            .consume_and_reserve(&signed, &request, 400, None)
+            .consume_and_reserve(&signed, &request, 400, None, None)
             .unwrap(),
         Reservation::Send
     );
@@ -818,7 +818,7 @@ fn reservation_and_completion_replay_without_second_send() {
     );
     assert_eq!(
         store
-            .consume_and_reserve(&signed, &request, 900, None)
+            .consume_and_reserve(&signed, &request, 900, None, None)
             .unwrap(),
         Reservation::Replay(EffectState::Reserved),
     );
@@ -829,12 +829,12 @@ fn reservation_and_completion_replay_without_second_send() {
     let mut divergent = request.clone();
     divergent.idempotency_key = "different".into();
     assert!(matches!(
-        store.consume_and_reserve(&signed, &divergent, 400, None),
+        store.consume_and_reserve(&signed, &divergent, 400, None, None),
         Err(Error::Conflict(_))
     ));
     divergent.key.effect_id = "other-effect".into();
     assert!(matches!(
-        store.consume_and_reserve(&signed, &divergent, 400, None),
+        store.consume_and_reserve(&signed, &divergent, 400, None, None),
         Err(Error::ReceiptUsed)
     ));
     assert_eq!(store.effect(&divergent.key).unwrap(), None);
@@ -848,7 +848,7 @@ fn reservation_and_completion_replay_without_second_send() {
         .unwrap();
     assert_eq!(
         store
-            .consume_and_reserve(&signed, &request, 900, None)
+            .consume_and_reserve(&signed, &request, 900, None, None)
             .unwrap(),
         Reservation::Replay(EffectState::Absent),
     );
@@ -868,7 +868,7 @@ fn reservation_and_completion_replay_without_second_send() {
     let mut store = Store::open(&path).unwrap();
     assert_eq!(
         store
-            .consume_and_reserve(&signed, &request, 900, None)
+            .consume_and_reserve(&signed, &request, 900, None, None)
             .unwrap(),
         Reservation::Replay(result.clone()),
     );
@@ -901,7 +901,7 @@ fn concurrent_identical_and_divergent_consumers_share_one_permission() {
             handle
                 .as_mut()
                 .unwrap()
-                .consume_and_reserve(&signed, request, 400, None)
+                .consume_and_reserve(&signed, request, 400, None, None)
         };
         let results = thread::scope(|scope| {
             let left = scope.spawn(|| run(&first));
@@ -969,7 +969,7 @@ fn receipt_identity_is_single_use_across_decision_instances() {
         .unwrap();
     assert_eq!(
         first
-            .consume_and_reserve(&receipt(&pending), &effect(), 400, None)
+            .consume_and_reserve(&receipt(&pending), &effect(), 400, None, None)
             .unwrap(),
         Reservation::Send,
     );
@@ -985,7 +985,7 @@ fn receipt_identity_is_single_use_across_decision_instances() {
     other_effect.key.effect_id = "effect-2".into();
     other_effect.idempotency_key = "idem-2".into();
     assert!(matches!(
-        second.consume_and_reserve(&reused, &other_effect, 400, None),
+        second.consume_and_reserve(&reused, &other_effect, 400, None, None),
         Err(Error::ReceiptUsed)
     ));
     assert_eq!(first.effect(&other_effect.key).unwrap(), None);
@@ -996,7 +996,7 @@ fn receipt_identity_is_single_use_across_decision_instances() {
     reused.receipt_id = "receipt-2".into();
     assert_eq!(
         second
-            .consume_and_reserve(&reused, &other_effect, 400, None)
+            .consume_and_reserve(&reused, &other_effect, 400, None, None)
             .unwrap(),
         Reservation::Send
     );

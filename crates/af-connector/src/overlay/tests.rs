@@ -631,3 +631,336 @@ fn cancellation_kills_the_running_check_and_removes_its_tree() {
     });
     fixture.clean();
 }
+
+#[test]
+fn benchmark_baseline_materializes_pinned_bytes_after_ref_moves() {
+    let fixture = Fixture::new();
+    let branch = "refs/heads/requested";
+    fixture.git(&["update-ref", branch, &fixture.base], None);
+    let pinned = oid(&fixture.git(&["rev-parse", branch], None)).unwrap();
+    let tree = oid(&fixture.git(&["rev-parse", "HEAD^{tree}"], None)).unwrap();
+    let tree_bytes = fixture.git(&["cat-file", "tree", &tree], None);
+
+    fs::write(fixture.original.join("answer"), b"other commit\n").unwrap();
+    fixture.git(&["commit", "-am", "checked out elsewhere"], None);
+    let current = oid(&fixture.git(&["rev-parse", "HEAD"], None)).unwrap();
+    fixture.git(&["update-ref", branch, &current], None);
+    fs::write(fixture.original.join("answer"), b"dirty change\n").unwrap();
+    fs::write(fixture.original.join("untracked"), b"dirty scratch\n").unwrap();
+
+    let prepare = |expected_tree| {
+        let mut overlay = Overlay::new(
+            OverlayScope {
+                base_tree_ref: digest(&fixture.pack),
+                base_sha: pinned.clone(),
+                changed_paths: BTreeSet::new(),
+            },
+            fixture.git.clone(),
+            fixture.root.path().to_owned(),
+            BTreeMap::new(),
+            [],
+        )
+        .unwrap();
+        overlay.fixture_execute = Some(execute_fixture);
+        BenchmarkBaseline::prepare_overlay(
+            overlay,
+            expected_tree,
+            fixture.pack.clone(),
+            Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(false),
+        )
+    };
+    let baseline = prepare(&tree).unwrap();
+    assert_eq!(
+        fs::read(baseline.worktree().join("answer")).unwrap(),
+        b"before\n"
+    );
+    assert_eq!(
+        fs::read(baseline.worktree().join("other")).unwrap(),
+        b"keep\n"
+    );
+    assert!(!baseline.worktree().join("untracked").exists());
+    assert!(!baseline.worktree().join(".git").exists());
+    assert_eq!(baseline.verify_result(&pinned, &tree_bytes), Ok(()));
+    assert_eq!(
+        baseline.verify_result(&current, &tree_bytes),
+        Err(Error::InvalidResult)
+    );
+    let moved_tree = oid(&fixture.git(&["rev-parse", "HEAD^{tree}"], None)).unwrap();
+    let moved_tree_bytes = fixture.git(&["cat-file", "tree", &moved_tree], None);
+    assert_eq!(
+        baseline.verify_result(&pinned, &moved_tree_bytes),
+        Err(Error::InvalidResult)
+    );
+    assert!(matches!(prepare(&moved_tree), Err(Error::InvalidResult)));
+    let private_worktree = baseline.worktree().to_owned();
+    drop(baseline);
+    assert!(!private_worktree.exists());
+    assert_eq!(
+        fs::read(fixture.original.join("answer")).unwrap(),
+        b"dirty change\n",
+    );
+    assert!(fixture.original.join("untracked").exists());
+}
+
+#[test]
+fn benchmark_snapshot_import_refuses_incomplete_corrupt_and_oversized_packs() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.original.join("nested")).unwrap();
+    fs::write(fixture.original.join("nested/file"), b"origin\n").unwrap();
+    fixture.git(&["add", "nested/file"], None);
+    fixture.git(&["commit", "-qm", "origin"], None);
+    let resolve = |rev| oid(&fixture.git(&["rev-parse", rev], None)).unwrap();
+    let origin = resolve("HEAD");
+    let origin_tree = resolve("HEAD^{tree}");
+    let nested = resolve("HEAD:nested");
+    let blob = resolve("HEAD:nested/file");
+    fixture.git(&["commit", "--allow-empty", "-qm", "omitted parent"], None);
+    let omitted_parent = resolve("HEAD");
+    fs::write(fixture.original.join("answer"), b"trial base\n").unwrap();
+    fixture.git(&["commit", "-qam", "base"], None);
+    let base = resolve("HEAD");
+    let base_tree = resolve("HEAD^{tree}");
+
+    let object_list = |selected: &[&str]| {
+        fixture.git(
+            &[
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                "--no-walk=unsorted",
+                "--stdin",
+            ],
+            Some(format!("{}\n", selected.join("\n")).as_bytes()),
+        )
+    };
+    let pack_objects = |objects: &[u8]| fixture.git(&["pack-objects", "--stdout"], Some(objects));
+    let objects = object_list(&[&origin, &base]);
+    let pack = pack_objects(&objects);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancel = AtomicBool::new(false);
+    let overlay = |pack: &[u8]| {
+        let mut overlay = Overlay::new(
+            OverlayScope {
+                base_tree_ref: digest(pack),
+                base_sha: origin.clone(),
+                changed_paths: BTreeSet::new(),
+            },
+            fixture.git.clone(),
+            fixture.root.path().to_owned(),
+            BTreeMap::new(),
+            [],
+        )
+        .unwrap();
+        overlay.fixture_execute = Some(execute_fixture);
+        overlay
+    };
+    let history_overlay = overlay(&pack);
+    let history_run = Run {
+        overlay: &history_overlay,
+        deadline,
+        cancellation: &cancel,
+    };
+    assert!(matches!(
+        history_run.unpack(pack.clone()),
+        Err(Error::AgentFailed)
+    ));
+
+    let shallow_overlay = overlay(&pack).with_shallow_base();
+    let shallow_run = Run {
+        overlay: &shallow_overlay,
+        deadline,
+        cancellation: &cancel,
+    };
+    let repository = shallow_run
+        .unpack_selected(pack.clone(), Some(&base))
+        .unwrap();
+    assert_eq!(repository.write_tree().unwrap(), origin_tree);
+    repository.git(&["read-tree", &base], None).unwrap();
+    assert_eq!(repository.write_tree().unwrap(), base_tree);
+    for absent in [&fixture.base, &omitted_parent] {
+        assert!(matches!(
+            repository.verify_commit(absent),
+            Err(Error::PermitDenied)
+        ));
+    }
+
+    let baseline_pack = pack_objects(&object_list(&[&origin]));
+    let baseline = BenchmarkBaseline::prepare_overlay(
+        overlay(&baseline_pack),
+        &origin_tree,
+        baseline_pack.clone(),
+        deadline,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(baseline.commit(), origin);
+    assert_eq!(
+        fs::read(baseline.worktree().join("nested/file")).unwrap(),
+        b"origin\n"
+    );
+    eprintln!(
+        "strict test pack sizes: baseline {} bytes, distinct trial {} bytes",
+        baseline_pack.len(),
+        pack.len()
+    );
+
+    let import = |bytes: Vec<u8>, selected: &str| {
+        let overlay = overlay(&bytes).with_shallow_base();
+        let run = Run {
+            overlay: &overlay,
+            deadline,
+            cancellation: &cancel,
+        };
+        run.unpack_selected(bytes, Some(selected)).map(|_| ())
+    };
+    for missing in [&origin, &base, &origin_tree, &base_tree, &nested, &blob] {
+        let incomplete: Vec<u8> = objects
+            .split_inclusive(|byte| *byte == b'\n')
+            .filter(|line| line.strip_suffix(b"\n") != Some(missing.as_bytes()))
+            .flatten()
+            .copied()
+            .collect();
+        assert_ne!(incomplete.len(), objects.len());
+        let error = import(pack_objects(&incomplete), &base).unwrap_err();
+        assert!(
+            matches!(error, Error::AgentFailed | Error::PermitDenied),
+            "{missing}: {error:?}"
+        );
+    }
+    assert_eq!(
+        import(pack.clone(), &omitted_parent),
+        Err(Error::AgentFailed)
+    );
+    let mut corrupt = pack;
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert_eq!(import(corrupt.clone(), &base), Err(Error::AgentFailed));
+    assert!(matches!(
+        shallow_run.unpack_selected(corrupt, Some(&base)),
+        Err(Error::MountUnavailable)
+    ));
+    assert_eq!(
+        import(vec![0; MAX_PACK + 1], &base),
+        Err(Error::MountUnavailable)
+    );
+}
+
+#[test]
+fn benchmark_trial_verifies_cumulative_diff_against_the_materialized_tree() {
+    let fixture = Fixture::new();
+    let cancellation = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let make_overlay = |changed_paths| {
+        let mut overlay = Overlay::new(
+            OverlayScope {
+                base_tree_ref: digest(&fixture.pack),
+                base_sha: fixture.base.clone(),
+                changed_paths,
+            },
+            fixture.git.clone(),
+            fixture.root.path().to_owned(),
+            BTreeMap::new(),
+            [],
+        )
+        .unwrap();
+        overlay.fixture_execute = Some(execute_fixture);
+        overlay
+    };
+    let prepare = |base, prior_diff, patch| {
+        BenchmarkTree::prepare_overlay(
+            make_overlay(BTreeSet::new()),
+            BenchmarkInput {
+                base,
+                pack: fixture.pack.clone(),
+                prior_diff,
+                patch,
+            },
+            deadline,
+            &cancellation,
+        )
+    };
+    let earlier = b"--- /dev/null\n+++ build.rs\n@@ -0,0 +1 @@\n+// earlier trial\n";
+    let patch = b"--- answer\n+++ answer\n@@ -1 +1 @@\n-before\n+after\n";
+    let cumulative = [earlier.as_slice(), patch.as_slice()].concat();
+    let first = |patch| prepare(&fixture.base, None, patch);
+    let earlier_commit = first(earlier).unwrap().commit().to_owned();
+    let stacked = || prepare(&earlier_commit, Some(earlier), patch).unwrap();
+    let verify = |candidate: BenchmarkTree, diff: &[u8]| {
+        let commit = candidate.commit().to_owned();
+        candidate.verify_result(&commit, diff, deadline, &cancellation)
+    };
+    let candidate = stacked();
+    assert_eq!(
+        fs::read(candidate.worktree().join("build.rs")).unwrap(),
+        b"// earlier trial\n"
+    );
+    assert_eq!(
+        fs::read(candidate.worktree().join("answer")).unwrap(),
+        b"after\n"
+    );
+    assert!(!candidate.worktree().join(".git").exists());
+    let commit = candidate.commit().to_owned();
+    assert_ne!(commit, fixture.base);
+    let (tree, canonical) = verify(candidate, &cumulative).unwrap();
+    assert_eq!(tree.changed_paths, ["answer", "build.rs"]);
+    let (_, repeated) = stacked()
+        .verify_result(&commit, &cumulative, deadline, &cancellation)
+        .unwrap();
+    assert_eq!(digest(&canonical), digest(&repeated));
+    assert_eq!(tree.commit_sha, commit);
+    assert_eq!(tree.diff_ref, digest(&canonical));
+    // The separately sealed snapshot uses the same deterministic commit and diff.
+    let overlay = make_overlay(tree.changed_paths.iter().cloned().collect());
+    let (sealed, sealed_diff) = overlay
+        .snapshot(
+            fixture.pack.clone(),
+            None,
+            Some(&canonical),
+            deadline,
+            &cancellation,
+        )
+        .unwrap();
+    assert!(sealed == tree);
+    assert_eq!(sealed_diff, canonical);
+    assert!(matches!(
+        verify(stacked(), patch),
+        Err(Error::InvalidResult)
+    ));
+    assert!(matches!(
+        stacked().verify_result(&fixture.base, &cumulative, deadline, &cancellation),
+        Err(Error::InvalidResult)
+    ));
+    assert!(matches!(
+        prepare(&earlier_commit, Some(b""), patch),
+        Err(Error::InvalidResult)
+    ));
+    let unchanged = first(b"").unwrap();
+    assert_eq!(unchanged.commit(), fixture.base);
+    let (tree, diff) = verify(unchanged, b"").unwrap();
+    assert!(tree.changed_paths.is_empty() && diff.is_empty());
+
+    let hunk = b"--- other\n+++ other\n@@ -1 +1,2 @@\n keep\n+++ build.rs\n";
+    let candidate = first(hunk).unwrap();
+    assert_eq!(
+        fs::read(candidate.worktree().join("other")).unwrap(),
+        b"keep\n++ build.rs\n"
+    );
+    let (tree, _) = verify(candidate, hunk).unwrap();
+    assert_eq!(tree.changed_paths, ["other"]);
+
+    let rename = b"diff --git a/other b/build.rs\nsimilarity index 100%\nrename from other\nrename to build.rs\n";
+    let (tree, _) = verify(first(rename).unwrap(), rename).unwrap();
+    assert_eq!(tree.changed_paths, ["build.rs", "other"]);
+
+    for invalid in [
+        b"--- ../other\n+++ ../other\n@@ -1 +1 @@\n-keep\n+new\n".as_slice(),
+        b"--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n-old\n+new\n".as_slice(),
+        b"not a valid unified diff at all\n".as_slice(),
+    ] {
+        assert!(first(invalid).is_err());
+    }
+    let protected = b"diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/ci.yml\n@@ -0,0 +1 @@\n+name: ci\n";
+    let (tree, _) = verify(first(protected).unwrap(), protected).unwrap();
+    assert_eq!(tree.changed_paths, [".github/workflows/ci.yml"]);
+    fixture.clean();
+}
