@@ -10,8 +10,8 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint, completed_call_value,
-    read_call_checkpoint,
+    SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
+    check_structural_checkpoint, completed_call_value, read_call_checkpoint,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -270,6 +270,7 @@ pub(super) fn verify(
     let mut dispatch_frames = BTreeSet::new();
     let mut merge_claim_frames = BTreeSet::new();
     let mut expected_checkpoints = BTreeMap::new();
+    let mut ordinary_checkpoints = BTreeMap::new();
     let mut review_results = BTreeMap::new();
     let mut seen_completed = BTreeSet::new();
     let in_prefix = |op: &Opcode, trigger: Option<&Opcode>| {
@@ -345,7 +346,7 @@ pub(super) fn verify(
                     if run != *source.binding.run || run.workflow != input.old_ir.workflow_id {
                         return Err(invalid_frame(frame, "source workflow binding"));
                     }
-                    if trigger.is_some() || verification {
+                    if trigger.is_some() || verification || in_prefix(opcode, trigger) {
                         source
                             .check_consumer(store, input.old_ir, &effects, &eff.request)
                             .map_err(|error| invalid_frame(frame, error))?;
@@ -362,11 +363,43 @@ pub(super) fn verify(
                         review_results
                             .insert(frame.clone(), (value.clone(), in_prefix(opcode, trigger)));
                     }
-                    if trigger.is_some() || verification {
-                        let checkpoint = call_checkpoint(opcode, value)
-                            .map_err(|error| invalid_frame(frame, error))?;
-                        expected_checkpoints.insert(frame.clone(), checkpoint);
-                    }
+                    let checkpoint = call_checkpoint(opcode, value)
+                        .map_err(|error| invalid_frame(frame, error))?;
+                    let checkpoints = if trigger.is_some() || verification {
+                        &mut expected_checkpoints
+                    } else {
+                        &mut ordinary_checkpoints
+                    };
+                    checkpoints.insert(frame.clone(), checkpoint);
+                } else if opcode.op == "grant"
+                    && eff.request.consumer.op_id == afl_ir::ISSUE_GRANT_OP
+                    && eff.request.key.authority_instance_id == "afl-core"
+                {
+                    // Grant issuance records its own checkpoint and effect atomically.
+                    continue;
+                } else if in_prefix(opcode, trigger) {
+                    let source = input.source_execution.ok_or_else(|| {
+                        invalid_frame(
+                            frame,
+                            "missing attested source execution for completed call",
+                        )
+                    })?;
+                    source
+                        .check_consumer(store, input.old_ir, &effects, &eff.request)
+                        .map_err(|error| invalid_frame(frame, error))?;
+                    let value = completed_call_value(
+                        opcode,
+                        source.binding.run,
+                        source.binding.execution,
+                        &eff.request,
+                        result,
+                    )
+                    .map_err(|error| invalid_frame(frame, error))?;
+                    ordinary_checkpoints.insert(
+                        frame.clone(),
+                        call_checkpoint(opcode, value)
+                            .map_err(|error| invalid_frame(frame, error))?,
+                    );
                 }
             }
             EffectState::Reserved => unreconciled.push(UnreconciledEffect {
@@ -412,13 +445,16 @@ pub(super) fn verify(
             && let Some(operation) = opcode.operands["operation"].as_str()
         {
             let verification = operation == VERIFY_GOAL;
-            if (verification || trigger.is_some() && !operation.starts_with("@std/memory@1."))
+            let completed = completed_frames.binary_search(frame).is_ok();
+            if (completed
+                || verification
+                || trigger.is_some() && !operation.starts_with("@std/memory@1."))
                 && !seen_completed.contains(frame)
             {
                 let parent = lineage.first().ok_or_else(|| {
                     invalid_frame(frame, "checkpoint has no completed source effect")
                 })?;
-                if completed_frames.binary_search(frame).is_err()
+                if !completed
                     || store.checkpoint(&parent.parent_run_id, frame)?.as_ref() != Some(bytes)
                 {
                     return Err(invalid_frame(
@@ -426,6 +462,9 @@ pub(super) fn verify(
                         "checkpoint differs from its inherited source",
                     ));
                 }
+                let value =
+                    read_call_checkpoint(bytes).map_err(|error| invalid_frame(frame, error))?;
+                call_checkpoint(opcode, value).map_err(|error| invalid_frame(frame, error))?;
             }
             if verification
                 && let std::collections::btree_map::Entry::Vacant(entry) =
@@ -483,8 +522,11 @@ pub(super) fn verify(
         {
             continue;
         }
-        if let Some(expected) = expected_checkpoints.remove(&frame) {
-            check_call_checkpoint(&bytes, &expected)
+        let expected = ordinary_checkpoints
+            .remove(&frame)
+            .or_else(|| expected_checkpoints.remove(&frame));
+        if let Some(expected) = &expected {
+            check_call_checkpoint(&bytes, expected)
                 .map_err(|error| invalid_frame(&frame, error))?;
         }
         if let Some(copy) = review_frames.get(&frame) {
@@ -508,6 +550,10 @@ pub(super) fn verify(
             )));
         };
         if in_prefix(opcode, trigger) {
+            if expected.is_none() {
+                check_structural_checkpoint(&bytes)
+                    .map_err(|error| invalid_frame(&frame, error))?;
+            }
             prefix_checkpoints.insert(frame, bytes);
         }
     }
@@ -714,9 +760,9 @@ pub(crate) fn resolve_frame<'a>(
         }
         return Some((&ir.opcodes[lookup(path)?], None));
     };
-    let trigger_index = lookup(hook_frame_path(ir, trigger)?)?;
+    let trigger_index = lookup(epoch_frame_path(ir, trigger)?)?;
     let decision = &ir.opcodes[trigger_index];
-    let body_path = hook_frame_path(ir, body)?;
+    let body_path = epoch_frame_path(ir, body)?;
     let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
     if decision.op != "decide" {
         return None;
@@ -757,9 +803,9 @@ pub(crate) fn resolve_frame<'a>(
     Some((opcode, Some(decision)))
 }
 
-// Hook frames use the reducer's actual epoch spelling. An epoch belongs
+// Runtime frames use the reducer's actual epoch spelling. An epoch belongs
 // to an enclosing loop, never to an arbitrary segment or a leaf decision.
-fn hook_frame_path(ir: &Ir, raw: &str) -> Option<String> {
+fn epoch_frame_path(ir: &Ir, raw: &str) -> Option<String> {
     let mut path = String::new();
     let mut segments = raw.split('/').peekable();
     while let Some(segment) = segments.next() {

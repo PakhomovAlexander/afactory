@@ -962,7 +962,7 @@ workflow loop_cleanup {
         .unwrap();
     let checkpoint: Value = serde_json::from_slice(&parent).unwrap();
     let schema: Value = serde_json::from_str(include_str!(
-        "../../../schemas/afl-structural-checkpoint-v4.json"
+        "../../../schemas/afl-structural-checkpoint-v5.json"
     ))
     .unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
@@ -1213,12 +1213,16 @@ fn nested_drain_hooks_replay_each_epoch_after_suspend_wait() {
     assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 4);
 
     let schema: Value = serde_json::from_str(include_str!(
-        "../../../schemas/afl-structural-checkpoint-v4.json"
+        "../../../schemas/afl-structural-checkpoint-v5.json"
     ))
     .unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
     assert!(validator.is_valid(&checkpoint), "{checkpoint}");
     assert_eq!(checkpoint["drain_hooks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        checkpoint["drain_hooks"][0]["captured"].get("decision_hook"),
+        Some(&Value::Null)
+    );
 
     let mut with_roots = checkpoint.clone();
     with_roots["drain_hooks"][0]["captured"]["bench_roots"] = json!({ "step": "fk1:suite" });
@@ -1264,30 +1268,35 @@ fn nested_drain_hooks_replay_each_epoch_after_suspend_wait() {
     unknown["drain_hooks"][0]["captured"]["unknown"] = json!({});
     assert!(!validator.is_valid(&unknown), "accepted an unknown key");
 
-    let mut malformed = checkpoint;
-    malformed["drain_hooks"][0]["captured"]
-        .as_object_mut()
-        .unwrap()
-        .remove("hook_trigger");
-    assert!(!validator.is_valid(&malformed));
-    let other_run = admit_run(
-        &mut store,
-        &host.trust,
-        "malformed-drain-run",
-        "suspend_wf",
-        &program.ir().ir_digest,
-    );
-    store
-        .record_checkpoint(
-            &other_run.run_id,
-            &FrameKey::new("fk1:each").unwrap(),
-            &serde_json::to_vec(&malformed).unwrap(),
-        )
-        .unwrap();
-    assert!(matches!(
-        resume_suspend_workflow(&program, &mut store, &other_run, &host, &inputs),
-        Err(ReduceError::Json(_))
-    ));
+    for (field, run_id) in [
+        ("hook_trigger", "missing-trigger"),
+        ("decision_hook", "missing-decision"),
+    ] {
+        let mut malformed = checkpoint.clone();
+        malformed["drain_hooks"][0]["captured"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(!validator.is_valid(&malformed));
+        let other_run = admit_run(
+            &mut store,
+            &host.trust,
+            run_id,
+            "suspend_wf",
+            &program.ir().ir_digest,
+        );
+        store
+            .record_checkpoint(
+                &other_run.run_id,
+                &FrameKey::new("fk1:each").unwrap(),
+                &serde_json::to_vec(&malformed).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            resume_suspend_workflow(&program, &mut store, &other_run, &host, &inputs),
+            Err(ReduceError::Json(_))
+        ));
+    }
     assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 4);
 }
 

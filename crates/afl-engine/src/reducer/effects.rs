@@ -415,14 +415,7 @@ pub(crate) fn completed_call_value(
         policy.operations.get(operation)
     }
     .ok_or_else(|| Error::AdapterUnavailable(operation.into()))?;
-    let id = operation_effect_id(&run.pin_digest, &run.run_id, &effect.frame, operation)?;
-    if opcode.op != "call"
-        || opcode.operands["operation"] != operation
-        || effect.run_id != run.run_id
-        || effect.key.authority_instance_id != pin.authority_instance_id
-        || effect.key.effect_id != id
-        || effect.idempotency_key != id
-        || bound["consumer_frame"] != effect.frame.as_str()
+    if effect.key.authority_instance_id != pin.authority_instance_id
         || bound["repository"] != run.repository
         || bound["workflow"] != run.workflow
         || !bound["business_args"].is_object()
@@ -430,6 +423,32 @@ pub(crate) fn completed_call_value(
     {
         return Err(Error::Invalid("completed effect binding"));
     }
+    check_completed_call_identity(opcode, &run.pin_digest, &run.run_id, effect)?;
+    decode_completed_call_result(bytes)
+}
+
+fn check_completed_call_identity(
+    opcode: &afl_ir::Opcode,
+    pin_digest: &str,
+    run_id: &str,
+    effect: &EffectRequest,
+) -> Result<()> {
+    let operation = &effect.consumer.op_id;
+    let id = operation_effect_id(pin_digest, run_id, &effect.frame, operation)?;
+    if opcode.op != "call"
+        || opcode.operands["operation"] != *operation
+        || effect.run_id != run_id
+        || effect.key.effect_id != id
+        || effect.idempotency_key != id
+        || serde_json::from_slice::<Value>(&effect.consumer.args_jcs)?["consumer_frame"]
+            != effect.frame.as_str()
+    {
+        return Err(Error::Invalid("completed effect binding"));
+    }
+    Ok(())
+}
+
+fn decode_completed_call_result(bytes: &[u8]) -> Result<Value> {
     let value: Value = serde_json::from_slice(bytes)?;
     if canonical(&value)? != bytes {
         return Err(Error::Invalid("completed effect result encoding"));
@@ -438,18 +457,18 @@ pub(crate) fn completed_call_value(
 }
 
 pub(crate) fn check_call_checkpoint(bytes: &[u8], expected: &[u8]) -> Result<()> {
-    let checkpoint: Checkpoint = serde_json::from_slice(bytes)?;
-    let expected: Checkpoint = serde_json::from_slice(expected)?;
-    if canonical(&checkpoint)? != canonical(&expected)? {
+    let checkpoint = Checkpoint::decode(bytes)?;
+    let expected = Checkpoint::decode(expected)?;
+    // Compare parsed values without normalizing a float into an AFL Int.
+    if serde_json::to_value(checkpoint)? != serde_json::to_value(expected)? {
         return Err(Error::Invalid("checkpoint differs from completed effect"));
     }
     Ok(())
 }
 
 pub(crate) fn read_call_checkpoint(bytes: &[u8]) -> Result<Value> {
-    let checkpoint: Checkpoint = serde_json::from_slice(bytes)?;
-    if checkpoint.schema == CHECKPOINT_SCHEMA
-        && checkpoint.deferred_writes.is_none()
+    let checkpoint = Checkpoint::decode(bytes)?;
+    if checkpoint.deferred_writes.is_none()
         && checkpoint.drain_hooks.is_empty()
         && checkpoint.obligations.is_empty()
         && let Control::Bind(value) = checkpoint.control
@@ -1909,11 +1928,13 @@ mod tests {
         let checkpoint = call_checkpoint(&opcode, result).unwrap();
         check_call_checkpoint(&checkpoint, &checkpoint).unwrap();
         assert!(check_call_checkpoint(b"true", &checkpoint).is_err());
-        let left = br#"{"schema":"afl/structural-checkpoint@4","control":{"transition":"bind","value":{"z":0,"a":true}}}"#;
-        let right = br#"{"schema":"afl/structural-checkpoint@4","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
+        let left = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"z":0,"a":true}}}"#;
+        let right = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
         check_call_checkpoint(left, right).unwrap();
-        let obsolete = br#"{"schema":"afl/structural-checkpoint@2","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
+        let obsolete = br#"{"schema":"afl/structural-checkpoint@4","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
         assert!(check_call_checkpoint(obsolete, right).is_err());
+        let float = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"a":true,"z":0.0}}}"#;
+        assert!(check_call_checkpoint(float, right).is_err());
         let different = call_checkpoint(&opcode, json!(false)).unwrap();
         assert!(check_call_checkpoint(&different, &checkpoint).is_err());
 

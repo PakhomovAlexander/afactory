@@ -449,6 +449,14 @@ outcome settles the existing effect and permits checkpoint reconstruction.
 An unknown outcome keeps the source fenced for another lookup. Recovery sends
 no mutation and creates no reservation.
 
+Cutover replays each completed ordinary call's arguments against the
+authenticated source execution and checks its authority and effect identity.
+If the source lacks that execution binding, cutover refuses the completed
+call. Its prefix checkpoint must match the typed transition derived from the
+durable result before the target run is published. When recovery has written a
+missing checkpoint, cutover applies the same check to that record. Every
+copied structural checkpoint must decode as `afl/structural-checkpoint@5`.
+
 For a completed decision hook, restart verifies the registered body and its
 triggering decision in the committed prefix. It checks the original execution
 authority, repository, operation and consumer frame. Restart replays the pinned

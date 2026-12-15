@@ -6,8 +6,7 @@ use std::cell::RefCell;
 use afl_ir::{Ir, OwnerGroups};
 
 use super::{
-    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Program, Reducer, Result, State, Step,
-    execution::AdmittedExecution,
+    Checkpoint, Control, Error, Program, Reducer, Result, State, Step, execution::AdmittedExecution,
 };
 use crate::{
     approval, publication,
@@ -162,10 +161,7 @@ impl Reducer<'_> {
             .store
             .checkpoint(&replay.source.binding.run.run_id, frame)?
         {
-            let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
-            if checkpoint.schema != CHECKPOINT_SCHEMA {
-                return Err(Error::Invalid("checkpoint schema"));
-            }
+            let checkpoint = Checkpoint::decode(&bytes)?;
             return Ok(Some(checkpoint.control));
         }
 

@@ -1997,7 +1997,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
         let key = prepared.key().unwrap();
         let run = key.run_id;
         let decision = |choice: &str, nonce: &str| {
-            serde_json::to_vec(&json!({"schema":"afl/structural-checkpoint@4",
+            serde_json::to_vec(&json!({"schema":"afl/structural-checkpoint@5",
                 "control":{"transition":"bind","value":{"choice":choice,"$nonce":nonce}}}))
             .unwrap()
         };
@@ -2023,7 +2023,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
         .unwrap();
         let proof = store.checkpoint(&run, &dispatch).unwrap().unwrap();
         let checkpoint = json!({
-            "schema":"afl/structural-checkpoint@4",
+            "schema":"afl/structural-checkpoint@5",
             "control":{"transition":"bind","value":(Receipt::Open { number: 42 }).call_result(REPO)}
         });
         if matches!(
@@ -2035,7 +2035,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
                     &run,
                     &frame,
                     &format!(
-                        r#"{{"schema":"afl/structural-checkpoint@4","control":{}}}"#,
+                        r#"{{"schema":"afl/structural-checkpoint@5","control":{}}}"#,
                         checkpoint["control"]
                     )
                     .into_bytes(),

@@ -5,20 +5,32 @@
 //! - Paid-Key Copy-on-Write (COW) index (read-only inheritance, overlay writes, double-spend prevention)
 
 use afl_engine::{
+    approval::{self, Admission, KeyQuorum, RunContext, TrustAnchor, VerifiedTrust},
     migration::{
         CutoverRequest, MigrationError, PaidKeyCowIndex, RecoveryAction, TargetRunAdmission,
         VerificationInput, abort_cutover, begin_cutover, commit_cutover, enter_reconciling,
         execute_cutover, infer_restart_step, reconcile_effect, recover_migration, verify_migration,
     },
+    reducer::{
+        SourceExecution,
+        execution::{AdmittedExecution, DispatchKind, ExecutionPolicy, OperationPin},
+    },
     storage::{
-        ConsumerBinding, CutoverState, EffectKey, EffectRequest, EffectState, Error as StoreError,
-        FrameKey, PaidKeyOverlayRecord, PaidKeyWrite, Reservation, RunFenceStatus, RunHeader,
-        Store,
+        Allowance, ClockEvidence, ConsumerBinding, CutoverState, EffectKey, EffectRequest,
+        EffectState, Error as StoreError, FrameKey, PaidKeyOverlayRecord, PaidKeyWrite,
+        Reservation, RunFenceStatus, RunHeader, Store,
     },
 };
 use afl_ir::Ir;
-use serde_json::json;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+const FETCH: &str = "@std/exec@1.run@1";
+const REPO: &str = "local/example";
+const ACTOR: &str = "principal:owner@example.test";
 
 fn make_store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -46,8 +58,13 @@ fn sample_ir(workflow_id: &str, step1_arg: &str, step2_arg: &str) -> Ir {
                 "path": "fetch",
                 "op": "call",
                 "operands": {
-                    "operation": "@std/exec@1.run@1",
-                    "args": { "cmd": step1_arg }
+                    "operation": FETCH,
+                    "args": { "cmd": {
+                        "expression": { "literal": step1_arg },
+                        "type": { "kind": "scalar", "value": "Text" }
+                    }},
+                    "timing": { "timeout_ms": 100 },
+                    "result_type": { "kind": "scalar", "value": "Text" }
                 }
             },
             {
@@ -89,6 +106,165 @@ fn header(ir: &Ir) -> RunHeader {
     }
 }
 
+struct AdmittedFixture {
+    trust: VerifiedTrust,
+    revoked: BTreeSet<String>,
+    inputs: Value,
+    empty: Value,
+    execution: ExecutionPolicy,
+}
+
+impl AdmittedFixture {
+    fn new(workflow: &str) -> Self {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let pubkey = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(key.verifying_key().as_bytes())
+        );
+        let quorum = || KeyQuorum {
+            threshold: 1,
+            keys: [("fixture".into(), pubkey.clone())].into(),
+        };
+        let anchor = TrustAnchor {
+            minimum_serial: 1,
+            roots: quorum(),
+            policy_admins: quorum(),
+        };
+        let body = format!(
+            r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2027-06-01T00:00:00Z"
+[principals."{ACTOR}"]
+pubkey = "{pubkey}"
+[owners]
+owners = ["{ACTOR}"]
+[workflows.{workflow}]
+repositories = ["{REPO}"]
+allowed_ops = ["{FETCH}"]
+allow_self_approval = false
+quorum_group = "owners"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+[packages."@std/exec@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+"#
+        );
+        let signature = URL_SAFE_NO_PAD.encode(
+            key.sign(&VerifiedTrust::signing_bytes(&body).unwrap())
+                .to_bytes(),
+        );
+        let document = format!(
+            r#"{body}
+[[root_signatures]]
+signer = "fixture"
+signature = "ed25519:{signature}"
+[[policy_admin_signatures]]
+signer = "fixture"
+signature = "ed25519:{signature}"
+"#
+        );
+        let ceiling = Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        };
+        Self {
+            trust: VerifiedTrust::verify(&document, &anchor, 0).unwrap(),
+            revoked: BTreeSet::new(),
+            inputs: json!({"repo": REPO}),
+            empty: json!({}),
+            execution: ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "fixture".into(),
+                    boot_ms: 0,
+                    utc_upper_ms: 0,
+                    utc_lower_ms: 0,
+                },
+                max_slew_ppm: 0,
+                run_ceiling: ceiling,
+                operations: [(
+                    FETCH.into(),
+                    OperationPin {
+                        adapter_digest: digest(b"fixture adapter"),
+                        authority_instance_id: "auth-1".into(),
+                        kind: DispatchKind::Local,
+                        ceiling,
+                    },
+                )]
+                .into(),
+                providers: Default::default(),
+            },
+        }
+    }
+
+    fn pin(&self, ir: &Ir) -> RunHeader {
+        let bytes = serde_json::to_vec(&json!({
+            "schema": "afl/pin@1", "source": "workflow.afl", "env": "env.toml",
+            "trust": "trust.toml", "policy": null, "source_digest": digest(b"source"),
+            "ir_digest": ir.ir_digest, "closure_digest": digest(b"closure"),
+            "environment_digest": digest(b"env"), "trust_digest": self.trust.digest(),
+            "trust_document_digest": digest(b"trust"), "policy_digest": null
+        }))
+        .unwrap();
+        RunHeader {
+            pin_digest: digest(&bytes),
+            bytes,
+        }
+    }
+
+    fn run(&self, ir: &Ir, pin: &RunHeader, id: &str) -> RunContext {
+        RunContext {
+            pin_digest: pin.pin_digest.clone(),
+            trust_digest: self.trust.digest().into(),
+            trust_serial: self.trust.serial(),
+            run_id: id.into(),
+            workflow: ir.workflow_id.clone(),
+            repository: REPO.into(),
+            inputs_digest: digest(
+                &af_contracts::canonical_json::canonicalize(&self.inputs).unwrap(),
+            ),
+            on_behalf_of: ACTOR.into(),
+            started_by: ACTOR.into(),
+        }
+    }
+
+    fn admit(&self, store: &mut Store, run: &RunContext) {
+        approval::admit_local_actor(store, run.clone(), &self.trust, &self.revoked, 0).unwrap();
+    }
+
+    fn source<'a>(&'a self, run: &'a RunContext) -> SourceExecution<'a> {
+        SourceExecution {
+            binding: AdmittedExecution {
+                run,
+                inputs: &self.inputs,
+                policy: &self.empty,
+                env: &self.empty,
+                execution: &self.execution,
+            },
+            owners: self.trust.owners(),
+            inputs_bytes: None,
+        }
+    }
+
+    fn target(&self, run: &RunContext) -> TargetRunAdmission<'_> {
+        let (header, nonce, proof) =
+            approval::prepare_migrated_local_actor(run.clone(), &self.trust, &self.revoked, 0)
+                .unwrap();
+        TargetRunAdmission {
+            run_id: run.run_id.clone(),
+            header,
+            challenge: Some((nonce, proof)),
+            authority: Some(Admission {
+                trust: &self.trust,
+                revoked: &self.revoked,
+                now_ms: 0,
+            }),
+        }
+    }
+}
+
 fn effect_req(run_id: &str, frame: &str, effect_id: &str, idem: &str) -> EffectRequest {
     EffectRequest {
         key: EffectKey {
@@ -105,30 +281,59 @@ fn effect_req(run_id: &str, frame: &str, effect_id: &str, idem: &str) -> EffectR
     }
 }
 
+fn fetch_effect(run_id: &str, header: &RunHeader, ir: &Ir, cmd: &str) -> EffectRequest {
+    let frame = "fk1:fetch";
+    let id = digest(
+        &af_contracts::canonical_json::canonicalize(&json!([
+            "afl/effect@1",
+            header.pin_digest,
+            run_id,
+            frame,
+            "@std/exec@1.run@1"
+        ]))
+        .unwrap(),
+    );
+    let mut effect = effect_req(run_id, frame, &id, &id);
+    effect.consumer.args_jcs = af_contracts::canonical_json::canonicalize(&json!({
+        "business_args": {"cmd": cmd}, "consumer_frame": frame, "git": null,
+        "repository": REPO, "workflow": ir.workflow_id
+    }))
+    .unwrap();
+    effect
+}
+
+fn fetch_checkpoint(value: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema": "afl/structural-checkpoint@5",
+        "control": {"transition": "bind", "value": value}
+    }))
+    .unwrap()
+}
+
 #[test]
 fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently() {
     let (_dir, mut store) = make_store();
     let old_ir = sample_ir("release_train", "build-v1", "notify-v1");
     let new_ir = sample_ir("release_train", "build-v1", "notify-v2");
-    let old_header = header(&old_ir);
+    let fixture = AdmittedFixture::new(&old_ir.workflow_id);
+    let old_header = fixture.pin(&old_ir);
     let old_pin = old_header.pin_digest.as_str();
-    let new_header = header(&new_ir);
+    let new_header = fixture.pin(&new_ir);
     let new_pin = new_header.pin_digest.as_str();
 
-    store
-        .record_run("run-src", &old_header.clone())
-        .expect("record source run");
+    let source = fixture.run(&old_ir, &old_header, "run-src");
+    fixture.admit(&mut store, &source);
     let fk_fetch = FrameKey::new("fk1:fetch").unwrap();
     let fk_publish = FrameKey::new("fk1:publish").unwrap();
     store
-        .record_checkpoint("run-src", &fk_fetch, b"{\"ok\":true}")
+        .record_checkpoint("run-src", &fk_fetch, &fetch_checkpoint("artifact-1"))
         .unwrap();
     store
         .record_checkpoint("run-src", &fk_publish, b"{\"stale\":true}")
         .unwrap();
 
     // Complete an effect in the committed prefix.
-    let eff = effect_req("run-src", "fk1:fetch", "eff-1", "idem-fetch-1");
+    let eff = fetch_effect("run-src", &old_header, &old_ir, "build-v1");
     assert_eq!(store.reserve_effect(&eff).unwrap(), Reservation::Send);
     store
         .record_reconciliation(&eff, &EffectState::Completed(b"\"artifact-1\"".to_vec()))
@@ -151,22 +356,19 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
         new_pin_digest: new_pin,
         old_ir: &old_ir,
         old_pin_bytes: &old_header.bytes,
-        source_execution: None,
+        source_execution: Some(fixture.source(&source)),
         new_ir: &new_ir,
         new_pin_bytes: &new_header.bytes,
         from_step: "publish",
         active_fence: None,
     };
-    let mut empty = new_header.clone();
-    empty.bytes.clear();
+    let invalid_target = || {
+        let mut admission = fixture.target(&fixture.run(&new_ir, &new_header, &req.target_run_id));
+        admission.header.bytes.clear();
+        admission
+    };
     assert!(matches!(
-        execute_cutover(
-            &mut store,
-            &req,
-            &v_input,
-            TargetRunAdmission::structural(&req.target_run_id, empty.clone()),
-            999
-        ),
+        execute_cutover(&mut store, &req, &v_input, invalid_target(), 999),
         Err(MigrationError::InvalidTargetAdmission(_))
     ));
     assert!(store.migration(&req.migration_id).unwrap().is_none());
@@ -200,7 +402,7 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
                 &mut store,
                 &req,
                 &wrong,
-                TargetRunAdmission::structural(&req.target_run_id, new_header.clone()),
+                fixture.target(&fixture.run(&new_ir, &new_header, &req.target_run_id)),
                 999
             ),
             Err(MigrationError::PinIncompatible(_))
@@ -216,7 +418,7 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
         &mut store,
         &req,
         &v_input,
-        &TargetRunAdmission::structural(&req.target_run_id, new_header.clone()),
+        &fixture.target(&fixture.run(&new_ir, &new_header, &req.target_run_id)),
         1_000,
     )
     .unwrap();
@@ -251,7 +453,7 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
             "worker-a",
             reconciling.fence_epoch,
             &v_input,
-            TargetRunAdmission::structural(&req.target_run_id, empty),
+            invalid_target(),
             1_020
         ),
         Err(MigrationError::InvalidTargetAdmission(_))
@@ -273,7 +475,7 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
         "worker-a",
         reconciling.fence_epoch,
         &v_input,
-        TargetRunAdmission::structural("run-dst", new_header.clone()),
+        fixture.target(&fixture.run(&new_ir, &new_header, "run-dst")),
         1_020,
     )
     .unwrap();
@@ -285,7 +487,7 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
     // Target run has ONLY the prefix checkpoint (`fk1:fetch`), NOT `fk1:publish`.
     assert_eq!(
         store.checkpoint("run-dst", &fk_fetch).unwrap(),
-        Some(b"{\"ok\":true}".to_vec())
+        Some(fetch_checkpoint("artifact-1"))
     );
     assert_eq!(store.checkpoint("run-dst", &fk_publish).unwrap(), None);
 
@@ -307,14 +509,14 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
 fn abort_unfences_source_run_and_allows_subsequent_retry_with_bumped_epoch() {
     let (_dir, mut store) = make_store();
     let ir = sample_ir("wf", "a", "b");
-    let old_header = header(&ir);
+    let fixture = AdmittedFixture::new(&ir.workflow_id);
+    let old_header = fixture.pin(&ir);
     let old_pin = old_header.pin_digest.as_str();
-    let new_header = header(&ir);
+    let new_header = fixture.pin(&ir);
     let new_pin = new_header.pin_digest.as_str();
 
-    store
-        .record_run("run-1", &old_header.clone())
-        .expect("record run");
+    let source = fixture.run(&ir, &old_header, "run-1");
+    fixture.admit(&mut store, &source);
 
     let req1 = CutoverRequest {
         migration_id: "mig-abort".into(),
@@ -331,7 +533,7 @@ fn abort_unfences_source_run_and_allows_subsequent_retry_with_bumped_epoch() {
         new_pin_digest: new_pin,
         old_ir: &ir,
         old_pin_bytes: &old_header.bytes,
-        source_execution: None,
+        source_execution: Some(fixture.source(&source)),
         new_ir: &ir,
         new_pin_bytes: &new_header.bytes,
         from_step: "publish",
@@ -341,7 +543,7 @@ fn abort_unfences_source_run_and_allows_subsequent_retry_with_bumped_epoch() {
         &mut store,
         &req1,
         &v_input,
-        &TargetRunAdmission::structural(&req1.target_run_id, new_header.clone()),
+        &fixture.target(&fixture.run(&ir, &new_header, &req1.target_run_id)),
         100,
     )
     .unwrap();
@@ -364,12 +566,12 @@ fn abort_unfences_source_run_and_allows_subsequent_retry_with_bumped_epoch() {
     );
 
     // Source run can now safely reserve effects again.
-    let eff = effect_req("run-1", "fk1:fetch", "eff-after-abort", "idem-after-abort");
+    let eff = fetch_effect("run-1", &old_header, &ir, "a");
     assert_eq!(store.reserve_effect(&eff).unwrap(), Reservation::Send);
     store
         .record_reconciliation(&eff, &EffectState::Completed(b"\"done\"".to_vec()))
         .unwrap();
-    let fetch_checkpoint = br#"{"schema":"afl/structural-checkpoint@4","control":{"transition":"bind","value":"done"}}"#;
+    let fetch_checkpoint = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"done"}}"#;
     store
         .record_checkpoint(&eff.run_id, &eff.frame, fetch_checkpoint)
         .unwrap();
@@ -388,7 +590,7 @@ fn abort_unfences_source_run_and_allows_subsequent_retry_with_bumped_epoch() {
         &mut store,
         &req2,
         &v_input,
-        TargetRunAdmission::structural("run-2b", new_header.clone()),
+        fixture.target(&fixture.run(&ir, &new_header, "run-2b")),
         200,
     )
     .unwrap();
@@ -413,16 +615,22 @@ fn crash_recovery_at_every_state_boundary_prevents_split_brain() {
     let (_dir, mut store) = make_store();
     let old_ir = sample_ir("crash_wf", "step1", "step2-old");
     let new_ir = sample_ir("crash_wf", "step1", "step2-new");
-    let old_header = header(&old_ir);
+    let fixture = AdmittedFixture::new(&old_ir.workflow_id);
+    let old_header = fixture.pin(&old_ir);
     let old_pin = old_header.pin_digest.as_str();
-    let new_header = header(&new_ir);
+    let new_header = fixture.pin(&new_ir);
     let new_pin = new_header.pin_digest.as_str();
 
-    store.record_run("run-c", &old_header.clone()).unwrap();
-    let in_flight = effect_req("run-c", "fk1:fetch", "eff-inflight", "idem-inflight");
+    let source = fixture.run(&old_ir, &old_header, "run-c");
+    fixture.admit(&mut store, &source);
+    let in_flight = fetch_effect("run-c", &old_header, &old_ir, "step1");
     assert_eq!(store.reserve_effect(&in_flight).unwrap(), Reservation::Send);
     store
-        .record_checkpoint("run-c", &in_flight.frame, b"reconciled checkpoint")
+        .record_checkpoint(
+            "run-c",
+            &in_flight.frame,
+            &fetch_checkpoint("reconciled-result"),
+        )
         .unwrap();
 
     let req = CutoverRequest {
@@ -442,7 +650,7 @@ fn crash_recovery_at_every_state_boundary_prevents_split_brain() {
         new_pin_digest: new_pin,
         old_ir: &old_ir,
         old_pin_bytes: &old_header.bytes,
-        source_execution: None,
+        source_execution: Some(fixture.source(&source)),
         new_ir: &new_ir,
         new_pin_bytes: &new_header.bytes,
         from_step: "publish",
@@ -452,7 +660,7 @@ fn crash_recovery_at_every_state_boundary_prevents_split_brain() {
         &mut store,
         &req,
         &v_input,
-        &TargetRunAdmission::structural(&req.target_run_id, new_header.clone()),
+        &fixture.target(&fixture.run(&new_ir, &new_header, &req.target_run_id)),
         1000,
     )
     .unwrap();
@@ -503,7 +711,7 @@ fn crash_recovery_at_every_state_boundary_prevents_split_brain() {
         "recovery-worker-3",
         3,
         &v_input,
-        TargetRunAdmission::structural("run-c-next", new_header.clone()),
+        fixture.target(&fixture.run(&new_ir, &new_header, "run-c-next")),
         1110,
     )
     .unwrap_err();
@@ -527,7 +735,7 @@ fn crash_recovery_at_every_state_boundary_prevents_split_brain() {
         "recovery-worker-3",
         3,
         &v_input,
-        TargetRunAdmission::structural("run-c-next", new_header.clone()),
+        fixture.target(&fixture.run(&new_ir, &new_header, "run-c-next")),
         1120,
     )
     .unwrap();
@@ -692,23 +900,28 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
     let ir1 = sample_ir("billing_wf", "charge", "notify-1");
     let ir2 = sample_ir("billing_wf", "charge", "notify-2");
     let ir3 = sample_ir("billing_wf", "charge", "notify-3");
-    let h1 = header(&ir1);
+    let fixture = AdmittedFixture::new(&ir1.workflow_id);
+    let h1 = fixture.pin(&ir1);
     let pin1 = h1.pin_digest.as_str();
-    let h2 = header(&ir2);
+    let h2 = fixture.pin(&ir2);
     let pin2 = h2.pin_digest.as_str();
-    let h3 = header(&ir3);
+    let h3 = fixture.pin(&ir3);
     let pin3 = h3.pin_digest.as_str();
 
     // Generation 0: run-1 settles a paid effect.
-    store.record_run("run-1", &h1.clone()).unwrap();
-    let eff1 = effect_req("run-1", "fk1:fetch", "eff-pay-1", "idem-charge-42");
+    let run1 = fixture.run(&ir1, &h1, "run-1");
+    let run2 = fixture.run(&ir2, &h2, "run-2");
+    let run3 = fixture.run(&ir3, &h3, "run-3");
+    fixture.admit(&mut store, &run1);
+    let eff1 = fetch_effect("run-1", &h1, &ir1, "charge");
+    let paid_key = &eff1.idempotency_key;
     assert_eq!(store.reserve_effect(&eff1).unwrap(), Reservation::Send);
     store
-        .record_reconciliation(&eff1, &EffectState::Completed(b"{\"paid\":100}".to_vec()))
+        .record_reconciliation(&eff1, &EffectState::Completed(br#""paid""#.to_vec()))
         .unwrap();
 
     store
-        .record_checkpoint("run-1", &eff1.frame, b"checkpoint for paid effect")
+        .record_checkpoint("run-1", &eff1.frame, &fetch_checkpoint("paid"))
         .unwrap();
 
     // Migrate run-1 -> run-2.
@@ -729,13 +942,13 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
             new_pin_digest: pin2,
             old_ir: &ir1,
             old_pin_bytes: &h1.bytes,
-            source_execution: None,
+            source_execution: Some(fixture.source(&run1)),
             new_ir: &ir2,
             new_pin_bytes: &h2.bytes,
             from_step: "publish",
             active_fence: None,
         },
-        TargetRunAdmission::structural("run-2", h2.clone()),
+        fixture.target(&run2),
         1_000,
     )
     .unwrap();
@@ -744,7 +957,7 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
     {
         let mut cow = PaidKeyCowIndex::new(&mut store);
         let inherited = cow
-            .lookup("run-2", "auth-1", "idem-charge-42")
+            .lookup("run-2", "auth-1", paid_key)
             .unwrap()
             .expect("inherited paid key from run-1");
         assert!(inherited.inherited);
@@ -790,13 +1003,13 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
             new_pin_digest: pin3,
             old_ir: &ir2,
             old_pin_bytes: &h2.bytes,
-            source_execution: None,
+            source_execution: Some(fixture.source(&run2)),
             new_ir: &ir3,
             new_pin_bytes: &h3.bytes,
             from_step: "publish",
             active_fence: None,
         },
-        TargetRunAdmission::structural("run-3", h3.clone()),
+        fixture.target(&run3),
         2_000,
     )
     .unwrap();
@@ -811,7 +1024,7 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
             new_pin_digest: pin3,
             old_ir: &ir3,
             old_pin_bytes: &h3.bytes,
-            source_execution: None,
+            source_execution: Some(fixture.source(&run3)),
             new_ir: &ir3,
             new_pin_bytes: &h3.bytes,
             from_step: "fetch",
@@ -826,6 +1039,10 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
     // Verify run-3 has 0 copied effect rows in `effects` (zero payload copying),
     // yet sees BOTH run-1 and run-2 paid keys read-only via COW lineage.
     assert!(store.list_run_effects("run-3").unwrap().is_empty());
+    assert_eq!(
+        store.checkpoint("run-3", &eff1.frame).unwrap(),
+        Some(fetch_checkpoint("paid"))
+    );
 
     {
         let mut cow = PaidKeyCowIndex::new(&mut store);
@@ -838,7 +1055,7 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
 
         let all_keys = cow.list_effective("run-3").unwrap();
         assert_eq!(all_keys.len(), 2);
-        assert!(cow.is_paid("run-3", "auth-1", "idem-charge-42").unwrap());
+        assert!(cow.is_paid("run-3", "auth-1", paid_key).unwrap());
         assert!(cow.is_paid("run-3", "auth-1", "idem-overlay-run2").unwrap());
 
         // Idempotent replay of exact same overlay metadata returns AlreadyPaidInherited.
@@ -860,7 +1077,7 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
         // Double-spend attempt with different args/effect fails closed!
         let double_spend = PaidKeyOverlayRecord {
             authority_instance_id: "auth-1".into(),
-            idempotency_key: "idem-charge-42".into(),
+            idempotency_key: paid_key.clone(),
             effect_id: "eff-pay-duplicate".into(),
             op_id: "@std/exec@1.run@1".into(),
             args_digest: "sha256:different-args".into(),
@@ -884,18 +1101,46 @@ fn paid_key_cow_index_inherits_read_only_across_generations_and_blocks_double_sp
 
 #[test]
 fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
-    for (frame, checkpoint, execute) in [
-        ("fk1:publish", true, false),
-        ("fk1:publish", true, true),
-        ("fk1:fetch", false, false),
-        ("fk1:fetch", false, true),
-    ] {
+    let valid = fetch_checkpoint("replayed");
+    let different = fetch_checkpoint("different");
+    let mut old: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+    old["schema"] = json!("afl/structural-checkpoint@4");
+    let old = serde_json::to_vec(&old).unwrap();
+    let null_outbox = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"},"deferred_writes":null}"#;
+    let replayed = br#""replayed""#.as_slice();
+    for (case, checkpoint, durable_result, execute) in [
+        ("outside-prefix", Some(valid.as_slice()), replayed),
+        ("missing", None, replayed),
+        ("malformed", Some(b"not JSON"), replayed),
+        ("different-result", Some(&different), replayed),
+        ("old-identity", Some(&old), replayed),
+        ("null-outbox", Some(null_outbox), replayed),
+        ("ill-typed-durable-result", Some(&valid), b"true"),
+        ("malformed-durable-result", Some(&valid), b"not JSON"),
+        ("unbound-effect", Some(&valid), replayed),
+        ("wrong-arguments", Some(&valid), replayed),
+        ("wrong-authority", Some(&valid), replayed),
+        ("structural-wrong-arguments", Some(&valid), replayed),
+    ]
+    .into_iter()
+    .flat_map(|(case, checkpoint, result)| {
+        [false, true].map(|execute| (case, checkpoint, result, execute))
+    }) {
         let (dir, mut store) = make_store();
         let old_ir = sample_ir("replay_wf", "build", "notify");
         let new_ir = sample_ir("replay_wf", "build", "replacement");
-        let old_header = header(&old_ir);
+        let structural = case == "structural-wrong-arguments";
+        let fixture = AdmittedFixture::new(&old_ir.workflow_id);
+        let pin = |ir: &Ir| {
+            if structural {
+                header(ir)
+            } else {
+                fixture.pin(ir)
+            }
+        };
+        let old_header = pin(&old_ir);
         let old_pin = old_header.pin_digest.as_str();
-        let new_header = header(&new_ir);
+        let new_header = pin(&new_ir);
         let new_pin = new_header.pin_digest.as_str();
         let request = CutoverRequest {
             migration_id: "migration".into(),
@@ -906,14 +1151,33 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
             from_step: "publish".into(),
             fence_owner_id: "owner".into(),
         };
-        store.record_run("source", &old_header).unwrap();
-        let effect = effect_req("source", frame, "spent", "spent");
+        let source = fixture.run(&old_ir, &old_header, "source");
+        if structural {
+            store.record_run("source", &old_header).unwrap();
+        } else {
+            fixture.admit(&mut store, &source);
+        }
+        let cmd = if matches!(case, "wrong-arguments" | "structural-wrong-arguments") {
+            "different argument"
+        } else {
+            "build"
+        };
+        let mut effect = fetch_effect("source", &old_header, &old_ir, cmd);
+        if case == "wrong-authority" {
+            effect.key.authority_instance_id = "other-authority".into();
+        }
+        if case == "outside-prefix" {
+            effect.frame = FrameKey::new("fk1:publish").unwrap();
+        }
+        if case == "unbound-effect" {
+            effect.key.effect_id = "unbound".into();
+        }
         assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
-        let completed = EffectState::Completed(b"true".to_vec());
+        let completed = EffectState::Completed(durable_result.to_vec());
         store.record_reconciliation(&effect, &completed).unwrap();
-        if checkpoint {
+        if let Some(bytes) = checkpoint {
             store
-                .record_checkpoint("source", &effect.frame, b"true")
+                .record_checkpoint("source", &effect.frame, bytes)
                 .unwrap();
         }
         drop(store);
@@ -924,13 +1188,17 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
             new_pin_digest: new_pin,
             old_ir: &old_ir,
             old_pin_bytes: &old_header.bytes,
-            source_execution: None,
+            source_execution: (!structural).then(|| fixture.source(&source)),
             new_ir: &new_ir,
             new_pin_bytes: &new_header.bytes,
             from_step: "publish",
             active_fence: None,
         };
-        let target = TargetRunAdmission::structural("target", new_header.clone());
+        let target = if structural {
+            TargetRunAdmission::structural("target", new_header.clone())
+        } else {
+            fixture.target(&fixture.run(&new_ir, &new_header, "target"))
+        };
         let (result, state) = if execute {
             (
                 execute_cutover(&mut store, &request, &input, target, 100),
@@ -954,24 +1222,115 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
                 CutoverState::Reconciling,
             )
         };
-        if checkpoint {
-            assert!(
-                matches!(result, Err(MigrationError::InvalidCheckpointLineage(_))),
-                "{result:?}"
-            );
-        } else {
-            assert!(
-                matches!(result, Err(MigrationError::MissingEffectCheckpoint(_))),
-                "{result:?}"
-            );
+        let error = result.unwrap_err();
+        match case {
+            "outside-prefix" => {
+                assert!(matches!(error, MigrationError::InvalidCheckpointLineage(_)))
+            }
+            "missing" => assert!(matches!(error, MigrationError::MissingEffectCheckpoint(_))),
+            "wrong-arguments" | "wrong-authority" | "structural-wrong-arguments" => {
+                let reason = if structural {
+                    "missing attested source execution"
+                } else {
+                    "completed effect consumer binding"
+                };
+                assert!(
+                    matches!(&error, MigrationError::InvalidEffectReplay(detail) if detail.contains(reason)),
+                    "{case}: {error}"
+                );
+            }
+            _ => {
+                assert!(
+                    matches!(error, MigrationError::InvalidEffectReplay(_)),
+                    "{case}: {error}"
+                );
+            }
         }
+        let state = if matches!(error, MigrationError::InvalidEffectReplay(_)) {
+            CutoverState::Reconciling
+        } else {
+            state
+        };
         assert_eq!(store.migration("migration").unwrap().unwrap().state, state);
         assert!(store.run("target").unwrap().is_none());
         assert!(store.list_checkpoints("target").unwrap().is_empty());
+        assert!(store.paid_key_lineage("target").unwrap().is_empty());
         assert_eq!(
             store.effect(&effect.key).unwrap(),
             Some((effect, completed))
         );
+    }
+}
+
+#[test]
+fn cutover_validates_non_call_prefix_checkpoints_before_publishing() {
+    let mut ir = sample_ir("structural_wf", "build", "notify");
+    ir.opcodes[0].op = "let".into();
+    ir.opcodes[0].operands = json!({"expression": {"literal": "replayed"}});
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+    let pin = header(&ir);
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: "source".into(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    let frame = FrameKey::new("fk1:fetch").unwrap();
+    let valid = fetch_checkpoint("replayed");
+    let mut old: Value = serde_json::from_slice(&valid).unwrap();
+    old["schema"] = json!("afl/structural-checkpoint@4");
+    let old = serde_json::to_vec(&old).unwrap();
+    for (case, bytes) in [
+        ("current", valid.as_slice()),
+        ("old", old.as_slice()),
+        ("malformed", b"not JSON"),
+        (
+            "missing control",
+            br#"{"schema":"afl/structural-checkpoint@5"}"#,
+        ),
+    ] {
+        let (_dir, mut store) = make_store();
+        store.record_run("source", &pin).unwrap();
+        store.record_checkpoint("source", &frame, bytes).unwrap();
+        let result = execute_cutover(
+            &mut store,
+            &request,
+            &input,
+            TargetRunAdmission::structural("target", pin.clone()),
+            100,
+        );
+        if case == "current" {
+            assert_eq!(result.unwrap().copied_checkpoints, 1);
+            assert_eq!(
+                store.checkpoint("target", &frame).unwrap().as_deref(),
+                Some(bytes)
+            );
+        } else {
+            assert!(
+                matches!(result, Err(MigrationError::InvalidEffectReplay(ref detail))
+                if detail.starts_with("fk1:fetch:")),
+                "{case}: {result:?}"
+            );
+            assert!(store.run("target").unwrap().is_none());
+            assert!(store.list_checkpoints("target").unwrap().is_empty());
+            assert!(store.paid_key_lineage("target").unwrap().is_empty());
+        }
     }
 }
 

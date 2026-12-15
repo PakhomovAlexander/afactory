@@ -612,7 +612,11 @@ enum Control {
 struct Checkpoint {
     schema: String,
     control: Control,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_outbox",
+        skip_serializing_if = "Option::is_none"
+    )]
     deferred_writes: Option<crate::storage::BarrierOutbox>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     obligations: Vec<Obligation>,
@@ -620,7 +624,27 @@ struct Checkpoint {
     drain_hooks: Vec<DrainHook>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@4";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@5";
+
+impl Checkpoint {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let checkpoint: Self = serde_json::from_slice(bytes)?;
+        if checkpoint.schema != CHECKPOINT_SCHEMA {
+            return Err(Error::Invalid("checkpoint schema"));
+        }
+        Ok(checkpoint)
+    }
+}
+
+pub(crate) fn check_structural_checkpoint(bytes: &[u8]) -> Result<()> {
+    Checkpoint::decode(bytes).map(drop)
+}
+
+fn deserialize_outbox<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<crate::storage::BarrierOutbox>, D::Error> {
+    crate::storage::BarrierOutbox::deserialize(deserializer).map(Some)
+}
 
 struct BarrierScope {
     epoch: u64,
@@ -957,10 +981,7 @@ impl Reducer<'_> {
         if let Some(journal) = journal.as_mut()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
-            let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
-            if checkpoint.schema != CHECKPOINT_SCHEMA {
-                return Err(Error::Invalid("checkpoint schema"));
-            }
+            let checkpoint = Checkpoint::decode(&bytes)?;
             if let (Some(outbox), Some(barrier)) =
                 (checkpoint.deferred_writes, journal.barriers.last_mut())
             {
