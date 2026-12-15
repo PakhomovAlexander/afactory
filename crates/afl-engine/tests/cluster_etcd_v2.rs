@@ -7512,6 +7512,118 @@ fn http_etcd_guard_reserves_for_lease_expiry_after_revision_observation() {
 }
 
 #[test]
+fn http_etcd_guard_reports_post_commit_revision_drift() {
+    const CHILD: &str = "AFL_TEST_ETCD_REVISION_DRIFT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "http_etcd_guard_reports_post_commit_revision_drift",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            stderr
+                .matches("AFL Etcd post-commit revision drift:")
+                .count(),
+            1
+        );
+        assert!(
+            stderr.contains(
+                "expected 3, committed at 4; reserved 0 revision(s) for AFL lease expiry"
+            )
+        );
+        return;
+    }
+
+    const FOREIGN_KEY: &str = "/foreign/key";
+    const AFL_KEY: &str = "/af/v2/test/drift";
+    let request = TxnRequest {
+        compares: vec![],
+        success: vec![TxnOp::Put {
+            key: AFL_KEY.into(),
+            value: b"committed".to_vec(),
+            lease_id: None,
+        }],
+        failure: vec![],
+    };
+    for (foreign_delete, room) in [(false, 0), (false, 1), (true, 1)] {
+        let mut initial = InMemoryEtcd::default();
+        initial
+            .txn(TxnRequest {
+                compares: vec![],
+                success: vec![TxnOp::Put {
+                    key: if foreign_delete {
+                        FOREIGN_KEY
+                    } else {
+                        "/af/v2/test/seed"
+                    }
+                    .into(),
+                    value: vec![0],
+                    lease_id: None,
+                }],
+                failure: vec![],
+            })
+            .unwrap();
+        let state = Arc::new(Mutex::new(initial));
+        let transport_state = Arc::clone(&state);
+        let mut backend = afl_engine::cluster::HttpEtcdV3Backend::connect_with_transport(
+            Default::default(),
+            move |path, bytes, _| {
+                let body = serde_json::from_slice(bytes).unwrap();
+                if path == "/v3/kv/txn" && foreign_delete {
+                    transport_state
+                        .lock()
+                        .unwrap()
+                        .txn(TxnRequest {
+                            compares: vec![],
+                            success: vec![TxnOp::Delete {
+                                key: FOREIGN_KEY.into(),
+                            }],
+                            failure: vec![],
+                        })
+                        .unwrap();
+                }
+                let (status, response) =
+                    mock_etcd_reply(path, &body, &transport_state, &false.into()).unwrap();
+                assert_eq!(status, 200, "{path}: {response}");
+                Ok(response)
+            },
+        )
+        .unwrap();
+        let before = backend.mvcc_status().unwrap();
+        let budget = MvccBudget {
+            min_revision_headroom: before.remaining_revision_headroom() - room,
+            ..Default::default()
+        };
+        let result =
+            afl_engine::cluster::execute_guarded_txn(&mut backend, &budget, request.clone());
+        let after = backend.mvcc_status().unwrap();
+        if room == 0 {
+            assert!(matches!(result, Err(Error::MvccHeadroomExhausted { .. })));
+            assert_eq!(after.current_revision, before.current_revision);
+            assert!(backend.get(AFL_KEY).unwrap().is_none());
+        } else {
+            let committed = result.unwrap();
+            assert!(committed.succeeded);
+            assert_eq!(
+                committed.revision,
+                before.current_revision + 1 + u64::from(foreign_delete)
+            );
+            assert_eq!(backend.get(AFL_KEY).unwrap().unwrap().value, b"committed");
+            assert_eq!(
+                after.remaining_revision_headroom(),
+                budget.min_revision_headroom - u64::from(foreign_delete),
+            );
+        }
+    }
+}
+
+#[test]
 fn http_etcd_guard_refuses_external_live_write_at_commit_boundary() {
     use std::sync::atomic::{AtomicBool, Ordering};
 

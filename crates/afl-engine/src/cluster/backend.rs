@@ -1113,15 +1113,19 @@ fn parse_u64_field(obj: &Value, field: &str) -> u64 {
     }
 }
 
-fn parse_lease_id(obj: &Value, field: &str) -> u64 {
+fn decode_lease_id(value: &Value) -> Option<u64> {
     // Etcd defines lease IDs as signed int64. The engine treats the bits as
     // opaque, including when Etcd chooses an ID with the high bit set.
-    match obj.get(field) {
-        Some(Value::Number(number)) => number.as_i64(),
-        Some(Value::String(id)) => id.parse::<i64>().ok(),
+    match value {
+        Value::Number(number) => number.as_i64(),
+        Value::String(id) => id.parse::<i64>().ok(),
         _ => None,
     }
-    .map_or(0, |id| id as u64)
+    .map(|id| id as u64)
+}
+
+fn parse_lease_id(obj: &Value, field: &str) -> u64 {
+    obj.get(field).and_then(decode_lease_id).unwrap_or(0)
 }
 
 fn parse_required_u64_field(obj: &Value, field: &str, endpoint: &'static str) -> Result<u64> {
@@ -1304,18 +1308,65 @@ impl EtcdBackend for HttpEtcdV3Backend {
     }
 
     fn get_prefix(&self, prefix: &str) -> Result<Vec<KvEntry>> {
+        const RANGE: &str = "/v3/kv/range";
+        let invalid = |detail: &str| Error::InvalidBackendResponse {
+            endpoint: RANGE,
+            detail: detail.to_string(),
+        };
         let range_end = prefix_range_end(prefix.as_bytes());
         let resp = self.post_json_readonly(
-            "/v3/kv/range",
+            RANGE,
             &json!({
                 "key": BASE64.encode(prefix.as_bytes()),
                 "range_end": BASE64.encode(&range_end),
             }),
         )?;
-        let Some(kvs) = resp.get("kvs").and_then(Value::as_array) else {
-            return Ok(Vec::new());
+        let response = resp
+            .as_object()
+            .ok_or_else(|| invalid("invalid prefix range response"))?;
+        let rows = match response.get("kvs") {
+            None => &[][..],
+            Some(Value::Array(rows)) => rows,
+            _ => return Err(invalid("invalid prefix range entries")),
         };
-        kvs.iter().map(parse_kv_entry).collect()
+        if response
+            .get("more")
+            .is_some_and(|more| more.as_bool() != Some(false))
+        {
+            return Err(invalid("expected a complete prefix range response"));
+        }
+        if let Some(count) = response.get("count")
+            && (count
+                .as_str()
+                .is_some_and(|s| !s.bytes().all(|byte| byte.is_ascii_digit()))
+                || parse_required_u64_field(&resp, "count", RANGE)? != rows.len() as u64)
+        {
+            return Err(invalid("invalid prefix range cardinality"));
+        }
+        let entries = rows
+            .iter()
+            .map(|row| {
+                if row.get("value").is_some_and(|value| !value.is_string())
+                    || row
+                        .get("lease")
+                        .is_some_and(|lease| decode_lease_id(lease).is_none())
+                {
+                    return Err(invalid("invalid prefix range entry value or lease"));
+                }
+                let entry = parse_kv_entry(row)?;
+                if !entry.key.starts_with(prefix) {
+                    return Err(invalid(
+                        "prefix range returned a key outside the requested prefix",
+                    ));
+                }
+                Ok(entry)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut keys = BTreeSet::new();
+        if entries.iter().any(|entry| !keys.insert(&entry.key)) {
+            return Err(invalid("prefix range returned duplicate keys"));
+        }
+        Ok(entries)
     }
 
     fn get_prefix_keys(&self, prefix: &str, max_keys: usize) -> Result<Vec<String>> {

@@ -1,6 +1,7 @@
 //! Etcd v3 MVCC compaction and revision/storage headroom budget checks.
 
 use std::collections::BTreeSet;
+use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +306,9 @@ fn build_guard_clause(guard_mod_rev: Option<u64>, next_seq: u64) -> Result<(Comp
 /// Because the guard update lives inside the exact same atomic Etcd `Txn` as the caller's
 /// mutation, ambiguous outcomes (`TimeoutAfterCommit`) never leak a budget reservation:
 /// either both committed or neither did, and caller idempotency reconciles the outcome.
+///
+/// The revision floor assumes a dedicated Etcd cluster fenced to the AFL protocol.
+/// A successful commit reports revision drift to stderr without changing its outcome.
 pub fn execute_guarded_txn<B: EtcdBackend>(
     backend: &mut B,
     budget: &MvccBudget,
@@ -368,6 +372,16 @@ pub fn execute_guarded_txn_bounded<B: EtcdBackend>(
 
         let resp = backend.txn_bounded(guarded_req, max_txn_request_bytes)?;
         if resp.succeeded {
+            let expected = observed_rev.saturating_add(1);
+            if resp.revision > expected {
+                // The write already committed. Reporting drift must never turn it into a
+                // failed write, including when stderr is closed.
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "AFL Etcd post-commit revision drift: expected {expected}, committed at {}; reserved {lease_revs} revision(s) for AFL lease expiry",
+                    resp.revision,
+                );
+            }
             return Ok(resp);
         }
 
@@ -415,7 +429,142 @@ pub fn compact_if_needed<B: EtcdBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::{InMemoryEtcd, RunRootHeader, SlotOwnershipLock, slot_key, slot_lock_key};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use serde_json::{Value, json};
+
+    use crate::cluster::{
+        DepthQuotaConfig, HttpEtcdV3Backend, InMemoryEtcd, RunRootHeader, SlotOwnershipLock,
+        depth_quota_key, slot_key, slot_lock_key,
+    };
+
+    const RESERVE_RUN: &str = "reserve-run";
+
+    fn active_quota_range() -> Value {
+        let mut quota = DepthQuotaState::new(0, DepthQuotaConfig::default().tiers[0]).unwrap();
+        quota.active.insert(RESERVE_RUN.into(), 1);
+        json!({
+            "count": "1",
+            "kvs": [{
+                "key": BASE64.encode(depth_quota_key(0).unwrap()),
+                "value": BASE64.encode(serde_json::to_vec(&quota).unwrap()),
+            }],
+        })
+    }
+
+    fn reserve_http_backend(quota: Value, locks: Value) -> HttpEtcdV3Backend {
+        let lock_prefix = slot_locks_prefix(RESERVE_RUN).unwrap();
+        HttpEtcdV3Backend::connect_with_transport(Default::default(), move |path, bytes, read| {
+            assert!(
+                read,
+                "a rejected reserve must never send a mutation: {path}"
+            );
+            let request: Value = serde_json::from_slice(bytes).unwrap();
+            let response = match path {
+                "/v3/maintenance/status" => json!({"header": {"revision": "1"}, "dbSize": "1"}),
+                "/v3/kv/range" if request["count_only"] == true => {
+                    json!({"header": {"revision": "1"}})
+                }
+                "/v3/kv/range" => {
+                    let key = BASE64.decode(request["key"].as_str().unwrap()).unwrap();
+                    match std::str::from_utf8(&key).unwrap() {
+                        QUOTA_PREFIX => quota.clone(),
+                        key if key == lock_prefix => locks.clone(),
+                        super::super::COMPACTION_WATERMARK_KEY | MVCC_GUARD_KEY => json!({}),
+                        key => panic!("unexpected range read for {key}"),
+                    }
+                }
+                _ => panic!("unexpected Etcd request: {path}"),
+            };
+            Ok(response)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn http_prefix_ranges_preserve_empty_and_complete_lease_reserves() {
+        let lock = slot_lock_key(RESERVE_RUN, "leased").unwrap();
+        let unleased = slot_lock_key(RESERVE_RUN, "unleased").unwrap();
+        for empty in [json!({}), json!({"count": 0, "kvs": [], "more": false})] {
+            let backend = reserve_http_backend(empty.clone(), empty.clone());
+            assert_eq!(lease_expiry_reserve(&backend, &[]).unwrap(), (0, 0));
+            let backend = reserve_http_backend(active_quota_range(), empty);
+            assert_eq!(lease_expiry_reserve(&backend, &[]).unwrap(), (0, 0));
+        }
+        for locks in [
+            json!({
+                "count": 2,
+                "more": false,
+                "kvs": [
+                    {"key": BASE64.encode(&lock), "lease": "-7"},
+                    {"key": BASE64.encode(&unleased), "lease": "0"},
+                ],
+            }),
+            json!({
+                "kvs": [
+                    {"key": BASE64.encode(&lock), "lease": -7},
+                    {"key": BASE64.encode(&unleased)},
+                ],
+            }),
+        ] {
+            let backend = reserve_http_backend(active_quota_range(), locks);
+            assert_eq!(
+                lease_expiry_reserve(&backend, &[]).unwrap(),
+                (1, MVCC_LEASE_EXPIRY_OVERHEAD_BYTES),
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_http_prefix_ranges_refuse_guarded_mutations() {
+        let lock_key = BASE64.encode(slot_lock_key(RESERVE_RUN, "leased").unwrap());
+        let row = json!({"key": lock_key, "lease": "7"});
+        let malformed_locks = [
+            ("non-object", json!([])),
+            ("missing rows", json!({"count": "1"})),
+            ("null rows", json!({"count": "1", "kvs": null})),
+            ("non-array rows", json!({"count": "1", "kvs": {}})),
+            ("empty rows", json!({"count": "1", "kvs": []})),
+            ("incomplete page", json!({"kvs": [row], "more": true})),
+            (
+                "invalid continuation",
+                json!({"kvs": [row], "more": "false"}),
+            ),
+            ("null continuation", json!({"kvs": [row], "more": null})),
+            ("nonnumeric count", json!({"kvs": [row], "count": "one"})),
+            ("negative count", json!({"kvs": [row], "count": -1})),
+            ("wrong count", json!({"kvs": [row], "count": "0"})),
+            (
+                "foreign key",
+                json!({"kvs": [{"key": BASE64.encode("/foreign")}]}),
+            ),
+            ("duplicate key", json!({"kvs": [row, row], "count": "2"})),
+            ("bad row", json!({"kvs": [null]})),
+            (
+                "bad lease",
+                json!({"kvs": [{"key": lock_key, "lease": null}]}),
+            ),
+        ];
+        let cases = std::iter::once(("missing quota rows", json!({"count": "1"}), json!({})))
+            .chain(malformed_locks.map(|(name, locks)| (name, active_quota_range(), locks)));
+        for (name, quota, locks) in cases {
+            let mut backend = reserve_http_backend(quota, locks);
+            assert!(lease_expiry_reserve(&backend, &[]).is_err(), "{name}");
+            let result = execute_guarded_txn(
+                &mut backend,
+                &MvccBudget::default(),
+                TxnRequest {
+                    compares: vec![],
+                    success: vec![TxnOp::Put {
+                        key: "/af/v2/test/protected".into(),
+                        value: vec![1],
+                        lease_id: None,
+                    }],
+                    failure: vec![],
+                },
+            );
+            assert!(result.is_err(), "{name}: {result:?}");
+        }
+    }
 
     #[test]
     fn lease_expiry_byte_reserve_strictly_bounds_maximal_lock_size_and_rejects_overlong_ids() {

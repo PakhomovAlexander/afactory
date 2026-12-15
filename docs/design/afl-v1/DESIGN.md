@@ -60,16 +60,22 @@ binds each delegation's authority group, allowed operations, send limit, and sco
 Stage 7A uses the existing root-controlled `/etc/af/host-admission.toml` to opt newly admitted
 `af lang start` runs into cluster coordination. Set `[cluster]` with `profile` pointing to an
 absolute, root-controlled `af/cluster-profile@2` file. The CLI reuses the profile's TLS identity,
-credentials and voter admission checks. The Etcd service must be dedicated to the Stage 7A
-coordinator protocol and use the engine's configured revision and backend quota limits.
+credentials and voter admission checks. The MVCC revision floor applies to a dedicated Etcd
+cluster whose entire keyspace is fenced to the Stage 7A coordinator protocol. Etcd revisions
+are cluster-wide, so reserving an AFL prefix on a shared Etcd cluster is insufficient. Exclude
+foreign writers and foreign leases, and use the engine's configured revision and backend quota
+limits.
 Ordinary coordinator mutations, including compaction watermark publication, share one CAS guard key.
 A single atomic Etcd range comparison also detects writes that leave a newer live key anywhere in
-the cluster. Ordinary range comparisons inspect live keys, so a foreign put followed by deletion
-can still consume MVCC headroom between the last revision read and commit. Admission reserves the
-impact of managed ownership lock expirations. Each slot mutation compares its own lock revision in
-the same transaction. Recovery lists receipt keys in bounded pages, checks the
-window bitmap and validates the actual receipt bytes against the claim before taking
-ownership. Receipt writes update that claim atomically. Recovery and compaction compare
+the cluster. A foreign deletion or foreign lease expiry can still consume MVCC headroom between
+the last revision read and commit. When a successful transaction advances by more than one
+revision from its admission snapshot, the coordinator reports the expected and committed revisions
+and the managed lease-expiry reserve to stderr. This diagnostic cannot undo the commit or attribute
+the drift to a specific writer. Admission reserves the impact of managed ownership lock expirations
+and refuses inconsistent quota or lock prefix responses before issuing the transaction. Each slot
+mutation compares its own lock revision in the same transaction. Recovery lists receipt keys in
+bounded pages, checks the window bitmap and validates the actual receipt bytes against the claim
+before taking ownership. Receipt writes update that claim atomically. Recovery and compaction compare
 the observed revision and claim revision when committing.
 Batch initialization compares the batch's receipt prefix for emptiness in the same
 transaction that creates the claim, installs the window and advances the owner fence.
