@@ -135,12 +135,10 @@ impl Construct {
                     ("on_drain", "stage_5", &["none", "target", "expression"]),
                     ("on_timeout", "stage_5", &["none", "target", "expression"]),
                 ] {
-                    variants.push(available(json!({"field": "event", "value": event}), stage));
-                    variants.extend(
-                        filters.iter().map(|filter| {
-                            available(json!({"field": event, "value": filter}), stage)
-                        }),
-                    );
+                    variants.push(json!({"field": "event", "value": event, "availability": stage}));
+                    variants.extend(filters.iter().map(
+                        |filter| json!({"field": event, "value": filter, "availability": stage}),
+                    ));
                 }
                 entry["enum_variants"] = json!(variants);
             }

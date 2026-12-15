@@ -10,9 +10,10 @@ use std::{
 
 use af_connector::{
     BenchmarkBaseline, BenchmarkInput, BenchmarkTree, ConfinedInvocation, Connector, Invocation,
-    Operation, ReadOnlyMount, ReadWriteMount, UnixMount,
+    Operation, ReadOnlyMount, ReadWriteMount, UnixMount, WaitIdentity,
     protocol::{EffectClass, Protocol, ToolDescriptor, WatchOutcome, WatchReply},
 };
+use af_contracts::afl_callback::{self, RetentionHorizon};
 use afl_engine::{
     approval::{PreparedDecision, RunContext, VerifiedTrust},
     reducer::{
@@ -20,11 +21,12 @@ use afl_engine::{
         execution::{
             Adapter, Allowance, BenchHarnessAnchor, Call, ClockContract, ClockEvidence,
             ClockSample, DecisionResponse, DispatchKind, ExecutionPolicy, Host, MetricDirection,
-            Observation, OperationPin, PublicationAdapter, WatchObservation, builtin_bench,
-            builtin_review, sign_bench_attestation, verify_bench_attestation,
+            Observation, OperationPin, PublicationAdapter, SuspendInitiateOutcome,
+            SuspendResumeOutcome, WatchObservation, builtin_bench, builtin_review,
+            sign_bench_attestation, verify_bench_attestation,
         },
     },
-    storage::{DecisionKey, EffectRequest},
+    storage::{DecisionKey, EffectRequest, SuspendWaitRecord},
 };
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -131,6 +133,243 @@ pub(super) struct ConnectorConfiguration {
     pub(super) clock_contract: Option<ClockContract>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) require_clock_contract: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gateway: Option<CallbackGateway>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CallbackGateway {
+    database: PathBuf,
+    max_total_stored_bytes: u64,
+    max_clock_width_ms: u64,
+}
+
+impl CallbackGateway {
+    fn open(&self) -> Result<rusqlite::Connection> {
+        if !self.database.is_absolute()
+            || fs::canonicalize(&self.database).map_err(refused)? != self.database
+            || self.max_clock_width_ms == 0
+            || self.max_total_stored_bytes == 0
+        {
+            return Err(refused("invalid AFL callback gateway declaration"));
+        }
+        #[cfg(not(test))]
+        host::check_root_directories(&self.database)?;
+        let file = open_regular(&self.database)?;
+        let metadata = file.metadata().map_err(refused)?;
+        if !cfg!(test) && (metadata.uid() != 0 || metadata.mode() & 0o022 != 0) {
+            return Err(refused(
+                "AFL callback gateway requires a host-controlled database",
+            ));
+        }
+        afl_callback::attach(&self.database).map_err(refused)
+    }
+}
+
+struct RegisteredConnector<'a> {
+    connector: Connector,
+    declaration: &'a ConnectorConfiguration,
+    state: &'a State,
+    clock: ClockCalibration,
+    max_slew_ppm: u32,
+}
+
+impl RegisteredConnector<'_> {
+    fn gateway(&self, call: &Call<'_>) -> reducer::Result<&CallbackGateway> {
+        self.declaration
+            .gateway
+            .as_ref()
+            .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))
+    }
+
+    fn callback_access<T>(
+        &self,
+        call: &Call<'_>,
+        access: impl FnOnce(
+            &CallbackGateway,
+            rusqlite::Connection,
+        ) -> std::result::Result<T, afl_callback::Error>,
+    ) -> reducer::Result<T> {
+        let gateway = self.gateway(call)?;
+        let unavailable = || reducer::Error::UncertainDispatch {
+            frame: call.frame.as_str().into(),
+            source: Box::new(reducer::Error::Invalid("callback gateway access")),
+        };
+        let store = gateway.open().map_err(|_| unavailable())?;
+        access(gateway, store).map_err(|error| match error {
+            afl_callback::Error::PayloadTooLarge { .. } => {
+                af_connector::Error::InvalidResult.into()
+            }
+            _ => unavailable(),
+        })
+    }
+}
+
+impl Adapter for RegisteredConnector<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        #[cfg(test)]
+        log_monitor_invocation(effect)?;
+        self.connector.dispatch(call, effect)
+    }
+
+    fn dispatch_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        started_utc_ms: i64,
+    ) -> reducer::Result<WatchObservation> {
+        if call.pin.kind != DispatchKind::ReadOnlyObservation || call.provider.is_some() {
+            return Err(reducer::Error::Invalid(
+                "installed monitor watch dispatch class",
+            ));
+        }
+        #[cfg(test)]
+        log_monitor_invocation(effect)?;
+        let reply = self.connector.invoke_watch(Invocation {
+            operation: call.operation,
+            arguments: call.arguments.clone(),
+            mounts: Vec::new(),
+            resource: None,
+            permit: None,
+            timeout: call.timeout,
+            cancellation: call.cancellation,
+        })?;
+        let completed_at = self.clock.read(self.max_slew_ppm)?.evidence;
+        watch_receipt::save(
+            self.state,
+            call,
+            effect,
+            started_utc_ms,
+            &reply,
+            &completed_at,
+        )?;
+
+        #[cfg(test)]
+        stop_monitor_fixture(match &reply.outcome {
+            WatchOutcome::Completed { .. } => "after-unrecorded-result",
+            WatchOutcome::ReadFailed {} => "after-unrecorded-error",
+        });
+        Ok(watch_observation(reply, completed_at))
+    }
+
+    fn reconcile_watch(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        started_utc_ms: i64,
+    ) -> reducer::Result<WatchObservation> {
+        match watch_receipt::read(self.state, call, effect, started_utc_ms)? {
+            Some((reply, completed_at)) => {
+                if let WatchOutcome::Completed { value } = &reply.outcome {
+                    self.connector.validate_result(call.operation, value)?;
+                }
+                Ok(watch_observation(reply, completed_at))
+            }
+            None => Ok(WatchObservation {
+                outcome: Observation::Unknown,
+                usage: None,
+                completed_at: None,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn watch_prepared(&self) {
+        stop_monitor_fixture("before-dispatch");
+    }
+
+    fn watch_receipt_recorded(&self, effect: &EffectRequest) {
+        self.discard_watch_evidence(effect);
+        #[cfg(test)]
+        stop_monitor_fixture("after-result");
+    }
+
+    fn discard_watch_evidence(&self, effect: &EffectRequest) {
+        watch_receipt::discard(self.state, effect);
+    }
+
+    fn prepare_suspend_wait(
+        &self,
+        call: &Call<'_>,
+        wait: &SuspendWaitRecord,
+    ) -> reducer::Result<()> {
+        self.connector
+            .validate_arguments(call.operation, call.arguments)?;
+        let anchor =
+            u64::try_from(wait.deadline_anchor_utc_hi_ms).map_err(|_| reducer::Error::Deadline)?;
+        self.callback_access(call, |gateway, mut store| {
+            let horizon = RetentionHorizon {
+                deadline_anchor_utc_hi_ms: anchor,
+                reconcile_timeout_ms: wait.reconcile_timeout_ms,
+                cancel_grace_ms: 0,
+                grace_g_ms: 0,
+                max_clock_width_ms: gateway.max_clock_width_ms,
+                max_slew_ppm: u64::from(self.max_slew_ppm),
+            };
+            afl_callback::register_wait_token(
+                &mut store,
+                &wait.host_wait_token,
+                anchor,
+                horizon.retain_until_utc_ms()?,
+                gateway.max_total_stored_bytes,
+            )
+        })
+    }
+
+    fn initiate_suspend_wait(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        wait: &SuspendWaitRecord,
+    ) -> reducer::Result<SuspendInitiateOutcome> {
+        self.gateway(call)?;
+        let result = self.connector.initiate_wait(
+            Invocation {
+                operation: call.operation,
+                arguments: call.arguments.clone(),
+                mounts: Vec::new(),
+                resource: None,
+                permit: None,
+                timeout: call.timeout,
+                cancellation: call.cancellation,
+            },
+            WaitIdentity {
+                host_wait_token: &wait.host_wait_token,
+                idempotency_key: &effect.idempotency_key,
+                deadline_anchor_utc_hi_ms: wait.deadline_anchor_utc_hi_ms,
+            },
+        )?;
+        Ok(result.map_or(
+            SuspendInitiateOutcome::Suspended,
+            SuspendInitiateOutcome::Completed,
+        ))
+    }
+
+    fn poll_suspend_wait(
+        &self,
+        call: &Call<'_>,
+        _effect: &EffectRequest,
+        wait: &SuspendWaitRecord,
+    ) -> reducer::Result<SuspendResumeOutcome> {
+        let deadline = wait
+            .suspend_deadline_utc_hi_ms
+            .unwrap_or(wait.deadline_anchor_utc_hi_ms);
+        let payload = self.callback_access(call, |_, store| {
+            afl_callback::wait_callback(
+                &store,
+                &wait.host_wait_token,
+                deadline,
+                self.declaration.operation.max_result_bytes,
+            )
+        })?;
+        let Some(payload) = payload else {
+            return Ok(SuspendResumeOutcome::Pending);
+        };
+        let value = serde_json::from_slice(&payload)?;
+        self.connector.validate_result(call.operation, &value)?;
+        Ok(SuspendResumeOutcome::Completed(value))
+    }
 }
 
 impl ConnectorConfiguration {
@@ -1597,97 +1836,6 @@ impl Adapter for BenchHarnessAdapter<'_> {
 
 mod watch_receipt;
 
-struct InstalledConnector<'a> {
-    connector: Connector,
-    state: &'a State,
-    clock: ClockCalibration,
-    max_slew_ppm: u32,
-}
-
-impl Adapter for InstalledConnector<'_> {
-    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
-        #[cfg(test)]
-        log_monitor_invocation(effect)?;
-        self.connector.dispatch(call, effect)
-    }
-
-    fn dispatch_watch(
-        &self,
-        call: &Call<'_>,
-        effect: &EffectRequest,
-        started_utc_ms: i64,
-    ) -> reducer::Result<WatchObservation> {
-        if call.pin.kind != DispatchKind::ReadOnlyObservation || call.provider.is_some() {
-            return Err(reducer::Error::Invalid(
-                "installed monitor watch dispatch class",
-            ));
-        }
-        #[cfg(test)]
-        log_monitor_invocation(effect)?;
-        let reply = self.connector.invoke_watch(Invocation {
-            operation: call.operation,
-            arguments: call.arguments.clone(),
-            mounts: Vec::new(),
-            resource: None,
-            permit: None,
-            timeout: call.timeout,
-            cancellation: call.cancellation,
-        })?;
-        let completed_at = self.clock.read(self.max_slew_ppm)?.evidence;
-        watch_receipt::save(
-            self.state,
-            call,
-            effect,
-            started_utc_ms,
-            &reply,
-            &completed_at,
-        )?;
-
-        #[cfg(test)]
-        stop_monitor_fixture(match &reply.outcome {
-            WatchOutcome::Completed { .. } => "after-unrecorded-result",
-            WatchOutcome::ReadFailed {} => "after-unrecorded-error",
-        });
-        Ok(watch_observation(reply, completed_at))
-    }
-
-    fn reconcile_watch(
-        &self,
-        call: &Call<'_>,
-        effect: &EffectRequest,
-        started_utc_ms: i64,
-    ) -> reducer::Result<WatchObservation> {
-        match watch_receipt::read(self.state, call, effect, started_utc_ms)? {
-            Some((reply, completed_at)) => {
-                if let WatchOutcome::Completed { value } = &reply.outcome {
-                    self.connector.validate_result(call.operation, value)?;
-                }
-                Ok(watch_observation(reply, completed_at))
-            }
-            None => Ok(WatchObservation {
-                outcome: Observation::Unknown,
-                usage: None,
-                completed_at: None,
-            }),
-        }
-    }
-
-    #[cfg(test)]
-    fn watch_prepared(&self) {
-        stop_monitor_fixture("before-dispatch");
-    }
-
-    fn watch_receipt_recorded(&self, effect: &EffectRequest) {
-        self.discard_watch_evidence(effect);
-        #[cfg(test)]
-        stop_monitor_fixture("after-result");
-    }
-
-    fn discard_watch_evidence(&self, effect: &EffectRequest) {
-        watch_receipt::discard(self.state, effect);
-    }
-}
-
 fn watch_observation(reply: WatchReply, completed_at: ClockEvidence) -> WatchObservation {
     WatchObservation {
         outcome: match reply.outcome {
@@ -1824,6 +1972,20 @@ impl BoundExecution {
             };
             if let Some(contract) = config.clock_contract_for(operation, &run.repository)? {
                 clock_contracts.insert(operation.to_owned(), contract);
+            }
+            if op.operands["timing"]["execution_mode"] == "suspend_wait"
+                && (afl_ir::is_remote_mutation(operation)
+                    || builtin_review(operation).is_some()
+                    || builtin_bench(operation).is_some()
+                    || local_git::handles(operation)
+                    || !config.connectors.get(operation).is_some_and(|connector| {
+                        connector.repositories.contains(&run.repository)
+                            && connector.gateway.is_some()
+                    }))
+            {
+                return Err(refused(reducer::Error::AdapterUnavailable(
+                    operation.into(),
+                )));
             }
             if afl_ir::is_remote_mutation(operation) {
                 if let Some(registration) = config
@@ -2062,7 +2224,8 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL local connector differs from the signed run"));
                 }
-                let connector = InstalledConnector {
+                let connector = RegisteredConnector {
+                    declaration,
                     connector: declaration.connector()?,
                     state,
                     clock: config.clock,
@@ -2141,7 +2304,7 @@ pub(super) struct Runtime<'a> {
     trust: &'a VerifiedTrust,
     max_slew_ppm: u32,
     pub(super) cancellation: AtomicBool,
-    connectors: BTreeMap<&'a str, (InstalledConnector<'a>, OperationPin)>,
+    connectors: BTreeMap<&'a str, (RegisteredConnector<'a>, OperationPin)>,
     bench_harness: Option<(BenchHarnessAdapter<'a>, OperationPin)>,
     local_git: Option<local_git::LocalGit<'a>>,
     local_operations: BTreeMap<&'a str, &'a OperationPin>,
@@ -2383,8 +2546,33 @@ impl ClockCalibration {
         if self.max_slew_ppm > pinned_slew_ppm || self.utc_error_ms == 0 {
             return Err(reducer::Error::Deadline);
         }
+        #[cfg(test)]
+        if let Some(evidence) = fixture_clock()? {
+            let observed_utc_ms = evidence
+                .utc_upper_ms
+                .checked_sub(i64::from(self.utc_error_ms))
+                .ok_or(reducer::Error::Deadline)?;
+            if observed_utc_ms.checked_sub(i64::from(self.utc_error_ms))
+                != Some(evidence.utc_lower_ms)
+            {
+                return Err(reducer::Error::Deadline);
+            }
+            return Ok(ClockSample {
+                evidence,
+                observed_utc_ms,
+            });
+        }
         read_clock(self.utc_error_ms)
     }
+}
+
+#[cfg(test)]
+pub(super) fn fixture_clock() -> reducer::Result<Option<ClockEvidence>> {
+    let Some(path) = std::env::var_os("AF_TEST_AFL_CLOCK_FILE") else {
+        return Ok(None);
+    };
+    let bytes = fs::read(path).map_err(|_| reducer::Error::Deadline)?;
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 #[cfg(target_os = "linux")]
@@ -6127,6 +6315,7 @@ int main(int argc, char **argv) {
                     },
                     clock_contract: None,
                     require_clock_contract: true,
+                    gateway: None,
                 },
             )]),
             providers: BTreeMap::new(),

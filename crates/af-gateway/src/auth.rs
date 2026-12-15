@@ -19,7 +19,6 @@ pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 pub const MAX_CONTENT_TYPE_BYTES: usize = 1024;
 
 const REDELIVERY_DOMAIN: &[u8] = b"af-gateway/redelivery@1\0";
-const MAX_TOKEN_LEN: usize = 128;
 const MAX_DELIVERY_ID_LEN: usize = 128;
 
 /// Route kind for ingress requests.
@@ -40,17 +39,7 @@ impl IngressKind {
 
 /// Validate a `host_wait_token` against the strict ASCII identifier allowlist.
 pub fn validate_wait_token(token: &str) -> Result<()> {
-    if token.is_empty()
-        || token.len() > MAX_TOKEN_LEN
-        || token == "."
-        || token == ".."
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        return Err(GatewayError::InvalidWaitToken);
-    }
-    Ok(())
+    Ok(af_contracts::afl_callback::validate_wait_token(token)?)
 }
 
 /// Validate an optional caller-supplied delivery identifier.

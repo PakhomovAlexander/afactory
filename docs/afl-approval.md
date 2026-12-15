@@ -9,12 +9,17 @@ ArtifactRef as `{"$artifact_ref":"artifact:sha256:…@text/markdown:4200"}`. The
 reference binds the content digest, media type and size in bytes. Git publication
 derives these values from the candidate tree object and cumulative binary patch.
 
-The public Store format is `afl/store@20`. Opening an exact Stage 0 layout validates its schema
-and integrity before adding the signed lifecycle and attempt ledger in one SQLite transaction.
-Existing run headers, checkpoints, decisions, receipt uses and effects keep their original keys
-and values. Stage 0 decisions lack signed preimages and remain readable through the Store API,
-without granting dispatch authority. Codes 21 and 22 identify private candidate layouts and are
-refused alongside legacy and unknown versions.
+The public Store format is `afl/store@31`. Opening it validates the recorded schema and data.
+The Store refuses earlier format versions.
+
+For suspend-wait calls, the Store commits a probe attempt and its active allowance before the
+adapter starts reconciliation. The reservation includes cancellation grace and remains spent across
+errors and restarts. Initiation recovery and timeout reconciliation share the compiled attempt and
+active-time limits under the original wait and effect identities. Initiation recovery leaves at
+least one full attempt available for timeout reconciliation. A probe cannot exceed the remaining run
+time. Once timeout reconciliation starts, reopening the Store cannot return the wait to initiation.
+Recovery requires a recorded operation launch whenever a wait has spent a probe reservation.
+Contradictory launch evidence stops recovery before adapter preparation, callback polling, or dispatch.
 
 The Store uses standard SQLite WAL recovery. Admission validates pending WAL data on a private
 copy in the Store directory before opening the live database. An ordinary directory rename
@@ -83,8 +88,19 @@ preconditions when dispatching. Public wire examples are under
 The engine's `reducer::Program` API takes a loaded package closure and compiles its
 verified IR. It writes an `afl/structural-run@1` header that binds the IR and closure
 digests, input values, and policy values. Resume loads the recorded bindings
-and verifies the same program and closure digests. Completed structural frames use `afl/structural-checkpoint@2`
-records, with iteration epochs in the keys of nested revise frames.
+and verifies the same program and closure digests. Completed structural frames
+use `afl/structural-checkpoint@4` records. A completed frame records the pending
+obligations and drain hooks it registered, with captured bindings and epoch-qualified
+frame identity. Drain hooks run in registration order. Replay reuses completed hook effects
+and settled obligations by run and frame.
+
+The live adapter declaration must match the signed operation pin before suspend-wait
+preparation, polling, dispatch, or reconciliation. An authenticated run with a durable
+suspend wait can resume after a boot change. A new boot must meet the previous conservative
+UTC high-water mark. On the same boot, the raw calibrated UTC sample must be nondecreasing.
+The Store keeps both values per run and retains the original signed wall bound and the wait's
+persisted deadline. The conservative projection still uses sleep-aware monotonic time and
+the pinned slew allowance.
 
 The direct reducer entry point evaluates structural IR. The CLI admits structural
 decisions through the approval API. Connector calls require separately admitted
@@ -485,3 +501,35 @@ the canonical publication body and evidence digest and records the
 `afl/publication-gate@1` checkpoint. Publication code can resolve the checkpoint
 with `GateEvidence::review_frame` and still requires its own Git readback, signed
 decision and publisher authority.
+
+## Connector suspension and callbacks
+
+An admitted read-only or pure subprocess connector can handle a call compiled with
+`execution_mode: "suspend_wait"` and a finite `suspend_timeout`. Add a `gateway` table to the
+operation's existing entry in `execution.connectors` in the host admission file:
+
+```toml
+[execution.connectors."@af/github@2.fetch_issue@2".gateway]
+database = "/var/lib/af-gateway/ingress.sqlite"
+max_total_stored_bytes = 268435456
+max_clock_width_ms = 5000
+```
+
+Use the existing database of the colocated gateway. The af process needs SQLite write access
+to register waits in the root-controlled database and directory. Use the gateway's storage
+budget and a clock width at least as large as its configured bound. The signed run binds this
+connector declaration alongside the executable digest, schemas, repository scope and ceiling.
+
+The private descriptor RPC sends `suspend/initiate` after its normal hello. Its parameters are
+the ordinary `call` object, `idempotency_key`, `host_wait_token` and `deadline_anchor_utc_hi_ms`.
+A worker may reply with `result` or `suspend/pending` and then exits. A producer can later
+submit the operation's JSON result to the gateway's authenticated webhook for that token.
+The host checks the connector result schema and the compiled AFL result type. The gateway
+retains the callback for replay through the registered horizon.
+
+`af lang resume RUN` checks the recorded token for a timely callback. A pending run reports
+`suspended_call`. A process restart can recover a callback even if initiation lost its reply.
+A claimed initiation keeps its original reservation and is never sent a second time. The
+runtime clamps a parked wait to the earlier of the initiation anchor and the suspended time
+plus the compiled suspend timeout. Signed Git publication and provider harnesses retain their
+own dispatch paths.

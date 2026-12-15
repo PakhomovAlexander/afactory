@@ -111,8 +111,10 @@ dependencies = [
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
+ "rusqlite",
  "serde",
  "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -136,6 +138,7 @@ dependencies = [
 name = "af-gateway"
 version = "0.15.4"
 dependencies = [
+ "af-contracts",
  "af-redact",
  "clap",
  "hmac",

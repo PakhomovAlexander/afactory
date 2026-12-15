@@ -421,7 +421,7 @@ impl Reducer {
             .as_ref()
             .and_then(|j| j.execution.as_ref())
             .map(|exec| exec.host);
-        boolean(&self.eval_with_host(expr, state, host)?)
+        boolean(&self.eval_with_host(expr, state, Some(host))?)
     }
 
     fn eval_phase2_until(
@@ -437,7 +437,7 @@ impl Reducer {
             .as_ref()
             .and_then(|j| j.execution.as_ref())
             .map(|exec| exec.host);
-        boolean(&self.eval_with_host(expr, phase2_state, host)?)
+        boolean(&self.eval_with_host(expr, phase2_state, Some(host))?)
     }
 
     fn eval_exhaust(&self, exhaust: &Value, state: &State) -> Result<(MonitorOutcome, String)> {

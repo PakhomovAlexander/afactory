@@ -18,8 +18,10 @@ base64 = "0.23.1"
 num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order"] }
+thiserror = "2.0.20"
 
 [features]
 # Phase spans for the performance laboratory's diagnostic builds (ADR-0174). Off by default and

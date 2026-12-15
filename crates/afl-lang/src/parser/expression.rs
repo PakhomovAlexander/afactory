@@ -249,12 +249,6 @@ impl<'s> Parser<'s> {
                     Postfix::TupleIndex(self.take_name())
                 } else {
                     let member = self.member()?;
-                    if member.kind == "settled"
-                        && suffixes.is_empty()
-                        && matches!(&base.kind, ExpressionKind::Name(name) if is_identifier(name.kind))
-                    {
-                        self.defer(self.span(start), DeferredFeature::Settled);
-                    }
                     Postfix::Member(member)
                 }
             } else if self.at(LParen) {
@@ -329,7 +323,6 @@ impl<'s> Parser<'s> {
         let argument = match name.kind {
             "frame_key" => None,
             "settled" => {
-                self.defer(name.span, DeferredFeature::Settled);
                 let spelling = self.spelling(StringLiteral, "a string literal")?;
                 Some(Box::new(Node {
                     span: spelling.span,

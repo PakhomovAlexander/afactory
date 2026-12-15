@@ -4,12 +4,20 @@
 //! a conservative host time for expiry checks. The approval module authenticates
 //! decisions before they can reach the atomic reservation transaction.
 
+mod clock;
+mod grant;
 mod memory;
 mod monitor;
 mod path;
 mod schema;
 mod wal;
 
+pub use clock::ClockEvidence;
+pub use grant::{
+    GrantChargeOutcome, GrantChargeRequest, GrantRecord, InitiateSuspendWait, SuspendProbeUsage,
+    SuspendWaitKey, SuspendWaitPhase, SuspendWaitRecord,
+};
+pub(crate) use grant::{SuspendProbePhase, SuspendWaitIdentity};
 pub use memory::{
     BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, CasPutResult, EventLogAppend,
     EventLogAppendResult, EventLogEntry, KvEntry, MemoryScopeKey,
@@ -29,7 +37,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@29";
+pub const STORE_ID: &str = "afl/store@31";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -43,8 +51,14 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@29 database")]
+    #[error("unrecognized or malformed afl/store@31 database")]
     Unrecognized,
+    #[error("invalid or rolled back run clock")]
+    InvalidClock,
+    #[error("bounded grant send limit exhausted")]
+    GrantExhausted,
+    #[error("bounded grant expired")]
+    GrantExpired,
     #[error("invalid {0}")]
     Invalid(&'static str),
     #[error("missing {0}")]
@@ -64,7 +78,7 @@ pub enum Error {
 }
 
 /// Run-independent spelling produced by the reducer for a structural frame.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct FrameKey(String);
 
 impl FrameKey {
@@ -221,6 +235,9 @@ pub(crate) struct WatchResult {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RunClock {
     pub boot_id: String,
+    pub anchor_boot_ms: i64,
+    pub anchor_utc_ms: i64,
+    pub last_raw_utc_ms: i64,
     pub boot_ms: i64,
     pub elapsed_ms: i64,
     pub utc_upper_ms: i64,
@@ -286,17 +303,23 @@ impl Store {
     }
 
     pub(crate) fn update_run_clock<T, E: From<Error>>(
-        &mut self,
+        &self,
         run_id: &str,
-        advance: impl FnOnce(Option<&RunClock>) -> std::result::Result<(RunClock, T), E>,
+        advance: impl FnOnce(Option<&RunClock>, bool, bool) -> std::result::Result<(RunClock, T), E>,
     ) -> std::result::Result<(RunClock, T), E> {
-        let tx = self.writer()?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)
+                .map_err(Error::from)?;
         let saved = tx
             .query_row(
-                "SELECT boot_id, boot_ms, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
+                "SELECT boot_id, boot_ms, elapsed_ms, utc_upper_ms, anchor_boot_ms, anchor_utc_ms, last_raw_utc_ms
+                 FROM run_clocks WHERE run_id = ?1",
                 [run_id],
                 |row| {
                     Ok(RunClock {
+                        anchor_boot_ms: row.get(4)?,
+                        anchor_utc_ms: row.get(5)?,
+                        last_raw_utc_ms: row.get(6)?,
                         boot_id: row.get(0)?,
                         boot_ms: row.get(1)?,
                         elapsed_ms: row.get(2)?,
@@ -306,19 +329,34 @@ impl Store {
             )
             .optional()
             .map_err(Error::from)?;
-        let (clock, observation) = advance(saved.as_ref())?;
+        let (has_wait, has_monitor) = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM suspend_waits WHERE run_id = ?1),
+                        EXISTS(SELECT 1 FROM monitor_epochs WHERE run_id = ?1 AND phase != 'completed')",
+                [run_id],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .map_err(Error::from)?;
+        let (clock, observation) = advance(saved.as_ref(), has_wait, has_monitor)?;
         if saved.as_ref() != Some(&clock) {
             tx.execute(
-                "INSERT INTO run_clocks VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO run_clocks
+                    (run_id, boot_id, boot_ms, elapsed_ms, utc_upper_ms, anchor_boot_ms, anchor_utc_ms, last_raw_utc_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (run_id) DO UPDATE SET boot_id = excluded.boot_id,
                     boot_ms = excluded.boot_ms, elapsed_ms = excluded.elapsed_ms,
-                    utc_upper_ms = excluded.utc_upper_ms",
+                    utc_upper_ms = excluded.utc_upper_ms,
+                    anchor_boot_ms = excluded.anchor_boot_ms, anchor_utc_ms = excluded.anchor_utc_ms,
+                    last_raw_utc_ms = excluded.last_raw_utc_ms",
                 params![
                     run_id,
                     clock.boot_id,
                     clock.boot_ms,
                     clock.elapsed_ms,
-                    clock.utc_upper_ms
+                    clock.utc_upper_ms,
+                    clock.anchor_boot_ms,
+                    clock.anchor_utc_ms,
+                    clock.last_raw_utc_ms,
                 ],
             )
             .map_err(Error::from)?;
@@ -334,7 +372,7 @@ impl Store {
         bytes: &[u8],
     ) -> Result<()> {
         let tx = self.writer()?;
-        write_checkpoint(&tx, run_id, frame, bytes)?;
+        insert_checkpoint(&tx, run_id, frame, bytes)?;
         tx.commit()?;
         Ok(())
     }
@@ -548,7 +586,7 @@ impl Store {
 
     /// Reserves an effect that requires no decision receipt according to the reducer.
     pub fn reserve_effect(&mut self, effect: &EffectRequest) -> Result<Reservation> {
-        self.reserve(effect, None, None, None)
+        self.reserve(effect, None, None, None, false)
     }
 
     /// Consumes the exact receipt and reserves its effect in one durable transaction.
@@ -562,7 +600,7 @@ impl Store {
         budget: Option<AttemptBudget>,
         checkpoint: Option<(&FrameKey, &[u8])>,
     ) -> Result<Reservation> {
-        self.reserve(effect, Some((receipt, now_ms)), budget, checkpoint)
+        self.reserve(effect, Some((receipt, now_ms)), budget, checkpoint, false)
     }
 
     fn reserve(
@@ -571,6 +609,7 @@ impl Store {
         endorsement: Option<(&DecisionReceipt, i64)>,
         budget: Option<AttemptBudget>,
         checkpoint: Option<(&FrameKey, &[u8])>,
+        granted: bool,
     ) -> Result<Reservation> {
         let tx = self.writer()?;
         let recorded = read_effect(&tx, &effect.key)?;
@@ -580,23 +619,45 @@ impl Store {
             {
                 return Err(Error::Conflict("effect reservation"));
             }
-        } else if endorsement.is_none() && afl_ir::is_remote_mutation(&effect.consumer.op_id) {
-            return Err(Error::Invalid("remote mutation requires signed approval"));
-        } else if tx.execute(
-            "INSERT INTO effects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'reserved', NULL)
-             ON CONFLICT (authority_id, idem) DO NOTHING",
-            params![
-                effect.key.authority_instance_id,
-                effect.key.effect_id,
-                effect.idempotency_key,
-                effect.run_id,
-                effect.frame.as_str(),
-                effect.consumer.op_id,
-                effect.consumer.args_jcs
-            ],
-        )? == 0
-        {
-            return Err(Error::Conflict("effect idempotency key"));
+        } else {
+            if endorsement.is_none() && afl_ir::is_remote_mutation(&effect.consumer.op_id) {
+                let grant_authorized = granted
+                    && tx
+                        .prepare(
+                            "SELECT 1 FROM grant_ledger
+                             WHERE authority_instance_id = ?1
+                               AND effect_id = ?2
+                               AND run_id = ?3
+                               AND call_frame_key = ?4
+                               AND op_id = ?5",
+                        )?
+                        .exists(params![
+                            effect.key.authority_instance_id,
+                            effect.key.effect_id,
+                            effect.run_id,
+                            effect.frame.as_str(),
+                            effect.consumer.op_id,
+                        ])?;
+                if !grant_authorized {
+                    return Err(Error::Invalid("remote mutation requires signed approval"));
+                }
+            }
+            if tx.execute(
+                "INSERT INTO effects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'reserved', NULL)
+                 ON CONFLICT (authority_id, idem) DO NOTHING",
+                params![
+                    effect.key.authority_instance_id,
+                    effect.key.effect_id,
+                    effect.idempotency_key,
+                    effect.run_id,
+                    effect.frame.as_str(),
+                    effect.consumer.op_id,
+                    effect.consumer.args_jcs
+                ],
+            )? == 0
+            {
+                return Err(Error::Conflict("effect idempotency key"));
+            }
         }
 
         if let Some(budget) = budget {
@@ -654,7 +715,7 @@ impl Store {
             bind_receipt(&tx, receipt, effect, now_ms, recorded.is_some())?;
         }
         if let Some((frame, bytes)) = checkpoint {
-            write_checkpoint(&tx, &effect.run_id, frame, bytes)?;
+            insert_checkpoint(&tx, &effect.run_id, frame, bytes)?;
         }
 
         tx.commit()?;
@@ -669,21 +730,44 @@ impl Store {
         effect: &EffectRequest,
         budget: AttemptBudget,
     ) -> Result<Reservation> {
-        self.reserve(effect, None, Some(budget), None)
+        self.reserve(effect, None, Some(budget), None, false)
+    }
+
+    pub(crate) fn reserve_granted_operation(
+        &mut self,
+        effect: &EffectRequest,
+        budget: AttemptBudget,
+    ) -> Result<Reservation> {
+        self.reserve(effect, None, Some(budget), None, true)
     }
 
     /// A committed entitlement may be claimed after restart. Once claimed it
     /// can only be reconciled, since the sender might already have gone out.
-    pub(crate) fn claim_launch(&mut self, key: &EffectKey) -> Result<bool> {
-        self.claim_operation_launch(key, None)
-    }
-
     pub(crate) fn claim_operation_launch(
         &mut self,
         key: &EffectKey,
+        grant_time: Option<i64>,
+    ) -> Result<bool> {
+        self.claim_timed(key, grant_time, None)
+    }
+
+    pub(crate) fn claim_watch_launch(&mut self, key: &EffectKey, started: i64) -> Result<bool> {
+        self.claim_timed(key, None, Some(started))
+    }
+
+    fn claim_timed(
+        &mut self,
+        key: &EffectKey,
+        grant_time: Option<i64>,
         watch_started_utc_ms: Option<i64>,
     ) -> Result<bool> {
         let tx = self.writer()?;
+        if let Some(now_ms) = grant_time
+            && !launch_recorded(&tx, key)?
+            && now_ms >= grant::paid_grant_expiry(&tx, key)?
+        {
+            return Err(Error::GrantExpired);
+        }
         let claimed = tx.execute(
             "UPDATE operation_attempts SET launched = 1, watch_started_utc_ms = ?3,
                 watch_dispatched = CASE WHEN ?3 IS NOT NULL THEN 0 END
@@ -814,22 +898,12 @@ impl Store {
     }
 
     pub(crate) fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
-        Ok(self.connection().query_row(
-            "SELECT launched FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2",
-            params![key.authority_instance_id, key.effect_id],
-            |row| row.get(0),
-        )?)
+        launch_recorded(self.connection(), key)
     }
 
     pub(crate) fn note_unknown(&mut self, key: &EffectKey) -> Result<()> {
         let tx = self.writer()?;
-        tx.execute(
-            "UPDATE effects SET state = 'ambiguous'
-             WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved'
-               AND EXISTS (SELECT 1 FROM operation_attempts
-                           WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1 AND watch_dispatched IS NOT 0)",
-            params![key.authority_instance_id, key.effect_id],
-        )?;
+        note_unknown(&tx, key)?;
         tx.commit()?;
         Ok(())
     }
@@ -1035,23 +1109,6 @@ fn read_run(conn: &Connection, run_id: &str) -> Result<Option<RunHeader>> {
         .optional()?)
 }
 
-fn write_checkpoint(
-    tx: &rusqlite::Transaction<'_>,
-    run_id: &str,
-    frame: &FrameKey,
-    bytes: &[u8],
-) -> Result<()> {
-    if tx.execute(
-        "INSERT INTO checkpoints VALUES (?1, ?2, ?3) ON CONFLICT (run_id, frame_key) DO NOTHING",
-        params![run_id, frame.as_str(), bytes],
-    )? == 0
-        && read_checkpoint(tx, run_id, frame)?.as_deref() != Some(bytes)
-    {
-        return Err(Error::Conflict("checkpoint"));
-    }
-    Ok(())
-}
-
 fn read_checkpoint(conn: &Connection, run_id: &str, frame: &FrameKey) -> Result<Option<Vec<u8>>> {
     Ok(conn
         .query_row(
@@ -1148,6 +1205,42 @@ fn read_effect(conn: &Connection, key: &EffectKey) -> Result<Option<StoredEffect
         })
     })
     .transpose()
+}
+
+fn launch_recorded(conn: &Connection, key: &EffectKey) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT launched FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2",
+        params![key.authority_instance_id, key.effect_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn note_unknown(conn: &Connection, key: &EffectKey) -> Result<()> {
+    conn.execute(
+        "UPDATE effects SET state = 'ambiguous'
+         WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved'
+           AND EXISTS (SELECT 1 FROM operation_attempts
+                       WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1 AND watch_dispatched IS NOT 0)",
+        params![key.authority_instance_id, key.effect_id],
+    )?;
+    Ok(())
+}
+
+fn insert_checkpoint(
+    conn: &Connection,
+    run_id: &str,
+    frame: &FrameKey,
+    bytes: &[u8],
+) -> Result<()> {
+    if conn.execute(
+        "INSERT INTO checkpoints VALUES (?1, ?2, ?3) ON CONFLICT (run_id, frame_key) DO NOTHING",
+        params![run_id, frame.as_str(), bytes],
+    )? == 0
+        && read_checkpoint(conn, run_id, frame)?.as_deref() != Some(bytes)
+    {
+        return Err(Error::Conflict("checkpoint"));
+    }
+    Ok(())
 }
 
 fn bind_receipt(

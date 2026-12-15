@@ -22,7 +22,7 @@ pub use inference::{
 };
 use protocol::{
     AgentMessage, ArtifactResult, Call, EffectClass, Hello, HostMessage, InferenceResult,
-    MAX_FRAME_BYTES, MountHandle, MountTransport,
+    MAX_FRAME_BYTES, MountHandle, MountTransport, SuspendInitiation,
 };
 use protocol::{
     PermitResult, Protocol, ToolDescriptor, WatchOutcome, WatchReply, read_frame, write_frame,
@@ -196,6 +196,14 @@ enum Transport {
     RpcFd(Vec<UnixMount>),
 }
 
+/// Host-owned identity of a durably recorded wait.
+#[derive(Clone, Copy)]
+pub struct WaitIdentity<'a> {
+    pub host_wait_token: &'a str,
+    pub idempotency_key: &'a str,
+    pub deadline_anchor_utc_hi_ms: i64,
+}
+
 impl Connector {
     pub fn new(
         program: PathBuf,
@@ -220,6 +228,13 @@ impl Connector {
         })
     }
 
+    pub fn validate_arguments(&self, operation: &str, value: &Value) -> Result<(), Error> {
+        self.operations
+            .get(operation)
+            .ok_or(Error::OperationUnavailable)?
+            .validate_arguments(value)
+    }
+
     pub fn invoke(&self, invocation: Invocation<'_>) -> Result<Value, Error> {
         self.invoke_using(invocation, confinement::command)
     }
@@ -236,6 +251,24 @@ impl Connector {
             invocation,
             Transport::RpcFd(mounts),
             None,
+            None,
+            confinement::command,
+        )?
+        .ok_or(Error::InvalidResult)
+    }
+
+    /// Initiate a wait over the same confined one-shot descriptor transport.
+    #[cfg(unix)]
+    pub fn initiate_wait(
+        &self,
+        invocation: Invocation<'_>,
+        identity: WaitIdentity<'_>,
+    ) -> Result<Option<Value>, Error> {
+        self.invoke_inner(
+            invocation,
+            Transport::RpcFd(Vec::new()),
+            None,
+            Some(identity),
             confinement::command,
         )
     }
@@ -263,9 +296,14 @@ impl Connector {
         ro_mounts: Vec<ReadOnlyMount>,
         rw_mounts: Vec<ReadWriteMount>,
     ) -> Result<Value, Error> {
-        self.invoke_inner(invocation, Transport::RpcFd(mounts), None, move |program| {
-            confinement::command_with_mounts(program, &ro_mounts, &rw_mounts)
-        })
+        self.invoke_inner(
+            invocation,
+            Transport::RpcFd(mounts),
+            None,
+            None,
+            move |program| confinement::command_with_mounts(program, &ro_mounts, &rw_mounts),
+        )?
+        .ok_or(Error::InvalidResult)
     }
 
     /// Collect a terminal watch reply through the same confined descriptor transport.
@@ -275,8 +313,10 @@ impl Connector {
             invocation,
             Transport::RpcFd(Vec::new()),
             None,
+            None,
             confinement::command,
         )
+        .and_then(|reply| reply.ok_or(Error::InvalidResult))
         .or_else(|error| match error {
             Error::Remote(_) => Ok(WatchReply {
                 outcome: WatchOutcome::ReadFailed {},
@@ -306,8 +346,10 @@ impl Connector {
             invocation,
             Transport::RpcFd(mounts),
             Some((permit, transport)),
+            None,
             confinement::command,
-        )
+        )?
+        .ok_or(Error::InvalidResult)
     }
 
     fn invoke_using(
@@ -315,7 +357,8 @@ impl Connector {
         invocation: Invocation<'_>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Value, Error> {
-        self.invoke_inner(invocation, Transport::Pipes, None, launch)
+        self.invoke_inner(invocation, Transport::Pipes, None, None, launch)?
+            .ok_or(Error::InvalidResult)
     }
 
     fn invoke_inner(
@@ -323,10 +366,12 @@ impl Connector {
         invocation: Invocation<'_>,
         transport: Transport,
         inference: Option<(InferencePermit, &mut dyn InferenceTransport)>,
+        wait: Option<WaitIdentity<'_>>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
-    ) -> Result<Value, Error> {
-        self.invoke_with_reply(invocation, transport, inference, launch)
-            .and_then(call_result)
+    ) -> Result<Option<Value>, Error> {
+        self.invoke_with_reply(invocation, transport, inference, wait, launch)?
+            .map(call_result)
+            .transpose()
     }
 
     fn invoke_with_reply(
@@ -334,8 +379,9 @@ impl Connector {
         invocation: Invocation<'_>,
         transport: Transport,
         inference: Option<(InferencePermit, &mut dyn InferenceTransport)>,
+        wait: Option<WaitIdentity<'_>>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
-    ) -> Result<WatchReply, Error> {
+    ) -> Result<Option<WatchReply>, Error> {
         // A custom subprocess declaration cannot stand in for a built-in provider route.
         if invocation.operation == "@std/agent.run@1" {
             return Err(Error::ProviderTransportUnavailable);
@@ -435,7 +481,16 @@ impl Connector {
         };
         // Serialize before launch: invalid or oversized input never reaches an agent.
         let mut call_frame = Vec::new();
-        write_frame(&mut call_frame, &HostMessage::Call(call))?;
+        let message = match wait {
+            Some(identity) => HostMessage::SuspendInitiate(SuspendInitiation {
+                call,
+                host_wait_token: identity.host_wait_token.into(),
+                idempotency_key: identity.idempotency_key.into(),
+                deadline_anchor_utc_hi_ms: identity.deadline_anchor_utc_hi_ms,
+            }),
+            None => HostMessage::Call(call),
+        };
+        write_frame(&mut call_frame, &message)?;
 
         let (send, receive) = mpsc::sync_channel::<Vec<u8>>(0);
         let abort = AtomicBool::new(false);
@@ -465,25 +520,33 @@ impl Connector {
                     let message = read_frame(stdout)?;
                     check_active()?;
                     match message {
-                        AgentMessage::Result(value) => {
-                            if has_inference && !inference_delivered {
-                                return Err(Error::InvalidResult);
-                            }
+                        message @ (AgentMessage::Result(_) | AgentMessage::SuspendPending) => {
+                            let value = match message {
+                                AgentMessage::Result(value)
+                                    if !has_inference || inference_delivered =>
+                                {
+                                    operation.validate_result(&value)?;
+                                    Some(value)
+                                }
+                                AgentMessage::SuspendPending if wait.is_some() => None,
+                                _ => return Err(Error::InvalidResult),
+                            };
                             drop(send); // EOF on stdin before asking the agent to exit.
-                            operation.validate_result(&value)?;
                             if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
                                 return Err(Error::Frame);
                             }
-                            return Ok(WatchReply {
+                            return Ok(value.map(|value| WatchReply {
                                 outcome: WatchOutcome::Completed { value },
                                 usage: None,
-                            });
+                            }));
                         }
-                        AgentMessage::Error(_) if has_inference => return Err(Error::AgentFailed),
+                        AgentMessage::Error(_) if has_inference || wait.is_some() => {
+                            return Err(Error::AgentFailed);
+                        }
                         AgentMessage::Error(message) => {
                             return Err(Error::Remote(sanitize(&message)));
                         }
-                        AgentMessage::WatchResult(reply) if !has_inference => {
+                        AgentMessage::WatchResult(reply) if !has_inference && wait.is_none() => {
                             drop(send);
                             if let WatchOutcome::Completed { value } = &reply.outcome {
                                 operation.validate_result(value)?;
@@ -491,7 +554,7 @@ impl Connector {
                             if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
                                 return Err(Error::Frame);
                             }
-                            return Ok(reply);
+                            return Ok(Some(reply));
                         }
                         AgentMessage::WatchResult(_) => return Err(Error::InvalidResult),
                         AgentMessage::ConsumePermit(token) => {
@@ -607,6 +670,7 @@ impl Connector {
             }
             // Only a complete small capture is eligible for diagnostic redaction.
             if !has_inference
+                && wait.is_none()
                 && !output.stderr_held
                 && output.truncation.stderr.is_none()
                 && (1..=4096).contains(&output.stderr.len())

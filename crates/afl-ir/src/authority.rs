@@ -487,7 +487,12 @@ impl<'s> Compiler<'s> {
         Ok((quorum, group))
     }
 
-    fn named_owner_group(&self, scope: &Scope, name: &str, span: Span) -> Result<String> {
+    pub(crate) fn named_owner_group(
+        &self,
+        scope: &Scope,
+        name: &str,
+        span: Span,
+    ) -> Result<String> {
         let group = name
             .strip_prefix("policy.")
             .filter(|group| !group.contains('.'))

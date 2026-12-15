@@ -18,6 +18,8 @@ pub(crate) const TIMING: &[&str] = &[
     "retry_backoff",
     "cancel_grace",
     "reconcile_timeout",
+    "suspend_timeout",
+    "execution_mode",
 ];
 const AGENT_PROPS: &[&str] = &[
     "provider",
@@ -44,12 +46,34 @@ pub(crate) fn validate_timing(props: &Props<'_>) -> Result<()> {
                 integer(expr).ok_or_else(|| {
                     error("E0702", expr.span, "expected finite nonnegative retries")
                 })?;
+            } else if *key == "execution_mode" {
+                parse_execution_mode(expr)?;
             } else {
                 duration(expr)?;
             }
         }
     }
     Ok(())
+}
+
+fn parse_execution_mode(expr: &Expression<'_>) -> Result<Option<&'static str>> {
+    let mode = string(expr).or_else(|| match &expr.kind {
+        ExpressionKind::Name(name) => Some(name.kind.to_owned()),
+        _ => None,
+    });
+    match mode.as_deref() {
+        Some("sync") => Ok(None),
+        Some("suspend_wait") => Ok(Some("suspend_wait")),
+        _ => Err(error(
+            "E0201",
+            expr.span,
+            "execution_mode must be \"sync\" or \"suspend_wait\"",
+        )),
+    }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 pub(crate) fn named<'s>(args: &'s [Argument<'s>]) -> Result<Props<'s>> {
@@ -77,13 +101,50 @@ pub(crate) struct Timing {
     retry_backoff_ms: u64,
     cancel_grace_ms: u64,
     reconcile_timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "is_zero")]
+    suspend_timeout_ms: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    reconcile_active_bound_ms: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    initiate_active_bound_ms: u64,
 }
 
 impl Timing {
-    pub(crate) fn new(props: &Props<'_>, span: Span, reconcile: bool) -> Result<Self> {
+    pub(crate) fn new(
+        props: &Props<'_>,
+        span: Span,
+        reconcile: bool,
+        restrict_suspend_wait: bool,
+    ) -> Result<Self> {
         validate_timing(props)?;
         let timeout_ms = duration(required(props, "timeout", span, "E0702")?)?;
         let time = |name| props.get(name).map(|expr| duration(expr)).transpose();
+        let execution_mode = props
+            .get("execution_mode")
+            .map(|expr| parse_execution_mode(expr))
+            .transpose()?
+            .flatten();
+        let is_suspend_wait = execution_mode == Some("suspend_wait");
+        if is_suspend_wait && restrict_suspend_wait {
+            return Err(error(
+                "E0701",
+                span,
+                "suspend_wait is forbidden for synchronous-only operations and in hooks, cleanups, obligations, and pure blocks",
+            ));
+        }
+        let suspend_timeout_ms = if is_suspend_wait {
+            duration(required(props, "suspend_timeout", span, "E0702")?)?
+        } else if props.contains_key("suspend_timeout") {
+            return Err(error(
+                "E0702",
+                span,
+                "suspend_timeout requires execution_mode = \"suspend_wait\"",
+            ));
+        } else {
+            0
+        };
         if !reconcile && props.contains_key("reconcile_timeout") {
             return Err(error(
                 "E0702",
@@ -91,19 +152,60 @@ impl Timing {
                 "reconcile_timeout requires a reconcilable operation",
             ));
         }
+        let retries = props
+            .get("retries")
+            .and_then(|expr| integer(expr))
+            .unwrap_or(0);
+        let retry_backoff_ms = time("retry_backoff")?.unwrap_or(0);
+        let cancel_grace_ms = time("cancel_grace")?.unwrap_or(0);
+        let reconcile_timeout_ms = if reconcile {
+            time("reconcile_timeout")?.unwrap_or(timeout_ms)
+        } else {
+            0
+        };
+        let overflow = || error("E0701", span, "attempt time bound overflow");
+        let attempts = retries.checked_add(1).ok_or_else(overflow)?;
+        let reconcile_per_attempt = if reconcile_timeout_ms > 0 {
+            reconcile_timeout_ms
+                .checked_add(cancel_grace_ms)
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
+        let reconcile_active_bound_ms = if is_suspend_wait {
+            attempts
+                .checked_mul(reconcile_per_attempt)
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
+        let initiate_active_bound_ms = if is_suspend_wait {
+            timeout_ms
+                .checked_mul(attempts)
+                .and_then(|t| {
+                    retries
+                        .checked_mul(retry_backoff_ms)
+                        .and_then(|b| t.checked_add(b))
+                })
+                .and_then(|t| {
+                    retries
+                        .checked_mul(reconcile_per_attempt)
+                        .and_then(|r| t.checked_add(r))
+                })
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
         Ok(Self {
             timeout_ms,
-            retries: props
-                .get("retries")
-                .and_then(|expr| integer(expr))
-                .unwrap_or(0),
-            retry_backoff_ms: time("retry_backoff")?.unwrap_or(0),
-            cancel_grace_ms: time("cancel_grace")?.unwrap_or(0),
-            reconcile_timeout_ms: if reconcile {
-                time("reconcile_timeout")?.unwrap_or(timeout_ms)
-            } else {
-                0
-            },
+            retries,
+            retry_backoff_ms,
+            cancel_grace_ms,
+            reconcile_timeout_ms,
+            execution_mode,
+            suspend_timeout_ms,
+            reconcile_active_bound_ms,
+            initiate_active_bound_ms,
         })
     }
 
@@ -132,6 +234,7 @@ impl Timing {
             .ok_or_else(overflow)?;
         Ok(Bound {
             active_ms,
+            wait_ms: self.suspend_timeout_ms,
             agent_attempts: if agent { attempts } else { 0 },
             ..Bound::default()
         })
@@ -208,6 +311,9 @@ impl<'s> Compiler<'s> {
                 },
                 None,
             ),
+            StepKind::Grant { args, properties } => {
+                self.grant_step(scope, path, args, properties, step.span)
+            }
             _ => self.control_step(scope, path, step),
         }
     }
@@ -274,6 +380,14 @@ impl<'s> Compiler<'s> {
             }
         }
         let endorsement = props.remove("endorse_with");
+        let grant_expr = props.remove("grant");
+        if grant_expr.is_some() && (endorsement.is_some() || approval.is_some()) {
+            return Err(error(
+                "E0506",
+                span,
+                "call cannot combine grant with endorse_with or with approval",
+            ));
+        }
         let allowed = op.args.iter().map(|(key, _)| *key).collect::<Vec<_>>();
         only(&props, &allowed)?;
         let mut args = BTreeMap::new();
@@ -376,9 +490,59 @@ impl<'s> Compiler<'s> {
                 ));
             }
         };
+        let grant_val = if let Some(expr) = grant_expr {
+            let value = self.expr(scope, expr)?;
+            let Some(grant_path) = value.grant.as_deref() else {
+                return Err(error(
+                    "E0401",
+                    expr.span,
+                    "grant argument must reference a bounded grant handle",
+                ));
+            };
+            let binding = scope
+                .grants
+                .get(grant_path)
+                .ok_or_else(|| error("E0401", expr.span, "unknown grant handle in scope"))?;
+            if !binding.targets.contains(&id) {
+                return Err(error(
+                    "E0401",
+                    expr.span,
+                    format!("grant does not authorize target operation `{id}`"),
+                ));
+            }
+            for (scope_key, scope_ty) in &binding.scope_types {
+                let Some(arg_val) = args.get(scope_key) else {
+                    return Err(error(
+                        "E0401",
+                        span,
+                        format!("granted call omits scoped argument `{scope_key}`"),
+                    ));
+                };
+                if !scope_ty.accepts(&arg_val.ty) {
+                    return Err(error(
+                        "E0401",
+                        span,
+                        format!("granted call argument `{scope_key}` type mismatches grant scope"),
+                    ));
+                }
+            }
+            Some((
+                grant_path.to_owned(),
+                value,
+                binding
+                    .scope_types
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>(),
+            ))
+        } else {
+            None
+        };
         let effective_pc = if let Some(receipt) = &receipt {
             self.consume(scope, receipt, &id, &args, op.exclusion, span)?;
             Trust::HumanSigned
+        } else if grant_val.is_some() {
+            Trust::VerifiedOp
         } else {
             scope.pc
         };
@@ -391,9 +555,12 @@ impl<'s> Compiler<'s> {
         }
         if receipt.is_none()
             && op.min_pc == Trust::VerifiedOp
-            && args
-                .values()
-                .any(|value| !value.trust.meet(scope.pc).satisfies(Trust::VerifiedOp))
+            && args.iter().any(|(key, value)| {
+                let grant_scoped = grant_val
+                    .as_ref()
+                    .is_some_and(|(_, _, scope_keys)| scope_keys.contains(key));
+                !grant_scoped && !value.trust.meet(scope.pc).satisfies(Trust::VerifiedOp)
+            })
         {
             return Err(error(
                 "E0401",
@@ -404,8 +571,13 @@ impl<'s> Compiler<'s> {
         let args_trust = if receipt.is_some() {
             Trust::HumanSigned
         } else {
-            args.values()
-                .fold(Trust::Top, |trust, value| trust.meet(value.trust))
+            args.iter()
+                .filter(|(key, _)| {
+                    !grant_val
+                        .as_ref()
+                        .is_some_and(|(_, _, scope_keys)| scope_keys.contains(*key))
+                })
+                .fold(Trust::Top, |trust, (_, value)| trust.meet(value.trust))
         };
         let observation_attested =
             op.observation && self.trust.is_none_or(|trust| trust.allows_observation(&id));
@@ -487,7 +659,12 @@ impl<'s> Compiler<'s> {
             })
             .collect();
         let result = Value::record(field_values).reference(path);
-        let timing = Timing::new(&timing, span, op.reconcile)?;
+        let timing = Timing::new(
+            &timing,
+            span,
+            op.reconcile,
+            scope.restrict_decisions || scope.pure,
+        )?;
         let bound = timing.bound(span, false)?.add(wait, span)?;
         let completion = if op.observation && !observation_attested {
             Trust::Untrusted
@@ -503,6 +680,10 @@ impl<'s> Compiler<'s> {
             "operation": id, "args": args, "timing": timing, "endorse_with": receipt.map(|v| v.expression),
             "pc_entry": effective_pc, "completion": completion, "result_type": result.ty,
         });
+        if let Some((grant_path, grant_value, _)) = grant_val {
+            operands["grant"] = grant_value.expression;
+            operands["grant_path"] = json!(grant_path);
+        }
         if !op.attested_independent_of.is_empty() {
             operands["attested_independent_of"] = json!(op.attested_independent_of);
             operands["attestation_backed_by"] = json!("harness_integrity_digest");
@@ -622,7 +803,7 @@ impl<'s> Compiler<'s> {
             }
         }
         let result = Value::record(field_values).reference(path);
-        let timing = Timing::new(&timing, span, false)?;
+        let timing = Timing::new(&timing, span, false, true)?;
         let bound = timing.bound(span, false)?.add(wait, span)?;
         let completion = Trust::VerifiedOp;
         self.emit(
@@ -862,7 +1043,7 @@ impl<'s> Compiler<'s> {
             }
             args.insert("input", value);
         }
-        let timing = Timing::new(&props, span, false)?;
+        let timing = Timing::new(&props, span, false, true)?;
         let bound = timing.bound(span, true)?;
         let completion = args
             .values()

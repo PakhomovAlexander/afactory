@@ -1209,7 +1209,7 @@ fn provider_usage_settles_once_and_ambiguous_attempt_keeps_its_ceiling() {
         store.reserve_operation(&first, budget).unwrap(),
         Reservation::Send
     );
-    assert!(store.claim_launch(&first.key).unwrap());
+    assert!(store.claim_operation_launch(&first.key, None).unwrap());
     assert!(matches!(
         store.reserve_operation(&second, budget),
         Err(Error::Budget)
@@ -1232,12 +1232,12 @@ fn provider_usage_settles_once_and_ambiguous_attempt_keeps_its_ceiling() {
         store.reserve_operation(&first, budget).unwrap(),
         Reservation::Replay(EffectState::Completed(b"{}".to_vec())),
     );
-    assert!(!store.claim_launch(&first.key).unwrap());
+    assert!(!store.claim_operation_launch(&first.key, None).unwrap());
     assert_eq!(
         store.reserve_operation(&second, budget).unwrap(),
         Reservation::Send
     );
-    assert!(store.claim_launch(&second.key).unwrap());
+    assert!(store.claim_operation_launch(&second.key, None).unwrap());
     store.note_unknown(&second.key).unwrap();
     drop(store);
 
@@ -1246,12 +1246,74 @@ fn provider_usage_settles_once_and_ambiguous_attempt_keeps_its_ceiling() {
         store.reserve_operation(&second, budget).unwrap(),
         Reservation::Replay(EffectState::Ambiguous)
     );
-    assert!(!store.claim_launch(&second.key).unwrap());
+    assert!(!store.claim_operation_launch(&second.key, None).unwrap());
     assert!(matches!(
         store.reserve_operation(&third, budget),
         Err(Error::Budget)
     ));
     assert!(store.effect(&third.key).unwrap().is_none());
+}
+
+#[test]
+fn granted_first_launch_checks_expiry_again_after_reserving() {
+    use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let request = effect();
+    let grant_frame = frame();
+    store
+        .record_grant(&GrantRecord {
+            run_id: request.run_id.clone(),
+            frame: grant_frame.clone(),
+            grant_name: "grant".into(),
+            authority_json: br#"{"group":"owners","kind":"owner_group"}"#.to_vec(),
+            scope_jcs: br#"{"repo":"owner/project"}"#.to_vec(),
+            targets_json: br#"["@af/git@1.open_pr@1"]"#.to_vec(),
+            max_sends: 1,
+            expires_at_ms: 500,
+        })
+        .unwrap();
+    store
+        .charge_grant(&GrantChargeRequest {
+            key: &request.key,
+            run_id: &request.run_id,
+            grant_frame: &grant_frame,
+            call_frame: &request.frame,
+            op_id: &request.consumer.op_id,
+            now_ms: 499,
+        })
+        .unwrap();
+    let ceiling = Allowance {
+        cost_microusd: 0,
+        tokens: 0,
+    };
+    assert_eq!(
+        store
+            .reserve_granted_operation(
+                &request,
+                AttemptBudget {
+                    attempt: ceiling,
+                    run: ceiling
+                }
+            )
+            .unwrap(),
+        Reservation::Send
+    );
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(matches!(
+        store.claim_operation_launch(&request.key, Some(500)),
+        Err(Error::GrantExpired)
+    ));
+    assert!(!store.launch_recorded(&request.key).unwrap());
+    assert_eq!(
+        store.grant_usage(&request.run_id, &grant_frame).unwrap(),
+        Some((1, 1))
+    );
 }
 
 #[test]
@@ -1278,7 +1340,7 @@ fn rejected_provider_usage_survives_reopen_and_counts_against_run_budget() {
         store.reserve_operation(&request, budget).unwrap(),
         Reservation::Send
     );
-    assert!(store.claim_launch(&request.key).unwrap());
+    assert!(store.claim_operation_launch(&request.key, None).unwrap());
     let usage = Allowance {
         cost_microusd: 60,
         tokens: 12,
@@ -1295,7 +1357,7 @@ fn rejected_provider_usage_survives_reopen_and_counts_against_run_budget() {
         store.reserve_operation(&request, budget).unwrap(),
         Reservation::Replay(EffectState::Ambiguous)
     );
-    assert!(!store.claim_launch(&request.key).unwrap());
+    assert!(!store.claim_operation_launch(&request.key, None).unwrap());
     let mut next = request;
     next.key.effect_id = "next".into();
     next.idempotency_key = "next".into();

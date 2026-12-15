@@ -3,17 +3,18 @@
 
 use crate::auth::{IngressKind, MAX_CONTENT_TYPE_BYTES};
 use crate::error::{GatewayError, Result};
+use af_contracts::afl_callback;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
 /// On-disk schema identity for the `af-gateway` SQLite store.
-pub const GATEWAY_STORE_SCHEMA: &str = "af-gateway/store@1";
+pub use afl_callback::GATEWAY_STORE_SCHEMA;
 /// Default page size for summary listing endpoints.
 pub const DEFAULT_PAGE_LIMIT: usize = 100;
 /// Maximum page size allowed for summary listing endpoints.
 pub const MAX_PAGE_LIMIT: usize = 200;
 /// Conservative per-row metadata byte overhead accounted against durable storage capacity.
-pub const RECORD_OVERHEAD_BYTES: u64 = 256;
+pub use afl_callback::RECORD_OVERHEAD_BYTES;
 
 /// Durable byte-budget limits enforced atomically during ingress admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,63 +176,23 @@ pub struct GatewayStore {
 impl GatewayStore {
     /// Open or initialize a persistent SQLite WAL database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path)?;
-        let mut store = Self { conn };
-        store.configure_and_init()?;
-        Ok(store)
+        let mut conn = Connection::open(path)?;
+        afl_callback::initialize(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Attach to a gateway-owned store without creating it or waiting on a busy writer.
+    pub fn attach(path: &Path) -> Result<Self> {
+        Ok(Self {
+            conn: afl_callback::attach(path)?,
+        })
     }
 
     /// Open an isolated in-memory SQLite database (useful for tests).
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        let mut store = Self { conn };
-        store.configure_and_init()?;
-        Ok(store)
-    }
-
-    fn configure_and_init(&mut self) -> Result<()> {
-        self.conn.pragma_update(None, "journal_mode", "WAL")?;
-        self.conn.pragma_update(None, "synchronous", "FULL")?;
-        self.conn.pragma_update(None, "foreign_keys", "ON")?;
-        self.conn.pragma_update(None, "busy_timeout", 5_000i64)?;
-
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing_tables: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            [],
-            |row| row.get(0),
-        )?;
-
-        if existing_tables == 0 {
-            tx.execute_batch(SCHEMA_SQL)?;
-            tx.execute(
-                "INSERT INTO gateway_meta (key, value) VALUES ('schema', ?1)",
-                params![GATEWAY_STORE_SCHEMA],
-            )?;
-        } else {
-            let meta_exists: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'gateway_meta'",
-                [],
-                |row| row.get(0),
-            )?;
-            if meta_exists != 1 {
-                return Err(GatewayError::UnrecognizedStore);
-            }
-            let version: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM gateway_meta WHERE key = 'schema'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if version.as_deref() != Some(GATEWAY_STORE_SCHEMA) {
-                return Err(GatewayError::UnrecognizedStore);
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        let mut conn = Connection::open_in_memory()?;
+        afl_callback::initialize(&mut conn)?;
+        Ok(Self { conn })
     }
 
     /// Register or extend a `host_wait_token` retention horizon (and extend any early callbacks
@@ -247,60 +208,13 @@ impl GatewayStore {
         retention_until_utc_ms: u64,
         max_total_stored_bytes: u64,
     ) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let already_exists: bool = tx
-            .query_row(
-                "SELECT 1 FROM wait_tokens WHERE host_wait_token = ?1",
-                params![host_wait_token],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !already_exists {
-            let incoming_bytes =
-                (host_wait_token.len() as u64).saturating_add(RECORD_OVERHEAD_BYTES);
-            let usage = query_storage_usage(&tx)?;
-            if usage.total_stored_bytes.saturating_add(incoming_bytes) > max_total_stored_bytes {
-                return Err(GatewayError::CapacityExhausted {
-                    scope: "total",
-                    current_bytes: usage.total_stored_bytes,
-                    incoming_bytes,
-                    limit_bytes: max_total_stored_bytes,
-                });
-            }
-        }
-        let anchor_i64 = u64_to_i64(deadline_anchor_utc_hi_ms);
-        let retain_i64 = u64_to_i64(retention_until_utc_ms);
-        tx.execute(
-            "INSERT INTO wait_tokens (host_wait_token, deadline_anchor_utc_hi_ms, retention_until_utc_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(host_wait_token) DO UPDATE SET
-                 deadline_anchor_utc_hi_ms = MAX(wait_tokens.deadline_anchor_utc_hi_ms, excluded.deadline_anchor_utc_hi_ms),
-                 retention_until_utc_ms = MAX(wait_tokens.retention_until_utc_ms, excluded.retention_until_utc_ms)",
-            params![host_wait_token, anchor_i64, retain_i64],
-        )?;
-        tx.execute(
-            "UPDATE buffered_callbacks
-             SET retention_until_utc_ms = MAX(retention_until_utc_ms, ?2)
-             WHERE host_wait_token = ?1",
-            params![host_wait_token, retain_i64],
-        )?;
-        tx.execute(
-            "UPDATE uploads
-             SET retention_until_utc_ms = MAX(retention_until_utc_ms, ?2)
-             WHERE host_wait_token = ?1",
-            params![host_wait_token, retain_i64],
-        )?;
-        tx.execute(
-            "UPDATE redeliveries
-             SET expires_utc_ms = MAX(expires_utc_ms, ?2)
-             WHERE host_wait_token = ?1",
-            params![host_wait_token, retain_i64],
-        )?;
-        tx.commit()?;
-        Ok(())
+        Ok(afl_callback::register_wait_token(
+            &mut self.conn,
+            host_wait_token,
+            deadline_anchor_utc_hi_ms,
+            retention_until_utc_ms,
+            max_total_stored_bytes,
+        )?)
     }
 
     /// Atomically check `H_redelivery`, detect delivery-ID payload/content-type conflicts,
@@ -669,6 +583,22 @@ impl GatewayStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Read the earliest timely callback for this token without consuming it.
+    /// An oversized callback is detected without loading its body.
+    pub fn wait_callback(
+        &self,
+        token: &str,
+        deadline_utc_ms: i64,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(afl_callback::wait_callback(
+            &self.conn,
+            token,
+            deadline_utc_ms,
+            max_bytes,
+        )?)
     }
 
     /// Fetch a single buffered callback scoped to `(host_wait_token, callback_id)`.
@@ -1056,67 +986,9 @@ impl GatewayStore {
 }
 
 fn query_storage_usage(conn: &Connection) -> Result<StorageUsage> {
-    let overhead = u64_to_i64(RECORD_OVERHEAD_BYTES);
-    let total_callbacks: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(
-            LENGTH(CAST(callback_id AS BLOB))
-            + LENGTH(CAST(host_wait_token AS BLOB))
-            + LENGTH(CAST(h_redelivery AS BLOB))
-            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
-            + LENGTH(CAST(content_type AS BLOB))
-            + LENGTH(payload)
-            + LENGTH(CAST(payload_sha256 AS BLOB))
-            + ?1
-        ), 0) FROM buffered_callbacks",
-        params![overhead],
-        |r| r.get(0),
-    )?;
-    let total_uploads: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(
-            LENGTH(CAST(upload_id AS BLOB))
-            + LENGTH(CAST(host_wait_token AS BLOB))
-            + LENGTH(CAST(h_redelivery AS BLOB))
-            + COALESCE(LENGTH(CAST(delivery_id AS BLOB)), 0)
-            + LENGTH(CAST(content_type AS BLOB))
-            + LENGTH(payload)
-            + LENGTH(CAST(payload_sha256 AS BLOB))
-            + ?1
-        ), 0) FROM uploads",
-        params![overhead],
-        |r| r.get(0),
-    )?;
-    let total_redeliveries: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(
-            LENGTH(CAST(h_redelivery AS BLOB))
-            + COALESCE(LENGTH(CAST(delivery_scope_key AS BLOB)), 0)
-            + LENGTH(CAST(kind AS BLOB))
-            + LENGTH(CAST(host_wait_token AS BLOB))
-            + LENGTH(CAST(body_sha256 AS BLOB))
-            + LENGTH(CAST(request_content_type AS BLOB))
-            + LENGTH(CAST(response_content_type AS BLOB))
-            + LENGTH(response_body)
-            + LENGTH(CAST(side_effect_id AS BLOB))
-            + ?1
-        ), 0) FROM redeliveries",
-        params![overhead],
-        |r| r.get(0),
-    )?;
-
-    let total_wait_tokens: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(
-            LENGTH(CAST(host_wait_token AS BLOB))
-            + ?1
-        ), 0) FROM wait_tokens",
-        params![overhead],
-        |r| r.get(0),
-    )?;
-
-    let total_stored_bytes = i64_to_u64(total_callbacks)
-        .saturating_add(i64_to_u64(total_uploads))
-        .saturating_add(i64_to_u64(total_redeliveries))
-        .saturating_add(i64_to_u64(total_wait_tokens));
-
-    Ok(StorageUsage { total_stored_bytes })
+    Ok(StorageUsage {
+        total_stored_bytes: afl_callback::total_stored_bytes(conn)?,
+    })
 }
 
 fn map_callback_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BufferedCallbackSummary> {
@@ -1160,71 +1032,3 @@ fn u64_to_i64(value: u64) -> i64 {
 fn i64_to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
-
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE gateway_meta (
-    key TEXT PRIMARY KEY NOT NULL,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE wait_tokens (
-    host_wait_token TEXT PRIMARY KEY NOT NULL,
-    deadline_anchor_utc_hi_ms INTEGER NOT NULL,
-    retention_until_utc_ms INTEGER NOT NULL
-);
-
-CREATE TABLE redeliveries (
-    h_redelivery TEXT PRIMARY KEY NOT NULL,
-    delivery_scope_key TEXT UNIQUE,
-    kind TEXT NOT NULL,
-    host_wait_token TEXT NOT NULL,
-    body_sha256 TEXT NOT NULL,
-    request_content_type TEXT NOT NULL,
-    response_status INTEGER NOT NULL,
-    response_content_type TEXT NOT NULL,
-    response_body BLOB NOT NULL,
-    received_utc_ms INTEGER NOT NULL,
-    expires_utc_ms INTEGER NOT NULL,
-    side_effect_id TEXT NOT NULL
-);
-
-CREATE INDEX idx_redeliveries_token ON redeliveries (host_wait_token);
-CREATE INDEX idx_redeliveries_expires ON redeliveries (expires_utc_ms);
-
-CREATE TABLE buffered_callbacks (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    callback_id TEXT NOT NULL UNIQUE,
-    host_wait_token TEXT NOT NULL,
-    h_redelivery TEXT NOT NULL UNIQUE,
-    delivery_id TEXT,
-    content_type TEXT NOT NULL,
-    payload BLOB NOT NULL,
-    payload_sha256 TEXT NOT NULL,
-    signed_timestamp_ms INTEGER NOT NULL,
-    received_utc_ms INTEGER NOT NULL,
-    retention_until_utc_ms INTEGER NOT NULL,
-    consumed INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX idx_callbacks_token ON buffered_callbacks (host_wait_token, consumed, seq);
-CREATE INDEX idx_callbacks_retention ON buffered_callbacks (retention_until_utc_ms);
-
-CREATE TABLE uploads (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    upload_id TEXT NOT NULL UNIQUE,
-    host_wait_token TEXT NOT NULL,
-    h_redelivery TEXT NOT NULL UNIQUE,
-    delivery_id TEXT,
-    content_type TEXT NOT NULL,
-    payload BLOB NOT NULL,
-    payload_sha256 TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    signed_timestamp_ms INTEGER NOT NULL,
-    received_utc_ms INTEGER NOT NULL,
-    retention_until_utc_ms INTEGER NOT NULL,
-    consumed INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE INDEX idx_uploads_token ON uploads (host_wait_token, consumed, seq);
-CREATE INDEX idx_uploads_retention ON uploads (retention_until_utc_ms);
-"#;

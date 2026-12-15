@@ -15,6 +15,7 @@ name = "af-gateway"
 path = "src/main.rs"
 
 [dependencies]
+af-contracts = { path = "../af-contracts" }
 af-redact = { path = "../af-redact" }
 clap = { version = "4", features = ["derive"] }
 hmac = "0.12.1"

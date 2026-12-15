@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 29;
+const VERSION: i32 = 31;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -126,6 +126,77 @@ const MONITOR_EPOCHS: &str = "CREATE TABLE monitor_epochs (
         PRIMARY KEY (run_id, frame_key)
     ) STRICT, WITHOUT ROWID";
 
+const GRANTS: &str = "CREATE TABLE grants (
+        run_id TEXT NOT NULL REFERENCES runs,
+        frame_key TEXT NOT NULL CHECK (substr(frame_key, 1, 4) = 'fk1:' AND length(frame_key) > 4),
+        grant_name TEXT NOT NULL CHECK (length(grant_name) > 0),
+        authority_json BLOB NOT NULL CHECK (length(authority_json) > 0),
+        scope_jcs BLOB NOT NULL CHECK (length(scope_jcs) > 0),
+        targets_json BLOB NOT NULL CHECK (length(targets_json) > 0),
+        max_sends INTEGER NOT NULL CHECK (max_sends > 0),
+        expires_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (run_id, frame_key)
+    ) STRICT, WITHOUT ROWID";
+
+const GRANT_LEDGER: &str = "CREATE TABLE grant_ledger (
+        authority_instance_id TEXT NOT NULL CHECK (length(authority_instance_id) > 0),
+        effect_id TEXT NOT NULL CHECK (length(effect_id) > 0),
+        run_id TEXT NOT NULL REFERENCES runs,
+        grant_frame_key TEXT NOT NULL CHECK (substr(grant_frame_key, 1, 4) = 'fk1:' AND length(grant_frame_key) > 4),
+        call_frame_key TEXT NOT NULL CHECK (substr(call_frame_key, 1, 4) = 'fk1:' AND length(call_frame_key) > 4),
+        op_id TEXT NOT NULL CHECK (length(op_id) > 0),
+        PRIMARY KEY (authority_instance_id, effect_id),
+        FOREIGN KEY (run_id, grant_frame_key) REFERENCES grants
+    ) STRICT, WITHOUT ROWID";
+
+const OBLIGATIONS: &str = "CREATE TABLE obligations (
+        run_id TEXT NOT NULL REFERENCES runs,
+        obligation_name TEXT NOT NULL CHECK (length(obligation_name) > 0),
+        frame_key TEXT NOT NULL CHECK (substr(frame_key, 1, 4) = 'fk1:' AND length(frame_key) > 4),
+        on_mode TEXT NOT NULL CHECK (on_mode IN ('always', 'cancel', 'escalate', 'error')),
+        settled INTEGER NOT NULL CHECK (settled IN (0, 1)),
+        PRIMARY KEY (run_id, frame_key)
+    ) STRICT, WITHOUT ROWID";
+
+const SUSPEND_WAITS: &str = "CREATE TABLE suspend_waits (
+        authority_instance_id TEXT NOT NULL CHECK (length(authority_instance_id) > 0),
+        effect_id TEXT NOT NULL CHECK (length(effect_id) > 0),
+        run_id TEXT NOT NULL REFERENCES runs,
+        frame_key TEXT NOT NULL CHECK (substr(frame_key, 1, 4) = 'fk1:' AND length(frame_key) > 4),
+        op_id TEXT NOT NULL CHECK (length(op_id) > 0),
+        host_wait_token TEXT NOT NULL CHECK (length(host_wait_token) > 0),
+        phase TEXT NOT NULL CHECK (phase IN ('initiating', 'suspended', 'completed', 'timed_out')),
+        boot_id TEXT NOT NULL CHECK (length(boot_id) > 0),
+        deadline_anchor_boot_ms INTEGER NOT NULL CHECK (deadline_anchor_boot_ms >= 0),
+        deadline_anchor_utc_hi_ms INTEGER NOT NULL,
+        suspend_deadline_boot_ms INTEGER CHECK (suspend_deadline_boot_ms IS NULL OR suspend_deadline_boot_ms >= 0),
+        suspend_deadline_utc_hi_ms INTEGER,
+        reconcile_active_bound_ms INTEGER NOT NULL CHECK (reconcile_active_bound_ms >= 0),
+        reconcile_timeout_ms INTEGER NOT NULL CHECK (reconcile_timeout_ms >= 0),
+        reconcile_cancel_grace_ms INTEGER NOT NULL CHECK (reconcile_cancel_grace_ms >= 0),
+        initiate_probes INTEGER NOT NULL,
+        initiate_reserved_ms INTEGER NOT NULL,
+        timeout_probes INTEGER NOT NULL,
+        timeout_reserved_ms INTEGER NOT NULL,
+        result BLOB CHECK ((phase = 'completed') = (result IS NOT NULL)),
+        CHECK ((reconcile_timeout_ms = 0 AND reconcile_active_bound_ms = 0 AND reconcile_cancel_grace_ms = 0)
+            OR (reconcile_timeout_ms > 0
+                AND reconcile_timeout_ms + reconcile_cancel_grace_ms <= reconcile_active_bound_ms
+                AND reconcile_active_bound_ms % (reconcile_timeout_ms + reconcile_cancel_grace_ms) = 0)),
+        CHECK (initiate_probes >= 0
+            AND initiate_reserved_ms BETWEEN initiate_probes * (1 + reconcile_cancel_grace_ms)
+                AND initiate_probes * (reconcile_timeout_ms + reconcile_cancel_grace_ms)),
+        CHECK (timeout_probes >= 0
+            AND timeout_reserved_ms BETWEEN timeout_probes * (1 + reconcile_cancel_grace_ms)
+                AND timeout_probes * (reconcile_timeout_ms + reconcile_cancel_grace_ms)),
+        CHECK (CASE WHEN reconcile_timeout_ms = 0 THEN initiate_probes = 0 AND timeout_probes = 0
+            ELSE initiate_probes <= reconcile_active_bound_ms / (reconcile_timeout_ms + reconcile_cancel_grace_ms)
+                - max(1, timeout_probes) END),
+        CHECK (initiate_reserved_ms <= reconcile_active_bound_ms - timeout_reserved_ms),
+        PRIMARY KEY (authority_instance_id, effect_id),
+        FOREIGN KEY (authority_instance_id, effect_id) REFERENCES effects
+    ) STRICT, WITHOUT ROWID";
+
 const DECISION_USE_INDEX: &str =
     "CREATE UNIQUE INDEX decision_use ON decision_uses (run_id, frame_key, step_id, nonce)";
 const EFFECT_RECEIPT_INDEX: &str =
@@ -133,7 +204,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@29')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@31')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -143,9 +214,12 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE run_clocks (
         run_id TEXT PRIMARY KEY REFERENCES runs,
         boot_id TEXT NOT NULL CHECK (length(boot_id) > 0),
-        boot_ms INTEGER NOT NULL CHECK (boot_ms >= 0),
-        elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
-        utc_upper_ms INTEGER NOT NULL CHECK (utc_upper_ms >= 0)
+        anchor_boot_ms INTEGER NOT NULL CHECK (anchor_boot_ms >= 0),
+        anchor_utc_ms INTEGER NOT NULL CHECK (anchor_utc_ms >= 0),
+        boot_ms INTEGER NOT NULL CHECK (boot_ms >= anchor_boot_ms),
+        utc_upper_ms INTEGER NOT NULL CHECK (utc_upper_ms >= anchor_utc_ms),
+        last_raw_utc_ms INTEGER NOT NULL CHECK (last_raw_utc_ms BETWEEN anchor_utc_ms AND utc_upper_ms),
+        elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0)
     ) STRICT, WITHOUT ROWID",
     REQUESTER_CHALLENGES,
     "CREATE TABLE checkpoints (
@@ -175,6 +249,10 @@ const SCHEMA: &[&str] = &[
     EFFECT_RECEIPT_INDEX,
     MEMORY_STORE,
     MONITOR_EPOCHS,
+    GRANTS,
+    GRANT_LEDGER,
+    OBLIGATIONS,
+    SUSPEND_WAITS,
 ];
 
 fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
@@ -748,11 +826,7 @@ mod tests {
             store.reserve_operation(&failed, budget).unwrap(),
             Reservation::Send
         );
-        assert!(
-            store
-                .claim_operation_launch(&failed.key, Some(1_000))
-                .unwrap()
-        );
+        assert!(store.claim_watch_launch(&failed.key, 1_000).unwrap());
         store.note_unknown(&failed.key).unwrap();
         assert!(store.claim_watch_dispatch(&failed.key).unwrap());
         assert!(!store.claim_watch_dispatch(&failed.key).unwrap());
@@ -784,11 +858,7 @@ mod tests {
             store.reserve_operation(&complete, budget).unwrap(),
             Reservation::Send
         );
-        assert!(
-            store
-                .claim_operation_launch(&complete.key, Some(1_051))
-                .unwrap()
-        );
+        assert!(store.claim_watch_launch(&complete.key, 1_051).unwrap());
         drop(store);
 
         let mut reopened = open_admitted(&location).unwrap();
@@ -841,10 +911,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(charge, (2, 3));
-        assert!(
-            !reopened
-                .claim_operation_launch(&complete.key, Some(2_000))
-                .unwrap()
+        assert!(!reopened.claim_watch_launch(&complete.key, 2_000).unwrap());
+        assert_eq!(
+            reopened.watch_attempt(&complete.key).unwrap().started,
+            Some(1_051)
         );
     }
 
@@ -919,11 +989,7 @@ mod tests {
                     store.reserve_operation(&failed, budget).unwrap(),
                     Reservation::Send
                 );
-                assert!(
-                    store
-                        .claim_operation_launch(&failed.key, Some(1_000))
-                        .unwrap()
-                );
+                assert!(store.claim_watch_launch(&failed.key, 1_000).unwrap());
                 assert!(store.claim_watch_dispatch(&failed.key).unwrap());
                 if state == EffectState::Ambiguous {
                     store.note_unknown(&failed.key).unwrap();
@@ -962,11 +1028,7 @@ mod tests {
                         (Some(1_000), Some(&retry))
                     );
                     assert!(saved.result.is_none());
-                    assert!(
-                        !reopened
-                            .claim_operation_launch(&failed.key, Some(2_000))
-                            .unwrap()
-                    );
+                    assert!(!reopened.claim_watch_launch(&failed.key, 2_000).unwrap());
                     assert!(!reopened.claim_watch_dispatch(&failed.key).unwrap());
                     for attempt in [allowance(6, 5), allowance(7, 4), charged] {
                         if attempt != budget.attempt {
@@ -1013,6 +1075,16 @@ mod tests {
                     Reservation::Send
                 );
                 assert_eq!(totals(&reopened), (2, 1, 14, 10));
+                assert!(
+                    reopened
+                        .claim_watch_launch(&next.key, retry.next_poll_utc_ms)
+                        .unwrap()
+                );
+                assert_eq!(
+                    reopened.watch_attempt(&next.key).unwrap().started,
+                    Some(retry.next_poll_utc_ms)
+                );
+                assert_eq!(totals(&reopened), (2, 2, 14, 10));
             }
         }
     }
@@ -1144,10 +1216,13 @@ mod compatibility {
         let fk = FrameKey::new("fk1:step-1").unwrap();
         store.record_checkpoint("run-1", &fk, b"ckpt").unwrap();
         store
-            .update_run_clock("run-1", |_| {
+            .update_run_clock("run-1", |_, _, _| {
                 Ok::<_, Error>((
                     super::super::RunClock {
                         boot_id: "boot-1".into(),
+                        anchor_boot_ms: 500,
+                        anchor_utc_ms: 9_700,
+                        last_raw_utc_ms: 9_999,
                         boot_ms: 800,
                         elapsed_ms: 300,
                         utc_upper_ms: 10_000,
@@ -1167,10 +1242,13 @@ mod compatibility {
             10_001
         );
         reopened
-            .update_run_clock("run-1", |saved| {
+            .update_run_clock("run-1", |saved, _, _| {
                 let saved = saved.unwrap();
                 assert_eq!(saved.boot_id, "boot-1");
                 assert_eq!(saved.boot_ms, 800);
+                assert_eq!(saved.anchor_boot_ms, 500);
+                assert_eq!(saved.anchor_utc_ms, 9_700);
+                assert_eq!(saved.last_raw_utc_ms, 9_999);
                 assert_eq!(saved.elapsed_ms, 300);
                 assert_eq!(saved.utc_upper_ms, 10_001);
                 Ok::<_, Error>((saved.clone(), ()))
@@ -1190,11 +1268,33 @@ mod compatibility {
         let path = fixture.path().join("store.sqlite");
         drop(Store::create(&path).unwrap());
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 28).unwrap();
+        connection.pragma_update(None, "user_version", 30).unwrap();
         drop(connection);
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn refuses_name_keyed_v25_store_without_modifying_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("previous.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 25).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE store_identity (format TEXT PRIMARY KEY CHECK (format = 'afl/store@25'))
+                 STRICT, WITHOUT ROWID;
+             INSERT INTO store_identity VALUES ('afl/store@25');",
+        )
+        .unwrap();
+        drop(conn);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+        assert_eq!(before, fs::read(&path).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
