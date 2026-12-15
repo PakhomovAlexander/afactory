@@ -26,7 +26,6 @@ pub(crate) fn deferred(name: &str) -> bool {
         || name.starts_with("@std/bytestore@")
         || name.starts_with("@std/memory@")
         || name.starts_with("@std/calendar@")
-
 }
 
 pub(crate) fn domain(package: &str, name: &str) -> Option<Type> {

@@ -3,8 +3,8 @@ use af_connector::{Connector, Operation, protocol, schema_digest};
 use afl_engine::reducer::{
     Error as ReduceError, Outcome as RunOutcome, Program, Result,
     execution::{
-        Adapter, Allowance, Call, ClockEvidence, ClockSample, DecisionResponse, DispatchKind, ExecutionPolicy,
-        Host, Observation, OperationPin, PinnedSubrun, builtin_review,
+        Adapter, Allowance, Call, ClockEvidence, ClockSample, DecisionResponse, DispatchKind,
+        ExecutionPolicy, Host, Observation, OperationPin, PinnedSubrun, builtin_review,
     },
 };
 use afl_engine::storage::EffectRequest;

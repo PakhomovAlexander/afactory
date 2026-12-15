@@ -10,7 +10,9 @@ use afl_engine::{
     approval::{self, Proof, RecordedSubrunStatus, RunContext, VerifiedTrust},
     reducer::{
         self, Program,
-        execution::{AdmittedExecution, DecisionResponse, builtin_bench, builtin_review, builtin_subrun},
+        execution::{
+            AdmittedExecution, DecisionResponse, builtin_bench, builtin_review, builtin_subrun,
+        },
     },
     storage::{DecisionKey, FrameKey, Store},
 };

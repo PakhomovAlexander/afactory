@@ -392,7 +392,7 @@ impl Reducer {
                     }
                     Ok(Outcome::Suspended(key)) => {
                         if &key.run_id == id {
-                            local::park_gateway(store,&key,settled_at_ms)?;
+                            local::park_gateway(store, &key, settled_at_ms)?;
                         }
                         return Err(Error::Suspended(Box::new(key)));
                     }

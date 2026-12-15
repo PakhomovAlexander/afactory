@@ -210,21 +210,27 @@ fn gateway_frame(i: usize, edge: &str) -> Result<FrameKey> {
 }
 
 type Span = (i64, Option<i64>, String);
-fn gateway_history(store: &Store, id: &str, now: i64) -> Result<(Vec<Span>,bool)> {
+fn gateway_history(store: &Store, id: &str, now: i64) -> Result<(Vec<Span>, bool)> {
     let mut history = Vec::new();
     for i in 0usize.. {
-        let Some(bytes) = store.checkpoint(id, &gateway_frame(i,"out")?)? else {
-            return Ok((history,false));
+        let Some(bytes) = store.checkpoint(id, &gateway_frame(i, "out")?)? else {
+            return Ok((history, false));
         };
         let mark: GatewayPark = serde_json::from_slice(&bytes)?;
-        let key = EffectKey {authority_instance_id:mark.authority,effect_id:mark.effect};
-        let wait = store.suspend_wait(&key)?.ok_or(Error::Invalid("missing child wait"))?;
-        let wake = store.checkpoint(id,&gateway_frame(i,"in")?)?;
+        let key = EffectKey {
+            authority_instance_id: mark.authority,
+            effect_id: mark.effect,
+        };
+        let wait = store
+            .suspend_wait(&key)?
+            .ok_or(Error::Invalid("missing child wait"))?;
+        let wake = store.checkpoint(id, &gateway_frame(i, "in")?)?;
         let at = match &wake {
             Some(bytes) => serde_json::from_slice::<i64>(bytes)?,
             None => now,
         };
-        if wait.run_id != id || wait.frame.as_str() != mark.frame
+        if wait.run_id != id
+            || wait.frame.as_str() != mark.frame
             || wait.host_wait_token != mark.token
             || wait.suspend_deadline_boot_ms != Some(mark.until_boot)
             || wait.suspend_deadline_utc_hi_ms != Some(mark.until_utc)
@@ -233,22 +239,38 @@ fn gateway_history(store: &Store, id: &str, now: i64) -> Result<(Vec<Span>,bool)
         {
             return Err(Error::Invalid("local child wait history"));
         }
-        history.push((mark.at,Some(at),format!("gateway/{i}")));
-        if wake.is_none() {return Ok((history,true));}
+        history.push((mark.at, Some(at), format!("gateway/{i}")));
+        if wake.is_none() {
+            return Ok((history, true));
+        }
     }
     unreachable!()
 }
 
-pub(crate) fn park_gateway(store: &mut Store,wait:&storage::SuspendWaitKey,at:i64) -> Result<()> {
+pub(crate) fn park_gateway(
+    store: &mut Store,
+    wait: &storage::SuspendWaitKey,
+    at: i64,
+) -> Result<()> {
     let id = &wait.run_id;
-    let (history,open) = gateway_history(store,id,at)?;
-    if open {return Err(Error::Invalid("duplicate pending child wait"));}
-    let mark = GatewayPark{
-        authority:wait.authority_instance_id.clone(),effect:wait.effect_id.clone(),
-        frame:wait.frame.as_str().to_owned(),token:wait.host_wait_token.clone(),
-        until_utc:wait.suspend_deadline_utc_hi_ms,until_boot:wait.suspend_deadline_boot_ms,at,
+    let (history, open) = gateway_history(store, id, at)?;
+    if open {
+        return Err(Error::Invalid("duplicate pending child wait"));
+    }
+    let mark = GatewayPark {
+        authority: wait.authority_instance_id.clone(),
+        effect: wait.effect_id.clone(),
+        frame: wait.frame.as_str().to_owned(),
+        token: wait.host_wait_token.clone(),
+        until_utc: wait.suspend_deadline_utc_hi_ms,
+        until_boot: wait.suspend_deadline_boot_ms,
+        at,
     };
-    store.record_checkpoint(id,&gateway_frame(history.len(),"out")?,&serde_json::to_vec(&mark)?)?;
+    store.record_checkpoint(
+        id,
+        &gateway_frame(history.len(), "out")?,
+        &serde_json::to_vec(&mark)?,
+    )?;
     Ok(())
 }
 
@@ -304,7 +326,7 @@ impl ActiveClock {
             }
             intervals.push((handoff.recorded_at_ms, wake, handoff.record.child_run_id));
         }
-        intervals.extend(gateway_history(store,run_id,now_ms)?.0);
+        intervals.extend(gateway_history(store, run_id, now_ms)?.0);
         intervals.sort_unstable_by_key(|(start, wake, _)| (*start, wake.unwrap_or(i64::MAX)));
         for (start, wake, child) in intervals {
             clock.suspend(child, start)?;
@@ -573,9 +595,13 @@ impl SubrunCoordinator {
             request.preferred_worker.as_deref(),
             now_ms,
         )?;
-        let (history, parked) = gateway_history(store,id,now_ms)?;
+        let (history, parked) = gateway_history(store, id, now_ms)?;
         if parked {
-            store.record_checkpoint(id,&gateway_frame(history.len()-1,"in")?,&serde_json::to_vec(&now_ms)?)?;
+            store.record_checkpoint(
+                id,
+                &gateway_frame(history.len() - 1, "in")?,
+                &serde_json::to_vec(&now_ms)?,
+            )?;
         }
         self.runs.get_mut(id).expect("admitted child").local_clock = Some(clock);
         if header.is_none() {

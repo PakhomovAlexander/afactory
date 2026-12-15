@@ -22,7 +22,7 @@ use afl_engine::{
             Adapter, Allowance, BenchHarnessAnchor, Call, ClockContract, ClockEvidence,
             ClockSample, DecisionResponse, DispatchKind, ExecutionPolicy, Host, MetricDirection,
             Observation, OperationPin, PinnedSubrun, PublicationAdapter, SuspendInitiateOutcome,
-            SuspendResumeOutcome, WatchObservation, builtin_bench, builtin_subrun, builtin_review,
+            SuspendResumeOutcome, WatchObservation, builtin_bench, builtin_review, builtin_subrun,
             sign_bench_attestation, verify_bench_attestation,
         },
     },
@@ -2008,8 +2008,9 @@ impl BoundExecution {
                         registration.declaration(&run.repository, operation)?,
                     );
                 }
-            } else if let Some(builtin) =
-                builtin_review(operation).or_else(|| builtin_bench(operation)).or_else(|| builtin_subrun(operation))
+            } else if let Some(builtin) = builtin_review(operation)
+                .or_else(|| builtin_bench(operation))
+                .or_else(|| builtin_subrun(operation))
             {
                 operations.insert(operation.to_owned(), builtin);
             } else if local_git::handles(operation) {
@@ -2745,16 +2746,19 @@ impl ClockCalibration {
                 .to_str()
                 .and_then(|value| value.parse().ok())
                 .ok_or(reducer::Error::Deadline)?;
-            return Ok(ClockSample {observed_utc_ms: utc, evidence: ClockEvidence {
-                boot_id: "fixture".into(),
-                boot_ms: 0,
-                utc_lower_ms: utc
-                    .checked_sub(i64::from(self.utc_error_ms))
-                    .ok_or(reducer::Error::Deadline)?,
-                utc_upper_ms: utc
-                    .checked_add(i64::from(self.utc_error_ms))
-                    .ok_or(reducer::Error::Deadline)?,
-            }});
+            return Ok(ClockSample {
+                observed_utc_ms: utc,
+                evidence: ClockEvidence {
+                    boot_id: "fixture".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: utc
+                        .checked_sub(i64::from(self.utc_error_ms))
+                        .ok_or(reducer::Error::Deadline)?,
+                    utc_upper_ms: utc
+                        .checked_add(i64::from(self.utc_error_ms))
+                        .ok_or(reducer::Error::Deadline)?,
+                },
+            });
         }
         #[cfg(test)]
         if let Some(evidence) = fixture_clock()? {

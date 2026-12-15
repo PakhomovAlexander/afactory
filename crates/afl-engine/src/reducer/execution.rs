@@ -871,7 +871,6 @@ pub(crate) fn reconcile_revoked_subruns_with_owner(
     Ok(())
 }
 
-
 fn utc_upper_bound(pin: &ExecutionPolicy, sample: &ClockSample) -> Result<i64> {
     let now = &sample.evidence;
     let origin = &pin.origin;
@@ -946,7 +945,11 @@ fn calibrated_clock_keeps_observed_time_distinct_from_expiry_bound() {
 
 impl Execution<'_> {
     pub(super) fn settlement_time(&self) -> Result<i64> {
-        settlement_time(self.host.clock()?.evidence, &self.pin.origin, self.pin.max_slew_ppm)
+        settlement_time(
+            self.host.clock()?.evidence,
+            &self.pin.origin,
+            self.pin.max_slew_ppm,
+        )
     }
 
     fn observe_clock(
@@ -1083,10 +1086,15 @@ impl Execution<'_> {
 
     fn clock_bounds(&self, store: &Store) -> Result<(i64, ClockEvidence, Duration)> {
         // Persist the observation before any refusal, including a wall deadline.
-        let (clock, (utc, now)) = store
-            .update_run_clock(&self.subruns.as_ref().and_then(|s| s.requester).unwrap_or(&self.run).run_id, |saved, wait, monitor| {
-                self.observe_clock(saved, self.host.clock()?, wait, monitor)
-            })?;
+        let (clock, (utc, now)) = store.update_run_clock(
+            &self
+                .subruns
+                .as_ref()
+                .and_then(|s| s.requester)
+                .unwrap_or(&self.run)
+                .run_id,
+            |saved, wait, monitor| self.observe_clock(saved, self.host.clock()?, wait, monitor),
+        )?;
         let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
