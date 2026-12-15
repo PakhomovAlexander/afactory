@@ -300,3 +300,57 @@ fn fake_remote_exposes_duplicate_dispatch_and_cannot_confirm_a_pending_effect() 
         Reconciliation::AmbiguousEffect
     ));
 }
+
+#[test]
+fn input_selected_max_cost_usd_expr_enforces_bound_input_ceiling_in_simulation() {
+    let source = r#"afl 1
+workflow dynamic_budget_sim {
+  inputs {
+    budget_usd: Int<1..200>
+  }
+  limits { max_active_wall: 3m, max_wall: 3m, max_cost_usd: in.budget_usd }
+  agent worker {
+    provider: env.local
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx { include: ["hello"], max_tokens: 8, on_overflow: fail }
+  step first = agent.run(agent: worker, context: ctx)
+  step second = agent.run(agent: worker, context: ctx)
+  outputs { blockers: second.blockers }
+}
+"#;
+    let compiled = afl_ir::compile("dynamic_budget_sim.afl", source).unwrap();
+    let suite = Suite::parse(
+        &json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "dynamic_budget_sim",
+            "mocks_mode": "strict",
+            "policy": {},
+            "trust": {"owners": {}},
+            "cases": [{
+                "name": "budget_usd 40 caps second 25 usd attempt",
+                "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                "inputs": {"budget_usd": 40},
+                "mocks": {
+                    "first": {"blockers": 0, "summary": "ok"},
+                    "second": {"blockers": 0, "summary": "ok"}
+                },
+                "expect": {"status": "failed", "error_code": "E0701"}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let costs = BTreeMap::from([(
+        "local".to_owned(),
+        crate::AttemptCost::from_decimal("25").unwrap(),
+    )]);
+    let report = suite
+        .run_with_costs(&compiled.ir, 1, false, crate::ProviderCosts::Pinned(&costs))
+        .pop()
+        .unwrap();
+    assert!(report.passed, "{}", report.failure_summary());
+    assert_eq!(report.detail.as_deref(), Some("max_cost_usd exceeded"));
+    assert_eq!(report.counts.agent_attempts, 1);
+}

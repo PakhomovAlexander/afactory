@@ -68,6 +68,8 @@ pub enum Error {
     #[error(transparent)]
     Store(#[from] storage::Error),
     #[error(transparent)]
+    Pool(#[from] crate::pool::PoolError),
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
 
@@ -338,6 +340,7 @@ impl Program {
                 | Error::UnknownOutcome(_)
                 | Error::UncertainDispatch { .. }
                 | Error::Deadline
+                | Error::Pool(_)
                 | Error::PinMismatch
                 | Error::ObligationUnsettled(_)),
             ) => return Err(error),

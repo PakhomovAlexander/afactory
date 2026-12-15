@@ -3,9 +3,11 @@
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::Instant,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
 };
 
+use af_connector::protocol::InvocationMode;
 use af_connector::{
     Connector, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
     InferenceEndpoint, InferenceTransport, InferenceTransportError, Invocation,
@@ -18,11 +20,12 @@ use af_connector::{
 use af_runner_pi::kimi;
 use afl_engine::{
     approval::{RunContext, VerifiedTrust},
+    pool::{RemoteDispatchRequest, WorkerCallHandler, WorkerOutcome},
     reducer::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::{EffectRequest, MemoryScopeKey},
+    storage::{EffectRequest, FrameKey, MemoryScopeKey},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,7 +44,7 @@ pub(super) use codex::protocol as codex_protocol;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use pi::protocol as pi_protocol;
 
-const AGENT: &str = "@std/agent@1.run@1";
+pub(super) const AGENT: &str = "@std/agent@1.run@1";
 
 pub(super) fn alias(arg: &Value) -> Option<&str> {
     arg["expression"]["ref"].as_str()?.strip_prefix("env.")
@@ -235,6 +238,22 @@ impl Configuration {
         })
     }
 
+    pub(super) fn worker_handler<'a>(
+        &'a self,
+        id: &'a str,
+        pin: &'a LoadedPin,
+    ) -> Result<(OperationPin, impl WorkerCallHandler + 'a)> {
+        let declaration = self.declaration(id, pin, None)?;
+        let adapter = self.adapter(id, pin, None)?;
+        Ok((
+            declaration.clone(),
+            ProviderWorkerHandler {
+                adapter,
+                declaration,
+            },
+        ))
+    }
+
     pub(super) fn adapter<'a>(
         &'a self,
         id: &'a str,
@@ -316,6 +335,121 @@ pub(super) struct ProviderAdapter<'a> {
     signer: minisign::SecretKey,
 }
 
+struct ProviderWorkerHandler<'a> {
+    adapter: ProviderAdapter<'a>,
+    declaration: OperationPin,
+}
+
+impl WorkerCallHandler for ProviderWorkerHandler<'_> {
+    fn execute(
+        &self,
+        request: &RemoteDispatchRequest,
+        cancellation: &AtomicBool,
+    ) -> std::result::Result<WorkerOutcome, String> {
+        self.invoke(request, cancellation, InvocationMode::Execute, None)
+    }
+
+    fn reconcile(
+        &self,
+        request: &RemoteDispatchRequest,
+        cancellation: &AtomicBool,
+    ) -> std::result::Result<Option<WorkerOutcome>, String> {
+        self.invoke(request, cancellation, InvocationMode::Reconcile, None)
+            .map(Some)
+    }
+
+    fn execute_fenced(
+        &self,
+        request: &RemoteDispatchRequest,
+        cancellation: &AtomicBool,
+        fence: &af_connector::WorkerFence,
+    ) -> std::result::Result<WorkerOutcome, String> {
+        self.invoke(request, cancellation, InvocationMode::Execute, Some(fence))
+    }
+
+    fn reconcile_fenced(
+        &self,
+        request: &RemoteDispatchRequest,
+        cancellation: &AtomicBool,
+        fence: &af_connector::WorkerFence,
+    ) -> std::result::Result<Option<WorkerOutcome>, String> {
+        self.invoke(
+            request,
+            cancellation,
+            InvocationMode::Reconcile,
+            Some(fence),
+        )
+        .map(Some)
+    }
+}
+
+impl ProviderWorkerHandler<'_> {
+    fn invoke(
+        &self,
+        request: &RemoteDispatchRequest,
+        cancellation: &AtomicBool,
+        mode: InvocationMode,
+        fence: Option<&af_connector::WorkerFence>,
+    ) -> std::result::Result<WorkerOutcome, String> {
+        let adapter = &self.adapter;
+        if !request.read_only
+            || !request.tools.is_empty()
+            || request.ceiling != Some(self.declaration.ceiling.into())
+            || request.arguments["model"].as_str() != Some(adapter.settings.model.as_str())
+        {
+            return Err("request outside host provider scope".into());
+        }
+        let frame = FrameKey::new(&request.frame).map_err(|error| error.to_string())?;
+        let timeout = Duration::from_millis(request.timeout_ms);
+        let call = Call {
+            frame: &frame,
+            operation: AGENT,
+            arguments: &request.arguments,
+            provider: Some(adapter.id),
+            pin: &self.declaration,
+            timeout,
+            tools: &[],
+            memory_bindings: vec![],
+            memory_snapshots: vec![],
+            read_only: true,
+            result_type: &adapter.config.harness.result_schema,
+            cancellation,
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let output = adapter
+            .output_tokens(&call)
+            .map_err(|error| error.to_string())?;
+        if let Some(route) = adapter.config.model_route() {
+            if call.arguments["effort"].as_str() != Some(adapter.settings.reasoning_effort.as_str())
+                || call.arguments["max_output_tokens"].as_u64() != Some(u64::from(output))
+            {
+                return Err("request differs from host provider limits".into());
+            }
+            adapter
+                .check_price(route, &call, output)
+                .map_err(|error| error.to_string())?;
+        }
+        let identity = request.invocation_identity()?;
+        adapter
+            .turn_with_transport(
+                &call,
+                request.arguments.clone(),
+                Instant::now() + timeout,
+                output,
+                None,
+                adapter
+                    .https()
+                    .and_then(|transport| transport.with_invocation(identity, mode))
+                    .map_err(|error| error.to_string())?,
+                fence,
+            )
+            .map(|(value, usage)| (value, usage.map(Into::into)))
+            .map_err(|error| error.to_string())
+    }
+}
+
 impl ProviderAdapter<'_> {
     pub(super) fn max_request_bytes(&self) -> usize {
         self.config.max_request_bytes
@@ -361,18 +495,23 @@ impl ProviderAdapter<'_> {
                 self.config.has_declared_context(call.arguments)
                     || !call.memory_bindings.is_empty(),
             )?;
-            let input = call.arguments["context"]["max_tokens"]
-                .as_u64()
-                .ok_or(afl_engine::storage::Error::Budget)?;
-            let maximum = route.pricing.maximum(input, u64::from(output));
-            let ceiling = if matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard) {
-                self.config.hard_cost_cap_microusd
-            } else {
-                call.pin.ceiling.cost_microusd
-            };
-            if maximum.is_none_or(|amount| amount > ceiling) {
-                return Err(afl_engine::storage::Error::Budget.into());
-            }
+            self.check_price(route, call, output)?;
+        }
+        Ok(())
+    }
+
+    fn check_price(&self, route: &Route, call: &Call<'_>, output: u32) -> reducer::Result<()> {
+        let input = call.arguments["context"]["max_tokens"]
+            .as_u64()
+            .ok_or(afl_engine::storage::Error::Budget)?;
+        let maximum = route.pricing.maximum(input, u64::from(output));
+        let ceiling = if matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard) {
+            self.config.hard_cost_cap_microusd
+        } else {
+            call.pin.ceiling.cost_microusd
+        };
+        if maximum.is_none_or(|amount| amount > ceiling) {
+            return Err(afl_engine::storage::Error::Budget.into());
         }
         Ok(())
     }
@@ -405,7 +544,7 @@ impl Adapter for ProviderAdapter<'_> {
     fn dispatch_with_usage(
         &self,
         call: &Call<'_>,
-        _effect: &EffectRequest,
+        effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let start = Instant::now();
         let mut arguments = call.arguments.clone();
@@ -415,6 +554,38 @@ impl Adapter for ProviderAdapter<'_> {
             .ok_or(reducer::Error::Deadline)?;
         if self.config.model_route().is_some() {
             arguments["effort"] = Value::String(self.settings.reasoning_effort.clone());
+        }
+        if let Some(target) = call.pool_target.as_ref()
+            && target.dispatch_mode == afl_engine::pool::PoolDispatchMode::Remote
+        {
+            if self.config.codex_implementer.is_none() {
+                if let Some(route) = &self.config.pi {
+                    route.prepare_context(
+                        &mut arguments,
+                        self.config.max_request_bytes,
+                        self.local_git.as_ref(),
+                    )?;
+                } else if self.config.has_declared_context(call.arguments) {
+                    context::prepare(
+                        self.config.codex_artifact_directory.as_deref(),
+                        &mut arguments,
+                        self.config.max_request_bytes,
+                        self.local_git.as_ref(),
+                    )?;
+                }
+                self.materialize_memory_context(call, &mut arguments)?;
+                let output = self.output_tokens(call)?;
+                if self.config.model_route().is_some() {
+                    arguments["max_output_tokens"] = Value::from(output);
+                }
+            }
+            let (value, usage) = afl_engine::pool::dispatch_remote_pool_call_with_usage(
+                target,
+                call,
+                effect,
+                Some(arguments),
+            )?;
+            return Ok((value, usage.map(Into::into)));
         }
         if let Some(implementer) = &self.config.codex_implementer {
             return implementer.dispatch(self, call, arguments, deadline);
@@ -440,6 +611,33 @@ impl Adapter for ProviderAdapter<'_> {
         }
         self.turn(call, arguments, deadline, output, None)
     }
+
+    fn reconcile(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> reducer::Result<reducer::execution::Observation> {
+        self.reconcile_with_usage(call, effect).map(|(obs, _)| obs)
+    }
+
+    fn reconcile_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> reducer::Result<(reducer::execution::Observation, Option<Allowance>)> {
+        if let Some(target) = call.pool_target.as_ref()
+            && target.dispatch_mode == afl_engine::pool::PoolDispatchMode::Remote
+        {
+            return match afl_engine::pool::reconcile_remote_pool_call(target, call, effect)? {
+                Some((value, usage)) => Ok((
+                    reducer::execution::Observation::Completed(value),
+                    usage.map(Into::into),
+                )),
+                None => Ok((reducer::execution::Observation::Unknown, None)),
+            };
+        }
+        Ok((reducer::execution::Observation::Unknown, None))
+    }
 }
 
 impl ProviderAdapter<'_> {
@@ -464,6 +662,31 @@ impl ProviderAdapter<'_> {
         deadline: Instant,
         max_output_tokens: u32,
         result_schema: Option<&Value>,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        let https = self.https()?;
+        call.with_local_worker_fence(|fence| {
+            self.turn_with_transport(
+                call,
+                arguments,
+                deadline,
+                max_output_tokens,
+                result_schema,
+                https,
+                fence,
+            )
+        })?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn turn_with_transport(
+        &self,
+        call: &Call<'_>,
+        arguments: Value,
+        deadline: Instant,
+        max_output_tokens: u32,
+        result_schema: Option<&Value>,
+        mut https: HttpsInference,
+        fence: Option<&af_connector::WorkerFence>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let deadline_unix_ms = super::now()
             .ok()
@@ -518,7 +741,6 @@ impl ProviderAdapter<'_> {
             timeout: deadline.saturating_duration_since(Instant::now()),
             cancellation: call.cancellation,
         };
-        let mut https = self.https()?;
         if let Some(route) = self.config.model_route() {
             let mut transport = ModelTransport {
                 adapter: self,
@@ -533,22 +755,30 @@ impl ProviderAdapter<'_> {
             let value = scoped_connector
                 .as_ref()
                 .unwrap_or(&self.connector)
-                .invoke_inference(invocation, vec![], permit, &mut transport)?;
+                .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence)?;
             return Ok((value, transport.usage));
         }
         #[cfg(test)]
         if let Some(socket) = &self.config.fixture_socket {
-            let value = self.connector.invoke_inference(
+            let value = self.connector.invoke_inference_fenced(
                 invocation,
                 vec![],
                 permit,
-                &mut FixtureTransport(socket.clone()),
+                &mut FixtureTransport {
+                    path: socket,
+                    https: &https,
+                },
+                fence,
             )?;
             return Ok((value, None));
         }
-        let value = self
-            .connector
-            .invoke_inference(invocation, vec![], permit, &mut https)?;
+        let value = self.connector.invoke_inference_fenced(
+            invocation,
+            vec![],
+            permit,
+            &mut https,
+            fence,
+        )?;
         Ok((value, None))
     }
 }
@@ -592,7 +822,11 @@ impl InferenceTransport for ModelTransport<'_> {
         // The request and parser are the same for production HTTPS and the disposable fixture.
         #[cfg(test)]
         let bytes = if let Some(socket) = &self.adapter.config.fixture_socket {
-            FixtureTransport::post(socket, context, &body)?
+            FixtureTransport {
+                path: socket,
+                https: &self.https,
+            }
+            .exchange(context, &body)?
         } else {
             self.https.post_json(context, &body)?
         };
@@ -726,10 +960,13 @@ fn messages(
 }
 
 #[cfg(test)]
-struct FixtureTransport(PathBuf);
+struct FixtureTransport<'a> {
+    path: &'a Path,
+    https: &'a HttpsInference,
+}
 
 #[cfg(test)]
-impl InferenceTransport for FixtureTransport {
+impl InferenceTransport for FixtureTransport<'_> {
     fn infer(
         &mut self,
         context: af_connector::InferenceContext<'_>,
@@ -740,14 +977,35 @@ impl InferenceTransport for FixtureTransport {
     > {
         let body = serde_json::to_string(request).map_err(|_| InferenceTransportError)?;
         Ok(InferenceResponse {
-            bytes: Self::post(&self.0, context, &body)?,
+            bytes: self.exchange(context, &body)?,
             usage: af_connector::protocol::InferenceUsage::Unknown {},
         })
     }
 }
 
 #[cfg(test)]
-impl FixtureTransport {
+impl FixtureTransport<'_> {
+    fn exchange(
+        &self,
+        context: InferenceContext<'_>,
+        body: &str,
+    ) -> std::result::Result<Vec<u8>, InferenceTransportError> {
+        let Some((identity, mode)) = self.https.invocation() else {
+            return Self::post(self.path, context, body);
+        };
+        let request = match mode {
+            InvocationMode::Execute => {
+                serde_json::json!({"method":"POST", "identity":identity, "body":body})
+            }
+            InvocationMode::Reconcile => serde_json::json!({"method":"GET", "identity":identity}),
+        };
+        let bytes = Self::post(self.path, context, &request.to_string())?;
+        match mode {
+            InvocationMode::Execute => Ok(bytes),
+            InvocationMode::Reconcile => af_connector::recovered_response(&bytes, identity),
+        }
+    }
+
     fn post(
         path: &Path,
         context: InferenceContext<'_>,

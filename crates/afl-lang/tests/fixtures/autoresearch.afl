@@ -12,12 +12,13 @@ defaults @af/git@1 {
 workflow autoresearch_loop {
   inputs {
     repo_ref: git.RepoSlug within policy.allowed_repos
-    target_branch: git.Branch
     objective_metric: Identifier within policy.allowed_metrics
     budget_usd: Int<1..200> = 40
   }
 
   policy {
+    target_branch: git.Branch
+    org_ns: Text
     max_research_experiments: Int<1..6>
   }
 
@@ -40,7 +41,7 @@ workflow autoresearch_loop {
   // Baseline resolves mutable branch to immutable `resolved_commit` & VerifiedOp metadata.
   step baseline = call bench.run_suite@1(
     repo_ref: in.repo_ref
-    branch: in.target_branch
+    branch: policy.target_branch
     metric: in.objective_metric
     placement: env.bench_pool
     timeout: 20m
@@ -188,6 +189,14 @@ workflow autoresearch_loop {
 
   require search.improved else cancel("No candidate beat baseline " + baseline.score)
 
+  step candidate = call git.inspect_candidate@1(
+    repo: in.repo_ref
+    base_sha: baseline.resolved_commit
+    head_sha: search.best_patch_sha
+    diff_ref: search.best_diff_ref
+    diff_digest: search.best_diff_digest
+  )
+
   // Choice "open_pr" explicitly bound as permitted consumer trigger (`authorized_choices`), incl. immutable `baseline.resolved_commit`.
   // Protected-path candidates route cleanly to require an extra `policy.ci_owners` signer.
   step pr_pub = branch search.best_touches_protected_paths {
@@ -197,18 +206,18 @@ workflow autoresearch_loop {
         authorized_choices: ["open_pr"]
         quorum: 1 of policy.research_owners
         require: [policy.ci_owners]
-        exclude: [run.started_by]
+        exclude: [candidate.contributors, run.started_by]
         prompt: "Open protected-path PR for improved " + baseline.verified_metric + " (" + search.best_score + ")"
         expires: 24h
         payload_digest: search.best_report_digest
-        bind: [baseline.verified_repo, in.target_branch, baseline.resolved_commit, search.best_patch_sha, search.best_diff_ref, search.best_diff_digest, search.best_changed_paths, search.best_report_digest]
+        bind: [in.repo_ref, policy.target_branch, baseline.resolved_commit, search.best_patch_sha, search.best_diff_ref, search.best_diff_digest, search.best_changed_paths, search.best_report_digest]
       )
 
       require approve_protected_pr is "open_pr" else cancel("Research or CI owner discarded protected-path PR")
 
       step opened_protected_pr = call git.open_pr@1(
-        repo: baseline.verified_repo
-        base_branch: in.target_branch
+        repo: in.repo_ref
+        base_branch: policy.target_branch
         base_sha: baseline.resolved_commit
         head_sha: search.best_patch_sha
         diff_ref: search.best_diff_ref
@@ -224,18 +233,18 @@ workflow autoresearch_loop {
         choice: ["open_pr", "discard"]
         authorized_choices: ["open_pr"]
         quorum: 1 of policy.research_owners
-        exclude: [run.started_by]
+        exclude: [candidate.contributors, run.started_by]
         prompt: "Open PR for improved " + baseline.verified_metric + " (" + search.best_score + ")"
         expires: 24h
         payload_digest: search.best_report_digest
-        bind: [baseline.verified_repo, in.target_branch, baseline.resolved_commit, search.best_patch_sha, search.best_diff_ref, search.best_diff_digest, search.best_changed_paths, search.best_report_digest]
+        bind: [in.repo_ref, policy.target_branch, baseline.resolved_commit, search.best_patch_sha, search.best_diff_ref, search.best_diff_digest, search.best_changed_paths, search.best_report_digest]
       )
 
       require approve_pr is "open_pr" else cancel("Research owner discarded candidate PR")
 
       step opened_pr = call git.open_pr@1(
-        repo: baseline.verified_repo
-        base_branch: in.target_branch
+        repo: in.repo_ref
+        base_branch: policy.target_branch
         base_sha: baseline.resolved_commit
         head_sha: search.best_patch_sha
         diff_ref: search.best_diff_ref

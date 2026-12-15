@@ -7,6 +7,20 @@ use crate::compiler::{Compiler, Props, duration, only, path_text, required, stri
 use crate::model::{Bound, Scope};
 use crate::{Result, SourceFix, Trust, Type, Value, error};
 
+pub const INSPECT_CANDIDATE: &str = "@af/git@1.inspect_candidate@1";
+const CANDIDATE_SUBJECT: &[&str] = &["repo", "base_sha", "head_sha", "diff_ref", "diff_digest"];
+
+/// Check the subject echoed by the trusted connector and require attributed contributors.
+pub fn candidate_observation_matches(arguments: &Json, observation: &Json) -> bool {
+    CANDIDATE_SUBJECT.iter().all(|key| {
+        arguments
+            .get(key)
+            .is_some_and(|expected| observation.get(key) == Some(expected))
+    }) && observation["contributors"]
+        .as_array()
+        .is_some_and(|contributors| !contributors.is_empty())
+}
+
 /// Principal identities from an authenticated owner directory, keyed by group.
 /// Repeated identities in a group never increase its voting capacity.
 pub type OwnerGroups = BTreeMap<String, BTreeSet<String>>;
@@ -340,26 +354,39 @@ impl<'s> Compiler<'s> {
             } else {
                 "@af/github@2.fetch_issue@2"
             };
-            let covered = self.opcodes.iter().any(|op| {
-                op.op == "call"
-                    && op.operands["operation"] == expected_observer
-                    && decision.exclusion_observations.contains(&op.path)
-                    && locator.is_some_and(|locator| {
-                        op.operands["args"]["repo"]["expression"] == *locator
-                    })
-                    && selector.is_some_and(|selector| {
-                        op.operands["args"][if op_id.contains(".merge@") {
-                            "pr_number"
-                        } else {
-                            "issue_number"
-                        }]["expression"]
-                            == selector.expression
-                    })
-                    && (!op_id.contains(".merge@")
-                        || args.get("head_sha").is_some_and(|head| {
-                            op.operands["args"]["head_sha"]["expression"] == head.expression
-                        }))
-            });
+            let covered = if op_id == "@af/git@1.open_pr@1" && selector.is_none() {
+                self.opcodes.iter().any(|op| {
+                    op.op == "call"
+                        && op.operands["operation"] == INSPECT_CANDIDATE
+                        && decision.exclusion_observations.contains(&op.path)
+                        && CANDIDATE_SUBJECT.iter().all(|&key| {
+                            args.get(key).is_some_and(|value| {
+                                op.operands["args"][key]["expression"] == value.expression
+                            })
+                        })
+                })
+            } else {
+                self.opcodes.iter().any(|op| {
+                    op.op == "call"
+                        && op.operands["operation"] == expected_observer
+                        && decision.exclusion_observations.contains(&op.path)
+                        && locator.is_some_and(|locator| {
+                            op.operands["args"]["repo"]["expression"] == *locator
+                        })
+                        && selector.is_some_and(|selector| {
+                            op.operands["args"][if op_id.contains(".merge@") {
+                                "pr_number"
+                            } else {
+                                "issue_number"
+                            }]["expression"]
+                                == selector.expression
+                        })
+                        && (!op_id.contains(".merge@")
+                            || args.get("head_sha").is_some_and(|head| {
+                                op.operands["args"]["head_sha"]["expression"] == head.expression
+                            }))
+                })
+            };
             if !covered {
                 return Err(error(
                     "E0503",
@@ -408,8 +435,25 @@ impl<'s> Compiler<'s> {
         for item in list(expr, span, "E0507")? {
             let value = self.expr(scope, item)?;
             let principal = Type::scalar("Principal");
+            let field = value.expression["ref"]
+                .as_str()
+                .and_then(|path| path.rsplit_once('.'));
+            // Selection of a candidate can depend on Task output. Only the signed,
+            // subject-checked connector may attribute the selected candidate, and
+            // consume() still requires that exact subject for issue-free opening.
+            let candidate_observation = field.is_some_and(|(path, field)| {
+                field == "contributors"
+                    && self
+                        .trust
+                        .is_none_or(crate::trust::VerifiedTrust::allows_candidate_attribution)
+                    && self.opcodes.iter().any(|op| {
+                        op.path == path
+                            && op.op == "call"
+                            && op.operands["operation"] == INSPECT_CANDIDATE
+                    })
+            });
             if !(value.ty == principal || value.ty == Type::list(principal))
-                || !value.trust.satisfies(Trust::VerifiedOp)
+                || !(value.trust.satisfies(Trust::VerifiedOp) || candidate_observation)
             {
                 return Err(error(
                     "E0507",
@@ -417,10 +461,7 @@ impl<'s> Compiler<'s> {
                     "exclude must contain verified principals or principal lists",
                 ));
             }
-            if let Some((path, field)) = value.expression["ref"]
-                .as_str()
-                .and_then(|path| path.rsplit_once('.'))
-            {
+            if let Some((path, field)) = field {
                 match field {
                     "contributors" => {
                         observations.insert(path.into());

@@ -2,6 +2,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <sys/wait.h>
+#if defined(FIXTURE_POOL_FENCE) || defined(FIXTURE_PRE_HELLO)
+#include <signal.h>
+#include <sys/prctl.h>
+#endif
 #include <unistd.h>
 
 #ifdef FIXTURE_EARLY_CALLBACK
@@ -40,6 +45,28 @@ static void send_frame(char *frame) {
 
 int main(int argc, char **argv) {
     CHECK(argc == 3 && strcmp(argv[1], "--rpc-fd") == 0 && strcmp(argv[2], "0") == 0);
+#ifdef FIXTURE_PRE_HELLO
+    sigset_t signals;
+    CHECK(sigemptyset(&signals) == 0);
+    CHECK(sigaddset(&signals, SIGUSR1) == 0);
+    CHECK(sigprocmask(SIG_BLOCK, &signals, NULL) == 0);
+    int hold[2];
+    CHECK(pipe(hold) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(close(hold[1]) == 0);
+        char data;
+        CHECK(read(hold[0], &data, 1) == 0);
+        return 0;
+    }
+    CHECK(close(hold[0]) == 0);
+    CHECK(prctl(PR_SET_NAME, "af-pre-hello", 0, 0, 0) == 0);
+    int decision;
+    CHECK(sigwait(&signals, &decision) == 0);
+    CHECK(close(hold[1]) == 0);
+    CHECK(waitpid(child, NULL, 0) == child);
+#endif
     char frame[4096];
     receive(frame, sizeof frame);
     CHECK(strstr(frame, "\"method\":\"hello\""));
@@ -57,6 +84,64 @@ int main(int argc, char **argv) {
     send_frame(FIXTURE_PR_RESULT);
     return 0;
 #else
+#ifdef FIXTURE_POOL_FENCE
+    {
+    char *identity = strstr(frame, "\"identity\":{");
+    CHECK(identity);
+    identity += strlen("\"identity\":");
+    char *identity_end = strchr(identity, '}');
+    CHECK(identity_end);
+    int identity_length = (int)(identity_end - identity + 1);
+    CHECK(strstr(frame, "@af/github@2.fetch_issue@2"));
+    const char *title = "replacement";
+    const char *usage = "null";
+    if (strstr(identity, "\"crash-fence\"") && strstr(frame, "afl/connector-reconcile@1")) {
+        sigset_t signals;
+        CHECK(sigemptyset(&signals) == 0);
+        CHECK(sigaddset(&signals, SIGUSR1) == 0);
+        CHECK(sigaddset(&signals, SIGUSR2) == 0);
+        CHECK(sigaddset(&signals, SIGHUP) == 0);
+        CHECK(sigprocmask(SIG_BLOCK, &signals, NULL) == 0);
+        CHECK(prctl(PR_SET_NAME, "af-fixture-get", 0, 0, 0) == 0);
+        int decision;
+        CHECK(sigwait(&signals, &decision) == 0);
+        if (decision == SIGHUP) {
+            return 1;
+        }
+        if (decision == SIGUSR2) {
+            strstr(identity, "crash-fence")[0] = 'X';
+        }
+        title = "original completion";
+        usage = "{\"tokens\":12,\"cost_microusd\":17}";
+    } else if (strstr(identity, "\"crash-fence\"")) {
+        CHECK(strstr(frame, "afl/connector-dispatch@1"));
+        int hold[2];
+        CHECK(pipe(hold) == 0);
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            CHECK(close(hold[1]) == 0);
+            char data;
+            CHECK(read(hold[0], &data, 1) == 0);
+            return 0;
+        }
+        CHECK(prctl(PR_SET_NAME, "af-fixture-done", 0, 0, 0) == 0);
+        CHECK(waitpid(child, NULL, 0) == child);
+        return 0;
+    } else {
+        CHECK(strstr(frame, "afl/connector-dispatch@1"));
+    }
+    char result[4096];
+    int length = snprintf(result, sizeof result,
+        "{\"method\":\"afl/connector-completed@1\",\"params\":{\"identity\":%.*s,"
+        "\"result\":{\"author\":\"principal:approver\",\"editors\":[\"principal:approver\"],"
+        "\"title\":\"%s\",\"requirements_ref\":\"fixture\"},\"usage\":%s}}",
+        identity_length, identity, title, usage);
+    CHECK(length > 0 && (size_t)length < sizeof result);
+    send_frame(result);
+    return 0;
+    }
+#endif
     if (strstr(frame, "@std/notify@1.send@1")) {
 #ifdef FIXTURE_MONITOR_CLOCK
         CHECK(strstr(frame, "\"message\":\"monitor snapshot "));

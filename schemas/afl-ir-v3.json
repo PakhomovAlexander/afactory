@@ -126,6 +126,7 @@
           "enum": [
             "policy",
             "limits",
+            "memory",
             "outputs",
             "context",
             "memory",

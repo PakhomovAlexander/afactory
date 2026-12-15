@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "docs-own-afl-worker-invocation",
+  "name": "docs-own-afl-worker-invocation",
+  "kind": "docs",
+  "title": "Own AFL pool worker invocation records",
+  "body": "{\"name\": \"afl-worker-invocation\", \"reader_writer\": [\"crates/afl-engine/src/pool_worker.rs\"], \"semantic_owner\": [\"crates/afl-engine/src/pool.rs\", \"crates/afl-engine/src/pool_worker.rs\"], \"tests\": [\"crates/afl-engine/tests/pool_dispatch.rs\"], \"schemas\": [\"schemas/afl-worker-invocation-v1.json\"]}",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "afl-worker-invocation"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

@@ -243,7 +243,7 @@ root = "{}"
         ["lang"]
             .into_iter()
             .chain(args.iter().copied())
-            .chain((args.first() != Some(&"run-report")).then_some("--json"))
+            .chain((!matches!(args.first(), Some(&("run-report" | "worker")))).then_some("--json"))
             .collect()
     }
 
@@ -1515,6 +1515,9 @@ workflow unavailable {
         memory_snapshots: snapshots_v1.clone(),
         read_only: true,
         result_type: &result_type,
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
         cancellation: &cancel,
     };
 
@@ -1643,6 +1646,978 @@ workflow unavailable {
   outputs { value: response.blockers }
 }
 "#;
+
+    struct RunningWorker(Child);
+
+    impl Drop for RunningWorker {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn worker_request(
+        socket: &Path,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> std::os::unix::net::UnixStream {
+        use std::os::unix::net::UnixStream;
+
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(75)))
+            .unwrap();
+        let body = body.map(Value::to_string).unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream
+    }
+
+    fn worker_http(socket: &Path, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+        let mut stream = worker_request(socket, method, path, body);
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        (
+            headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
+            serde_json::from_str(body).unwrap(),
+        )
+    }
+
+    fn spawn_installed_worker(
+        f: &Fixture,
+        work: &Path,
+        socket: &Path,
+        pin: Option<&str>,
+    ) -> RunningWorker {
+        let endpoint = format!("unix://{}", socket.display());
+        let key = work.join("worker-signing-key");
+        let mut args = vec![
+            "worker",
+            "--work-dir",
+            work.to_str().unwrap(),
+            "--signing-key",
+            key.to_str().unwrap(),
+            "--init-key",
+            "--repository",
+            "local/example",
+            "--listen",
+            &endpoint,
+        ];
+        if let Some(pin) = pin {
+            args.extend(["--pin", pin]);
+        }
+        RunningWorker(f.spawn(&args, false, false))
+    }
+
+    fn start_installed_worker(
+        f: &Fixture,
+        work: &Path,
+        socket: &Path,
+        pin: Option<&str>,
+    ) -> RunningWorker {
+        let mut worker = spawn_installed_worker(f, work, socket, pin);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while std::os::unix::net::UnixStream::connect(socket).is_err() {
+            if let Some(status) = worker.0.try_wait().unwrap() {
+                let mut error = String::new();
+                worker
+                    .0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut error)
+                    .unwrap();
+                panic!("worker exited with {status}: {error}");
+            }
+            assert!(Instant::now() < deadline, "worker socket never appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker
+    }
+
+    #[test]
+    fn worker_cli_recovers_only_its_abandoned_listener() {
+        use std::os::unix::{
+            fs::{FileTypeExt, MetadataExt, symlink},
+            net::UnixListener,
+        };
+
+        let f = Fixture::new();
+        let other = Fixture::new();
+        write_fixture_host(&f, "afl-https-inference", None);
+        let work = f.dir.path().canonicalize().unwrap();
+        let mut host: Value =
+            toml::from_str(&fs::read_to_string(work.join("host.toml")).unwrap()).unwrap();
+        host["execution"]["local_worker"] = json!({"work_dir": work});
+        let host = toml::to_string(&host).unwrap();
+        f.write("host.toml", &host);
+        other.write("host.toml", &host);
+
+        let socket = work.join(".af-listener-worker.sock");
+        let record = crate::lang::worker::listener_record_name(socket.file_name().unwrap());
+        // Bind through a short alias so the witness filename works even under a long work path.
+        use std::os::fd::AsRawFd;
+        let directory = fs::File::open(&work).unwrap();
+        let unrelated_address = format!("/proc/self/fd/{}/{record}.socket", directory.as_raw_fd());
+        let unrelated_listener = UnixListener::bind(&unrelated_address).unwrap();
+        // Simulate interruption after ownership has been pinned, before publication.
+        let (staging, staged) = crate::lang::worker::stage_socket(&work).unwrap();
+        let staged_path = staging.path().join("socket");
+        let inode = fs::symlink_metadata(&staged_path).unwrap().ino();
+        let abandoned_witness = work.join(format!("{record}-{inode:x}.socket"));
+        fs::hard_link(staged_path, &abandoned_witness).unwrap();
+        staging.close().unwrap();
+        drop(staged);
+        assert!(!socket.exists());
+
+        let mut worker = start_installed_worker(&f, &work, &socket, None);
+        let connection = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let bound = connection.peer_addr().unwrap();
+        assert_eq!(bound.as_pathname().unwrap().file_name().unwrap(), "socket");
+        drop(connection);
+        assert!(abandoned_witness.exists());
+        let connection = std::os::unix::net::UnixStream::connect(&unrelated_address).unwrap();
+        drop(unrelated_listener.accept().unwrap());
+        drop(connection);
+
+        let status = || worker_http(&socket, "GET", "/v1/worker/status", None);
+        let (200, identity) = status() else {
+            panic!("worker did not report its identity");
+        };
+        let metadata = fs::symlink_metadata(&socket).unwrap();
+        let key = work.join("worker-signing-key");
+        let original_key = fs::read(&key).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        let refuse = |path: &Path, expected: &str| {
+            let mut contender = spawn_installed_worker(&other, &work, path, None);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let code = loop {
+                if let Some(status) = contender.0.try_wait().unwrap() {
+                    break status.code();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "contender did not refuse {path:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let refusal = output_of(&mut contender.0);
+            assert_eq!(code, Some(1), "{refusal}");
+            assert!(refusal.contains(expected), "{refusal}");
+        };
+        refuse(&socket, "cannot acquire worker listener");
+        assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), metadata.ino());
+        let (code, still_serving) = status();
+        assert_eq!(code, 200);
+        assert_eq!(
+            still_serving["worker_fingerprint"],
+            identity["worker_fingerprint"]
+        );
+
+        let unrelated = work.join("unrelated");
+        fs::write(&unrelated, "keep this file").unwrap();
+        let symlink_path = work.join("link");
+        symlink(&socket, &symlink_path).unwrap();
+        let foreign = work.join("foreign");
+        let foreign_listener = UnixListener::bind(&foreign).unwrap();
+        let unowned = "existing path is not the owned worker socket";
+        refuse(&unrelated, unowned);
+        refuse(&symlink_path, unowned);
+        refuse(&foreign, unowned);
+        drop(foreign_listener);
+        refuse(&foreign, unowned);
+
+        worker.0.kill().unwrap();
+        assert!(!worker.0.wait().unwrap().success());
+        assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), metadata.ino());
+        let _restarted = start_installed_worker(&other, &work, &socket, None);
+        let (200, recovered) = status() else {
+            panic!("restarted worker did not report its identity");
+        };
+        assert_eq!(
+            recovered["worker_fingerprint"],
+            identity["worker_fingerprint"]
+        );
+        assert_eq!(fs::read(key).unwrap(), original_key);
+        assert_eq!(fs::symlink_metadata(&socket).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep this file");
+        assert_eq!(fs::read_link(symlink_path).unwrap(), socket);
+        assert!(
+            fs::symlink_metadata(foreign)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+    }
+
+    #[test]
+    fn local_placed_connector_fences_a_pre_hello_descendant_across_client_exit() {
+        local_placement_fences_pre_hello(false, false);
+    }
+
+    #[test]
+    fn local_placed_provider_fences_a_pre_hello_descendant_across_client_exit() {
+        local_placement_fences_pre_hello(true, false);
+    }
+
+    #[test]
+    fn local_placed_connector_recovers_after_pre_hello_timeout() {
+        local_placement_fences_pre_hello(false, true);
+    }
+
+    #[test]
+    fn local_placed_provider_recovers_after_pre_hello_timeout() {
+        local_placement_fences_pre_hello(true, true);
+    }
+
+    fn local_placement_fences_pre_hello(provider: bool, timeout: bool) {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::Pid;
+
+        let f = Fixture::new();
+        let replacement = Fixture::new();
+        let worker = tempfile::tempdir().unwrap();
+        let work = worker.path().canonicalize().unwrap();
+        write_fixture_host(&f, "afl-https-inference", None);
+        let executable = work.join("pre-hello");
+        assert!(
+            Command::new("cc")
+                .arg("-DFIXTURE_PRE_HELLO")
+                .arg(f.dir.path().join("connector.c"))
+                .arg("-o")
+                .arg(&executable)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut host: Value =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        host["execution"]["local_worker"] = json!({"work_dir": work});
+        let fingerprint = afl_engine::pool::local_host_fingerprint("bench_pool").unwrap();
+        let env = fs::read_to_string(f.dir.path().join("env.toml")).unwrap()
+            + &format!(
+                r#"
+[pools.bench_pool]
+os_targets = ["linux"]
+worker_fingerprint = {fingerprint:?}
+max_lanes = 1
+max_shm_bytes = 0
+placement_labels = []
+dispatch_mode = "local"
+"#
+            );
+        host["execution"]["providers"]["fixture"]["environment_digest"] =
+            json!(digest(env.as_bytes()));
+        let declaration = if provider {
+            &mut host["execution"]["providers"]["fixture"]["harness"]
+        } else {
+            &mut host["execution"]["connectors"][READ]
+        };
+        declaration["executable"] = json!(executable);
+        declaration["executable_digest"] = json!(digest(&fs::read(&executable).unwrap()));
+        let source = if provider {
+            PROVIDER_WORKFLOW.replace(
+                "read_only: true",
+                "read_only: true\n    placement: env.bench_pool",
+            )
+        } else {
+            READ_WORKFLOW.replace("timeout: 1m", "timeout: 1m, placement: env.bench_pool")
+        };
+        let client = |fixture: &Fixture, times_out: bool| {
+            fixture.write("env.toml", &env);
+            // Each client authenticates against its own fixture trust root.
+            let mut settings = host.clone();
+            let trust: Value =
+                toml::from_str(&fs::read_to_string(fixture.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            settings["anchor"] = trust["anchor"].clone();
+            fixture.write("host.toml", &toml::to_string(&settings).unwrap());
+            if provider {
+                fixture.write("inputs.json", "{}");
+            } else {
+                fixture.write(
+                    "policy.toml",
+                    "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+                );
+                fixture.write("inputs.json", r#"{"repo":"local/example"}"#);
+            }
+            let source = if times_out {
+                source.replace("timeout: 1m", "timeout: 15s")
+            } else {
+                source.clone()
+            };
+            fixture.pin(&source, true)
+        };
+        let first_pin = client(&f, timeout);
+        let replacement_pin = client(&replacement, false);
+        // Exercise both pins even on hosts that cannot dispatch a confined worker.
+        if !can_confine() {
+            assert!(
+                std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none(),
+                "local placement test requires nested confinement"
+            );
+            eprintln!("local placement test requires nested confinement");
+            return;
+        }
+        let listener = fixture_listener(&f);
+        let start = |fixture: &Fixture, pin: &str| {
+            let challenge = fixture.requester_challenge(pin);
+            let proof = sign(
+                &fixture.starter,
+                challenge["canonical_preimage_jcs"]
+                    .as_str()
+                    .unwrap()
+                    .as_bytes(),
+            );
+            RunningWorker(fixture.spawn(
+                &Fixture::signed_args(pin, &challenge, &proof),
+                false,
+                false,
+            ))
+        };
+
+        let marker = work.join("launch.active");
+        let observe = |previous: Option<u64>| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Ok(bytes) = fs::read(&marker)
+                    && let Ok(proof) = serde_json::from_slice::<Value>(&bytes)
+                    && let Some(init) = proof["pid"].as_u64()
+                    && Some(init) != previous
+                    && let Some(connector) = proc_children(init).into_iter().find(|pid| {
+                        fs::read_to_string(format!("/proc/{pid}/comm"))
+                            .is_ok_and(|comm| comm.trim_end() == "af-pre-hello")
+                    })
+                    && let Some(descendant) = proc_children(connector).first().copied()
+                {
+                    return (init, connector, descendant, bytes);
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "placed process never reached pre-hello"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let mut first = start(&f, &first_pin);
+        let (init, _, descendant, bytes) = observe(None);
+        let evidence = f.dir.path().join("first-namespace.json");
+        fs::write(&evidence, bytes).unwrap();
+        assert!(!af_connector::worker_namespace_terminated(&evidence));
+        assert!(Path::new(&format!("/proc/{descendant}")).exists());
+        let mut blocked = start(&replacement, &replacement_pin);
+        let refusal = output_of(&mut blocked.0);
+        assert_eq!(blocked.0.wait().unwrap().code(), Some(1), "{refusal}");
+        assert!(refusal.contains("is already held"), "{refusal}");
+        assert!(Path::new(&format!("/proc/{descendant}")).exists());
+
+        if timeout {
+            assert_eq!(first.0.wait().unwrap().code(), Some(3));
+            let failure = output_of(&mut first.0);
+            assert!(
+                failure.contains("TimedOut") || failure.contains("exit is unconfirmed"),
+                "{failure}"
+            );
+        } else {
+            first.0.kill().unwrap();
+            assert!(!first.0.wait().unwrap().success());
+        }
+        // Recovery is checked from the independent state root. Depending on scheduling,
+        // namespace teardown can finish before its first admission reaches the volume.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut next = loop {
+            let mut next = start(&replacement, &replacement_pin);
+            let probe = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < probe && next.0.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if next.0.try_wait().unwrap().is_none() {
+                break next;
+            }
+            let refusal = output_of(&mut next.0);
+            assert!(refusal.contains("exit is unconfirmed"), "{refusal}");
+            assert!(Instant::now() < deadline);
+        };
+        let (_, connector, _, _) = observe(Some(init));
+        assert!(af_connector::worker_namespace_terminated(&evidence));
+        assert!(!Path::new(&format!("/proc/{descendant}")).exists());
+        kill(
+            Pid::from_raw(i32::try_from(connector).unwrap()),
+            Signal::SIGUSR1,
+        )
+        .unwrap();
+        if provider {
+            assert!(fixture_reply(listener, |_| Some("7".into())).is_some());
+        }
+        assert!(
+            next.0.wait().unwrap().success(),
+            "replacement did not complete"
+        );
+        let output = output_of(&mut next.0);
+        assert!(
+            output.contains(if provider {
+                "waiting"
+            } else {
+                "Read-only connector answered"
+            }),
+            "{output}"
+        );
+        assert!(!marker.exists());
+    }
+
+    fn output_of(child: &mut Child) -> String {
+        let mut output = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        child.wait().unwrap();
+        output
+    }
+
+    fn proc_children(pid: u64) -> Vec<u64> {
+        fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(|id| id.parse().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn worker_cli_fences_the_actual_connector_namespace_after_crash() {
+        use afl_engine::pool::{REMOTE_DISPATCH_REQUEST_SCHEMA, REMOTE_LEASE_REQUEST_SCHEMA};
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            eprintln!("installed connector namespace test requires nested confinement");
+            return;
+        }
+        let f = Fixture::new();
+        let replacement = Fixture::new();
+        write_fixture_host(&f, "afl-https-inference", None);
+        let work = f.dir.path().canonicalize().unwrap();
+        let executable = work.join("worker");
+        assert!(
+            Command::new("cc")
+                .arg("-DFIXTURE_POOL_FENCE")
+                .arg(work.join("connector.c"))
+                .arg("-o")
+                .arg(&executable)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut host: Value =
+            toml::from_str(&fs::read_to_string(work.join("host.toml")).unwrap()).unwrap();
+        let connector = &mut host["execution"]["connectors"][READ];
+        connector["executable_digest"] = json!(digest(&fs::read(executable).unwrap()));
+        let ceiling = json!({"tokens":12,"cost_microusd":17});
+        connector["ceiling"] = ceiling.clone();
+        let connector: execution::ConnectorConfiguration =
+            serde_json::from_value(connector.clone()).unwrap();
+        let adapter_digest = digest(&serde_json::to_vec(&connector).unwrap());
+        host["execution"]["local_worker"] = json!({"work_dir": work});
+        let host = toml::to_string(&host).unwrap();
+        f.write("host.toml", &host);
+        replacement.write("host.toml", &host);
+        let first_socket = work.join("first");
+        let second_socket = work.join("second");
+        let mut first = start_installed_worker(&f, &work, &first_socket, None);
+        let _second = start_installed_worker(&replacement, &work, &second_socket, None);
+        let (status, identity) = worker_http(&first_socket, "GET", "/v1/worker/status", None);
+        assert_eq!(status, 200);
+        let lease = json!({
+            "schema": REMOTE_LEASE_REQUEST_SCHEMA,
+            "pool_id": "fixture",
+            "worker_fingerprint": identity["worker_fingerprint"],
+            "required_lanes": 1, "required_shm_bytes": 0,
+            "min_free_disk_bytes": 0, "ttl_ms": 60000
+        });
+        let (status, grant) = worker_http(&first_socket, "POST", "/v1/worker/lease", Some(&lease));
+        assert_eq!(status, 200);
+        let mut request = json!({
+            "schema": REMOTE_DISPATCH_REQUEST_SCHEMA,
+            "pool_id": "fixture",
+            "worker_fingerprint": identity["worker_fingerprint"],
+            "lease_id": grant["lease_id"],
+            "adapter_digest": adapter_digest,
+            "run_id":"fixture-run", "frame":"fk1:connector", "idempotency_key":"crash-fence",
+            "operation": READ, "arguments": {"repo":"local/example", "issue_number":1},
+            "read_only":true, "timeout_ms": 60000, "ceiling":ceiling
+        });
+        let mut dispatch =
+            worker_request(&first_socket, "POST", "/v1/worker/dispatch", Some(&request));
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let marker = work.join("launch.active");
+        let namespace_init = || {
+            fs::read(&marker)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|proof| proof["pid"].as_u64())
+        };
+        let connector_named = |init, name| {
+            proc_children(init).into_iter().find(|pid| {
+                fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|comm| comm.trim_end() == name)
+            })
+        };
+        let (init, child) = loop {
+            if let Some(init) = namespace_init()
+                && let Some(connector) = connector_named(init, "af-fixture-done")
+                && let Some(child) = proc_children(connector).first().copied()
+            {
+                break (init, child);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not start the connector child"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The fixture authority observes the connector's completed operation and journals
+        // the outcome outside the worker volume before the worker is terminated.
+        let origin = tempfile::tempdir().unwrap();
+        let journal = origin.path().join("connector-completion.json");
+        let durable_request: afl_engine::pool::RemoteDispatchRequest =
+            serde_json::from_value(request.clone()).unwrap();
+        let receipt = json!({
+            "identity": durable_request.invocation_identity().unwrap(),
+            "result":{"author":"principal:approver","editors":["principal:approver"],
+                "title":"original completion","requirements_ref":"fixture"},
+            "usage":{"tokens":12,"cost_microusd":17}
+        });
+        let mut file = fs::File::create(&journal).unwrap();
+        serde_json::to_writer(&mut file, &receipt).unwrap();
+        file.sync_all().unwrap();
+        assert!(
+            fs::read_to_string(format!("/proc/{init}/status"))
+                .unwrap()
+                .lines()
+                .any(|line| line.starts_with("NSpid:")
+                    && line.split_whitespace().last() == Some("1"))
+        );
+        assert_eq!(
+            worker_http(&second_socket, "POST", "/v1/worker/lease", Some(&lease)).0,
+            409
+        );
+        assert!(matches!(
+            afl_engine::pool::LaunchLock::try_acquire(&work, "local"),
+            Err(afl_engine::pool::PoolError::LaunchLockBusy { .. })
+        ));
+        first.0.kill().unwrap();
+        assert!(!first.0.wait().unwrap().success());
+        let mut late_response = Vec::new();
+        dispatch.read_to_end(&mut late_response).unwrap();
+        assert!(late_response.is_empty());
+
+        let _restarted = start_installed_worker(&replacement, &work, &first_socket, None);
+        let (status, recovered) = worker_http(&first_socket, "GET", "/v1/worker/status", None);
+        assert_eq!(status, 200);
+        assert_eq!(
+            recovered["worker_fingerprint"],
+            identity["worker_fingerprint"]
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let grant = loop {
+            let (status, grant) =
+                worker_http(&second_socket, "POST", "/v1/worker/lease", Some(&lease));
+            if status == 200 {
+                break grant;
+            }
+            assert_eq!(status, 409);
+            assert!(
+                Instant::now() < deadline,
+                "production recovery did not release the fence"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!marker.exists());
+        assert!(!Path::new(&format!("/proc/{child}")).exists());
+        request["lease_id"] = grant["lease_id"].clone();
+        request["idempotency_key"] = json!("replacement");
+        let (status, result) = worker_http(
+            &second_socket,
+            "POST",
+            "/v1/worker/dispatch",
+            Some(&request),
+        );
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["result"]["title"], "replacement");
+        use nix::sys::signal::{Signal, kill};
+        const LOOKUP: &str = "/v1/worker/reconcile/crash-fence";
+        for (signal, expected) in [
+            (Signal::SIGHUP, 202),
+            (Signal::SIGUSR2, 202),
+            (Signal::SIGUSR1, 200),
+        ] {
+            let socket = first_socket.clone();
+            let lookup = std::thread::spawn(move || worker_http(&socket, "GET", LOOKUP, None));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let connector = loop {
+                if let Some(init) = namespace_init()
+                    && let Some(connector) = connector_named(init, "af-fixture-get")
+                {
+                    break connector;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pinned connector lookup never started"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let original: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            assert_eq!(original["identity"]["idempotency_key"], "crash-fence");
+            kill(
+                nix::unistd::Pid::from_raw(i32::try_from(connector).unwrap()),
+                signal,
+            )
+            .unwrap();
+            let (status, settled) = lookup.join().unwrap();
+            assert_eq!(status, expected, "{settled}");
+            if status == 200 {
+                assert_eq!(settled["result"], original["result"]);
+                assert_eq!(settled["usage"], original["usage"]);
+                assert_eq!(
+                    worker_http(&first_socket, "GET", LOOKUP, None),
+                    (200, settled)
+                );
+                assert!(!marker.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn worker_cli_recovers_the_original_provider_completion_once() {
+        use afl_engine::pool::{
+            REMOTE_DISPATCH_REQUEST_SCHEMA, REMOTE_LEASE_RELEASE_SCHEMA,
+            REMOTE_LEASE_REQUEST_SCHEMA,
+        };
+        if !can_confine() {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            eprintln!("installed provider recovery test requires nested confinement");
+            return;
+        }
+
+        let f = Fixture::new();
+        let replacement = Fixture::new();
+        let origin = tempfile::tempdir().unwrap();
+        let work = f.dir.path().canonicalize().unwrap();
+        let listener = configure(&f, "codex-personal");
+        let mut host: Value =
+            toml::from_str(&fs::read_to_string(work.join("host.toml")).unwrap()).unwrap();
+        host["execution"]["local_worker"] = json!({"work_dir": work});
+        let host_text = toml::to_string(&host).unwrap();
+        f.write("host.toml", &host_text);
+        replacement.write("host.toml", &host_text);
+        let config: provider::Configuration =
+            serde_json::from_value(host["execution"]["providers"]["fixture"].clone()).unwrap();
+        let adapter_digest = digest(&serde_json::to_vec(&config).unwrap());
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let replacement_state = replacement.dir.path().join("state/afl");
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&replacement_state)
+            .unwrap();
+        for object in fs::read_dir(work.join("state/afl")).unwrap() {
+            let object = object.unwrap();
+            fs::copy(object.path(), replacement_state.join(object.file_name())).unwrap();
+        }
+        let first_socket = work.join("first");
+        let second_socket = work.join("second");
+        let mut first = start_installed_worker(&f, &work, &first_socket, Some(&pin));
+        let _second = start_installed_worker(&replacement, &work, &second_socket, Some(&pin));
+        let (_, identity) = worker_http(&first_socket, "GET", "/v1/worker/status", None);
+        let lease = json!({
+            "schema": REMOTE_LEASE_REQUEST_SCHEMA, "pool_id":"fixture",
+            "worker_fingerprint": identity["worker_fingerprint"], "required_lanes":1,
+            "required_shm_bytes":0, "min_free_disk_bytes":0, "ttl_ms":60000
+        });
+        let (status, grant) = worker_http(&first_socket, "POST", "/v1/worker/lease", Some(&lease));
+        assert_eq!(status, 200);
+        let request = json!({
+            "schema": REMOTE_DISPATCH_REQUEST_SCHEMA,
+            "pool_id":"fixture", "worker_fingerprint":identity["worker_fingerprint"],
+            "lease_id":grant["lease_id"], "adapter_digest":adapter_digest, "run_id":"fixture-run",
+            "frame":"fk1:response", "idempotency_key":"provider-recovery", "operation":PROVIDER,
+            "provider":"fixture", "read_only":true, "timeout_ms":30000,
+            "ceiling":{"cost_microusd":250000,"tokens":120},
+            "arguments":{"provider":"fixture","model":"fixture-model","effort":"low",
+                "max_output_tokens":20,"context":{"include":["fixture prompt"],"mounts":{},"max_tokens":100}}
+        });
+        let mut dispatch =
+            worker_request(&first_socket, "POST", "/v1/worker/dispatch", Some(&request));
+        let journal = origin.path().join("completion.json");
+        let marker = work.join("launch.active");
+        let saved_proof = origin.path().join("namespace.json");
+        let sent = fixture_receive(&listener, |_socket, request| {
+            assert_eq!(request["method"], "POST");
+            assert_eq!(request["identity"]["idempotency_key"], "provider-recovery");
+            let receipt = json!({
+                "schema":"afl/inference-completed@1", "identity":request["identity"],
+                "response":codex_completion()
+            });
+            let mut file = fs::File::create(&journal).unwrap();
+            serde_json::to_writer(&mut file, &receipt).unwrap();
+            file.sync_all().unwrap();
+            fs::copy(&marker, &saved_proof).unwrap();
+            let proof: Value = serde_json::from_slice(&fs::read(&saved_proof).unwrap()).unwrap();
+            assert_eq!(proof["schema"], "afl/connector-namespace@1");
+            assert!(proof["pid"].as_u64().is_some_and(|pid| pid > 1));
+            assert!(!af_connector::worker_namespace_terminated(&marker));
+            assert_eq!(
+                worker_http(&second_socket, "POST", "/v1/worker/lease", Some(&lease)).0,
+                409
+            );
+            // Terminate only the fixture worker while the origin is still withholding its reply.
+            first.0.kill().unwrap();
+            assert!(!first.0.wait().unwrap().success());
+        })
+        .expect("provider never reached the origin");
+        let mut response = Vec::new();
+        dispatch.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty());
+
+        assert!(first_socket.exists());
+        let _restarted = start_installed_worker(&replacement, &work, &first_socket, Some(&pin));
+        let (status, recovered) = worker_http(&first_socket, "GET", "/v1/worker/status", None);
+        assert_eq!(status, 200);
+        assert_eq!(
+            recovered["worker_fingerprint"],
+            identity["worker_fingerprint"]
+        );
+        let record = work
+            .join("idempotency")
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let pending = fs::read(&record).unwrap();
+        assert!(serde_json::from_slice::<Value>(&pending).unwrap()["response"].is_null());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let grant = loop {
+            let (status, grant) =
+                worker_http(&first_socket, "POST", "/v1/worker/lease", Some(&lease));
+            if status == 200 {
+                assert!(af_connector::worker_namespace_terminated(&saved_proof));
+                break grant;
+            }
+            assert_eq!(status, 409, "{grant}");
+            assert!(
+                Instant::now() < deadline,
+                "provider namespace did not terminate"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!marker.exists());
+        assert_eq!(
+            worker_http(
+                &first_socket,
+                "POST",
+                "/v1/worker/lease/release",
+                Some(
+                    &json!({"schema": REMOTE_LEASE_RELEASE_SCHEMA, "lease_id": grant["lease_id"]})
+                ),
+            )
+            .0,
+            200
+        );
+        const LOOKUP: &str = "/v1/worker/reconcile/provider-recovery";
+        let receipt: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        let mut mismatch = receipt.clone();
+        mismatch["identity"]["idempotency_key"] = json!("other-invocation");
+        for (reply, expected) in [
+            (None, 202),
+            (Some(json!({"status":"unknown"})), 202),
+            (Some(mismatch), 202),
+            (Some(receipt), 200),
+        ] {
+            let socket = first_socket.clone();
+            let lookup = std::thread::spawn(move || worker_http(&socket, "GET", LOOKUP, None));
+            fixture_receive(&listener, |socket, request| {
+                assert_eq!(
+                    request,
+                    &json!({"method":"GET", "identity":sent["identity"]})
+                );
+                if let Some(reply) = reply {
+                    socket.write_all(reply.to_string().as_bytes()).unwrap();
+                }
+            })
+            .expect("worker never looked up the original invocation");
+            let (status, outcome) = lookup.join().unwrap();
+            assert_eq!(status, expected, "{outcome}");
+            if status == 202 {
+                assert_eq!(fs::read(&record).unwrap(), pending);
+            } else {
+                assert_eq!(
+                    outcome["result"],
+                    json!({"blockers":7,"summary":"Codex fixture"})
+                );
+                assert_eq!(outcome["usage"], json!({"cost_microusd":148,"tokens":52}));
+                assert_eq!(outcome["idempotency_key"], "provider-recovery");
+                assert_eq!(outcome["adapter_digest"], adapter_digest);
+                let stored = fs::read(&record).unwrap();
+                assert_eq!(
+                    worker_http(&first_socket, "GET", LOOKUP, None),
+                    (200, outcome)
+                );
+                assert_eq!(fs::read(&record).unwrap(), stored);
+                assert!(!marker.exists());
+                assert!(
+                    matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn worker_cli_dispatches_a_placed_provider_through_the_host_registry() {
+        let f = Fixture::new();
+        let provider_socket = configure(&f, "afl-https-inference");
+        let work = f.dir.path().canonicalize().unwrap();
+        let socket = work.join("w");
+        let endpoint = format!("unix://{}", socket.display());
+        let key = work.join("worker-signing-key");
+        let work_arg = work.to_str().unwrap();
+        let key_arg = key.to_str().unwrap();
+        let identity = f.json(
+            &[
+                "worker",
+                "--work-dir",
+                work_arg,
+                "--signing-key",
+                key_arg,
+                "--init-key",
+                "--print-identity",
+            ],
+            0,
+            None,
+        );
+        let mut environment = fs::read_to_string(work.join("env.toml")).unwrap();
+        use std::fmt::Write as _;
+        write!(
+            environment,
+            r#"
+[pools.bench_pool]
+os_targets = ["linux"]
+worker_fingerprint = {}
+max_lanes = 2
+max_shm_bytes = 0
+placement_labels = []
+endpoint = {endpoint:?}
+worker_verifying_key = {}
+"#,
+            identity["worker_fingerprint"], identity["verifying_key"],
+        )
+        .unwrap();
+        f.write("env.toml", &environment);
+        let mut host: toml::Value =
+            toml::from_str(&fs::read_to_string(work.join("host.toml")).unwrap()).unwrap();
+        host["execution"]["providers"]["fixture"]["environment_digest"] =
+            toml::Value::String(digest(environment.as_bytes()));
+        host["execution"].as_table_mut().unwrap().insert(
+            "local_worker".into(),
+            toml::Value::try_from(json!({"work_dir": work})).unwrap(),
+        );
+        f.write("host.toml", &toml::to_string(&host).unwrap());
+        f.write("inputs.json", "{}");
+        let source = PROVIDER_WORKFLOW.replace(
+            "read_only: true",
+            "read_only: true\n    placement: env.bench_pool",
+        );
+        let pin = f.pin(&source, true);
+        let mut worker = RunningWorker(f.spawn(
+            &[
+                "worker",
+                "--work-dir",
+                work_arg,
+                "--signing-key",
+                key_arg,
+                "--repository",
+                "local/example",
+                "--listen",
+                &endpoint,
+                "--pin",
+                &pin,
+            ],
+            false,
+            false,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            if let Some(status) = worker.0.try_wait().unwrap() {
+                let mut error = String::new();
+                worker
+                    .0
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut error)
+                    .unwrap();
+                panic!("worker exited with {status}: {error}");
+            }
+            assert!(Instant::now() < deadline, "worker socket never appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let challenge = f.requester_challenge(&pin);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let preimage: Value = serde_json::from_str(canonical).unwrap();
+        let run = preimage["run"]["run_id"].as_str().unwrap();
+        let proof = sign(&f.starter, canonical.as_bytes());
+        let start = Fixture::signed_args(&pin, &challenge, &proof);
+        let (status, expected_completion) = if can_confine() {
+            let service =
+                std::thread::spawn(move || fixture_reply(provider_socket, |_| Some("7".into())));
+            let status = f.json(&start, 0, None);
+            assert!(service.join().unwrap().is_some());
+            (status, true)
+        } else {
+            assert!(
+                std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none(),
+                "required nested confinement is unavailable"
+            );
+            let failed = f.json(&start, 3, None);
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no confirmed outcome")
+            );
+            assert!(
+                matches!(provider_socket.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            (failed, false)
+        };
+
+        let records: Vec<_> = fs::read_dir(work.join("idempotency"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(records.len(), 1, "{status}");
+        let record: Value = serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
+        assert_eq!(record["request"]["run_id"], run);
+        assert_eq!(record["request"]["provider"], "fixture");
+        assert_eq!(record["response"].is_object(), expected_completion);
+    }
 
     fn descriptor(
         f: &Fixture,

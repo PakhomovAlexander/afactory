@@ -574,7 +574,7 @@ impl<'s> Compiler<'s> {
         &mut self,
         path: &str,
         scope: &Scope,
-        limits: Option<(&Props<'_>, Span)>,
+        limits: Option<(&Props<'s>, Span)>,
         bound: Bound,
         span: Span,
     ) -> Result<Bound> {
@@ -599,10 +599,31 @@ impl<'s> Compiler<'s> {
         )?;
         let active = duration(required(props, "max_active_wall", limit_span, "E0701")?)?;
         let wall = duration(required(props, "max_wall", limit_span, "E0701")?)?;
+        let mut cost_expr = None;
         let cost = props
             .get("max_cost_usd")
             .map(|value| {
-                integer(value).filter(|n| *n > 0).ok_or_else(|| {
+                if let Some(n) = integer(value).filter(|n| *n > 0) {
+                    return Ok(n);
+                }
+                let mut eval_scope = scope.clone();
+                let evaluated = self.expected_expr(&mut eval_scope, value, &Type::scalar("Int"))?;
+                let Some((min, max)) = evaluated.range else {
+                    return Err(error(
+                        "E0701",
+                        value.span,
+                        "expected a positive integer cost ceiling",
+                    ));
+                };
+                if min <= 0 || max < min {
+                    return Err(error(
+                        "E0701",
+                        value.span,
+                        "expected a positive integer cost ceiling",
+                    ));
+                }
+                cost_expr = Some(evaluated.expression);
+                u64::try_from(max).map_err(|_| {
                     error(
                         "E0701",
                         value.span,
@@ -683,7 +704,7 @@ impl<'s> Compiler<'s> {
                         .expect("limits path")
                         .to_owned()
                         + "$budget_pause";
-                    self.emit(&pause_path, "decide", json!({
+                    let mut pause_operands = json!({
                         "percent": percent, "max_pauses": max_pauses, "max_cost_usd": cost,
                         "choice": ["resume_within_cap"], "authorized_choices": ["resume_within_cap"],
                         "authority": {
@@ -693,7 +714,11 @@ impl<'s> Compiler<'s> {
                             "allow_self_approval": false
                         },
                         "expires_ms": expires, "bind": []
-                    }), value.span)?;
+                    });
+                    if let Some(expr) = &cost_expr {
+                        pause_operands["max_cost_usd_expr"] = expr.clone();
+                    }
+                    self.emit(&pause_path, "decide", pause_operands, value.span)?;
                 }
                 _ => {
                     return Err(error(
@@ -719,13 +744,12 @@ impl<'s> Compiler<'s> {
                 ),
             ));
         }
-        self.emit(
-            path,
-            "limits",
-            json!({"max_active_wall_ms": active, "max_wall_ms": wall, "max_cost_usd": cost,
-            "budget_notify_percent": threshold, "bound": bound}),
-            limit_span,
-        )?;
+        let mut operands = json!({"max_active_wall_ms": active, "max_wall_ms": wall, "max_cost_usd": cost,
+            "budget_notify_percent": threshold, "bound": bound});
+        if let Some(expr) = cost_expr {
+            operands["max_cost_usd_expr"] = expr;
+        }
+        self.emit(path, "limits", operands, limit_span)?;
         Ok(pause_bound)
     }
 

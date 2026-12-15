@@ -21,7 +21,7 @@ serde_json = { version = "1.0.149", features = ["preserve_order"] }
 sha2 = "0.11.0"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.4", features = ["fs", "net"] }
+rustix = { version = "1.1.4", features = ["fs", "net", "process"] }
 
 [dev-dependencies]
 minisign = "0.10.0"

@@ -64,11 +64,12 @@ fn installed_watch_terminal_reply_validates_value_and_preserves_usage() {
     let agent = connector("/usr/bin/python3".into(), EffectClass::ReadOnly);
     let cancellation = AtomicBool::new(false);
     let invoke = |mode| {
-        agent.invoke_with_reply(
+        agent.invoke_outcome(
             invocation(&cancellation),
             Transport::Pipes,
             None,
             None,
+            PooledInvocation::default(),
             fixture(mode),
         )
     };
@@ -152,6 +153,63 @@ fn admission_rejects_undeclared_effects_inputs_and_permits_before_launch() {
         reader.invoke_using(request, no_launch),
         Err(Error::PermitDenied)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancellation_after_spawn_without_namespace_evidence_keeps_the_fence() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("launch.active");
+    fs::write(&marker, []).unwrap();
+    let fence = WorkerFence::new(marker);
+    let executable = dir.path().join("launcher");
+    let ready = dir.path().join("launched");
+    fs::write(
+        &executable,
+        "#!/bin/sh\n/usr/bin/touch \"$3\"\nexec /bin/sleep 60\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = connector(executable, EffectClass::ReadOnly);
+    let cancellation = AtomicBool::new(true);
+    let invoke = || {
+        agent.invoke_outcome(
+            invocation(&cancellation),
+            Transport::RpcFd(vec![]),
+            None,
+            None,
+            PooledInvocation {
+                durable: None,
+                fence: Some(&fence),
+            },
+            |program| {
+                let mut command = Command::new(program);
+                command.arg(&ready);
+                Ok(command)
+            },
+        )
+    };
+    assert!(matches!(invoke(), Err(Error::Cancelled)));
+    assert!(!ready.exists());
+    assert!(fence.can_clear());
+
+    cancellation.store(false, Ordering::Release);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "fixture did not launch");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancellation.store(true, Ordering::Release);
+        });
+        assert!(matches!(invoke(), Err(Error::Cancelled)));
+    });
+    assert!(!fence.can_clear());
+    assert!(!worker_namespace_terminated(&fence.marker));
 }
 
 #[test]
@@ -571,4 +629,51 @@ fn macos_worker_launches_a_real_signed_child() {
         "/usr/bin/true: {} {stderr}",
         output.status
     );
+}
+
+pub(crate) fn pool_worker_evidence_schema() -> jsonschema::Validator {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/afl-pool-worker-evidence-v1.json"
+    ))
+    .unwrap();
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+#[test]
+fn versioned_pool_connector_calls_and_completions_match_evidence_schema() {
+    let identity = InvocationIdentity {
+        idempotency_key: "recorded-key".into(),
+        request_digest: format!("sha256:{}", "9".repeat(64)),
+    };
+    let call = || DurableCall {
+        identity: identity.clone(),
+        operation: "fetch".into(),
+        arguments: json!({}),
+    };
+    let schema = pool_worker_evidence_schema();
+    for call in [
+        HostMessage::Dispatch(call()),
+        HostMessage::Reconcile(call()),
+    ] {
+        let mut value = serde_json::to_value(call).unwrap();
+        assert!(schema.is_valid(&value));
+        assert!(serde_json::from_value::<HostMessage>(value.clone()).is_ok());
+        value["params"]["unexpected"] = json!(true);
+        assert!(!schema.is_valid(&value));
+        assert!(serde_json::from_value::<HostMessage>(value).is_err());
+    }
+    let receipt = AgentMessage::Completed(protocol::DurableResult {
+        identity,
+        result: json!({"title":"fixture"}),
+        usage: Some(ObservedUsage {
+            cost_microusd: 17,
+            tokens: 12,
+        }),
+    });
+    let value = serde_json::to_value(receipt).unwrap();
+    assert!(schema.is_valid(&value));
+    assert!(matches!(
+        serde_json::from_value(value),
+        Ok(AgentMessage::Completed(_))
+    ));
 }

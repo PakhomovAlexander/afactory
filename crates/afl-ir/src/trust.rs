@@ -75,6 +75,7 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         "@std/control@1.decide@1" => EffectClass::Pure,
         op if is_remote_mutation(op) => EffectClass::ReconcilableMutation,
         "@af/git@1.fetch_pr@1"
+        | crate::INSPECT_CANDIDATE
         | "@af/github@2.fetch_issue@2"
         | "@af/git@1.checkout_worktree@1"
         | "@af/git@1.release_worktree@1"
@@ -313,6 +314,16 @@ impl VerifiedTrust {
         self.operation_ceiling(operation)
             .ok()
             .and_then(|ceiling| ceiling.max_output_trust)
+    }
+
+    pub(crate) fn allows_candidate_attribution(&self) -> bool {
+        self.operation_ceiling(crate::INSPECT_CANDIDATE)
+            .is_ok_and(|ceiling| {
+                ceiling.allowed_attestations.contains("observation")
+                    && ceiling
+                        .max_output_trust
+                        .is_none_or(|max| max.satisfies(Trust::VerifiedOp))
+            })
     }
 
     /// Lower the authenticated path policy into each affected call. The ordinary

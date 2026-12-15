@@ -2,10 +2,13 @@
 //! declares operations, and supplies resource and egress authority.
 
 pub use af_extension::protocol;
+#[cfg(target_os = "linux")]
+pub use af_extension::worker_namespace_terminated;
 pub use af_extension::{
     ArtifactMount, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
     InferenceEndpoint, InferenceGrant, InferencePermit, InferenceTransport,
-    InferenceTransportError, Invocation, Operation, ReadPermit, WaitIdentity, schema_digest,
+    InferenceTransportError, Invocation, Operation, ReadPermit, WaitIdentity, WorkerFence, recovered_response,
+    schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{
@@ -104,6 +107,20 @@ impl Connector {
         self.subprocess.validate_result(operation, value)
     }
 
+    /// Call a pinned connector using the pool worker's durable invocation identity.
+    #[cfg(unix)]
+    pub fn invoke_pooled(
+        &self,
+        invocation: Invocation<'_>,
+        durable: Option<(&protocol::InvocationIdentity, protocol::InvocationMode)>,
+        fence: Option<&WorkerFence>,
+    ) -> Result<(Value, Option<protocol::ObservedUsage>), Error> {
+        if overlay::is_local_operation(invocation.operation) {
+            return Err(Error::OperationUnavailable);
+        }
+        self.subprocess.invoke_pooled(invocation, durable, fence)
+    }
+
     /// Compose a signed inference permit with a trusted host transport over private RPC.
     #[cfg(unix)]
     pub fn invoke_inference(
@@ -115,6 +132,20 @@ impl Connector {
     ) -> Result<Value, Error> {
         self.subprocess
             .invoke_inference(invocation, mounts, permit, transport)
+    }
+
+    /// Use the same supervised RPC while recording the pool worker's namespace evidence.
+    #[cfg(unix)]
+    pub fn invoke_inference_fenced(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        permit: InferencePermit,
+        transport: &mut dyn InferenceTransport,
+        fence: Option<&WorkerFence>,
+    ) -> Result<Value, Error> {
+        self.subprocess
+            .invoke_inference_fenced(invocation, mounts, permit, transport, fence)
     }
 
     #[cfg(unix)]

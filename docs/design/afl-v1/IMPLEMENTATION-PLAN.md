@@ -162,6 +162,59 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
 - **Why Unnecessary for RC1:** Code-fix and review pipelines (`af-dev-issue`, `review-pipeline`) pass explicit state cleanly inside `revise` loop variables without shared `Memory` or hardware-pinned benchmark sandboxes.
 - **Verifiable Acceptance Criteria:** `af lang test scenarios/autoresearch.afl.sim.json --faults --seed 1..100` green; crash-after-`cas_put`-commit replay test passes without spurious version conflict; `perf/research-*` migrates to AFL.
 
+#### Stage 4C worker operation
+
+Configure the worker volume, readiness, labels, connectors, and providers in the host admission
+file. Start `af lang worker` with the admitted `--work-dir`, matching `--label` values,
+`--repository`, `--signing-key`, and a `--listen unix://...` socket directly inside that directory.
+Pass the installed `--pin` when serving read-only providers. Use `--print-identity` to obtain the
+fingerprint and verifying key for the remote pool entry in `afl.env.toml`.
+
+The worker socket lives in a private directory owned by the service user. A remote client needs a
+host-authorized authenticated transport to that socket. After a serving worker crashes, restart
+with the same work directory, signing key and listen path. The worker holds a separate lock for
+each listen path and reclaims a socket only when its ownership link identifies that socket.
+Preserve the `.af-listener-` entries in the worker directory. On Linux the worker binds a private
+socket, sets its permissions and records its inode with a hard link before publishing the endpoint. A
+restart after an interrupted publication stages a fresh socket. It leaves unpaired socket paths
+intact and refuses an existing endpoint whose ownership is unknown. Listener names may start with
+`.af-listener-` if that path is available. The worker loads the exact adapter declarations
+before binding and uses the same worker-volume `launch.lock` as local placements.
+A lease ID authorizes cancellation on a connection with reserved capacity when ordinary connections
+are full. The client retries interrupted release exchanges within a bounded deadline. The worker
+keeps its lease and lock until the handler returns.
+
+Before a placed connector or provider can launch, the local client or remote worker syncs a
+`launch.active` marker to the work volume. On Linux the supervisor records the connector's PID
+namespace init from the trusted launcher before negotiating hello. A subsequent placement can
+clear the marker while holding `launch.lock` after verifying that the recorded namespace has
+terminated. The running supervisor can also clear a marker when it knows process creation
+never succeeded. After a crash or a possible launch, missing or unverifiable namespace evidence
+keeps the volume fenced. Keep the invocation journal for reconciliation.
+
+The worker syncs an invocation record before calling the adapter and persists the signed result
+and observed usage before replying. Reconciliation uses the original pinned adapter and the
+durable idempotency key and request digest recorded for that invocation. Pure connectors can
+recompute their result. A read-only connector receives `afl/connector-dispatch@1` on the private
+RPC socket. Recovery sends `afl/connector-reconcile@1` to the same pinned executable. A connector
+can return `afl/connector-completed@1` with the original result and observed usage when its
+authority can confirm that completion. Both paths require the response to match the identity.
+
+Placed HTTPS inference sends `Idempotency-Key` and `AFL-Invocation-Digest` to the pinned endpoint.
+Recovery uses GET on that endpoint with the same headers and credentials. A supporting endpoint
+returns HTTP 200 with `afl/inference-completed@1` containing the original identity and raw
+response. The original provider codec validates the response and derives usage. Unavailable
+lookups, unsupported origins and unconfirmed outcomes leave the invocation pending. The provider's
+GET can recover an existing completion while the execution fence still refuses new leases. The
+[worker evidence schema](../../../schemas/afl-pool-worker-evidence-v1.json) defines the messages.
+
+On 2026-12-12, the sealed Linux x86_64 `af` executable served a host-admitted worker and
+completed a pinned, read-only placed call over a Unix socket. The same executable separately
+passed all 500 autoresearch case-seed combinations with faults enabled. The
+[Stage 4C validation receipt](STAGE-4C-VALIDATION.md) records the executable identity, signed
+worker result verification, and simulation report digest. The final integrated 500-seed release
+matrix remains pending.
+
 ### Stage 5 — Durable Monitors, Grants, Gateway, Windows Confinement & Offline Bundles (`podcast-episode.afl` + Release Trains)
 - **Dependencies:** Stage 4 (for long-lived monitor checkpoints & `EventLog` audit consistency).
 - **Concrete Deliverables:**

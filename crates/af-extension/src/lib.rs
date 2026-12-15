@@ -3,11 +3,15 @@
 mod broker;
 mod confinement;
 mod inference;
+#[cfg(target_os = "linux")]
+mod worker_fence;
 #[cfg(unix)]
 pub use confinement::{
     ConfinedInvocation, ConfinedOutput, OverlayInvocation, OverlayOutput, ReadOnlyMount,
     ReadWriteMount,
 };
+#[cfg(target_os = "linux")]
+pub use worker_fence::worker_namespace_terminated;
 pub mod protocol;
 #[cfg(unix)]
 mod rpc_fd;
@@ -19,10 +23,12 @@ pub use broker::ReadPermit;
 pub use inference::{
     HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
     InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError,
+    recovered_response,
 };
 use protocol::{
-    AgentMessage, ArtifactResult, Call, EffectClass, Hello, HostMessage, InferenceResult,
-    MAX_FRAME_BYTES, MountHandle, MountTransport, SuspendInitiation,
+    AgentMessage, ArtifactResult, Call, DurableCall, EffectClass, Hello, HostMessage,
+    InferenceResult, InvocationIdentity, InvocationMode, MAX_FRAME_BYTES, MountHandle,
+    MountTransport, ObservedUsage, SuspendInitiation,
 };
 use protocol::{
     PermitResult, Protocol, ToolDescriptor, WatchOutcome, WatchReply, read_frame, write_frame,
@@ -204,6 +210,46 @@ pub struct WaitIdentity<'a> {
     pub deadline_anchor_utc_hi_ms: i64,
 }
 
+/// Tracks whether the supervised RPC created a process under a durable pool marker.
+pub struct WorkerFence {
+    #[cfg(target_os = "linux")]
+    marker: PathBuf,
+    spawned: AtomicBool,
+    #[cfg(not(target_os = "linux"))]
+    reaped: AtomicBool,
+}
+
+impl WorkerFence {
+    pub fn new(marker: PathBuf) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = marker;
+        Self {
+            #[cfg(target_os = "linux")]
+            marker,
+            spawned: AtomicBool::new(false),
+            #[cfg(not(target_os = "linux"))]
+            reaped: AtomicBool::new(false),
+        }
+    }
+
+    /// Called only after the supervised invocation has returned.
+    pub fn can_clear(&self) -> bool {
+        if !self.spawned.load(Ordering::Acquire) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        return worker_namespace_terminated(&self.marker);
+        #[cfg(not(target_os = "linux"))]
+        self.reaped.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Default)]
+struct PooledInvocation<'a> {
+    durable: Option<(&'a InvocationIdentity, InvocationMode)>,
+    fence: Option<&'a WorkerFence>,
+}
+
 impl Connector {
     pub fn new(
         program: PathBuf,
@@ -309,11 +355,12 @@ impl Connector {
     /// Collect a terminal watch reply through the same confined descriptor transport.
     #[cfg(unix)]
     pub fn invoke_watch(&self, invocation: Invocation<'_>) -> Result<WatchReply, Error> {
-        self.invoke_with_reply(
+        self.invoke_outcome(
             invocation,
             Transport::RpcFd(Vec::new()),
             None,
             None,
+            PooledInvocation::default(),
             confinement::command,
         )
         .and_then(|reply| reply.ok_or(Error::InvalidResult))
@@ -333,6 +380,29 @@ impl Connector {
             .validate_result(value)
     }
 
+    /// Dispatch or look up an invocation through the same pinned private connector RPC.
+    #[cfg(unix)]
+    pub fn invoke_pooled(
+        &self,
+        invocation: Invocation<'_>,
+        durable: Option<(&InvocationIdentity, InvocationMode)>,
+        fence: Option<&WorkerFence>,
+    ) -> Result<(Value, Option<ObservedUsage>), Error> {
+        self.invoke_outcome(
+            invocation,
+            Transport::RpcFd(Vec::new()),
+            None,
+            None,
+            PooledInvocation { durable, fence },
+            confinement::command,
+        )
+        .and_then(|reply| {
+            let reply = reply.ok_or(Error::InvalidResult)?;
+            let usage = reply.usage;
+            call_result(reply).map(|value| (value, usage))
+        })
+    }
+
     /// Run an admitted inference operation over the private descriptor RPC.
     #[cfg(unix)]
     pub fn invoke_inference(
@@ -342,14 +412,32 @@ impl Connector {
         permit: InferencePermit,
         transport: &mut dyn InferenceTransport,
     ) -> Result<Value, Error> {
-        self.invoke_inner(
+        self.invoke_inference_fenced(invocation, mounts, permit, transport, None)
+    }
+
+    /// Run private inference RPC with the pool's durable namespace fence, when supplied.
+    #[cfg(unix)]
+    pub fn invoke_inference_fenced(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        permit: InferencePermit,
+        transport: &mut dyn InferenceTransport,
+        fence: Option<&WorkerFence>,
+    ) -> Result<Value, Error> {
+        self.invoke_outcome(
             invocation,
             Transport::RpcFd(mounts),
             Some((permit, transport)),
             None,
+            PooledInvocation {
+                durable: None,
+                fence,
+            },
             confinement::command,
-        )?
-        .ok_or(Error::InvalidResult)
+        )
+        .and_then(|r| r.ok_or(Error::InvalidResult))
+        .and_then(call_result)
     }
 
     fn invoke_using(
@@ -369,19 +457,21 @@ impl Connector {
         wait: Option<WaitIdentity<'_>>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Option<Value>, Error> {
-        self.invoke_with_reply(invocation, transport, inference, wait, launch)?
+        self.invoke_outcome(invocation, transport, inference, wait, PooledInvocation::default(), launch)?
             .map(call_result)
             .transpose()
     }
 
-    fn invoke_with_reply(
+    fn invoke_outcome(
         &self,
         invocation: Invocation<'_>,
         transport: Transport,
         inference: Option<(InferencePermit, &mut dyn InferenceTransport)>,
         wait: Option<WaitIdentity<'_>>,
+        pooled: PooledInvocation<'_>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Option<WatchReply>, Error> {
+        let PooledInvocation { durable, fence } = pooled;
         // A custom subprocess declaration cannot stand in for a built-in provider route.
         if invocation.operation == "@std/agent.run@1" {
             return Err(Error::ProviderTransportUnavailable);
@@ -399,6 +489,14 @@ impl Connector {
             _ => return Err(Error::OperationUnavailable),
         }
         operation.validate_arguments(&invocation.arguments)?;
+        if durable.is_some_and(|(identity, _)| {
+            !identity.valid()
+                || effect != EffectClass::ReadOnly
+                || invocation.permit.is_some()
+                || !invocation.mounts.is_empty()
+        }) {
+            return Err(Error::InvalidDeclaration);
+        }
         if invocation.permit.as_ref().is_some_and(|permit| {
             effect != EffectClass::ReadOnly
                 || !permit.matches(invocation.operation, invocation.resource)
@@ -434,6 +532,18 @@ impl Connector {
         } else {
             (launch(&self.program)?, nonce()?)
         };
+        #[cfg(target_os = "linux")]
+        let (namespace, stdout) = match fence {
+            Some(path) => {
+                let (namespace, stdout) =
+                    worker_fence::NamespaceLaunch::prepare(&mut command, &path.marker)
+                        .map_err(|_| Error::ConfinementUnavailable)?;
+                (Some(namespace), stdout)
+            }
+            None => (None, std::process::Stdio::null()),
+        };
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let stdout = std::process::Stdio::null();
         let hello = Hello {
             protocol: self.protocol.clone(),
             launch_nonce,
@@ -481,14 +591,26 @@ impl Connector {
         };
         // Serialize before launch: invalid or oversized input never reaches an agent.
         let mut call_frame = Vec::new();
-        let message = match wait {
-            Some(identity) => HostMessage::SuspendInitiate(SuspendInitiation {
+        let message = match (wait, durable) {
+            (None, Some((identity, mode))) => {
+                let call = DurableCall {
+                    identity: identity.clone(),
+                    operation: call.operation,
+                    arguments: call.arguments,
+                };
+                match mode {
+                    InvocationMode::Execute => HostMessage::Dispatch(call),
+                    InvocationMode::Reconcile => HostMessage::Reconcile(call),
+                }
+            }
+            (Some(identity), None) => HostMessage::SuspendInitiate(SuspendInitiation {
                 call,
                 host_wait_token: identity.host_wait_token.into(),
                 idempotency_key: identity.idempotency_key.into(),
                 deadline_anchor_utc_hi_ms: identity.deadline_anchor_utc_hi_ms,
             }),
-            None => HostMessage::Call(call),
+            (None, None) => HostMessage::Call(call),
+            (Some(_), Some(_)) => return Err(Error::InvalidResult),
         };
         write_frame(&mut call_frame, &message)?;
 
@@ -498,9 +620,16 @@ impl Connector {
         let negotiated = AtomicBool::new(false);
         let mut hello_frame = Vec::new();
         write_frame(&mut hello_frame, &HostMessage::Hello(hello.clone()))?;
-        let reader = |stdout: &mut dyn std::io::Read| {
+        let reader = |stdout: &mut dyn std::io::Read, launcher: Option<u32>| {
             let send = send;
             let result = (|| {
+                #[cfg(not(target_os = "linux"))]
+                let _ = launcher;
+                #[cfg(target_os = "linux")]
+                if let Some(namespace) = namespace {
+                    let launcher = launcher.ok_or(Error::ConfinementUnavailable)?;
+                    namespace.record(launcher, check_active)?;
+                }
                 let AgentMessage::Hello(offered) = read_frame(stdout)? else {
                     return Err(Error::ProtocolMismatch);
                 };
@@ -520,24 +649,34 @@ impl Connector {
                     let message = read_frame(stdout)?;
                     check_active()?;
                     match message {
-                        message @ (AgentMessage::Result(_) | AgentMessage::SuspendPending) => {
-                            let value = match message {
+                        message @ (AgentMessage::Result(_) | AgentMessage::Completed(_) | AgentMessage::SuspendPending) => {
+                            let (value, usage) = match message {
                                 AgentMessage::Result(value)
-                                    if !has_inference || inference_delivered =>
+                                    if durable.is_none()
+                                        && (!has_inference || inference_delivered) =>
                                 {
-                                    operation.validate_result(&value)?;
-                                    Some(value)
+                                    (Some(value), None)
                                 }
-                                AgentMessage::SuspendPending if wait.is_some() => None,
+                                AgentMessage::Completed(outcome)
+                                    if durable.is_some_and(|(identity, _)| {
+                                        *identity == outcome.identity
+                                    }) =>
+                                {
+                                    (Some(outcome.result), outcome.usage)
+                                }
+                                AgentMessage::SuspendPending if wait.is_some() && durable.is_none() && !has_inference => (None, None),
                                 _ => return Err(Error::InvalidResult),
                             };
+                            if let Some(value) = &value {
+                                operation.validate_result(value)?;
+                            }
                             drop(send); // EOF on stdin before asking the agent to exit.
                             if stdout.read(&mut [0]).map_err(|_| Error::Frame)? != 0 {
                                 return Err(Error::Frame);
                             }
                             return Ok(value.map(|value| WatchReply {
                                 outcome: WatchOutcome::Completed { value },
-                                usage: None,
+                                usage,
                             }));
                         }
                         AgentMessage::Error(_) if has_inference || wait.is_some() => {
@@ -546,7 +685,7 @@ impl Connector {
                         AgentMessage::Error(message) => {
                             return Err(Error::Remote(sanitize(&message)));
                         }
-                        AgentMessage::WatchResult(reply) if !has_inference && wait.is_none() => {
+                        AgentMessage::WatchResult(reply) if !has_inference && wait.is_none() && durable.is_none() => {
                             drop(send);
                             if let WatchOutcome::Completed { value } = &reply.outcome {
                                 operation.validate_result(value)?;
@@ -627,16 +766,17 @@ impl Connector {
                     write_bytes(stdin, &hello_frame)?;
                     write_remaining(stdin, receive)
                 },
-                reader,
+                |stdout| reader(stdout, None),
             ),
             #[cfg(unix)]
             Transport::RpcFd(mounts) => {
                 command.args(["--rpc-fd", "0"]);
-                af_process::run_supervised_socket(
+                af_process::run_supervised_socket_with_stdout(
                     &mut command,
                     deadline,
                     ExitPolicy::KillProcessGroup,
                     &signals,
+                    stdout,
                     |socket| {
                         let mut writer = rpc_fd::FrameWriter(socket);
                         write_bytes(&mut writer, &hello_frame)?;
@@ -645,10 +785,24 @@ impl Connector {
                         rpc_fd::send_descriptors(socket, &mounts)?;
                         write_remaining(&mut writer, receive)
                     },
-                    |socket| reader(socket),
+                    |socket, pid| {
+                        // The supervisor starts this scoped reader only after spawn succeeds,
+                        // and joins it before reporting even a timeout or cancellation.
+                        if let Some(fence) = fence {
+                            fence.spawned.store(true, Ordering::Release);
+                        }
+                        reader(socket, Some(pid))
+                    },
                 )
             }
         };
+        #[cfg(all(unix, not(target_os = "linux")))]
+        if let Some(fence) = fence
+            && output.is_ok()
+        {
+            // The macOS connector profile prohibits fork.
+            fence.reaped.store(true, Ordering::Release);
+        }
         if invocation.cancellation.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }

@@ -152,6 +152,55 @@ pub struct SuspendInitiation {
     pub deadline_anchor_utc_hi_ms: i64,
 }
 
+/// Identity of the exact invocation durably recorded by the pool worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InvocationIdentity {
+    pub idempotency_key: String,
+    pub request_digest: String,
+}
+
+impl InvocationIdentity {
+    pub(crate) fn valid(&self) -> bool {
+        (1..=256).contains(&self.idempotency_key.len())
+            && self
+                .idempotency_key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+            && valid_digest(&self.request_digest)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum InvocationMode {
+    Execute,
+    Reconcile,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableCall {
+    pub identity: InvocationIdentity,
+    pub operation: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedUsage {
+    pub cost_microusd: u64,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableResult {
+    pub identity: InvocationIdentity,
+    pub result: Value,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub usage: Option<ObservedUsage>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum HostMessage {
@@ -161,6 +210,10 @@ pub enum HostMessage {
     Call(Call),
     #[serde(rename = "suspend/initiate")]
     SuspendInitiate(SuspendInitiation),
+    #[serde(rename = "afl/connector-dispatch@1")]
+    Dispatch(DurableCall),
+    #[serde(rename = "afl/connector-reconcile@1")]
+    Reconcile(DurableCall),
     #[serde(rename = "permit/result")]
     PermitResult(PermitResult),
     #[serde(rename = "inference/result")]
@@ -178,6 +231,8 @@ pub enum AgentMessage {
     Result(Value),
     #[serde(rename = "suspend/pending")]
     SuspendPending,
+    #[serde(rename = "afl/connector-completed@1")]
+    Completed(DurableResult),
     #[serde(rename = "error")]
     Error(String),
     #[serde(rename = "watch.result@1")]
