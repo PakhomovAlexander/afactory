@@ -632,6 +632,32 @@ impl Checkpoint {
         if checkpoint.schema != CHECKPOINT_SCHEMA {
             return Err(Error::Invalid("checkpoint schema"));
         }
+
+        // Derived Serde readers also accept positional structs. Check the original
+        // record shapes separately so typed decoding still catches duplicate fields
+        // and the shape check leaves opaque business values alone.
+        let wire: Value = serde_json::from_slice(bytes)?;
+        let outbox = &wire["deferred_writes"];
+        let writes = [&outbox["kv_puts"], &outbox["event_appends"]];
+        let drains = [&wire["obligations"], &wire["drain_hooks"]];
+        if !wire.is_object()
+            || !wire["control"].is_object()
+            || wire
+                .get("deferred_writes")
+                .is_some_and(|value| !value.is_object())
+            || writes
+                .into_iter()
+                .flat_map(Value::as_array)
+                .flatten()
+                .any(|write| !write.is_object())
+            || drains
+                .into_iter()
+                .flat_map(Value::as_array)
+                .flatten()
+                .any(|drain| !drain.is_object() || !drain["captured"].is_object())
+        {
+            return Err(Error::Invalid("checkpoint object encoding"));
+        }
         Ok(checkpoint)
     }
 }
@@ -1594,6 +1620,73 @@ pub(super) fn bench_root_from_args(
     let mut found = std::collections::BTreeSet::new();
     collect(args, bench_roots, &mut found);
     (found.len() == 1).then(|| found.into_iter().next().expect("len == 1"))
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn structural_checkpoint_decoder_rejects_positional_records() {
+        for (case, bytes) in [
+            (
+                "positional",
+                br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#.as_slice(),
+            ),
+            (
+                "positional-control",
+                br#"{"schema":"afl/structural-checkpoint@5","control":["bind",["replayed"]]}"#,
+            ),
+            (
+                "positional-outbox",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
+            ),
+            (
+                "positional-write",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                     "deferred_writes":{"event_appends":[],"kv_puts":[
+                       ["run","idem","sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                        "kv","fk1:result",0,[1],[2]]
+                     ]}}"#,
+            ),
+            (
+                "positional-hook-state",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{}]}]}"#,
+            ),
+            (
+                "duplicate-field",
+                br#"{"schema":"afl/structural-checkpoint@5","schema":"afl/structural-checkpoint@5","control":{"transition":"next"}}"#,
+            ),
+            (
+                "unknown-field",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"other":true}"#,
+            ),
+        ] {
+            let result = Checkpoint::decode(bytes);
+            if matches!(case, "duplicate-field" | "unknown-field") {
+                assert!(matches!(result, Err(Error::Json(_))), "{case}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Invalid("checkpoint object encoding"))),
+                    "{case}"
+                );
+            }
+        }
+
+        let canonical = br#" {"control":{"value":["replayed"],"transition":"bind"},
+                              "deferred_writes":{"kv_puts":[],"event_appends":[]},
+                              "drain_hooks":[{"path":"hook","captured":{
+                                "values":{},"settled":[],"obligation_frames":{},"settled_obligations":[],
+                                "path":"hook","epochs":[["loop",0]],"hook_trigger":null,
+                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{}
+                              }}],
+                              "schema":"afl/structural-checkpoint@5"} "#;
+        let checkpoint = Checkpoint::decode(canonical).unwrap();
+        assert!(matches!(checkpoint.control, Control::Bind(value) if value == json!(["replayed"])));
+        assert!(checkpoint.deferred_writes.is_some());
+        assert_eq!(checkpoint.drain_hooks.len(), 1);
+    }
 }
 
 #[cfg(test)]

@@ -28,6 +28,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+const POSITIONAL_CHECKPOINT: &[u8] =
+    br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#;
+
 const FETCH: &str = "@std/exec@1.run@1";
 const REPO: &str = "local/example";
 const ACTOR: &str = "principal:owner@example.test";
@@ -1115,6 +1118,7 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
         ("different-result", Some(&different), replayed),
         ("old-identity", Some(&old), replayed),
         ("null-outbox", Some(null_outbox), replayed),
+        ("positional", Some(POSITIONAL_CHECKPOINT), replayed),
         ("ill-typed-durable-result", Some(&valid), b"true"),
         ("malformed-durable-result", Some(&valid), b"not JSON"),
         ("unbound-effect", Some(&valid), replayed),
@@ -1222,7 +1226,7 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
                 CutoverState::Reconciling,
             )
         };
-        let error = result.unwrap_err();
+        let error = result.expect_err(case);
         match case {
             "outside-prefix" => {
                 assert!(matches!(error, MigrationError::InvalidCheckpointLineage(_)))
@@ -1255,6 +1259,8 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
         assert!(store.run("target").unwrap().is_none());
         assert!(store.list_checkpoints("target").unwrap().is_empty());
         assert!(store.paid_key_lineage("target").unwrap().is_empty());
+        assert!(store.list_run_effects("target").unwrap().is_empty());
+        assert_eq!(store.list_run_effects("source").unwrap().len(), 1);
         assert_eq!(
             store.effect(&effect.key).unwrap(),
             Some((effect, completed))
@@ -1299,6 +1305,7 @@ fn cutover_validates_non_call_prefix_checkpoints_before_publishing() {
     for (case, bytes) in [
         ("current", valid.as_slice()),
         ("old", old.as_slice()),
+        ("positional", POSITIONAL_CHECKPOINT),
         ("malformed", b"not JSON"),
         (
             "missing control",

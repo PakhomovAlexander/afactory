@@ -290,3 +290,59 @@ workflow parallel_mem {
         ));
     }
 }
+
+#[test]
+fn structural_checkpoint_replay_requires_objects_but_allows_list_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow checkpoint_shape {
+  let result = ["original"]
+  outputs { result: result }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    program
+        .start(&mut store, "original", &json!({}), &json!({}))
+        .unwrap();
+    let header = store.run("original").unwrap().unwrap();
+    let frame = FrameKey::new("fk1:result").unwrap();
+    for (run, bytes) in [
+        (
+            "valid",
+            br#" { "control": {"value":["replayed"],"transition":"bind"},
+                   "deferred_writes":{"event_appends":[],"kv_puts":[]},
+                   "obligations":[],"drain_hooks":[],
+                   "schema":"afl/structural-checkpoint@5" } "#
+                .as_slice(),
+        ),
+        (
+            "positional",
+            br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#,
+        ),
+    ] {
+        store.record_run(run, &header).unwrap();
+        store.record_checkpoint(run, &frame, bytes).unwrap();
+        let result = program.resume(&mut store, run);
+        if run == "valid" {
+            assert_eq!(
+                result.unwrap(),
+                Outcome::Succeeded(json!({"result": ["replayed"]}))
+            );
+        } else {
+            let error = result.expect_err(run);
+            assert!(
+                matches!(error, Error::Invalid("checkpoint object encoding")),
+                "{run}: {error}"
+            );
+            assert!(
+                store
+                    .checkpoint(run, &FrameKey::new("fk1:$outputs").unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
