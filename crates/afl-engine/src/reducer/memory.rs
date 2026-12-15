@@ -8,7 +8,7 @@ use crate::{
     storage::{BarrierEventAppend, BarrierKvPut, CasPutRequest, EventLogAppend, MemoryScopeKey},
 };
 
-impl Reducer {
+impl Reducer<'_> {
     pub(super) fn memory_decl(
         &self,
         args: &Value,

@@ -409,6 +409,71 @@ af lang restart <run_id> --pin <new_pin> --from <step_path> [--json]
 ```
 `check`, `validate`, and `compile` default to `--opt=none` through RC1 (Stage 6 switches default to `--opt=default`), evaluate `env.*`/`policy.*` symbolically (using workflow `policy { ... }` bounds) when `--env`/`--policy` are omitted, and emit identical Gates 1–7 diagnostics (`check` disallows `--write`). `--env` and `--trust` are **unconditionally mandatory** on `af lang pin`, and `--policy` is mandatory whenever `.afl` uses `policy.*`; `af lang pkg lock` builds `afl.lock` at RC1 (`export|mirror|import` arrive Stage 5; `restart` arrives Stage 7); `af lang start` and `af lang resume` consume pinned digests directly (`--allow-unsafe-local-trust` requires host-controlled `/etc/af/host-admission.toml` `allow_unsafe_local_trust = true`), while `auth-challenge` issues `afl/auth-challenge@1` (`{ schema, pin_digest, inputs_digest, on_behalf_of, nonce, expires_at_ms, canonical_preimage_jcs, sha256 }`) verified against `[principals.<p>].pubkey`; `decide --inspect --show-diff` verifies displayed patch bytes match bound `diff_digest` before signing; `resume` re-verifies pinned digests + live CRLs. Exit codes: `0` success, `1` static error, `2` sim assertion failure (`E08xx`), `3` missing/mismatched pin/lock/env/trust/revocation.
 
+Retry the same `af lang restart` request after an interruption. The Store retains
+the migration ID, target run ID and restart step. An active cutover takes a new
+fence epoch, and a committed cutover returns the recorded migration. A retry
+with a different target pin or explicit restart step is refused. Before
+installing a fence, cutover checks both compiled programs against the exact pin
+preimages and validates the target admission. The target header binds the
+target run ID, source workflow and input identity, and the repository under the
+target pin's trust. Requester proof must match the target admission. Cutover
+checks admission again before copying checkpoints and committing.
+
+If the Store has no source run with the requested ID, restart exits with code 3
+and emits an `af/error@2` document under `--json`.
+The [Stage 7C CLI regression record](stage-7c-cli-regression-evidence.md) captures this refusal
+alongside the deferred-command diagnostics and the isolated UI test pass.
+
+When the pinned source adapter can confirm an effect under its original
+idempotency key, restart records the observation before committing the cutover.
+Unknown outcomes keep the migration in `Reconciling` and the source fenced,
+including when the target pin or committed prefix fails verification.
+When all outstanding reservations are provably unlaunched, restart durably
+aborts and releases the source fence. The original run can resume with the same
+reservations. A durable typed call result can restore a missing frame checkpoint
+without another adapter call.
+
+For a Git publication, restart replays the pinned source call and its
+endorsement, including calls reached through a decision hook. It checks the
+evaluated arguments against the reserved consumer binding before accepting the
+typed result or reconstructing the workflow frame. For an opening call backed by
+a local snapshot, the host verifies the descriptor against the reconstructed Git
+repository and signs its exact artifact reference as the tree argument. The
+portable report also binds the Git tree and cumulative diff for independent
+repository verification. The original run retains
+the dispatch and any merge claim for publication verification.
+
+If the process stopped after dispatch and before recording the result, restart
+looks up the original publication under the migration fence. A confirmed
+outcome settles the existing effect and permits checkpoint reconstruction.
+An unknown outcome keeps the source fenced for another lookup. Recovery sends
+no mutation and creates no reservation.
+
+For a completed decision hook, restart verifies the registered body and its
+triggering decision in the committed prefix. It checks the original execution
+authority, repository, operation and consumer frame. Restart replays the pinned
+source bindings in the call’s original context and compares the complete typed
+consumer arguments before checking or reconstructing the frame from the durable
+result. The same argument check applies to completed native verification calls.
+A successful native verification inside a hook carries its publication gate
+evidence at the address derived from the full trigger and body frame. Cutover
+copies that evidence with the verified prefix and retains the source fence if
+its binding or result is invalid.
+
+When `--step` is omitted, a live restart infers the boundary in the transaction
+that installs the source fence. It accounts for durable completed effects even
+if their frame checkpoints are missing. After a completed call, a divergent or
+unfinished named binding can be the boundary even when a later call follows it.
+When outputs directly follow the last completed call, the compiled `$outputs`
+opcode can be the boundary. Both cases require an equivalent committed prefix.
+The restart step must follow every completed effect frame in the committed run
+lineage so the target replays those checkpoints. For a completed decision hook,
+the registered hook body and its triggering decision must both belong to the
+equivalent prefix. Replay uses the original composite frame, including its
+iteration, to avoid sending the hook effect again. Gate 6 accounts for settled
+charges and retained reservations across that same lineage when admitting new
+calls.
+
 **Closed `afl/diagnostics@1` Schema & Self-Contained Byte-Verified Fixture:**
 Required top-level fields: `{ schema, source_digest, error_count, warning_count, diagnostics[] }` (all nested objects closed `additionalProperties: false`). Each `Diagnostic` requires `{ code, severity: "error" | "warning", message, primary_span: Span, fixes: Fix[], related_spans?: Span[], next_actions?: NextAction[] }`, where `Span := { file, line, col, byte_start, byte_end }`, `Fix := { description, applicability: "machine_applicable" | "maybe_incorrect" | "has_placeholders", requires_source_digest, edits: Edit[] }` (`edits` non-overlapping per `file`), `Edit := { file, byte_start, byte_end, replacement }`, and `NextAction := { cmd: string[], actor: "human" | "agent" }`. Evaluated on the exact 2-line workflow snippet serialized as **UTF-8 with LF between lines and no terminal LF** (`source_digest = sha256:a049e9c642fbd3950c2864fc850015962dd7c26541a499b75e711ebff67f5826`):
 ```afl

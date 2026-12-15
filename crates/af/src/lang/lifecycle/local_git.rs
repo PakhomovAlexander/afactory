@@ -9,6 +9,7 @@ use std::{
 
 use af_connector::{CheckProfile, MAX_DIFF, MAX_PACK, Overlay, OverlayScope, OverlayTree};
 use afl_engine::{
+    publication::{LOCAL_TREE_MEDIA_TYPE as TREE, publication_oid},
     reducer::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, Observation, OperationPin},
@@ -27,7 +28,6 @@ pub(super) const RELEASE: &str = "@af/git@1.release_worktree@1";
 pub(super) const CHECK: &str = "@std/exec@1.run@1";
 pub(super) const APPLY: &str = "@af/git@1.apply_patch@1";
 
-const TREE: &str = "application/vnd.afl.local-tree+json";
 const HANDLE: &str = "application/vnd.afl.worktree+json";
 const PATCH: &str = "text/x-patch";
 const MAX_TREE: usize = MAX_DIFF;
@@ -597,9 +597,14 @@ impl Adapter for LocalGit<'_> {
         let receipt = self.receipt(effect).map_err(binding_error)?;
         host::write_new(&receipt, &serde_json::to_vec(&value)?).map_err(binding_error)?;
         #[cfg(test)]
-        if call.operation == SEAL
-            && fs::remove_file(self.state.0.join("stop-after-local-seal")).is_ok()
-        {
+        if [
+            (SEAL, "stop-after-local-seal"),
+            (CHECKOUT, "stop-after-local-checkout"),
+        ]
+        .iter()
+        .any(|(operation, marker)| {
+            call.operation == *operation && fs::remove_file(self.state.0.join(marker)).is_ok()
+        }) {
             std::process::exit(99);
         }
         Ok(value)
@@ -622,14 +627,6 @@ impl Adapter for LocalGit<'_> {
 
 pub(super) fn binding_error(error: super::Failure) -> reducer::Error {
     reducer::Error::Reference(error.message)
-}
-
-pub(super) fn publication_oid(value: &str) -> &str {
-    if value.starts_with("sha1:") && afl_ir::valid_git_sha(value) {
-        &value["sha1:".len()..]
-    } else {
-        value
-    }
 }
 
 pub(super) fn publication_paths(tree: &OverlayTree) -> Vec<String> {

@@ -261,7 +261,8 @@
         "epochs",
         "hook_trigger",
         "bench_roots",
-        "exit_bench_roots"
+        "exit_bench_roots",
+        "decision_hook"
       ],
       "properties": {
         "values": {
@@ -331,6 +332,28 @@
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "decision_hook": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "string",
+                  "pattern": "^fk1:.+"
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
         }
       }
     }

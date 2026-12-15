@@ -41,7 +41,7 @@ pub struct MonitorWait {
     pub next_poll_at: MonitorPollSchedule,
 }
 
-impl Reducer {
+impl Reducer<'_> {
     pub(super) fn monitor(
         &self,
         ops: &[Step<'_>],

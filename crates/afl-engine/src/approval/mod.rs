@@ -8,7 +8,8 @@ pub(crate) mod trust;
 pub use encoding::{Bindable, ManifestRef};
 pub use requester::{
     AuthChallenge, RunContext, admit_local_actor, admit_requester, check_run,
-    inspect_auth_challenge, issue_auth_challenge, read_run, recorded_run,
+    inspect_auth_challenge, issue_auth_challenge, prepare_migrated_local_actor, read_run,
+    recorded_run,
 };
 pub use trust::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust, WorkflowPolicy};
 
@@ -539,6 +540,12 @@ impl PreparedDecision {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn consumer_arguments(&self) -> Result<Value> {
+        Ok(serde_json::from_str(
+            &self.preimage.consumer_binding.args_jcs,
+        )?)
     }
 
     pub(crate) fn check_github_exclusions(

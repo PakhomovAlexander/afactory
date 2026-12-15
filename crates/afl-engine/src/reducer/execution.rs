@@ -70,6 +70,7 @@ pub struct ExecutionPolicy {
 /// Bindings already authenticated by a host with its own public Pin format.
 /// The host must authenticate the inputs, environment and execution policy
 /// against the requester-signed context before passing them here.
+#[derive(Clone, Copy, Debug)]
 pub struct AdmittedExecution<'a> {
     pub run: &'a RunContext,
     pub inputs: &'a Value,
@@ -426,6 +427,15 @@ pub trait PublicationAdapter {
         record: bool,
     ) -> Result<PreparedDecision>;
 
+    /// Look up the exact reserved mutation through the host's read path.
+    fn lookup(
+        &self,
+        call: &Call<'_>,
+        _lookup: &crate::publication::PublicationLookup<'_>,
+    ) -> Result<Option<crate::publication::Receipt>> {
+        Err(Error::AdapterUnavailable(call.operation.into()))
+    }
+
     fn publish(
         &self,
         store: &mut Store,
@@ -617,7 +627,19 @@ impl Program {
         self.bind(inputs, policy)?;
         run.workflow.clone_from(&self.ir.workflow_id);
         run.inputs_digest = hash(&canonical(inputs)?);
-        run.pin_digest = hash(&canonical(&json!({
+        run.pin_digest = hash(&self.execution_pin_bytes(&run, inputs, policy, execution)?);
+        Ok(run)
+    }
+
+    /// Return the existing execution pin preimage for migration verification.
+    pub fn execution_pin_bytes(
+        &self,
+        run: &RunContext,
+        inputs: &Value,
+        policy: &Value,
+        execution: &ExecutionPolicy,
+    ) -> Result<Vec<u8>> {
+        Ok(canonical(&json!({
             "schema": "afl/execution-pin@1",
             "ir": self.ir.ir_digest,
             "closure": self.closure_digest,
@@ -630,8 +652,7 @@ impl Program {
             "serial": run.trust_serial,
             "requester": run.on_behalf_of,
             "starter": run.started_by,
-        }))?);
-        Ok(run)
+        }))?)
     }
 
     /// Execute or resume the same authenticated run. Structural-only callers
@@ -684,8 +705,22 @@ impl Program {
         pin: &ExecutionPolicy,
         host: &dyn Host,
     ) -> Result<super::Outcome> {
-        let limits = self
-            .ir
+        let run_id = run.run_id.clone();
+        let execution = Execution::new(&self.ir, run, pin, host)?;
+        execution.with_admission(store, |_, _, _| Ok(()))?;
+        state.bind_actor(&execution.run, host.trust().owners())?;
+        self.reduce(store, &run_id, state, None, Some(&execution))
+    }
+}
+
+impl<'a> Execution<'a> {
+    pub(super) fn new(
+        ir: &afl_ir::Ir,
+        run: RunContext,
+        pin: &'a ExecutionPolicy,
+        host: &'a dyn Host,
+    ) -> Result<Self> {
+        let limits = ir
             .opcodes
             .iter()
             .find(|op| op.path == "$limits" && op.op == "limits")
@@ -699,27 +734,13 @@ impl Program {
             run_ceiling.cost_microusd =
                 run_ceiling.cost_microusd.min(usd.saturating_mul(1_000_000));
         }
-        let run_id = run.run_id.clone();
-        let execution = Execution {
+        Ok(Execution {
             pin,
             host,
             run,
             wall_ms,
             run_ceiling,
-        };
-        execution.with_admission(store, |_, _, _| Ok(()))?;
-        state.values.insert(
-            "run".into(),
-            json!({
-                "started_by": execution.run.started_by,
-                "requested_by": execution.run.on_behalf_of
-            }),
-        );
-        state.values.insert(
-            "$owners".into(),
-            serde_json::to_value(host.trust().groups())?,
-        );
-        self.reduce(store, &run_id, state, None, Some(&execution))
+        })
     }
 }
 

@@ -333,6 +333,7 @@ fn exercise_open(occupied_head: bool) {
         target: Target::Open {
             issue: 19,
             gate_frame: &gate,
+            local_tree_ref: None,
         },
     }
     .prepare(

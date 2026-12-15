@@ -2,7 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::lang::lifecycle::local_git::{APPLY, CHECK, CHECKOUT, RELEASE, SEAL};
-use afl_engine::publication::{Pin, Subject, inspect_diff};
+use afl_engine::{
+    migration::{abort_cutover, reconcile_effect},
+    publication::{GateEvidence, Pin, Subject, inspect_diff},
+    storage::{CutoverState, EffectState, FrameKey, RunFenceStatus},
+};
 
 const REFERENCE: &str =
     include_str!("../../../../../../../docs/design/afl-v1/scenarios/af-dev-issue.afl");
@@ -674,7 +678,23 @@ fn frozen_issue_with_publisher_still_requires_protected_quorum() {
     signed_codex_issue(true, true, Some("open_pr"));
 }
 
+#[test]
+fn restart_replays_publication_before_and_after_frame_checkpoint() {
+    for stop_after_result in [true, false] {
+        signed_codex_issue_case(true, false, Some("open_pr"), Some(stop_after_result));
+    }
+}
+
 fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) {
+    signed_codex_issue_case(review, protected, publication, None);
+}
+
+fn signed_codex_issue_case(
+    review: bool,
+    protected: bool,
+    publication: Option<&str>,
+    restart: Option<bool>,
+) {
     let rejected = publication == Some("reject-evaluation");
     let confined = require_confinement();
     let f = Fixture::new();
@@ -781,7 +801,20 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
         host["execution"]["run_ceiling"] = json!({"cost_microusd": 7_500_000, "tokens": 395_000});
         f.write("host.toml", &toml::to_string(&host).unwrap());
         // Use the unmodified issue workflow without admitting a remote publication adapter.
-        REFERENCE.to_owned()
+        if restart.is_some() {
+            // No source-owned worktree cleanup is needed to replay the publication.
+            let start = REFERENCE.find("  cleanup(on: always)").unwrap();
+            let end = REFERENCE.find("  step dev_loop").unwrap();
+            let workflow = format!("{}{}", &REFERENCE[..start], &REFERENCE[end..]);
+            let (_, goal) = REFERENCE.split_once("  step eval_gate =").unwrap();
+            let (goal, _) = goal.split_once("\n\n  require").unwrap();
+            workflow.replace(
+                "    step alert = call notify.send@1(\n      recipient: policy.maintainers",
+                &format!("    step verify_in_hook ={}\n    step alert = call notify.send@1(\n      recipient: policy.maintainers", goal.replace('\n', "\n  ")),
+            )
+        } else {
+            REFERENCE.to_owned()
+        }
     } else {
         // Run the frozen role, context, tool declarations, seal and check through the normal
         // signed lifecycle. End at the local check so this fixture cannot publish anything.
@@ -963,7 +996,8 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
             json!({"commit_sha":result["best_sha"], "diff_digest":result["diff_digest"]})
         );
         // Pending publication runs the notification and defers the cleanup.
-        (11, 888, 312, 11)
+        let hook_verification = i64::from(restart.is_some());
+        (11 + hook_verification, 888, 312, 11 + hook_verification)
     } else {
         (6, 444, 156, 6)
     };
@@ -983,8 +1017,17 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
                 .as_str()
                 .unwrap();
             let choice = publication.unwrap();
-            decide_publication(&f, &run, &pin, step, &result, &gh_state, choice);
-            if choice == "open_pr" {
+            if let Some(stop_after_result) = restart {
+                let state = State(f.dir.path().join("state/afl"));
+                if stop_after_result {
+                    fs::write(state.0.join("stop-after-publication-result"), []).unwrap();
+                }
+                let settled = decide_publication(&f, &run, &pin, step, &result, &gh_state, choice);
+                assert_publication_restart(&f, &state, &run, &pin, settled.as_ref());
+            } else {
+                decide_publication(&f, &run, &pin, step, &result, &gh_state, choice);
+            }
+            if choice == "open_pr" && restart.is_none() {
                 review_handoff(&f, &mut host, &gh_state, &pin, &result);
             }
         }
@@ -999,7 +1042,9 @@ fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) 
             }
         }
     }
-    repo.assert_intact(&f);
+    if restart.is_none() {
+        repo.assert_intact(&f);
+    }
     match (protected, publication) {
         (false, Some("open_pr")) => {
             println!(
@@ -1539,7 +1584,7 @@ fn decide_publication(
     candidate: &Value,
     gh_state: &Path,
     choice: &str,
-) {
+) -> Option<Value> {
     let document = f.json(
         &["decide", run, "--step", step, "--inspect", "--show-diff"],
         0,
@@ -1569,14 +1614,16 @@ fn decide_publication(
     let args = ["decide", run, "--step", step, "--choice", choice];
     f.json(&args, 3, Some(&receipt(APPROVER, &f.approver)));
     assert!(!gh_state.join("pushes").exists());
-    let settled = f.json(
-        &args,
-        0,
-        Some(&receipt(
-            "principal:maintainer",
-            &SigningKey::from_bytes(&[10; 32]),
-        )),
-    );
+    let signed = receipt("principal:maintainer", &SigningKey::from_bytes(&[10; 32]));
+    if f.dir
+        .path()
+        .join("state/afl/stop-after-publication-result")
+        .exists()
+    {
+        assert_eq!(f.run(&args, Some(&signed)).status.code(), Some(99));
+        return None;
+    }
+    let settled = f.json(&args, 0, Some(&signed));
     if choice == "open_pr" {
         assert_eq!(settled["status"], "succeeded");
         assert_eq!(
@@ -1589,6 +1636,221 @@ fn decide_publication(
     }
     assert_eq!(f.json(&["status", run], 0, None), settled);
     assert_eq!(f.json(&["resume", run], 0, None), settled);
+    Some(settled)
+}
+
+fn assert_publication_restart(
+    f: &Fixture,
+    state: &State,
+    run: &str,
+    pin: &str,
+    original: Option<&Value>,
+) {
+    let journal = state.store(false).ok().unwrap();
+    let effects = journal.list_run_effects(run).unwrap();
+    let publication = effects
+        .iter()
+        .find(|effect| effect.request.consumer.op_id == afl_engine::publication::OPEN)
+        .unwrap();
+    assert!(matches!(publication.state, EffectState::Completed(_)));
+    let frame = &publication.request.frame;
+    let hook = effects
+        .iter()
+        .find(|effect| effect.request.consumer.op_id == LOCAL)
+        .unwrap();
+    assert!(matches!(hook.state, EffectState::Completed(_)));
+    let hook_frame = &hook.request.frame;
+    assert_eq!(
+        hook_frame.as_str(),
+        "fk1:pr_pub/$arm1/approve_pr/$hook/notify_owner/alert"
+    );
+    let hook_checkpoint = journal.checkpoint(run, hook_frame).unwrap().unwrap();
+    let review_call =
+        FrameKey::new("fk1:pr_pub/$arm1/approve_pr/$hook/notify_owner/verify_in_hook").unwrap();
+    let evidence_frame = GateEvidence::review_frame(&review_call).unwrap();
+    let evidence = journal.checkpoint(run, &evidence_frame).unwrap().unwrap();
+    let review_checkpoint = journal.checkpoint(run, &review_call).unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&review_checkpoint).unwrap()["control"]["value"]["accepted"],
+        true
+    );
+    assert_eq!(
+        journal.checkpoint(run, frame).unwrap().is_some(),
+        original.is_some()
+    );
+    let source_usage = counts(f, run);
+    drop(journal);
+
+    let args = ["restart", "--pin", pin, "--from", run];
+    fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
+    assert_eq!(f.run(&args, None).status.code(), Some(99));
+    let journal = state.store(false).ok().unwrap();
+    let pending = journal.active_migration_for_source(run).unwrap().unwrap();
+    assert_eq!(pending.state, CutoverState::Reconciling);
+    assert!(journal.run(&pending.target_run_id).unwrap().is_none());
+    assert_eq!(
+        journal.checkpoint(run, frame).unwrap().is_some(),
+        original.is_some()
+    );
+    drop(journal);
+
+    let db = store(f);
+    if original.is_none() {
+        assert_eq!(
+            db.execute(
+                "DELETE FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                [run, review_call.as_str()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        db.execute(
+            "DELETE FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+            [run, evidence_frame.as_str()],
+        )
+        .unwrap(),
+        1
+    );
+    let check_refusal = |reason: &str, expected_effects: &[_]| {
+        for _ in 0..2 {
+            let error = f.json(&args, 3, None);
+            assert!(error["error"].as_str().unwrap().contains(reason), "{error}");
+            let journal = state.store(false).ok().unwrap();
+            assert!(matches!(
+                journal.run_fence_status(run).unwrap(),
+                RunFenceStatus::CutoverActive {
+                    state: CutoverState::Reconciling,
+                    ..
+                }
+            ));
+            assert!(journal.run(&pending.target_run_id).unwrap().is_none());
+            assert!(
+                journal
+                    .list_checkpoints(&pending.target_run_id)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(journal.list_run_effects(run).unwrap(), expected_effects);
+            assert_eq!(counts(f, run), source_usage);
+        }
+    };
+    check_refusal("missing publication gate evidence", &effects);
+
+    let mut conflicting: Value = serde_json::from_slice(&evidence).unwrap();
+    conflicting["evaluation_digest"] = json!(digest(b"different evaluation"));
+    let conflicting = af_contracts::canonical_json::canonicalize(&conflicting).unwrap();
+    db.execute(
+        "INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?1, ?2, ?3)",
+        rusqlite::params![run, evidence_frame.as_str(), conflicting],
+    )
+    .unwrap();
+    check_refusal(
+        "publication evidence differs from the completed result",
+        &effects,
+    );
+    db.execute(
+        "UPDATE checkpoints SET checkpoint = ?3 WHERE run_id = ?1 AND frame_key = ?2",
+        rusqlite::params![run, evidence_frame.as_str(), evidence],
+    )
+    .unwrap();
+    let update_consumer = |effect_id: &str, arguments: &[u8]| {
+        assert_eq!(
+            db.execute(
+                "UPDATE effects SET args_jcs = ?3 WHERE run_id = ?1 AND effect_id = ?2",
+                rusqlite::params![run, effect_id, arguments],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    let notification = effects
+        .iter()
+        .position(|effect| &effect.request.frame == hook_frame)
+        .unwrap();
+    let verification = effects
+        .iter()
+        .position(|effect| effect.request.frame == review_call)
+        .unwrap();
+    for (index, field, replacement) in [
+        (
+            notification,
+            "recipient",
+            Some(json!([{"$principal": APPROVER}])),
+        ),
+        (
+            notification,
+            "message",
+            Some(json!("different notification")),
+        ),
+        (notification, "message", None),
+        (verification, "evaluation", None),
+    ] {
+        let original = &effects[index].request;
+        let mut modified = effects.clone();
+        let stored = &mut modified[index].request;
+        let mut bound: Value = serde_json::from_slice(&stored.consumer.args_jcs).unwrap();
+        let args = bound["business_args"].as_object_mut().unwrap();
+        assert!(args.remove(field).is_some());
+        if let Some(value) = replacement {
+            args.insert(field.into(), value);
+        }
+        stored.consumer.args_jcs = af_contracts::canonical_json::canonicalize(&bound).unwrap();
+        update_consumer(&stored.key.effect_id, &stored.consumer.args_jcs);
+        check_refusal("completed effect consumer binding", &modified);
+        update_consumer(&original.key.effect_id, &original.consumer.args_jcs);
+    }
+    drop(db);
+
+    let migrated = f.json(&args, 0, None);
+    assert_eq!(migrated["state"], "committed");
+    assert_eq!(migrated["migration_id"], pending.migration_id);
+    assert_eq!(migrated["target_run_id"], pending.target_run_id);
+    assert_eq!(migrated["from_step"], "$outputs");
+    let target = migrated["target_run_id"].as_str().unwrap();
+    let journal = state.store(false).ok().unwrap();
+    let replay = journal.checkpoint(target, frame).unwrap().unwrap();
+    assert_eq!(journal.checkpoint(run, frame).unwrap(), Some(replay));
+    assert_eq!(
+        journal.checkpoint(target, hook_frame).unwrap(),
+        Some(hook_checkpoint)
+    );
+    let replayed_review = journal.checkpoint(target, &review_call).unwrap().unwrap();
+    assert_eq!(
+        journal.checkpoint(run, &review_call).unwrap(),
+        Some(replayed_review.clone())
+    );
+    if original.is_some() {
+        assert_eq!(replayed_review, review_checkpoint);
+    } else {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replayed_review).unwrap(),
+            serde_json::from_slice::<Value>(&review_checkpoint).unwrap()
+        );
+    }
+    assert_eq!(
+        journal.checkpoint(target, &evidence_frame).unwrap(),
+        Some(evidence)
+    );
+    drop(journal);
+    let completed = f.json(&["resume", target], 0, None);
+    assert_eq!(completed["status"], "succeeded");
+    assert_eq!(
+        completed["outputs"]["pr_url"],
+        "https://github.com/local/example/pull/42"
+    );
+    if let Some(original) = original {
+        assert_eq!(completed["outputs"], original["outputs"]);
+    }
+    assert_eq!(f.json(&args, 0, None), migrated);
+    assert_eq!(f.json(&["resume", target], 0, None), completed);
+    let journal = state.store(false).ok().unwrap();
+    assert_eq!(journal.migrations_for_source(run).unwrap().len(), 1);
+    assert_eq!(journal.list_run_effects(run).unwrap(), effects);
+    assert!(journal.list_run_effects(target).unwrap().is_empty());
+    assert_eq!(counts(f, run), source_usage);
+    assert_eq!(counts(f, target), (0, 0, 0, 0));
 }
 
 fn review_handoff(
@@ -1964,4 +2226,684 @@ fn issue_review_turns(
         reviews.remove("gpt-6.2-astra").unwrap().remove(0),
         reviews.remove("gpt-6.1-terra").unwrap(),
     )
+}
+
+const RESTART_WORKFLOW: &str = r#"afl 1
+import "@af/git@1" as git
+workflow local_git_fixture {
+  inputs { repo: git.RepoSlug within policy.allowed_repos, base_branch: git.Branch }
+  limits { max_wall: 6m, max_active_wall: 5m }
+  step wt = call git.checkout_worktree@1(repo: in.repo, branch: in.base_branch, issue_number: 1, timeout: 30s)
+  let tail = wt.base_sha
+  outputs { base: tail }
+}
+"#;
+
+fn restart_source(workflow: &str) -> (Fixture, Repository, String) {
+    let f = Fixture::new();
+    let repo = Repository::new(&f);
+    configure_host(&f, Some(&repo), false);
+    sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
+    f.write(
+        "policy.toml",
+        "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+    );
+    f.write(
+        "inputs.json",
+        r#"{"repo":"local/example","base_branch":"main"}"#,
+    );
+    let pin = f.pin(workflow, true);
+    fs::create_dir(f.dir.path().join("next")).unwrap();
+    (f, repo, pin)
+}
+
+fn restart_fixture() -> (Fixture, Repository, String, String) {
+    let (f, repo, pin) = restart_source(RESTART_WORKFLOW);
+    let next_pin = restart_target_pin(
+        &f,
+        &RESTART_WORKFLOW.replace("let tail = wt.base_sha", "let tail = wt.empty_diff_digest"),
+    );
+    assert_ne!(next_pin, pin);
+    (f, repo, pin, next_pin)
+}
+
+fn restart_target_pin(f: &Fixture, workflow: &str) -> String {
+    f.write("next/pipeline.afl", workflow);
+    f.json(&["pkg", "lock", "next/pipeline.afl"], 0, None);
+    let next_pin = f.json(
+        &[
+            "pin",
+            "next/pipeline.afl",
+            "--env",
+            "env.toml",
+            "--trust",
+            "trust.toml",
+            "--policy",
+            "policy.toml",
+        ],
+        0,
+        None,
+    );
+    next_pin["pin_digest"].as_str().unwrap().to_owned()
+}
+
+fn stop_after_checkout_dispatch(f: &Fixture, pin: &str) -> (String, PathBuf) {
+    let state = State(f.dir.path().join("state/afl"));
+    fs::write(state.0.join("stop-after-local-checkout"), []).unwrap();
+    let (run, _) = signed_start(f, pin, 99);
+    let saved = state.store(false).ok().unwrap();
+    let effects = saved.list_run_effects(&run).unwrap();
+    let [effect] = effects.as_slice() else {
+        panic!("expected only the checkout to have dispatched: {effects:?}");
+    };
+    assert_eq!(effect.state, EffectState::Reserved);
+    let receipt = state
+        .object(
+            &format!(
+                "local-receipt-{}",
+                digest_name(&digest(run.as_bytes())).ok().unwrap()
+            ),
+            &effect.request.key.effect_id,
+        )
+        .ok()
+        .unwrap();
+    assert!(saved.list_checkpoints(&run).unwrap().is_empty());
+    assert_eq!(counts(f, &run), (1, 0, 0, 0));
+    (run, receipt)
+}
+
+fn start_with_durable_checkout(f: &Fixture, pin: &str) -> String {
+    let (run, receipt) = stop_after_checkout_dispatch(f, pin);
+    let state = State(f.dir.path().join("state/afl"));
+    let mut saved = state.store(false).ok().unwrap();
+    let request = saved.list_run_effects(&run).unwrap().pop().unwrap().request;
+    // Settle the actual dispatch receipt without resuming the reducer to write
+    // its structural checkpoint or to run any suffix.
+    let value: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    let result = af_contracts::canonical_json::canonicalize(&value).unwrap();
+    saved
+        .record_reconciliation(&request, &EffectState::Completed(result))
+        .unwrap();
+    fs::remove_file(receipt).unwrap();
+    assert!(saved.list_checkpoints(&run).unwrap().is_empty());
+    assert_eq!(counts(f, &run), (1, 0, 0, 1));
+    run
+}
+
+fn assert_unresolved_checkout_stays_fenced(f: &Fixture, state: &State, pin: &str) {
+    let (run, receipt) = stop_after_checkout_dispatch(f, pin);
+    fs::remove_file(receipt).unwrap();
+    let args = ["restart", "--pin", pin, "--from", &run];
+    let restart = || {
+        let refusal = f.json(&args, 3, None);
+        assert!(
+            refusal["error"].as_str().unwrap().contains("ambiguous"),
+            "{refusal}"
+        );
+        let saved = state.store(false).ok().unwrap();
+        let pending = saved.active_migration_for_source(&run).unwrap().unwrap();
+        assert_eq!(pending.state, CutoverState::Reconciling);
+        assert!(saved.run(&pending.target_run_id).unwrap().is_none());
+        assert_eq!(
+            saved.list_run_effects(&run).unwrap()[0].state,
+            EffectState::Ambiguous
+        );
+        assert_eq!(counts(f, &run), (1, 0, 0, 0));
+        pending
+    };
+    let first = restart();
+    let retry = restart();
+    assert_eq!(retry.migration_id, first.migration_id);
+    assert_eq!(retry.target_run_id, first.target_run_id);
+    assert_eq!(retry.fence_epoch, first.fence_epoch + 1);
+    assert!(
+        f.json(&["resume", &run], 3, None)["error"]
+            .as_str()
+            .unwrap()
+            .contains("fenced")
+    );
+}
+
+fn assert_inferred_checkout_restart(
+    f: &Fixture,
+    state: &State,
+    run: &str,
+    pin: &str,
+    boundary: &str,
+    outputs: Value,
+    suffix_frame: Option<&str>,
+) {
+    let args = ["restart", "--pin", pin, "--from", run];
+    let saved = state.store(false).ok().unwrap();
+    let effects = saved.list_run_effects(run).unwrap();
+    let frame = &effects[0].request.frame;
+    let mut paid = saved.list_effective_paid_keys(run).unwrap();
+    assert_eq!(paid.len(), 1);
+    assert!(!paid[0].inherited);
+    paid[0].inherited = true;
+    drop(saved);
+
+    fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
+    assert_eq!(f.run(&args, None).status.code(), Some(99));
+    let saved = state.store(false).ok().unwrap();
+    let pending = saved.active_migration_for_source(run).unwrap().unwrap();
+    assert_eq!(pending.state, CutoverState::Reconciling);
+    assert_eq!(pending.from_step, boundary);
+    assert!(saved.checkpoint(run, frame).unwrap().is_none());
+    assert!(saved.run(&pending.target_run_id).unwrap().is_none());
+    drop(saved);
+    assert!(
+        f.json(&["resume", run], 3, None)["error"]
+            .as_str()
+            .unwrap()
+            .contains("fenced")
+    );
+
+    let migrated = f.json(&args, 0, None);
+    let target = pending.target_run_id.as_str();
+    assert_eq!(migrated["target_run_id"], target);
+    assert_eq!(migrated["migration_id"], pending.migration_id);
+    assert_eq!(migrated["new_pin_digest"], pin);
+    assert_eq!(migrated["from_step"], boundary);
+    assert_eq!(
+        migrated["verification"]["committed_prefix_steps"],
+        json!(["wt"])
+    );
+    assert_eq!(
+        migrated["verification"]["prefix_checkpoints_to_copy"],
+        json!([frame.as_str()])
+    );
+    assert_eq!(migrated["copied_checkpoints"], 1);
+    assert_eq!(migrated["inherited_paid_keys"], 1);
+    let saved = state.store(false).ok().unwrap();
+    let restored = saved.checkpoint(run, frame).unwrap().unwrap();
+    assert_eq!(saved.checkpoint(target, frame).unwrap(), Some(restored));
+    assert_eq!(saved.list_effective_paid_keys(target).unwrap(), paid);
+    assert_eq!(counts(f, target), (0, 0, 0, 0));
+    drop(saved);
+
+    let completed = f.json(&["resume", target], 0, None);
+    assert_eq!(completed["outputs"], outputs);
+    assert_eq!(f.json(&args, 0, None), migrated);
+    assert_eq!(f.json(&["resume", target], 0, None), completed);
+    let saved = state.store(false).ok().unwrap();
+    let target_effects = saved.list_run_effects(target).unwrap();
+    let suffix_count = i64::from(suffix_frame.is_some());
+    assert_eq!(counts(f, target), (suffix_count, 0, 0, suffix_count));
+    assert_eq!(target_effects.len(), suffix_frame.iter().len());
+    if let Some(frame) = suffix_frame {
+        assert_eq!(target_effects[0].request.frame.as_str(), frame);
+        assert!(matches!(target_effects[0].state, EffectState::Completed(_)));
+    }
+    assert_eq!(saved.migrations_for_source(run).unwrap().len(), 1);
+    assert_eq!(saved.list_run_effects(run).unwrap(), effects);
+    assert_eq!(counts(f, run), (1, 0, 0, 1));
+    assert!(!f.dir.path().join("state/af/telemetry").exists());
+}
+
+fn assert_inferred_restart_rejects_changed_prefix(
+    f: &Fixture,
+    state: &State,
+    run: &str,
+    pin: &str,
+    boundary: &str,
+) {
+    let args = ["restart", "--pin", pin, "--from", run];
+    for count in 1..=2 {
+        let error = f.json(&args, 3, None);
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("committed prefix diverged"),
+            "{error}"
+        );
+        let saved = state.store(false).ok().unwrap();
+        let migrations = saved.migrations_for_source(run).unwrap();
+        assert_eq!(migrations.len(), count);
+        for migration in migrations {
+            assert_eq!(migration.from_step, boundary);
+            assert_eq!(migration.state, CutoverState::AbortedUnfenced);
+            assert!(saved.run(&migration.target_run_id).unwrap().is_none());
+        }
+        assert_eq!(counts(f, run), (1, 0, 0, 1));
+    }
+}
+
+#[test]
+fn restart_infers_binding_before_a_later_call() {
+    let workflow = RESTART_WORKFLOW.replace(
+        "  outputs { base: tail }",
+        "  step suffix = call git.checkout_worktree@1(repo: in.repo, branch: in.base_branch, issue_number: 3, timeout: 30s)\n  outputs { base: tail, suffix: suffix.base_sha }",
+    );
+    let (f, repo, pin) = restart_source(&workflow);
+    let state = State(f.dir.path().join("state/afl"));
+    let changed = restart_target_pin(&f, &workflow.replace("wt.base_sha", "wt.empty_diff_digest"));
+    let changed_run = start_with_durable_checkout(&f, &pin);
+    assert_inferred_checkout_restart(
+        &f,
+        &state,
+        &changed_run,
+        &changed,
+        "tail",
+        json!({"base": digest(&[]), "suffix": repo.base}),
+        Some("fk1:suffix"),
+    );
+
+    let unchanged_run = start_with_durable_checkout(&f, &pin);
+    assert_inferred_checkout_restart(
+        &f,
+        &state,
+        &unchanged_run,
+        &pin,
+        "tail",
+        json!({"base": repo.base, "suffix": repo.base}),
+        Some("fk1:suffix"),
+    );
+
+    let divergent = restart_target_pin(&f, &workflow.replace("issue_number: 1", "issue_number: 2"));
+    let divergent_run = start_with_durable_checkout(&f, &pin);
+    assert_inferred_restart_rejects_changed_prefix(&f, &state, &divergent_run, &divergent, "tail");
+    assert_unresolved_checkout_stays_fenced(&f, &state, &pin);
+    repo.assert_intact(&f);
+}
+
+#[test]
+fn restart_infers_outputs_after_the_final_completed_call() {
+    let workflow = RESTART_WORKFLOW.replace(
+        "  let tail = wt.base_sha\n  outputs { base: tail }",
+        "  outputs { base: wt.base_sha }",
+    );
+    let (f, repo, pin) = restart_source(&workflow);
+    let state = State(f.dir.path().join("state/afl"));
+    let run = start_with_durable_checkout(&f, &pin);
+    let divergent = restart_target_pin(&f, &workflow.replace("issue_number: 1", "issue_number: 2"));
+    let divergent_run = start_with_durable_checkout(&f, &pin);
+
+    let offline = repo.path.with_extension("offline");
+    fs::rename(&repo.path, &offline).unwrap();
+    assert_inferred_checkout_restart(
+        &f,
+        &state,
+        &run,
+        &pin,
+        "$outputs",
+        json!({"base": repo.base}),
+        None,
+    );
+    assert_inferred_restart_rejects_changed_prefix(
+        &f,
+        &state,
+        &divergent_run,
+        &divergent,
+        "$outputs",
+    );
+    fs::rename(offline, &repo.path).unwrap();
+    assert_unresolved_checkout_stays_fenced(&f, &state, &pin);
+    repo.assert_intact(&f);
+}
+
+#[test]
+fn restart_infers_past_a_completed_call_without_a_checkpoint() {
+    let (f, repo, pin, _) = restart_fixture();
+    let (run, _) = signed_start(&f, &pin, 0);
+    let state = State(f.dir.path().join("state/afl"));
+    let saved = state.store(false).ok().unwrap();
+    let effect = saved.list_run_effects(&run).unwrap().pop().unwrap();
+    assert!(matches!(effect.state, EffectState::Completed(_)));
+    assert!(
+        saved
+            .checkpoint(&run, &effect.request.frame)
+            .unwrap()
+            .is_some()
+    );
+    // Recreate the interruption after durable completion but before the reducer
+    // writes the call checkpoint or evaluates later workflow steps.
+    store(&f)
+        .execute("DELETE FROM checkpoints WHERE run_id = ?1", [&run])
+        .unwrap();
+    let offline = repo.path.with_extension("offline");
+    fs::rename(&repo.path, &offline).unwrap();
+
+    let args = ["restart", "--pin", &pin, "--from", &run];
+    let migrated = f.json(&args, 0, None);
+    assert_eq!(migrated["from_step"], "tail");
+    assert_eq!(migrated["copied_checkpoints"], 1);
+    let target = migrated["target_run_id"].as_str().unwrap();
+    for _ in 0..2 {
+        assert_eq!(f.json(&args, 0, None), migrated);
+        assert_eq!(
+            f.json(&["resume", target], 0, None)["outputs"]["base"],
+            repo.base
+        );
+    }
+    assert_eq!(saved.migrations_for_source(&run).unwrap().len(), 1);
+    assert_eq!(saved.list_run_effects(&run).unwrap(), vec![effect]);
+    assert_eq!(counts(&f, &run), (1, 0, 0, 1));
+    assert_eq!(counts(&f, target), (0, 0, 0, 0));
+    assert!(!f.dir.path().join("state/af/telemetry").exists());
+    fs::rename(offline, &repo.path).unwrap();
+    repo.assert_intact(&f);
+}
+
+#[test]
+fn restart_keeps_the_fence_on_prefix_divergence_with_a_claimed_effect() {
+    let (f, repo, pin, _) = restart_fixture();
+    let workflow = fs::read_to_string(f.dir.path().join("next/pipeline.afl")).unwrap();
+    let divergent_pin =
+        restart_target_pin(&f, &workflow.replace("issue_number: 1", "issue_number: 2"));
+    let state = State(f.dir.path().join("state/afl"));
+    fs::write(state.0.join("stop-after-local-checkout"), []).unwrap();
+    let (run, _) = signed_start(&f, &pin, 99);
+    let mut saved = state.store(false).ok().unwrap();
+    let effect = saved.list_run_effects(&run).unwrap().pop().unwrap().request;
+    let receipt = state
+        .object(
+            &format!(
+                "local-receipt-{}",
+                digest_name(&digest(run.as_bytes())).ok().unwrap()
+            ),
+            &effect.key.effect_id,
+        )
+        .ok()
+        .unwrap();
+    let bytes = fs::read(&receipt).unwrap();
+    fs::remove_file(&receipt).unwrap();
+    let args = [
+        "restart",
+        "--pin",
+        &divergent_pin,
+        "--from",
+        &run,
+        "--step",
+        "tail",
+    ];
+    fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
+    assert_eq!(f.run(&args, None).status.code(), Some(99));
+    let initial = saved.active_migration_for_source(&run).unwrap().unwrap();
+
+    for epoch in 1..=2 {
+        let error = f.json(&args, 3, None);
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains("committed prefix diverged"), "{error}");
+        assert!(
+            message.contains("potentially launched effect is unresolved"),
+            "{error}"
+        );
+        let current = saved.active_migration_for_source(&run).unwrap().unwrap();
+        assert_eq!(current.state, CutoverState::Reconciling);
+        assert_eq!(current.fence_epoch, initial.fence_epoch + epoch);
+        assert_eq!(current.target_run_id, initial.target_run_id);
+        assert_eq!(
+            saved.effect(&effect.key).unwrap().unwrap().1,
+            EffectState::Ambiguous
+        );
+        assert!(saved.run(&initial.target_run_id).unwrap().is_none());
+        assert_eq!(counts(&f, &run), (1, 0, 0, 0));
+        let wrong_pin = f.json(&["restart", "--pin", &pin, "--from", &run], 3, None);
+        assert!(
+            wrong_pin["error"]
+                .as_str()
+                .unwrap()
+                .contains("recorded migration")
+        );
+        assert_eq!(
+            saved.active_migration_for_source(&run).unwrap(),
+            Some(current)
+        );
+    }
+    assert!(
+        abort_cutover(
+            &mut saved,
+            &initial.migration_id,
+            &initial.fence_owner_id,
+            initial.fence_epoch,
+            "stale abort",
+            now().ok().unwrap(),
+        )
+        .is_err()
+    );
+    assert!(
+        f.json(&["resume", &run], 3, None)["error"]
+            .as_str()
+            .unwrap()
+            .contains("fenced")
+    );
+
+    fs::write(receipt, bytes).unwrap();
+    assert!(
+        f.json(&args, 3, None)["error"]
+            .as_str()
+            .unwrap()
+            .contains("committed prefix diverged")
+    );
+    assert_eq!(
+        saved
+            .migration(&initial.migration_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        CutoverState::AbortedUnfenced
+    );
+    assert!(saved.run(&initial.target_run_id).unwrap().is_none());
+    assert_eq!(counts(&f, &run), (1, 0, 0, 1));
+    assert!(!f.dir.path().join("state/af/telemetry").exists());
+    repo.assert_intact(&f);
+}
+
+#[test]
+fn restart_aborts_after_unlaunched_reservation_without_dispatch() {
+    use afl_engine::{
+        migration::{RecoveryAction, abort_unlaunched_cutover, recover_migration},
+        storage::RunFenceStatus,
+    };
+
+    let (f, repo, pin, next_pin) = restart_fixture();
+    let state = State(f.dir.path().join("state/afl"));
+    fs::write(state.0.join("stop-after-operation-reservation"), []).unwrap();
+    let (run, _) = signed_start(&f, &pin, 99);
+    let mut store = state.store(false).ok().unwrap();
+    let effect = store.list_run_effects(&run).unwrap().pop().unwrap();
+    assert_eq!(effect.state, EffectState::Reserved);
+    assert!(
+        store
+            .checkpoint(&run, &effect.request.frame)
+            .unwrap()
+            .is_none()
+    );
+
+    let args = [
+        "restart", "--pin", &next_pin, "--from", &run, "--step", "tail",
+    ];
+    fs::write(state.0.join("stop-after-cutover-pending"), []).unwrap();
+    assert_eq!(f.run(&args, None).status.code(), Some(99));
+    let pending = store.active_migration_for_source(&run).unwrap().unwrap();
+    fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
+    assert_eq!(f.run(&args, None).status.code(), Some(99));
+    let reconciling = store.active_migration_for_source(&run).unwrap().unwrap();
+    assert_eq!(reconciling.state, CutoverState::Reconciling);
+    assert_eq!(reconciling.migration_id, pending.migration_id);
+    assert_eq!(reconciling.target_run_id, pending.target_run_id);
+    assert!(abort_unlaunched_cutover(&mut store, &pending, now().ok().unwrap()).is_err());
+    let refusal = f.json(&args, 3, None);
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("unlaunched effect reservation")
+    );
+    let aborted = store.migration(&pending.migration_id).unwrap().unwrap();
+    assert_eq!(aborted.state, CutoverState::AbortedUnfenced);
+    assert_eq!(aborted.fence_epoch, reconciling.fence_epoch + 1);
+    assert_eq!(
+        store.run_fence_status(&run).unwrap(),
+        RunFenceStatus::Unfenced
+    );
+    assert!(store.run(&aborted.target_run_id).unwrap().is_none());
+    assert_eq!(store.list_run_effects(&run).unwrap(), vec![effect.clone()]);
+    assert_eq!(counts(&f, &run), (1, 0, 0, 0));
+    assert_eq!(
+        recover_migration(
+            &mut store,
+            &aborted.migration_id,
+            "repeat",
+            now().ok().unwrap()
+        )
+        .unwrap(),
+        RecoveryAction::AlreadyAborted(aborted),
+    );
+    assert_eq!(
+        f.json(&["resume", &run], 0, None)["outputs"]["base"],
+        repo.base
+    );
+    f.json(&["resume", &run], 0, None);
+    let completed = store.list_run_effects(&run).unwrap().pop().unwrap();
+    assert_eq!(completed.request, effect.request);
+    assert!(matches!(completed.state, EffectState::Completed(_)));
+    assert_eq!(counts(&f, &run), (1, 0, 0, 1));
+    repo.assert_intact(&f);
+}
+
+#[test]
+fn restart_refuses_completed_suffix_without_publishing_target() {
+    let (f, _repo, pin, next_pin) = restart_fixture();
+    let (run, _) = signed_start(&f, &pin, 0);
+    let args = ["restart", &run, "--pin", &next_pin, "--from", "wt"];
+    let refusal = f.json(&args, 3, None);
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("checkpointed migration prefix")
+    );
+    let state = State(f.dir.path().join("state/afl"));
+    let store = state.store(false).ok().unwrap();
+    let migrations = store.migrations_for_source(&run).unwrap();
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations[0].state, CutoverState::AbortedUnfenced);
+    assert!(store.run(&migrations[0].target_run_id).unwrap().is_none());
+    assert_eq!(counts(&f, &run), (1, 0, 0, 1));
+}
+
+#[test]
+fn restart_recovers_pending_and_reconciling_cutover_without_redispatch() {
+    let (f, repo, pin, next_pin) = restart_fixture();
+    let state = State(f.dir.path().join("state/afl"));
+    fs::write(state.0.join("stop-after-local-checkout"), []).unwrap();
+    let (run, _) = signed_start(&f, &pin, 99);
+    assert_eq!(counts(&f, &run), (1, 0, 0, 0));
+    let mut store = state.store(false).ok().unwrap();
+    let effect = store.list_run_effects(&run).unwrap().pop().unwrap().request;
+    let receipt = state
+        .object(
+            &format!(
+                "local-receipt-{}",
+                digest_name(&digest(run.as_bytes())).ok().unwrap()
+            ),
+            &effect.key.effect_id,
+        )
+        .ok()
+        .unwrap();
+    let saved = fs::read(&receipt).unwrap();
+    fs::remove_file(&receipt).unwrap();
+
+    let args = [
+        "restart", "--pin", &next_pin, "--from", &run, "--step", "tail",
+    ];
+    fs::write(state.0.join("stop-after-cutover-pending"), []).unwrap();
+    assert_eq!(f.run(&args, None).status.code(), Some(99));
+    let pending = store.active_migration_for_source(&run).unwrap().unwrap();
+    assert_eq!(pending.state, CutoverState::CutoverPending);
+    assert_eq!(pending.old_pin_digest, pin);
+    assert_eq!(pending.new_pin_digest, next_pin);
+    let wrong_pin = f.json(&["restart", "--pin", &pin, "--from", &run], 3, None);
+    assert!(
+        wrong_pin["error"]
+            .as_str()
+            .unwrap()
+            .contains("recorded migration")
+    );
+    let wrong = f.json(
+        &["restart", &run, "--pin", &next_pin, "--from", "wt"],
+        3,
+        None,
+    );
+    assert!(
+        wrong["error"]
+            .as_str()
+            .unwrap()
+            .contains("recorded migration")
+    );
+    assert_eq!(
+        store.active_migration_for_source(&run).unwrap(),
+        Some(pending.clone())
+    );
+
+    fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
+    assert_eq!(f.run(&args, None).status.code(), Some(99));
+    let reconciling = store.active_migration_for_source(&run).unwrap().unwrap();
+    assert_eq!(reconciling.state, CutoverState::Reconciling);
+    assert_eq!(reconciling.fence_epoch, pending.fence_epoch + 1);
+    assert_eq!(reconciling.target_run_id, pending.target_run_id);
+    let fenced = f.json(&["resume", &run], 3, None);
+    assert!(fenced["error"].as_str().unwrap().contains("fenced"));
+    assert!(
+        abort_cutover(
+            &mut store,
+            &pending.migration_id,
+            &pending.fence_owner_id,
+            pending.fence_epoch,
+            "stale abort",
+            now().ok().unwrap(),
+        )
+        .is_err()
+    );
+
+    for _ in 0..2 {
+        let unknown = f.json(&args, 3, None);
+        assert!(
+            unknown["error"].as_str().unwrap().contains("ambiguous"),
+            "{unknown}"
+        );
+        assert!(store.run(&pending.target_run_id).unwrap().is_none());
+        assert_eq!(
+            store.effect(&effect.key).unwrap(),
+            Some((effect.clone(), EffectState::Ambiguous))
+        );
+        assert_eq!(counts(&f, &run), (1, 0, 0, 0));
+    }
+    assert!(
+        reconcile_effect(
+            &mut store,
+            &reconciling.migration_id,
+            &reconciling.fence_owner_id,
+            reconciling.fence_epoch,
+            &effect,
+            &EffectState::Completed(saved.clone()),
+        )
+        .is_err()
+    );
+
+    // Recover from the original receipt even though dispatch could no longer capture the branch.
+    fs::write(&receipt, saved).unwrap();
+    let offline = repo.path.with_extension("offline");
+    fs::rename(&repo.path, &offline).unwrap();
+    let migrated = f.json(&args, 0, None);
+    assert_eq!(migrated["migration_id"], pending.migration_id);
+    assert_eq!(migrated["target_run_id"], pending.target_run_id);
+    assert_eq!(migrated["fence_epoch"], pending.fence_epoch + 4);
+    assert_eq!(migrated["inherited_paid_keys"], 1);
+    assert_eq!(migrated["copied_checkpoints"], 1);
+    assert_eq!(f.json(&args, 0, None), migrated);
+    assert_eq!(
+        f.json(&["restart", "--pin", &next_pin, "--from", &run], 0, None),
+        migrated,
+    );
+    let target = f.json(&["resume", &pending.target_run_id], 0, None);
+    assert_eq!(target["outputs"]["base"], digest(&[]));
+    assert_eq!(counts(&f, &run), (1, 0, 0, 1));
+    assert_eq!(counts(&f, &pending.target_run_id), (0, 0, 0, 0));
+    assert_eq!(store.migrations_for_source(&run).unwrap().len(), 1);
+    fs::rename(offline, &repo.path).unwrap();
+    repo.assert_intact(&f);
 }

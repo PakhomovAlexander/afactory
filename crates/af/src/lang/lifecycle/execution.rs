@@ -1928,9 +1928,34 @@ impl BoundExecution {
         pin: &LoadedPin,
         host: &host::Host,
     ) -> Result<()> {
-        let Some(config) = host.execution.as_ref().filter(|_| !pin.unsafe_local) else {
-            return Ok(());
-        };
+        Self::bind_with_ceiling(state, run, pin, host, None)
+    }
+
+    pub(super) fn bind_for_cutover(
+        state: &State,
+        run: &mut RunContext,
+        pin: &LoadedPin,
+        host: &host::Host,
+        source: &RunContext,
+    ) -> Result<()> {
+        let ceiling = Self::open(state, source)?.map(|binding| binding.policy.run_ceiling);
+        Self::bind_with_ceiling(state, run, pin, host, ceiling)
+    }
+
+    fn bind_with_ceiling(
+        state: &State,
+        run: &mut RunContext,
+        pin: &LoadedPin,
+        host: &host::Host,
+        source_ceiling: Option<Allowance>,
+    ) -> Result<()> {
+        let config = host.execution.as_ref().filter(|_| !pin.unsafe_local);
+        if let Some(ceiling) = source_ceiling
+            && config.map(|config| config.run_ceiling) != Some(ceiling)
+        {
+            return Err(refused("AFL execution ceilings differ from the source run"));
+        }
+        let Some(config) = config else { return Ok(()) };
         let mut operations = BTreeMap::new();
         let mut providers = BTreeMap::new();
         let mut clock_contracts = BTreeMap::new();
@@ -2032,7 +2057,7 @@ impl BoundExecution {
                 operations.insert(operation.to_owned(), connector.declaration(operation)?);
             }
         }
-        if operations.is_empty() && providers.is_empty() {
+        if source_ceiling.is_none() && operations.is_empty() && providers.is_empty() {
             return Ok(());
         }
         let max_slew_ppm = pin.environment.max_slew_ppm();
@@ -2315,6 +2340,31 @@ pub(super) struct Runtime<'a> {
 }
 
 #[cfg(test)]
+fn stop_after_reservation(run: &RunContext) {
+    let Ok(state) = State::locate(false) else {
+        return;
+    };
+    let marker = state.0.join("stop-after-operation-reservation");
+    if !marker.is_file() {
+        return;
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        state.0.join("runs.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("fixture Store");
+    let reserved: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM operation_attempts JOIN effects USING (run_id, authority_id, effect_id)
+                        WHERE run_id = ?1 AND launched = 0 AND state = 'reserved')",
+        [&run.run_id],
+        |row| row.get(0),
+    ).expect("fixture reservation");
+    if reserved && std::fs::remove_file(marker).is_ok() {
+        std::process::exit(99);
+    }
+}
+
+#[cfg(test)]
 impl<'a> Runtime<'a> {
     pub(super) fn provider_adapter(&self, id: &str) -> Option<&provider::ProviderAdapter<'a>> {
         self.providers.get(id).map(|(adapter, _)| adapter)
@@ -2378,6 +2428,8 @@ impl Host for Runtime<'_> {
     }
 
     fn authorize(&self, run: &RunContext, call: &Call<'_>) -> reducer::Result<()> {
+        #[cfg(test)]
+        stop_after_reservation(run);
         if let Some(id) = call.provider {
             let (adapter, _) = self
                 .providers

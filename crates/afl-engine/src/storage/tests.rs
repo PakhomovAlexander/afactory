@@ -1255,6 +1255,139 @@ fn provider_usage_settles_once_and_ambiguous_attempt_keeps_its_ceiling() {
 }
 
 #[test]
+fn operation_budget_counts_committed_lineage_once_after_reopen() {
+    use super::{Allowance, AttemptBudget, CommitMigrationParams, NewMigrationRow};
+    use crate::migration::{RecoveryAction, recover_migration};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let header = header();
+    store.record_run("a", &header).unwrap();
+    let budget = |cost_microusd, tokens| AttemptBudget {
+        attempt: Allowance {
+            cost_microusd,
+            tokens,
+        },
+        run: Allowance {
+            cost_microusd: 20,
+            tokens: 30,
+        },
+    };
+    let request = |run: &str| {
+        let mut request = effect();
+        request.run_id = run.into();
+        request.key.effect_id = format!("effect-{run}");
+        request.idempotency_key = request.key.effect_id.clone();
+        request.frame = FrameKey::new(format!("fk1:call-{run}")).unwrap();
+        request.consumer.op_id = "@std/agent@1.run@1".into();
+        request
+    };
+    for (source, target, attempt, usage) in [
+        (
+            "a",
+            "b",
+            budget(12, 20),
+            Some(Allowance {
+                cost_microusd: 3,
+                tokens: 7,
+            }),
+        ),
+        ("b", "c", budget(8, 10), None),
+    ] {
+        let effect = request(source);
+        assert_eq!(
+            store.reserve_operation(&effect, attempt).unwrap(),
+            Reservation::Send
+        );
+        assert!(store.claim_operation_launch(&effect.key, None).unwrap());
+        if usage.is_none() {
+            store.note_unknown(&effect.key).unwrap();
+        }
+        // A definite result without observed usage retains its entire reservation.
+        store
+            .complete_operation(&effect, b"true".to_vec(), usage)
+            .unwrap();
+        assert!(matches!(
+            store.reserve_operation(&effect, attempt).unwrap(),
+            Reservation::Replay(_)
+        ));
+        store
+            .record_checkpoint(source, &effect.frame, b"checkpoint")
+            .unwrap();
+
+        let row = NewMigrationRow {
+            migration_id: format!("migration-{source}"),
+            source_run_id: source.into(),
+            target_run_id: target.into(),
+            old_pin_digest: header.pin_digest.clone(),
+            new_pin_digest: header.pin_digest.clone(),
+            from_step: "tail".into(),
+            fence_owner_id: "owner".into(),
+            now_ms: 100,
+        };
+        let abandoned = store
+            .begin_migration_cutover(&NewMigrationRow {
+                migration_id: format!("abandoned-{source}"),
+                target_run_id: format!("abandoned-target-{source}"),
+                ..row.clone()
+            })
+            .unwrap();
+        store
+            .abort_migration_cutover(
+                &abandoned.migration_id,
+                "owner",
+                abandoned.fence_epoch,
+                "aborted",
+                101,
+            )
+            .unwrap();
+        let pending = store.begin_migration_cutover(&row).unwrap();
+        let active = store
+            .transition_migration_reconciling(&row.migration_id, "owner", pending.fence_epoch, 102)
+            .unwrap();
+        let copied = store.list_checkpoints(source).unwrap();
+        let committed = store
+            .commit_migration_cutover(&CommitMigrationParams {
+                migration_id: row.migration_id.clone(),
+                fence_owner_id: "owner".into(),
+                fence_epoch: active.fence_epoch,
+                target_header: header.clone(),
+                target_challenge: None,
+                prefix_checkpoints: copied,
+                restored_checkpoints: Vec::new(),
+                now_ms: 103,
+            })
+            .unwrap();
+        drop(store);
+        store = Store::open(&path).unwrap();
+        assert_eq!(
+            recover_migration(&mut store, &row.migration_id, "repeat", 104).unwrap(),
+            RecoveryAction::AlreadyCommitted(committed),
+        );
+        assert!(store.run(&abandoned.target_run_id).unwrap().is_none());
+    }
+
+    let final_effect = request("c");
+    for excess in [budget(10, 13), budget(9, 14)] {
+        assert!(matches!(
+            store.reserve_operation(&final_effect, excess),
+            Err(Error::Budget)
+        ));
+        assert!(store.effect(&final_effect.key).unwrap().is_none());
+        assert!(!store.claim_operation_launch(&final_effect.key, None).unwrap());
+    }
+    assert_eq!(
+        store
+            .reserve_operation(&final_effect, budget(9, 13))
+            .unwrap(),
+        Reservation::Send
+    );
+    assert!(store.claim_operation_launch(&final_effect.key, None).unwrap());
+    assert!(!store.claim_operation_launch(&final_effect.key, None).unwrap());
+}
+
+#[test]
 fn granted_first_launch_checks_expiry_again_after_reserving() {
     use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
 
@@ -1314,4 +1447,81 @@ fn granted_first_launch_checks_expiry_again_after_reserving() {
         store.grant_usage(&request.run_id, &grant_frame).unwrap(),
         Some((1, 1))
     );
+}
+
+#[test]
+fn granted_first_launch_waits_for_migration_abort() {
+    use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let request = effect();
+    let grant_frame = frame();
+    store
+        .record_grant(&GrantRecord {
+            run_id: request.run_id.clone(),
+            frame: grant_frame.clone(),
+            grant_name: "grant".into(),
+            authority_json: br#"{"group":"owners","kind":"owner_group"}"#.to_vec(),
+            scope_jcs: br#"{"repo":"owner/project"}"#.to_vec(),
+            targets_json: br#"["@af/git@1.open_pr@1"]"#.to_vec(),
+            max_sends: 1,
+            expires_at_ms: 500,
+        })
+        .unwrap();
+    store
+        .charge_grant(&GrantChargeRequest {
+            key: &request.key,
+            run_id: &request.run_id,
+            grant_frame: &grant_frame,
+            call_frame: &request.frame,
+            op_id: &request.consumer.op_id,
+            now_ms: 499,
+        })
+        .unwrap();
+    let ceiling = Allowance {
+        cost_microusd: 0,
+        tokens: 0,
+    };
+    assert_eq!(
+        store
+            .reserve_granted_operation(
+                &request,
+                AttemptBudget {
+                    attempt: ceiling,
+                    run: ceiling
+                }
+            )
+            .unwrap(),
+        Reservation::Send
+    );
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let pending = store.begin_migration_cutover(&super::NewMigrationRow {
+        migration_id: "suspend".into(),
+        source_run_id: request.run_id.clone(),
+        target_run_id: "restarted".into(),
+        old_pin_digest: header().pin_digest,
+        new_pin_digest: header().pin_digest,
+        from_step: "first".into(),
+        fence_owner_id: "owner".into(),
+        now_ms: 499,
+    }).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(!store.claim_operation_launch(&request.key, Some(499)).unwrap());
+    assert!(!store.launch_recorded(&request.key).unwrap());
+    let active = store.transition_migration_reconciling("suspend", "owner", pending.fence_epoch, 499).unwrap();
+    assert!(!store.claim_operation_launch(&request.key, Some(499)).unwrap());
+    assert!(!store.launch_recorded(&request.key).unwrap());
+    let aborted = store.abort_migration_with_unlaunched_effects("suspend", "owner", active.fence_epoch, 499).unwrap().unwrap();
+    assert_eq!(aborted.state, super::CutoverState::AbortedUnfenced);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.claim_operation_launch(&request.key, Some(499)).unwrap());
+    assert!(!store.claim_operation_launch(&request.key, Some(499)).unwrap());
+    assert_eq!(store.grant_usage(&request.run_id, &grant_frame).unwrap(), Some((1, 1)));
 }

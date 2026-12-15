@@ -11,8 +11,13 @@ mod expression;
 mod grant;
 mod memory;
 mod monitor;
+mod replay;
 mod review;
 
+pub use effects::reconcile_cutover_effects;
+pub(crate) use effects::{
+    call_checkpoint, check_call_checkpoint, completed_call_value, read_call_checkpoint,
+};
 pub use monitor::MonitorWait;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +31,8 @@ use crate::{
     storage::{self, BarrierOutbox, DecisionKey, FrameKey, RunHeader, Store, SuspendWaitKey},
 };
 use expression::{array, boolean};
+pub use replay::SourceExecution;
+pub(crate) use replay::VERIFY_GOAL;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -262,6 +269,10 @@ impl Program {
     }
 
     fn bind_with_env(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
+        Self::bind_ir(&self.ir, inputs, policy, env)
+    }
+
+    fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
         if !policy.is_object() {
@@ -270,12 +281,12 @@ impl Program {
         state.values.insert("policy".into(), policy.clone());
         let mut bound = serde_json::Map::new();
         let inputs = inputs.as_object().ok_or(Error::Invalid("input bindings"))?;
-        for field in &self.ir.inputs {
+        for field in &ir.inputs {
             let name = string(&field["name"])?;
             let value = match inputs.get(name) {
                 Some(value) => decode_input(&field["type"], value)?,
                 None if !field["default"].is_null() => {
-                    Reducer.eval(&field["default"]["expression"], &state)?
+                    Reducer::default().eval(&field["default"]["expression"], &state)?
                 }
                 None => return Err(Error::Reference(format!("in.{name}"))),
             };
@@ -301,16 +312,7 @@ impl Program {
             .values
             .entry("run".into())
             .or_insert_with(|| json!({"id": run_id}));
-        let ops: Vec<_> = self
-            .ir
-            .opcodes
-            .iter()
-            .map(|op| Step {
-                path: &op.path,
-                opcode: &op.op,
-                operands: &op.operands,
-            })
-            .collect();
+        let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let mut journal = Some(Journal {
             store,
             run_id,
@@ -324,7 +326,7 @@ impl Program {
             barriers: Vec::new(),
             pending_barrier_commit: None,
         });
-        let result = Reducer.block(&ops, "", &mut state, &mut journal);
+        let result = Reducer::default().block(&ops, "", &mut state, &mut journal);
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
@@ -349,7 +351,7 @@ impl Program {
                     Ok(_) => "succeeded",
                 };
                 let drain_frame = FrameKey::new("fk1:$drain")?;
-                Reducer.fire_hooks(
+                Reducer::default().fire_hooks(
                     &ops,
                     "on_drain",
                     &self.ir.workflow_id,
@@ -384,7 +386,7 @@ impl Program {
                     captured
                         .settled_obligations
                         .extend(state.settled_obligations.iter().cloned());
-                    match Reducer.block(&ops, &path, &mut captured, &mut journal) {
+                    match Reducer::default().block(&ops, &path, &mut captured, &mut journal) {
                         Ok(Control::Next) => {
                             journal
                                 .as_mut()
@@ -403,7 +405,7 @@ impl Program {
                         .settled_obligations
                         .extend(state.settled_obligations.iter().cloned());
                     if !matches!(
-                        Reducer.block(&ops, &path, &mut captured, &mut journal)?,
+                        Reducer::default().block(&ops, &path, &mut captured, &mut journal)?,
                         Control::Next
                     ) {
                         return Err(Error::Invalid("workflow cleanup exit"));
@@ -433,6 +435,29 @@ struct RunBindings {
     policy: Value,
 }
 
+pub(crate) fn check_structural_cutover(
+    source: &RunHeader,
+    target: &RunHeader,
+    input: &crate::migration::VerificationInput<'_>,
+) -> Result<()> {
+    let old: RunBindings = serde_json::from_slice(&source.bytes)?;
+    let new: RunBindings = serde_json::from_slice(&target.bytes)?;
+    if source.bytes != input.old_pin_bytes
+        || target.bytes != input.new_pin_bytes
+        || serde_json::to_vec(&old)? != source.bytes
+        || serde_json::to_vec(&new)? != target.bytes
+        || old.schema != "afl/structural-run@1"
+        || new.schema != old.schema
+        || !af_contracts::is_digest(&old.closure_digest)
+        || !af_contracts::is_digest(&new.closure_digest)
+        || old.inputs != new.inputs
+        || input.old_ir.workflow_id != input.new_ir.workflow_id
+    {
+        return Err(Error::PinMismatch);
+    }
+    Program::bind_ir(input.new_ir, &new.inputs, &new.policy, &json!({})).map(drop)
+}
+
 fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
     if let Some(range) = field["range"].as_array() {
         let [min, max] = range.as_slice() else {
@@ -450,7 +475,7 @@ fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
         }
     }
     if let Some(path) = field["within"].as_str() {
-        let allowed = Reducer.eval(&json!({"ref": path}), state)?;
+        let allowed = Reducer::default().eval(&json!({"ref": path}), state)?;
         if !array(&allowed)?.contains(value) {
             return Err(Error::Invalid("input outside allowlist"));
         }
@@ -508,6 +533,8 @@ struct State {
     epochs: Vec<(String, u64)>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     hook_trigger: Option<FrameKey>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    decision_hook: Option<(String, FrameKey)>,
     /// Maps completed benchmark step paths (`run_suite`, `run_patch`, `evaluate_delta`)
     /// and derived binding/field paths (`let`, `revise` `$state`, `subflow` `$args`, etc.)
     /// to the exact producing `run_suite` `FrameKey` so independent root suites with
@@ -519,11 +546,34 @@ struct State {
 }
 
 impl State {
-    fn frame(&self, path: &str) -> Result<FrameKey> {
-        let mut full = self.hook_trigger.as_ref().map_or_else(
-            || String::from("fk1:"),
-            |trigger| format!("{}/$hook/", trigger.as_str()),
+    fn bind_actor(
+        &mut self,
+        run: &approval::RunContext,
+        owners: &afl_ir::OwnerGroups,
+    ) -> Result<()> {
+        self.values.insert(
+            "run".into(),
+            json!({"started_by": run.started_by, "requested_by": run.on_behalf_of}),
         );
+        self.values
+            .insert("$owners".into(), serde_json::to_value(owners)?);
+        Ok(())
+    }
+
+    fn frame(&self, path: &str) -> Result<FrameKey> {
+        let mut full = match &self.decision_hook {
+            Some((hook, trigger))
+                if path
+                    .strip_prefix(hook)
+                    .is_some_and(|tail| tail.starts_with('/')) =>
+            {
+                format!("{}/$hook/", trigger.as_str())
+            }
+            _ => self.hook_trigger.as_ref().map_or_else(
+                || String::from("fk1:"),
+                |trigger| format!("{}/$hook/", trigger.as_str()),
+            ),
+        };
         let mut current = String::new();
         for (index, component) in path.split('/').enumerate() {
             if index > 0 {
@@ -655,9 +705,22 @@ struct Step<'a> {
     operands: &'a Value,
 }
 
-struct Reducer;
+impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
+    fn from(op: &'a afl_ir::Opcode) -> Self {
+        Self {
+            path: &op.path,
+            opcode: &op.op,
+            operands: &op.operands,
+        }
+    }
+}
 
-impl Reducer {
+#[derive(Default)]
+struct Reducer<'a> {
+    replay: Option<replay::BindingReplay<'a>>,
+}
+
+impl Reducer<'_> {
     fn block(
         &self,
         ops: &[Step<'_>],
@@ -668,8 +731,15 @@ impl Reducer {
         let hook_count = journal
             .as_ref()
             .map_or(0, |entry| entry.decision_hooks.len());
+        let replay_hook_count = self
+            .replay
+            .as_ref()
+            .map(|replay| replay.hooks.borrow().len());
         let event_hook_count = journal.as_ref().map_or(0, |entry| entry.event_hooks.len());
         let result = self.block_steps(ops, prefix, state, journal);
+        if let (Some(replay), Some(count)) = (&self.replay, replay_hook_count) {
+            replay.hooks.borrow_mut().truncate(count);
+        }
         if let Some(entry) = journal {
             entry.decision_hooks.truncate(hook_count);
             if !prefix.is_empty() {
@@ -700,9 +770,15 @@ impl Reducer {
             }
             if step.opcode == "hook" {
                 let event = string(&step.operands["event"])?;
-                if let Some(journal) = journal.as_mut()
-                    && state.hook_trigger.is_none()
+                if state.hook_trigger.is_some() || state.decision_hook.is_some() {
+                    continue;
+                }
+                if let Some(replay) = &self.replay
+                    && event == "on_decision_requested"
                 {
+                    replay.hooks.borrow_mut().push((step.path.into(), state.clone()));
+                }
+                if let Some(journal) = journal.as_mut() {
                     if event == "on_decision_requested" {
                         journal
                             .decision_hooks
@@ -751,15 +827,21 @@ impl Reducer {
                 }
                 continue;
             }
-            if prefix.is_empty()
-                && step.opcode == "cleanup"
-                && let Some(journal) = journal.as_mut().filter(|entry| entry.execution.is_some())
-            {
-                if step.operands["on"] != "always" {
-                    return Err(Error::Invalid("workflow cleanup mode"));
+            if prefix.is_empty() && step.opcode == "cleanup" {
+                if let Some(replay) = &self.replay {
+                    replay
+                        .cleanups
+                        .borrow_mut()
+                        .push((step.path.into(), state.clone()));
+                    continue;
                 }
-                journal.cleanups.push((step.path.to_owned(), state.clone()));
-                continue;
+                if let Some(journal) = journal.as_mut().filter(|entry| entry.execution.is_some()) {
+                    if step.operands["on"] != "always" {
+                        return Err(Error::Invalid("workflow cleanup mode"));
+                    }
+                    journal.cleanups.push((step.path.to_owned(), state.clone()));
+                    continue;
+                }
             }
             state.exit_bench_roots.clear();
             match self.frame(ops, *step, state, journal)? {
@@ -864,6 +946,11 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
+        if let Some(replay) = &self.replay
+            && let Some(control) = self.replay_frame(replay, ops, step, state, &key)?
+        {
+            return Ok(control);
+        }
         if let Some(journal) = journal.as_mut()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
@@ -952,7 +1039,10 @@ impl Reducer {
             "monitor" => self.monitor(ops, step, state, journal)?,
             "grant" => self.grant_step(ops, step, state, journal)?,
             "let" => Control::Bind(expression()?),
-            "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
+            "context"
+                if self.replay.is_some()
+                    || journal.as_ref().is_some_and(|j| j.execution.is_some()) =>
+            {
                 Control::Bind(self.context(args, state)?)
             }
             "emit" | "yield" => Control::Emit(expression()?),

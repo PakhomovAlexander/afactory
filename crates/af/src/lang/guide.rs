@@ -171,13 +171,13 @@ fn catalog() -> Value {
         .iter()
         .filter(|entry| entry["runnable"] == true)
         .map(|entry| {
-            let stage = match entry["command"].as_str().expect("command name") {
-                "af lang restart" => "stage_7",
+            let cmd = entry["command"].as_str().expect("command name");
+            match cmd {
+                "af lang restart" => json!({"command": cmd, "availability": "stage_7"}),
                 "af lang pkg add" | "af lang pkg export" | "af lang pkg mirror"
-                | "af lang pkg import" => "stage_5",
-                _ => "rc1",
-            };
-            available(json!({"command": entry["command"]}), stage)
+                | "af lang pkg import" => available(json!({"command": cmd}), "stage_5"),
+                _ => available(json!({"command": cmd}), "rc1"),
+            }
         })
         .collect();
     json!({

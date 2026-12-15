@@ -11,8 +11,8 @@ use std::{
 use afl_engine::{
     approval::{self, Admission, DecisionSpec, PreparedDecision},
     publication::{
-        Approval, Error, GateEvidence, GitHub, GitHubIo, MERGE, OPEN, Pin, Publication, Receipt,
-        RunReport, Subject, Target, Verification, inspect_diff,
+        Approval, Error, GateEvidence, GitHub, GitHubIo, MERGE, OPEN, Pin, Publication, RunReport,
+        Subject, Target, Verification, inspect_diff, publication_oid,
     },
     reducer::{
         self,
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::{
     LoadedPin, Result, State, digest, host,
-    local_git::{LocalGit, publication_oid, verify_program},
+    local_git::{LocalGit, verify_program},
     open_regular, read_text, refused,
 };
 use crate::lang::{
@@ -213,7 +213,11 @@ impl GitHubPublication<'_> {
                     repo: snapshot.path(),
                     subject: &subject,
                     frame: invocation.frame,
-                    target: Target::Open { issue, gate_frame },
+                    target: Target::Open {
+                        issue,
+                        gate_frame,
+                        local_tree_ref: Some(field(invocation, "tree_ref")?),
+                    },
                 },
                 &mut remote,
             );
@@ -327,6 +331,42 @@ impl PublicationAdapter for GitHubPublication<'_> {
         })
     }
 
+    fn lookup(
+        &self,
+        call: &Call<'_>,
+        lookup: &afl_engine::publication::PublicationLookup<'_>,
+    ) -> reducer::Result<Option<afl_engine::publication::Receipt>> {
+        self.authorize(call)?;
+        let (login, directory) = self.config.account(call.operation)?;
+        private_path(directory, true)?;
+        for program in [&self.config.gh, &self.config.git] {
+            verify_program(program).map_err(host_error)?;
+        }
+        if self.config.gh.file_name().is_none_or(|name| name != "gh") {
+            return Err(reducer::Error::Invalid("publication gh executable name"));
+        }
+        let deadline = Instant::now()
+            .checked_add(call.timeout)
+            .ok_or(reducer::Error::Deadline)?;
+        let mut io = HostGitHub {
+            login,
+            push_repo: None,
+            scope: Some(CredentialScope {
+                directory,
+                gh: &self.config.gh,
+                git: &self.config.git,
+                deadline,
+                cancellation: call.cancellation,
+            }),
+        };
+        if io.publisher_login().map_err(publication_error)? != login {
+            return Err(reducer::Error::Invalid("GitHub publication account"));
+        }
+        lookup
+            .observe(&mut GitHub::new(self.repository, &mut io))
+            .map_err(publication_error)
+    }
+
     fn publish(
         &self,
         store: &mut Store,
@@ -384,12 +424,11 @@ impl PublicationAdapter for GitHubPublication<'_> {
                     error
                 }
             })?;
-        Ok(match receipt {
-            Receipt::Open { number } => json!({
-                "pr_url": format!("https://github.com/{}/pull/{number}", self.repository)
-            }),
-            Receipt::Merge { commit_sha } => json!({"commit_sha": commit_sha}),
-        })
+        #[cfg(test)]
+        if fs::remove_file(self.state.0.join("stop-after-publication-result")).is_ok() {
+            std::process::exit(99);
+        }
+        Ok(receipt.call_result(self.repository))
     }
 }
 

@@ -2,11 +2,16 @@
 
 mod git;
 mod github;
+mod replay;
 mod report;
 
 pub(crate) use git::oid;
-pub use git::{GitEvidence, Subject, inspect_diff};
+pub use git::{GitEvidence, LOCAL_TREE_MEDIA_TYPE, Subject, inspect_diff, publication_oid};
 pub use github::{GitHub, GitHubIo};
+pub use replay::PublicationLookup;
+pub(crate) use replay::{
+    completed_replay, dispatch_frame, lookup_dispatch, merge_claim_frame, valid_merge_claim,
+};
 pub use report::{Pin, Publisher, RunReport, UnsignedReport, Verification, VerifiedReport};
 
 use crate::{
@@ -21,6 +26,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
@@ -117,10 +123,28 @@ impl GateEvidence {
         Ok(store.record_checkpoint(run_id, frame, &canonical(self)?)?)
     }
 
+    pub(crate) fn validate_checkpoint(bytes: &[u8]) -> Result<Self> {
+        let gate: Self =
+            serde_json::from_slice(bytes).map_err(|_| Error::Invalid("gate checkpoint"))?;
+        if canonical(&gate)? != bytes
+            || !oid(&gate.commit_sha)
+            || !af_contracts::is_digest(&gate.diff_digest)
+        {
+            return Err(Error::Invalid("gate checkpoint"));
+        }
+        gate.verify_contents()?;
+        Ok(gate)
+    }
+
     fn verify(&self, subject: &Subject, git: &GitEvidence) -> Result<()> {
+        if self.commit_sha != subject.head_sha || self.diff_digest != git.diff_digest {
+            return Err(Error::Invalid("gate evidence"));
+        }
+        self.verify_contents()
+    }
+
+    fn verify_contents(&self) -> Result<()> {
         if self.schema != "afl/publication-gate@1"
-            || self.commit_sha != subject.head_sha
-            || self.diff_digest != git.diff_digest
             || !af_contracts::is_digest(&self.review_digest)
             || !af_contracts::is_digest(&self.evaluation_digest)
         {
@@ -227,6 +251,8 @@ pub enum Target<'a> {
     Open {
         issue: i64,
         gate_frame: &'a FrameKey,
+        /// Exact source reference whose descriptor the host verified by reconstructing `repo`.
+        local_tree_ref: Option<&'a str>,
     },
     Merge {
         number: i64,
@@ -365,7 +391,11 @@ impl Publication<'_> {
             admission,
         };
         match self.target {
-            Target::Open { issue, gate_frame } => {
+            Target::Open {
+                issue,
+                gate_frame,
+                local_tree_ref,
+            } => {
                 if issue <= 0 {
                     return Err(Error::Invalid("issue number"));
                 }
@@ -387,7 +417,7 @@ impl Publication<'_> {
                     &gate,
                     issue,
                     &sponsors,
-                    git::GitArtifacts::read(self.repo, &git, &patch)?,
+                    git::GitArtifacts::read(self.repo, &git, &patch, local_tree_ref)?,
                 )?;
                 Ok(Current {
                     consumer,
@@ -546,28 +576,41 @@ pub enum Receipt {
     Merge { commit_sha: String },
 }
 
+impl Receipt {
+    pub fn call_result(&self, repository: &str) -> Value {
+        match self {
+            Self::Open { number } => json!({
+                "pr_url": format!("https://github.com/{repository}/pull/{number}")
+            }),
+            Self::Merge { commit_sha } => json!({"commit_sha": commit_sha}),
+        }
+    }
+}
+
 pub struct Approval<'a> {
     pub key: &'a DecisionKey,
     pub choice: &'a str,
     pub signed: &'a SignedDecision,
 }
 
-fn effect_key(run: &approval::RunContext, frame: &FrameKey) -> (EffectKey, String) {
+fn effect_key(pin: &str, run_id: &str, frame: &FrameKey) -> (EffectKey, String) {
     let effect_id = digest(frame.as_str().as_bytes());
-    let idem = digest(
-        format!(
-            "afl/git-effect@1\0{}\0{}\0{effect_id}",
-            run.pin_digest, run.run_id
-        )
-        .as_bytes(),
-    );
+    let idem = digest(format!("afl/git-effect@1\0{pin}\0{run_id}\0{effect_id}").as_bytes());
     (
         EffectKey {
-            authority_instance_id: run.run_id.clone(),
+            authority_instance_id: run_id.into(),
             effect_id,
         },
         idem,
     )
+}
+
+pub(crate) fn owns_effect(pin: &str, effect: &EffectRequest) -> bool {
+    if !matches!(effect.consumer.op_id.as_str(), OPEN | MERGE) {
+        return false;
+    }
+    let (key, idem) = effect_key(pin, &effect.run_id, &effect.frame);
+    key == effect.key && idem == effect.idempotency_key
 }
 
 #[derive(Serialize, Deserialize)]
@@ -640,8 +683,8 @@ impl Publication<'_> {
     ) -> Result<Receipt> {
         let run = approval::requester::read_run(store, &approval.key.run_id, admission.trust)?;
         let (prepared, status) = approval::inspect(store, approval.key)?;
-        let (key, idem) = effect_key(&run, self.frame);
-        let checkpoint = FrameKey::new(format!("fk1:git-publication/{}", key.effect_id))?;
+        let (key, idem) = effect_key(&run.pin_digest, &run.run_id, self.frame);
+        let checkpoint = dispatch_frame(&key)?;
         let choice = match self.target {
             Target::Open { .. } => "open_pr",
             Target::Merge { .. } => "merge",
@@ -814,7 +857,14 @@ impl Publication<'_> {
         if reservation == Reservation::Send {
             dispatch
                 .mutation
-                .send(remote, &|| authorize_send().map(drop))
+                .send(remote, &|| {
+                    if store.run_fence_status(&run.run_id)?
+                        != crate::storage::RunFenceStatus::Unfenced
+                    {
+                        return Err(crate::storage::Error::RunFenced.into());
+                    }
+                    authorize_send().map(drop)
+                })
                 .or_else(uncertain)?;
         }
         settle(store, &request, dispatch.mutation.lookup(remote)?)
