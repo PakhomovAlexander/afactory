@@ -12,6 +12,7 @@ mod grant;
 mod memory;
 mod monitor;
 mod review;
+pub(crate) mod subruns;
 
 pub use monitor::MonitorWait;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,12 +60,16 @@ pub enum Error {
     UnknownOutcome(String),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
     UncertainDispatch { frame: String, source: Box<Error> },
+    #[error("AFL subrun capacity is temporarily unavailable")]
+    SubrunCapacity,
     #[error("AFL deadline, cancellation or boot continuity check failed")]
     Deadline,
     #[error(transparent)]
     Connector(#[from] af_connector::Error),
     #[error("AFL compiler refused the source: {0}")]
     Compile(String),
+    #[error(transparent)]
+    Subrun(#[from] crate::subrun::Error),
     #[error(transparent)]
     Store(#[from] storage::Error),
     #[error(transparent)]
@@ -132,7 +137,7 @@ impl Program {
         env: &Value,
         admission: &approval::Admission<'_>,
     ) -> Result<Outcome> {
-        let run = approval::read_run(store, run_id, admission.trust)?;
+        let run = approval::requester::read_root_run(store, run_id, admission.trust)?;
         approval::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
         let mut state = self.bind_with_env(inputs, policy, env)?;
         state.values.insert(
@@ -338,6 +343,12 @@ impl Program {
                 | Error::UnknownOutcome(_)
                 | Error::UncertainDispatch { .. }
                 | Error::Deadline
+                | Error::SubrunCapacity
+                | Error::Subrun(
+                    crate::subrun::Error::Store(_)
+                    | crate::subrun::Error::Json(_)
+                    | crate::subrun::Error::UnresolvedLaunch { .. },
+                )
                 | Error::PinMismatch
                 | Error::ObligationUnsettled(_)),
             ) => return Err(error),
@@ -412,6 +423,12 @@ impl Program {
                 terminal?
             }
         };
+        if let Some(entry) = journal.as_mut()
+            && let Some(exec) = entry.execution.as_ref()
+            && exec.subruns.is_some()
+        {
+            exec.with_admission(entry.store, |_, _, _| Ok(()))?;
+        }
         match control {
             Control::Next => Ok(Outcome::Succeeded(
                 state.values.remove("$outputs").unwrap_or_else(|| json!({})),
@@ -879,6 +896,12 @@ impl Reducer {
             journal.obligations.extend(checkpoint.obligations);
             journal.drain_hooks.extend(checkpoint.drain_hooks);
             return Ok(checkpoint.control);
+        }
+        if let Some(entry) = journal.as_mut()
+            && let Some(exec) = entry.execution.as_ref()
+            && exec.subruns.is_some()
+        {
+            exec.with_admission(entry.store, |_, _, _| Ok(()))?;
         }
         let barrier_snapshot = journal
             .as_ref()

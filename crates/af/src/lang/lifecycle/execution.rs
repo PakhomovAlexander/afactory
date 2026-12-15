@@ -21,13 +21,14 @@ use afl_engine::{
         execution::{
             Adapter, Allowance, BenchHarnessAnchor, Call, ClockContract, ClockEvidence,
             ClockSample, DecisionResponse, DispatchKind, ExecutionPolicy, Host, MetricDirection,
-            Observation, OperationPin, PublicationAdapter, SuspendInitiateOutcome,
-            SuspendResumeOutcome, WatchObservation, builtin_bench, builtin_review,
+            Observation, OperationPin, PinnedSubrun, PublicationAdapter, SuspendInitiateOutcome,
+            SuspendResumeOutcome, WatchObservation, builtin_bench, builtin_subrun, builtin_review,
             sign_bench_attestation, verify_bench_attestation,
         },
     },
     storage::{DecisionKey, EffectRequest, SuspendWaitRecord},
 };
+use afl_ir::trust::{self, EffectClass as AflEffect};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1928,7 +1929,16 @@ impl BoundExecution {
         pin: &LoadedPin,
         host: &host::Host,
     ) -> Result<()> {
+        let has_subruns =
+            pin.program.ir().opcodes.iter().any(|op| {
+                op.operands["operation"].as_str() == Some(afl_engine::subrun::SUBRUN_OP_ID)
+            });
         let Some(config) = host.execution.as_ref().filter(|_| !pin.unsafe_local) else {
+            if has_subruns {
+                return Err(refused(
+                    "subruns require signed host execution configuration",
+                ));
+            }
             return Ok(());
         };
         let mut operations = BTreeMap::new();
@@ -1999,7 +2009,7 @@ impl BoundExecution {
                     );
                 }
             } else if let Some(builtin) =
-                builtin_review(operation).or_else(|| builtin_bench(operation))
+                builtin_review(operation).or_else(|| builtin_bench(operation)).or_else(|| builtin_subrun(operation))
             {
                 operations.insert(operation.to_owned(), builtin);
             } else if local_git::handles(operation) {
@@ -2031,6 +2041,18 @@ impl BoundExecution {
             {
                 operations.insert(operation.to_owned(), connector.declaration(operation)?);
             }
+        }
+        if has_subruns {
+            bind_delegated_reads(
+                state,
+                host,
+                config,
+                &run.repository,
+                pin,
+                None,
+                afl_engine::subrun::MAX_SUBRUN_DEPTH,
+                &mut operations,
+            )?;
         }
         if operations.is_empty() && providers.is_empty() {
             return Ok(());
@@ -2091,6 +2113,16 @@ impl BoundExecution {
         &self.policy
     }
 
+    pub(super) fn settlement_clock(&self, host: &host::Host) -> Result<ClockEvidence> {
+        host.execution
+            .as_ref()
+            .ok_or_else(|| refused("AFL host execution configuration is unavailable"))?
+            .clock
+            .read(self.policy.max_slew_ppm)
+            .map(|s| s.evidence)
+            .map_err(refused)
+    }
+
     pub(super) fn runtime<'a>(
         &'a self,
         state: &'a State,
@@ -2118,6 +2150,7 @@ impl BoundExecution {
                     DispatchKind::Local | DispatchKind::ReadOnlyObservation
                 ) && builtin_review(operation).is_none()
                     && builtin_bench(operation).is_none()
+                    && builtin_subrun(operation).is_none()
                     && !is_bench_harness_op(operation)
             })
             .map(|(id, pin)| (id.as_str(), pin))
@@ -2279,6 +2312,7 @@ impl BoundExecution {
             return Err(refused("AFL settlement source differs from the signed run"));
         }
         let runtime = Runtime {
+            state,
             host,
             trust: &pin.trust,
             max_slew_ppm: self.policy.max_slew_ppm,
@@ -2293,12 +2327,19 @@ impl BoundExecution {
             settlement_sources: &self.settlement_sources,
             response,
         };
+        #[cfg(test)]
+        if std::env::var_os("AF_TEST_AFL_CANCELLED").is_some() {
+            runtime
+                .cancellation
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         runtime.clock().map_err(refused)?;
         Ok(runtime)
     }
 }
 
 pub(super) struct Runtime<'a> {
+    state: &'a State,
     host: &'a host::Host,
     trust: &'a VerifiedTrust,
     max_slew_ppm: u32,
@@ -2312,6 +2353,143 @@ pub(super) struct Runtime<'a> {
     clock_contracts: BTreeMap<&'a str, ClockContract>,
     settlement_sources: &'a BTreeMap<String, PathBuf>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
+}
+
+// Only compile-time pinned edges can contribute connector declarations to
+// the signed root binding. Runtime handoff still checks the evaluated grant.
+#[allow(clippy::too_many_arguments)]
+fn bind_delegated_reads(
+    state: &State,
+    host: &host::Host,
+    config: &Configuration,
+    repository: &str,
+    parent: &LoadedPin,
+    inherited: Option<&BTreeSet<String>>,
+    depth: u8,
+    operations: &mut BTreeMap<String, OperationPin>,
+) -> Result<()> {
+    let spawn = afl_engine::subrun::SUBRUN_OP_ID;
+    if depth == 0
+        || inherited.is_some_and(|ops| !ops.contains(spawn))
+        || !parent
+            .trust
+            .allows_workflow_operation(&parent.program.ir().workflow_id, repository, spawn)
+            .map_err(refused)?
+    {
+        return Ok(());
+    }
+    for op in &parent.program.ir().opcodes {
+        if op.op != "call" || op.operands["operation"] != spawn {
+            continue;
+        }
+        let args = &op.operands["args"];
+        let Some(pin) = args["pin_digest"]["expression"]["literal"].as_str() else {
+            continue;
+        };
+        let Some(grant) = args["authority_ops"]["expression"]["list"].as_array() else {
+            continue;
+        };
+        let mut delegated = BTreeSet::new();
+        for expression in grant {
+            let Some(operation) = expression["literal"].as_str() else {
+                continue;
+            };
+            if inherited.is_none_or(|ops| ops.contains(operation))
+                && parent
+                    .trust
+                    .allows_workflow_operation(
+                        &parent.program.ir().workflow_id,
+                        repository,
+                        operation,
+                    )
+                    .map_err(refused)?
+            {
+                delegated.insert(operation.to_owned());
+            }
+        }
+        if delegated.is_empty() {
+            continue;
+        }
+        let child = reopen_subrun(
+            state,
+            host,
+            pin,
+            &parent.trust,
+            parent.environment.max_slew_ppm(),
+        )?;
+        let workflow = &child.program.ir().workflow_id;
+        if op.operands["subrun"]["workflow"] != workflow.as_str() {
+            return Err(refused(reducer::Error::PinMismatch));
+        }
+        for call in &child.program.ir().opcodes {
+            let Some(operation) = call.operands["operation"].as_str().filter(|operation| {
+                call.op == "call"
+                    && call.operands["harness"].is_null()
+                    && delegated.contains(*operation)
+                    && matches!(
+                        trust::effect_class(operation),
+                        Some(AflEffect::Pure | AflEffect::ReadOnly)
+                    )
+            }) else {
+                continue;
+            };
+            let Some(connector) = config.connectors.get(operation).filter(|connector| {
+                connector.repositories.contains(repository)
+                    && connector.ceiling.cost_microusd == 0
+                    && connector.ceiling.tokens == 0
+            }) else {
+                continue;
+            };
+            if !child
+                .trust
+                .allows_workflow_operation(workflow, repository, operation)
+                .map_err(refused)?
+            {
+                continue;
+            }
+            child
+                .trust
+                .check_execution_operation(operation)
+                .map_err(refused)?;
+            operations.insert(operation.into(), connector.declaration(operation)?);
+        }
+        let child_depth = op.operands["subrun"]["child_max_subrun_depth"]
+            .as_u64()
+            .unwrap_or(0);
+        let remaining = u64::from(depth - 1).min(child_depth) as u8;
+        bind_delegated_reads(
+            state,
+            host,
+            config,
+            repository,
+            &child,
+            Some(&delegated),
+            remaining,
+            operations,
+        )?;
+    }
+    Ok(())
+}
+
+fn reopen_subrun(
+    state: &State,
+    host: &host::Host,
+    digest: &str,
+    trust: &VerifiedTrust,
+    max_slew_ppm: u32,
+) -> Result<LoadedPin> {
+    let pin = LoadedPin::reopen(state, digest, host, false)?;
+    if pin.trust.digest() != trust.digest() || pin.environment.max_slew_ppm() != max_slew_ppm {
+        return Err(refused(reducer::Error::PinMismatch));
+    }
+    if pin.program.ir().opcodes.iter().any(|op| {
+        op.operands["operation"]
+            .as_str()
+            .is_some_and(local_git::handles)
+    }) {
+        return Err(refused("child Pin requires a run-scoped local Git adapter"));
+    }
+    Ok(pin)
 }
 
 #[cfg(test)]
@@ -2347,6 +2525,22 @@ impl Host for Runtime<'_> {
 
     fn cancellation(&self) -> &AtomicBool {
         &self.cancellation
+    }
+
+    fn subrun(&self, pin_digest: &str) -> reducer::Result<PinnedSubrun> {
+        let pin = reopen_subrun(
+            self.state,
+            self.host,
+            pin_digest,
+            self.trust,
+            self.max_slew_ppm,
+        )
+        .map_err(|error| reducer::Error::Compile(error.message))?;
+        Ok(PinnedSubrun {
+            program: pin.program,
+            policy: pin.policy,
+            env: pin.env,
+        })
     }
 
     fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
@@ -2544,6 +2738,23 @@ impl ClockCalibration {
     fn read(&self, pinned_slew_ppm: u32) -> reducer::Result<ClockSample> {
         if self.max_slew_ppm > pinned_slew_ppm || self.utc_error_ms == 0 {
             return Err(reducer::Error::Deadline);
+        }
+        #[cfg(test)]
+        if let Some(utc) = std::env::var_os("AF_TEST_AFL_FIXED_CLOCK") {
+            let utc: i64 = utc
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or(reducer::Error::Deadline)?;
+            return Ok(ClockSample {observed_utc_ms: utc, evidence: ClockEvidence {
+                boot_id: "fixture".into(),
+                boot_ms: 0,
+                utc_lower_ms: utc
+                    .checked_sub(i64::from(self.utc_error_ms))
+                    .ok_or(reducer::Error::Deadline)?,
+                utc_upper_ms: utc
+                    .checked_add(i64::from(self.utc_error_ms))
+                    .ok_or(reducer::Error::Deadline)?,
+            }});
         }
         #[cfg(test)]
         if let Some(evidence) = fixture_clock()? {
@@ -6389,7 +6600,9 @@ protected_paths = []
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("settled");
         let sources = BTreeMap::from([("issue_settled".into(), path.clone())]);
+        let state = State(dir.path().into());
         let runtime = Runtime {
+            state: &state,
             host: &host,
             trust: &trust,
             max_slew_ppm: 100_500,

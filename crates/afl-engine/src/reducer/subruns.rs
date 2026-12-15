@@ -1,0 +1,471 @@
+use std::{cell::RefCell, collections::BTreeSet};
+
+use afl_ir::{Trust, trust::EffectClass};
+use serde_json::{Value, json};
+
+use super::{
+    Control, Error, Journal, Reducer, Result, State, Step, effects,
+    execution::{Execution, builtin_subrun},
+    string,
+};
+use crate::{
+    approval::{
+        RunContext,
+        encoding::{canonical, hash},
+    },
+    storage::Store,
+    subrun::{
+        DEPTH_TIER_COUNT, DepthTierQuota, MAX_ROOT_HEADER_BYTES, MAX_SUBRUN_DEPTH, OwnerFence,
+        RunSlotSpec, SUBRUN_OP_ID, SubrunCoordinator, SubrunOutcome, SubrunSpawnRequest,
+        SubrunState, WorkerCapacity,
+        local::{self, HandoffState, LocalCompletion},
+    },
+};
+
+// The Store takes an OS lease before reducing a tree. There is one
+// worker per lease, reused at each level after releasing the parent's slot.
+const LOCAL_FENCE: OwnerFence = OwnerFence::new(1, 1);
+
+pub(crate) fn coordinator() -> Result<RefCell<SubrunCoordinator>> {
+    Ok(RefCell::new(SubrunCoordinator::new(
+        [DepthTierQuota {
+            max_active_slots: 1,
+            max_suspended_slots: 1,
+            max_state_bytes: MAX_ROOT_HEADER_BYTES,
+        }; DEPTH_TIER_COUNT],
+        vec![WorkerCapacity::new("local", 1, MAX_ROOT_HEADER_BYTES)],
+    )?))
+}
+
+pub(super) struct RunScope<'a> {
+    pub(super) coordinator: &'a RefCell<SubrunCoordinator>,
+    pub(super) requester: Option<&'a RunContext>,
+    ancestors: Vec<String>,
+    authority: BTreeSet<String>,
+    remaining_depth: u64,
+    pub(super) wall_deadline_ms: i64,
+}
+
+impl<'a> RunScope<'a> {
+    pub(super) fn root(
+        coordinator: &'a RefCell<SubrunCoordinator>,
+        store: &mut Store,
+        exec: &Execution<'_>,
+        limits: &Value,
+    ) -> Result<Self> {
+        let now = match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
+            Ok(now) => now,
+            Err(error @ (Error::Deadline | Error::Approval(_))) => {
+                local::cancel_root(
+                    store,
+                    &exec.run.run_id,
+                    "parent deadline or cancellation",
+                    exec.settlement_time()?,
+                    Some(&mut coordinator.borrow_mut()),
+                )?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut authority = BTreeSet::new();
+        for operation in exec.pin.operations.keys() {
+            if exec.host.trust().allows_workflow_operation(
+                &exec.run.workflow,
+                &exec.run.repository,
+                operation,
+            )? {
+                authority.insert(operation.clone());
+            }
+        }
+        let deadline = ends_at(exec.pin.origin.utc_upper_ms, exec.wall_ms);
+        let active = limit(limits, "max_active_wall_ms")?;
+        let result = coordinator.borrow_mut().admit_local_root(
+            store,
+            RunSlotSpec {
+                run_id: exec.run.run_id.clone(),
+                workflow_id: exec.run.workflow.clone(),
+                pin_digest: exec.run.pin_digest.clone(),
+                depth: 0,
+                fence: LOCAL_FENCE,
+                state_bytes: store
+                    .run(&exec.run.run_id)?
+                    .ok_or(Error::PinMismatch)?
+                    .bytes
+                    .len() as u64,
+                deadline_ms: deadline,
+                active_deadline_ms: ends_at(exec.pin.origin.utc_upper_ms, active).min(deadline),
+                authority_ops: authority.clone(),
+                preferred_worker: None,
+            },
+            exec.pin.origin.utc_upper_ms,
+            active,
+            now,
+        );
+        match result {
+            Err(crate::subrun::Error::DeadlineExpired { .. }) => {
+                local::cancel_root(
+                    store,
+                    &exec.run.run_id,
+                    "parent active deadline",
+                    now,
+                    Some(&mut coordinator.borrow_mut()),
+                )?;
+                return Err(Error::Deadline);
+            }
+            other => other?,
+        }
+        Ok(Self {
+            coordinator,
+            requester: None,
+            ancestors: vec![exec.run.workflow.clone()],
+            authority,
+            remaining_depth: limits["max_subrun_depth"]
+                .as_u64()
+                .unwrap_or(u64::from(MAX_SUBRUN_DEPTH)),
+            wall_deadline_ms: deadline,
+        })
+    }
+}
+
+fn ends_at(start: i64, duration: u64) -> i64 {
+    start.saturating_add(i64::try_from(duration).unwrap_or(i64::MAX))
+}
+
+fn limit(value: &Value, field: &str) -> Result<u64> {
+    value[field]
+        .as_u64()
+        .ok_or(Error::Invalid("compiled subrun limit"))
+}
+
+impl Reducer {
+    pub(super) fn spawn_subrun(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let Some(Journal {
+            store,
+            execution: Some(exec),
+            ..
+        }) = journal
+        else {
+            return Err(Error::AdapterUnavailable(SUBRUN_OP_ID.into()));
+        };
+        let scope = exec
+            .subruns
+            .as_ref()
+            .ok_or(Error::AdapterUnavailable(SUBRUN_OP_ID.into()))?;
+        if !scope.authority.contains(SUBRUN_OP_ID)
+            || exec.pin.operations.get(SUBRUN_OP_ID) != builtin_subrun(SUBRUN_OP_ID).as_ref()
+        {
+            return Err(Error::Invalid("subrun outside pinned workflow authority"));
+        }
+        exec.host.trust().check_execution_operation(SUBRUN_OP_ID)?;
+        let arguments = self.values(&step.operands["args"], state)?;
+        let spec = &step.operands["subrun"];
+        let target = string(&arguments["target"])?;
+        let pin = string(&arguments["pin_digest"])?;
+        let inputs = &arguments["inputs"];
+        let depth = limit(spec, "depth")?;
+        let child_depth_limit = limit(spec, "child_max_subrun_depth")?;
+        if depth == 0 || depth.saturating_add(child_depth_limit) > scope.remaining_depth {
+            return Err(Error::Invalid(
+                "subrun depth exceeds admitted max_subrun_depth",
+            ));
+        }
+        if spec["workflow"] != target || scope.ancestors.iter().any(|name| name == target) {
+            return Err(Error::Invalid("cyclic or changed pinned subrun target"));
+        }
+        let authority: BTreeSet<String> = match arguments.get("authority_ops") {
+            Some(ops) => serde_json::from_value::<Vec<String>>(ops.clone())?
+                .into_iter()
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        let child = exec.host.subrun(pin)?;
+        if child.program.ir().workflow_id != target {
+            return Err(Error::PinMismatch);
+        }
+        let active = limit(spec, "child_max_active_wall_ms")?;
+        let wall = limit(spec, "child_max_wall_ms")?;
+        let child_limits = child.program.execution_limits();
+        let child_active = child_limits
+            .map(|limits| limit(limits, "max_active_wall_ms"))
+            .transpose()?
+            .unwrap_or(active);
+        let child_wall = child_limits
+            .map(|limits| limit(limits, "max_wall_ms"))
+            .transpose()?
+            .unwrap_or(wall);
+        if child_active > active
+            || child_wall > wall
+            || child_limits
+                .and_then(|limits| limits["max_subrun_depth"].as_u64())
+                .unwrap_or(0)
+                > child_depth_limit
+        {
+            return Err(Error::Invalid(
+                "pinned child exceeds declared subrun limits",
+            ));
+        }
+        let pc: Trust = serde_json::from_value(step.operands["pc_entry"].clone())?;
+        for op in &child.program.ir().opcodes {
+            if matches!(op.op.as_str(), "decide" | "memory" | "monitor" | "grant") {
+                return Err(Error::Invalid(
+                    "subrun operation requires independent runtime authority",
+                ));
+            }
+            let Some(operation) = op.operands["operation"].as_str() else {
+                continue;
+            };
+            let permitted = exec
+                .pin
+                .operations
+                .get(operation)
+                .is_some_and(|pin| pin.ceiling.cost_microusd == 0 && pin.ceiling.tokens == 0);
+            if !pc.satisfies(Trust::VerifiedOp)
+                || !authority.contains(operation)
+                || !permitted
+                || !matches!(
+                    afl_ir::trust::effect_class(operation),
+                    Some(EffectClass::Pure | EffectClass::ReadOnly)
+                )
+                || !exec.host.trust().allows_workflow_operation(
+                    target,
+                    &exec.run.repository,
+                    operation,
+                )?
+            {
+                return Err(Error::Invalid(
+                    "child operation outside attenuated subrun authority",
+                ));
+            }
+        }
+
+        let input_bytes = canonical(inputs)?;
+        let request = SubrunSpawnRequest {
+            parent_run_id: exec.run.run_id.clone(),
+            parent_fence: LOCAL_FENCE,
+            frame_key: state.frame(step.path)?,
+            workflow_id: target.to_owned(),
+            pin_digest: pin.to_owned(),
+            inputs_digest: hash(&input_bytes),
+            child_max_active_wall_ms: child_active,
+            child_max_wall_ms: child_wall,
+            child_state_bytes: input_bytes.len() as u64,
+            authority_ops: authority.clone(),
+            preferred_worker: None,
+        };
+        let mut child_state = child
+            .program
+            .bind_with_env(inputs, &child.policy, &child.env)?;
+        let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
+        let requester = scope.requester.unwrap_or(&exec.run);
+        let mut run = requester.clone();
+        run.workflow = request.workflow_id.clone();
+        run.pin_digest = request.pin_digest.clone();
+        run.inputs_digest = request.inputs_digest.clone();
+        // Check the original requester ID against the projected child workflow
+        // and repository before assigning the durable child ID.
+        crate::approval::check_run(&run, exec.host.trust(), &exec.host.revoked()?, now)?;
+        let durable = scope
+            .coordinator
+            .borrow_mut()
+            .handoff(store, &request, now)?;
+        let reacquire_wait = limit(spec, "parent_slot_reacquire_wait_ms")?;
+        let completion = match durable {
+            HandoffState::Completed(completion) => completion,
+            HandoffState::Pending(record, recorded_at_ms) => {
+                let id = &record.child_run_id;
+                let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
+                let admission = scope.coordinator.borrow_mut().admit_local_child(
+                    store,
+                    &record,
+                    &request,
+                    recorded_at_ms,
+                    limit(spec, "child_admission_wait_ms")?,
+                    now,
+                );
+                match admission {
+                    Ok(()) => {}
+                    Err(crate::subrun::Error::DeadlineExpired { .. }) => {
+                        local::cancel_pending_with_owner(
+                            store,
+                            id,
+                            record.child_depth,
+                            "child deadline",
+                            now,
+                            Some(&mut scope.coordinator.borrow_mut()),
+                        )?;
+                        let outcome = local::cancelled(id.clone(), "child deadline");
+                        let completion = scope.coordinator.borrow_mut().settle_local(
+                            store,
+                            SubrunState::Cancelled,
+                            outcome,
+                            now,
+                        )?;
+                        return finish(store, exec, step, scope, completion, reacquire_wait);
+                    }
+                    Err(
+                        crate::subrun::Error::DepthTierSaturated { .. }
+                        | crate::subrun::Error::ByteBudgetExceeded { .. }
+                        | crate::subrun::Error::NoEligibleWorker { .. },
+                    ) => return Err(Error::SubrunCapacity),
+                    Err(error) => return Err(error.into()),
+                }
+                run.run_id.clone_from(id);
+                let mut ancestors = scope.ancestors.clone();
+                ancestors.push(target.into());
+                child_state.values.insert(
+                    "run".into(),
+                    json!({
+                        "id": id, "started_by": run.started_by, "requested_by": run.on_behalf_of,
+                    }),
+                );
+                child_state.values.insert(
+                    "$owners".into(),
+                    serde_json::to_value(exec.host.trust().groups())?,
+                );
+                let child_exec = Execution {
+                    run,
+                    pin: exec.pin,
+                    host: exec.host,
+                    wall_ms: exec.wall_ms,
+                    run_ceiling: exec.run_ceiling,
+                    subruns: Some(RunScope {
+                        coordinator: scope.coordinator,
+                        requester: Some(requester),
+                        ancestors,
+                        authority,
+                        remaining_depth: child_depth_limit,
+                        wall_deadline_ms: record.propagated_deadline_ms,
+                    }),
+                };
+                use super::Outcome;
+                let reduced = child
+                    .program
+                    .reduce(store, id, child_state, None, Some(&child_exec));
+                // Pending effects must remain reachable through the child handoff.
+                if let Err(
+                    error @ (Error::Store(_)
+                    | Error::Json(_)
+                    | Error::Approval(_)
+                    | Error::PinMismatch
+                    | Error::SubrunCapacity
+                    | Error::Subrun(_)
+                    | Error::UnknownOutcome(_)
+                    | Error::UncertainDispatch { .. }),
+                ) = reduced
+                {
+                    return Err(error);
+                }
+                // Recheck cancellation and requester authority before recording the
+                // child's result. The last reducer frame may have started while live.
+                let (settled_at_ms, live) =
+                    match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
+                        Ok(at) => (at, true),
+                        Err(Error::Deadline) => (exec.settlement_time()?, false),
+                        Err(error) => return Err(error),
+                    };
+                let deadline = scope
+                    .coordinator
+                    .borrow()
+                    .local_active_deadline(id)
+                    .unwrap_or(i64::MAX)
+                    .min(record.propagated_deadline_ms);
+                let reduced = if !live || settled_at_ms >= deadline {
+                    Err(Error::Deadline)
+                } else {
+                    reduced
+                };
+                let (terminal, status, outputs, summary) = match reduced {
+                    Ok(Outcome::Succeeded(outputs)) => {
+                        let summary = serde_json::to_string(&outputs)?;
+                        (SubrunState::Succeeded, "succeeded", outputs, summary)
+                    }
+                    Ok(Outcome::Cancelled(reason)) => {
+                        (SubrunState::Cancelled, "cancelled", Value::Null, reason)
+                    }
+                    Ok(Outcome::Escalated(reason)) => {
+                        (SubrunState::Failed, "failed", Value::Null, reason)
+                    }
+                    Ok(Outcome::Suspended(key)) => {
+                        if &key.run_id == id {
+                            local::park_gateway(store,&key,settled_at_ms)?;
+                        }
+                        return Err(Error::Suspended(Box::new(key)));
+                    }
+                    Ok(Outcome::WaitingMonitor(_)) => {
+                        return Err(Error::Invalid("unexpected subrun monitor"));
+                    }
+                    Ok(Outcome::Waiting(_)) => {
+                        return Err(Error::Invalid("unexpected subrun decision"));
+                    }
+                    Err(Error::Deadline) => {
+                        local::cancel_pending_with_owner(
+                            store,
+                            id,
+                            record.child_depth,
+                            "child deadline or cancellation",
+                            settled_at_ms,
+                            Some(&mut scope.coordinator.borrow_mut()),
+                        )?;
+                        (
+                            SubrunState::Cancelled,
+                            "cancelled",
+                            Value::Null,
+                            "child deadline or cancellation".into(),
+                        )
+                    }
+                    Err(error) => (
+                        SubrunState::Failed,
+                        "failed",
+                        Value::Null,
+                        error.to_string(),
+                    ),
+                };
+                let outcome = SubrunOutcome {
+                    child_run_id: id.clone(),
+                    status: status.into(),
+                    outputs_digest: hash(&canonical(&outputs)?),
+                    output_summary: summary,
+                };
+                scope.coordinator.borrow_mut().settle_local(
+                    store,
+                    terminal,
+                    outcome,
+                    settled_at_ms,
+                )?
+            }
+        };
+        finish(store, exec, step, scope, completion, reacquire_wait)
+    }
+}
+
+fn finish(
+    store: &mut Store,
+    exec: &Execution<'_>,
+    step: Step<'_>,
+    scope: &RunScope<'_>,
+    completion: LocalCompletion,
+    reacquire_wait: u64,
+) -> Result<Control> {
+    let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
+    scope
+        .coordinator
+        .borrow_mut()
+        .wake_local(
+            store,
+            &exec.run.run_id,
+            &completion,
+            LOCAL_FENCE,
+            now,
+            ends_at(completion.settled_at_ms, reacquire_wait),
+        )
+        .map_err(|error| match error {
+            crate::subrun::Error::DeadlineExpired { .. } => Error::Deadline,
+            other => other.into(),
+        })?;
+    effects::result(step, serde_json::to_value(completion.outcome)?)
+}

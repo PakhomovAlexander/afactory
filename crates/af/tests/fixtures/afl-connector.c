@@ -91,6 +91,17 @@ int main(int argc, char **argv) {
 
     if (strstr(frame, "@af/github@2.fetch_issue@2")) {
         CHECK(strstr(frame, "\"repo\":\"local/example\""));
+#ifdef FIXTURE_AMBIGUOUS_ISSUE
+        CHECK(strstr(frame, "\"method\":\"call\""));
+        CHECK(strstr(frame, "\"operation\":\"@af/github@2.fetch_issue@2\""));
+        const char *number = strstr(frame, "\"issue_number\":1");
+        CHECK(number);
+        char after_number = number[strlen("\"issue_number\":1")];
+        CHECK(after_number == ',' || after_number == '}');
+        /* Acknowledge the exact call using the protocol, with no result frame. */
+        send_frame("{\"method\":\"error\",\"params\":\"Delegated issue read received without a result\"}");
+        return 0;
+#else
         const char *author = "principal:approver", *editor = author;
         if (strstr(frame, "\"issue_number\":2")) {
             author = "principal:outsider";
@@ -133,6 +144,7 @@ int main(int argc, char **argv) {
         CHECK(length > 0 && (size_t)length < sizeof frame);
         send_frame(frame);
         return 0;
+#endif
     }
 
     CHECK(strstr(frame, "@std/agent@1.run@1"));

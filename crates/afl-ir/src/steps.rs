@@ -370,6 +370,9 @@ impl<'s> Compiler<'s> {
         if package == AGENT && name == "triage_untrusted" && version == "1" {
             return self.triage_untrusted(scope, path, props, approval, span);
         }
+        if package == catalog::CONTROL && name == "spawn_subrun" && version == "1" {
+            return self.spawn_subrun(scope, path, props, approval, span);
+        }
         let op = catalog::operation(&package, &name, &version)
             .ok_or_else(|| error("E0201", target.span, "unknown RC1 operation or version"))?;
         let id = format!("{package}.{name}@{version}");
@@ -823,6 +826,316 @@ impl<'s> Compiler<'s> {
         )?;
         scope.depend_on(completion);
         Ok((result, bound))
+    }
+
+    fn spawn_subrun(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        props: Props<'s>,
+        approval: Option<&'s Node<Vec<Argument<'s>>>>,
+        span: Span,
+    ) -> Result<(Value, Bound)> {
+        if scope.restrict_decisions {
+            return Err(error(
+                "E0701",
+                span,
+                "spawn_subrun is forbidden in cleanup or hook blocks",
+            ));
+        }
+        if approval.is_some() || props.contains_key("endorse_with") {
+            return Err(error(
+                "E0506",
+                span,
+                "spawn_subrun cannot consume approvals directly",
+            ));
+        }
+        only(
+            &props,
+            &[
+                "target",
+                "pin_digest",
+                "inputs",
+                "depth",
+                "child_max_subrun_depth",
+                "child_max_active_wall",
+                "child_max_wall",
+                "child_admission_wait",
+                "parent_slot_reacquire_wait",
+                "timeout",
+                "authority_ops",
+                "child_cost_usd",
+            ],
+        )?;
+        let workflow_expr = required(&props, "target", span, "E0201")?;
+        let workflow_name = string(workflow_expr)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                error(
+                    "E0201",
+                    workflow_expr.span,
+                    "spawn_subrun `target` must be a non-empty string literal",
+                )
+            })?;
+        if workflow_name == self.current_workflow {
+            return Err(error(
+                "E0701",
+                workflow_expr.span,
+                "spawn_subrun must statically pin an acyclic child workflow",
+            ));
+        }
+        let workflow_val = Value::new(
+            Type::scalar("Text"),
+            Trust::PolicyLiteral,
+            json!({"literal": workflow_name}),
+        );
+
+        let pin_expr = required(&props, "pin_digest", span, "E0201")?;
+        let pin_val = if let Some(lit) = string(pin_expr) {
+            let valid = lit
+                .strip_prefix("sha256:")
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !valid {
+                return Err(error(
+                    "E0201",
+                    pin_expr.span,
+                    "spawn_subrun `pin_digest` literal must be `sha256:<64 hex>`",
+                ));
+            }
+            Value::new(
+                Type::scalar("Digest"),
+                Trust::PolicyLiteral,
+                json!({"literal": lit}),
+            )
+        } else {
+            let value = self.expected_expr(scope, pin_expr, &Type::scalar("Digest"))?;
+            if !value.trust.meet(scope.pc).satisfies(Trust::VerifiedOp) {
+                return Err(error(
+                    "E0401",
+                    pin_expr.span,
+                    "spawn_subrun `pin_digest` requires VerifiedOp or PolicyLiteral trust",
+                ));
+            }
+            value
+        };
+
+        let inputs_val = if let Some(expr) = props.get("inputs") {
+            let value = self.expr(scope, expr)?;
+            if !matches!(value.ty, Type::Record(_)) || !value.ty.bindable() {
+                return Err(error(
+                    "E0506",
+                    expr.span,
+                    "spawn_subrun `inputs` must be a bindable record without receipts",
+                ));
+            }
+            if value.escaped_entry_handle || value.ty.contains_entry_handle() {
+                return Err(error(
+                    "E0407",
+                    expr.span,
+                    "spawn_subrun `inputs` cannot pass an EntryHandle",
+                ));
+            }
+            value
+        } else {
+            Value::record(BTreeMap::new())
+        };
+
+        let authority_ops_val = if let Some(expr) = props.get("authority_ops") {
+            let value = self.expected_expr(scope, expr, &Type::list(Type::scalar("Text")))?;
+            if !value.trust.meet(scope.pc).satisfies(Trust::VerifiedOp) {
+                return Err(error(
+                    "E0401",
+                    expr.span,
+                    "spawn_subrun `authority_ops` requires VerifiedOp or PolicyLiteral trust",
+                ));
+            }
+            Some(value)
+        } else {
+            None
+        };
+
+        let depth = if let Some(expr) = props.get("depth") {
+            let value = integer(expr).ok_or_else(|| {
+                error(
+                    "E0701",
+                    expr.span,
+                    "spawn_subrun `depth` must be an integer literal in 1..=4",
+                )
+            })?;
+            if value == 0 || value > u64::from(crate::MAX_SUBRUN_DEPTH) {
+                return Err(error(
+                    "E0701",
+                    expr.span,
+                    format!(
+                        "spawn_subrun depth {value} violates max_subrun_depth <= {}",
+                        crate::MAX_SUBRUN_DEPTH
+                    ),
+                ));
+            }
+            value as u8
+        } else {
+            1
+        };
+
+        let child_max_subrun_depth = if let Some(expr) = props.get("child_max_subrun_depth") {
+            let value = integer(expr).ok_or_else(|| {
+                error(
+                    "E0701",
+                    expr.span,
+                    "spawn_subrun `child_max_subrun_depth` must be a nonnegative integer literal",
+                )
+            })?;
+            if value > u64::from(crate::MAX_SUBRUN_DEPTH) {
+                return Err(error(
+                    "E0701",
+                    expr.span,
+                    format!(
+                        "spawn_subrun child_max_subrun_depth {value} exceeds max_subrun_depth {}",
+                        crate::MAX_SUBRUN_DEPTH
+                    ),
+                ));
+            }
+            value as u8
+        } else {
+            0
+        };
+
+        let max_total_depth = depth.saturating_add(child_max_subrun_depth);
+        if max_total_depth > crate::MAX_SUBRUN_DEPTH {
+            return Err(error(
+                "E0701",
+                span,
+                format!(
+                    "spawn_subrun total nesting depth {max_total_depth} exceeds max_subrun_depth {}",
+                    crate::MAX_SUBRUN_DEPTH
+                ),
+            ));
+        }
+
+        let child_max_active_wall_ms =
+            duration(required(&props, "child_max_active_wall", span, "E0702")?)?;
+        let child_max_wall_ms = duration(required(&props, "child_max_wall", span, "E0702")?)?;
+        if child_max_wall_ms < child_max_active_wall_ms {
+            return Err(error(
+                "E0701",
+                span,
+                "spawn_subrun `child_max_wall` must be >= `child_max_active_wall`",
+            ));
+        }
+        let child_suspended_wall_ms = child_max_wall_ms - child_max_active_wall_ms;
+        let child_admission_wait_ms =
+            duration(required(&props, "child_admission_wait", span, "E0702")?)?;
+        let parent_slot_reacquire_wait_ms = duration(required(
+            &props,
+            "parent_slot_reacquire_wait",
+            span,
+            "E0702",
+        )?)?;
+        let dispatch_timeout_ms = props
+            .get("timeout")
+            .map(|expr| duration(expr))
+            .transpose()?
+            .unwrap_or(0);
+        let child_cost_usd = props
+            .get("child_cost_usd")
+            .map(|expr| {
+                integer(expr).filter(|n| *n > 0).ok_or_else(|| {
+                    error(
+                        "E0701",
+                        expr.span,
+                        "spawn_subrun `child_cost_usd` must be a positive integer literal",
+                    )
+                })
+            })
+            .transpose()?;
+
+        let active_ms = child_max_active_wall_ms
+            .checked_add(dispatch_timeout_ms)
+            .ok_or_else(|| error("E0701", span, "spawn_subrun active wall overflow"))?;
+
+        let entry_pc = scope.pc;
+        let completion = Trust::TaskOutput.meet(entry_pc).meet(inputs_val.trust);
+        let mut field_values = BTreeMap::new();
+        field_values.insert(
+            "child_run_id".into(),
+            Value::new(
+                Type::scalar("Text"),
+                Trust::VerifiedOp.meet(entry_pc),
+                Json::Null,
+            ),
+        );
+        field_values.insert(
+            "status".into(),
+            Value::new(
+                Type::scalar("Text"),
+                Trust::VerifiedOp.meet(entry_pc),
+                Json::Null,
+            ),
+        );
+        field_values.insert(
+            "outputs_digest".into(),
+            Value::new(Type::scalar("Digest"), completion, Json::Null),
+        );
+        field_values.insert(
+            "output_summary".into(),
+            Value::new(Type::scalar("Text"), completion, Json::Null),
+        );
+        let result = Value::record(field_values).reference(path);
+
+        let mut args = BTreeMap::new();
+        args.insert("target".to_owned(), workflow_val);
+        args.insert("pin_digest".to_owned(), pin_val);
+        args.insert("inputs".to_owned(), inputs_val);
+        if let Some(ops) = authority_ops_val {
+            args.insert("authority_ops".to_owned(), ops);
+        }
+
+        self.emit(
+            path,
+            "call",
+            json!({
+                "operation": "@std/control@1.spawn_subrun@1",
+                "args": args,
+                "timing": {
+                    "timeout_ms": child_max_wall_ms,
+                    "retries": 0,
+                    "retry_backoff_ms": 0,
+                    "cancel_grace_ms": 0,
+                    "reconcile_timeout_ms": 0,
+                },
+                "subrun": {
+                    "workflow": workflow_name,
+                    "depth": depth,
+                    "child_max_subrun_depth": child_max_subrun_depth,
+                    "max_total_depth": max_total_depth,
+                    "child_max_active_wall_ms": child_max_active_wall_ms,
+                    "child_max_wall_ms": child_max_wall_ms,
+                    "child_suspended_wall_ms": child_suspended_wall_ms,
+                    "child_admission_wait_ms": child_admission_wait_ms,
+                    "parent_slot_reacquire_wait_ms": parent_slot_reacquire_wait_ms,
+                    "dispatch_timeout_ms": dispatch_timeout_ms,
+                    "child_cost_usd": child_cost_usd,
+                },
+                "pc_entry": entry_pc,
+                "completion": completion,
+                "result_type": result.ty,
+            }),
+            span,
+        )?;
+        scope.depend_on(completion);
+        Ok((
+            result,
+            Bound {
+                active_ms,
+                wait_ms: 0,
+                child_admission_wait_ms,
+                child_suspended_ms: child_suspended_wall_ms,
+                parent_slot_reacquire_wait_ms,
+                agent_attempts: 0,
+                steps: 0,
+                max_subrun_depth: max_total_depth,
+            },
+        ))
     }
 
     fn notify_recipient(&mut self, scope: &mut Scope, expr: &'s Expression<'s>) -> Result<Value> {

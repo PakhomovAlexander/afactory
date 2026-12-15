@@ -40,6 +40,63 @@ struct Fixture {
     starter: SigningKey,
     approver: SigningKey,
     root: SigningKey,
+    utc_ms: Option<i64>,
+    fixed_clock: bool,
+    cancelled: bool,
+}
+
+// Observe the real protocol result in the installed CLI subprocess while its
+// Store lease and worker slot are still held. Only this fixture opts in.
+pub(super) struct ObservedConnector<'a>(pub(super) &'a af_connector::Connector);
+
+impl afl_engine::reducer::execution::Adapter for ObservedConnector<'_> {
+    fn dispatch(
+        &self,
+        call: &afl_engine::reducer::execution::Call<'_>,
+        effect: &afl_engine::storage::EffectRequest,
+    ) -> afl_engine::reducer::Result<Value> {
+        use afl_engine::reducer::Error;
+        use std::{
+            io::Write,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let result = afl_engine::reducer::execution::Adapter::dispatch(self.0, call, effect);
+        let trace = Path::new("subrun-connector-trace");
+        if trace.is_dir() {
+            let outcome = match &result {
+                Err(Error::Connector(af_connector::Error::Remote(message)))
+                    if message == "Delegated issue read received without a result" =>
+                {
+                    "received"
+                }
+                Err(Error::Connector(af_connector::Error::ConfinementUnavailable)) => "unavailable",
+                _ => "unexpected",
+            };
+            let mut receipts = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(trace.join("receipts"))
+                .unwrap();
+            writeln!(
+                receipts,
+                "{outcome} {} {}",
+                effect.run_id, effect.key.effect_id
+            )
+            .unwrap();
+            drop(receipts);
+            let expires = Instant::now() + Duration::from_secs(30);
+            while trace.join("hold").exists() {
+                assert!(
+                    Instant::now() < expires,
+                    "probe did not release the connector"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        result
+    }
 }
 
 fn public(key: &SigningKey) -> String {
@@ -101,6 +158,9 @@ impl Fixture {
             starter: key(),
             approver: key(),
             root: key(),
+            utc_ms: None,
+            fixed_clock: false,
+            cancelled: false,
         };
         fixture.host(false, &[]);
         fixture.write(
@@ -264,6 +324,15 @@ root = "{}"
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
+        if let Some(now) = self.utc_ms {
+            command.env("AF_TEST_AFL_UTC_MS", now.to_string());
+            if self.fixed_clock {
+                command.env("AF_TEST_AFL_FIXED_CLOCK", now.to_string());
+            }
+        }
+        if self.cancelled {
+            command.env("AF_TEST_AFL_CANCELLED", "1");
+        }
         let clock = self.dir.path().join("test-clock.json");
         if clock.is_file() {
             command.env("AF_TEST_AFL_CLOCK_FILE", clock);
@@ -295,6 +364,10 @@ root = "{}"
 
     fn json(&self, args: &[&str], code: i32, stdin: Option<&Value>) -> Value {
         let output = self.run(args, stdin);
+        Self::json_output(args, code, output)
+    }
+
+    fn json_output(args: &[&str], code: i32, output: std::process::Output) -> Value {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
             output.status.code(),
@@ -309,16 +382,14 @@ root = "{}"
     }
 
     fn pin(&self, source: &str, policy: bool) -> String {
-        self.write("pipeline.afl", source);
-        self.json(&["pkg", "lock", "pipeline.afl"], 0, None);
-        let mut args = vec![
-            "pin",
-            "pipeline.afl",
-            "--env",
-            "env.toml",
-            "--trust",
-            "trust.toml",
-        ];
+        self.pin_source("pipeline.afl", source, policy)
+    }
+
+    fn pin_source(&self, file: &str, source: &str, policy: bool) -> String {
+        fs::create_dir_all(self.dir.path().join(file).parent().unwrap()).unwrap();
+        self.write(file, source);
+        self.json(&["pkg", "lock", file], 0, None);
+        let mut args = vec!["pin", file, "--env", "env.toml", "--trust", "trust.toml"];
         if policy {
             args.extend(["--policy", "policy.toml"]);
         }
@@ -357,6 +428,392 @@ root = "{}"
             proof,
         ]
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn pinned_subrun_fixture(declare_child_depth: bool) -> (Fixture, String, String, String) {
+    let f = Fixture::new();
+    let mut trust: toml::Table =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    trust.remove("root_signatures");
+    trust.remove("policy_admin_signatures");
+    trust["packages"]["@std/control@1"]["allowed_ops"] =
+        toml::Value::try_from(json!(["decide", "spawn_subrun"])).unwrap();
+    trust["workflows"]["gated"]["allowed_ops"] = toml::Value::try_from(json!([
+        "@std/control@1.spawn_subrun@1",
+        "@std/control@1.decide@1"
+    ]))
+    .unwrap();
+    trust["workflows"]["unavailable"]["allowed_ops"] =
+        toml::Value::try_from(json!(["@std/control@1.spawn_subrun@1"])).unwrap();
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+
+    f.write(
+        "env.toml",
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n",
+    );
+    let mut host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    host.push_str(
+        "\n[execution.clock]\nmax_slew_ppm = 100500\nutc_error_ms = 25\n\
+         [execution.run_ceiling]\ncost_microusd = 0\ntokens = 0\n",
+    );
+    f.write("host.toml", &host);
+    f.write("inputs.json", "{}");
+    let leaf_pin = f.pin_source("leaf/leaf.afl", SIMPLE, false);
+    let child_depth = if declare_child_depth {
+        ", max_subrun_depth: 1"
+    } else {
+        ""
+    };
+    let child_pin = f.pin_source(
+        "child/child.afl",
+        &format!(
+            r#"afl 1
+import "@std/control@1" as control
+workflow unavailable {{
+  inputs {{ count: Int<1..4> }}
+  limits {{ max_wall: 1m, max_active_wall: 30s{child_depth} }}
+  step leaf = call control.spawn_subrun@1(
+    target: "simple",
+    pin_digest: "{leaf_pin}",
+    inputs: {{ count: in.count }},
+    child_max_active_wall: 5s,
+    child_max_wall: 10s,
+    child_admission_wait: 5s,
+    parent_slot_reacquire_wait: 5s
+  )
+  outputs {{ summary: leaf.output_summary }}
+}}
+"#
+        ),
+        false,
+    );
+    let delegated_depth = if declare_child_depth {
+        "child_max_subrun_depth: 1,"
+    } else {
+        ""
+    };
+    let parent_pin = f.pin(
+        &format!(r#"afl 1
+import "@std/control@1" as control
+workflow gated {{
+  limits {{ max_wall: 4m, max_active_wall: 1m, max_subrun_depth: 2 }}
+  step child = call control.spawn_subrun@1(
+    target: "unavailable",
+    pin_digest: "{child_pin}",
+    authority_ops: ["@std/control@1.spawn_subrun@1"],
+    {delegated_depth}
+    inputs: {{ count: 2 }},
+    child_max_active_wall: 30s,
+    child_max_wall: 1m,
+    child_admission_wait: 10s,
+    parent_slot_reacquire_wait: 10s
+  )
+  step confirm = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1m, bind: [child.outputs_digest])
+  outputs {{ id: child.child_run_id, summary: child.output_summary, status: child.status }}
+}}
+"#),
+        true,
+    );
+    (f, leaf_pin, child_pin, parent_pin)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn pinned_subrun_executes_and_replays_through_the_cli() {
+    use afl_engine::subrun::derive_child_run_id;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let (f, leaf_pin, child_pin, parent_pin) = pinned_subrun_fixture(true);
+    let challenge = f.requester_challenge(&parent_pin);
+    let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, preimage.as_bytes());
+    let binding: Value = serde_json::from_str(preimage).unwrap();
+    let run = binding["run"]["run_id"].as_str().unwrap();
+    let path = f.dir.path().join("state/afl/runs.sqlite");
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(f.dir.path().join("state/afl/runs.sqlite-afl-subrun"))
+        .unwrap();
+    rustix::fs::flock(&lease, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let busy = f.run(&Fixture::signed_args(&parent_pin, &challenge, &proof), None);
+    assert!(
+        String::from_utf8_lossy(&busy.stdout).contains("subrun capacity")
+            || String::from_utf8_lossy(&busy.stderr).contains("subrun capacity"),
+        "{busy:?}"
+    );
+    drop(lease);
+    let started = f.json(&["resume", run], 0, None);
+    assert_eq!(started["status"], "waiting_decision");
+    let run = started["run_id"].as_str().unwrap();
+    let child_frame = FrameKey::new("fk1:child").unwrap();
+    let child_id = derive_child_run_id(run, &child_frame).unwrap();
+    let store = Store::open(&path).unwrap();
+    let header = store.run(&child_id).unwrap().unwrap();
+    assert_eq!(header.pin_digest, child_pin);
+    validate(
+        "local-subrun-admission-v1",
+        &serde_json::from_slice(&header.bytes).unwrap(),
+    );
+    let leaf_id = derive_child_run_id(&child_id, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
+    let leaf_header = store.run(&leaf_id).unwrap().unwrap();
+    assert_eq!(leaf_header.pin_digest, leaf_pin);
+    let key = afl_engine::storage::EffectKey {
+        authority_instance_id: "afl/local-subrun@1".into(),
+        effect_id: child_id.clone(),
+    };
+    let (handoff, state) = store.effect(&key).unwrap().unwrap();
+    let leaf_key = afl_engine::storage::EffectKey {
+        authority_instance_id: key.authority_instance_id.clone(),
+        effect_id: leaf_id.clone(),
+    };
+    let leaf_effect = store.effect(&leaf_key).unwrap().unwrap();
+    assert_eq!(leaf_effect.0.run_id, child_id);
+    assert_eq!(leaf_effect.0.frame.as_str(), "fk1:leaf");
+    assert!(matches!(
+        &leaf_effect.1,
+        afl_engine::storage::EffectState::Completed(_)
+    ));
+    let wake_frame = FrameKey::new(format!("fk1:~wake/{leaf_id}")).unwrap();
+    let wake = store.checkpoint(&child_id, &wake_frame).unwrap().unwrap();
+    validate(
+        "local-subrun-wake-v1",
+        &serde_json::from_slice(&wake).unwrap(),
+    );
+    validate(
+        "local-subrun-v1",
+        &serde_json::from_slice(&handoff.consumer.args_jcs).unwrap(),
+    );
+    assert_eq!(handoff.frame, child_frame);
+    let afl_engine::storage::EffectState::Completed(result) = state else {
+        panic!("child outcome was not committed");
+    };
+    let completion: Value = serde_json::from_slice(&result).unwrap();
+    validate("local-subrun-completion-v1", &completion);
+    let result_value = &completion["outcome"];
+    assert_eq!(result_value["child_run_id"], child_id);
+    assert_eq!(result_value["status"], "succeeded");
+    let summary = &result_value["output_summary"];
+    assert_eq!(
+        serde_json::from_str::<Value>(summary.as_str().unwrap()).unwrap(),
+        json!({"summary": r#"{"value":3}"#})
+    );
+    drop(store);
+
+    let child_status = f.json(&["status", &child_id], 0, None);
+    assert_eq!(child_status["run_id"], child_id);
+    assert_eq!(child_status["status"], "succeeded");
+    assert_eq!(
+        child_status["outputs"],
+        json!({"summary": r#"{"value":3}"#})
+    );
+    assert_eq!(f.json(&["resume", &child_id], 0, None), child_status);
+    assert_eq!(
+        f.json(&["resume", &leaf_id], 0, None)["outputs"],
+        json!({"value": 3})
+    );
+    assert_eq!(f.json(&["resume", run], 0, None), started);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.run(&leaf_id).unwrap().unwrap(), leaf_header);
+    assert_eq!(store.effect(&leaf_key).unwrap().unwrap(), leaf_effect);
+    assert_eq!(
+        store.effect(&key).unwrap().unwrap().1,
+        afl_engine::storage::EffectState::Completed(result)
+    );
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let mut altered: Value = serde_json::from_slice(&header.bytes).unwrap();
+    altered["inputs_digest"] = json!(digest(b"unrelated inputs"));
+    db.execute(
+        "UPDATE runs SET header = ?1 WHERE run_id = ?2",
+        (serde_json::to_vec(&altered).unwrap(), &child_id),
+    )
+    .unwrap();
+    for verb in ["status", "resume"] {
+        f.json(&[verb, &child_id], 3, None);
+    }
+    db.execute(
+        "UPDATE runs SET header = ?1 WHERE run_id = ?2",
+        (&header.bytes, &child_id),
+    )
+    .unwrap();
+    drop(db);
+
+    let preimage = fixture_jcs(
+        &started["pending_decisions"][0]["choice_preimages"]["yes"]["canonical_jcs_object"],
+    );
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+    });
+    let finished = f.json(
+        &["decide", run, "--step", "confirm", "--choice", "yes"],
+        0,
+        Some(&receipt),
+    );
+    assert_eq!(finished["status"], "succeeded");
+    assert_eq!(
+        finished["outputs"],
+        json!({"id": child_id, "summary": summary, "status": "succeeded"})
+    );
+    assert_eq!(f.json(&["resume", run], 0, None), finished);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn pinned_subrun_cannot_exceed_delegated_depth_through_the_cli() {
+    use afl_engine::{
+        storage::{EffectKey, EffectState},
+        subrun::derive_child_run_id,
+    };
+
+    let (f, _, _, parent_pin) = pinned_subrun_fixture(false);
+    let challenge = f.requester_challenge(&parent_pin);
+    let proof = sign(
+        &f.starter,
+        challenge["canonical_preimage_jcs"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+    );
+    let started = f.json(
+        &Fixture::signed_args(&parent_pin, &challenge, &proof),
+        0,
+        None,
+    );
+    assert_eq!(started["status"], "waiting_decision");
+    let run = started["run_id"].as_str().unwrap();
+    let child = derive_child_run_id(run, &FrameKey::new("fk1:child").unwrap()).unwrap();
+    let leaf = derive_child_run_id(&child, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
+    let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let key = |effect_id| EffectKey {
+        authority_instance_id: "afl/local-subrun@1".into(),
+        effect_id,
+    };
+    let (_, EffectState::Completed(bytes)) = store.effect(&key(child)).unwrap().unwrap() else {
+        panic!("child outcome was not committed");
+    };
+    let completion: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(completion["outcome"]["status"], "failed");
+    assert_eq!(
+        completion["outcome"]["output_summary"],
+        "invalid subrun depth exceeds admitted max_subrun_depth in AFL execution"
+    );
+    assert!(store.run(&leaf).unwrap().is_none());
+    assert!(store.effect(&key(leaf)).unwrap().is_none());
+    drop(store);
+    assert_eq!(f.json(&["resume", run], 0, None), started);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn pinned_subrun_resume_reaps_revoked_requesters_pending_tree() {
+    use afl_engine::{
+        storage::{EffectKey, EffectState},
+        subrun::{SUBRUN_OP_ID, derive_child_run_id},
+    };
+
+    let (mut f, _, _, parent_pin) = pinned_subrun_fixture(true);
+    let challenge = f.requester_challenge(&parent_pin);
+    let proof = sign(
+        &f.starter,
+        challenge["canonical_preimage_jcs"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+    );
+    let started = f.json(
+        &Fixture::signed_args(&parent_pin, &challenge, &proof),
+        0,
+        None,
+    );
+    let run = started["run_id"].as_str().unwrap();
+    let child = derive_child_run_id(run, &FrameKey::new("fk1:child").unwrap()).unwrap();
+    let leaf = derive_child_run_id(&child, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
+    let path = f.dir.path().join("state/afl/runs.sqlite");
+
+    // Restore the interruption point just after both admissions. Use the
+    // actual reservations and run headers written by the previous process.
+    let mut db = rusqlite::Connection::open(&path).unwrap();
+    let tx = db.transaction().unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE effects SET state = 'reserved', result = NULL
+             WHERE op_id = ?1 AND effect_id IN (?2, ?3) AND state = 'completed'",
+            rusqlite::params![SUBRUN_OP_ID, child, leaf],
+        )
+        .unwrap(),
+        2
+    );
+    tx.execute(
+        "DELETE FROM checkpoints WHERE run_id IN (?1, ?2, ?3)",
+        rusqlite::params![run, child, leaf],
+    )
+    .unwrap();
+    tx.execute("DELETE FROM decisions WHERE run_id = ?1", [run])
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+
+    // The signed trust expires in 2099. Advance only the fixture process's
+    // clock so ordinary Pin reopening is refused before trying revocation.
+    let after_expiry = 4_102_444_800_000; // 2100-01-01 UTC
+    f.utc_ms = Some(after_expiry);
+    let expired = f.json(&["resume", run], 3, None);
+    assert!(expired["error"].as_str().unwrap().contains("expiry"));
+
+    let config = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "host.toml",
+        &config.replace(
+            "revoked_principals = []",
+            "revoked_principals = [\"principal:starter\"]",
+        ),
+    );
+    let read_tree = || {
+        let store = Store::open(&path).unwrap();
+        [&child, &leaf].map(|id| {
+            store
+                .effect(&EffectKey {
+                    authority_instance_id: "afl/local-subrun@1".into(),
+                    effect_id: id.clone(),
+                })
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let pending = read_tree();
+    assert!(
+        pending
+            .iter()
+            .all(|(_, state)| *state == EffectState::Reserved)
+    );
+    let refused = f.json(&["resume", run], 3, None);
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("revoked requester")
+    );
+    let settled = read_tree();
+    for ((before, _), (after, result)) in pending.iter().zip(&settled) {
+        assert_eq!(before, after);
+        let EffectState::Completed(bytes) = result else {
+            panic!("orphaned child was left pending");
+        };
+        let completion: Value = serde_json::from_slice(bytes).unwrap();
+        validate("local-subrun-completion-v1", &completion);
+        assert_eq!(completion["outcome"]["child_run_id"], after.key.effect_id);
+        assert_eq!(completion["outcome"]["status"], "cancelled");
+        assert_eq!(completion["settled_at_ms"], after_expiry + 25);
+    }
+    assert_eq!(f.json(&["resume", run], 3, None), refused);
+    assert_eq!(read_tree(), settled);
 }
 
 #[cfg(target_os = "macos")]
@@ -1606,6 +2063,7 @@ mod effects {
     #[cfg(target_os = "linux")]
     mod installed_suspend_wait;
     mod local_git_cases;
+    mod subrun_cases;
 
     const LOCAL: &str = "@std/notify@1.send@1";
     const READ: &str = "@af/github@2.fetch_issue@2";

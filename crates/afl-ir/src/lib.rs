@@ -25,6 +25,10 @@ pub mod value;
 pub use authority::{OwnerGroups, distinct_signers};
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 
+/// Maximum nesting depth permitted for recursive `@std/control@1.spawn_subrun@1`
+/// invocations (depth tiers `0..=4`; depth `5` is always refused).
+pub const MAX_SUBRUN_DEPTH: u8 = 4;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {

@@ -539,5 +539,6 @@ fn is_member(word: &str) -> bool {
                 | "branch"
                 | "run"
                 | "memory"
+                | "inputs"
         )
 }

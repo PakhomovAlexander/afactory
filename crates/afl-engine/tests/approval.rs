@@ -1,215 +1,23 @@
 use afl_engine::approval::{
     self, Admission, AuthChallenge, Bindable, Consumer, Consumption, DecisionSpec, Error,
-    GitSubject, KeyQuorum, Outcome, PreparedDecision, Proof, Quorum, RunContext, SignedDecision,
-    TrustAnchor, VerifiedTrust,
+    GitSubject, Outcome, PreparedDecision, Proof, Quorum, RunContext, SignedDecision,
+    VerifiedTrust,
 };
 use afl_engine::storage::{DecisionStatus, EffectKey, EffectState, FrameKey, Reservation, Store};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer, SigningKey};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tempfile::tempdir;
 
-const NOW: i64 = 1_796_000_000_000;
-const REPO: &str = "PakhomovAlexander/afactory";
-const OWNER: &str = "principal:owner@example.test";
-const MAINTAINER: &str = "principal:maintainer@example.test";
-const CI: &str = "principal:ci@example.test";
-const REQUESTER: &str = "principal:requester@example.test";
-const ROOT: &str = "root";
-const ADMIN: &str = "admin";
-const OPEN: &str = "@af/git@1.open_pr@1";
-const MERGE: &str = "@af/git@1.merge@1";
+#[path = "approval/fixture.rs"]
+mod fixture;
+use fixture::*;
 
 #[path = "publication/mod.rs"]
 mod publication;
 
-struct Fixture {
-    root: SigningKey,
-    admin: SigningKey,
-    owner: SigningKey,
-    maintainer: SigningKey,
-    ci: minisign::KeyPair,
-    requester: SigningKey,
-}
-
 impl Fixture {
-    fn new() -> Self {
-        let key = |seed| SigningKey::from_bytes(&[seed; 32]);
-        Self {
-            root: key(1),
-            admin: key(2),
-            owner: key(3),
-            maintainer: key(4),
-            ci: minisign::KeyPair::generate_unencrypted_keypair().unwrap(),
-            requester: key(5),
-        }
-    }
-
-    fn anchor(&self) -> TrustAnchor {
-        let quorum = |name: &str, key: &SigningKey| KeyQuorum {
-            keys: BTreeMap::from([(name.into(), pubkey(key))]),
-            threshold: 1,
-        };
-        TrustAnchor {
-            minimum_serial: 1,
-            roots: quorum(ROOT, &self.root),
-            policy_admins: quorum(ADMIN, &self.admin),
-        }
-    }
-
-    fn trust_document(&self) -> String {
-        self.trust_document_with_pr_read(false)
-    }
-
-    fn trust_document_with_pr_read(&self, read_pr: bool) -> String {
-        self.sign_trust(&self.trust_body_with_pr_read(read_pr))
-    }
-
-    fn trust_body(&self) -> String {
-        self.trust_body_with_pr_read(false)
-    }
-
-    fn trust_body_with_pr_read(&self, read_pr: bool) -> String {
-        let (workflow_read, package_read, effect_read) = if read_pr {
-            (
-                r#", "@af/git@1.fetch_pr@1""#,
-                r#", "fetch_pr""#,
-                r#", "read_only""#,
-            )
-        } else {
-            ("", "", "")
-        };
-        format!(
-            r#"
-schema = "afl-trust/1"
-serial = 1
-expires_at = "2027-06-01T00:00:00Z"
-
-[principals."{OWNER}"]
-pubkey = "{}"
-
-[principals."{MAINTAINER}"]
-pubkey = "{}"
-
-[principals."{CI}"]
-pubkey = "minisign:{}"
-
-[principals."{REQUESTER}"]
-pubkey = "{}"
-
-[owners]
-owner = ["{OWNER}"]
-maintainers = ["{MAINTAINER}", "{CI}", "{REQUESTER}"]
-ci_owners = ["{CI}"]
-
-[identity_directory]
-"github:issue-owner" = "{OWNER}"
-"github:publication-bot" = "{OWNER}"
-
-[requester_delegates]
-"{REQUESTER}" = ["{OWNER}"]
-
-[workflows.owner]
-repositories = ["{REPO}"]
-allowed_ops = ["{OPEN}", "{MERGE}"]
-allow_self_approval = true
-sole_operator = "{OWNER}"
-quorum_group = "owner"
-minimum_quorum = 1
-required_groups = []
-protected_group = "ci_owners"
-protected_paths = []
-
-[workflows.reference]
-repositories = ["{REPO}"]
-allowed_ops = ["{OPEN}", "{MERGE}"{workflow_read}]
-allow_self_approval = false
-quorum_group = "maintainers"
-minimum_quorum = 1
-required_groups = ["ci_owners"]
-protected_group = "ci_owners"
-protected_paths = []
-
-[workflows.tag_release]
-repositories = ["{REPO}"]
-allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]
-allow_self_approval = false
-quorum_group = "maintainers"
-minimum_quorum = 1
-required_groups = []
-protected_paths = []
-
-[workflows.local_call]
-repositories = ["{REPO}"]
-allowed_ops = ["@std/notify@1.send@1"]
-allow_self_approval = false
-quorum_group = "maintainers"
-minimum_quorum = 1
-required_groups = []
-protected_paths = []
-
-[workflows.provider_call]
-repositories = ["{REPO}"]
-allowed_ops = ["@std/agent@1.run@1"]
-allow_self_approval = false
-quorum_group = "maintainers"
-minimum_quorum = 1
-required_groups = []
-protected_paths = []
-
-[workflows.review_fixture]
-repositories = ["{REPO}"]
-allowed_ops = ["@std/agent@1.run@1", "@std/exec@1.run@1", "@af/git@1.seal_snapshot@1", "@af/review@1.summarize_reviews@1", "@af/review@1.evaluate_gate@1", "@af/review@1.verify_goal@1"]
-allow_self_approval = false
-quorum_group = "maintainers"
-minimum_quorum = 1
-required_groups = []
-protected_group = "ci_owners"
-protected_paths = ["policy/**"]
-
-[packages."@af/review@1"]
-allowed_ops = ["summarize_reviews", "evaluate_gate", "verify_goal"]
-allowed_effect_classes = ["read_only"]
-
-[packages."@std/exec@1"]
-allowed_ops = ["run"]
-allowed_effect_classes = ["sandbox_exec"]
-
-[packages."@std/agent@1"]
-allowed_ops = ["run"]
-allowed_effect_classes = ["sandbox_exec"]
-
-[packages."@std/notify@1"]
-allowed_ops = ["send"]
-allowed_effect_classes = ["idempotent_notify"]
-
-[packages."@af/git@1"]
-allowed_ops = ["open_pr", "tag", "merge", "seal_snapshot"{package_read}]
-allowed_effect_classes = ["reconcilable_mutation", "cas_mutation"{effect_read}]
-protected_paths = [".github/**", "build.rs", ".cargo/**"]
-"#,
-            pubkey(&self.owner),
-            pubkey(&self.maintainer),
-            self.ci.pk.to_base64(),
-            pubkey(&self.requester)
-        )
-    }
-
-    fn sign_trust(&self, body: &str) -> String {
-        let bytes = VerifiedTrust::signing_bytes(body).unwrap();
-        let root = proof(ROOT, &self.root, &bytes);
-        let admin = proof(ADMIN, &self.admin, &bytes);
-        format!(
-            r#"root_signatures = [{{ signer = "{ROOT}", signature = "{}" }}]
-policy_admin_signatures = [{{ signer = "{ADMIN}", signature = "{}" }}]
-{body}"#,
-            root.signature, admin.signature
-        )
-    }
-
     fn trust(&self) -> VerifiedTrust {
         VerifiedTrust::verify(&self.trust_document(), &self.anchor(), NOW).unwrap()
     }
@@ -222,68 +30,6 @@ policy_admin_signatures = [{{ signer = "{ADMIN}", signature = "{}" }}]
                 .into_string(),
         }
     }
-}
-
-fn pubkey(key: &SigningKey) -> String {
-    format!(
-        "ed25519:{}",
-        af_contracts::hex::encode(key.verifying_key().as_bytes())
-    )
-}
-
-fn proof(signer: &str, key: &SigningKey, bytes: &[u8]) -> Proof {
-    Proof {
-        signer: signer.into(),
-        signature: format!(
-            "ed25519:{}",
-            URL_SAFE_NO_PAD.encode(key.sign(bytes).to_bytes())
-        ),
-    }
-}
-
-fn digest(byte: char) -> String {
-    format!("sha256:{}", byte.to_string().repeat(64))
-}
-
-fn run(trust: &VerifiedTrust, owner: bool) -> RunContext {
-    let (workflow, principal) = if owner {
-        ("owner", OWNER)
-    } else {
-        ("reference", REQUESTER)
-    };
-    RunContext {
-        pin_digest: digest('1'),
-        trust_digest: trust.digest().to_owned(),
-        trust_serial: trust.serial(),
-        workflow: workflow.into(),
-        run_id: format!("run_{workflow}"),
-        repository: REPO.into(),
-        inputs_digest: digest('2'),
-        on_behalf_of: principal.into(),
-        started_by: principal.into(),
-    }
-}
-
-fn start(store: &mut Store, fixture: &Fixture, run: &RunContext, admission: &Admission<'_>) {
-    let challenge =
-        approval::issue_auth_challenge(store, run.clone(), admission.trust, admission.revoked, NOW)
-            .unwrap();
-    let key = if run.on_behalf_of == OWNER {
-        &fixture.owner
-    } else {
-        &fixture.requester
-    };
-    let response = proof(&run.on_behalf_of, key, &challenge.signing_bytes().unwrap());
-    approval::admit_requester(
-        store,
-        run,
-        challenge.nonce(),
-        &response,
-        admission.trust,
-        admission.revoked,
-        NOW,
-    )
-    .unwrap();
 }
 
 fn spec(run: &RunContext, paths: &[&str]) -> DecisionSpec {
@@ -320,19 +66,6 @@ fn spec(run: &RunContext, paths: &[&str]) -> DecisionSpec {
             }),
             memory_snapshots: Vec::new(),
         },
-    }
-}
-
-fn signed(
-    prepared: &PreparedDecision,
-    choice: &str,
-    signatures: impl FnOnce(&[u8]) -> Vec<Proof>,
-) -> SignedDecision {
-    let bytes = prepared.signing_bytes(choice).unwrap();
-    SignedDecision {
-        schema: "afl/signed-decision@3".into(),
-        signatures: signatures(&bytes),
-        canonical_preimage_jcs: String::from_utf8(bytes).unwrap(),
     }
 }
 
@@ -971,6 +704,3 @@ fn prepared_fixture_and_public_signing_bytes_are_canonical() {
         "{\"\u{10000}\":true,\"\u{e000}\":null}",
     );
 }
-
-#[path = "approval/execution.rs"]
-mod execution;

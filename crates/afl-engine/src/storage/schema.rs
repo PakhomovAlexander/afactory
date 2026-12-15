@@ -284,7 +284,7 @@ pub(crate) fn create_fixture(parent: &tempfile::TempDir, name: &str) -> Result<S
     create_admitted(&Location::fixture_parent(parent.path(), name)?)
 }
 
-fn create_admitted(location: &Location) -> Result<Store> {
+pub(super) fn create_admitted(location: &Location) -> Result<Store> {
     for suffix in std::iter::once("").chain(SIDECARS) {
         if location.stat(suffix)?.is_some() {
             return Err(Error::AlreadyExists);
@@ -338,7 +338,7 @@ pub(super) fn open(path: &Path) -> Result<Store> {
     open_admitted(&Location::admit(path)?)
 }
 
-fn open_admitted(location: &Location) -> Result<Store> {
+pub(super) fn open_admitted(location: &Location) -> Result<Store> {
     let identity = location
         .stat("")?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;

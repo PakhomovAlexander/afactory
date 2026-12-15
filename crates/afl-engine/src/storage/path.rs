@@ -138,6 +138,37 @@ impl Location {
         }
     }
 
+    pub(super) fn subrun_execution_lease(&self) -> Result<Option<nix::fcntl::Flock<File>>> {
+        let flags = OFlag::O_RDWR
+            | OFlag::O_CREAT
+            | OFlag::O_NOFOLLOW
+            | OFlag::O_NONBLOCK
+            | OFlag::O_CLOEXEC;
+        let name = self.entry_name("-afl-subrun");
+        let file = File::from(
+            openat(
+                self.directory.as_ref(),
+                name.as_os_str(),
+                flags,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+            )
+            .map_err(io::Error::from)?,
+        );
+        let stat = fstat(&file).map_err(io::Error::from)?;
+        if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG
+            || stat.st_nlink != 1
+            || stat.st_uid != nix::unistd::geteuid().as_raw()
+            || stat.st_mode & 0o077 != 0
+        {
+            return Err(Error::NotPrivate);
+        }
+        match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+            Ok(lease) => Ok(Some(lease)),
+            Err((_, Errno::EWOULDBLOCK)) => Ok(None),
+            Err((_, error)) => Err(io::Error::from(error).into()),
+        }
+    }
+
     pub(super) fn read_wal(&self) -> io::Result<File> {
         let name = self.entry_name("-wal");
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;

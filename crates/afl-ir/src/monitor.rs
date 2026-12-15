@@ -395,23 +395,7 @@ fn monitor_bound(
     span: Span,
 ) -> Result<Bound> {
     let overflow = || error("E0701", span, "monitor resource bound overflow");
-    let phase2_active = handler_bound
-        .active_ms
-        .checked_mul(max_events)
-        .ok_or_else(overflow)?;
-    let phase2_wait = handler_bound
-        .wait_ms
-        .checked_mul(max_events)
-        .ok_or_else(overflow)?;
-    let agent_attempts = handler_bound
-        .agent_attempts
-        .checked_mul(max_events)
-        .ok_or_else(overflow)?;
-    let handler_steps = handler_bound
-        .steps
-        .checked_mul(max_events)
-        .ok_or_else(overflow)?;
-
+    let phase2 = handler_bound.multiply(max_events, span)?;
     let (phase1_polls, poll_wait) = if mode == "on_diff" {
         let polls = max_polls.expect("on_diff requires max_polls");
         let phase1_polls = polls.checked_add(1).ok_or_else(overflow)?;
@@ -426,21 +410,13 @@ fn monitor_bound(
         .active_ms
         .checked_mul(phase1_polls)
         .ok_or_else(overflow)?;
-    let active_ms = phase1_active
-        .checked_add(phase2_active)
-        .ok_or_else(overflow)?;
-    let wait_ms = poll_wait.checked_add(phase2_wait).ok_or_else(overflow)?;
-    let steps = 1u64
-        .checked_add(phase1_polls)
-        .and_then(|s| s.checked_add(handler_steps))
-        .ok_or_else(overflow)?;
-
-    Ok(Bound {
-        active_ms,
-        wait_ms,
-        agent_attempts,
-        steps,
-    })
+    Bound {
+        active_ms: phase1_active,
+        wait_ms: poll_wait,
+        steps: phase1_polls.checked_add(1).ok_or_else(overflow)?,
+        ..Bound::default()
+    }
+    .add(phase2, span)
 }
 
 fn expr_references_binding(value: &Json, binding_prefix: &str) -> bool {

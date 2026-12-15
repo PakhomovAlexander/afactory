@@ -1,26 +1,37 @@
-use super::*;
+use crate::approval_fixture::*;
 use af_connector::{Connector, Operation, protocol, schema_digest};
 use afl_engine::reducer::{
     Error as ReduceError, Outcome as RunOutcome, Program, Result,
     execution::{
-        Adapter, Allowance, Call, ClockEvidence, ClockSample, DecisionResponse, DispatchKind,
-        ExecutionPolicy, Host, Observation, OperationPin, builtin_review,
+        Adapter, Allowance, Call, ClockEvidence, ClockSample, DecisionResponse, DispatchKind, ExecutionPolicy,
+        Host, Observation, OperationPin, PinnedSubrun, builtin_review,
     },
 };
 use afl_engine::storage::EffectRequest;
+use afl_engine::{
+    approval::{self, Admission, PreparedDecision, RunContext, VerifiedTrust},
+    storage::{DecisionStatus, EffectKey, EffectState, FrameKey, Store},
+};
 use afl_ir::package::{self, LockMode};
+use ed25519_dalek::SigningKey;
+use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::{
     cell::Cell,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::process::ExitStatusExt,
+    path::Path,
     process::{Child, Command, Stdio},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+use tempfile::tempdir;
 
 const REMOTE: &str = "@af/git@1.tag@1";
+const ISSUE_READ: &str = "@af/github@2.fetch_issue@2";
 const PROVIDER: &str = "@std/agent@1.run@1";
 const PROVIDER_SOURCE: &str = r#"afl 1
 workflow provider_call {
@@ -154,6 +165,7 @@ struct TestHost<'a> {
     trust: VerifiedTrust,
     cancellation: AtomicBool,
     checks: Cell<u32>,
+    clock_offset_ms: Cell<i64>,
     mode: &'a str,
     connector: Option<Connector>,
 }
@@ -167,6 +179,7 @@ impl<'a> TestHost<'a> {
             trust: VerifiedTrust::verify(&document, &Fixture::new().anchor(), NOW).unwrap(),
             cancellation: AtomicBool::new(false),
             checks: Cell::new(0),
+            clock_offset_ms: Cell::new(0),
             mode,
             connector: None,
         }
@@ -186,10 +199,39 @@ impl Host for TestHost<'_> {
     }
     fn clock(&self) -> Result<ClockSample> {
         let mut clock = self.pin.origin.clone();
+        clock.utc_upper_ms += self.clock_offset_ms.get();
         match self.mode {
             "elapsed" => clock.boot_ms += 360_001,
             "late" => clock.boot_ms += 130_000,
             "rebooted" => clock.boot_id = "fixture-reboot".into(),
+            "subrun-recover" => clock.utc_upper_ms += 12_000,
+            "subrun-child-expired" => clock.utc_upper_ms += 56_000,
+            "subrun-interrupt" | "subrun-cancel-on-return" => {
+                let db = rusqlite::Connection::open_with_flags(
+                    self.dir.join("store.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let leaf_state: Option<(String, bool)> = db
+                    .query_row(
+                        "SELECT state, EXISTS(
+                            SELECT 1 FROM checkpoints
+                            WHERE run_id = effects.effect_id AND frame_key = 'fk1:$outputs'
+                        ) FROM effects WHERE frame_key = 'fk1:leaf'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .unwrap();
+                if self.mode == "subrun-cancel-on-return" {
+                    clock.utc_upper_ms += 12_000;
+                    if leaf_state.is_some_and(|(_, outputs)| outputs) {
+                        self.cancellation.store(true, Ordering::Release);
+                    }
+                } else if leaf_state.is_some_and(|(state, _)| state == "reserved") {
+                    return Err(ReduceError::PinMismatch);
+                }
+            }
             _ => {}
         }
         Ok(ClockSample {
@@ -201,11 +243,34 @@ impl Host for TestHost<'_> {
         let mut revoked = BTreeSet::new();
         if self.mode == "revoked" {
             revoked.insert(MAINTAINER.into());
+        } else if self.mode == "subrun-capacity-after-revocation" {
+            revoked.insert(REQUESTER.into());
         }
         Ok(revoked)
     }
     fn cancellation(&self) -> &AtomicBool {
         &self.cancellation
+    }
+
+    fn subrun(&self, pin: &str) -> Result<PinnedSubrun> {
+        if self.mode == "subrun-dispatch-cancel-timed" {
+            self.clock_offset_ms
+                .set(if pin == digest('a') { 1_000 } else { 3_000 });
+        }
+        let directory = if pin == digest('a') && self.mode.starts_with("subrun-") {
+            "child"
+        } else if pin == digest('b') && self.mode != "subrun-orphan" {
+            "leaf"
+        } else if pin == digest('c') {
+            "capacity"
+        } else {
+            return Err(ReduceError::PinMismatch);
+        };
+        Ok(PinnedSubrun {
+            program: pinned(&self.dir.join(directory), None),
+            policy: json!({}),
+            env: json!({}),
+        })
     }
 
     fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
@@ -244,8 +309,823 @@ impl Host for TestHost<'_> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_resume_reaps_orphan_when_parent_expires() {
+    subrun_lifecycle("subrun-orphan", "elapsed", None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_resume_excludes_nested_suspension_from_active_time() {
+    subrun_lifecycle("subrun-interrupt", "subrun-recover", Some("succeeded"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_resume_charges_unsuspended_time_against_active_allowance() {
+    subrun_lifecycle("subrun-orphan", "subrun-recover", Some("cancelled"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_cancelled_after_last_frame_settles_descendants_as_cancelled() {
+    subrun_lifecycle("subrun-interrupt", "subrun-cancel-on-return", None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_cancellation_preserves_uncertain_dispatch_for_replay() {
+    uncertain_subrun_lifecycle(None, false);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_cleanup_preserves_uncertain_grandchild_across_reopens() {
+    for mode in [
+        "subrun-still-cancelled",
+        "elapsed",
+        "subrun-child-expired",
+        "subrun-revoked",
+    ] {
+        uncertain_subrun_lifecycle(Some(mode), false);
+        uncertain_subrun_lifecycle(Some(mode), true);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn uncertain_subrun_lifecycle(cleanup: Option<&str>, without_attempt: bool) {
+    use afl_engine::{
+        reducer::{
+            execution::{builtin_subrun, reconcile_revoked_subruns_with_owner},
+            subruns::coordinator,
+        },
+        storage,
+        subrun::{
+            DEPTH_TIER_COUNT, DepthTierUsage, Error as SubrunError, RunLifecycle, SUBRUN_OP_ID,
+            derive_child_run_id, local::recovered_suspension,
+        },
+    };
+
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let child_dir = path.join("child");
+    let leaf_dir = path.join("leaf");
+    fs::create_dir(&child_dir).unwrap();
+    fs::create_dir(&leaf_dir).unwrap();
+    pinned(
+        &leaf_dir,
+        Some(&format!(
+            r#"afl 1
+import "@af/github@2" as gh
+workflow subrun_leaf {{
+  limits {{ max_active_wall: 10s, max_wall: 20s }}
+  step issue = call gh.fetch_issue@2(repo: "{REPO}", issue_number: 17, timeout: 1s)
+  outputs {{ title: issue.title }}
+}}
+"#
+        )),
+    );
+    let child_pin = digest('a');
+    let leaf_pin = digest('b');
+    pinned(
+        &child_dir,
+        Some(&format!(
+            r#"afl 1
+import "@std/control@1" as control
+workflow subrun_child {{
+  limits {{ max_active_wall: 10s, max_wall: 55s, max_subrun_depth: 1 }}
+  step leaf = call control.spawn_subrun@1(
+    target: "subrun_leaf", pin_digest: "{leaf_pin}", authority_ops: ["{ISSUE_READ}"],
+    child_max_active_wall: 10s, child_max_wall: 20s,
+    child_admission_wait: 1s, parent_slot_reacquire_wait: 1s
+  )
+  outputs {{ status: leaf.status }}
+}}
+"#
+        )),
+    );
+    let capacity_pin = digest('c');
+    let capacity_step = format!(
+        r#"step capacity = call control.spawn_subrun@1(
+    target: "reference", pin_digest: "{capacity_pin}", child_max_active_wall: 1s,
+    child_max_wall: 2s, child_admission_wait: 1s, parent_slot_reacquire_wait: 1s
+  )"#
+    );
+    let followup = if cleanup.is_some() {
+        let capacity_dir = path.join("capacity");
+        fs::create_dir(&capacity_dir).unwrap();
+        pinned(
+            &capacity_dir,
+            Some(
+                "afl 1\nworkflow reference {\n  limits { max_active_wall: 1s, max_wall: 2s }\n  outputs { value: 42 }\n}\n",
+            ),
+        );
+        capacity_step.as_str()
+    } else {
+        ""
+    };
+    let program = pinned(
+        path,
+        Some(&format!(
+            r#"afl 1
+import "@std/control@1" as control
+workflow subrun_parent {{
+  limits {{ max_active_wall: 30s, max_wall: 2m, max_subrun_depth: 2 }}
+  step child = call control.spawn_subrun@1(
+    target: "subrun_child", pin_digest: "{child_pin}", authority_ops: ["{SUBRUN_OP_ID}", "{ISSUE_READ}"],
+    child_max_active_wall: 10s, child_max_wall: 55s, child_max_subrun_depth: 1,
+    child_admission_wait: 1s, parent_slot_reacquire_wait: 1s
+  )
+  {followup}
+  outputs {{ status: child.status }}
+}}
+"#
+        )),
+    );
+    let fixture = Fixture::new();
+    fs::write(path.join("trust.toml"), fixture.trust_document()).unwrap();
+    let mut execution = pin(ISSUE_READ, 0);
+    execution.operations.get_mut(ISSUE_READ).unwrap().ceiling = Allowance {
+        cost_microusd: 0,
+        tokens: 0,
+    };
+    execution
+        .operations
+        .insert(SUBRUN_OP_ID.into(), builtin_subrun(SUBRUN_OP_ID).unwrap());
+    let dispatch_mode = if cleanup.is_some() {
+        "subrun-dispatch-cancel-timed"
+    } else {
+        "subrun-dispatch-cancel"
+    };
+    let host = TestHost::new(path, &execution, dispatch_mode);
+    let mut context = run(host.trust(), false);
+    context.workflow = "subrun_parent".into();
+    let empty = json!({});
+    let context = program
+        .execution_context(context, &empty, &empty, &execution)
+        .unwrap();
+    let db = path.join("store.sqlite");
+    let mut store = Store::create(&db).unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &context,
+        &Admission {
+            trust: host.trust(),
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let execute = |store: &mut Store, host: &TestHost<'_>| {
+        program.execute(store, &context.run_id, &empty, &empty, &execution, host)
+    };
+    let owner = cleanup.map(|_| coordinator().unwrap());
+    let execute_owned = |store: &mut Store, host: &TestHost<'_>| {
+        program.execute_with_owner(
+            store,
+            &context.run_id,
+            &empty,
+            &empty,
+            &execution,
+            host,
+            owner.as_ref(),
+        )
+    };
+    let result = execute_owned(&mut store, &host);
+    assert!(
+        matches!(&result, Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:issue"),
+        "{result:?}"
+    );
+    let handoff = |parent, frame| EffectKey {
+        authority_instance_id: "afl/local-subrun@1".into(),
+        effect_id: derive_child_run_id(parent, &FrameKey::new(frame).unwrap()).unwrap(),
+    };
+    let child = handoff(&context.run_id, "fk1:child");
+    let leaf = handoff(&child.effect_id, "fk1:leaf");
+    let effect_key = EffectKey {
+        authority_instance_id: execution.operations[ISSUE_READ]
+            .authority_instance_id
+            .clone(),
+        effect_id: fs::read_to_string(path.join("issue-dispatch")).unwrap(),
+    };
+    let child_entry = store.effect(&child).unwrap().unwrap();
+    let leaf_entry = store.effect(&leaf).unwrap().unwrap();
+    let issue_entry = store.effect(&effect_key).unwrap().unwrap();
+    let observed_issue = EffectState::Completed(
+        serde_json::to_vec(&json!({
+            "author": REQUESTER,
+            "editors": [],
+            "title": "Observed issue",
+            "requirements_ref": format!("artifact:{}@text/markdown:1", digest('a')),
+        }))
+        .unwrap(),
+    );
+    let dispatched_request = issue_entry.0.clone();
+    assert_eq!(child_entry.0.run_id, context.run_id);
+    assert_eq!(leaf_entry.0.run_id, child.effect_id);
+    assert_eq!(issue_entry.0.run_id, leaf.effect_id);
+    assert_eq!(child_entry.1, EffectState::Reserved);
+    assert_eq!(leaf_entry.1, EffectState::Reserved);
+    assert_eq!(issue_entry.1, EffectState::Ambiguous);
+    let assert_attempts = |expected| {
+        let reader =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let (total, original): (i64, i64) = reader
+            .query_row(
+                "SELECT count(*), count(CASE WHEN authority_id = ?1 AND effect_id = ?2
+                     AND run_id = ?3 AND cost_microusd = 0 AND tokens = 0 AND launched = 1
+                     THEN 1 END) FROM operation_attempts",
+                (
+                    &effect_key.authority_instance_id,
+                    &effect_key.effect_id,
+                    &leaf.effect_id,
+                ),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((total, original), (expected, expected));
+        let reads: i64 = reader
+            .query_row(
+                "SELECT count(*) FROM effects WHERE op_id = ?1",
+                [ISSUE_READ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reads, 1);
+    };
+    assert_attempts(1);
+    if without_attempt {
+        // Remove only the local launch bookkeeping. The original zero-charge
+        // read, its ambiguous state and the occupied owner all survive.
+        let removed = rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "DELETE FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2
+                 AND run_id = ?3 AND cost_microusd = 0 AND tokens = 0 AND launched = 1",
+                (
+                    &effect_key.authority_instance_id,
+                    &effect_key.effect_id,
+                    &leaf.effect_id,
+                ),
+            )
+            .unwrap();
+        assert_eq!(removed, 1);
+    }
+    let expected_attempts = i64::from(!without_attempt);
+    let assert_pending = |store: &Store| {
+        assert_eq!(store.effect(&child).unwrap().unwrap(), child_entry);
+        assert_eq!(store.effect(&leaf).unwrap().unwrap(), leaf_entry);
+        assert_eq!(store.effect(&effect_key).unwrap().unwrap(), issue_entry);
+        assert_attempts(expected_attempts);
+        assert_eq!(
+            fs::read_to_string(path.join("issue-dispatch")).unwrap(),
+            effect_key.effect_id
+        );
+    };
+    let assert_remaining = |store: &Store, at| {
+        assert_eq!(
+            recovered_suspension(store, &child_entry.0, 10_000, at),
+            (8_000, Some(leaf.effect_id.clone())),
+            "{cleanup:?}: active allowance at {at}"
+        );
+    };
+    if let Some(owner) = &owner {
+        assert_remaining(&store, NOW + 3_000);
+        assert_eq!(
+            owner.borrow().local_suspension(&child.effect_id),
+            Some((8_000, leaf.effect_id.as_str()))
+        );
+    }
+    let root_header = store.run(&context.run_id).unwrap().unwrap();
+    let headers = [&child, &leaf].map(|key| store.run(&key.effect_id).unwrap().unwrap());
+    drop(store);
+
+    if let (Some(mode), Some(owner)) = (cleanup, owner.as_ref()) {
+        let probe_dir = path.join("probe");
+        fs::create_dir(&probe_dir).unwrap();
+        let probe = pinned(
+            &probe_dir,
+            Some(&format!(
+                r#"afl 1
+import "@std/control@1" as control
+workflow subrun_parent {{
+  limits {{ max_active_wall: 5s, max_wall: 10s, max_subrun_depth: 1 }}
+  {capacity_step}
+  outputs {{ status: capacity.status }}
+}}
+"#
+            )),
+        );
+        let mut probe_execution = execution.clone();
+        probe_execution.origin.utc_upper_ms += 400_000;
+        let probe_host = TestHost::new(path, &probe_execution, "subrun-capacity-after-revocation");
+        let mut probe_context = run(probe_host.trust(), true);
+        probe_context.workflow.clone_from(&context.workflow);
+        probe_context.run_id = "run_capacity_probe".into();
+        let probe_context = probe
+            .execution_context(probe_context, &empty, &empty, &probe_execution)
+            .unwrap();
+        start(
+            &mut Store::open(&db).unwrap(),
+            &fixture,
+            &probe_context,
+            &Admission {
+                trust: probe_host.trust(),
+                revoked: &probe_host.revoked().unwrap(),
+                now_ms: NOW,
+            },
+        );
+        let probe_id = &probe_context.run_id;
+        let probe_child = handoff(probe_id, "fk1:capacity");
+        let run_probe = |store: &mut Store| {
+            probe.execute_with_owner(
+                store,
+                probe_id,
+                &empty,
+                &empty,
+                &probe_execution,
+                &probe_host,
+                Some(owner),
+            )
+        };
+        let capacity_usage = || {
+            let owner = owner.borrow();
+            (
+                std::array::from_fn::<_, DEPTH_TIER_COUNT, _>(|depth| {
+                    *owner.tier_usage(depth as u8).unwrap()
+                }),
+                owner.worker("local").unwrap().clone(),
+            )
+        };
+        let occupied = capacity_usage();
+        assert_eq!(occupied.0[0].reserved_return_slots, 1);
+        assert_eq!(occupied.0[1].reserved_return_slots, 1);
+        assert_eq!(occupied.0[2].active_slots, 1);
+        assert_eq!(occupied.1.used_slots, 1);
+        let assert_probe_refused = |store: &mut Store| {
+            let result = run_probe(store);
+            assert!(
+                matches!(
+                    result,
+                    Err(ReduceError::Subrun(SubrunError::DepthTierSaturated {
+                        depth: 0,
+                        ..
+                    }))
+                ),
+                "{mode}: {result:?}"
+            );
+            assert_eq!(capacity_usage(), occupied);
+            assert_eq!(owner.borrow().run_state(probe_id), None);
+            assert_eq!(store.effect(&probe_child).unwrap(), None);
+        };
+        let cleanup = |store: &mut Store, clock_offset_ms| {
+            let successor = TestHost::new(path, &execution, mode);
+            successor.clock_offset_ms.set(clock_offset_ms);
+            if mode == "subrun-revoked" {
+                reconcile_revoked_subruns_with_owner(
+                    store,
+                    &context,
+                    successor.trust(),
+                    &BTreeSet::from([context.on_behalf_of.clone()]),
+                    &execution,
+                    successor.clock().unwrap().evidence,
+                    Some(owner),
+                )
+                .map(|()| None)
+            } else {
+                successor
+                    .cancellation
+                    .store(mode == "subrun-still-cancelled", Ordering::Release);
+                execute_owned(store, &successor).map(Some)
+            }
+        };
+        for offset in [4_000, 4_001] {
+            let mut reopened = Store::open(&db).unwrap();
+            assert_probe_refused(&mut reopened);
+            let result = cleanup(&mut reopened, offset);
+            assert!(
+                matches!(&result, Err(ReduceError::Subrun(SubrunError::UnresolvedLaunch {
+                    run_id, effect,
+                })) if run_id == &leaf.effect_id && effect == &effect_key),
+                "{mode}: {result:?}"
+            );
+            assert_pending(&reopened);
+            assert_remaining(&reopened, NOW + offset);
+            assert_probe_refused(&mut reopened);
+        }
+        let mut reopened = Store::open(&db).unwrap();
+        let child_admission: Value = serde_json::from_slice(&headers[0].bytes).unwrap();
+        let leaf_admission: Value = serde_json::from_slice(&headers[1].bytes).unwrap();
+        let child_handoff: Value =
+            serde_json::from_slice(&child_entry.0.consumer.args_jcs).unwrap();
+        let leaf_handoff: Value = serde_json::from_slice(&leaf_entry.0.consumer.args_jcs).unwrap();
+        assert_eq!(child_handoff["recorded_at_ms"], NOW + 1_000);
+        assert_eq!(
+            child_handoff["record"]["propagated_active_deadline_ms"],
+            NOW + 11_000
+        );
+        assert_eq!(child_admission["started_at_ms"], NOW + 1_000);
+        assert_eq!(leaf_handoff["recorded_at_ms"], NOW + 3_000);
+        assert_eq!(leaf_admission["started_at_ms"], NOW + 3_000);
+        // The observation settles the exact request without reserving or dispatching it.
+        reopened
+            .record_reconciliation(&issue_entry.0, &observed_issue)
+            .unwrap();
+        assert_remaining(&reopened, NOW + 4_001);
+        assert_probe_refused(&mut reopened);
+        drop(reopened);
+
+        let expected_reason = match mode {
+            "subrun-child-expired" => "child deadline",
+            "subrun-revoked" => "parent requester revoked",
+            _ => "parent deadline or cancellation",
+        };
+        let capacity = handoff(&context.run_id, "fk1:capacity");
+        let assert_free = || {
+            let (tiers, worker) = capacity_usage();
+            assert_eq!(tiers, [DepthTierUsage::default(); DEPTH_TIER_COUNT]);
+            assert_eq!((worker.used_slots, worker.used_bytes), (0, 0));
+        };
+        let admit_probe = |store: &mut Store| {
+            assert_free();
+            let result = run_probe(store);
+            assert!(
+                matches!(
+                    &result,
+                    Ok(RunOutcome::Succeeded(outputs)) if outputs == &json!({"status": "succeeded"})
+                ),
+                "{mode}: {result:?}"
+            );
+            assert!(store.run(&probe_child.effect_id).unwrap().is_some());
+            let usage = capacity_usage();
+            assert_eq!((usage.0[0].active_slots, usage.1.used_slots), (1, 1));
+            assert_attempts(expected_attempts);
+            usage
+        };
+        let mut first_completions = None;
+        let mut child_expiry_usage = None;
+        let mut probe_usage = None;
+        for offset in [5_000, 5_001] {
+            let mut reopened = Store::open(&db).unwrap();
+            let result = cleanup(&mut reopened, offset);
+            match mode {
+                "subrun-child-expired" => {
+                    assert!(
+                        matches!(
+                            &result,
+                            Ok(Some(RunOutcome::Succeeded(outputs))) if outputs == &json!({"status": "cancelled"})
+                        ),
+                        "{mode}: {result:?}"
+                    );
+                    // This sibling must acquire the same tier and sole local worker
+                    // in the very execution that cleans up the expired child.
+                    let (_, EffectState::Completed(bytes)) =
+                        reopened.effect(&capacity).unwrap().unwrap()
+                    else {
+                        panic!("eligible sibling did not run after child cleanup");
+                    };
+                    let completion: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(completion["outcome"]["child_run_id"], capacity.effect_id);
+                    assert_eq!(completion["outcome"]["status"], "succeeded");
+                    assert_eq!(completion["settled_at_ms"], NOW + 61_000);
+                    assert!(reopened.run(&capacity.effect_id).unwrap().is_some());
+                }
+                "subrun-revoked" => assert!(matches!(result, Ok(None)), "{result:?}"),
+                _ => assert!(
+                    matches!(result, Err(ReduceError::Deadline)),
+                    "{mode}: {result:?}"
+                ),
+            }
+            let completions = [(&child_entry.0, &headers[0]), (&leaf_entry.0, &headers[1])].map(
+                |(request, header)| {
+                    let (saved, state) = reopened.effect(&request.key).unwrap().unwrap();
+                    assert_eq!(&saved, request);
+                    let EffectState::Completed(bytes) = state else {
+                        panic!("cleanup left a pending handoff");
+                    };
+                    let completion: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(completion["outcome"]["child_run_id"], request.key.effect_id);
+                    assert_eq!(completion["outcome"]["status"], "cancelled");
+                    assert_eq!(completion["outcome"]["output_summary"], expected_reason);
+                    assert_eq!(
+                        &reopened.run(&request.key.effect_id).unwrap().unwrap(),
+                        header
+                    );
+                    completion
+                },
+            );
+            let settled_at_ms = match mode {
+                "subrun-child-expired" => NOW + 61_000,
+                // The 360,001 ms monotonic jump includes the pinned slew bound.
+                "elapsed" => NOW + 396_182,
+                _ => NOW + 5_000,
+            };
+            for completion in &completions {
+                assert_eq!(completion["settled_at_ms"], settled_at_ms);
+            }
+            let wake = |parent, child| {
+                reopened
+                    .checkpoint(
+                        parent,
+                        &FrameKey::new(format!("fk1:~wake/{child}")).unwrap(),
+                    )
+                    .unwrap()
+                    .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
+            };
+            // Rebuild the production clock from the original admission and
+            // handoff after both cleanup passes. Of the 10s grant, 2s elapsed
+            // before suspension and the entire interval through cleanup is suspended.
+            assert_remaining(&reopened, settled_at_ms);
+            assert_eq!(wake(&child.effect_id, &leaf.effect_id), None);
+            let root_wake = wake(&context.run_id, &child.effect_id);
+            if mode == "subrun-child-expired" {
+                assert_eq!(root_wake.unwrap()["at_ms"], settled_at_ms);
+            } else {
+                assert_eq!(root_wake, None);
+                assert_eq!(reopened.effect(&capacity).unwrap(), None);
+            }
+            if let Some(first) = &first_completions {
+                assert_eq!(first, &completions);
+            } else {
+                first_completions = Some(completions);
+            }
+            assert_eq!(
+                reopened.effect(&effect_key).unwrap().unwrap(),
+                (dispatched_request.clone(), observed_issue.clone())
+            );
+            assert_attempts(expected_attempts);
+            assert_eq!(reopened.run(&context.run_id).unwrap().unwrap(), root_header);
+            for run_id in [&context.run_id, &child.effect_id, &leaf.effect_id] {
+                assert_eq!(reopened.unresolved_effect(run_id).unwrap(), None);
+            }
+            assert_eq!(
+                fs::read_to_string(path.join("issue-dispatch")).unwrap(),
+                effect_key.effect_id
+            );
+            if mode == "subrun-child-expired" {
+                // This root is still authorized. It reacquires its slot and runs
+                // the sibling before the embedding owner completes the root.
+                let usage = capacity_usage();
+                assert_eq!((usage.0[0].active_slots, usage.1.used_slots), (1, 1));
+                assert_eq!(
+                    usage.0[1..],
+                    [DepthTierUsage::default(); DEPTH_TIER_COUNT - 1]
+                );
+                if let Some(first_usage) = &child_expiry_usage {
+                    assert_eq!(&usage, first_usage, "{mode}: repeated release");
+                } else {
+                    child_expiry_usage = Some(usage);
+                }
+                let owner = owner.borrow();
+                assert_eq!(owner.run_state(&context.run_id), Some(RunLifecycle::Active));
+                assert_eq!(
+                    owner.run_state(&capacity.effect_id),
+                    Some(RunLifecycle::Succeeded)
+                );
+            } else if let Some(probe_usage) = &probe_usage {
+                assert_eq!(&capacity_usage(), probe_usage, "{mode}: repeated release");
+            } else {
+                // Keep the probe's root slot occupied across the replay to catch
+                // a second release even if capacity counters saturate at zero.
+                probe_usage = Some(admit_probe(&mut reopened));
+            }
+            let owner = owner.borrow();
+            for run_id in [&child.effect_id, &leaf.effect_id] {
+                assert_eq!(owner.run_state(run_id), Some(RunLifecycle::Cancelled));
+                let record = owner.subrun(run_id).unwrap();
+                assert_eq!(
+                    record.outcome.as_ref().unwrap().output_summary,
+                    expected_reason
+                );
+            }
+            if mode != "subrun-child-expired" {
+                assert_eq!(
+                    owner.run_state(&context.run_id),
+                    Some(RunLifecycle::Cancelled)
+                );
+            }
+        }
+        if mode == "subrun-child-expired" {
+            owner
+                .borrow_mut()
+                .complete_run(&context.run_id, true)
+                .unwrap();
+            admit_probe(&mut Store::open(&db).unwrap());
+        }
+        owner.borrow_mut().complete_run(probe_id, true).unwrap();
+        assert_free();
+        eprintln!(
+            "{mode}, attemptless={without_attempt}: same owner refused the probe during occupancy and admitted it after cleanup; replay stable, original dispatches=1, original attempts={expected_attempts}, child active allowance=8000 ms"
+        );
+        return;
+    }
+
+    let mut store = Store::open(&db).unwrap();
+    let host = TestHost::new(path, &execution, "subrun-reconcile-unknown");
+    assert!(matches!(
+        execute(&mut store, &host),
+        Err(ReduceError::UnknownOutcome(frame)) if frame == "fk1:issue"
+    ));
+    assert_pending(&store);
+    let host = TestHost::new(path, &execution, "subrun-reconcile-store-error");
+    assert!(matches!(
+        execute(&mut store, &host),
+        Err(ReduceError::Store(storage::Error::Invalid(
+            "fixture reconciliation"
+        )))
+    ));
+    assert_pending(&store);
+
+    let host = TestHost::new(path, &execution, "subrun-reconcile-complete");
+    for _ in 0..2 {
+        let RunOutcome::Succeeded(outputs) = execute(&mut store, &host).unwrap() else {
+            panic!("parent did not return after reconciliation");
+        };
+        assert_eq!(outputs, json!({"status": "succeeded"}));
+    }
+    assert!(matches!(
+        store.effect(&effect_key).unwrap().unwrap().1,
+        EffectState::Completed(_)
+    ));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn subrun_lifecycle(interruption: &str, recovery: &str, child_status: Option<&str>) {
+    use afl_engine::{
+        reducer::execution::builtin_subrun,
+        subrun::{SUBRUN_OP_ID, derive_child_run_id},
+    };
+
+    let dir = tempdir().unwrap();
+    let child_dir = dir.path().join("child");
+    fs::create_dir(&child_dir).unwrap();
+    let child_pin = digest('a');
+    let leaf_pin = digest('b');
+    let leaf_dir = dir.path().join("leaf");
+    fs::create_dir(&leaf_dir).unwrap();
+    pinned(
+        &leaf_dir,
+        Some(
+            r#"afl 1
+workflow reference {
+  limits { max_active_wall: 1s, max_wall: 20s }
+  outputs { value: 42 }
+}
+"#,
+        ),
+    );
+    pinned(
+        &child_dir,
+        Some(&format!(
+            r#"afl 1
+import "@std/control@1" as control
+workflow subrun_child {{
+  limits {{ max_active_wall: 10s, max_wall: 55s, max_subrun_depth: 1 }}
+  step leaf = call control.spawn_subrun@1(
+    target: "reference", pin_digest: "{leaf_pin}", child_max_active_wall: 1s,
+    child_max_wall: 20s, child_admission_wait: 15s, parent_slot_reacquire_wait: 1s
+  )
+  outputs {{ status: leaf.status }}
+}}
+"#
+        )),
+    );
+    let program = pinned(
+        dir.path(),
+        Some(&format!(
+            r#"afl 1
+import "@std/control@1" as control
+workflow subrun_parent {{
+  limits {{ max_active_wall: 30s, max_wall: 2m, max_subrun_depth: 2 }}
+  step child = call control.spawn_subrun@1(
+    target: "subrun_child", pin_digest: "{child_pin}", authority_ops: ["{SUBRUN_OP_ID}"],
+    child_max_active_wall: 10s, child_max_wall: 55s, child_max_subrun_depth: 1,
+    child_admission_wait: 1s, parent_slot_reacquire_wait: 1s
+  )
+  outputs {{ status: child.status }}
+}}
+"#
+        )),
+    );
+    let fixture = Fixture::new();
+    fs::write(dir.path().join("trust.toml"), fixture.trust_document()).unwrap();
+    let mut execution = pin(SUBRUN_OP_ID, 0);
+    execution
+        .operations
+        .insert(SUBRUN_OP_ID.into(), builtin_subrun(SUBRUN_OP_ID).unwrap());
+    let host = TestHost::new(dir.path(), &execution, interruption);
+    let mut context = run(host.trust(), false);
+    context.workflow = "subrun_parent".into();
+    let inputs = json!({});
+    let policy = json!({});
+    let context = program
+        .execution_context(context, &inputs, &policy, &execution)
+        .unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &context,
+        &Admission {
+            trust: host.trust(),
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let execute = |store: &mut Store, host: &TestHost<'_>| {
+        program.execute(store, &context.run_id, &inputs, &policy, &execution, host)
+    };
+    // Interrupt before the leaf can run and resume with a fresh coordinator.
+    assert!(matches!(
+        execute(&mut store, &host),
+        Err(ReduceError::PinMismatch)
+    ));
+    let child = derive_child_run_id(&context.run_id, &FrameKey::new("fk1:child").unwrap()).unwrap();
+    let key = EffectKey {
+        authority_instance_id: "afl/local-subrun@1".into(),
+        effect_id: child,
+    };
+    let header = store.run(&key.effect_id).unwrap().unwrap();
+    assert_eq!(
+        store.effect(&key).unwrap().unwrap().1,
+        EffectState::Reserved
+    );
+    drop(store);
+
+    let mut store = Store::open(path).unwrap();
+    let successor = TestHost::new(dir.path(), &execution, recovery);
+    let result = execute(&mut store, &successor);
+    let leaf = derive_child_run_id(&key.effect_id, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
+    let leaf_key = EffectKey {
+        effect_id: leaf,
+        ..key.clone()
+    };
+    if let Some(status) = child_status {
+        let RunOutcome::Succeeded(outputs) = result.unwrap() else {
+            panic!("parent did not return");
+        };
+        assert_eq!(outputs, json!({"status": status}));
+        if status == "succeeded" {
+            let (_, EffectState::Completed(bytes)) = store.effect(&leaf_key).unwrap().unwrap()
+            else {
+                panic!("grandchild did not settle");
+            };
+            let completion: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(completion["outcome"]["status"], "succeeded");
+        } else {
+            assert!(store.effect(&leaf_key).unwrap().is_none());
+        }
+    } else {
+        assert!(matches!(result, Err(ReduceError::Deadline)));
+        if recovery == "subrun-cancel-on-return" {
+            let (_, EffectState::Completed(bytes)) = store.effect(&leaf_key).unwrap().unwrap()
+            else {
+                panic!("grandchild did not settle");
+            };
+            let completion: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(completion["outcome"]["status"], "cancelled");
+        }
+    }
+    let (request, state) = store.effect(&key).unwrap().unwrap();
+    let EffectState::Completed(bytes) = &state else {
+        panic!("expired parent left a pending child");
+    };
+    let completion: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(completion["outcome"]["child_run_id"], key.effect_id);
+    assert_eq!(
+        completion["outcome"]["status"],
+        child_status.unwrap_or("cancelled")
+    );
+    assert!(completion["settled_at_ms"].as_i64().unwrap() >= NOW + 12_000);
+    match (child_status, execute(&mut store, &successor)) {
+        (Some(status), Ok(RunOutcome::Succeeded(outputs))) => assert_eq!(outputs["status"], status),
+        (None, Err(ReduceError::Deadline)) => {}
+        (_, result) => panic!("unexpected replay: {result:?}"),
+    }
+    assert_eq!(store.effect(&key).unwrap().unwrap(), (request, state));
+    assert_eq!(store.run(&key.effect_id).unwrap().unwrap(), header);
+}
+
 impl Adapter for TestHost<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
+        if call.operation == ISSUE_READ {
+            assert!(matches!(
+                self.mode,
+                "subrun-dispatch-cancel" | "subrun-dispatch-cancel-timed"
+            ));
+            let mut dispatch = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.dir.join("issue-dispatch"))
+                .unwrap();
+            dispatch.write_all(effect.key.effect_id.as_bytes()).unwrap();
+            dispatch.sync_all().unwrap();
+            self.cancellation.store(true, Ordering::Release);
+            return Err(ReduceError::Invalid("fixture dispatch response lost"));
+        }
         if let Some(mode) = self.mode.strip_prefix("review-") {
             return review_response(call, mode);
         }
@@ -310,7 +1190,30 @@ impl Adapter for TestHost<'_> {
         Ok(result)
     }
 
-    fn reconcile(&self, _: &Call<'_>, effect: &EffectRequest) -> Result<Observation> {
+    fn reconcile(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Observation> {
+        if call.operation == ISSUE_READ {
+            assert_eq!(
+                fs::read_to_string(self.dir.join("issue-dispatch")).unwrap(),
+                effect.key.effect_id
+            );
+            return match self.mode {
+                "subrun-reconcile-unknown" => {
+                    self.cancellation.store(true, Ordering::Release);
+                    Ok(Observation::Unknown)
+                }
+                "subrun-reconcile-store-error" => {
+                    self.cancellation.store(true, Ordering::Release);
+                    Err(afl_engine::storage::Error::Invalid("fixture reconciliation").into())
+                }
+                "subrun-reconcile-complete" => Ok(Observation::Completed(json!({
+                    "author": REQUESTER,
+                    "editors": [],
+                    "title": "Recovered issue",
+                    "requirements_ref": format!("artifact:{}@text/markdown:1", digest('a')),
+                }))),
+                mode => panic!("unexpected issue reconciliation mode {mode}"),
+            };
+        }
         let bytes = match fs::read(self.dir.join("commit")) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -336,7 +1239,13 @@ fn execute(
 
 fn child(dir: &Path, mode: &str) -> Child {
     Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "execution::crash_worker", "--nocapture"])
+        .args([
+            "--exact",
+            concat!(module_path!(), "::crash_worker")
+                .strip_prefix("afl_engine::")
+                .unwrap(),
+            "--nocapture",
+        ])
         .env("AFL_EXEC_FIXTURE", dir)
         .env("AFL_EXEC_MODE", mode)
         .stdin(Stdio::null())
