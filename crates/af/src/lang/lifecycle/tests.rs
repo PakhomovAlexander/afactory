@@ -2056,11 +2056,12 @@ dispatch_mode = "local"
         if provider {
             assert!(fixture_reply(listener, |_| Some("7".into())).is_some());
         }
-        assert!(
-            next.0.wait().unwrap().success(),
-            "replacement did not complete"
-        );
+        let status = next.0.wait().unwrap();
         let output = output_of(&mut next.0);
+        assert!(
+            status.success(),
+            "replacement did not complete: {status}: {output}"
+        );
         assert!(
             output.contains(if provider {
                 "waiting"
@@ -2100,7 +2101,10 @@ dispatch_mode = "local"
 
     #[test]
     fn worker_cli_fences_the_actual_connector_namespace_after_crash() {
-        use afl_engine::pool::{REMOTE_DISPATCH_REQUEST_SCHEMA, REMOTE_LEASE_REQUEST_SCHEMA};
+        use afl_engine::pool::{
+            REMOTE_DISPATCH_REQUEST_SCHEMA, REMOTE_LEASE_RELEASE_SCHEMA,
+            REMOTE_LEASE_REQUEST_SCHEMA,
+        };
         if !can_confine() {
             assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
             eprintln!("installed connector namespace test requires nested confinement");
@@ -2299,6 +2303,52 @@ dispatch_mode = "local"
                 assert!(!marker.exists());
             }
         }
+
+        let (status, grant) = worker_http(&second_socket, "POST", "/v1/worker/lease", Some(&lease));
+        assert_eq!(status, 200, "{grant}");
+        request["lease_id"] = grant["lease_id"].clone();
+        request["idempotency_key"] = json!("cancel-fence");
+        let socket = second_socket.clone();
+        let dispatch = std::thread::spawn(move || {
+            worker_http(&socket, "POST", "/v1/worker/dispatch", Some(&request))
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(init) = namespace_init()
+                && connector_named(init, "af-fixture-done").is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cancelled fixture never spawned");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Simulate lost termination evidence after observing the confined connector.
+        fs::write(&marker, []).unwrap();
+        let (status, release) = worker_http(
+            &second_socket,
+            "POST",
+            "/v1/worker/lease/release",
+            Some(&json!({"schema": REMOTE_LEASE_RELEASE_SCHEMA, "lease_id": grant["lease_id"]})),
+        );
+        assert_eq!(status, 202, "{release}");
+        let (status, result) = dispatch.join().unwrap();
+        assert_eq!(status, 500, "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("exit is unconfirmed")
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"");
+        let (status, refusal) =
+            worker_http(&first_socket, "POST", "/v1/worker/lease", Some(&lease));
+        assert_eq!(status, 409, "{refusal}");
+        assert!(
+            refusal["error"]
+                .as_str()
+                .unwrap()
+                .contains("exit is unconfirmed")
+        );
     }
 
     #[test]

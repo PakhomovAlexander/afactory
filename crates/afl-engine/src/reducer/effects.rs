@@ -583,7 +583,11 @@ impl Reducer {
                 let (prepared, _) = approval::inspect(store, key)?;
                 prepared.remaining_ms(admission.now_ms)?;
             }
-            Ok(store.claim_with_placement(&effect.key, has_grant.then_some(admission.now_ms), persisted_remote_bytes.as_deref())?)
+            Ok(store.claim_with_placement(
+                &effect.key,
+                has_grant.then_some(admission.now_ms),
+                persisted_remote_bytes.as_deref(),
+            )?)
         });
         let launch = match launch {
             Err(Error::Store(crate::storage::Error::GrantExpired)) => {

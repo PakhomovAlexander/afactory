@@ -189,8 +189,10 @@ Before a placed connector or provider can launch, the local client or remote wor
 namespace init from the trusted launcher before negotiating hello. A subsequent placement can
 clear the marker while holding `launch.lock` after verifying that the recorded namespace has
 terminated. The running supervisor can also clear a marker when it knows process creation
-never succeeded. After a crash or a possible launch, missing or unverifiable namespace evidence
-keeps the volume fenced. Keep the invocation journal for reconciliation.
+never succeeded. On Linux it holds the volume lock for a reaping grace of up to 100 ms after
+supervision returns, so namespace teardown can finish before it checks the marker one last time.
+After a crash or a possible launch, missing or unverifiable namespace evidence keeps the volume
+fenced. Keep the invocation journal for reconciliation.
 
 The worker syncs an invocation record before calling the adapter and persists the signed result
 and observed usage before replying. Reconciliation uses the original pinned adapter and the

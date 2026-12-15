@@ -398,7 +398,10 @@ impl Connector {
         )
         .and_then(|reply| {
             let reply = reply.ok_or(Error::InvalidResult)?;
-            let usage = reply.usage;
+            let usage = reply.usage.as_ref().map(|usage| ObservedUsage {
+                cost_microusd: usage.cost_microusd,
+                tokens: usage.tokens,
+            });
             call_result(reply).map(|value| (value, usage))
         })
     }
@@ -457,9 +460,16 @@ impl Connector {
         wait: Option<WaitIdentity<'_>>,
         launch: impl FnOnce(&Path) -> Result<Command, Error>,
     ) -> Result<Option<Value>, Error> {
-        self.invoke_outcome(invocation, transport, inference, wait, PooledInvocation::default(), launch)?
-            .map(call_result)
-            .transpose()
+        self.invoke_outcome(
+            invocation,
+            transport,
+            inference,
+            wait,
+            PooledInvocation::default(),
+            launch,
+        )?
+        .map(call_result)
+        .transpose()
     }
 
     fn invoke_outcome(
@@ -649,7 +659,9 @@ impl Connector {
                     let message = read_frame(stdout)?;
                     check_active()?;
                     match message {
-                        message @ (AgentMessage::Result(_) | AgentMessage::Completed(_) | AgentMessage::SuspendPending) => {
+                        message @ (AgentMessage::Result(_)
+                        | AgentMessage::Completed(_)
+                        | AgentMessage::SuspendPending) => {
                             let (value, usage) = match message {
                                 AgentMessage::Result(value)
                                     if durable.is_none()
@@ -662,9 +674,19 @@ impl Connector {
                                         *identity == outcome.identity
                                     }) =>
                                 {
-                                    (Some(outcome.result), outcome.usage)
+                                    (
+                                        Some(outcome.result),
+                                        outcome.usage.map(|usage| protocol::WatchUsage {
+                                            cost_microusd: usage.cost_microusd,
+                                            tokens: usage.tokens,
+                                        }),
+                                    )
                                 }
-                                AgentMessage::SuspendPending if wait.is_some() && durable.is_none() && !has_inference => (None, None),
+                                AgentMessage::SuspendPending
+                                    if wait.is_some() && durable.is_none() && !has_inference =>
+                                {
+                                    (None, None)
+                                }
                                 _ => return Err(Error::InvalidResult),
                             };
                             if let Some(value) = &value {
@@ -685,7 +707,9 @@ impl Connector {
                         AgentMessage::Error(message) => {
                             return Err(Error::Remote(sanitize(&message)));
                         }
-                        AgentMessage::WatchResult(reply) if !has_inference && wait.is_none() && durable.is_none() => {
+                        AgentMessage::WatchResult(reply)
+                            if !has_inference && wait.is_none() && durable.is_none() =>
+                        {
                             drop(send);
                             if let WatchOutcome::Completed { value } = &reply.outcome {
                                 operation.validate_result(value)?;

@@ -89,6 +89,36 @@ fn installed_watch_terminal_reply_validates_value_and_preserves_usage() {
 }
 
 #[test]
+fn durable_connector_completion_preserves_cost_and_tokens_in_the_terminal_reply() {
+    let agent = connector("/usr/bin/python3".into(), EffectClass::ReadOnly);
+    let cancellation = AtomicBool::new(false);
+    let identity = InvocationIdentity {
+        idempotency_key: "recorded-key".into(),
+        request_digest: format!("sha256:{}", "9".repeat(64)),
+    };
+    let reply = agent
+        .invoke_outcome(
+            invocation(&cancellation),
+            Transport::Pipes,
+            None,
+            None,
+            PooledInvocation {
+                durable: Some((&identity, InvocationMode::Reconcile)),
+                fence: None,
+            },
+            fixture("durable_completed"),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reply.outcome,
+        WatchOutcome::Completed { value } if value == "original value"
+    ));
+    let usage = reply.usage.unwrap();
+    assert_eq!((usage.cost_microusd, usage.tokens), (17, 12));
+}
+
+#[test]
 fn frame_limit_and_read_only_mount_discriminants_fail_closed() {
     let oversized = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
     assert_eq!(
@@ -157,23 +187,14 @@ fn admission_rejects_undeclared_effects_inputs_and_permits_before_launch() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cancellation_after_spawn_without_namespace_evidence_keeps_the_fence() {
+fn worker_fence_refuses_a_bare_launcher_before_spawn() {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("launch.active");
     fs::write(&marker, []).unwrap();
     let fence = WorkerFence::new(marker);
-    let executable = dir.path().join("launcher");
-    let ready = dir.path().join("launched");
-    fs::write(
-        &executable,
-        "#!/bin/sh\n/usr/bin/touch \"$3\"\nexec /bin/sleep 60\n",
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-    let agent = connector(executable, EffectClass::ReadOnly);
+    let agent = connector("/bin/true".into(), EffectClass::ReadOnly);
     let cancellation = AtomicBool::new(true);
     let invoke = || {
         agent.invoke_outcome(
@@ -185,31 +206,17 @@ fn cancellation_after_spawn_without_namespace_evidence_keeps_the_fence() {
                 durable: None,
                 fence: Some(&fence),
             },
-            |program| {
-                let mut command = Command::new(program);
-                command.arg(&ready);
-                Ok(command)
-            },
+            |program| Ok(Command::new(program)),
         )
     };
     assert!(matches!(invoke(), Err(Error::Cancelled)));
-    assert!(!ready.exists());
+    assert!(!fence.spawned.load(Ordering::Acquire));
     assert!(fence.can_clear());
 
     cancellation.store(false, Ordering::Release);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !ready.exists() {
-                assert!(Instant::now() < deadline, "fixture did not launch");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            cancellation.store(true, Ordering::Release);
-        });
-        assert!(matches!(invoke(), Err(Error::Cancelled)));
-    });
-    assert!(!fence.can_clear());
-    assert!(!worker_namespace_terminated(&fence.marker));
+    assert!(matches!(invoke(), Err(Error::ConfinementUnavailable)));
+    assert!(!fence.spawned.load(Ordering::Acquire));
+    assert!(fence.can_clear());
 }
 
 #[test]

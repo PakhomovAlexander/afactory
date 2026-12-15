@@ -113,7 +113,7 @@ int main(int argc, char **argv) {
         }
         title = "original completion";
         usage = "{\"tokens\":12,\"cost_microusd\":17}";
-    } else if (strstr(identity, "\"crash-fence\"")) {
+    } else if (strstr(identity, "\"crash-fence\"") || strstr(identity, "\"cancel-fence\"")) {
         CHECK(strstr(frame, "afl/connector-dispatch@1"));
         int hold[2];
         CHECK(pipe(hold) == 0);

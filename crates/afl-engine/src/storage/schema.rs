@@ -1266,7 +1266,9 @@ mod compatibility {
             let path = fixture.path().join("store.sqlite");
             drop(Store::create(&path).unwrap());
             let connection = Connection::open(&path).unwrap();
-            connection.pragma_update(None, "user_version", previous).unwrap();
+            connection
+                .pragma_update(None, "user_version", previous)
+                .unwrap();
             drop(connection);
             let before = std::fs::read(&path).unwrap();
             assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));

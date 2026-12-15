@@ -751,13 +751,9 @@ impl Store {
         self.claim_timed(key, grant_time, None, None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn claim_launch(&mut self, key: &EffectKey) -> Result<bool> {
-        self.claim_launch_with_remote_target(key, None)
-    }
-
     /// Atomically claim a launch and persist optional remote worker target metadata
     /// so interrupted remote dispatches can reconcile after a client crash.
+    #[cfg(test)]
     pub(crate) fn claim_launch_with_remote_target(
         &mut self,
         key: &EffectKey,

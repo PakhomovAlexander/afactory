@@ -2062,6 +2062,15 @@ impl LaunchLock {
             .map_err(io_error)?;
         let fence = af_connector::WorkerFence::new(marker.clone());
         let outcome = call(&fence);
+        // The launcher can be reaped before the kernel finishes tearing down
+        // its PID namespace. Hold the volume lock during this bounded grace.
+        #[cfg(target_os = "linux")]
+        for _ in 0..20 {
+            if fence.can_clear() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if !fence.can_clear() {
             return Err(PoolError::UnconfirmedWorkerExit {
                 pool: self.pool_id.clone(),

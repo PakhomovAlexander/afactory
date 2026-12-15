@@ -7,8 +7,8 @@ pub use af_extension::worker_namespace_terminated;
 pub use af_extension::{
     ArtifactMount, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
     InferenceEndpoint, InferenceGrant, InferencePermit, InferenceTransport,
-    InferenceTransportError, Invocation, Operation, ReadPermit, WaitIdentity, WorkerFence, recovered_response,
-    schema_digest,
+    InferenceTransportError, Invocation, Operation, ReadPermit, WaitIdentity, WorkerFence,
+    recovered_response, schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{

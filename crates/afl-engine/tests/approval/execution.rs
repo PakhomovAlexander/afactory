@@ -1365,6 +1365,7 @@ workflow provider_call {
         origin: ClockEvidence {
             boot_id: "fixture-boot".into(),
             boot_ms: 0,
+            utc_lower_ms: NOW,
             utc_upper_ms: NOW,
         },
         max_slew_ppm: 100_500,
@@ -1425,9 +1426,10 @@ workflow provider_call {
                 evidence: ClockEvidence {
                     boot_id: "fixture-boot".into(),
                     boot_ms: 10,
+                    utc_lower_ms: NOW + 10,
                     utc_upper_ms: NOW + 10,
                 },
-                observed_utc_ms: NOW,
+                observed_utc_ms: NOW + 10,
             })
         }
         fn revoked(&self) -> Result<BTreeSet<String>> {
@@ -1545,9 +1547,10 @@ workflow provider_call {
                 evidence: ClockEvidence {
                     boot_id: "fixture-boot".into(),
                     boot_ms: 10,
+                    utc_lower_ms: NOW + 10,
                     utc_upper_ms: NOW + 10,
                 },
-                observed_utc_ms: NOW,
+                observed_utc_ms: NOW + 10,
             })
         }
         fn revoked(&self) -> Result<BTreeSet<String>> {
@@ -1574,6 +1577,7 @@ workflow provider_call {
             origin: ClockEvidence {
                 boot_id: "fixture-boot".into(),
                 boot_ms: 0,
+                utc_lower_ms: NOW,
                 utc_upper_ms: NOW,
             },
             max_slew_ppm: 100_500,
@@ -1755,9 +1759,10 @@ readiness_timeout_ms = 15000
                 evidence: ClockEvidence {
                     boot_id: "fixture-boot".into(),
                     boot_ms: 10,
+                    utc_lower_ms: NOW + 10,
                     utc_upper_ms: NOW + 10,
                 },
-                observed_utc_ms: NOW,
+                observed_utc_ms: NOW + 10,
             })
         }
         fn revoked(&self) -> Result<BTreeSet<String>> {
@@ -1797,6 +1802,7 @@ readiness_timeout_ms = 15000
             origin: ClockEvidence {
                 boot_id: "fixture-boot".into(),
                 boot_ms: 0,
+                utc_lower_ms: NOW,
                 utc_upper_ms: NOW,
             },
             max_slew_ppm: 100_500,

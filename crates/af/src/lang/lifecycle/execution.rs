@@ -6485,6 +6485,7 @@ int main(int argc, char **argv) {
             bench_harness: None,
             clock_contracts: BTreeMap::new(),
             settlement_sources: BTreeMap::new(),
+            local_worker: None,
         };
         assert!(
             required_without_evidence
@@ -6556,7 +6557,9 @@ protected_paths = []
             trust: &trust,
             pool_env: &afl_engine::pool::Environment {
                 schema: "afl-env/1".into(),
-                runtime: afl_engine::pool::Runtime { max_slew_ppm: 100_500 },
+                runtime: afl_engine::pool::Runtime {
+                    max_slew_ppm: 100_500,
+                },
                 providers: BTreeMap::new(),
                 pools: BTreeMap::new(),
                 extensions: BTreeMap::new(),

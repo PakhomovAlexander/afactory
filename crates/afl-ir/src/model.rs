@@ -482,7 +482,6 @@ impl Ir {
                     | "memory"
                     | "outputs"
                     | "context"
-                    | "memory"
                     | "monitor"
                     | "let"
                     | "require"
