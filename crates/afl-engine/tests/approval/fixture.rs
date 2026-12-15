@@ -62,10 +62,6 @@ impl Fixture {
         self.sign_trust(&self.trust_body_with_pr_read(read_pr))
     }
 
-    pub(super) fn trust_body(&self) -> String {
-        self.trust_body_with_pr_read(false)
-    }
-
     pub(super) fn trust_body_with_pr_read(&self, read_pr: bool) -> String {
         let (workflow_read, package_read, effect_read) = if read_pr {
             (

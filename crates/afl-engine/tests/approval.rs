@@ -582,7 +582,10 @@ scope_keys = ["repo"]
     ));
     assert!(IrTrust::verify(&unsigned, &ir_anchor, &revoked, NOW).is_err());
 
-    let signed = fixture.sign_trust(&format!("{}{grants}", fixture.trust_body()));
+    let signed = fixture.sign_trust(&format!(
+        "{}{grants}",
+        fixture.trust_body_with_pr_read(false)
+    ));
     let bytes = VerifiedTrust::signing_bytes(&signed).unwrap();
     assert_eq!(IrTrust::signing_bytes(&signed).unwrap(), bytes);
     assert_ne!(bytes, baseline);

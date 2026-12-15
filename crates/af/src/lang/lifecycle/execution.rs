@@ -211,6 +211,9 @@ impl Adapter for RegisteredConnector<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
         #[cfg(test)]
         log_monitor_invocation(effect)?;
+        #[cfg(test)]
+        return super::tests::ObservedConnector(&self.connector).dispatch(call, effect);
+        #[cfg(not(test))]
         self.connector.dispatch(call, effect)
     }
 
