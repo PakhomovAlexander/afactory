@@ -459,6 +459,12 @@ impl SubrunCoordinator {
             Reservation::Replay(EffectState::Completed(bytes)) => {
                 let (completion, state) =
                     read_completion(&bytes, &child_id, recorded_at_ms, now_ms)?;
+                if !matches!(
+                    recorded_subrun(store, &child_id, false)?,
+                    Some((_, RecordedSubrunStatus::Settled(outcome))) if outcome == completion.outcome
+                ) {
+                    return Err(Error::Invalid("local subrun completion replay"));
+                }
                 if retained_state.is_terminal() || retained_outcome.is_some() {
                     if handoff.record.recorded_fence != request.parent_fence {
                         return Err(Error::StaleOwnerFence {
@@ -1022,6 +1028,112 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn parent_replay_rejects_success_without_admission() {
+        replay_parent_completion(
+            None,
+            SubrunState::Succeeded,
+            Some("local subrun completion without admission"),
+        );
+    }
+
+    #[test]
+    fn parent_replay_rejects_admission_for_other_inputs() {
+        replay_parent_completion(
+            Some(LocalAdmission {
+                inputs_digest: request("root", "child").pin_digest,
+                ..replay_admission(30)
+            }),
+            SubrunState::Succeeded,
+            Some("local subrun admission binding"),
+        );
+    }
+
+    #[test]
+    fn parent_replay_rejects_admission_after_settlement() {
+        replay_parent_completion(
+            Some(replay_admission(51)),
+            SubrunState::Succeeded,
+            Some("local subrun completion"),
+        );
+    }
+
+    #[test]
+    fn parent_replay_accepts_success_with_bound_admission() {
+        replay_parent_completion(Some(replay_admission(30)), SubrunState::Succeeded, None);
+    }
+
+    #[test]
+    fn parent_replay_accepts_bound_cancellation_without_admission() {
+        replay_parent_completion(None, SubrunState::Cancelled, None);
+    }
+
+    fn replay_admission(started_at_ms: i64) -> LocalAdmission {
+        LocalAdmission {
+            schema: ADMISSION.into(),
+            started_at_ms,
+            inputs_digest: request("root", "child").inputs_digest,
+        }
+    }
+
+    fn replay_parent_completion(
+        admission: Option<LocalAdmission>,
+        terminal_state: SubrunState,
+        expected_error: Option<&str>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = replay_store(temp.path());
+        let spawn = request("root", "child");
+        let (child, _) = reservation(coordinator(1).handoff(&mut store, &spawn, 20).unwrap());
+        let id = &child.child_run_id;
+        let header = admission.map(|admission| storage::RunHeader {
+            pin_digest: child.pin_digest.clone(),
+            bytes: serde_json::to_vec(&admission).unwrap(),
+        });
+        if let Some(header) = &header {
+            store.record_run(id, header).unwrap();
+        }
+        let outcome = if terminal_state == SubrunState::Cancelled {
+            cancelled(id.clone(), "parent cancelled")
+        } else {
+            SubrunOutcome {
+                child_run_id: id.clone(),
+                status: "succeeded".into(),
+                outputs_digest: spawn.inputs_digest.clone(),
+                output_summary: "child outputs".into(),
+            }
+        };
+        let completion = LocalCompletion {
+            schema: COMPLETION.into(),
+            settled_at_ms: 50,
+            outcome,
+        };
+        let (effect, _) = store.effect(&key(id)).unwrap().unwrap();
+        let settled = EffectState::Completed(serde_json::to_vec(&completion).unwrap());
+        store.record_reconciliation(&effect, &settled).unwrap();
+        drop(store);
+
+        let mut store = Store::subrun_fixture(temp.path(), false).unwrap();
+        let mut owner = coordinator(1);
+        let result = owner.handoff(&mut store, &spawn, 60);
+        let replayed = owner.subrun(id).unwrap();
+        if let Some(reason) = expected_error {
+            assert!(matches!(result, Err(Error::Invalid(actual)) if actual == reason));
+            assert_eq!(replayed, child.as_ref());
+        } else {
+            let HandoffState::Completed(actual) = result.unwrap() else {
+                panic!("completed handoff replay requested child dispatch");
+            };
+            assert_eq!(actual.settled_at_ms, completion.settled_at_ms);
+            assert_eq!(actual.outcome, completion.outcome);
+            assert_eq!(replayed.state, terminal_state);
+            assert_eq!(replayed.outcome.as_ref(), Some(&completion.outcome));
+        }
+        assert!(!owner.runs.contains_key(id));
+        assert_eq!(store.run(id).unwrap(), header);
+        assert_eq!(store.effect(&key(id)).unwrap(), Some((effect, settled)));
     }
 
     #[test]
