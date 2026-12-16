@@ -812,7 +812,7 @@ pub(super) enum TerminalOutcome {
 }
 
 impl TerminalOutcome {
-    pub(super) fn status(&self) -> &'static str {
+    pub(super) fn status_label(&self) -> &'static str {
         match self {
             Self::Succeeded { .. } => "succeeded",
             Self::Cancelled { .. } => "cancelled",
@@ -838,7 +838,7 @@ impl<'a> Status<'a> {
     }
 
     fn terminal(context: &'a RunContext, outcome: TerminalOutcome) -> Self {
-        let status = outcome.status();
+        let status = outcome.status_label();
         let (reason, outputs) = match outcome {
             TerminalOutcome::Succeeded { outputs } => (None, Some(outputs)),
             TerminalOutcome::Cancelled { reason }

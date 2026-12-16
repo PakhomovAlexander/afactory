@@ -120,7 +120,7 @@ fn load_snapshot(store_path: &Path, run_id: &str) -> Result<(RunSnapshot, &'stat
         .inspect_run_with(run_id, |snapshot| {
             let outcome = observed_outcome(&store, &snapshot).map_err(|error| error.message)?;
             let status = if let Some(outcome) = outcome {
-                outcome.status()
+                outcome.status_label()
             } else if snapshot
                 .decisions
                 .iter()

@@ -298,10 +298,9 @@ impl SystemClock {
 
     #[cfg(target_os = "macos")]
     fn read_host_boot_id() -> Result<String> {
-        let output = Command::new("sysctl")
-            .args(["-n", "kern.bootsessionuuid"])
-            .output()
-            .map_err(|err| {
+        let output =
+            af_process::reap::output(Command::new("sysctl").args(["-n", "kern.bootsessionuuid"]))
+                .map_err(|err| {
                 GatewayError::ClockUnsynchronized(format!(
                     "failed to execute sysctl for host boot_id: {err}"
                 ))
@@ -478,7 +477,7 @@ where
 /// Returns `Ok(None)` if `chronyc` is not installed; returns `Err(ClockUnsynchronized)` if
 /// `chronyc` reports an unsynchronized clock.
 fn probe_chronyc_half_uncertainty_ms() -> Result<Option<u64>> {
-    let output = match Command::new("chronyc").args(["-c", "tracking"]).output() {
+    let output = match af_process::reap::output(Command::new("chronyc").args(["-c", "tracking"])) {
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -1090,12 +1089,12 @@ fn probe_timedatectl_interval(
     anchor: &Mutex<Option<TimedatectlAnchor>>,
     max_slew_ppm: u64,
 ) -> Result<Option<UtcInterval>> {
-    let show_output = match Command::new("timedatectl")
-        .env("TZ", "UTC")
-        .env("LC_ALL", "C")
-        .args(["show", "-p", "NTPSynchronized"])
-        .output()
-    {
+    let show_output = match af_process::reap::output(
+        Command::new("timedatectl")
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .args(["show", "-p", "NTPSynchronized"]),
+    ) {
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -1109,24 +1108,25 @@ fn probe_timedatectl_interval(
             "timedatectl show exited non-zero".to_string(),
         ));
     }
-    let timesync_output = Command::new("timedatectl")
-        .env("TZ", "UTC")
-        .env("LC_ALL", "C")
-        .args([
-            "show-timesync",
-            "-p",
-            "RootDistanceMaxUSec",
-            "-p",
-            "PollIntervalUSec",
-            "-p",
-            "NTPMessage",
-        ])
-        .output()
-        .map_err(|err| {
-            GatewayError::ClockUnsynchronized(format!(
-                "failed to execute timedatectl show-timesync: {err}"
-            ))
-        })?;
+    let timesync_output = af_process::reap::output(
+        Command::new("timedatectl")
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C")
+            .args([
+                "show-timesync",
+                "-p",
+                "RootDistanceMaxUSec",
+                "-p",
+                "PollIntervalUSec",
+                "-p",
+                "NTPMessage",
+            ]),
+    )
+    .map_err(|err| {
+        GatewayError::ClockUnsynchronized(format!(
+            "failed to execute timedatectl show-timesync: {err}"
+        ))
+    })?;
     if !timesync_output.status.success() {
         return Err(GatewayError::ClockUnsynchronized(
             "timedatectl show-timesync exited non-zero".to_string(),
