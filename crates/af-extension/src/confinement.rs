@@ -733,7 +733,8 @@ fn platform_overlay(_: &Path, _: &Path, _: Option<&Path>, _: bool) -> Result<Com
     Err(Error::ConfinementUnavailable)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
+#[cfg(test)]
 mod tests {
     use super::*;
 
