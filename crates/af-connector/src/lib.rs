@@ -11,14 +11,14 @@ pub use af_extension::{
     AppContainerProfile, EXT_TEST_REPORT_SCHEMA, Error, ExtTestReport, JobObjectPolicy,
     LockedTargetKey, LockedTargetResult, Operation, OsPlatform, PlatformTestResult,
     TargetTestStatus, WaitIdentity, WfpBlockAllPolicy, WinMappingAccess, WinRoMapping,
-    WindowsSandboxSpec, WorkerFence, recovered_response, schema_digest,
+    WindowsSandboxSpec, WorkerFence, schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{
     ArtifactMount, ConfinedInvocation, ConfinedOutput, HttpsInference, InferenceBinding,
     InferenceChallenge, InferenceContext, InferenceEndpoint, InferenceGrant, InferencePermit,
     InferenceTransport, InferenceTransportError, Invocation, ReadOnlyMount, ReadPermit,
-    ReadWriteMount, UnixMount, node_prompt, receive_descriptors,
+    ReadWriteMount, UnixMount, node_prompt, receive_descriptors, recovered_response,
 };
 #[cfg(all(unix, not(test)))]
 mod overlay;

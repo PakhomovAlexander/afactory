@@ -48,20 +48,20 @@ pub use inference::{
 #[cfg(unix)]
 use protocol::{
     AgentMessage, ArtifactResult, Call, DurableCall, EffectClass, Hello, HostMessage,
-    InferenceResult, InvocationIdentity, InvocationMode, MAX_FRAME_BYTES, MountHandle,
-    MountTransport, ObservedUsage, SuspendInitiation, ToolDescriptor,
+    InferenceResult, InvocationIdentity, InvocationMode, MountHandle, MountTransport,
+    ObservedUsage, PermitResult, Protocol, SuspendInitiation, WatchOutcome, WatchReply, read_frame,
+    write_frame,
 };
-#[cfg(unix)]
-use protocol::{PermitResult, Protocol, WatchOutcome, WatchReply, read_frame, write_frame};
+use protocol::{MAX_FRAME_BYTES, ToolDescriptor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Command;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::sync::{Mutex, mpsc};
@@ -276,6 +276,7 @@ impl WorkerFence {
     }
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct PooledInvocation<'a> {
     durable: Option<(&'a InvocationIdentity, InvocationMode)>,
