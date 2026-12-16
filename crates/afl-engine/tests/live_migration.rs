@@ -1489,7 +1489,10 @@ fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
     store.record_grant(&grant).unwrap();
 
     // Consume 1 of 2 sends before cutover on source.
-    let pre_key = EffectKey::new("auth-1", "eff-pre").unwrap();
+    let pre_key = EffectKey {
+        authority_instance_id: "auth-1".into(),
+        effect_id: "eff-pre".into(),
+    };
     let pre_charge = store
         .charge_grant(&GrantChargeRequest {
             key: &pre_key,
@@ -1552,7 +1555,10 @@ fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
     );
 
     // 2nd send on target succeeds.
-    let post_key_1 = EffectKey::new("auth-1", "eff-post-1").unwrap();
+    let post_key_1 = EffectKey {
+        authority_instance_id: "auth-1".into(),
+        effect_id: "eff-post-1".into(),
+    };
     let post_charge_1 = store
         .charge_grant(&GrantChargeRequest {
             key: &post_key_1,
@@ -1572,7 +1578,10 @@ fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
     );
 
     // 3rd send on target is rejected as exhausted (prior source send remains counted).
-    let post_key_2 = EffectKey::new("auth-1", "eff-post-2").unwrap();
+    let post_key_2 = EffectKey {
+        authority_instance_id: "auth-1".into(),
+        effect_id: "eff-post-2".into(),
+    };
     let exhausted = store.charge_grant(&GrantChargeRequest {
         key: &post_key_2,
         run_id: "target",
