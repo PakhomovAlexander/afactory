@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-afl-engine-subrun",
+  "name": "tests-binaries-afl-engine-subrun",
+  "kind": "docs",
+  "title": "tests-binaries afl-engine::subrun",
+  "body": "\"functional\"",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "afl-engine::subrun"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

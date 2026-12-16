@@ -147,6 +147,7 @@ pub(crate) struct Compiler<'s> {
     pub trust: Option<&'s crate::trust::VerifiedTrust>,
     pub file: &'s str,
     pub source: &'s str,
+    pub current_workflow: &'s str,
     pub opcodes: Vec<Opcode>,
     pub edges: Vec<Edge>,
     pub spans: BTreeMap<String, Location>,
@@ -202,6 +203,7 @@ pub(crate) fn compile<'s>(
         trust,
         file,
         source,
+        current_workflow: "",
         opcodes: Vec::new(),
         edges: Vec::new(),
         spans: BTreeMap::new(),
@@ -504,10 +506,11 @@ impl<'s> Compiler<'s> {
 
     fn workflow(
         mut self,
-        name: &str,
+        name: &'s str,
         body: &'s WorkflowBody<'s>,
         source_digest: &str,
     ) -> Result<Compilation> {
+        self.current_workflow = name;
         let mut inputs = Vec::new();
         let mut scope = Scope::default();
         let mut limits = None;
@@ -614,7 +617,13 @@ impl<'s> Compiler<'s> {
         span: Span,
     ) -> Result<Bound> {
         let Some((props, limit_span)) = limits else {
-            if bound.active_ms == 0 && bound.wait_ms == 0 && bound.agent_attempts == 0 {
+            if bound.active_ms == 0
+                && bound.wait_ms == 0
+                && bound.child_admission_wait_ms == 0
+                && bound.child_suspended_ms == 0
+                && bound.parent_slot_reacquire_wait_ms == 0
+                && bound.agent_attempts == 0
+            {
                 return Ok(Bound::default());
             }
             return Err(error(
@@ -630,10 +639,42 @@ impl<'s> Compiler<'s> {
                 "max_wall",
                 "max_cost_usd",
                 "on_budget_threshold",
+                "max_subrun_depth",
             ],
         )?;
         let active = duration(required(props, "max_active_wall", limit_span, "E0701")?)?;
         let wall = duration(required(props, "max_wall", limit_span, "E0701")?)?;
+        let max_subrun_depth = props
+            .get("max_subrun_depth")
+            .map(|value| {
+                let depth = integer(value).ok_or_else(|| {
+                    error(
+                        "E0701",
+                        value.span,
+                        "max_subrun_depth must be a nonnegative integer literal",
+                    )
+                })?;
+                if depth > u64::from(crate::MAX_SUBRUN_DEPTH) {
+                    return Err(error(
+                        "E0701",
+                        value.span,
+                        format!("max_subrun_depth cannot exceed {}", crate::MAX_SUBRUN_DEPTH),
+                    ));
+                }
+                Ok(depth as u8)
+            })
+            .transpose()?;
+        let effective_max_depth = max_subrun_depth.unwrap_or(crate::MAX_SUBRUN_DEPTH);
+        if bound.max_subrun_depth > effective_max_depth {
+            return Err(error(
+                "E0701",
+                limit_span,
+                format!(
+                    "spawn_subrun requires depth {} which exceeds max_subrun_depth {}",
+                    bound.max_subrun_depth, effective_max_depth
+                ),
+            ));
+        }
         let cost = props
             .get("max_cost_usd")
             .map(|value| {
@@ -740,27 +781,42 @@ impl<'s> Compiler<'s> {
             }
         }
         let bound = bound.add(pause_bound, limit_span)?;
+        let total_wait_ms = bound
+            .wait_ms
+            .checked_add(bound.child_admission_wait_ms)
+            .and_then(|v| v.checked_add(bound.child_suspended_ms))
+            .and_then(|v| v.checked_add(bound.parent_slot_reacquire_wait_ms))
+            .ok_or_else(|| error("E0701", limit_span, "wall wait bound overflow"))?;
         if active < bound.active_ms
             || active
-                .checked_add(bound.wait_ms)
+                .checked_add(total_wait_ms)
                 .is_none_or(|total| wall < total)
         {
             return Err(error(
                 "E0701",
                 limit_span,
                 format!(
-                    "critical path requires {}ms active and {}ms decision wait",
-                    bound.active_ms, bound.wait_ms
+                    "critical path requires {}ms active and {}ms wait (decide: {}ms, child_admission: {}ms, child_suspended: {}ms, parent_reacquire: {}ms)",
+                    bound.active_ms,
+                    total_wait_ms,
+                    bound.wait_ms,
+                    bound.child_admission_wait_ms,
+                    bound.child_suspended_ms,
+                    bound.parent_slot_reacquire_wait_ms,
                 ),
             ));
         }
-        self.emit(
-            path,
-            "limits",
-            json!({"max_active_wall_ms": active, "max_wall_ms": wall, "max_cost_usd": cost,
-            "budget_notify_percent": threshold, "bound": bound}),
-            limit_span,
-        )?;
+        let mut limits_operands = json!({
+            "max_active_wall_ms": active,
+            "max_wall_ms": wall,
+            "max_cost_usd": cost,
+            "budget_notify_percent": threshold,
+            "bound": bound,
+        });
+        if let Some(depth) = max_subrun_depth {
+            limits_operands["max_subrun_depth"] = json!(depth);
+        }
+        self.emit(path, "limits", limits_operands, limit_span)?;
         Ok(pause_bound)
     }
 

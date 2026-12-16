@@ -215,7 +215,7 @@ fn deferrals_and_unknown_operations_fail_closed() {
     ));
     reject(
         "afl 1\nimport \"@std/control@1\" as control\nworkflow caller {\n  step child = call control.spawn_subrun@1()\n}",
-        "E0901",
+        "E0201",
     );
     reject(
         &tagged().replace("timeout: 2m", "timeout: 2m, execution_mode: suspend_wait"),
@@ -2714,6 +2714,224 @@ workflow watch_settled {
         serde_json::json!({"settled": "ticket"})
     );
     assert_eq!(by_member.operands["until_uses_event"], false);
+}
+
+const SUBRUN_PIN: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn spawn_subrun_compiles_with_split_active_and_suspended_wall_accounting() {
+    // child_max_active_wall = 120s (2m), child_max_wall = 600s (10m) => child_suspended = 480s (8m)
+    // child_admission_wait = 60s (1m), parent_slot_reacquire_wait = 30s
+    // Required: max_active_wall >= 120s; max_wall >= max_active_wall + 480s + 60s + 30s = max_active_wall + 570s.
+    // With max_active_wall = 120s, exact minimum max_wall = 690s (even though child_max_wall is 600s > max_active_wall!).
+    let ok = format!(
+        r#"afl 1
+import "@std/control@1" as control
+workflow parent_wf {{
+  limits {{
+    max_active_wall: 120s
+    max_wall: 690s
+    max_subrun_depth: 4
+  }}
+  step child = call control.spawn_subrun@1(
+    target: "child_wf",
+    pin_digest: "{SUBRUN_PIN}",
+    inputs: {{ count: 2 }},
+    depth: 1,
+    child_max_active_wall: 120s,
+    child_max_wall: 600s,
+    child_admission_wait: 60s,
+    parent_slot_reacquire_wait: 30s
+  )
+  outputs {{
+    id: child.child_run_id,
+    status: child.status,
+    summary: child.output_summary
+  }}
+}}
+"#
+    );
+    let compiled = verify(&ok);
+    let spawn_op = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands["operation"] == "@std/control@1.spawn_subrun@1")
+        .expect("spawn_subrun opcode emitted");
+    assert!(spawn_op.operands["args"]["inputs"]["expression"].is_object());
+    assert_eq!(spawn_op.operands["subrun"]["depth"], 1);
+    assert_eq!(
+        spawn_op.operands["subrun"]["child_max_active_wall_ms"],
+        120_000
+    );
+    assert_eq!(spawn_op.operands["subrun"]["child_max_wall_ms"], 600_000);
+    assert_eq!(
+        spawn_op.operands["subrun"]["child_suspended_wall_ms"],
+        480_000
+    );
+    assert_eq!(
+        spawn_op.operands["subrun"]["child_admission_wait_ms"],
+        60_000
+    );
+    assert_eq!(
+        spawn_op.operands["subrun"]["parent_slot_reacquire_wait_ms"],
+        30_000
+    );
+
+    let limits_op = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "limits")
+        .expect("limits opcode emitted");
+    assert_eq!(limits_op.operands["max_subrun_depth"], 4);
+    assert_eq!(limits_op.operands["bound"]["active_ms"], 120_000);
+    assert_eq!(limits_op.operands["bound"]["child_suspended_ms"], 480_000);
+    assert_eq!(
+        limits_op.operands["bound"]["child_admission_wait_ms"],
+        60_000
+    );
+    assert_eq!(
+        limits_op.operands["bound"]["parent_slot_reacquire_wait_ms"],
+        30_000
+    );
+
+    // 1 second short on max_active_wall fails E0701.
+    reject(
+        &ok.replace("    max_active_wall: 120s", "    max_active_wall: 119s"),
+        "E0701",
+    );
+    // 1 second short on max_wall (due to suspended + admission + reacquire) fails E0701.
+    reject(
+        &ok.replace("    max_wall: 690s", "    max_wall: 689s"),
+        "E0701",
+    );
+    // child_max_wall < child_max_active_wall fails E0701.
+    reject(
+        &ok.replace("child_max_wall: 600s", "child_max_wall: 60s"),
+        "E0701",
+    );
+}
+
+#[test]
+fn spawn_subrun_enforces_depth_4_boundary_and_acyclicity() {
+    let base = |depth: &str, child_max: &str, wf_limit: &str, target_wf: &str| {
+        format!(
+            r#"afl 1
+import "@std/control@1" as control
+workflow parent_wf {{
+  limits {{
+    max_active_wall: 2m
+    max_wall: 15m
+    max_subrun_depth: {wf_limit}
+  }}
+  step child = call control.spawn_subrun@1(
+    target: "{target_wf}",
+    pin_digest: "{SUBRUN_PIN}",
+    depth: {depth},
+    child_max_subrun_depth: {child_max},
+    child_max_active_wall: 1m,
+    child_max_wall: 5m,
+    child_admission_wait: 30s,
+    parent_slot_reacquire_wait: 30s
+  )
+  outputs {{ id: child.child_run_id }}
+}}
+"#
+        )
+    };
+
+    // Depth 4 total (depth 4 + child 0, and depth 2 + child 2) succeeds.
+    verify(&base("4", "0", "4", "leaf_wf"));
+    verify(&base("2", "2", "4", "mid_wf"));
+
+    // Depth 5 refused statically in all forms.
+    reject(&base("5", "0", "4", "too_deep"), "E0701");
+    reject(&base("4", "1", "4", "too_deep"), "E0701");
+    reject(&base("3", "2", "4", "too_deep"), "E0701");
+    reject(&base("1", "0", "5", "limit_too_high"), "E0701");
+    reject(&base("0", "0", "4", "zero_depth"), "E0701");
+
+    // Exceeding workflow's own max_subrun_depth fails E0701.
+    reject(&base("3", "0", "2", "exceeds_wf_limit"), "E0701");
+    reject(&base("1", "0", "0", "disallowed_in_wf"), "E0701");
+
+    // Static self-cycle refused with E0701.
+    reject(&base("1", "0", "4", "parent_wf"), "E0701");
+}
+
+#[test]
+fn spawn_subrun_loop_multiplicity_charges_admission_suspended_and_reacquire_waits() {
+    // Nested loops: revise(max_iterations: 2) x for_each(max_items: 3) = multiplicity 6.
+    // Per spawn:
+    //   active: 10s * 6 = 60s
+    //   child_suspended: (40s - 10s) = 30s * 6 = 180s
+    //   child_admission_wait: 5s * 6 = 30s
+    //   parent_slot_reacquire_wait: 15s * 6 = 90s
+    // Total wait = 180s + 30s + 90s = 300s; total wall = 60s + 300s = 360s.
+    let nested_loop = format!(
+        r#"afl 1
+import "@std/control@1" as control
+workflow loop_parent {{
+  inputs {{
+    items: List<Text>
+  }}
+  limits {{
+    max_active_wall: 60s
+    max_wall: 360s
+    max_subrun_depth: 4
+  }}
+  step rounds = revise(
+    initial: {{ done: false }},
+    max_iterations: 2,
+    on_exhaust: emit_state
+  ) state {{
+    step batch = for_each item in in.items with (max_items: 3) {{
+      step child = call control.spawn_subrun@1(
+        target: "worker_wf",
+        pin_digest: "{SUBRUN_PIN}",
+        depth: 1,
+        child_max_active_wall: 10s,
+        child_max_wall: 40s,
+        child_admission_wait: 5s,
+        parent_slot_reacquire_wait: 15s
+      )
+      yield child.child_run_id
+    }}
+    continue {{ done: true }}
+  }}
+  outputs {{ done: rounds.done }}
+}}
+"#
+    );
+    let compiled = verify(&nested_loop);
+    let limits_op = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "limits")
+        .expect("limits opcode");
+    assert_eq!(limits_op.operands["bound"]["active_ms"], 60_000);
+    assert_eq!(limits_op.operands["bound"]["child_suspended_ms"], 180_000);
+    assert_eq!(
+        limits_op.operands["bound"]["child_admission_wait_ms"],
+        30_000
+    );
+    assert_eq!(
+        limits_op.operands["bound"]["parent_slot_reacquire_wait_ms"],
+        90_000
+    );
+
+    // 1 second short on active wall (59s < 60s) fails E0701.
+    reject(
+        &nested_loop.replace("    max_active_wall: 60s", "    max_active_wall: 59s"),
+        "E0701",
+    );
+    // 1 second short on total wall (359s < 360s) fails E0701.
+    reject(
+        &nested_loop.replace("    max_wall: 360s", "    max_wall: 359s"),
+        "E0701",
+    );
 }
 
 #[test]

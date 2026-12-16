@@ -245,6 +245,37 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
 - **Concrete Deliverables:**
   - Cluster Etcd `v2` slot coordinator (`/af/v2/runs/<id>/slots/<slot_id>` `< 1 KiB`, window-anchored active batch receipts `/af/v2/runs/<id>/receipts/<for_batch_id>/<batch_idx>` where `last_compacted_cursor` advances **strictly inside the same atomic Etcd `Txn`** that folds and deletes each `<= 64`-key slice so live keys NEVER exceed `buffer_batches`, encoded `sub_receipts[]` capped at `<= 64 KiB`, Etcd v3 MVCC compaction & revision headroom budget, root header `<= 192 KiB`, depth-partitioned `0..4` quotas).
   - `@std/control@1.spawn_subrun` (`max_subrun_depth <= 4`, deterministic idempotent `child_run_id = SHA256("afl/subrun@1" || parent_run_id || FrameKey@1)` recorded atomically under parent fence w/ deadline/cancel propagation, reserved return slot capacity on `SubrunSuspended` preventing cross-parent same-depth starvation cycles, atomic per-depth slot/byte/worker fit checks, full loop-multiplicity parent reacquisition + child admission wait in Gate 6, split child active vs suspended wall accounting in `E0701`).
+    - The local CLI reopens the child with the same signed trust and repository, acquires a
+      store-wide execution lease, and journals the child handoff in SQLite before evaluating it.
+      The synchronous local worker serves one tree at a time. Children can use structural steps,
+      nested subruns and zero-cost read-only operations pinned by the root and delegated by
+      the parent. The root binding includes eligible operations used only by a child when the
+      compiled Pin and delegation list are explicit and each edge allows them under signed trust.
+      The child result includes its deterministic ID, status, and output digest. Installed status
+      reads that ID through the durable handoffs. Resume authenticates the parent chain and drives
+      any pending work through the root.
+      Each hop checks the original requester identity against the child workflow and repository.
+      The immediate parent run ID and frame still determine the child's durable execution ID.
+      Each child inherits the depth budget declared at its spawn, including when its own Pin
+      omits a depth limit. Recovery retains the child's original admission time and checks it
+      against the parent frame's admission window. Durable handoff and wake timestamps exclude
+      descendant admission, execution, and slot reacquisition from the suspended parent's
+      active allowance. The root reconstructs its active allowance from its signed clock origin
+      and the same handoff and wake records. Total wall time continues during suspension.
+      Before it records a child result, the reducer checks requester authority and cancellation
+      again, including when a cancellation arrived during the child's last frame.
+      If the child reducer reports an unresolved adapter outcome or a storage error, it
+      propagates that error before settlement so the pending handoff can be replayed.
+      Cancellation and deadline cleanup check the Store for durable ambiguous effects, including
+      effects without an operation attempt, and for unsettled launch claims. Cleanup retains the
+      handoff chain to each unresolved effect, reports its run and effect identity, and settles
+      safe branches.
+      On a retry with the same local coordinator, the original admission and reconstructed
+      active clock must match before the run can reuse its slots. Child expiry releases settled
+      descendant slots on that coordinator so the parent can reacquire its reserved return slot.
+      On resume with a revoked requester or starter, the CLI verifies the original
+      requester binding and applies the same cleanup from the leaves up under the execution lease.
+      Settlement records the current trusted time and works after the pinned trust expires.
   - Durable 4-state live migration cutover (`CutoverPending -> Reconciling -> Committed | AbortedUnfenced`) + committed-prefix IR/arg equivalence checker (`verify_migration()`, `af lang restart --pin --from`), paid-key COW index, sync OTLP Span Links, TUI live view.
   - Pre-LSP 2-week paired coding-agent `edit_file` + `afl/diagnostics@1` bake-off + full Appendix A CI parser-closure doctest suite.
 - **What It Adds:** Multi-node horizontal scaling, bounded recursive workflow composition, and safe hot-upgrading of live multi-week runs.

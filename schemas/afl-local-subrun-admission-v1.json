@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://afactory.dev/schemas/afl-local-subrun-admission-v1.json",
+  "title": "AFL local subrun admission",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "started_at_ms", "inputs_digest"],
+  "properties": {
+    "schema": { "const": "afl/local-subrun-admission@1" },
+    "started_at_ms": { "type": "integer", "minimum": 0 },
+    "inputs_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+  }
+}

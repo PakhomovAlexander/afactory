@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://afactory.dev/schemas/afl-local-subrun-completion-v1.json",
+  "title": "AFL local subrun completion",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "settled_at_ms", "outcome"],
+  "properties": {
+    "schema": { "const": "afl/local-subrun-completion@1" },
+    "settled_at_ms": { "type": "integer", "minimum": 0 },
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["child_run_id", "status", "outputs_digest", "output_summary"],
+      "properties": {
+        "child_run_id": { "type": "string", "pattern": "^subrun:[0-9a-f]{64}$" },
+        "status": { "enum": ["succeeded", "failed", "cancelled"] },
+        "outputs_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "output_summary": { "type": "string" }
+      }
+    }
+  }
+}

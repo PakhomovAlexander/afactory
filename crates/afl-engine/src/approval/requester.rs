@@ -43,6 +43,10 @@ impl AuthChallenge {
         &self.run
     }
 
+    pub fn issued_at_ms(&self) -> i64 {
+        self.issued_at_ms.0
+    }
+
     pub fn expires_at_ms(&self) -> i64 {
         self.expires_at_ms.0
     }
@@ -176,10 +180,101 @@ fn admitted_header(store: &Store, run_id: &str) -> Result<(AuthChallenge, Vec<u8
 
 /// Read the durable run binding for status display. Execution uses read_run.
 pub fn recorded_run(store: &Store, run_id: &str) -> Result<RunContext> {
-    Ok(admitted_header(store, run_id)?.0.run)
+    let (root, chain) = subrun_chain(store, run_id, false)?;
+    Ok(project_subrun(
+        recorded_run_challenge(store, &root)?.run,
+        &chain,
+    ))
+}
+
+/// Read the recorded challenge for historical verification. Its signature
+/// must still be checked by `read_run` before acting on the recorded context.
+pub fn recorded_run_challenge(store: &Store, run_id: &str) -> Result<AuthChallenge> {
+    Ok(admitted_header(store, run_id)?.0)
+}
+
+type SubrunChain = Vec<crate::subrun::SubrunRecord>;
+
+fn subrun_chain(store: &Store, id: &str, require_admission: bool) -> Result<(String, SubrunChain)> {
+    use crate::subrun::{MAX_SUBRUN_DEPTH, local::recorded_subrun};
+
+    let mut chain: SubrunChain = Vec::new();
+    let mut current = id.to_owned();
+    while let Some((record, _)) =
+        recorded_subrun(store, &current, require_admission).map_err(|_| Error::Challenge)?
+    {
+        if chain.len() >= usize::from(MAX_SUBRUN_DEPTH)
+            || chain.last().is_some_and(|child| {
+                child.child_depth != record.child_depth + 1
+                    || child.propagated_deadline_ms > record.propagated_deadline_ms
+                    || !child.authority_ops.is_subset(&record.authority_ops)
+            })
+        {
+            return Err(Error::Challenge);
+        }
+        current.clone_from(&record.parent_run_id);
+        chain.push(record);
+    }
+    if chain.last().is_some_and(|record| record.child_depth != 1) {
+        return Err(Error::Challenge);
+    }
+    Ok((current, chain))
+}
+
+fn project_subrun(mut root: RunContext, chain: &SubrunChain) -> RunContext {
+    if let Some(child) = chain.first() {
+        root.run_id.clone_from(&child.child_run_id);
+        root.inputs_digest.clone_from(&child.inputs_digest);
+        root.pin_digest.clone_from(&child.pin_digest);
+        root.workflow.clone_from(&child.workflow_id);
+    }
+    root
+}
+
+/// Resolve a child through its recorded parent handoffs to the requester root.
+pub fn recorded_root_id(store: &Store, id: &str) -> Result<String> {
+    let (root, _) = subrun_chain(store, id, false)?;
+    Ok(root)
+}
+
+/// Resolve the root for commands that require a child admission before acting.
+pub fn admitted_root_id(store: &Store, id: &str) -> Result<String> {
+    let (root, _) = subrun_chain(store, id, true)?;
+    Ok(root)
+}
+
+/// Read the status of a validated local handoff, if one exists.
+pub fn recorded_subrun_status(
+    store: &Store,
+    id: &str,
+) -> Result<Option<super::RecordedSubrunStatus>> {
+    Ok(crate::subrun::local::recorded_subrun(store, id, false)
+        .map_err(|_| Error::Challenge)?
+        .map(|(_, status)| status))
 }
 
 pub fn read_run(store: &Store, run_id: &str, trust: &VerifiedTrust) -> Result<RunContext> {
+    let (root, chain) = subrun_chain(store, run_id, true)?;
+    let context = read_root_run(store, &root, trust)?;
+    let mut workflow = &context.workflow;
+    for child in chain.iter().rev() {
+        trust.workflow(&child.workflow_id, &context.repository)?;
+        for operation in &child.authority_ops {
+            if !trust.allows_workflow_operation(workflow, &context.repository, operation)? {
+                return Err(Error::Challenge);
+            }
+        }
+        workflow = &child.workflow_id;
+    }
+    Ok(project_subrun(context, &chain))
+}
+
+/// Read a run that must have its own independently authenticated requester.
+pub(crate) fn read_root_run(
+    store: &Store,
+    run_id: &str,
+    trust: &VerifiedTrust,
+) -> Result<RunContext> {
     let (challenge, bytes) = admitted_header(store, run_id)?;
     if challenge.run.trust_digest != trust.digest || challenge.run.trust_serial != trust.serial() {
         return Err(Error::Challenge);

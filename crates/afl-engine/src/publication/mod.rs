@@ -493,7 +493,7 @@ impl Publication<'_> {
         remote: &mut impl Remote,
         check_clock: &dyn Fn() -> Result<()>,
     ) -> Result<DecisionSpec> {
-        let run = approval::requester::read_run(store, &spec.run_id, admission.trust)?;
+        let run = approval::requester::read_root_run(store, &spec.run_id, admission.trust)?;
         let current = self.current(store, &run, admission, remote)?;
         check_clock()?;
         self.check_base(remote)?;
@@ -638,7 +638,7 @@ impl Publication<'_> {
         remote: &mut impl Remote,
         timing: &PublicationTiming<'_>,
     ) -> Result<Receipt> {
-        let run = approval::requester::read_run(store, &approval.key.run_id, admission.trust)?;
+        let run = approval::requester::read_root_run(store, &approval.key.run_id, admission.trust)?;
         let (prepared, status) = approval::inspect(store, approval.key)?;
         let (key, idem) = effect_key(&run, self.frame);
         let checkpoint = FrameKey::new(format!("fk1:git-publication/{}", key.effect_id))?;

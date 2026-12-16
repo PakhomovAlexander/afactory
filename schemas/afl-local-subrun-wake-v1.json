@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://afactory.dev/schemas/afl-local-subrun-wake-v1.json",
+  "title": "AFL local subrun parent wake",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "at_ms"],
+  "properties": {
+    "schema": { "const": "afl/local-subrun-wake@1" },
+    "at_ms": { "type": "integer", "minimum": 0 }
+  }
+}

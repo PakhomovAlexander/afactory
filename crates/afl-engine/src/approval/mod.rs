@@ -5,10 +5,12 @@ pub(crate) mod encoding;
 pub(crate) mod requester;
 pub(crate) mod trust;
 
+pub use crate::subrun::local::RecordedSubrunStatus;
 pub use encoding::{Bindable, ManifestRef};
 pub use requester::{
-    AuthChallenge, RunContext, admit_local_actor, admit_requester, check_run,
-    inspect_auth_challenge, issue_auth_challenge, read_run, recorded_run,
+    AuthChallenge, RunContext, admit_local_actor, admit_requester, admitted_root_id, check_run,
+    inspect_auth_challenge, issue_auth_challenge, read_run, recorded_root_id, recorded_run,
+    recorded_run_challenge, recorded_subrun_status,
 };
 pub use trust::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust, WorkflowPolicy};
 
@@ -760,7 +762,7 @@ fn prepare_inner(
     ttl_ms: Option<i64>,
     record: bool,
 ) -> Result<PreparedDecision> {
-    let run = requester::read_run(store, &spec.run_id, admission.trust)?;
+    let run = requester::read_root_run(store, &spec.run_id, admission.trust)?;
     requester::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
     identifier(&spec.step_id)?;
     digest(&spec.prompt_digest)?;
@@ -872,7 +874,7 @@ pub fn apply_structural_decision(
     if prepared.preimage.consumer_binding.op_id != STRUCTURAL_DECISION_OP {
         return Err(Error::Binding);
     }
-    let run = requester::read_run(store, &key.run_id, admission.trust)?;
+    let run = requester::read_root_run(store, &key.run_id, admission.trust)?;
     let effect_id = hash(prepared.preimage.nonce.as_bytes());
     record_verified(
         store,
@@ -909,7 +911,7 @@ pub(crate) fn structural_choice(
     }
     let receipt = inspect_receipt(store, key)?.ok_or(Error::Binding)?;
     let preimage: Preimage = serde_json::from_str(&receipt.canonical_preimage_jcs)?;
-    let run = requester::read_run(store, &key.run_id, admission.trust)?;
+    let run = requester::read_root_run(store, &key.run_id, admission.trust)?;
     // Consumption checked the receipt's deadline before committing. A later
     // structural replay still verifies its signature with the live revocations.
     if !prepared.verify_inner(&preimage.choice, &receipt, &run, admission, false)? {
@@ -1024,7 +1026,7 @@ fn consume_inner(
     checkpoint: Option<(&FrameKey, &[u8])>,
 ) -> Result<Outcome> {
     let (prepared, status) = inspect(store, request.key)?;
-    let run = requester::read_run(store, &request.key.run_id, admission.trust)?;
+    let run = requester::read_root_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
     record_verified(
         store,

@@ -7,8 +7,8 @@ use afl_engine::{
 };
 
 use super::{
-    Decide, Result, State, Status, advance, emit, execution, host, invalid, io, now, refused,
-    run_pin, terminal, text,
+    Decide, Result, State, Status, advance, emit, execution, host, invalid, io, load_run_pin, now,
+    refused, run_inputs, terminal, text,
 };
 
 pub(super) fn status<'a>(
@@ -53,7 +53,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let state = State::locate(false)?;
     let mut store = state.store(false)?;
     let host = host::Host::load()?;
-    let (context, pin, inputs) = run_pin(
+    let (context, pin) = load_run_pin(
         &state,
         &mut store,
         &args.run.run_id,
@@ -61,6 +61,14 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         false,
         !args.inspect,
     )?;
+    let at = if args.inspect {
+        now()?
+    } else {
+        let root = approval::recorded_root_id(&store, &context.run_id).map_err(refused)?;
+        store.record_run_utc_upper(&root, now()?).map_err(refused)?
+    };
+    approval::check_run(&context, &pin.trust, &host.revoked_principals, at).map_err(refused)?;
+    let inputs = run_inputs(&state, &context)?;
     if terminal(&store, &context)?.is_some() {
         return Err(refused("run is already terminal"));
     }

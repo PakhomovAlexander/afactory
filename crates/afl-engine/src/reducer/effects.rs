@@ -270,6 +270,9 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
+        if operation == crate::subrun::SUBRUN_OP_ID {
+            return self.spawn_subrun(step, state, journal);
+        }
         if journal.as_ref().is_none_or(|j| j.execution.is_none()) {
             return Err(Error::AdapterUnavailable(operation.into()));
         }

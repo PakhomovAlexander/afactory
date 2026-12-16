@@ -2,6 +2,7 @@
 use crate::model::{Trust, Type};
 
 pub(crate) const AGENT: &str = "@std/agent@1";
+pub(crate) const CONTROL: &str = "@std/control@1";
 pub(crate) const BENCH: &str = "@af/bench@1";
 pub(crate) const GIT: &str = "@af/git@1";
 pub(crate) const GITHUB: &str = "@af/github@2";
@@ -40,18 +41,13 @@ pub(crate) const PACKAGES: &[&str] = &[
 ];
 
 pub(crate) fn known_package(package: &str) -> bool {
-    PACKAGES.contains(&package) || package == "@std/control@1"
+    PACKAGES.contains(&package) || package == CONTROL
 }
 
 pub(crate) fn deferred(name: &str) -> bool {
     name.starts_with("@std/bytestore@")
         || name.starts_with("@std/memory@")
         || name.starts_with("@std/calendar@")
-        || name.starts_with("@std/control@")
-            && name
-                .split('.')
-                .next_back()
-                .is_some_and(|op| op.split('@').next() == Some("spawn_subrun"))
 }
 
 pub(crate) fn domain(package: &str, name: &str) -> Option<Type> {

@@ -72,7 +72,9 @@ pub enum EffectClass {
 /// The effect class of a bundled operation at signed admission and dispatch.
 pub fn effect_class(id: &str) -> Option<EffectClass> {
     Some(match id {
-        "@std/control@1.decide@1" | "@af/podcast@1.script_outline@1" => EffectClass::Pure,
+        "@std/control@1.decide@1"
+        | "@std/control@1.spawn_subrun@1"
+        | "@af/podcast@1.script_outline@1" => EffectClass::Pure,
         op if is_remote_mutation(op) => EffectClass::ReconcilableMutation,
         "@af/git@1.fetch_pr@1"
         | "@af/github@2.fetch_issue@2"

@@ -7,10 +7,12 @@ use std::{
 };
 
 use afl_engine::{
-    approval::{self, Proof, RunContext, VerifiedTrust},
+    approval::{self, Proof, RecordedSubrunStatus, RunContext, VerifiedTrust},
     reducer::{
         self, Program,
-        execution::{AdmittedExecution, DecisionResponse, builtin_bench, builtin_review},
+        execution::{
+            AdmittedExecution, DecisionResponse, builtin_bench, builtin_review, builtin_subrun,
+        },
     },
     storage::{DecisionKey, FrameKey, Store},
 };
@@ -183,6 +185,10 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
 }
 
 fn now() -> Result<i64> {
+    #[cfg(test)]
+    if let Ok(now) = std::env::var("AF_TEST_AFL_UTC_MS") {
+        return now.parse().map_err(refused);
+    }
     #[cfg(test)]
     if let Some(clock) = execution::fixture_clock().map_err(refused)? {
         // Keep CLI admission on the same timeline as the reducer's clock bounds.
@@ -416,6 +422,7 @@ impl LoadedPin {
                 local_git::handles(operation)
                     || builtin_review(operation).is_some()
                     || builtin_bench(operation).is_some()
+                    || builtin_subrun(operation).is_some()
             }) {
                 verified
                     .check_execution_operation(operation)
@@ -463,6 +470,16 @@ impl LoadedPin {
         serde_json::to_vec(self.program.ir()).map_err(refused)
     }
 
+    fn locator(state: &State, id: &str) -> Result<(Pin, Option<afl_engine::publication::Pin>)> {
+        let bytes = state.get("pin", id)?;
+        let public: Option<afl_engine::publication::Pin> = serde_json::from_str(&bytes).ok();
+        let locator = match &public {
+            Some(pin) => state.get("pin-locator", &pin.lock_digest)?,
+            None => bytes,
+        };
+        Ok((serde_json::from_str(&locator).map_err(refused)?, public))
+    }
+
     fn reopen(state: &State, id: &str, host: &host::Host, allow_unsafe: bool) -> Result<Self> {
         Self::reopen_with_trust(state, id, |trust| host.verify(trust, allow_unsafe, now()?))
     }
@@ -472,13 +489,7 @@ impl LoadedPin {
         id: &str,
         verify_trust: impl FnOnce(&str) -> Result<(VerifiedTrust, bool)>,
     ) -> Result<Self> {
-        let bytes = state.get("pin", id)?;
-        let public: Option<afl_engine::publication::Pin> = serde_json::from_str(&bytes).ok();
-        let locator = match &public {
-            Some(pin) => state.get("pin-locator", &pin.lock_digest)?,
-            None => bytes,
-        };
-        let pin: Pin = serde_json::from_str(&locator).map_err(refused)?;
+        let (pin, public) = Self::locator(state, id)?;
         let loaded = Self::load(
             pin.source.clone(),
             pin.env.clone(),
@@ -803,6 +814,29 @@ fn terminal_frame() -> FrameKey {
 const TERMINAL_SCHEMA: &str = "afl/cli-terminal@1";
 
 fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<'a>>> {
+    let child = match approval::recorded_subrun_status(store, &context.run_id).map_err(refused)? {
+        Some(RecordedSubrunStatus::Unadmitted) => return Ok(None),
+        Some(RecordedSubrunStatus::Settled(child)) => Some(child),
+        Some(RecordedSubrunStatus::Admitted) | None => None,
+    };
+    if let Some(child) = child {
+        let reason = child.output_summary;
+        let terminal = match child.status.as_str() {
+            "succeeded" => {
+                let outputs: Value = serde_json::from_str(&reason).map_err(refused)?;
+                if digest(&af_contracts::canonical_json::canonicalize(&outputs).map_err(refused)?)
+                    != child.outputs_digest
+                {
+                    return Err(refused("invalid subrun output binding"));
+                }
+                TerminalOutcome::Succeeded { outputs }
+            }
+            "cancelled" => TerminalOutcome::Cancelled { reason },
+            "failed" => TerminalOutcome::Failed { reason },
+            _ => return Err(refused("invalid subrun status")),
+        };
+        return Ok(Some(Status::terminal(context, terminal)));
+    }
     store
         .checkpoint(&context.run_id, &terminal_frame())
         .map_err(refused)?
@@ -895,6 +929,12 @@ fn advance<'a>(
             | reducer::Error::UnknownOutcome(_)
             | reducer::Error::UncertainDispatch { .. }
             | reducer::Error::Deadline
+            | reducer::Error::SubrunCapacity
+            | reducer::Error::Subrun(
+                afl_engine::subrun::Error::Store(_)
+                | afl_engine::subrun::Error::Json(_)
+                | afl_engine::subrun::Error::UnresolvedLaunch { .. },
+            )
             | reducer::Error::PinMismatch),
         ) => return Err(refused(error)),
         Err(error) => TerminalOutcome::Failed {
@@ -915,22 +955,20 @@ fn advance<'a>(
     Ok(Status::terminal(context, outcome))
 }
 
-fn run_pin(
+fn load_run_pin(
     state: &State,
     store: &mut Store,
     id: &str,
     host: &host::Host,
     allow_unsafe: bool,
     record_time: bool,
-) -> Result<(RunContext, LoadedPin, Inputs)> {
-    let header = store
-        .run(id)
-        .map_err(refused)?
-        .ok_or_else(|| refused("run was not found"))?;
+) -> Result<(RunContext, LoadedPin)> {
+    let root = approval::admitted_root_id(store, id).map_err(refused)?;
+    let header = approval::recorded_run(store, id).map_err(refused)?;
     let admission_time = |store: &mut Store| {
         let observed = now()?;
         if record_time {
-            store.record_run_utc_upper(id, observed).map_err(refused)
+            store.record_run_utc_upper(&root, observed).map_err(refused)
         } else {
             Ok(observed)
         }
@@ -939,21 +977,65 @@ fn run_pin(
         host.verify(trust, allow_unsafe, admission_time(store)?)
     })?;
     let context = approval::read_run(store, id, &pin.trust).map_err(refused)?;
+    if context.workflow != pin.program.ir().workflow_id {
+        return Err(refused("run workflow differs from the Pin"));
+    }
     if context.started_by != host.actor(pin.unsafe_local)? {
         return Err(refused(
             "the current host principal differs from the run starter",
         ));
     }
-    approval::check_run(
-        &context,
-        &pin.trust,
-        &host.revoked_principals,
-        admission_time(store)?,
+    Ok((context, pin))
+}
+
+fn run_inputs(state: &State, context: &RunContext) -> Result<Inputs> {
+    Inputs::parse(state.get("inputs", &context.inputs_digest)?)
+        .map_err(|error| refused(error.message))
+}
+
+fn reconcile_revoked(state: &State, store: &mut Store, id: &str, host: &host::Host) -> Result<()> {
+    let revoked = &host.revoked_principals;
+    if revoked.is_empty() {
+        return Ok(());
+    }
+    let challenge = approval::recorded_run_challenge(store, id).map_err(refused)?;
+    let context = challenge.run();
+    if !revoked.contains(&context.started_by) && !revoked.contains(&context.on_behalf_of) {
+        return Ok(());
+    }
+    let Some(binding) = execution::BoundExecution::open(state, context)? else {
+        return Ok(());
+    };
+    let operation = afl_engine::subrun::SUBRUN_OP_ID;
+    if binding.policy().operations.get(operation) != builtin_subrun(operation).as_ref() {
+        return Ok(());
+    }
+    if context.started_by != host.actor(false)? {
+        return Err(refused(
+            "the current host principal differs from the run starter",
+        ));
+    }
+    let (pin, _) = LoadedPin::locator(state, &context.pin_digest)?;
+    let trust_bytes = read_text(&pin.trust)?;
+    if digest(trust_bytes.as_bytes()) != pin.trust_document_digest {
+        return Err(refused("trust document differs from the signed run Pin"));
+    }
+    // Check signatures and scope at the authenticated challenge's issuance.
+    // This trust is consumed only by reconciliation and never by advance.
+    let (trust, _) = host.verify(&trust_bytes, false, challenge.issued_at_ms())?;
+    let clock = binding.settlement_clock(host)?;
+    reducer::execution::reconcile_revoked_subruns(
+        store,
+        context,
+        &trust,
+        revoked,
+        binding.policy(),
+        clock,
     )
     .map_err(refused)?;
-    let inputs = Inputs::parse(state.get("inputs", &context.inputs_digest)?)
-        .map_err(|error| refused(error.message))?;
-    Ok((context, pin, inputs))
+    Err(refused(approval::Error::Trust(
+        "unresolved or revoked requester or starter",
+    )))
 }
 
 pub(super) fn resume(args: &Resume) -> i32 {
@@ -961,7 +1043,9 @@ pub(super) fn resume(args: &Resume) -> i32 {
         let state = State::locate(false)?;
         let mut store = state.store(false)?;
         let host = host::Host::load()?;
-        let (context, pin, inputs) = run_pin(
+        let root = approval::admitted_root_id(&store, &args.run.run_id).map_err(refused)?;
+        reconcile_revoked(&state, &mut store, &root, &host)?;
+        let (context, pin) = load_run_pin(
             &state,
             &mut store,
             &args.run.run_id,
@@ -969,7 +1053,32 @@ pub(super) fn resume(args: &Resume) -> i32 {
             args.allow_unsafe_local_trust,
             true,
         )?;
-        advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
+        if root == context.run_id {
+            let at = store.record_run_utc_upper(&root, now()?).map_err(refused)?;
+            approval::check_run(&context, &pin.trust, &host.revoked_principals, at)
+                .map_err(refused)?;
+            let inputs = run_inputs(&state, &context)?;
+            return advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
+                .execution_result(args.run.json);
+        }
+        let (parent, parent_pin) = load_run_pin(&state, &mut store, &root, &host, false, true)?;
+        let at = store.record_run_utc_upper(&root, now()?).map_err(refused)?;
+        approval::check_run(&parent, &parent_pin.trust, &host.revoked_principals, at)
+            .map_err(refused)?;
+        if terminal(&store, &context)?.is_none() {
+            let inputs = run_inputs(&state, &parent)?;
+            advance(
+                &state,
+                &mut store,
+                &parent,
+                &parent_pin,
+                &inputs,
+                &host,
+                None,
+            )?;
+        }
+        terminal(&store, &context)?
+            .unwrap_or_else(|| Status::new(&context, "running"))
             .execution_result(args.run.json)
     };
     finish("resume", &args.run.run_id, args.run.json, run())

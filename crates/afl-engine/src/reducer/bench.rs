@@ -1522,6 +1522,7 @@ mod tests {
 
     fn stub_exec<'a>(host: &'a StubHost, pin: &'a ExecutionPolicy) -> Execution<'a> {
         Execution {
+            subruns: None,
             pin,
             host,
             run: RunContext {

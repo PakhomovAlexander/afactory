@@ -239,13 +239,25 @@ impl Value {
     }
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(crate) struct Bound {
     pub active_ms: u64,
     pub wait_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_admission_wait_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_suspended_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub parent_slot_reacquire_wait_ms: u64,
     pub agent_attempts: u64,
     #[serde(skip)]
     pub steps: u64,
+    #[serde(skip)]
+    pub max_subrun_depth: u8,
 }
 
 impl Bound {
@@ -253,8 +265,14 @@ impl Bound {
         Self::checked(
             self.active_ms.checked_add(rhs.active_ms),
             self.wait_ms.checked_add(rhs.wait_ms),
+            self.child_admission_wait_ms
+                .checked_add(rhs.child_admission_wait_ms),
+            self.child_suspended_ms.checked_add(rhs.child_suspended_ms),
+            self.parent_slot_reacquire_wait_ms
+                .checked_add(rhs.parent_slot_reacquire_wait_ms),
             self.agent_attempts.checked_add(rhs.agent_attempts),
             self.steps.checked_add(rhs.steps),
+            self.max_subrun_depth.max(rhs.max_subrun_depth),
             span,
         )
     }
@@ -263,8 +281,12 @@ impl Bound {
         Self::checked(
             self.active_ms.checked_mul(count),
             self.wait_ms.checked_mul(count),
+            self.child_admission_wait_ms.checked_mul(count),
+            self.child_suspended_ms.checked_mul(count),
+            self.parent_slot_reacquire_wait_ms.checked_mul(count),
             self.agent_attempts.checked_mul(count),
             self.steps.checked_mul(count),
+            if count == 0 { 0 } else { self.max_subrun_depth },
             span,
         )
     }
@@ -273,24 +295,57 @@ impl Bound {
         Self {
             active_ms: self.active_ms.max(rhs.active_ms),
             wait_ms: self.wait_ms.max(rhs.wait_ms),
+            child_admission_wait_ms: self
+                .child_admission_wait_ms
+                .max(rhs.child_admission_wait_ms),
+            child_suspended_ms: self.child_suspended_ms.max(rhs.child_suspended_ms),
+            parent_slot_reacquire_wait_ms: self
+                .parent_slot_reacquire_wait_ms
+                .max(rhs.parent_slot_reacquire_wait_ms),
             agent_attempts: self.agent_attempts.max(rhs.agent_attempts),
             steps: self.steps.max(rhs.steps),
+            max_subrun_depth: self.max_subrun_depth.max(rhs.max_subrun_depth),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn checked(
         active: Option<u64>,
         wait: Option<u64>,
+        child_admission_wait: Option<u64>,
+        child_suspended: Option<u64>,
+        parent_slot_reacquire_wait: Option<u64>,
         agents: Option<u64>,
         steps: Option<u64>,
+        max_subrun_depth: u8,
         span: Span,
     ) -> Result<Self> {
-        match (active, wait, agents, steps) {
-            (Some(active_ms), Some(wait_ms), Some(agent_attempts), Some(steps)) => Ok(Self {
+        match (
+            active,
+            wait,
+            child_admission_wait,
+            child_suspended,
+            parent_slot_reacquire_wait,
+            agents,
+            steps,
+        ) {
+            (
+                Some(active_ms),
+                Some(wait_ms),
+                Some(child_admission_wait_ms),
+                Some(child_suspended_ms),
+                Some(parent_slot_reacquire_wait_ms),
+                Some(agent_attempts),
+                Some(steps),
+            ) => Ok(Self {
                 active_ms,
                 wait_ms,
+                child_admission_wait_ms,
+                child_suspended_ms,
+                parent_slot_reacquire_wait_ms,
                 agent_attempts,
                 steps,
+                max_subrun_depth,
             }),
             _ => Err(error("E0701", span, "resource bound overflow")),
         }

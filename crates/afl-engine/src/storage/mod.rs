@@ -266,6 +266,24 @@ impl Store {
         schema::open(path.as_ref())
     }
 
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn subrun_fixture(directory: &Path, create: bool) -> Result<Self> {
+        // Exercise durable transitions from the same admitted-parent fixture as
+        // the SQLite lifecycle tests, independently of sandbox UID translation.
+        let location = path::Location::fixture_parent(directory, "run.sqlite")?;
+        if create {
+            schema::create_admitted(&location)
+        } else {
+            schema::open_admitted(&location)
+        }
+    }
+
+    pub(crate) fn subrun_execution_lease(
+        &self,
+    ) -> Result<Option<nix::fcntl::Flock<std::fs::File>>> {
+        self.location.subrun_execution_lease()
+    }
+
     pub fn record_run(&mut self, run_id: &str, header: &RunHeader) -> Result<()> {
         let tx = self.writer()?;
         if tx.execute(
@@ -941,6 +959,60 @@ impl Store {
             ))
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// An ambiguous observation can be recorded without an operation attempt.
+    /// A claimed attempt can also survive a crash while its effect is reserved.
+    pub(crate) fn unresolved_effect(&self, run_id: &str) -> Result<Option<EffectKey>> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT effects.authority_id, effects.effect_id
+                 FROM effects LEFT JOIN operation_attempts USING (authority_id, effect_id)
+                 WHERE effects.run_id = ?1 AND state != 'completed'
+                   AND (state = 'ambiguous' OR launched = 1)
+                 ORDER BY effects.authority_id, effects.effect_id LIMIT 1",
+                [run_id],
+                |row| {
+                    Ok(EffectKey {
+                        authority_instance_id: row.get(0)?,
+                        effect_id: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn effect_requests(
+        &self,
+        run_id: &str,
+        authority: &str,
+        pending_only: bool,
+    ) -> Result<Vec<EffectRequest>> {
+        let conn = self.connection();
+        let mut statement = conn.prepare(
+            "SELECT effect_id, frame_key, idem, op_id, args_jcs FROM effects
+             WHERE run_id = ?1 AND authority_id = ?2 AND (NOT ?3 OR state != 'completed')
+             ORDER BY effect_id",
+        )?;
+        statement
+            .query_map(params![run_id, authority, pending_only], |row| {
+                Ok(EffectRequest {
+                    key: EffectKey {
+                        authority_instance_id: authority.to_owned(),
+                        effect_id: row.get(0)?,
+                    },
+                    run_id: run_id.to_owned(),
+                    frame: FrameKey(row.get(1)?),
+                    idempotency_key: row.get(2)?,
+                    consumer: ConsumerBinding {
+                        op_id: row.get(3)?,
+                        args_jcs: row.get(4)?,
+                    },
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
     }
 

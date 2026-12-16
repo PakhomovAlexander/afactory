@@ -198,7 +198,7 @@ impl Adapter for OutputHost<'_> {
 fn exercise(rejected: Option<&'static str>, usage: Option<Allowance>) {
     let dir = tempdir().unwrap();
     let fixture = Fixture::new();
-    let body = fixture.trust_body().replace(
+    let body = fixture.trust_body_with_pr_read(false).replace(
         r#"allowed_ops = ["run"]
 allowed_effect_classes = ["sandbox_exec"]
 

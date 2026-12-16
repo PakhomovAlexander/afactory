@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://afactory.dev/schemas/afl-local-subrun-v1.json",
+  "title": "AFL local subrun handoff",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "recorded_at_ms", "record"],
+  "properties": {
+    "schema": { "const": "afl/local-subrun@1" },
+    "recorded_at_ms": { "type": "integer", "minimum": 0 },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parent_run_id", "frame_key", "child_run_id", "child_depth", "workflow_id",
+        "pin_digest", "inputs_digest", "recorded_fence", "propagated_deadline_ms",
+        "propagated_active_deadline_ms", "child_state_bytes", "authority_ops", "state",
+        "outcome"
+      ],
+      "properties": {
+        "parent_run_id": { "type": "string", "minLength": 1 },
+        "frame_key": { "type": "string", "pattern": "^fk1:.+$" },
+        "child_run_id": { "type": "string", "pattern": "^subrun:[0-9a-f]{64}$" },
+        "child_depth": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "workflow_id": { "type": "string", "minLength": 1 },
+        "pin_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "inputs_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "recorded_fence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["owner_epoch", "generation"],
+          "properties": {
+            "owner_epoch": { "type": "integer", "minimum": 0 },
+            "generation": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "propagated_deadline_ms": { "type": "integer", "minimum": 0 },
+        "propagated_active_deadline_ms": { "type": "integer", "minimum": 0 },
+        "child_state_bytes": { "type": "integer", "minimum": 1, "maximum": 196608 },
+        "authority_ops": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+        "state": { "const": "recorded" },
+        "outcome": { "type": "null" }
+      }
+    }
+  }
+}

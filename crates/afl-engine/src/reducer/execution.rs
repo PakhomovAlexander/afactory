@@ -2,6 +2,7 @@
 //! clock calibration and signing are supplied by the trusted embedding host.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -23,9 +24,10 @@ use crate::{
         self, Admission, DecisionSpec, GitSubject, PreparedDecision, RunContext, SignedDecision,
         VerifiedTrust,
         encoding::{canonical, hash},
-        requester::{check_run, read_run},
+        requester::{check_run, read_root_run},
     },
     storage::{EffectRequest, FrameKey, RunClock, Store, SuspendWaitRecord},
+    subrun::SubrunCoordinator,
 };
 
 /// One live sample from the trusted host. Only its conservative evidence
@@ -84,6 +86,7 @@ pub(super) struct Execution<'a> {
     pub(super) run: RunContext,
     pub(super) wall_ms: u64,
     pub(super) run_ceiling: Allowance,
+    pub(super) subruns: Option<super::subruns::RunScope<'a>>,
 }
 
 /// Resolved durable memory binding passed to an admitted agent/provider invocation.
@@ -355,11 +358,25 @@ impl BenchHarnessAnchor {
     }
 }
 
+/// A child loaded by the embedding host through its content-addressed Pin reader.
+pub struct PinnedSubrun {
+    pub program: Program,
+    pub policy: Value,
+    pub env: Value,
+}
+
 pub trait Host {
     fn trust(&self) -> &VerifiedTrust;
     fn clock(&self) -> Result<ClockSample>;
     fn revoked(&self) -> Result<BTreeSet<String>>;
     fn cancellation(&self) -> &AtomicBool;
+
+    /// Resolve the exact child Pin under the same authenticated trust.
+    fn subrun(&self, _pin_digest: &str) -> Result<PinnedSubrun> {
+        Err(Error::AdapterUnavailable(
+            crate::subrun::SUBRUN_OP_ID.into(),
+        ))
+    }
 
     /// Return an independently admitted adapter whose declaration matches the call pin.
     fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)>;
@@ -535,6 +552,19 @@ impl Adapter for Connector {
     }
 }
 
+/// Pin for the reducer-owned host effect.
+pub fn builtin_subrun(operation: &str) -> Option<OperationPin> {
+    (operation == crate::subrun::SUBRUN_OP_ID).then(|| OperationPin {
+        adapter_digest: hash(b"afl/local-subrun@1"),
+        authority_instance_id: "afl/local-subrun@1".into(),
+        kind: DispatchKind::Local,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        },
+    })
+}
+
 /// Declaration of the shipped, deterministic review operations.
 pub fn builtin_review(operation: &str) -> Option<OperationPin> {
     super::review::registered(operation).then(|| OperationPin {
@@ -645,7 +675,21 @@ impl Program {
         pin: &ExecutionPolicy,
         host: &dyn Host,
     ) -> Result<super::Outcome> {
-        let run = read_run(store, run_id, host.trust())?;
+        self.execute_with_owner(store, run_id, inputs, policy, pin, host, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_with_owner(
+        &self,
+        store: &mut Store,
+        run_id: &str,
+        inputs: &Value,
+        policy: &Value,
+        pin: &ExecutionPolicy,
+        host: &dyn Host,
+        owner: Option<&RefCell<SubrunCoordinator>>,
+    ) -> Result<super::Outcome> {
+        let run = read_root_run(store, run_id, host.trust())?;
         if run != self.execution_context(run.clone(), inputs, policy, pin)? {
             return Err(Error::PinMismatch);
         }
@@ -657,7 +701,7 @@ impl Program {
         )?;
         let mut state = self.bind(inputs, policy)?;
         state.values.insert("env".into(), env);
-        self.execute_bound(store, run, state, pin, host)
+        self.execute_bound(store, run, state, pin, host, owner)
     }
 
     /// Execute with an embedding host's verified Pin while retaining the exact
@@ -668,12 +712,20 @@ impl Program {
         binding: AdmittedExecution<'_>,
         host: &dyn Host,
     ) -> Result<super::Outcome> {
-        let run = read_run(store, &binding.run.run_id, host.trust())?;
+        let run = read_root_run(store, &binding.run.run_id, host.trust())?;
         if &run != binding.run || run.workflow != self.ir.workflow_id {
             return Err(Error::PinMismatch);
         }
         let state = self.bind_with_env(binding.inputs, binding.policy, binding.env)?;
-        self.execute_bound(store, run, state, binding.execution, host)
+        self.execute_bound(store, run, state, binding.execution, host, None)
+    }
+
+    pub(super) fn execution_limits(&self) -> Option<&Value> {
+        self.ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == "$limits" && op.op == "limits")
+            .map(|op| &op.operands)
     }
 
     fn execute_bound(
@@ -683,13 +735,10 @@ impl Program {
         mut state: super::State,
         pin: &ExecutionPolicy,
         host: &dyn Host,
+        owner: Option<&RefCell<SubrunCoordinator>>,
     ) -> Result<super::Outcome> {
         let limits = self
-            .ir
-            .opcodes
-            .iter()
-            .find(|op| op.path == "$limits" && op.op == "limits")
-            .map(|op| &op.operands)
+            .execution_limits()
             .ok_or(Error::Invalid("compiled execution limits"))?;
         let wall_ms = limits["max_wall_ms"]
             .as_u64()
@@ -700,14 +749,33 @@ impl Program {
                 run_ceiling.cost_microusd.min(usd.saturating_mul(1_000_000));
         }
         let run_id = run.run_id.clone();
-        let execution = Execution {
+        let mut execution = Execution {
             pin,
             host,
             run,
             wall_ms,
             run_ceiling,
+            subruns: None,
         };
-        execution.with_admission(store, |_, _, _| Ok(()))?;
+        let has_subruns = pin.operations.contains_key(crate::subrun::SUBRUN_OP_ID);
+        let local_owner = (has_subruns && owner.is_none())
+            .then(super::subruns::coordinator)
+            .transpose()?;
+        let coordinator = owner.or(local_owner.as_ref()).filter(|_| has_subruns);
+        let _lease;
+        if let Some(coordinator) = coordinator {
+            _lease = store
+                .subrun_execution_lease()?
+                .ok_or(Error::SubrunCapacity)?;
+            execution.subruns = Some(super::subruns::RunScope::root(
+                coordinator,
+                store,
+                &execution,
+                limits,
+            )?);
+        } else {
+            execution.with_admission(store, |_, _, _| Ok(()))?;
+        }
         state.values.insert(
             "run".into(),
             json!({
@@ -719,8 +787,88 @@ impl Program {
             "$owners".into(),
             serde_json::to_value(host.trust().groups())?,
         );
-        self.reduce(store, &run_id, state, None, Some(&execution))
+        let result = self.reduce(store, &run_id, state, None, Some(&execution));
+        if let Some(coordinator) = coordinator
+            && matches!(&result, Err(Error::Deadline | Error::Approval(_)))
+        {
+            crate::subrun::local::cancel_root(
+                store,
+                &run_id,
+                "parent deadline or cancellation",
+                settlement_time(host.clock()?.evidence, &pin.origin, pin.max_slew_ppm)?,
+                Some(&mut coordinator.borrow_mut()),
+            )?;
+        }
+        result
     }
+}
+
+fn project_utc(now: &ClockEvidence, origin: &ClockEvidence, max_slew_ppm: u32) -> Result<i64> {
+    let elapsed = now
+        .boot_ms
+        .checked_sub(origin.boot_ms)
+        .ok_or(Error::Deadline)?;
+    if origin.boot_id.is_empty() || origin.boot_id != now.boot_id || origin.utc_upper_ms < 0 {
+        return Err(Error::Deadline);
+    }
+    let adjustment = (u128::from(elapsed) * u128::from(max_slew_ppm)).div_ceil(1_000_000);
+    let projected = i64::try_from(u128::from(elapsed) + adjustment)
+        .ok()
+        .and_then(|elapsed| origin.utc_upper_ms.checked_add(elapsed))
+        .ok_or(Error::Deadline)?;
+    Ok(projected.max(now.utc_upper_ms))
+}
+
+fn settlement_time(now: ClockEvidence, origin: &ClockEvidence, max_slew_ppm: u32) -> Result<i64> {
+    // The absolute host sample can date terminal cleanup across a boot change.
+    // Execution still requires continuity with the admitted origin.
+    if now.utc_upper_ms < 0 {
+        return Err(Error::Deadline);
+    }
+    Ok(project_utc(&now, origin, max_slew_ppm).unwrap_or(now.utc_upper_ms))
+}
+
+/// Settle descendants of a revoked, signed execution without granting dispatch authority.
+/// The trust is used solely for historical requester-proof verification.
+pub fn reconcile_revoked_subruns(
+    store: &mut Store,
+    run: &RunContext,
+    trust: &VerifiedTrust,
+    revoked: &BTreeSet<String>,
+    pin: &ExecutionPolicy,
+    clock: ClockEvidence,
+) -> Result<()> {
+    reconcile_revoked_subruns_with_owner(store, run, trust, revoked, pin, clock, None)
+}
+
+pub(crate) fn reconcile_revoked_subruns_with_owner(
+    store: &mut Store,
+    run: &RunContext,
+    trust: &VerifiedTrust,
+    revoked: &BTreeSet<String>,
+    pin: &ExecutionPolicy,
+    clock: ClockEvidence,
+    owner: Option<&RefCell<SubrunCoordinator>>,
+) -> Result<()> {
+    let operation = crate::subrun::SUBRUN_OP_ID;
+    if !(revoked.contains(&run.started_by) || revoked.contains(&run.on_behalf_of))
+        || pin.operations.get(operation) != builtin_subrun(operation).as_ref()
+        || read_root_run(store, &run.run_id, trust)? != *run
+    {
+        return Err(Error::PinMismatch);
+    }
+    let settled_at_ms = settlement_time(clock, &pin.origin, pin.max_slew_ppm)?;
+    let _lease = store
+        .subrun_execution_lease()?
+        .ok_or(Error::SubrunCapacity)?;
+    crate::subrun::local::cancel_root(
+        store,
+        &run.run_id,
+        "parent requester revoked",
+        settled_at_ms,
+        owner.map(RefCell::borrow_mut).as_deref_mut(),
+    )?;
+    Ok(())
 }
 
 fn utc_upper_bound(pin: &ExecutionPolicy, sample: &ClockSample) -> Result<i64> {
@@ -796,6 +944,14 @@ fn calibrated_clock_keeps_observed_time_distinct_from_expiry_bound() {
 }
 
 impl Execution<'_> {
+    pub(super) fn settlement_time(&self) -> Result<i64> {
+        settlement_time(
+            self.host.clock()?.evidence,
+            &self.pin.origin,
+            self.pin.max_slew_ppm,
+        )
+    }
+
     fn observe_clock(
         &self,
         saved: Option<&RunClock>,
@@ -930,16 +1086,35 @@ impl Execution<'_> {
 
     fn clock_bounds(&self, store: &Store) -> Result<(i64, ClockEvidence, Duration)> {
         // Persist the observation before any refusal, including a wall deadline.
-        let (clock, (utc, now)) = store
-            .update_run_clock(&self.run.run_id, |saved, wait, monitor| {
-                self.observe_clock(saved, self.host.clock()?, wait, monitor)
-            })?;
+        let (clock, (utc, now)) = store.update_run_clock(
+            &self
+                .subruns
+                .as_ref()
+                .and_then(|s| s.requester)
+                .unwrap_or(&self.run)
+                .run_id,
+            |saved, wait, monitor| self.observe_clock(saved, self.host.clock()?, wait, monitor),
+        )?;
         let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
             .checked_sub(elapsed)
             .filter(|ms| *ms > 0)
             .ok_or(Error::Deadline)?;
+        let remaining = if let Some(scope) = &self.subruns {
+            let deadline = scope.wall_deadline_ms.min(
+                scope
+                    .coordinator
+                    .borrow()
+                    .local_active_deadline(&self.run.run_id)
+                    .unwrap_or(i64::MAX),
+            );
+            (clock.utc_upper_ms < deadline)
+                .then(|| remaining.min(clock.utc_upper_ms.abs_diff(deadline)))
+        } else {
+            Some(remaining)
+        }
+        .ok_or(Error::Deadline)?;
         Ok((utc, now, Duration::from_millis(remaining)))
     }
 
@@ -962,7 +1137,12 @@ impl Execution<'_> {
         let utc_hi = now.utc_upper_ms;
         let revoked = self.host.revoked()?;
         let trust = self.host.trust();
-        check_run(&self.run, trust, &revoked, utc_hi)?;
+        let requester = self
+            .subruns
+            .as_ref()
+            .and_then(|scope| scope.requester)
+            .unwrap_or(&self.run);
+        check_run(requester, trust, &revoked, utc_hi)?;
         if self
             .host
             .cancellation()

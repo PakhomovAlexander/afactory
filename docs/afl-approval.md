@@ -143,6 +143,9 @@ observe the durable result or wait boundary. A run waiting for a signature repor
 `waiting_decision` with the active frame and its pending decision. A terminal run
 reports empty `active_frames` and `pending_decisions`. Resume revalidates the pin
 and admission and passes the saved inputs and checkpoints to the durable reducer.
+A local subrun is visible by its child run ID as soon as its parent records the handoff.
+Status and wait report `running` while the handoff is pending and `cancelled` if it is
+settled before admission. Execution still requires admission.
 
 Structural decisions use the signed `@std/control@1.decide@1` workflow operation
 and its package ceiling. Inspect with
