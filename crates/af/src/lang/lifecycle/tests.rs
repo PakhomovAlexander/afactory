@@ -2955,7 +2955,7 @@ dispatch_mode = "local"
         let config: provider::Configuration =
             serde_json::from_value(host["execution"]["providers"]["fixture"].clone()).unwrap();
         let adapter_digest = digest(&serde_json::to_vec(&config).unwrap());
-        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let pin = f.pin(&model_workflow(PROVIDER_WORKFLOW), true);
         let replacement_state = replacement.dir.path().join("state/afl");
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new()
@@ -2985,9 +2985,9 @@ dispatch_mode = "local"
             "lease_id":grant["lease_id"], "adapter_digest":adapter_digest, "run_id":"fixture-run",
             "frame":"fk1:response", "idempotency_key":"provider-recovery", "operation":PROVIDER,
             "provider":"fixture", "read_only":true, "timeout_ms":30000,
-            "ceiling":{"cost_microusd":250000,"tokens":120},
+            "ceiling":{"cost_microusd":250000,"tokens":MODEL_ATTEMPT_TOKENS},
             "arguments":{"provider":"fixture","model":"fixture-model","effort":"low",
-                "max_output_tokens":20,"context":{"include":["fixture prompt"],"mounts":{},"max_tokens":100}}
+                "max_output_tokens":20,"context":{"include":["fixture prompt"],"mounts":{},"max_tokens":MODEL_CONTEXT_TOKENS}}
         });
         let mut dispatch =
             worker_request(&first_socket, "POST", "/v1/worker/dispatch", Some(&request));
@@ -3821,7 +3821,7 @@ workflow unavailable {{
         let f = Fixture::new();
         let listener = configure(&f, "unsupported-backend");
         f.write("inputs.json", "{}");
-        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let pin = f.pin(&model_workflow(PROVIDER_WORKFLOW), true);
         let refused = f.run(
             &[
                 "auth-challenge",
@@ -3848,7 +3848,7 @@ workflow unavailable {{
         let f = Fixture::new();
         let _listener = configure(&f, "afl-https-inference");
         f.write("inputs.json", "{}");
-        let pin = f.pin(PROVIDER_WORKFLOW, true);
+        let pin = f.pin(&model_workflow(PROVIDER_WORKFLOW), true);
         let challenge = f.requester_challenge(&pin);
         let preimage: Value =
             serde_json::from_str(challenge["canonical_preimage_jcs"].as_str().unwrap()).unwrap();

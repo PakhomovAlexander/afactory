@@ -568,7 +568,7 @@ impl Ir {
 }
 
 const IDENTITY_OPCODES: &[&str] = &[
-    "policy", "limits", "outputs", "context", "memory", "monitor", "let", "require", "escalate",
+    "policy", "limits", "memory", "outputs", "context", "monitor", "let", "require", "escalate",
     "decide", "call", "subflow", "branch", "match", "cleanup", "hook", "parallel", "revise", "for",
     "for_each", "emit", "yield", "continue", "break", "abort",
 ];
