@@ -192,6 +192,20 @@ pub(super) fn verify(
             "target pin would widen the source workflow cost limit".into(),
         ));
     }
+    if let Some(source_wall) = workflow_wall_cap(input.old_ir)
+        && workflow_wall_cap(input.new_ir).is_none_or(|cap| cap > source_wall)
+    {
+        return Err(MigrationError::PinIncompatible(
+            "target pin would widen the source workflow wall-time limit".into(),
+        ));
+    }
+    if let Some(source_active) = workflow_active_wall_cap(input.old_ir)
+        && workflow_active_wall_cap(input.new_ir).is_none_or(|cap| cap > source_active)
+    {
+        return Err(MigrationError::PinIncompatible(
+            "target pin would widen the source workflow active wall-time limit".into(),
+        ));
+    }
 
     // Locate `from_step` in both IRs.
     let old_cut_idx = find_step_index(&input.old_ir.opcodes, input.from_step).ok_or_else(|| {
@@ -695,6 +709,20 @@ fn workflow_cost_cap(ir: &Ir) -> Option<u64> {
         .iter()
         .find(|op| op.path == "$limits" && op.op == "limits")
         .and_then(|op| op.operands["max_cost_usd"].as_u64())
+}
+
+fn workflow_wall_cap(ir: &Ir) -> Option<u64> {
+    ir.opcodes
+        .iter()
+        .find(|op| op.path == "$limits" && op.op == "limits")
+        .and_then(|op| op.operands["max_wall_ms"].as_u64())
+}
+
+fn workflow_active_wall_cap(ir: &Ir) -> Option<u64> {
+    ir.opcodes
+        .iter()
+        .find(|op| op.path == "$limits" && op.op == "limits")
+        .and_then(|op| op.operands["max_active_wall_ms"].as_u64())
 }
 
 pub(super) fn check_programs(input: &VerificationInput<'_>) -> Result<(), MigrationError> {

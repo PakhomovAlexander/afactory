@@ -1932,7 +1932,7 @@ impl BoundExecution {
         pin: &LoadedPin,
         host: &host::Host,
     ) -> Result<()> {
-        Self::bind_with_ceiling(state, run, pin, host, None)
+        Self::bind_with_source(state, run, pin, host, None)
     }
 
     pub(super) fn bind_for_cutover(
@@ -1942,20 +1942,20 @@ impl BoundExecution {
         host: &host::Host,
         source: &RunContext,
     ) -> Result<()> {
-        let ceiling = Self::open(state, source)?.map(|binding| binding.policy.run_ceiling);
-        Self::bind_with_ceiling(state, run, pin, host, ceiling)
+        let source_policy = Self::open(state, source)?.map(|binding| binding.policy);
+        Self::bind_with_source(state, run, pin, host, source_policy)
     }
 
-    fn bind_with_ceiling(
+    fn bind_with_source(
         state: &State,
         run: &mut RunContext,
         pin: &LoadedPin,
         host: &host::Host,
-        source_ceiling: Option<Allowance>,
+        source_policy: Option<ExecutionPolicy>,
     ) -> Result<()> {
         let config = host.execution.as_ref().filter(|_| !pin.unsafe_local);
-        if let Some(ceiling) = source_ceiling
-            && config.map(|config| config.run_ceiling) != Some(ceiling)
+        if let Some(source) = &source_policy
+            && config.map(|config| config.run_ceiling) != Some(source.run_ceiling)
         {
             return Err(refused("AFL execution ceilings differ from the source run"));
         }
@@ -2085,16 +2085,20 @@ impl BoundExecution {
                 &mut operations,
             )?;
         }
-        if source_ceiling.is_none() && operations.is_empty() && providers.is_empty() {
+        if source_policy.is_none() && operations.is_empty() && providers.is_empty() {
             return Ok(());
         }
         let max_slew_ppm = pin.environment.max_slew_ppm();
+        let origin = match source_policy {
+            Some(source) => source.origin,
+            None => config.clock.read(max_slew_ppm).map_err(refused)?.evidence,
+        };
         let binding = Self {
             schema: SCHEMA.into(),
             pin_digest: run.pin_digest.clone(),
             random_id: run.run_id.clone(),
             policy: ExecutionPolicy {
-                origin: config.clock.read(max_slew_ppm).map_err(refused)?.evidence,
+                origin,
                 max_slew_ppm,
                 run_ceiling: config.run_ceiling,
                 operations,

@@ -5031,6 +5031,181 @@ workflow unavailable {
     }
 
     #[test]
+    fn restart_preserves_wall_deadline_origin_and_run_clock_across_migrations() {
+        let f = Fixture::new();
+        let _listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let base_wf = r#"workflow "wall-cutover" {
+  limits { max_wall: 5m, max_active_wall: 4m }
+  outputs { value: int }
+  step first { return 1 }
+  step second { return first + 1 }
+  return { value: second }
+}
+"#;
+        let source_pin = f.pin(base_wf, true);
+        let state = State(f.dir.path().join("state/afl"));
+
+        // Pin targets that widen max_wall (6m > 5m) or max_active_wall (5m > 4m).
+        fs::create_dir(f.dir.path().join("wider_wall")).unwrap();
+        f.write(
+            "wider_wall/pipeline.afl",
+            &base_wf.replace("max_wall: 5m", "max_wall: 6m"),
+        );
+        f.json(&["pkg", "lock", "wider_wall/pipeline.afl"], 0, None);
+        let wider_wall_pin = f.json(
+            &[
+                "pin",
+                "wider_wall/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        )["pin_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        fs::create_dir(f.dir.path().join("wider_active")).unwrap();
+        f.write(
+            "wider_active/pipeline.afl",
+            &base_wf.replace("max_active_wall: 4m", "max_active_wall: 5m"),
+        );
+        f.json(&["pkg", "lock", "wider_active/pipeline.afl"], 0, None);
+        let wider_active_pin = f.json(
+            &[
+                "pin",
+                "wider_active/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        )["pin_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Pin a valid continuation keeping the same wall-time allowance.
+        fs::create_dir(f.dir.path().join("next")).unwrap();
+        f.write(
+            "next/pipeline.afl",
+            &base_wf.replace("return first + 1", "return first + 2"),
+        );
+        f.json(&["pkg", "lock", "next/pipeline.afl"], 0, None);
+        let next_pin = f.json(
+            &[
+                "pin",
+                "next/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        )["pin_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (source_run, _) = local_git_cases::signed_start(&f, &source_pin, 0);
+
+        // Widening max_wall or max_active_wall on migration must be refused.
+        let err_wall = f.json(
+            &["restart", &source_run, "--pin", &wider_wall_pin, "--from", "second"],
+            3,
+            None,
+        );
+        assert!(
+            err_wall["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("wall-time limit"),
+            "unexpected wider_wall error: {err_wall}"
+        );
+        let err_active = f.json(
+            &["restart", &source_run, "--pin", &wider_active_pin, "--from", "second"],
+            3,
+            None,
+        );
+        assert!(
+            err_active["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("active wall-time limit"),
+            "unexpected wider_active error: {err_active}"
+        );
+
+        // Record retained run_clock evidence near the 5m (300_000ms) deadline on the source run.
+        let db = rusqlite::Connection::open(state.0.join("runs.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO run_clocks
+                (run_id, boot_id, boot_ms, elapsed_ms, utc_upper_ms,
+                 anchor_boot_ms, anchor_utc_ms, last_raw_utc_ms)
+             VALUES (?1, 'boot-old', 1000, 299000, 1797400000000,
+                     1000, 1797400000000, 1797400000000)
+             ON CONFLICT (run_id) DO UPDATE SET
+                boot_id = excluded.boot_id,
+                boot_ms = excluded.boot_ms,
+                elapsed_ms = excluded.elapsed_ms,
+                utc_upper_ms = excluded.utc_upper_ms,
+                anchor_boot_ms = excluded.anchor_boot_ms,
+                anchor_utc_ms = excluded.anchor_utc_ms,
+                last_raw_utc_ms = excluded.last_raw_utc_ms",
+            rusqlite::params![source_run],
+        )
+        .unwrap();
+
+        // First migration preserves run_clock across cutover.
+        let migrated_1 = f.json(
+            &["restart", &source_run, "--pin", &next_pin, "--from", "second"],
+            0,
+            None,
+        );
+        let target_1 = migrated_1["target_run_id"].as_str().unwrap().to_owned();
+        let (boot_1, elapsed_1, utc_1): (String, i64, i64) = db
+            .query_row(
+                "SELECT boot_id, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
+                [&target_1],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(boot_1, "boot-old");
+        assert_eq!(elapsed_1, 299_000);
+        assert_eq!(utc_1, 1_797_400_000_000);
+
+        // Second repeated migration preserves the same run_clock floor and boot continuity.
+        let migrated_2 = f.json(
+            &["restart", &target_1, "--pin", &next_pin, "--from", "second"],
+            0,
+            None,
+        );
+        let target_2 = migrated_2["target_run_id"].as_str().unwrap().to_owned();
+        let (boot_2, elapsed_2, utc_2): (String, i64, i64) = db
+            .query_row(
+                "SELECT boot_id, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
+                [&target_2],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(boot_2, "boot-old");
+        assert_eq!(elapsed_2, 299_000);
+        assert_eq!(utc_2, 1_797_400_000_000);
+    }
+
+    #[test]
     fn signed_codex_responses_route_settles_once_and_resumes() {
         let reply = codex_completion();
         let f = Fixture::new();

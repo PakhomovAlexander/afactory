@@ -1032,6 +1032,19 @@ impl Store {
             )?;
         }
 
+        // Preserve source run clock continuity (elapsed floor, UTC upper bound, and boot anchors).
+        tx.execute(
+            "INSERT INTO run_clocks (
+                run_id, boot_id, boot_ms, elapsed_ms, utc_upper_ms,
+                anchor_boot_ms, anchor_utc_ms, last_raw_utc_ms
+             )
+             SELECT ?2, boot_id, boot_ms, elapsed_ms, utc_upper_ms,
+                    anchor_boot_ms, anchor_utc_ms, last_raw_utc_ms
+             FROM run_clocks WHERE run_id = ?1
+             ON CONFLICT (run_id) DO NOTHING",
+            params![current.source_run_id, current.target_run_id],
+        )?;
+
         // Compute generation for paid-key COW lineage pointer (O(1), zero payload copy).
         let parent_gen: i64 = tx
             .query_row(
