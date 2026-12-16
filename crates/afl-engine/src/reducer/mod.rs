@@ -282,7 +282,7 @@ impl Program {
         Self::bind_ir(&self.ir, inputs, policy, env)
     }
 
-    pub(crate) fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
+    fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
         if !policy.is_object() {

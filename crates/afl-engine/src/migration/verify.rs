@@ -780,18 +780,6 @@ fn check_inputs_compatible(input: &VerificationInput<'_>) -> Result<(), Migratio
         .filter_map(|v| Some((v.get("name")?.as_str()?, v)))
         .collect();
 
-    let structural_checked = crate::reducer::check_structural_inputs_equal(
-        input.old_ir,
-        input.old_pin_bytes,
-        input.new_ir,
-        input.new_pin_bytes,
-    )
-    .map_err(|_| {
-        MigrationError::PinIncompatible(
-            "existing input resolves to a different value under target pin".into(),
-        )
-    })?;
-
     for (name, old_field) in &old_map {
         let Some(new_field) = new_map.get(name) else {
             return Err(MigrationError::PinIncompatible(format!(
@@ -807,22 +795,38 @@ fn check_inputs_compatible(input: &VerificationInput<'_>) -> Result<(), Migratio
                 "input `{name}` type, constraint, or default changed in target pin"
             )));
         }
-        if !structural_checked
-            && let Some(default) = canonical_default(old_field)
-            && !default_is_constant_literal(default)
-        {
-            let explicitly_supplied = input.source_execution.as_ref().is_some_and(|src| {
-                src.binding
-                    .inputs
-                    .as_object()
-                    .is_some_and(|obj| obj.contains_key(*name))
-            });
-            if !explicitly_supplied
-                && !pin_policy_and_env_identical(input.old_pin_bytes, input.new_pin_bytes)
+    }
+
+    let structural_checked = crate::reducer::check_structural_inputs_equal(
+        input.old_ir,
+        input.old_pin_bytes,
+        input.new_ir,
+        input.new_pin_bytes,
+    )
+    .map_err(|_| {
+        MigrationError::PinIncompatible(
+            "existing input resolves to a different value under target pin".into(),
+        )
+    })?;
+
+    if !structural_checked {
+        for (name, old_field) in &old_map {
+            if let Some(default) = canonical_default(old_field)
+                && !default_is_constant_literal(default)
             {
-                return Err(MigrationError::PinIncompatible(format!(
-                    "input `{name}` has a dynamic default and target pin policy or environment changed"
-                )));
+                let explicitly_supplied = input.source_execution.as_ref().is_some_and(|src| {
+                    src.binding
+                        .inputs
+                        .as_object()
+                        .is_some_and(|obj| obj.contains_key(*name))
+                });
+                if !explicitly_supplied
+                    && !pin_policy_and_env_identical(input.old_pin_bytes, input.new_pin_bytes)
+                {
+                    return Err(MigrationError::PinIncompatible(format!(
+                        "input `{name}` has a dynamic default and target pin policy or environment changed"
+                    )));
+                }
             }
         }
     }
