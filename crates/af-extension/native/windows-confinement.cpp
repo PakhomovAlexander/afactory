@@ -3,6 +3,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <initguid.h>
 #include <fwpmu.h>
@@ -11,8 +12,11 @@
 #include <shlobj.h>
 #include <userenv.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cwchar>
+#include <cwctype>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,6 +39,58 @@ struct Handle {
         if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
         value = nullptr;
     }
+};
+
+struct EnvironmentBlock {
+    std::wstring block;
+
+    static std::wstring upper_name(const std::wstring& entry) {
+        const size_t eq = entry.find(L'=');
+        std::wstring name = eq == std::wstring::npos ? entry : entry.substr(0, eq);
+        for (wchar_t& ch : name) ch = static_cast<wchar_t>(std::towupper(ch));
+        return name;
+    }
+
+    void create_default() {
+        Handle token;
+        require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token.value) != 0,
+                "open process token for default environment");
+        LPVOID raw = nullptr;
+        require(CreateEnvironmentBlock(&raw, token.value, FALSE) != 0 && raw != nullptr,
+                "create default environment block");
+        std::vector<std::wstring> entries;
+        for (const wchar_t* p = static_cast<const wchar_t*>(raw); *p; p += std::wcslen(p) + 1) {
+            entries.emplace_back(p);
+        }
+        DestroyEnvironmentBlock(raw);
+
+        std::wstring sysroot(MAX_PATH, L'\0');
+        const UINT sysroot_len = GetSystemWindowsDirectoryW(sysroot.data(), static_cast<UINT>(sysroot.size()));
+        require(sysroot_len > 0 && sysroot_len < sysroot.size(), "locate SystemRoot");
+        sysroot.resize(sysroot_len);
+
+        bool has_sysroot = false;
+        bool has_windir = false;
+        for (const auto& entry : entries) {
+            const std::wstring name = upper_name(entry);
+            if (name == L"SYSTEMROOT") has_sysroot = true;
+            if (name == L"WINDIR") has_windir = true;
+        }
+        if (!has_sysroot) entries.push_back(L"SystemRoot=" + sysroot);
+        if (!has_windir) entries.push_back(L"windir=" + sysroot);
+
+        std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+            return upper_name(a) < upper_name(b);
+        });
+        block.clear();
+        for (const auto& entry : entries) {
+            block.append(entry);
+            block.push_back(L'\0');
+        }
+        block.push_back(L'\0');
+    }
+
+    LPVOID data() { return block.data(); }
 };
 
 struct ConfinedChild {
@@ -137,6 +193,7 @@ struct Wfp {
         const GUID layers[] = {
             FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4, FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
         };
         for (const auto& layer : layers) {
             FWPM_FILTER0 filter{};
@@ -266,8 +323,50 @@ static int child_probe(wchar_t** argv) {
     require(WSAStartup(MAKEWORD(2, 2), &winsock) == 0, "initialize Winsock");
     for (int family : {AF_INET, AF_INET6}) {
         const SOCKET sock = socket(family, SOCK_RAW, family == AF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6);
-        if (sock != INVALID_SOCKET) closesocket(sock);
-        require(sock == INVALID_SOCKET && WSAGetLastError() == WSAEACCES, "deny raw socket");
+        int wsa_error = sock == INVALID_SOCKET ? WSAGetLastError() : 0;
+        int bind_rc = -2;
+        int send_rc = -2;
+        if (sock != INVALID_SOCKET) {
+            if (family == AF_INET) {
+                sockaddr_in local{};
+                local.sin_family = AF_INET;
+                local.sin_addr.s_addr = htonl(INADDR_ANY);
+                bind_rc = bind(sock, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
+                if (bind_rc == SOCKET_ERROR) {
+                    wsa_error = WSAGetLastError();
+                } else {
+                    sockaddr_in dst{};
+                    dst.sin_family = AF_INET;
+                    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    const char payload[8]{8, 0, 0, 0, 0, 0, 0, 0};
+                    send_rc = sendto(sock, payload, sizeof(payload), 0,
+                                     reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                    if (send_rc == SOCKET_ERROR) wsa_error = WSAGetLastError();
+                }
+            } else {
+                sockaddr_in6 local{};
+                local.sin6_family = AF_INET6;
+                local.sin6_addr = in6addr_any;
+                bind_rc = bind(sock, reinterpret_cast<const sockaddr*>(&local), sizeof(local));
+                if (bind_rc == SOCKET_ERROR) {
+                    wsa_error = WSAGetLastError();
+                } else {
+                    sockaddr_in6 dst{};
+                    dst.sin6_family = AF_INET6;
+                    dst.sin6_addr = in6addr_loopback;
+                    const char payload[8]{128, 0, 0, 0, 0, 0, 0, 0};
+                    send_rc = sendto(sock, payload, sizeof(payload), 0,
+                                     reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                    if (send_rc == SOCKET_ERROR) wsa_error = WSAGetLastError();
+                }
+            }
+            closesocket(sock);
+        }
+        if (wsa_error != WSAEACCES) {
+            std::fprintf(stderr, "raw-socket-diag family=%d sock_ok=%d bind_rc=%d send_rc=%d wsa=%d\n",
+                         family, sock != INVALID_SOCKET ? 1 : 0, bind_rc, send_rc, wsa_error);
+        }
+        require(wsa_error == WSAEACCES, "deny raw socket", static_cast<unsigned long>(wsa_error));
     }
     WSACleanup();
     require(SetEvent(ready) != 0, "signal confined probe completion");
@@ -372,17 +471,26 @@ static DWORD launch(int argc, wchar_t** argv, HANDLE owner, Profile& profile, St
     startup.StartupInfo.hStdError = stdio[2].value;
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION process{};
-    std::wstring sysroot(MAX_PATH, L'\0');
-    const UINT sysroot_len = GetSystemWindowsDirectoryW(sysroot.data(), static_cast<UINT>(sysroot.size()));
-    require(sysroot_len > 0 && sysroot_len < sysroot.size(), "locate SystemRoot");
-    sysroot.resize(sysroot_len);
-    std::wstring env_block = L"SystemRoot=" + sysroot;
-    env_block.push_back(L'\0');
-    env_block.push_back(L'\0');
+    EnvironmentBlock environment;
+    environment.create_default();
+    Handle base_token;
+    require(OpenProcessToken(GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &base_token.value) != 0,
+            "open process token for AppContainer");
+    BYTE admin_sid[SECURITY_MAX_SID_SIZE]{};
+    DWORD admin_sid_size = sizeof(admin_sid);
+    require(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid, &admin_sid_size) != 0,
+            "build Administrators SID");
+    SID_AND_ATTRIBUTES disable_sids[] = {{admin_sid, 0}};
+    Handle restricted_token;
+    require(CreateRestrictedToken(base_token.value, DISABLE_MAX_PRIVILEGE,
+                1, disable_sids, 0, nullptr, 0, nullptr, &restricted_token.value) != 0,
+            "create restricted token for AppContainer");
     require_launcher_alive(owner);
-    require(CreateProcessW(stage.image.c_str(), command.data(), nullptr, nullptr, TRUE,
+    require(CreateProcessAsUserW(restricted_token.value, stage.image.c_str(), command.data(),
+                nullptr, nullptr, TRUE,
                 CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT, env_block.data(), stage.directory.c_str(),
+                    | CREATE_UNICODE_ENVIRONMENT, environment.data(), stage.directory.c_str(),
                 &startup.StartupInfo, &process) != 0, "start suspended AppContainer");
     ConfinedChild child{Handle(process.hProcess), job};
     Handle thread(process.hThread);
@@ -412,14 +520,14 @@ static DWORD launch(int argc, wchar_t** argv, HANDLE owner, Profile& profile, St
         require(WaitForSingleObject(child.process.value, 5000) == WAIT_OBJECT_0,
                 "kill worker on JobObject close");
         constexpr char proof[] = R"({"raw_socket_denied":true,"read_only_mapping":true,"job_kill":true})";
-        constexpr DWORD length = sizeof(proof) - 1;
-        static_assert(length < 256);
-        const unsigned char header[] = {0, 0, 0, static_cast<unsigned char>(length)};
+        constexpr DWORD proof_length = sizeof(proof) - 1;
+        static_assert(proof_length < 256);
+        const unsigned char header[] = {0, 0, 0, static_cast<unsigned char>(proof_length)};
         DWORD written = 0;
         require(WriteFile(stdio[1].value, header, sizeof(header), &written, nullptr)
                     && written == sizeof(header)
-                    && WriteFile(stdio[1].value, proof, length, &written, nullptr)
-                    && written == length, "report Windows native probe");
+                    && WriteFile(stdio[1].value, proof, proof_length, &written, nullptr)
+                    && written == proof_length, "report Windows native probe");
         return 0;
     }
 
@@ -487,10 +595,11 @@ static DWORD supervise(int argc, wchar_t** argv) {
     startup.StartupInfo.hStdError = stdio[2].value;
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION process{};
-    wchar_t environment[2]{};
+    EnvironmentBlock environment;
+    environment.create_default();
     require(CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, TRUE,
                 CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                environment, nullptr, &startup.StartupInfo, &process) != 0,
+                environment.data(), nullptr, &startup.StartupInfo, &process) != 0,
             "start confinement resource owner");
     Handle child(process.hProcess);
     Handle thread(process.hThread);
