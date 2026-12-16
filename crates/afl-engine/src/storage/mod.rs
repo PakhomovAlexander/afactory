@@ -6,13 +6,13 @@
 
 mod clock;
 mod grant;
+mod inspect;
 mod journal;
 #[cfg(test)]
 #[path = "../../../af/src/lang/lifecycle/cluster_slot/journal_executor.rs"]
 mod journal_executor;
 #[doc(hidden)]
 pub mod journal_protocol;
-mod inspect;
 mod memory;
 mod monitor;
 mod path;
