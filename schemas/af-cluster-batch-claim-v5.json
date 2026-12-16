@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:af-cluster-batch-claim:5",
+  "title": "AFL cluster batch claim",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "run_id", "for_batch_id", "slot_id", "status", "receipt_contract_digest",
+    "buffer_batches", "batch_size", "total_shards", "live_receipt_digests", "reserved_receipts"
+  ],
+  "properties": {
+    "schema": { "const": "af/cluster-batch-claim@5" },
+    "run_id": { "$ref": "#/$defs/key-segment" },
+    "for_batch_id": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*$" },
+    "slot_id": { "$ref": "#/$defs/key-segment" },
+    "status": { "enum": ["active", "completed"] },
+    "receipt_contract_digest": { "$ref": "#/$defs/digest" },
+    "buffer_batches": { "type": "integer", "minimum": 1, "maximum": 1024 },
+    "batch_size": { "type": "integer", "minimum": 1, "maximum": 256 },
+    "total_shards": { "type": "integer", "minimum": 0, "maximum": 4294967296 },
+    "live_receipt_digests": {
+      "type": "object",
+      "maxProperties": 1024,
+      "propertyNames": { "pattern": "^(0|[1-9][0-9]{0,9})$" },
+      "additionalProperties": { "$ref": "#/$defs/digest" }
+    },
+    "reserved_receipts": {
+      "type": "array",
+      "maxItems": 1024,
+      "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+    }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "key-segment": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+      "not": { "enum": [".", ".."] }
+    }
+  }
+}

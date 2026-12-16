@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-afl-engine-cluster-etcd-v2",
+  "name": "tests-binaries-afl-engine-cluster-etcd-v2",
+  "kind": "docs",
+  "title": "tests-binaries afl-engine::cluster_etcd_v2",
+  "body": "\"functional\"",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "afl-engine::cluster_etcd_v2"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

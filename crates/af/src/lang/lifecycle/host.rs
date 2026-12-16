@@ -31,6 +31,7 @@ pub(super) struct Host {
     #[serde(default)]
     pub(super) require_inputs_signature: bool,
     pub(super) execution: Option<super::execution::Configuration>,
+    pub(super) cluster: Option<super::cluster_slot::Configuration>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -67,19 +68,9 @@ impl Host {
             }
             Err(error) => return Err(refused(error)),
         };
-        check_root_directories(&path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
-            .open(path)
-            .map_err(refused)?;
-        let metadata = file.metadata().map_err(refused)?;
-        if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(refused(
-                "host admission requires a root-controlled regular file",
-            ));
-        }
-        toml::from_str(&text(file)?).map(Some).map_err(refused)
+        toml::from_str(&text(root_file(&path)?)?)
+            .map(Some)
+            .map_err(refused)
     }
 
     pub(super) fn actor(&self, unsafe_local: bool) -> Result<String> {
@@ -120,6 +111,25 @@ impl Host {
             false,
         ))
     }
+}
+
+pub(super) fn root_file(path: &Path) -> Result<File> {
+    if !path.is_absolute() {
+        return Err(refused("AFL host admission requires an absolute path"));
+    }
+    check_root_directories(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
+        .open(path)
+        .map_err(refused)?;
+    let metadata = file.metadata().map_err(refused)?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(refused(
+            "host admission requires a root-controlled regular file",
+        ));
+    }
+    Ok(file)
 }
 
 pub(super) fn check_root_directories(path: &Path) -> Result<()> {

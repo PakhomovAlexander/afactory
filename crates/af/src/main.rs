@@ -203,6 +203,15 @@ fn help_refusal(error: &str) -> i32 {
 }
 
 fn main() {
+    let mut internal = std::env::args_os().skip(1);
+    if internal.next().as_deref() == Some(std::ffi::OsStr::new("--afl-journal-worker"))
+        && let Some(path) = internal.next()
+        && internal.next().is_none()
+    {
+        let code = i32::from(lang::journal_worker_main(std::path::Path::new(&path)).is_err());
+        std::process::exit(code);
+    }
+
     #[cfg(unix)]
     if std::env::args_os()
         .skip(1)

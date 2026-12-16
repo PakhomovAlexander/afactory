@@ -106,8 +106,11 @@ impl Profile {
         if !label(context) {
             return Err(Failure::InvalidInput);
         }
-        let path = profile_path(context)?;
-        let profile: Self = input(&path, 16_384)?;
+        Self::load_path(&profile_path(context)?)
+    }
+
+    pub(super) fn load_path(path: &Path) -> Result<Self> {
+        let profile: Self = input(path, 16_384)?;
         profile.validate()?;
         Ok(profile)
     }

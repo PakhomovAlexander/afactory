@@ -57,6 +57,48 @@
 The canonical `afl-trust/1` signing body omits an absent or empty `grants` map. A populated map
 binds each delegation's authority group, allowed operations, send limit, and scope keys.
 
+Stage 7A uses the existing root-controlled `/etc/af/host-admission.toml` to opt newly admitted
+`af lang start` runs into cluster coordination. Set `[cluster]` with `profile` pointing to an
+absolute, root-controlled `af/cluster-profile@2` file. The CLI reuses the profile's TLS identity,
+credentials and voter admission checks. The MVCC revision floor applies to a dedicated Etcd
+cluster whose entire keyspace is fenced to the Stage 7A coordinator protocol. Etcd revisions
+are cluster-wide, so reserving an AFL prefix on a shared Etcd cluster is insufficient. Exclude
+foreign writers and foreign leases, and use the engine's configured revision and backend quota
+limits.
+Ordinary coordinator mutations, including compaction watermark publication, share one CAS guard key.
+A single atomic Etcd range comparison also detects writes that leave a newer live key anywhere in
+the cluster. A foreign deletion or foreign lease expiry can still consume MVCC headroom between
+the last revision read and commit. When a successful transaction advances by more than one
+revision from its admission snapshot, the coordinator reports the expected and committed revisions
+and the managed lease-expiry reserve to stderr. This diagnostic cannot undo the commit or attribute
+the drift to a specific writer. Admission reserves the impact of managed ownership lock expirations
+and refuses inconsistent quota or lock prefix responses before issuing the transaction. Each slot
+mutation compares its own lock revision in the same transaction. Recovery lists receipt keys in
+bounded pages, checks the window bitmap and validates the actual receipt bytes against the claim
+before taking ownership. Receipt writes update that claim atomically. Recovery and compaction compare
+the observed revision and claim revision when committing.
+Batch initialization compares the batch's receipt prefix for emptiness in the same
+transaction that creates the claim, installs the window and advances the owner fence.
+
+Resume and decision execution use the recorded cluster identity. Each invocation acquires the
+root slot and renews its lease during execution. Clustered journal writes stage redo on the
+existing host-local SQLite lineage. An Etcd transaction publishes the redo identity while
+comparing the exact slot and lease revisions. SQLite applies the published redo and records its
+settlement in one transaction. The internal CLI worker opens the run's admitted cluster from
+its recorded binding and protected host configuration. The Store opens its journal writer within
+the coordinator-checked operation. It checks the head and live fence after acquiring the SQLite
+writer lock, before commit, and again before reporting success. Each Etcd single-key response must
+agree with the requested key and any supplied count. Inconsistent reads leave pending redo intact.
+A successor can recover a committed settlement if the former owner loses its fence during
+SQLite commit.
+The AFL TLS transport uses a root-controlled curl from the system executable directories and
+a private trust directory under `/tmp`. Projection
+requires a head committed after the current fence was installed. Recovery requires the
+predecessor head to predate the new lease lock. Both verify the staged redo's hash before
+applying it. A successor recovers the last published identity before discarding abandoned
+staging. A waiting run releases ownership and retains its quota. Terminal completion retires
+the slot and releases quota under the live fence.
+
 ---
 
 ## 3. Core Architecture & MVP/RC1 Delivery Boundary

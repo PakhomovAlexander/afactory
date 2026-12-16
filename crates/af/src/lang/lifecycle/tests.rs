@@ -38,6 +38,15 @@ fn fixture_process() {
     crate::cli_main(["af".to_owned()].into_iter().chain(args).map(Into::into));
 }
 
+#[test]
+fn journal_worker_process() {
+    let Some(path) = std::env::var_os("AF_TEST_AFL_JOURNAL_PATH") else {
+        return;
+    };
+    super::journal_worker_main(std::path::Path::new(&path)).unwrap();
+    std::process::exit(0);
+}
+
 // Stop a fixture process immediately after a real Store transaction commits.
 pub(super) fn interrupt_at_commit(store: &mut Store) {
     use afl_engine::storage::{DecisionChange, RunCommit};
@@ -6144,6 +6153,558 @@ workflow unavailable {
             matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
     }
+}
+
+#[path = "../../../../../fixtures/afl-store/etcd_process.rs"]
+mod etcd_process;
+
+fn signed_cluster_fixture(endpoint: &str, gated: bool) -> (Fixture, String, Value, String, String) {
+    let f = Fixture::new();
+    let pin = if gated {
+        let checksum = digest(b"fixture");
+        let content = format!("artifact:{checksum}@text/plain:7");
+        f.write(
+            "inputs.json",
+            &json!({"content": content, "checksum": checksum}).to_string(),
+        );
+        f.pin(DECISION, true)
+    } else {
+        f.write("inputs.json", r#"{"count":3}"#);
+        f.pin(SIMPLE, false)
+    };
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "host.toml",
+        &format!(
+            "{host}\n[cluster]\nprofile = \"unused-by-test\"\ntest_endpoint = {endpoint:?}\n",
+        ),
+    );
+    let challenge = f.requester_challenge(&pin);
+    let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, preimage.as_bytes());
+    let run: Value = serde_json::from_str(preimage).unwrap();
+    let run_id = run["run"]["run_id"].as_str().unwrap().to_owned();
+    (f, pin, challenge, proof, run_id)
+}
+
+#[test]
+fn installed_cli_lifecycle_recovers_real_etcd_root_slot_after_crash() {
+    use afl_engine::cluster::{
+        ClusterCoordinator, EtcdBackend, SlotLifecycle, quota, slot_lock_key,
+    };
+
+    let Some(etcd) = etcd_process::EtcdProcess::start() else {
+        return;
+    };
+    eprintln!("installed AFL CLI real Etcd ready for crash recovery");
+    let (f, pin, challenge, proof, run_id) = signed_cluster_fixture(&etcd.endpoint, false);
+    let run_id = run_id.as_str();
+    let args = Fixture::signed_args(&pin, &challenge, &proof);
+
+    let mut command = f.command(&args);
+    let crashed = command
+        .env("AF_TEST_AFL_STOP_AFTER_DECISION", "0")
+        .env("AF_TEST_AFL_CRASH_WITH_SLOT", "1")
+        .output()
+        .unwrap();
+    assert_eq!(crashed.status.code(), Some(86), "{crashed:?}");
+
+    let mut coord =
+        ClusterCoordinator::connect_etcd(vec![etcd.endpoint.clone()], Default::default()).unwrap();
+    let (before, _) = coord.read_slot(run_id, "root").unwrap();
+    assert_eq!(before.state, SlotLifecycle::Active);
+    let lease = coord
+        .backend()
+        .get(&slot_lock_key(run_id, "root").unwrap())
+        .unwrap()
+        .unwrap()
+        .lease_id
+        .unwrap();
+    f.json(&["resume", run_id], 3, None);
+    coord.backend_mut().revoke_lease(lease).unwrap();
+    assert!(
+        coord
+            .release_owned_root_slot(run_id, "root", &before.fence(), "stale")
+            .is_err()
+    );
+
+    let resumed = f.json(&["resume", run_id], 0, None);
+    assert_eq!(resumed["status"], "succeeded");
+    assert_eq!(resumed["run_id"], run_id);
+    let (after, _) = coord.read_slot(run_id, "root").unwrap();
+    assert_eq!(after.epoch, before.epoch + 2); // reacquire, then fenced retirement
+    assert_eq!(after.state, SlotLifecycle::Completed);
+    assert!(
+        !quota::read_tier(coord.backend(), 0)
+            .unwrap()
+            .0
+            .active
+            .contains_key(run_id)
+    );
+    assert_eq!(f.json(&["resume", run_id], 0, None), resumed);
+}
+
+struct PausedClusterChild(Option<Child>);
+
+impl Drop for PausedClusterChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn check_paused_cluster_takeover(point: &str, gated: bool) {
+    use afl_engine::cluster::{ClusterCoordinator, EtcdBackend, SlotLifecycle, slot_lock_key};
+    use nix::{
+        sys::{
+            signal::{Signal, kill},
+            wait::{WaitPidFlag, WaitStatus, waitpid},
+        },
+        unistd::Pid,
+    };
+    use std::time::{Duration, Instant};
+
+    let Some(etcd) = etcd_process::EtcdProcess::start() else {
+        return;
+    };
+    eprintln!("installed AFL CLI real Etcd ready for {point}");
+    let (f, pin, challenge, proof, run_id) = signed_cluster_fixture(&etcd.endpoint, gated);
+    let mut command = f.command(&Fixture::signed_args(&pin, &challenge, &proof));
+    let hold = f.dir.path().join("journal-writer-acquired");
+    if point == "journal-project-writer" {
+        command.env("AF_TEST_AFL_JOURNAL_HOLD", &hold);
+    }
+    let mut child = PausedClusterChild(Some(
+        command
+            .env("AF_TEST_AFL_PAUSE_CLUSTER", point)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    let pid = Pid::from_raw(child.0.as_ref().unwrap().id().try_into().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WUNTRACED)).unwrap() {
+            WaitStatus::StillAlive if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            WaitStatus::Stopped(stopped, Signal::SIGSTOP) if stopped == pid => break,
+            status @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => {
+                child.0.take();
+                panic!("AFL fixture exited before {point}: {status:?}");
+            }
+            status => panic!("AFL fixture did not stop at {point}: {status:?}"),
+        }
+    }
+    if point == "journal-project-writer" {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !hold.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "projection writer did not signal acquisition"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        db.busy_timeout(Duration::ZERO).unwrap();
+        let locked = db.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+        assert_eq!(
+            locked.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        let pending: bool = db
+            .query_row(
+                "SELECT pending IS NOT NULL FROM cluster_journal WHERE run_id = ?1",
+                [&run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(pending, "projection had settled before the fixture paused");
+        fs::remove_file(&hold).unwrap();
+    }
+    let coord =
+        ClusterCoordinator::connect_etcd(vec![etcd.endpoint.clone()], Default::default()).unwrap();
+    let (before, _) = coord.read_slot(&run_id, "root").unwrap();
+    assert_eq!(before.state, SlotLifecycle::Active);
+    let lock = slot_lock_key(&run_id, "root").unwrap();
+    assert!(
+        coord
+            .backend()
+            .get(&lock)
+            .unwrap()
+            .unwrap()
+            .lease_id
+            .is_some()
+    );
+    coord
+        .check_slot_fence(&run_id, "root", &before.fence())
+        .unwrap();
+
+    let head = coord.root_journal_head(&run_id).unwrap();
+    assert_eq!(
+        head.is_some(),
+        matches!(point, "journal-published" | "journal-project-writer")
+    );
+    f.json(&["resume", &run_id], 3, None);
+
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while coord.backend().get(&lock).unwrap().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "Etcd did not expire the root lease"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        coord
+            .check_slot_fence(&run_id, "root", &before.fence())
+            .is_err()
+    );
+
+    let resumed = f.json(&["resume", &run_id], 0, None);
+    let (resumed, outputs, expected_epoch, signed_receipt) = if gated {
+        assert_eq!(resumed["status"], "waiting_decision");
+        let decision = &resumed["pending_decisions"][0];
+        let preimage = fixture_jcs(&decision["choice_preimages"]["yes"]["canonical_jcs_object"]);
+        let receipt = json!({
+            "schema": "afl/signed-decision@3",
+            "canonical_preimage_jcs": preimage,
+            "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+        });
+        let settled = f.json(
+            &["decide", &run_id, "--step", "allow", "--choice", "yes"],
+            0,
+            Some(&receipt),
+        );
+        (
+            settled,
+            json!({"complete": true}),
+            before.epoch + 3,
+            Some(receipt),
+        )
+    } else {
+        (resumed, json!({"value": 4}), before.epoch + 2, None)
+    };
+    assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert_eq!(resumed["status"], "succeeded");
+    assert_eq!(resumed["outputs"], outputs);
+    let (completed, completed_revision) = coord.read_slot(&run_id, "root").unwrap();
+    assert_eq!(completed.epoch, expected_epoch);
+    assert_eq!(completed.state, SlotLifecycle::Completed);
+
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let completed_head = coord.root_journal_head(&run_id).unwrap().unwrap();
+    let verify = || {
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        for (table, expected) in [
+            ("runs", 1),
+            ("requester_challenges", 1),
+            ("decisions", i64::from(gated)),
+            ("effects", i64::from(gated)),
+            ("operation_attempts", 0),
+            ("decision_uses", i64::from(gated)),
+        ] {
+            let count: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, expected, "{table}");
+        }
+        let proofs: i64 = db
+            .query_row(
+                "SELECT count(*) FROM requester_challenges WHERE proof IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(proofs, 1);
+        if let Some(expected) = &signed_receipt {
+            let receipt: Vec<u8> = db
+                .query_row("SELECT signed_receipt FROM decision_uses", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                &serde_json::from_slice::<Value>(&receipt).unwrap(),
+                expected
+            );
+            let (state, result): (String, Vec<u8>) = db
+                .query_row("SELECT state, result FROM effects", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(state, "completed");
+            assert_eq!(result, br#"{"choice":"yes"}"#);
+        }
+        let fixture: Vec<Vec<u8>> = db
+            .prepare("SELECT checkpoint FROM checkpoints WHERE frame_key = 'fk1:cluster-publication-fixture'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        if matches!(point, "journal-published" | "journal-project-writer") {
+            assert_eq!(fixture, [b"fixture transaction".to_vec()]);
+        } else {
+            assert!(fixture.is_empty());
+        }
+        let pending: i64 = db
+            .query_row(
+                "SELECT count(*) FROM cluster_journal WHERE pending IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0);
+        let checkpoint: Vec<u8> = db
+            .query_row(
+                "SELECT checkpoint FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                [&run_id, terminal_frame().as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let document: Value = serde_json::from_slice(&checkpoint).unwrap();
+        assert_eq!(
+            document,
+            json!({
+                "schema": TERMINAL_SCHEMA, "run_id": run_id, "pin_digest": pin,
+                "status": "succeeded", "outputs": outputs
+            })
+        );
+        let (settled, epoch, applied): (String, i64, bool) = db
+            .query_row(
+                "SELECT settled, epoch, applied FROM cluster_journal WHERE run_id = ?1",
+                [&run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(settled, completed_head);
+        assert_eq!(u64::try_from(epoch).unwrap() + 1, completed.epoch);
+        assert!(applied);
+        let revision: i64 = db
+            .query_row("SELECT revision FROM store_identity", [], |row| row.get(0))
+            .unwrap();
+        let mut statement = db
+            .prepare("SELECT run_id, frame_key, checkpoint FROM checkpoints ORDER BY 1, 2")
+            .unwrap();
+        let checkpoints = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        (revision, checkpoints)
+    };
+    let checkpoint = verify();
+    kill(pid, Signal::SIGCONT).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+            assert_eq!(status.code(), Some(3), "stale fixture exited unexpectedly");
+            break;
+        }
+        assert!(Instant::now() < deadline, "stale fixture did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(f.json(&["resume", &run_id], 0, None), resumed);
+    let (after, after_revision) = coord.read_slot(&run_id, "root").unwrap();
+    assert_eq!(after, completed);
+    assert_eq!(after_revision, completed_revision);
+    assert_eq!(
+        coord.root_journal_head(&run_id).unwrap().as_deref(),
+        Some(completed_head.as_str())
+    );
+    assert_eq!(verify(), checkpoint);
+}
+
+#[test]
+fn installed_cli_lifecycle_recovers_real_etcd_root_slot_while_owner_paused() {
+    check_paused_cluster_takeover("slot-open", false);
+}
+
+#[test]
+fn installed_cli_lifecycle_fences_real_etcd_paused_journal_publication() {
+    check_paused_cluster_takeover("journal-authorized", true);
+}
+
+#[test]
+fn installed_cli_lifecycle_recovers_real_etcd_published_journal_before_projection() {
+    check_paused_cluster_takeover("journal-published", false);
+}
+
+#[test]
+fn installed_cli_lifecycle_recovers_real_etcd_with_projection_writer_acquired() {
+    check_paused_cluster_takeover("journal-project-writer", false);
+}
+
+#[test]
+fn clustered_run_refuses_to_resume_without_its_admitted_profile() {
+    let f = Fixture::new();
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", r#"{"count":3}"#);
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "host.toml",
+        &format!(
+            "{host}\n[cluster]\nprofile = \"unused-by-test\"\ntest_endpoint = \"invalid://etcd\"\n"
+        ),
+    );
+    let challenge = f.requester_challenge(&pin);
+    let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, preimage.as_bytes());
+    f.json(&Fixture::signed_args(&pin, &challenge, &proof), 3, None);
+
+    f.write("host.toml", &host);
+    let run: Value = serde_json::from_str(preimage).unwrap();
+    let run_id = run["run"]["run_id"].as_str().unwrap();
+    let output = f.run(&["resume", run_id], None);
+    assert_eq!(output.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        message.contains("requires its admitted etcd cluster"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn clustered_child_decision_respects_root_slot_ownership_and_takeover() {
+    use afl_engine::cluster::{ClusterCoordinator, EtcdBackend, SlotLifecycle};
+
+    let Some(etcd) = etcd_process::EtcdProcess::start() else {
+        return;
+    };
+    let f = Fixture::new();
+    let mut trust: toml::Table =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    trust.remove("root_signatures");
+    trust.remove("policy_admin_signatures");
+    trust["packages"]["@std/control@1"]["allowed_ops"] =
+        toml::Value::try_from(json!(["decide", "spawn_subrun"])).unwrap();
+    trust["workflows"]["gated"]["allowed_ops"] = toml::Value::try_from(json!([
+        "@std/control@1.spawn_subrun@1",
+        "@std/control@1.decide@1"
+    ]))
+    .unwrap();
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "host.toml",
+        &format!(
+            "{host}\n[cluster]\nprofile = \"unused-by-test\"\ntest_endpoint = {:?}\n",
+            etcd.endpoint
+        ),
+    );
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    let child_pin = f.pin_source("child/child.afl", DECISION, true);
+    let parent_source = format!(
+        r#"afl 1
+import "@std/control@1" as control
+workflow gated {{
+  inputs {{ content: Artifact<text/plain>, checksum: Text }}
+  limits {{ max_wall: 1m, max_active_wall: 30s, max_subrun_depth: 1 }}
+  step child = call control.spawn_subrun@1(
+    target: "gated",
+    pin_digest: "{child_pin}",
+    inputs: {{ content: in.content, checksum: in.checksum }},
+    child_max_active_wall: 20s,
+    child_max_wall: 40s,
+    child_admission_wait: 5s,
+    parent_slot_reacquire_wait: 5s
+  )
+  outputs {{ complete: true }}
+}}
+"#
+    );
+    f.write(
+        "inputs.json",
+        &json!({"content": content, "checksum": checksum}).to_string(),
+    );
+    let parent_pin = f.pin(&parent_source, true);
+    let challenge = f.requester_challenge(&parent_pin);
+    let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, preimage.as_bytes());
+    let run: Value = serde_json::from_str(preimage).unwrap();
+    let root_id = run["run"]["run_id"].as_str().unwrap().to_owned();
+
+    let started = f.json(
+        &Fixture::signed_args(&parent_pin, &challenge, &proof),
+        0,
+        None,
+    );
+    assert_eq!(started["status"], "waiting_decision");
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let child_id: String = db
+        .query_row(
+            "SELECT run_id FROM runs WHERE run_id != ?1",
+            rusqlite::params![&root_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let inspect = f.json(
+        &["decide", &child_id, "--step", "allow", "--inspect"],
+        0,
+        None,
+    );
+    let decision_preimage =
+        fixture_jcs(&inspect["choice_preimages"]["yes"]["canonical_jcs_object"]);
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": decision_preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, decision_preimage.as_bytes())}],
+    });
+
+    // Acquire the root slot with a competing lease: child decision MUST be refused and leave the decision pending.
+    let mut coord =
+        ClusterCoordinator::connect_etcd(vec![etcd.endpoint.clone()], Default::default()).unwrap();
+    let lease = coord.backend_mut().grant_lease(30).unwrap();
+    let _fence = coord
+        .acquire_slot(&root_id, "root", "competing-owner", 0, Some(lease))
+        .unwrap();
+    let head_before = coord.root_journal_head(&root_id).unwrap();
+    f.json(
+        &["decide", &child_id, "--step", "allow", "--choice", "yes"],
+        3,
+        Some(&receipt),
+    );
+    let uses_while_owned: i64 = db
+        .query_row("SELECT count(*) FROM decision_uses", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(uses_while_owned, 0);
+
+    // Revoke the competing lease: child decision MUST now succeed through the fenced root slot without retiring root.
+    coord.backend_mut().revoke_lease(lease).unwrap();
+    let settled = f.json(
+        &["decide", &child_id, "--step", "allow", "--choice", "yes"],
+        0,
+        Some(&receipt),
+    );
+    assert_eq!(settled["status"], "succeeded");
+    assert_eq!(settled["run_id"], child_id);
+    let head_after_child = coord.root_journal_head(&root_id).unwrap();
+    assert_ne!(head_after_child, head_before);
+    let (slot_after_child, _) = coord.read_slot(&root_id, "root").unwrap();
+    assert_ne!(slot_after_child.state, SlotLifecycle::Completed);
+
+    // Resuming the root now completes the parent and retires the root slot.
+    let completed = f.json(&["resume", &root_id], 0, None);
+    assert_eq!(completed["status"], "succeeded");
+    assert_eq!(completed["run_id"], root_id);
+    let (slot_final, _) = coord.read_slot(&root_id, "root").unwrap();
+    assert_eq!(slot_final.state, SlotLifecycle::Completed);
 }
 
 fn stage_7d_command(f: &Fixture, args: &[&str]) -> Command {

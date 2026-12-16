@@ -2412,6 +2412,7 @@ impl BoundExecution {
             pool_env: pin.environment.pool_environment(),
             max_slew_ppm: self.policy.max_slew_ppm,
             cancellation: AtomicBool::new(false),
+            cluster_slot: None,
             connectors,
             bench_harness,
             local_git,
@@ -2440,6 +2441,7 @@ pub(super) struct Runtime<'a> {
     pool_env: &'a afl_engine::pool::Environment,
     max_slew_ppm: u32,
     pub(super) cancellation: AtomicBool,
+    pub(super) cluster_slot: Option<&'a super::cluster_slot::Slot>,
     connectors: BTreeMap<&'a str, (RegisteredConnector<'a>, OperationPin)>,
     bench_harness: Option<(BenchHarnessAdapter<'a>, OperationPin)>,
     local_git: Option<local_git::LocalGit<'a>>,
@@ -2601,6 +2603,9 @@ impl Host for Runtime<'_> {
     }
 
     fn clock(&self) -> reducer::Result<ClockSample> {
+        if let Some(slot) = self.cluster_slot {
+            slot.check()?;
+        }
         self.host
             .execution
             .as_ref()
@@ -2668,6 +2673,9 @@ impl Host for Runtime<'_> {
     }
 
     fn authorize(&self, run: &RunContext, call: &Call<'_>) -> reducer::Result<()> {
+        if let Some(slot) = self.cluster_slot {
+            slot.check()?;
+        }
         if let Some(id) = call.provider {
             let (adapter, _) = self
                 .providers
@@ -6787,6 +6795,7 @@ protected_paths = []
             },
             max_slew_ppm: 100_500,
             cancellation: AtomicBool::new(false),
+            cluster_slot: None,
             connectors: BTreeMap::new(),
             local_git: None,
             local_operations: BTreeMap::new(),
