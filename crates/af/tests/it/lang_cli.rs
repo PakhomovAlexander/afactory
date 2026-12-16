@@ -1066,7 +1066,9 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
         // exact declaration separately to exercise portable policy admission.
         (
             "research-policy.afl",
-            &format!("afl 1\nworkflow research_policy {{\n  policy {{\n{research_policy}  }}\n}}"),
+            &format!(
+                "afl 1\nimport \"@af/git@1\" as git\nworkflow research_policy {{\n  policy {{\n{research_policy}  }}\n}}"
+            ),
         ),
         ("quick.afl", QUICKSTART),
     ] {
