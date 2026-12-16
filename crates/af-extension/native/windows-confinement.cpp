@@ -51,34 +51,37 @@ struct EnvironmentBlock {
         return name;
     }
 
-    void create_default() {
-        Handle token;
-        require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token.value) != 0,
-                "open process token for default environment");
-        LPVOID raw = nullptr;
-        require(CreateEnvironmentBlock(&raw, token.value, FALSE) != 0 && raw != nullptr,
-                "create default environment block");
-        std::vector<std::wstring> entries;
-        for (const wchar_t* p = static_cast<const wchar_t*>(raw); *p; p += std::wcslen(p) + 1) {
-            entries.emplace_back(p);
-        }
-        DestroyEnvironmentBlock(raw);
+    static std::wstring known_folder(REFKNOWNFOLDERID id, const char* op) {
+        wchar_t* raw = nullptr;
+        require(SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &raw)) && raw != nullptr, op);
+        std::wstring result(raw);
+        CoTaskMemFree(raw);
+        return result;
+    }
 
+    // Build an explicit minimal allowlisted environment from OS-known paths only.
+    // Never call CreateEnvironmentBlock or inherit caller/registry user variables.
+    void create_minimal(const std::wstring* temp_dir = nullptr) {
         std::wstring sysroot(MAX_PATH, L'\0');
         const UINT sysroot_len = GetSystemWindowsDirectoryW(sysroot.data(), static_cast<UINT>(sysroot.size()));
-        require(sysroot_len > 0 && sysroot_len < sysroot.size(), "locate SystemRoot");
+        require(sysroot_len > 2 && sysroot_len < sysroot.size(), "locate SystemRoot");
         sysroot.resize(sysroot_len);
+        const std::wstring sysdrive = sysroot.substr(0, 2);
+        const std::wstring profile = known_folder(FOLDERID_Profile, "locate UserProfile");
+        const std::wstring local_app = known_folder(FOLDERID_LocalAppData, "locate LocalAppData");
+        const std::wstring roaming_app = known_folder(FOLDERID_RoamingAppData, "locate AppData");
+        const std::wstring temp = temp_dir ? *temp_dir : (local_app + L"\\Temp");
 
-        bool has_sysroot = false;
-        bool has_windir = false;
-        for (const auto& entry : entries) {
-            const std::wstring name = upper_name(entry);
-            if (name == L"SYSTEMROOT") has_sysroot = true;
-            if (name == L"WINDIR") has_windir = true;
-        }
-        if (!has_sysroot) entries.push_back(L"SystemRoot=" + sysroot);
-        if (!has_windir) entries.push_back(L"windir=" + sysroot);
-
+        std::vector<std::wstring> entries = {
+            L"APPDATA=" + roaming_app,
+            L"LOCALAPPDATA=" + local_app,
+            L"SystemDrive=" + sysdrive,
+            L"SystemRoot=" + sysroot,
+            L"TEMP=" + temp,
+            L"TMP=" + temp,
+            L"USERPROFILE=" + profile,
+            L"windir=" + sysroot,
+        };
         std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
             return upper_name(a) < upper_name(b);
         });
@@ -472,7 +475,7 @@ static DWORD launch(int argc, wchar_t** argv, HANDLE owner, Profile& profile, St
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION process{};
     EnvironmentBlock environment;
-    environment.create_default();
+    environment.create_minimal(&stage.directory);
     Handle base_token;
     require(OpenProcessToken(GetCurrentProcess(),
                 TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, &base_token.value) != 0,
@@ -596,7 +599,7 @@ static DWORD supervise(int argc, wchar_t** argv) {
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION process{};
     EnvironmentBlock environment;
-    environment.create_default();
+    environment.create_minimal();
     require(CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, TRUE,
                 CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
                 environment.data(), nullptr, &startup.StartupInfo, &process) != 0,
