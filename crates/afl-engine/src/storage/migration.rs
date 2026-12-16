@@ -1045,6 +1045,16 @@ impl Store {
             )?;
         }
 
+        // Copy durable obligation records and settlement state for the migrated run
+        // so restored structural checkpoints can drain and settle obligations on target.
+        tx.execute(
+            "INSERT INTO obligations (run_id, obligation_name, frame_key, on_mode, settled)
+             SELECT ?2, obligation_name, frame_key, on_mode, settled
+             FROM obligations WHERE run_id = ?1
+             ON CONFLICT (run_id, frame_key) DO NOTHING",
+            params![current.source_run_id, current.target_run_id],
+        )?;
+
         // Preserve source run clock continuity (elapsed floor, UTC upper bound, and boot anchors).
         tx.execute(
             "INSERT INTO run_clocks (

@@ -238,11 +238,22 @@ pub(crate) struct SuspendWaitIdentity<'a> {
     pub reconcile_cancel_grace_ms: u64,
 }
 
+fn ensure_unfenced(tx: &rusqlite::Connection, run_id: &str) -> Result<()> {
+    if !matches!(
+        super::migration::run_fence_status_tx(tx, run_id)?,
+        super::RunFenceStatus::Unfenced
+    ) {
+        return Err(Error::RunFenced);
+    }
+    Ok(())
+}
+
 impl Store {
     /// Persist a grant definition idempotently. Re-recording the exact same
     /// grant record is a no-op; conflicting definitions fail closed.
     pub fn record_grant(&mut self, record: &GrantRecord) -> Result<()> {
         let tx = self.writer()?;
+        ensure_unfenced(&tx, &record.run_id)?;
         insert_grant(&tx, record)?;
         tx.commit()?;
         Ok(())
@@ -255,6 +266,7 @@ impl Store {
         endorsement: Option<(&DecisionReceipt, &EffectRequest, i64)>,
     ) -> Result<()> {
         let tx = self.writer()?;
+        ensure_unfenced(&tx, &record.run_id)?;
         insert_grant(&tx, record)?;
         if let Some((receipt, effect, now_ms)) = endorsement {
             if effect.run_id != record.run_id
@@ -352,6 +364,7 @@ impl Store {
             return Err(Error::Invalid("grant charge request"));
         }
         let tx = self.writer()?;
+        ensure_unfenced(&tx, request.run_id)?;
         let Some((max_sends_i64, expires_at_ms)): Option<(i64, i64)> = tx
             .query_row(
                 "SELECT max_sends, expires_at_ms FROM grants WHERE run_id = ?1 AND frame_key = ?2",
@@ -501,6 +514,7 @@ impl Store {
             return Err(Error::Invalid("obligation registration"));
         }
         let tx = self.writer()?;
+        ensure_unfenced(&tx, run_id)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT obligation_name, on_mode FROM obligations
@@ -530,6 +544,7 @@ impl Store {
     /// Mark an obligation as durably settled.
     pub fn mark_obligation_settled(&mut self, run_id: &str, frame: &FrameKey) -> Result<()> {
         let tx = self.writer()?;
+        ensure_unfenced(&tx, run_id)?;
         let updated = tx.execute(
             "UPDATE obligations SET settled = 1 WHERE run_id = ?1 AND frame_key = ?2",
             params![run_id, frame.as_str()],
@@ -592,6 +607,7 @@ impl Store {
             .map_err(|_| Error::Invalid("reconcile_cancel_grace_ms"))?;
 
         let tx = self.writer()?;
+        ensure_unfenced(&tx, request.run_id)?;
         if let Some(existing) = read_suspend_wait(&tx, request.key)? {
             existing.validate_recovery(
                 &tx,

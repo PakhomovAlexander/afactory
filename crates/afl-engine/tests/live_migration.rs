@@ -1655,3 +1655,105 @@ fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
     });
     assert!(matches!(exhausted, Err(StoreError::GrantExhausted)));
 }
+
+#[test]
+fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_obligations() {
+    let (_dir, mut store) = make_store();
+    let mut ir = sample_ir("obl_wf", "build", "notify");
+    ir.opcodes[0].op = "let".into();
+    ir.opcodes[0].operands = json!({"expression": {"literal": "ok"}});
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+    let pin = header(&ir);
+    store.record_run("source", &pin).unwrap();
+
+    let obl_unsettled = FrameKey::new("fk1:fetch/$obl/cleanup").unwrap();
+    let obl_settled = FrameKey::new("fk1:fetch/$obl/done").unwrap();
+    store
+        .register_obligation("source", "cleanup", &obl_unsettled, "always")
+        .unwrap();
+    store
+        .register_obligation("source", "done", &obl_settled, "always")
+        .unwrap();
+    store
+        .mark_obligation_settled("source", &obl_settled)
+        .unwrap();
+
+    let request = CutoverRequest {
+        migration_id: "mig-obl".into(),
+        source_run_id: "source".into(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    let target = TargetRunAdmission::structural("target", pin.clone());
+    let pending = begin_cutover(&mut store, &request, &input, &target, 1_000).unwrap();
+
+    // Active cutover fence refuses grant and obligation mutations on source.
+    let grant_frame = FrameKey::new("fk1:fetch").unwrap();
+    let grant = GrantRecord {
+        run_id: "source".into(),
+        frame: grant_frame.clone(),
+        grant_name: "late_grant".into(),
+        authority_json: br#"{"group":"maintainers"}"#.to_vec(),
+        scope_jcs: br#"{"repo":"local/example"}"#.to_vec(),
+        targets_json: br#"["@std/exec@1.run@1"]"#.to_vec(),
+        max_sends: 1,
+        expires_at_ms: 10_000,
+    };
+    assert!(matches!(
+        store.record_grant(&grant),
+        Err(StoreError::RunFenced)
+    ));
+    assert!(matches!(
+        store.register_obligation("source", "late", &grant_frame, "always"),
+        Err(StoreError::RunFenced)
+    ));
+    assert!(matches!(
+        store.mark_obligation_settled("source", &obl_unsettled),
+        Err(StoreError::RunFenced)
+    ));
+
+    // Commit cutover and verify obligations and settlement state transferred to target.
+    let active = enter_reconciling(&mut store, "mig-obl", "owner", pending.fence_epoch, 1_001)
+        .unwrap();
+    commit_cutover(
+        &mut store,
+        "mig-obl",
+        "owner",
+        active.fence_epoch,
+        &input,
+        target,
+        1_002,
+    )
+    .unwrap();
+    assert_eq!(
+        store.obligation_settled("target", &obl_unsettled).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        store.obligation_settled("target", &obl_settled).unwrap(),
+        Some(true)
+    );
+    store
+        .mark_obligation_settled("target", &obl_unsettled)
+        .unwrap();
+    assert_eq!(
+        store.obligation_settled("target", &obl_unsettled).unwrap(),
+        Some(true)
+    );
+}
