@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 const MAX_PROFILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PROFILE_ENTRIES: usize = 1024;
 const MAX_PROFILE_DEPTH: usize = 8;
+const PRIVATE_PROMPT_POLICY: &str = r#"
+telemetry = false
+builtin_product_skills = false
+[tools]
+enabled = ["mcp__af_disabled"]
+"#;
 const OPEN_PROFILE: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC)
@@ -605,14 +611,9 @@ pub(crate) fn prepare_prompt(
     config
         .retain(|field, _| matches!(field, "default_model" | "providers" | "models" | "thinking"));
     // An empty list leaves tools enabled. An MCP name without a tool segment cannot match.
-    let policy: toml::Table = r#"
-telemetry = false
-builtin_product_skills = false
-[tools]
-enabled = ["mcp__af_disabled"]
-"#
-    .parse()
-    .expect("adapter-owned Kimi configuration is valid TOML");
+    let policy: toml::Table = PRIVATE_PROMPT_POLICY
+        .parse()
+        .expect("adapter-owned Kimi configuration is valid TOML");
     config.extend(policy);
     let contents = toml::to_string(&config).map_err(|_| "Cannot encode Kimi prompt config")?;
     fs::write(path, contents)
@@ -627,8 +628,227 @@ enabled = ["mcp__af_disabled"]
     })
 }
 
+/// The selected native alias and route. Only the host receives the credential.
+pub struct BrokerProfile {
+    pub alias: String,
+    pub upstream_model: String,
+    pub bearer: String,
+}
+
+impl Profile {
+    /// Write a single-route CLI profile using the existing catalog and credential admission.
+    /// The CLI uses a placeholder while the host authenticates the one admitted request.
+    pub fn stage_for_broker(
+        &self,
+        selector: &str,
+        base_url: &str,
+        destination: &Path,
+    ) -> Result<BrokerProfile, String> {
+        let mut config = self.config()?.ok_or("Kimi prompt config is missing")?;
+        self.lock_oauth()?;
+        self.verify_source().map_err(|error| error.to_string())?;
+        let (alias, selected) = self.selected_model(&config, selector)?;
+        if selected.provider_type != "kimi"
+            || selected
+                .model_url
+                .or(selected.provider_url)
+                .and_then(toml::Value::as_str)
+                != Some(base_url)
+            || selected
+                .protocol
+                .is_some_and(|value| value.as_str() != Some("openai"))
+            || selected
+                .beta_api
+                .is_some_and(|value| value.as_bool() != Some(false))
+        {
+            return Err(
+                "Kimi AFL requires a pinned Kimi chat-completions route in the selected profile"
+                    .into(),
+            );
+        }
+
+        let bearer = match selected.auth {
+            Auth::ApiKey => config["providers"][selected.provider]["api_key"]
+                .as_str()
+                .ok_or("Kimi API key is missing")?
+                .to_owned(),
+            Auth::OAuth(key) => self.broker_access_token(key)?,
+        };
+        let alias = alias.to_owned();
+        let upstream_model = selected.model.to_owned();
+        let mut model = config["models"][&alias]
+            .as_table()
+            .cloned()
+            .ok_or("Kimi model config is missing")?;
+        model.retain(|key, _| {
+            matches!(
+                key,
+                "model"
+                    | "max_context_size"
+                    | "capabilities"
+                    | "support_efforts"
+                    | "default_effort"
+            )
+        });
+        model.insert("provider".into(), toml::Value::String("af_broker".into()));
+        model.insert("protocol".into(), toml::Value::String("openai".into()));
+        let thinking = config.remove("thinking");
+        let mut staged: toml::Table = r#"
+[providers.af_broker]
+type = "kimi"
+api_key = "af-broker-placeholder"
+"#
+        .parse()
+        .expect("adapter-owned Kimi configuration is valid TOML");
+        let policy: toml::Table = PRIVATE_PROMPT_POLICY
+            .parse()
+            .expect("adapter-owned Kimi configuration is valid TOML");
+        staged.extend(policy);
+        let providers = staged["providers"]["af_broker"]
+            .as_table_mut()
+            .expect("adapter-owned provider table");
+        providers.insert("base_url".into(), toml::Value::String(base_url.into()));
+        staged.insert("default_model".into(), toml::Value::String(alias.clone()));
+        staged.insert(
+            "models".into(),
+            toml::Value::Table(
+                [(alias.clone(), toml::Value::Table(model))]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+        if let Some(thinking) = thinking {
+            staged.insert("thinking".into(), thinking);
+        }
+        let auth = destination.join(AUTH_DIR);
+        let contents = toml::to_string(&staged).map_err(|_| "Cannot encode Kimi broker profile")?;
+        fs::create_dir(&auth)
+            .and_then(|()| fs::write(auth.join("config.toml"), contents))
+            .and_then(|()| fs::create_dir(destination.join("work")))
+            .map_err(|_| "Cannot stage Kimi broker profile")?;
+        Ok(BrokerProfile {
+            alias,
+            upstream_model,
+            bearer,
+        })
+    }
+
+    fn broker_access_token(&self, key: &str) -> Result<String, String> {
+        let name = token_name(key);
+        let owner = self
+            .source
+            .metadata()
+            .map_err(|_| "Cannot inspect the Kimi profile owner")?
+            .uid();
+        let credentials = match open_directory(&self.source, "credentials") {
+            Ok(directory) => Some(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err("Cannot open the Kimi credentials directory".into()),
+        };
+        for dir in self.oauth.iter().chain(credentials.iter()) {
+            let metadata = dir
+                .metadata()
+                .map_err(|_| "Cannot inspect Kimi OAuth directory")?;
+            if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+                return Err("Kimi OAuth directory is not controlled by the profile owner".into());
+            }
+            let token = read_token(dir, &name).map_err(|_| "Cannot read Kimi OAuth credentials")?;
+            if let Some((metadata, bytes)) = token {
+                if metadata.uid() != owner || metadata.mode() & 0o027 != 0 {
+                    return Err("Kimi OAuth token is not a private profile-owned file".into());
+                }
+                if !valid_token(&bytes) {
+                    continue;
+                }
+                let token: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|_| "Invalid Kimi OAuth credentials")?;
+                return token["access_token"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Kimi OAuth access token is missing".into());
+            }
+        }
+        Err("Kimi OAuth access token is missing. Run kimi login for the admitted profile.".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn broker_refuses_oauth_writable_by_other_users_at_the_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for directory in ["oauth", "credentials"] {
+            let source = tempfile::tempdir().unwrap();
+            let directory = source.path().join(directory);
+            fs::create_dir(&directory).unwrap();
+            let token = directory.join("selected.json");
+            fs::write(
+                &token,
+                br#"{"access_token":"admitted","refresh_token":"fixture"}"#,
+            )
+            .unwrap();
+            let set_mode = |path: &Path, mode| {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set_mode(&token, 0o600);
+            let profile = Profile::stage(source.path()).unwrap();
+            assert_eq!(
+                profile.broker_access_token("oauth/selected").unwrap(),
+                "admitted"
+            );
+            set_mode(&directory, 0o770);
+            assert!(profile.broker_access_token("oauth/selected").is_err());
+            set_mode(&directory, 0o700);
+            set_mode(&token, 0o660);
+            assert!(profile.broker_access_token("oauth/selected").is_err());
+        }
+    }
+
+    #[test]
+    fn broker_stages_only_the_selected_kimi_route_without_its_credential() {
+        let original = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        fs::write(
+            original.path().join("config.toml"),
+            r#"
+[providers.primary]
+type = "kimi"
+base_url = "https://fixture.invalid/v1"
+api_key = "fixture-key"
+[providers.secondary]
+type = "kimi"
+base_url = "https://other.invalid/v1"
+api_key = "sibling-key"
+[models.expected]
+provider = "primary"
+model = "upstream"
+max_context_size = 16000
+"#,
+        )
+        .unwrap();
+        let profile = Profile::stage(original.path()).unwrap();
+        let selector = &configured_models(&profile).unwrap().models[0].id;
+        assert!(
+            profile
+                .stage_for_broker(selector, "https://other.invalid/v1", private.path())
+                .is_err()
+        );
+        let staged = profile
+            .stage_for_broker(selector, "https://fixture.invalid/v1", private.path())
+            .unwrap();
+        assert_eq!(
+            (&*staged.alias, &*staged.upstream_model, &*staged.bearer),
+            ("expected", "upstream", "fixture-key")
+        );
+        let config = fs::read_to_string(private.path().join(AUTH_DIR).join("config.toml")).unwrap();
+        assert!(config.contains("af-broker-placeholder"));
+        assert!(!config.contains("fixture-key"));
+        assert!(!config.contains("sibling-key"));
+        assert!(!config.contains("other.invalid"));
+        assert!(config.contains("mcp__af_disabled"));
+    }
+
     use super::*;
 
     #[test]

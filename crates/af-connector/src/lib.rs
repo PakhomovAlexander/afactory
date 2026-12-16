@@ -9,7 +9,7 @@ pub use af_extension::{
 };
 #[cfg(unix)]
 pub use af_extension::{
-    ConfinedInvocation, ConfinedOutput, ReadOnlyMount, ReadWriteMount, UnixMount,
+    ConfinedInvocation, ConfinedOutput, ReadOnlyMount, ReadWriteMount, UnixMount, node_prompt,
     receive_descriptors,
 };
 #[cfg(all(unix, not(test)))]

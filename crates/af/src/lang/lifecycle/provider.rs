@@ -35,6 +35,7 @@ use crate::lang::config::{BudgetEnforcement, Provider};
 mod codex;
 mod context;
 mod implementer;
+pub(super) mod kimi_cli;
 mod pi;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use codex::protocol as codex_protocol;
@@ -54,7 +55,8 @@ pub(super) struct Configuration {
     environment_digest: String,
     endpoint: InferenceEndpoint,
     credential_ref: String,
-    bearer_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bearer_file: Option<PathBuf>,
     minisign_secret_key: PathBuf,
     minisign_public_key: String,
     max_request_bytes: usize,
@@ -71,6 +73,8 @@ pub(super) struct Configuration {
     codex_implementer: Option<implementer::Configuration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi: Option<pi::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kimi_cli: Option<kimi_cli::Configuration>,
     #[cfg(test)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixture_socket: Option<PathBuf>,
@@ -134,6 +138,7 @@ impl Configuration {
         self.codex
             .as_ref()
             .or(self.pi.as_ref().map(|pi| &pi.binding))
+            .or(self.kimi_cli.as_ref().map(|cli| &cli.binding))
     }
 
     pub(super) fn applies(&self, repository: &str) -> bool {
@@ -150,14 +155,19 @@ impl Configuration {
             .environment
             .provider(id)
             .ok_or_else(|| refused("AFL provider is absent from the pinned environment"))?;
-        let concrete = match (&self.codex, &self.pi, provider.backend.as_str()) {
-            (Some(route), None, "codex-personal")
+        let concrete = match (
+            &self.codex,
+            &self.pi,
+            &self.kimi_cli,
+            provider.backend.as_str(),
+        ) {
+            (Some(route), None, None, "codex-personal")
                 if route.backend == provider.backend
                     && self.harness.protocol == codex::protocol().map_err(refused)? =>
             {
                 Some((route, "/responses"))
             }
-            (None, Some(route), "pi-personal")
+            (None, Some(route), None, "pi-personal")
                 if route.binding.backend == kimi::BACKEND
                     && kimi::supports(&route.binding.model, &route.binding.effort)
                     && self.harness.protocol == pi::protocol().map_err(refused)?
@@ -168,7 +178,11 @@ impl Configuration {
             {
                 Some((&route.binding, "/chat/completions"))
             }
-            (None, None, "afl-https-inference") => None,
+            (None, None, Some(cli), "kimi-cli") => {
+                cli.admit(provider, self)?;
+                Some((&cli.binding, "/chat/completions"))
+            }
+            (None, None, None, "afl-https-inference") => None,
             _ => {
                 return Err(refused(
                     "AFL provider transport unavailable: the pinned backend has no signed inference broker route",
@@ -188,38 +202,61 @@ impl Configuration {
         );
         let hard = matches!(provider.budget_enforcement, BudgetEnforcement::Hard);
         let cost = (provider.max_attempt_cost_usd.get_ref() * 1_000_000.0).ceil();
-        if (self.codex_artifact_directory.is_some() && self.codex.is_none())
-            || self.harness.operation.name != AGENT
-            || self.harness.operation.effect_class != EffectClass::Inference
-            || self.harness.authority_instance_id.is_empty()
-            || expected_route != route
-            || (concrete.is_none() && !hard)
-            || concrete.is_some_and(|(route, _)| {
-                route.model != provider.model
-                    || route.effort != provider.reasoning_effort
-                    || !route.pricing.valid()
-            })
-            || (self.pi.is_some()
-                && (self.hard_cost_cap_microusd != 0
-                    || self.max_output_tokens > kimi::MAX_OUTPUT_TOKENS))
-            || provider.credential_ref != self.credential_ref
-            || pin.pin.environment_digest != self.environment_digest
-            || cost >= i64::MAX as f64
-            || (hard && self.hard_cost_cap_microusd == 0)
-            || self.hard_cost_cap_microusd > cost as u64
-            || self.harness.ceiling.cost_microusd != cost as u64
-            || self.harness.ceiling.tokens == 0
-            || self.max_output_tokens == 0
-            || !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024)
-                .contains(&self.max_request_bytes)
-            || !(1..=(af_connector::protocol::MAX_FRAME_BYTES - 1024) / 4)
-                .contains(&self.max_response_bytes)
-        {
-            return Err(refused(
-                "AFL provider route or ceiling differs from the pinned environment",
-            ));
+        let mismatch = match () {
+            () if self.codex_artifact_directory.is_some() && self.codex.is_none() => {
+                "codex_artifact_directory"
+            }
+            () if self.codex_implementer.is_some() && self.codex.is_none() => "codex_implementer",
+            () if self.bearer_file.is_none() != self.kimi_cli.is_some() => "bearer_file",
+            () if self.harness.operation.name != AGENT => "harness.operation.name",
+            () if self.harness.operation.effect_class != EffectClass::Inference => {
+                "harness.operation.effect_class"
+            }
+            () if self.harness.authority_instance_id.is_empty() => "harness.authority_instance_id",
+            () if expected_route != route => "endpoint route",
+            () if concrete.is_none() && !hard => "budget_enforcement",
+            () if concrete.is_some_and(|(route, _)| route.model != provider.model) => "model",
+            () if concrete.is_some_and(|(route, _)| route.effort != provider.reasoning_effort) => {
+                "effort"
+            }
+            () if concrete.is_some_and(|(route, _)| !route.pricing.valid()) => "pricing",
+            () if self.pi.is_some() && self.hard_cost_cap_microusd != 0 => "hard_cost_cap_microusd",
+            () if self.pi.is_some() && self.max_output_tokens > kimi::MAX_OUTPUT_TOKENS => {
+                "max_output_tokens"
+            }
+            () if provider.credential_ref != self.credential_ref => "credential_ref",
+            () if pin.pin.environment_digest != self.environment_digest => "environment_digest",
+            () if cost >= i64::MAX as f64 => "max_attempt_cost_usd",
+            () if (hard && self.hard_cost_cap_microusd == 0)
+                || self.hard_cost_cap_microusd > cost as u64 =>
+            {
+                "hard_cost_cap_microusd"
+            }
+            () if self.harness.ceiling.cost_microusd != cost as u64 => {
+                "harness.ceiling.cost_microusd"
+            }
+            () if self.harness.ceiling.tokens == 0 => "harness.ceiling.tokens",
+            () if self.max_output_tokens == 0 => "max_output_tokens",
+            () if !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024)
+                .contains(&self.max_request_bytes) =>
+            {
+                "max_request_bytes"
+            }
+            () if !(1..=(af_connector::protocol::MAX_FRAME_BYTES - 1024) / 4)
+                .contains(&self.max_response_bytes) =>
+            {
+                "max_response_bytes"
+            }
+            () => "",
+        };
+        if !mismatch.is_empty() {
+            return Err(refused(format!(
+                "AFL provider route or ceiling differs from the pinned environment: {mismatch}"
+            )));
         }
-        let bytes = if let Some(implementer) = &self.codex_implementer {
+        let bytes = if self.kimi_cli.is_some() {
+            serde_json::to_vec(&("afl/kimi-cli@1", self, repository)).map_err(refused)?
+        } else if let Some(implementer) = &self.codex_implementer {
             implementer.admit(id, provider, self)?;
             let repository =
                 repository.ok_or_else(|| refused("missing AFL implementer repository"))?;
@@ -257,7 +294,7 @@ impl Configuration {
         }
         let connector = self.harness.connector()?;
         check_host_file(&self.minisign_secret_key)?;
-        check_host_file(&self.bearer_file)?;
+
         let key_bytes = zeroize::Zeroizing::new(super::read_text(&self.minisign_secret_key)?);
         let key = minisign::SecretKeyBox::from_string(&key_bytes)
             .map_err(|_| refused(Error::PermitDenied))?;
@@ -272,7 +309,13 @@ impl Configuration {
         {
             return Err(refused(Error::PermitDenied));
         }
-        let bearer = super::read_text(&self.bearer_file)?.trim_end().to_owned();
+        let bearer = match &self.bearer_file {
+            Some(path) => {
+                check_host_file(path)?;
+                super::read_text(path)?.trim_end().to_owned()
+            }
+            None => String::new(),
+        };
         let adapter = ProviderAdapter {
             id,
             config: self,
@@ -282,7 +325,11 @@ impl Configuration {
             bearer,
             signer,
         };
-        drop(adapter.https().map_err(refused)?);
+        if let Some(cli) = &self.kimi_cli {
+            cli.verify(settings)?;
+        } else {
+            drop(adapter.https().map_err(refused)?);
+        }
         Ok(adapter)
     }
 }
@@ -341,13 +388,17 @@ impl ProviderAdapter<'_> {
         if let Some(implementer) = &self.config.codex_implementer {
             return implementer.authorize(self, trust, run, call);
         }
-        if !call.read_only
+        if !call.memory_bindings.iter().all(|binding| {
+            binding.read_only
+                && MemoryScopeKey::parse(&binding.scope_key).is_ok()
+                && matches!(binding.kind.as_str(), "key_value" | "event_log")
+        }) {
+            return Err(reducer::Error::Invalid("AFL provider invocation scope"));
+        }
+        if self.config.kimi_cli.is_some() {
+            kimi_cli::authorize(self, trust, run, call)?;
+        } else if !call.read_only
             || !call.tools.is_empty()
-            || !call.memory_bindings.iter().all(|binding| {
-                binding.read_only
-                    && MemoryScopeKey::parse(&binding.scope_key).is_ok()
-                    && matches!(binding.kind.as_str(), "key_value" | "event_log")
-            })
             || !call.arguments["context"]["mounts"]
                 .as_object()
                 .is_some_and(|mounts| mounts.is_empty() || self.config.model_route().is_some())
@@ -419,6 +470,9 @@ impl Adapter for ProviderAdapter<'_> {
         if let Some(implementer) = &self.config.codex_implementer {
             return implementer.dispatch(self, call, arguments, deadline);
         }
+        if let Some(cli) = &self.config.kimi_cli {
+            return cli.dispatch(self, call, arguments, deadline);
+        }
         if let Some(route) = &self.config.pi {
             route.prepare_context(
                 &mut arguments,
@@ -433,7 +487,6 @@ impl Adapter for ProviderAdapter<'_> {
                 self.local_git.as_ref(),
             )?;
         }
-        self.materialize_memory_context(call, &mut arguments)?;
         let output = self.output_tokens(call)?;
         if self.config.model_route().is_some() {
             arguments["max_output_tokens"] = Value::from(output);
@@ -457,14 +510,12 @@ impl ProviderAdapter<'_> {
         Ok(())
     }
 
-    fn turn(
+    fn inference_permit(
         &self,
-        call: &Call<'_>,
-        arguments: Value,
+        arguments: &Value,
         deadline: Instant,
         max_output_tokens: u32,
-        result_schema: Option<&Value>,
-    ) -> reducer::Result<(Value, Option<Allowance>)> {
+    ) -> reducer::Result<af_connector::InferencePermit> {
         let deadline_unix_ms = super::now()
             .ok()
             .and_then(|ms| u64::try_from(ms).ok())
@@ -475,14 +526,10 @@ impl ProviderAdapter<'_> {
                 )
             })
             .ok_or(reducer::Error::Deadline)?;
-        let scoped_connector = result_schema
-            .map(|schema| self.config.harness.connector_with_result(schema))
-            .transpose()
-            .map_err(|error| reducer::Error::Reference(error.message))?;
         let challenge = InferenceChallenge::new(InferenceBinding {
             operation: AGENT.into(),
             resource: self.id.into(),
-            arguments_digest: schema_digest(&arguments)?,
+            arguments_digest: schema_digest(arguments)?,
             harness_digest: self.config.harness.executable_digest.clone(),
             provider: self.id.into(),
             endpoint: self.config.endpoint.clone(),
@@ -504,11 +551,47 @@ impl ProviderAdapter<'_> {
             None,
         )
         .map_err(|_| Error::PermitDenied)?;
-        let permit = challenge.authorize(
+        Ok(challenge.authorize(
             &grant,
             &signature.into_string(),
             &self.config.minisign_public_key,
-        )?;
+        )?)
+    }
+
+    fn turn(
+        &self,
+        call: &Call<'_>,
+        mut arguments: Value,
+        deadline: Instant,
+        max_output_tokens: u32,
+        result_schema: Option<&Value>,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        self.materialize_memory_context(call, &mut arguments)?;
+        let schema = result_schema.unwrap_or(&self.config.harness.result_schema);
+        let pi = self.config.pi.is_some();
+        let input_limit = self
+            .config
+            .model_route()
+            .map(|_| {
+                let input_limit = arguments["context"]["max_tokens"]
+                    .as_u64()
+                    .ok_or(afl_engine::storage::Error::Budget)?;
+                let request = inference_request(&arguments)?;
+                bounded_model_body(
+                    &request,
+                    schema,
+                    pi,
+                    self.config.max_request_bytes,
+                    input_limit,
+                )?;
+                Ok::<_, reducer::Error>(input_limit)
+            })
+            .transpose()?;
+        let scoped_connector = result_schema
+            .map(|schema| self.config.harness.connector_with_result(schema))
+            .transpose()
+            .map_err(|error| reducer::Error::Reference(error.message))?;
+        let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
             operation: AGENT,
             arguments,
@@ -519,22 +602,20 @@ impl ProviderAdapter<'_> {
             cancellation: call.cancellation,
         };
         let mut https = self.https()?;
-        if let Some(route) = self.config.model_route() {
+        if let Some((route, input_limit)) = self.config.model_route().zip(input_limit) {
             let mut transport = ModelTransport {
                 adapter: self,
                 https,
                 pricing: &route.pricing,
-                schema: result_schema.unwrap_or(&self.config.harness.result_schema),
-                input_limit: call.arguments["context"]["max_tokens"]
-                    .as_u64()
-                    .ok_or(afl_engine::storage::Error::Budget)?,
+                schema,
+                input_limit,
                 usage: None,
             };
-            let value = scoped_connector
+            let result = scoped_connector
                 .as_ref()
                 .unwrap_or(&self.connector)
-                .invoke_inference(invocation, vec![], permit, &mut transport)?;
-            return Ok((value, transport.usage));
+                .invoke_inference(invocation, vec![], permit, &mut transport);
+            return with_observed_usage(result.map_err(Into::into), transport.usage);
         }
         #[cfg(test)]
         if let Some(socket) = &self.config.fixture_socket {
@@ -550,6 +631,20 @@ impl ProviderAdapter<'_> {
             .connector
             .invoke_inference(invocation, vec![], permit, &mut https)?;
         Ok((value, None))
+    }
+}
+
+fn with_observed_usage(
+    result: reducer::Result<Value>,
+    usage: Option<Allowance>,
+) -> reducer::Result<(Value, Option<Allowance>)> {
+    match (result, usage) {
+        (Ok(value), usage) => Ok((value, usage)),
+        (Err(source), Some(usage)) => Err(reducer::Error::ObservedProviderUsage {
+            source: Box::new(source),
+            usage,
+        }),
+        (Err(source), None) => Err(source),
     }
 }
 
@@ -569,26 +664,14 @@ impl InferenceTransport for ModelTransport<'_> {
         request: &InferenceRequest,
     ) -> std::result::Result<InferenceResponse, InferenceTransportError> {
         let pi = self.adapter.config.pi.is_some();
-        let schema = self.schema;
-        let body = if pi {
-            kimi::request(
-                &request.effort,
-                request.max_output_tokens,
-                request
-                    .messages
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<serde_json::Result<_>>()
-                    .map_err(|_| InferenceTransportError)?,
-                schema,
-            )
-        } else {
-            codex::body(request, schema)
-        };
-        let body = serde_json::to_string(&body).map_err(|_| InferenceTransportError)?;
-        if body.len() > context.binding.max_request_bytes {
-            return Err(InferenceTransportError);
-        }
+        let body = bounded_model_body(
+            request,
+            self.schema,
+            pi,
+            context.binding.max_request_bytes,
+            self.input_limit,
+        )
+        .map_err(|_| InferenceTransportError)?;
         // The request and parser are the same for production HTTPS and the disposable fixture.
         #[cfg(test)]
         let bytes = if let Some(socket) = &self.adapter.config.fixture_socket {
@@ -600,25 +683,28 @@ impl InferenceTransport for ModelTransport<'_> {
         let bytes = self.https.post_json(context, &body)?;
         if pi {
             // Screen the public value, including escapes decoded by the native parser.
-            if !context.is_active() {
-                return Err(InferenceTransportError);
-            }
-            let (value, usage) = kimi::completed(&bytes).ok_or(InferenceTransportError)?;
-            if value.to_string().contains(&self.adapter.bearer)
+            let (value, usage) =
+                kimi::completed_with_usage(&bytes).ok_or(InferenceTransportError)?;
+            self.usage = Some(pi::allowance(&usage, self.pricing).ok_or(InferenceTransportError)?);
+            let value = value.ok_or(InferenceTransportError)?;
+            if !context.is_active()
+                || value.to_string().contains(&self.adapter.bearer)
                 || usage.prompt_tokens > self.input_limit
                 || usage.completion_tokens > u64::from(request.max_output_tokens)
             {
                 return Err(InferenceTransportError);
             }
-            self.usage = Some(pi::allowance(&usage, self.pricing).ok_or(InferenceTransportError)?);
             return Ok(pi::broker_response(&value, &usage));
         }
-        let response = codex::completed(&bytes)?;
+        let response = codex::terminal(&bytes)?;
         let usage: codex::Usage = serde_json::from_value(response["usage"].clone())
             .map_err(|_| InferenceTransportError)?;
+        if response["service_tier"] == "default" && response["model"] == request.model {
+            self.usage = usage.allowance(self.pricing);
+        }
         if !context.is_active()
-            || response["service_tier"] != "default"
-            || response["model"] != request.model
+            || self.usage.is_none()
+            || response["status"] != "completed"
             || serde_json::to_string(&response)
                 .map_err(|_| InferenceTransportError)?
                 .contains(&self.adapter.bearer)
@@ -631,11 +717,6 @@ impl InferenceTransport for ModelTransport<'_> {
         if value.to_string().contains(&self.adapter.bearer) {
             return Err(InferenceTransportError);
         }
-        self.usage = Some(
-            usage
-                .allowance(self.pricing)
-                .ok_or(InferenceTransportError)?,
-        );
         Ok(codex::broker_response(&value, &usage))
     }
 }
@@ -663,22 +744,7 @@ pub(crate) fn inference_harness(
     if call.operation != AGENT || !call.mounts.is_empty() {
         return Err(Error::InvalidDeclaration);
     }
-    let string = |key: &str| {
-        call.arguments[key]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(Error::InvalidDeclaration)
-    };
-    let messages = messages(&call.arguments, false)?;
-    let request = InferenceRequest {
-        model: string("model")?,
-        effort: string("effort")?,
-        messages,
-        max_output_tokens: call.arguments["max_output_tokens"]
-            .as_u64()
-            .and_then(|tokens| u32::try_from(tokens).ok())
-            .ok_or(Error::InvalidDeclaration)?,
-    };
+    let request = inference_request(&call.arguments)?;
     if pi && !kimi::supports(&request.model, &request.effort) {
         return Err(Error::InvalidDeclaration);
     }
@@ -705,6 +771,110 @@ pub(crate) fn inference_harness(
             .ok_or(Error::InvalidResult)?
     };
     write_frame(output, &AgentMessage::Result(value))
+}
+
+fn inference_request(arguments: &Value) -> std::result::Result<InferenceRequest, Error> {
+    let string = |key: &str| {
+        arguments[key]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error::InvalidDeclaration)
+    };
+    let messages = messages(arguments, false)?;
+    Ok(InferenceRequest {
+        model: string("model")?,
+        effort: string("effort")?,
+        messages,
+        max_output_tokens: arguments["max_output_tokens"]
+            .as_u64()
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .ok_or(Error::InvalidDeclaration)?,
+    })
+}
+
+// Count serialized UTF-8 bytes as a conservative input-token bound. This includes
+// message framing and the schema rendered as provider-side instructions.
+fn bounded_model_body(
+    request: &InferenceRequest,
+    schema: &Value,
+    pi: bool,
+    byte_limit: usize,
+    input_limit: u64,
+) -> reducer::Result<String> {
+    let body = if pi {
+        kimi::request(
+            &request.effort,
+            request.max_output_tokens,
+            request
+                .messages
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<serde_json::Result<_>>()?,
+            schema,
+        )
+    } else {
+        codex::body(request, schema)
+    };
+    let body = serde_json::to_string(&body)?;
+    if body.len() > byte_limit || body.len() as u64 > input_limit {
+        return Err(afl_engine::storage::Error::Budget.into());
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_model_request_checks_both_limits_after_rendering_memory() {
+    use afl_engine::reducer::execution::{
+        AgentMemoryBinding, AgentMemorySnapshot, memory_snapshot_digest,
+    };
+    use serde_json::json;
+
+    let mut arguments = json!({
+        "model": "fixture", "effort": "low", "max_output_tokens": 20,
+        "context": { "include": [] }
+    });
+    assert!(inference_request(&arguments).is_err());
+    let scope_key = MemoryScopeKey::for_run("fixture")
+        .unwrap()
+        .as_str()
+        .to_owned();
+    let binding = AgentMemoryBinding {
+        name: "notes".into(),
+        scope_key,
+        kind: "key_value".into(),
+        min_trust: "TaskOutput".into(),
+        read_only: true,
+    };
+    let entries = vec![json!({"key": "note", "value": "Ω".repeat(512)})];
+    let snapshot = AgentMemorySnapshot {
+        digest: memory_snapshot_digest(
+            &binding.name,
+            &binding.scope_key,
+            &binding.kind,
+            &binding.min_trust,
+            true,
+            &entries,
+        )
+        .unwrap(),
+        name: binding.name.clone(),
+        scope_key: binding.scope_key.clone(),
+        kind: binding.kind.clone(),
+        min_trust: binding.min_trust.clone(),
+        read_only: true,
+        entries,
+    };
+    context::append_captured_memory_snapshots(&mut arguments, &[binding], &[snapshot], 4096)
+        .unwrap();
+    let request = inference_request(&arguments).unwrap();
+    let schema = json!({"type": "object", "additionalProperties": false});
+    for pi in [false, true] {
+        let body = bounded_model_body(&request, &schema, pi, 4096, 4096).unwrap();
+        assert!(body.contains("Read-only memory notes"));
+        assert!(bounded_model_body(&request, &schema, pi, body.len(), body.len() as u64).is_ok());
+        assert!(bounded_model_body(&request, &schema, pi, body.len() - 1, 4096).is_err());
+        assert!(bounded_model_body(&request, &schema, pi, 4096, body.len() as u64 - 1).is_err());
+    }
 }
 
 fn messages(

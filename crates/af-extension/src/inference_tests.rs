@@ -435,3 +435,41 @@ fn inference_contract_matches_wire_and_rejects_endpoint_overrides() {
         assert!(serde_json::from_value::<HostMessage>(wire).is_err());
     }
 }
+
+#[test]
+fn native_permit_requires_exact_invocation_and_program_and_observes_cancellation() {
+    let temp = tempfile::tempdir().unwrap();
+    let program = temp.path().join("runtime");
+    std::fs::write(&program, b"pinned runtime").unwrap();
+    let binding = binding(b"pinned runtime");
+    let cancelled = AtomicBool::new(false);
+    let mut changed = invocation(&cancelled);
+    changed.arguments = json!({"extra":true});
+    fn fail(_: InferenceContext<'_>) -> Result<(), Error> {
+        panic!("unadmitted native request reached transport")
+    }
+    assert_eq!(
+        issue(binding.clone()).native(&changed, &program, fail),
+        Err(Error::PermitDenied)
+    );
+
+    std::fs::write(&program, b"changed runtime").unwrap();
+    assert_eq!(
+        issue(binding.clone()).native(&invocation(&cancelled), &program, fail),
+        Err(Error::PermitDenied)
+    );
+    std::fs::write(&program, b"pinned runtime").unwrap();
+    assert_eq!(
+        issue(binding.clone()).native(&invocation(&cancelled), &program, |scope| {
+            assert!(scope.is_active());
+            assert_eq!(scope.binding.provider, "fixture-provider");
+            cancelled.store(true, Ordering::Release);
+            Ok(())
+        }),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        issue(binding).native(&invocation(&cancelled), &program, fail),
+        Err(Error::Cancelled)
+    );
+}

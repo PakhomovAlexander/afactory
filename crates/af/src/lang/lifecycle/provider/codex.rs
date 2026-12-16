@@ -91,6 +91,14 @@ pub(super) fn broker_response(value: &Value, usage: &Usage) -> InferenceResponse
 /// Only a single completed Responses SSE event can confirm a turn. Deltas, refusals,
 /// and tool output cannot become a workflow result.
 pub(super) fn completed(bytes: &[u8]) -> Result<Value, InferenceTransportError> {
+    let response = terminal(bytes)?;
+    (response["status"] == "completed")
+        .then_some(response)
+        .ok_or(InferenceTransportError)
+}
+
+/// Return a single authenticated-stream terminal response for usage extraction.
+pub(super) fn terminal(bytes: &[u8]) -> Result<Value, InferenceTransportError> {
     let stream = std::str::from_utf8(bytes).map_err(|_| InferenceTransportError)?;
     let mut data = String::new();
     let mut response = None;
@@ -102,10 +110,12 @@ pub(super) fn completed(bytes: &[u8]) -> Result<Value, InferenceTransportError> 
             let event: Value = serde_json::from_str(&data).map_err(|_| InferenceTransportError)?;
             data.clear();
             match event["type"].as_str() {
-                Some("response.completed") if response.is_none() => {
+                Some(kind @ ("response.completed" | "response.failed" | "response.incomplete"))
+                    if response.is_none() =>
+                {
                     response = event.get("response").cloned();
                     if response.as_ref().and_then(|value| value["status"].as_str())
-                        != Some("completed")
+                        != kind.strip_prefix("response.")
                     {
                         return Err(InferenceTransportError);
                     }
@@ -148,6 +158,15 @@ pub(super) fn result(response: &Value) -> Option<Value> {
 mod tests {
     use super::*;
     use af_telemetry::redact::{carries_auth_material, looks_like_credential};
+
+    #[test]
+    fn incomplete_response_preserves_usage_without_confirming_output() {
+        let stream = b"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":36,\"output_tokens\":16,\"total_tokens\":52,\"input_tokens_details\":{\"cached_tokens\":4}}}}\n\n";
+        assert!(completed(stream).is_err());
+        let usage: Usage =
+            serde_json::from_value(terminal(stream).unwrap()["usage"].clone()).unwrap();
+        assert_eq!(usage.total_tokens, 52);
+    }
 
     #[test]
     fn broker_response_separates_usage_from_screened_result() {
