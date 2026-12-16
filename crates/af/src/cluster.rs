@@ -142,6 +142,42 @@ fn emit(context: &str, command: &str, outcome: Result<Value>) -> i32 {
     exit
 }
 
+pub(crate) struct AflEtcdProfile(Profile);
+
+impl AflEtcdProfile {
+    pub(crate) fn load(path: &std::path::Path) -> std::result::Result<Self, String> {
+        Profile::load_path(path)
+            .map(Self)
+            .map_err(|failure| format!("AFL etcd profile: {failure:?}"))
+    }
+
+    pub(crate) fn ca(&self) -> &std::path::Path {
+        &self.0.tls.ca
+    }
+
+    pub(crate) fn identity(&self) -> String {
+        self.0.namespace_id("afl")
+    }
+
+    pub(crate) fn connect(
+        self,
+    ) -> afl_engine::cluster::Result<afl_engine::cluster::HttpEtcdV3Backend> {
+        let voter = Client::with_afl(&self.0, |client| {
+            client.membership()?;
+            Ok(client.voter_name().to_owned())
+        })
+        .map_err(|failure| afl_engine::cluster::Error::BackendTransport {
+            detail: format!("AFL etcd admission: {failure:?}"),
+        })?;
+        afl_engine::cluster::HttpEtcdV3Backend::connect_with_transport(
+            afl_engine::cluster::HttpEtcdConfig::default(),
+            move |path, bytes, read_only| {
+                Client::afl_request(&self.0, &voter, path, bytes, read_only)
+            },
+        )
+    }
+}
+
 pub(crate) fn init(args: InitArgs) -> i32 {
     let command = if args.plan { "plan" } else { "attach" };
     let profile = match Profile::load(&args.infra) {

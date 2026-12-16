@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -20,6 +21,47 @@ mod ant;
 
 const RESPONSE_LIMIT: usize = 512 * 1024;
 const TXN: &str = "/v3/kv/txn";
+
+// These paths are host policy. A workspace, PATH, or curl startup file
+// cannot select the program used to authenticate a journal publication.
+const AFL_CURL_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin"];
+
+fn admitted_curl() -> Result<PathBuf> {
+    AFL_CURL_DIRS
+        .iter()
+        .map(|directory| Path::new(directory).join("curl"))
+        .find_map(protected_executable)
+        .ok_or(Failure::Unavailable)
+}
+
+fn protected_executable(mut path: PathBuf) -> Option<PathBuf> {
+    // Check each link's containing directories before following it.
+    for _ in 0..40 {
+        if !protected_parent_directories(&path) {
+            return None;
+        }
+        let metadata = path.symlink_metadata().ok()?;
+        if metadata.uid() != 0 {
+            return None;
+        }
+        if !metadata.is_symlink() {
+            return (metadata.is_file()
+                && metadata.mode() & 0o022 == 0
+                && metadata.mode() & 0o111 != 0)
+                .then_some(path);
+        }
+        path = path.parent()?.join(path.read_link().ok()?);
+    }
+    None
+}
+
+fn protected_parent_directories(path: &Path) -> bool {
+    path.ancestors().skip(1).all(|directory| {
+        directory.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+        })
+    })
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Header {
@@ -151,12 +193,29 @@ pub(super) struct Client<'a> {
     name: &'a str,
     voter: &'a Voter,
     authority_token: Option<&'a Path>,
+    afl_transport: bool,
 }
 
 impl<'a> Client<'a> {
     pub fn with<T>(
         profile: &'a Profile,
         selector: Option<&str>,
+        action: impl FnMut(&Self) -> Result<T>,
+    ) -> Result<T> {
+        Self::with_transport(profile, selector, false, action)
+    }
+
+    pub(super) fn with_afl<T>(
+        profile: &'a Profile,
+        action: impl FnMut(&Self) -> Result<T>,
+    ) -> Result<T> {
+        Self::with_transport(profile, None, true, action)
+    }
+
+    fn with_transport<T>(
+        profile: &'a Profile,
+        selector: Option<&str>,
+        afl_transport: bool,
         mut action: impl FnMut(&Self) -> Result<T>,
     ) -> Result<T> {
         if selector.is_some_and(|name| !profile.voters.contains_key(name)) {
@@ -171,6 +230,7 @@ impl<'a> Client<'a> {
                 name,
                 voter,
                 authority_token: None,
+                afl_transport,
             };
             match client.probe().and_then(|_| action(&client)) {
                 Err(Failure::Unavailable) if selector.is_none() => {}
@@ -178,6 +238,65 @@ impl<'a> Client<'a> {
             }
         }
         Err(Failure::Unavailable)
+    }
+
+    pub(super) fn voter_name(&self) -> &str {
+        self.name
+    }
+
+    pub(super) fn afl_request(
+        profile: &Profile,
+        name: &str,
+        path: &str,
+        bytes: &[u8],
+        read_only: bool,
+    ) -> afl_engine::cluster::Result<Value> {
+        use afl_engine::cluster::{Error, FaultKind};
+
+        let failure = |error| Error::BackendTransport {
+            detail: format!("AFL etcd {path}: {error:?}"),
+        };
+        let client = Client {
+            profile,
+            name,
+            voter: &profile.voters[name],
+            authority_token: None,
+            afl_transport: true,
+        };
+        let body = serde_json::from_slice(bytes).map_err(|e| Error::BackendTransport {
+            detail: format!("AFL etcd request: {e}"),
+        })?;
+        let streaming = path == "/v3/lease/keepalive";
+        let (status, response) =
+            client
+                .exchange_http(path, Some(&body), streaming)
+                .map_err(|error| {
+                    if !read_only && matches!(error, Failure::Unavailable | Failure::BoundsExceeded)
+                    {
+                        Error::BackendFault(FaultKind::TimeoutAfterCommit)
+                    } else {
+                        failure(error)
+                    }
+                })?;
+        if status != 200 {
+            return Err(Error::BackendTransport {
+                detail: format!(
+                    "AFL etcd {path} (HTTP {status}): {}",
+                    String::from_utf8_lossy(&response)
+                ),
+            });
+        }
+        let value: Value = serde_json::from_slice(&response).map_err(|_| {
+            if read_only {
+                failure(Failure::InvalidResponse)
+            } else {
+                Error::BackendFault(FaultKind::TimeoutAfterCommit)
+            }
+        })?;
+        client
+            .origin(value.get("result").unwrap_or(&value))
+            .map_err(failure)?;
+        Ok(value)
     }
 
     pub fn probe(&self) -> Result<Value> {
@@ -209,6 +328,7 @@ impl<'a> Client<'a> {
                 name,
                 voter,
                 authority_token: None,
+                afl_transport: self.afl_transport,
             }
             .probe()?;
         }
@@ -268,11 +388,36 @@ impl<'a> Client<'a> {
     }
 
     fn exchange(&self, path: &str, body: Option<&Value>, watch: bool) -> Result<Vec<u8>> {
+        let (status, body) = self.exchange_http(path, body, watch)?;
+        match status {
+            200 => Ok(body),
+            401 | 403 => Err(Failure::Unauthorized),
+            _ => Err(Failure::Unavailable),
+        }
+    }
+
+    fn exchange_http(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        watch: bool,
+    ) -> Result<(u16, Vec<u8>)> {
         let tls = &self.profile.tls;
         // Isolate curl's CA directory from platform trust roots and keep any token private.
-        let trust = tempfile::tempdir().map_err(|_| Failure::Unavailable)?;
-        let mut curl = Command::new("curl");
-        curl.env_clear().env("PATH", sanitized_path()).args([
+        // Journal subprocesses may be invoked directly. Their Etcd evidence
+        // must come from the pinned TLS transport even with caller-chosen env.
+        let (trust, executable) = if self.afl_transport {
+            (tempfile::tempdir_in("/tmp"), admitted_curl()?)
+        } else {
+            (tempfile::tempdir(), PathBuf::from("curl"))
+        };
+        let trust = trust.map_err(|_| Failure::Unavailable)?;
+        let mut curl = Command::new(executable);
+        curl.env_clear();
+        if !self.afl_transport {
+            curl.env("PATH", sanitized_path());
+        }
+        curl.args([
             "--disable",
             "--globoff",
             "--proto",
@@ -330,11 +475,15 @@ impl<'a> Client<'a> {
             .rposition(|byte| *byte == b'\n')
             .ok_or(Failure::Unavailable)?;
         let (body, footer) = response.stdout.split_at(split);
-        let status = &footer[1..];
-        match status {
-            b"401" | b"403" => Err(Failure::Unauthorized),
-            b"200" if code == Some(0) || (watch && code == Some(28)) => Ok(body.to_vec()),
-            _ => Err(Failure::Unavailable),
+        let status = std::str::from_utf8(&footer[1..])
+            .ok()
+            .and_then(|status| status.parse().ok())
+            .filter(|status| *status != 0)
+            .ok_or(Failure::Unavailable)?;
+        if code == Some(0) || (watch && status == 200 && code == Some(28)) {
+            Ok((status, body.to_vec()))
+        } else {
+            Err(Failure::Unavailable)
         }
     }
 
@@ -499,6 +648,7 @@ impl<'a> Client<'a> {
             name: self.name,
             voter: self.voter,
             authority_token: Some(token),
+            afl_transport: self.afl_transport,
         })
     }
 
