@@ -1030,6 +1030,19 @@ impl Store {
                 "INSERT INTO checkpoints VALUES (?1, ?2, ?3)",
                 params![current.target_run_id, frame.as_str(), bytes],
             )?;
+            // Copy any durable grant record bound to this copied prefix frame so
+            // post-boundary calls can enforce original scope, expiry, and send limits.
+            tx.execute(
+                "INSERT INTO grants (
+                    run_id, frame_key, grant_name, authority_json,
+                    scope_jcs, targets_json, max_sends, expires_at_ms
+                 )
+                 SELECT ?2, frame_key, grant_name, authority_json,
+                        scope_jcs, targets_json, max_sends, expires_at_ms
+                 FROM grants WHERE run_id = ?1 AND frame_key = ?3
+                 ON CONFLICT (run_id, frame_key) DO NOTHING",
+                params![current.source_run_id, current.target_run_id, frame.as_str()],
+            )?;
         }
 
         // Preserve source run clock continuity (elapsed floor, UTC upper bound, and boot anchors).

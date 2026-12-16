@@ -17,8 +17,9 @@ use afl_engine::{
     },
     storage::{
         Allowance, ClockEvidence, ConsumerBinding, CutoverState, EffectKey, EffectRequest,
-        EffectState, Error as StoreError, FrameKey, PaidKeyOverlayRecord, PaidKeyWrite,
-        Reservation, RunFenceStatus, RunHeader, Store,
+        EffectState, Error as StoreError, FrameKey, GrantChargeOutcome, GrantChargeRequest,
+        GrantRecord, PaidKeyOverlayRecord, PaidKeyWrite, Reservation, RunFenceStatus, RunHeader,
+        Store,
     },
 };
 use afl_ir::Ir;
@@ -1422,4 +1423,160 @@ fn public_cutover_paths_reject_divergent_prefix_and_keep_unresolved_effect_fence
             Some((unresolved, EffectState::Reserved))
         );
     }
+}
+
+#[test]
+fn cutover_rejects_changed_existing_input_default() {
+    let (_dir, mut store) = make_store();
+    let mut old_ir = sample_ir("default_wf", "build", "notify");
+    old_ir.inputs = vec![json!({"name": "mode", "type": "String", "default": "fast"})];
+    old_ir.ir_digest.clear();
+    old_ir.ir_digest = digest(&serde_json::to_vec(&old_ir).unwrap());
+    let mut new_ir = old_ir.clone();
+    new_ir.inputs = vec![json!({"name": "mode", "type": "String", "default": "slow"})];
+    new_ir.ir_digest.clear();
+    new_ir.ir_digest = digest(&serde_json::to_vec(&new_ir).unwrap());
+
+    let old_header = header(&old_ir);
+    let new_header = header(&new_ir);
+    store.record_run("source", &old_header).unwrap();
+
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &old_header.pin_digest,
+        new_pin_digest: &new_header.pin_digest,
+        old_ir: &old_ir,
+        old_pin_bytes: &old_header.bytes,
+        source_execution: None,
+        new_ir: &new_ir,
+        new_pin_bytes: &new_header.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    let err = verify_migration(&store, &input).expect_err("changed input default must fail");
+    assert!(
+        matches!(err, MigrationError::PinIncompatible(ref msg) if msg.contains("default")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
+    let (_dir, mut store) = make_store();
+    let mut ir = sample_ir("grant_wf", "build", "notify");
+    ir.opcodes[0].op = "let".into();
+    ir.opcodes[0].operands = json!({"expression": {"literal": "granted"}});
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+    let pin = header(&ir);
+    store.record_run("source", &pin).unwrap();
+
+    let grant_frame = FrameKey::new("fk1:fetch").unwrap();
+    let call_frame = FrameKey::new("fk1:publish").unwrap();
+    store
+        .record_checkpoint("source", &grant_frame, &fetch_checkpoint("granted"))
+        .unwrap();
+    let grant = GrantRecord {
+        run_id: "source".into(),
+        frame: grant_frame.clone(),
+        grant_name: "notify_grant".into(),
+        authority_json: br#"{"group":"maintainers"}"#.to_vec(),
+        scope_jcs: br#"{"repo":"local/example"}"#.to_vec(),
+        targets_json: br#"["@std/exec@1.run@1"]"#.to_vec(),
+        max_sends: 2,
+        expires_at_ms: 10_000,
+    };
+    store.record_grant(&grant).unwrap();
+
+    // Consume 1 of 2 sends before cutover on source.
+    let pre_key = EffectKey::new("auth-1", "eff-pre").unwrap();
+    let pre_charge = store
+        .charge_grant(&GrantChargeRequest {
+            key: &pre_key,
+            run_id: "source",
+            grant_frame: &grant_frame,
+            call_frame: &call_frame,
+            op_id: FETCH,
+            now_ms: 500,
+        })
+        .unwrap();
+    assert_eq!(
+        pre_charge,
+        GrantChargeOutcome::Charged {
+            used: 1,
+            max_sends: 2
+        }
+    );
+
+    let request = CutoverRequest {
+        migration_id: "mig-grant".into(),
+        source_run_id: "source".into(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    execute_cutover(
+        &mut store,
+        &request,
+        &input,
+        TargetRunAdmission::structural("target", pin.clone()),
+        1_000,
+    )
+    .unwrap();
+
+    // Target inherits the grant record and counts prior source sends against max_sends.
+    let copied = store
+        .grant("target", &grant_frame)
+        .unwrap()
+        .expect("copied grant");
+    assert_eq!(copied.grant_name, "notify_grant");
+    assert_eq!(copied.max_sends, 2);
+    assert_eq!(copied.expires_at_ms, 10_000);
+    assert_eq!(store.grant_usage("target", &grant_frame).unwrap(), Some((1, 2)));
+
+    // 2nd send on target succeeds.
+    let post_key_1 = EffectKey::new("auth-1", "eff-post-1").unwrap();
+    let post_charge_1 = store
+        .charge_grant(&GrantChargeRequest {
+            key: &post_key_1,
+            run_id: "target",
+            grant_frame: &grant_frame,
+            call_frame: &call_frame,
+            op_id: FETCH,
+            now_ms: 1_500,
+        })
+        .unwrap();
+    assert_eq!(
+        post_charge_1,
+        GrantChargeOutcome::Charged {
+            used: 2,
+            max_sends: 2
+        }
+    );
+
+    // 3rd send on target is rejected as exhausted (prior source send remains counted).
+    let post_key_2 = EffectKey::new("auth-1", "eff-post-2").unwrap();
+    let exhausted = store.charge_grant(&GrantChargeRequest {
+        key: &post_key_2,
+        run_id: "target",
+        grant_frame: &grant_frame,
+        call_frame: &call_frame,
+        op_id: FETCH,
+        now_ms: 1_600,
+    });
+    assert!(matches!(exhausted, Err(StoreError::GrantExhausted)));
 }

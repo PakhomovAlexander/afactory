@@ -412,7 +412,15 @@ impl Store {
         }
 
         let used_i64: i64 = tx.query_row(
-            "SELECT count(*) FROM grant_ledger WHERE run_id = ?1 AND grant_frame_key = ?2",
+            "WITH RECURSIVE lineage(run_id) AS (
+                SELECT ?1
+                UNION ALL
+                SELECT l.parent_run_id
+                FROM paid_key_cow_lineage l
+                JOIN lineage a ON l.run_id = a.run_id
+             )
+             SELECT count(*) FROM grant_ledger
+             WHERE grant_frame_key = ?2 AND run_id IN (SELECT run_id FROM lineage)",
             params![request.run_id, request.grant_frame.as_str()],
             |row| row.get(0),
         )?;
@@ -461,7 +469,15 @@ impl Store {
             return Ok(None);
         };
         let used_i64: i64 = self.connection().query_row(
-            "SELECT count(*) FROM grant_ledger WHERE run_id = ?1 AND grant_frame_key = ?2",
+            "WITH RECURSIVE lineage(run_id) AS (
+                SELECT ?1
+                UNION ALL
+                SELECT l.parent_run_id
+                FROM paid_key_cow_lineage l
+                JOIN lineage a ON l.run_id = a.run_id
+             )
+             SELECT count(*) FROM grant_ledger
+             WHERE grant_frame_key = ?2 AND run_id IN (SELECT run_id FROM lineage)",
             params![run_id, grant_frame.as_str()],
             |row| row.get(0),
         )?;

@@ -730,6 +730,10 @@ pub(super) fn check_programs(input: &VerificationInput<'_>) -> Result<(), Migrat
     super::pin::check_pin(input.new_pin_digest, input.new_pin_bytes, input.new_ir)
 }
 
+fn canonical_default(field: &Value) -> Option<&Value> {
+    field.get("default").filter(|v| !v.is_null())
+}
+
 fn check_inputs_compatible(
     old_inputs: &[Value],
     new_inputs: &[Value],
@@ -752,9 +756,10 @@ fn check_inputs_compatible(
         if old_field.get("type") != new_field.get("type")
             || old_field.get("range") != new_field.get("range")
             || old_field.get("within") != new_field.get("within")
+            || canonical_default(old_field) != canonical_default(new_field)
         {
             return Err(MigrationError::PinIncompatible(format!(
-                "input `{name}` type or constraint changed in target pin"
+                "input `{name}` type, constraint, or default changed in target pin"
             )));
         }
     }
