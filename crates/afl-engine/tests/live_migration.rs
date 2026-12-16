@@ -1757,3 +1757,364 @@ fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_oblig
         Some(true)
     );
 }
+
+#[test]
+fn dynamic_cost_ceiling_cannot_be_widened_and_fails_closed_without_bindings() {
+    let (_dir, mut store) = make_store();
+    let make_budget_ir = |limits_operands: Value| -> Ir {
+        let raw = json!({
+            "schema": "afl/ir@4",
+            "afl_version": 1,
+            "workflow_id": "budget_wf",
+            "inputs": [
+                {
+                    "name": "budget",
+                    "type": { "kind": "scalar", "value": "Int" },
+                    "range": [1, 10],
+                    "within": null,
+                    "default": null
+                }
+            ],
+            "outputs": [],
+            "opcodes": [
+                {
+                    "path": "fetch",
+                    "op": "let",
+                    "operands": { "expression": { "literal": "ok" } }
+                },
+                {
+                    "path": "publish",
+                    "op": "call",
+                    "operands": {
+                        "operation": "@std/notify@1.send@1",
+                        "args": { "msg": "done" }
+                    }
+                },
+                {
+                    "path": "$limits",
+                    "op": "limits",
+                    "operands": limits_operands
+                }
+            ],
+            "edges": [
+                { "from": "fetch", "to": "publish" }
+            ],
+            "ir_digest": "",
+            "opt_mode": "none"
+        });
+        let mut ir: Ir = serde_json::from_value(raw).unwrap();
+        ir.ir_digest.clear();
+        ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+        ir
+    };
+
+    let old_ir = make_budget_ir(json!({
+        "max_cost_usd": 10,
+        "max_cost_usd_expr": { "ref": "in.budget" }
+    }));
+    let wider_new_ir = make_budget_ir(json!({ "max_cost_usd": 10 }));
+    let equal_new_ir = make_budget_ir(json!({ "max_cost_usd": 1 }));
+
+    let structural_pin = |ir: &Ir, budget: i64| -> RunHeader {
+        let bytes = serde_json::to_vec(&json!({
+            "schema": "afl/structural-run@1",
+            "ir_digest": ir.ir_digest,
+            "closure_digest": digest(b"closure"),
+            "inputs": { "budget": budget },
+            "policy": {}
+        }))
+        .unwrap();
+        RunHeader {
+            pin_digest: digest(&bytes),
+            bytes,
+        }
+    };
+
+    let old_pin = structural_pin(&old_ir, 1);
+    let wider_pin = structural_pin(&wider_new_ir, 1);
+    let equal_pin = structural_pin(&equal_new_ir, 1);
+    store.record_run("source", &old_pin).unwrap();
+
+    // Target literal 10 widens the effective source ceiling of 1 -> rejected.
+    let err = verify_migration(
+        &store,
+        &VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &old_pin.pin_digest,
+            new_pin_digest: &wider_pin.pin_digest,
+            old_ir: &old_ir,
+            old_pin_bytes: &old_pin.bytes,
+            source_execution: None,
+            new_ir: &wider_new_ir,
+            new_pin_bytes: &wider_pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, MigrationError::PinIncompatible(_)),
+        "expected PinIncompatible for widened dynamic cost ceiling, got {err:?}"
+    );
+
+    // Target literal 1 matches effective source ceiling of 1 -> accepted.
+    verify_migration(
+        &store,
+        &VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &old_pin.pin_digest,
+            new_pin_digest: &equal_pin.pin_digest,
+            old_ir: &old_ir,
+            old_pin_bytes: &old_pin.bytes,
+            source_execution: None,
+            new_ir: &equal_new_ir,
+            new_pin_bytes: &equal_pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        },
+    )
+    .unwrap();
+
+    // Dynamic cost ceiling with no authenticated bindings fails closed.
+    let unauthenticated_old = header(&old_ir);
+    let unauthenticated_new = header(&equal_new_ir);
+    store
+        .record_run("source_unauth", &unauthenticated_old)
+        .unwrap();
+    let err = verify_migration(
+        &store,
+        &VerificationInput {
+            source_run_id: "source_unauth",
+            old_pin_digest: &unauthenticated_old.pin_digest,
+            new_pin_digest: &unauthenticated_new.pin_digest,
+            old_ir: &old_ir,
+            old_pin_bytes: &unauthenticated_old.bytes,
+            source_execution: None,
+            new_ir: &equal_new_ir,
+            new_pin_bytes: &unauthenticated_new.bytes,
+            from_step: "publish",
+            active_fence: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, MigrationError::PinIncompatible(_)),
+        "expected fail-closed PinIncompatible without bindings, got {err:?}"
+    );
+}
+
+#[test]
+fn second_migration_accepts_inherited_verification_checkpoint() {
+    let (_dir, mut store) = make_store();
+    let raw = json!({
+        "schema": "afl/ir@4",
+        "afl_version": 1,
+        "workflow_id": "verify_chain_wf",
+        "inputs": [
+            {
+                "name": "repo",
+                "type": { "kind": "scalar", "value": "Text" },
+                "range": null,
+                "within": null,
+                "default": null
+            }
+        ],
+        "outputs": [],
+        "opcodes": [
+            {
+                "path": "eval_gate",
+                "op": "call",
+                "operands": {
+                    "operation": "@af/review@1.verify_goal@1",
+                    "args": {},
+                    "timing": { "timeout_ms": 100 },
+                    "result_type": {
+                        "kind": "record",
+                        "value": {
+                            "accepted": { "kind": "scalar", "value": "Bool" },
+                            "reason": { "kind": "scalar", "value": "Text" }
+                        }
+                    }
+                }
+            },
+            {
+                "path": "publish",
+                "op": "call",
+                "operands": {
+                    "operation": "@std/notify@1.send@1",
+                    "args": { "msg": "done" }
+                }
+            }
+        ],
+        "edges": [
+            { "from": "eval_gate", "to": "publish" }
+        ],
+        "ir_digest": "",
+        "opt_mode": "none"
+    });
+    let mut ir: Ir = serde_json::from_value(raw).unwrap();
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+    let mut fixture = AdmittedFixture::new(&ir.workflow_id);
+    // Allow `@af/review@1.verify_goal@1` in the fixture's trust and operation pins.
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let pubkey = format!(
+        "ed25519:{}",
+        af_contracts::hex::encode(key.verifying_key().as_bytes())
+    );
+    let quorum = || KeyQuorum {
+        threshold: 1,
+        keys: [("fixture".into(), pubkey.clone())].into(),
+    };
+    let anchor = TrustAnchor {
+        minimum_serial: 1,
+        roots: quorum(),
+        policy_admins: quorum(),
+    };
+    let body = format!(
+        r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2027-06-01T00:00:00Z"
+[principals."{ACTOR}"]
+pubkey = "{pubkey}"
+[owners]
+owners = ["{ACTOR}"]
+[workflows.verify_chain_wf]
+repositories = ["{REPO}"]
+allowed_ops = ["@af/review@1.verify_goal@1"]
+allow_self_approval = false
+quorum_group = "owners"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+[packages."@af/review@1"]
+allowed_ops = ["verify_goal"]
+allowed_effect_classes = ["read_only"]
+"#
+    );
+    let signature = URL_SAFE_NO_PAD.encode(
+        key.sign(&VerifiedTrust::signing_bytes(&body).unwrap())
+            .to_bytes(),
+    );
+    let document = format!(
+        r#"{body}
+[[root_signatures]]
+signer = "fixture"
+signature = "ed25519:{signature}"
+[[policy_admin_signatures]]
+signer = "fixture"
+signature = "ed25519:{signature}"
+"#
+    );
+    fixture.trust = VerifiedTrust::verify(&document, &anchor, 0).unwrap();
+    fixture.execution.operations.insert(
+        "@af/review@1.verify_goal@1".into(),
+        OperationPin {
+            adapter_digest: digest(b"fixture adapter"),
+            authority_instance_id: "auth-1".into(),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        },
+    );
+
+    let pin = fixture.pin(&ir);
+    let run1 = fixture.run(&ir, &pin, "run-1");
+    fixture.admit(&mut store, &run1);
+
+    let eval_frame = FrameKey::new("fk1:eval_gate").unwrap();
+    let result_value = json!({ "accepted": false, "reason": "needs work" });
+    let checkpoint_bytes = serde_json::to_vec(&json!({
+        "schema": "afl/structural-checkpoint@5",
+        "control": { "transition": "bind", "value": result_value }
+    }))
+    .unwrap();
+    let eff_id = digest(
+        &af_contracts::canonical_json::canonicalize(&json!([
+            "afl/effect@1",
+            pin.pin_digest,
+            "run-1",
+            "fk1:eval_gate",
+            "@af/review@1.verify_goal@1"
+        ]))
+        .unwrap(),
+    );
+    let mut req = effect_req("run-1", "fk1:eval_gate", &eff_id, &eff_id);
+    req.consumer.op_id = "@af/review@1.verify_goal@1".into();
+    req.consumer.args_jcs = af_contracts::canonical_json::canonicalize(&json!({
+        "business_args": {},
+        "consumer_frame": "fk1:eval_gate",
+        "git": null,
+        "repository": REPO,
+        "workflow": ir.workflow_id
+    }))
+    .unwrap();
+    assert_eq!(store.reserve_effect(&req).unwrap(), Reservation::Send);
+    store
+        .record_reconciliation(
+            &req,
+            &EffectState::Completed(serde_json::to_vec(&result_value).unwrap()),
+        )
+        .unwrap();
+    store
+        .record_checkpoint("run-1", &eval_frame, &checkpoint_bytes)
+        .unwrap();
+
+    // First cutover: run-1 -> run-2 copies the verification checkpoint without a local effect row.
+    let run2 = fixture.run(&ir, &pin, "run-2");
+    let req1 = CutoverRequest {
+        migration_id: "mig-1".into(),
+        source_run_id: "run-1".into(),
+        target_run_id: "run-2".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input1 = VerificationInput {
+        source_run_id: "run-1",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(fixture.source(&run1)),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    execute_cutover(&mut store, &req1, &input1, fixture.target(&run2), 1_000).unwrap();
+
+    // Second cutover: run-2 -> run-3 must accept the inherited verification checkpoint.
+    let run3 = fixture.run(&ir, &pin, "run-3");
+    let req2 = CutoverRequest {
+        migration_id: "mig-2".into(),
+        source_run_id: "run-2".into(),
+        target_run_id: "run-3".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input2 = VerificationInput {
+        source_run_id: "run-2",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(fixture.source(&run2)),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    execute_cutover(&mut store, &req2, &input2, fixture.target(&run3), 2_000).unwrap();
+    assert_eq!(
+        store.checkpoint("run-3", &eval_frame).unwrap().as_deref(),
+        Some(checkpoint_bytes.as_slice())
+    );
+}

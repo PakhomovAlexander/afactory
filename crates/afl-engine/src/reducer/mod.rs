@@ -517,6 +517,36 @@ pub(crate) fn check_structural_inputs_equal(
     Ok(true)
 }
 
+pub(crate) fn resolve_workflow_cost_cap(
+    ir: &Ir,
+    pin_bytes: &[u8],
+    admitted: Option<(&Value, &Value, &Value)>,
+) -> std::result::Result<Option<u64>, Error> {
+    let Some(limits) = ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "$limits" && op.op == "limits")
+        .map(|op| &op.operands)
+    else {
+        return Ok(None);
+    };
+    if limits.get("max_cost_usd_expr").is_none_or(Value::is_null) {
+        return Ok(limits["max_cost_usd"].as_u64());
+    }
+    let state = if let Ok(bindings) = serde_json::from_slice::<RunBindings>(pin_bytes)
+        && bindings.schema == "afl/structural-run@1"
+    {
+        Program::bind_ir(ir, &bindings.inputs, &bindings.policy, &json!({}))?
+    } else if let Some((inputs, policy, env)) = admitted {
+        Program::bind_ir(ir, inputs, policy, env)?
+    } else {
+        return Err(Error::Invalid(
+            "dynamic max_cost_usd_expr requires authenticated bindings",
+        ));
+    };
+    execution::resolve_max_cost_usd(limits, &state)
+}
+
 fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
     if let Some(range) = field["range"].as_array() {
         let [min, max] = range.as_slice() else {

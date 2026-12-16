@@ -185,8 +185,38 @@ pub(super) fn verify(
         });
     }
     check_inputs_compatible(input)?;
-    if let Some(source_cap) = workflow_cost_cap(input.old_ir)
-        && workflow_cost_cap(input.new_ir).is_none_or(|cap| cap > source_cap)
+    let source_admitted = input
+        .source_execution
+        .as_ref()
+        .map(|src| (src.binding.inputs, src.binding.policy, src.binding.env));
+    let target_admitted = if pin_policy_and_env_identical(input.old_pin_bytes, input.new_pin_bytes)
+    {
+        source_admitted
+    } else {
+        None
+    };
+    let source_cap = crate::reducer::resolve_workflow_cost_cap(
+        input.old_ir,
+        input.old_pin_bytes,
+        source_admitted,
+    )
+    .map_err(|e| {
+        MigrationError::PinIncompatible(format!(
+            "could not resolve source workflow cost limit: {e}"
+        ))
+    })?;
+    let target_cap = crate::reducer::resolve_workflow_cost_cap(
+        input.new_ir,
+        input.new_pin_bytes,
+        target_admitted,
+    )
+    .map_err(|e| {
+        MigrationError::PinIncompatible(format!(
+            "could not resolve target workflow cost limit: {e}"
+        ))
+    })?;
+    if let Some(source_cap) = source_cap
+        && target_cap.is_none_or(|cap| cap > source_cap)
     {
         return Err(MigrationError::PinIncompatible(
             "target pin would widen the source workflow cost limit".into(),
@@ -468,9 +498,7 @@ pub(super) fn verify(
                 let parent = lineage.first().ok_or_else(|| {
                     invalid_frame(frame, "checkpoint has no completed source effect")
                 })?;
-                if !completed
-                    || store.checkpoint(&parent.parent_run_id, frame)?.as_ref() != Some(bytes)
-                {
+                if store.checkpoint(&parent.parent_run_id, frame)?.as_ref() != Some(bytes) {
                     return Err(invalid_frame(
                         frame,
                         "checkpoint differs from its inherited source",
@@ -702,13 +730,6 @@ pub(crate) fn infer_from_frames(
         .or_else(|| old_ir.opcodes.iter().find(|op| op.is_step()))
         .or_else(|| new_ir.opcodes.iter().find(|op| op.is_step()))
         .map(|op| op.path.clone())
-}
-
-fn workflow_cost_cap(ir: &Ir) -> Option<u64> {
-    ir.opcodes
-        .iter()
-        .find(|op| op.path == "$limits" && op.op == "limits")
-        .and_then(|op| op.operands["max_cost_usd"].as_u64())
 }
 
 fn workflow_wall_cap(ir: &Ir) -> Option<u64> {
