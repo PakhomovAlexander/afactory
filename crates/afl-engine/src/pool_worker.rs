@@ -1009,7 +1009,7 @@ impl<'a> PoolWorkerServer<'a> {
                 if let Err(error) = self.store_invocation(&record) {
                     return internal(error);
                 }
-                match launch_lock.run_worker_call(|fence| {
+                match launch_lock.run_worker_call_preserving_outcome(|fence| {
                     handler.execute_fenced(&record.request, &cancellation, fence)
                 }) {
                     Ok(Ok(outcome)) => self.complete_invocation(record, outcome),
@@ -1018,7 +1018,14 @@ impl<'a> PoolWorkerServer<'a> {
                         usage: Some(usage),
                     })) => self.fail_invocation_with_usage(record, message, usage),
                     Ok(Err(error)) => internal(error),
-                    Err(error) => internal(error),
+                    Err((error, Some(outcome))) => {
+                        if let Some(usage) = observed_usage_from_execute(&outcome) {
+                            let _ =
+                                self.fail_invocation_with_usage(record, error.to_string(), usage);
+                        }
+                        internal(error)
+                    }
+                    Err((error, None)) => internal(error),
                 }
             }
             Err(error) => internal(error),
@@ -1067,7 +1074,7 @@ impl<'a> PoolWorkerServer<'a> {
         let lookup = if execution_fenced {
             Ok(handler.lookup_after_unconfirmed_exit(&record.request, cancellation))
         } else {
-            launch_lock.run_worker_call(|fence| {
+            launch_lock.run_worker_call_preserving_outcome(|fence| {
                 handler.reconcile_fenced(&record.request, cancellation, fence)
             })
         };
@@ -1087,7 +1094,13 @@ impl<'a> PoolWorkerServer<'a> {
                 "Accepted",
                 json!({ "error": "original adapter could not confirm the invocation outcome" }),
             ),
-            Err(error) => internal(error),
+            Err((error, Some(outcome))) => {
+                if let Some(usage) = observed_usage_from_reconcile(&outcome) {
+                    let _ = self.fail_invocation_with_usage(record, error.to_string(), usage);
+                }
+                internal(error)
+            }
+            Err((error, None)) => internal(error),
         }
     }
 
@@ -1306,6 +1319,25 @@ fn worker_io(error: io::Error) -> PoolError {
     PoolError::ProbeIo {
         pool: "worker".into(),
         detail: error.to_string(),
+    }
+}
+
+fn observed_usage_from_execute(
+    outcome: &Result<WorkerOutcome, WorkerCallError>,
+) -> Option<RemoteAllowance> {
+    match outcome {
+        Ok((_, usage)) => *usage,
+        Err(WorkerCallError { usage, .. }) => *usage,
+    }
+}
+
+fn observed_usage_from_reconcile(
+    outcome: &Result<Option<WorkerOutcome>, WorkerCallError>,
+) -> Option<RemoteAllowance> {
+    match outcome {
+        Ok(Some((_, usage))) => *usage,
+        Ok(None) => None,
+        Err(WorkerCallError { usage, .. }) => *usage,
     }
 }
 

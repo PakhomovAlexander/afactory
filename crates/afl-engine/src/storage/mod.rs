@@ -1219,7 +1219,8 @@ impl Store {
                 "UPDATE operation_attempts SET provider_failure_usage = ?3,
                  cost_microusd = max(cost_microusd, ?4), tokens = max(tokens, ?5)
              WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1
-               AND watch_dispatched IS NULL AND provider_failure_usage IS NULL",
+               AND watch_dispatched IS NULL
+               AND (provider_failure_usage IS NULL OR provider_failure_usage = ?3)",
                 params![
                     key.authority_instance_id,
                     key.effect_id,

@@ -2093,6 +2093,14 @@ impl LaunchLock {
         &self,
         call: impl FnOnce(&af_connector::WorkerFence) -> T,
     ) -> Result<T, PoolError> {
+        self.run_worker_call_preserving_outcome(call)
+            .map_err(|(error, _)| error)
+    }
+
+    pub(crate) fn run_worker_call_preserving_outcome<T>(
+        &self,
+        call: impl FnOnce(&af_connector::WorkerFence) -> T,
+    ) -> Result<T, (PoolError, Option<T>)> {
         let directory = self.path.parent().expect("launch lock has a directory");
         let marker = directory.join(ACTIVE_WORKER_CALL_FILE);
         let io_error = |error: io::Error| PoolError::LaunchLockIo {
@@ -2100,7 +2108,7 @@ impl LaunchLock {
             path: marker.clone(),
             detail: error.to_string(),
         };
-        let parent = File::open(directory).map_err(io_error)?;
+        let parent = File::open(directory).map_err(|e| (io_error(e), None))?;
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2108,7 +2116,7 @@ impl LaunchLock {
             .open(&marker)
             .and_then(|file| file.sync_all())
             .and_then(|()| parent.sync_all())
-            .map_err(io_error)?;
+            .map_err(|e| (io_error(e), None))?;
         let fence = af_connector::WorkerFence::new(marker.clone());
         let outcome = call(&fence);
         // The launcher can be reaped before the kernel finishes tearing down
@@ -2121,14 +2129,17 @@ impl LaunchLock {
             std::thread::sleep(Duration::from_millis(5));
         }
         if !fence.can_clear() {
-            return Err(PoolError::UnconfirmedWorkerExit {
-                pool: self.pool_id.clone(),
-                path: marker,
-            });
+            return Err((
+                PoolError::UnconfirmedWorkerExit {
+                    pool: self.pool_id.clone(),
+                    path: marker,
+                },
+                Some(outcome),
+            ));
         }
         fs::remove_file(&marker)
             .and_then(|()| parent.sync_all())
-            .map_err(io_error)?;
+            .map_err(|e| (io_error(e), None))?;
         Ok(outcome)
     }
 }
