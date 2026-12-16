@@ -749,22 +749,24 @@ fn pin_policy_and_env_identical(old_bytes: &[u8], new_bytes: &[u8]) -> bool {
             && old.environment_digest == new.environment_digest;
     }
     if let (Ok(old), Ok(new)) = (
-        serde_json::from_slice::<crate::publication::Pin>(old_bytes),
-        serde_json::from_slice::<crate::publication::Pin>(new_bytes),
-    ) {
-        return old.env_digest == new.env_digest && old.lock_digest == new.lock_digest;
-    }
-    if let (Ok(old), Ok(new)) = (
         serde_json::from_slice::<Value>(old_bytes),
         serde_json::from_slice::<Value>(new_bytes),
     ) && old["schema"].as_str() == Some("afl/execution-pin@1")
         && new["schema"].as_str() == Some("afl/execution-pin@1")
     {
-        return old.get("policy") == new.get("policy")
+        let has_policy = old.get("policy").is_some_and(|v| !v.is_null())
+            || old.get("policy_digest").is_some_and(|v| !v.is_null());
+        let has_env = old.get("env").is_some_and(|v| !v.is_null())
+            || old.get("environment_digest").is_some_and(|v| !v.is_null());
+        return has_policy
+            && has_env
+            && old.get("policy") == new.get("policy")
             && old.get("policy_digest") == new.get("policy_digest")
             && old.get("env") == new.get("env")
             && old.get("environment_digest") == new.get("environment_digest");
     }
+    // Fail closed for pin formats (such as publication::Pin) that do not
+    // carry an authenticated policy identity.
     false
 }
 
