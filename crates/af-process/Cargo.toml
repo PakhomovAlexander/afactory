@@ -12,7 +12,7 @@ license.workspace = true
 # compile; the first doctest sets this back to true for its crate (ADR-0124).
 doctest = false
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["fs", "signal", "process", "resource", "user"] }
 
 # Observing a child's exit without reaping it is `waitid(WNOWAIT)` on Linux and a kqueue

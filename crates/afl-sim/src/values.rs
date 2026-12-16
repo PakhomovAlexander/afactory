@@ -26,7 +26,13 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     match ty["kind"].as_str().unwrap_or("") {
         "scalar" => match spec.as_str().unwrap_or("") {
             "Bool" => value.is_boolean(),
-            "Int" | "Duration" | "Timestamp" => value.as_i64().is_some(),
+            "Int" | "Duration" => value.as_i64().is_some(),
+            "Timestamp" => {
+                value.as_i64().is_some()
+                    || value
+                        .as_str()
+                        .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+            }
             "Bytes" => value.as_str().is_some(),
             "Size" => value.as_i64().is_some_and(|bytes| bytes >= 0),
             "Text" | "Identifier" => value.is_string(),
@@ -120,6 +126,14 @@ pub(crate) fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value>
     let spec = &ty["value"];
     let source = &from["value"];
     match ty["kind"].as_str() {
+        Some("scalar") if spec.as_str() == Some("Timestamp") => {
+            if let Some(text) = value.as_str() {
+                let dt = chrono::DateTime::parse_from_rfc3339(text)
+                    .map_err(|_| fail("E0803", "invalid RFC3339 timestamp"))?;
+                return Ok(json!(dt.timestamp_millis()));
+            }
+            Ok(value)
+        }
         Some("union") => {
             let variants = spec.as_array().expect("compiled union");
             let declared = variants.iter().find(|arm| *arm == from).or_else(|| {
@@ -264,6 +278,13 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
     }
     if let Some(group) = expr["owner_group"].as_str() {
         return lookup(scope, &format!("$owners.{group}"));
+    }
+    if let Some(name) = expr["settled"].as_str() {
+        return scope
+            .get("$settled")
+            .and_then(|observations| observations.get(name))
+            .cloned()
+            .ok_or_else(|| fail("E0803", format!("missing settlement observation {name}")));
     }
     if let Some(value) = expr.get("some") {
         return eval(value, scope, frame);

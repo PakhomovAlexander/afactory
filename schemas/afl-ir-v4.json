@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-ir:3",
+  "$id": "urn:af:schema:afl-ir:4",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/ir@3"
+      "const": "afl/ir@4"
     },
     "afl_version": {
       "const": 1
@@ -157,7 +157,104 @@
             "array"
           ]
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "monitor"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "operands": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "mode",
+                  "every_ms",
+                  "max_events",
+                  "max_events_upper",
+                  "max_polls",
+                  "max_polls_upper",
+                  "watch",
+                  "event_binding",
+                  "handler_path",
+                  "until",
+                  "until_uses_event",
+                  "on_exhaust"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "enum": [
+                      "on_diff",
+                      "on_tick"
+                    ]
+                  },
+                  "every_ms": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "max_events": {},
+                  "max_events_upper": {},
+                  "max_polls": {},
+                  "max_polls_upper": {},
+                  "watch": {},
+                  "event_binding": {},
+                  "handler_path": {},
+                  "until": {},
+                  "until_uses_event": {},
+                  "on_exhaust": {},
+                  "grant": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "name",
+                      "authority",
+                      "scope",
+                      "targets",
+                      "max_sends",
+                      "expires_ms"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "authority": {
+                        "type": "string"
+                      },
+                      "scope": {
+                        "type": "object"
+                      },
+                      "targets": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1
+                      },
+                      "max_sends": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "expires_ms": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "Edge": {
       "type": "object",

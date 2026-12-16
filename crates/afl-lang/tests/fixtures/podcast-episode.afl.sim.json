@@ -1,0 +1,286 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "podcast-episode.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "org_ns": "org:podcast-net"
+  },
+  "trust": {
+    "owners": {
+      "podcast_producers": [
+        "principal:alice@podcast.example",
+        "principal:claire@podcast.example",
+        "principal:bob@podcast.example"
+      ]
+    },
+    "payee_directory": {
+      "ada@example.org": "principal:guest-ada@external",
+      "grace@example.org": "principal:guest-grace@external",
+      "claire@podcast.example": "principal:claire@podcast.example"
+    },
+    "grant_delegations": {
+      "reminder_grant": {
+        "authority_group": "policy.podcast_producers",
+        "allowed_ops": [
+          "@af/calendar@1.remind_guest"
+        ],
+        "max_sends": 8,
+        "scope_keys": [
+          "event_id"
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "happy_path_with_separate_payout_and_publish_receipts",
+      "run_meta": {
+        "started_by": "principal:ops-bot@podcast.example",
+        "start_time": "2026-12-01T10:00:00Z"
+      },
+      "inputs": {
+        "episode_slug": "ep-042-durable-agents",
+        "topic": "Designing durable agent pipelines with zero-copy ETL",
+        "guest_name": "Ada Lovelace",
+        "guest_email": "ada@example.org",
+        "host_owner": "principal:alice@podcast.example",
+        "target_release_at": "2026-12-20T12:00:00Z",
+        "sponsor_fee_cents": 25000
+      },
+      "mocks": {
+        "outreach_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:alice@podcast.example"
+          ]
+        },
+        "sanitized_brief": {
+          "verified_host": "principal:alice@podcast.example",
+          "guest_email": "ada@example.org",
+          "topic": "Designing durable agent pipelines with zero-copy ETL",
+          "guest_name": "Ada Lovelace",
+          "sponsor_fee_cents": 25000,
+          "target_release_at": "2026-12-20T12:00:00Z",
+          "episode_slug": "ep-042-durable-agents"
+        },
+        "outreach_cal_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:claire@podcast.example"
+          ]
+        },
+        "booking": {
+          "event_id": "gcal-evt-042",
+          "confirmed": false
+        },
+        "cal_watch@0": {
+          "state": "pending"
+        },
+        "cal_watch@0/nudge": {
+          "sent": true
+        },
+        "cal_watch@1": {
+          "state": "confirmed"
+        },
+        "capture_phase": {
+          "raw_capture": "artifact:sha256:002fc971b7ebcabb723a523cee3cf0dfba33163c42478f2cc3e20e50c5ed5b05@audio/wav:4294967296",
+          "summary": "112m multi-track WAV captured cleanly at -18 LUFS"
+        },
+        "prior_notes": {
+          "summary": "Keep intro concise; mention open benchmarks."
+        },
+        "outline": {
+          "title": "EP042: Durable Agents and Zero-Copy Pipelines",
+          "show_notes_markdown": "# EP042\nNotes on AFL V1.",
+          "running_gag": "Remember the Roaring bitmap callback.",
+          "cue_sheet": "artifact:sha256:516e762ea5c0053b6882bb64471ff4e2b9a7180559a6cb5a03f3a0328ec7b8f1@application/json:4096"
+        },
+        "record_note": {
+          "seq": 11
+        },
+        "post_prod/master": {
+          "audio_ref": "artifact:sha256:64d8eeaf625a5e52521ddb4dea6ee7e9318c007bfe689ccdc6e01e97e2f8ee31@audio/mpeg:185000000",
+          "audio_digest": "sha256:3ca95961cdd209f0970b1df3e3a2e7af188029c8d27a199275cfcd55ac672842",
+          "qc_report": "Integrated -16.0 LUFS, true peak -1.1 dBTP"
+        },
+        "post_prod/artwork": {
+          "image_ref": "artifact:sha256:553c1a3658fae1a53aae3dd193030434f3eada1153f9f42e467e8779b1795f88@image/png:12000000",
+          "image_digest": "sha256:82fb74ccf31d7b3f0225ec5447d037980adfd831ee43aa700ce7f5f44e5542c4"
+        },
+        "qc_summary": {
+          "headline": "LUFS and cover QC passed"
+        },
+        "payout_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:claire@podcast.example"
+          ]
+        },
+        "payout": {
+          "tx_id": "ledger-tx-042"
+        },
+        "publish_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:alice@podcast.example"
+          ]
+        },
+        "published": {
+          "episode_url": "https://podcast.example/episodes/ep-042-durable-agents"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "audio_digest": "sha256:3ca95961cdd209f0970b1df3e3a2e7af188029c8d27a199275cfcd55ac672842"
+        }
+      }
+    },
+    {
+      "name": "monitor_exhausts_max_events_4_fires_on_exhaust_hook_and_escalates",
+      "run_meta": {
+        "started_by": "principal:ops-bot@podcast.example",
+        "start_time": "2026-12-01T10:00:00Z"
+      },
+      "inputs": {
+        "episode_slug": "ep-043-stall-test",
+        "topic": "Monitor exhaustion check",
+        "guest_name": "Grace Hopper",
+        "guest_email": "grace@example.org",
+        "host_owner": "principal:alice@podcast.example",
+        "target_release_at": "2026-12-28T12:00:00Z",
+        "sponsor_fee_cents": 0
+      },
+      "mocks": {
+        "outreach_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:alice@podcast.example"
+          ]
+        },
+        "sanitized_brief": {
+          "verified_host": "principal:alice@podcast.example",
+          "guest_email": "grace@example.org",
+          "topic": "Monitor exhaustion check",
+          "guest_name": "Grace Hopper",
+          "sponsor_fee_cents": 0,
+          "target_release_at": "2026-12-28T12:00:00Z",
+          "episode_slug": "ep-043-stall-test"
+        },
+        "outreach_cal_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:claire@podcast.example"
+          ]
+        },
+        "booking": {
+          "event_id": "gcal-evt-043",
+          "confirmed": false
+        },
+        "cal_watch@*": {
+          "state": "pending"
+        },
+        "cal_watch@*/nudge": {
+          "sent": true
+        },
+        "notify_overdue/alert": {
+          "sent": true
+        }
+      },
+      "expect": {
+        "status": "escalated",
+        "events_observed": 4,
+        "within_grant_limit": 8
+      }
+    },
+    {
+      "name": "payee_resolved_producer_signature_dropped_via_payee_directory",
+      "run_meta": {
+        "started_by": "principal:ops-bot@podcast.example",
+        "start_time": "2026-12-01T10:00:00Z"
+      },
+      "inputs": {
+        "episode_slug": "ep-044-payee-self-approve",
+        "topic": "Verify payee_directory prevents self-approved guest honorarium",
+        "guest_name": "Claire Producer",
+        "guest_email": "claire@podcast.example",
+        "host_owner": "principal:alice@podcast.example",
+        "target_release_at": "2026-12-30T12:00:00Z",
+        "sponsor_fee_cents": 15000
+      },
+      "mocks": {
+        "outreach_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:alice@podcast.example"
+          ]
+        },
+        "sanitized_brief": {
+          "verified_host": "principal:alice@podcast.example",
+          "guest_email": "claire@podcast.example",
+          "topic": "Verify payee_directory prevents self-approved guest honorarium",
+          "guest_name": "Claire Producer",
+          "sponsor_fee_cents": 15000,
+          "target_release_at": "2026-12-30T12:00:00Z",
+          "episode_slug": "ep-044-payee-self-approve"
+        },
+        "outreach_cal_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:claire@podcast.example"
+          ]
+        },
+        "booking": {
+          "event_id": "gcal-evt-044",
+          "confirmed": false
+        },
+        "cal_watch@0": {
+          "state": "confirmed"
+        },
+        "capture_phase": {
+          "raw_capture": "artifact:sha256:04fb2d4c431b67001e5baca64f7762d4ebd172e47e97e7f90df0d6f5b2a532b9@audio/wav:1024",
+          "summary": "ok"
+        },
+        "prior_notes": {
+          "summary": "ok"
+        },
+        "outline": {
+          "title": "EP044",
+          "show_notes_markdown": "ok",
+          "running_gag": "none",
+          "cue_sheet": "artifact:sha256:6f6656f5cd11c0f6c33389b2744a64625f650b0d5359c93be8b21a64cfc11205@application/json:128"
+        },
+        "record_note": {
+          "seq": 12
+        },
+        "post_prod/master": {
+          "audio_ref": "artifact:sha256:a3506ec7a0a6d2bca1635c2b5801c407d020ed88707a1be7c54b366146e74910@audio/mpeg:2048",
+          "audio_digest": "sha256:2fb9b9a571b9a6b6e0bd1ca7d84445683eed3beed861a9b6b78bdaf94457b3b0",
+          "qc_report": "ok"
+        },
+        "post_prod/artwork": {
+          "image_ref": "artifact:sha256:883f0c773a3f84e9c8346ce5d780dfa567a0ef449ed1b117e1591e019a4dfd8c@image/png:1024",
+          "image_digest": "sha256:aede683d06d781760449d9a98b58f27b97cbc19c11e175fb902f07908e0d220f"
+        },
+        "qc_summary": {
+          "headline": "ok"
+        },
+        "payout_ok": {
+          "decision": "approve",
+          "signers": [
+            "principal:claire@podcast.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "reason": "decide_excluded_and_expired",
+        "audited_dropped_signers": {
+          "payout_ok": [
+            "principal:claire@podcast.example"
+          ]
+        }
+      }
+    }
+  ]
+}

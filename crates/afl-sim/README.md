@@ -1,7 +1,7 @@
 # AFL RC1 simulation
 
 `af lang test` compiles each suite's AFL source with the offline compiler and
-executes the resulting `afl/ir@3`. A source argument selects its neighboring
+executes the resulting `afl/ir@4`. A source argument selects its neighboring
 `.afl.sim.json` suite. The two RC1 suites sit beside the original blueprints in
 [the AFL fixtures](../afl-lang/tests/fixtures).
 
@@ -19,6 +19,20 @@ assertion. Exit 3 indicates package, lock, policy, or environment admission
 failed, or that required budget verification was unavailable. Use
 `af lang test WORKFLOW.afl --scaffold-mocks` to print the
 compiler's mock selectors and result-field placeholders.
+
+A monitor with a named grant requires a matching suite delegation before
+its first observation. A granted call also requires a delegation that covers
+its operation and scope keys, with room under the send ceiling.
+
+An `on_diff` watch uses `monitor#poll@0` for the silent baseline and
+`monitor#poll@1` for the first active poll. Handler mocks use event epochs such
+as `monitor@0/step`, regardless of how many quiet polls preceded the event.
+An `on_tick` watch continues to use `monitor@0` for its first observation.
+Set `error: "read_failed"` on a watch mock to simulate a confirmed read failure.
+The watch repeats that mock under its declared retry limit and backoff unless
+a selector such as `monitor#poll@1/attempt@1` supplies the first retry's result.
+An observation after the watch timeout cannot trigger the handler. Watch mocks
+can supply boolean `settled_observations` by name for the monitor's `until`.
 
 Pass `--policy FILE` with an `afl/policy@9` document to supply values to each
 suite. File values fill missing suite keys. A key supplied in both places must

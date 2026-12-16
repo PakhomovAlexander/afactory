@@ -1,12 +1,29 @@
 //! A one-call local AFL connector. The host owns admission, routes and executable selection.
 
+#[cfg(unix)]
 mod broker;
 mod confinement;
+pub mod ext_test_report;
+#[cfg(unix)]
 mod inference;
+mod offline;
+mod rpc_batch;
+pub mod windows_confinement;
 #[cfg(unix)]
 pub use confinement::{
     ConfinedInvocation, ConfinedOutput, OverlayInvocation, OverlayOutput, ReadOnlyMount,
     ReadWriteMount, node_prompt,
+};
+pub use ext_test_report::{
+    EXT_TEST_REPORT_SCHEMA, ExtTestReport, ExtTestReportAuthority, LockedTargetKey,
+    LockedTargetResult, OsPlatform, PlatformTestResult, TargetTestStatus,
+};
+pub use offline::OfflineConnector;
+pub use rpc_batch::ConfinedWorkerBatch;
+pub use windows_confinement::{
+    AppContainerProfile, DENIED_NETWORK_CAPABILITIES, JobObjectPolicy, MAX_MAPPING_HANDLE_ID_LEN,
+    MAX_WIN_RO_MAPPING_BYTES, WFP_BLOCK_ALL_LAYERS, WfpBlockAllPolicy, WinMappingAccess,
+    WinRoMapping, WindowsSandboxSpec, default_windows_sandbox, validate_mapping_handle_id,
 };
 pub mod protocol;
 #[cfg(unix)]
@@ -14,28 +31,39 @@ mod rpc_fd;
 #[cfg(unix)]
 pub use rpc_fd::{UnixMount, receive_descriptors};
 
+#[cfg(unix)]
 use af_process::{ExitPolicy, SupervisedError, run_supervised_duplex_signals};
+#[cfg(unix)]
 pub use broker::ReadPermit;
+#[cfg(unix)]
 pub use inference::{
     HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
     InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError,
 };
+#[cfg(unix)]
 use protocol::{
     AgentMessage, ArtifactResult, Call, EffectClass, Hello, HostMessage, InferenceResult,
-    MAX_FRAME_BYTES, MountHandle, MountTransport, SuspendInitiation,
+    MountHandle, MountTransport, SuspendInitiation,
 };
-use protocol::{
-    PermitResult, Protocol, ToolDescriptor, WatchOutcome, WatchReply, read_frame, write_frame,
-};
+use protocol::{MAX_FRAME_BYTES, ToolDescriptor};
+#[cfg(unix)]
+use protocol::{PermitResult, Protocol, WatchOutcome, WatchReply, read_frame, write_frame};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::{Mutex, mpsc};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const MAX_MOUNTS: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -138,11 +166,13 @@ pub fn artifact_digest(bytes: &[u8]) -> String {
 }
 
 /// A verified in-memory artifact supplied by the host for this call.
+#[cfg(unix)]
 pub struct ArtifactMount {
     handle: MountHandle,
     bytes: Vec<u8>,
 }
 
+#[cfg(unix)]
 impl ArtifactMount {
     pub fn bind(handle: MountHandle, bytes: Vec<u8>) -> Result<Self, Error> {
         let MountTransport::BrokerArtifactStream { artifact_ref } = &handle.transport else {
@@ -173,6 +203,7 @@ impl ArtifactMount {
     }
 }
 
+#[cfg(unix)]
 pub struct Invocation<'a> {
     pub operation: &'a str,
     pub arguments: Value,
@@ -184,12 +215,14 @@ pub struct Invocation<'a> {
     pub cancellation: &'a AtomicBool,
 }
 
+#[cfg(unix)]
 pub struct Connector {
     program: PathBuf,
     protocol: Protocol,
     operations: BTreeMap<String, Operation>,
 }
 
+#[cfg(unix)]
 enum Transport {
     Pipes,
     #[cfg(unix)]
@@ -204,6 +237,7 @@ pub struct WaitIdentity<'a> {
     pub deadline_anchor_utc_hi_ms: i64,
 }
 
+#[cfg(unix)]
 impl Connector {
     pub fn new(
         program: PathBuf,
@@ -687,6 +721,7 @@ impl Connector {
     }
 }
 
+#[cfg(unix)]
 fn call_result(reply: WatchReply) -> Result<Value, Error> {
     match reply.outcome {
         WatchOutcome::Completed { value } => Ok(value),
@@ -694,6 +729,7 @@ fn call_result(reply: WatchReply) -> Result<Value, Error> {
     }
 }
 
+#[cfg(unix)]
 fn write_bytes(output: &mut dyn std::io::Write, bytes: &[u8]) -> Result<(), Error> {
     output
         .write_all(bytes)
@@ -701,6 +737,7 @@ fn write_bytes(output: &mut dyn std::io::Write, bytes: &[u8]) -> Result<(), Erro
         .map_err(|_| Error::Frame)
 }
 
+#[cfg(unix)]
 fn write_remaining(
     output: &mut dyn std::io::Write,
     frames: mpsc::Receiver<Vec<u8>>,
@@ -711,6 +748,7 @@ fn write_remaining(
     Ok(())
 }
 
+#[cfg(unix)]
 fn nonce() -> Result<String, Error> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| Error::AgentFailed)?;
@@ -726,6 +764,7 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
+#[cfg(unix)]
 fn sanitize(message: &str) -> String {
     if af_redact::carries_auth_material(message.as_bytes()) {
         af_redact::WITHHELD_LINE.into()
@@ -734,7 +773,7 @@ fn sanitize(message: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 #[cfg(all(test, unix))]

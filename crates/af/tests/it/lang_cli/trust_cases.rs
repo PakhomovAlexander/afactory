@@ -541,7 +541,7 @@ pub(super) fn signed_policy_binds_each_mutation_to_protected_patterns_and_requir
         std::fs::write(root.join("fixture.ir.json"), &encoded).unwrap();
         success(run("check", "fixture.ir.json"));
         let document: Value = serde_json::from_str(&encoded).unwrap();
-        valid(&validator("afl-compilation-v4.json"), &document);
+        valid(&validator("afl-compilation-v5.json"), &document);
         let ir = afl_ir::Ir::parse_identity(&document["ir"].to_string()).unwrap();
         let mut ops = ir.opcodes.into_iter();
         let vote = ops.find(|op| op.op == "decide").unwrap();

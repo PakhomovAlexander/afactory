@@ -117,6 +117,7 @@ impl Timing {
         span: Span,
         reconcile: bool,
         restrict_suspend_wait: bool,
+        implicit_suspend: bool,
     ) -> Result<Self> {
         validate_timing(props)?;
         let timeout_ms = duration(required(props, "timeout", span, "E0702")?)?;
@@ -125,7 +126,7 @@ impl Timing {
             .get("execution_mode")
             .map(|expr| parse_execution_mode(expr))
             .transpose()?
-            .flatten();
+            .unwrap_or_else(|| implicit_suspend.then_some("suspend_wait"));
         let is_suspend_wait = execution_mode == Some("suspend_wait");
         if is_suspend_wait && restrict_suspend_wait {
             return Err(error(
@@ -667,6 +668,7 @@ impl<'s> Compiler<'s> {
             span,
             op.reconcile,
             scope.restrict_decisions || scope.pure,
+            op.suspend_wait,
         )?;
         let bound = timing.bound(span, false)?.add(wait, span)?;
         let completion = if op.observation && !observation_attested {
@@ -806,7 +808,7 @@ impl<'s> Compiler<'s> {
             }
         }
         let result = Value::record(field_values).reference(path);
-        let timing = Timing::new(&timing, span, false, true)?;
+        let timing = Timing::new(&timing, span, false, true, false)?;
         let bound = timing.bound(span, false)?.add(wait, span)?;
         let completion = Trust::VerifiedOp;
         self.emit(
@@ -1316,7 +1318,10 @@ impl<'s> Compiler<'s> {
             if version != "1"
                 || !matches!(
                     (package, operation.as_str()),
-                    (catalog::EXEC, "run") | (catalog::GIT, "apply_patch")
+                    (catalog::EXEC, "run")
+                        | (catalog::GIT, "apply_patch")
+                        | (catalog::PODCAST, "script_outline")
+                        | (catalog::MEDIA, "generate_art")
                 )
                 || read_only && package == catalog::GIT
             {
@@ -1333,12 +1338,13 @@ impl<'s> Compiler<'s> {
             tools.push(id);
         }
         let mut args = BTreeMap::new();
-        for (key, ty) in [
-            ("provider", Type::scalar("Provider")),
-            ("context", Type::Context),
-        ] {
-            let expr = required(&props, key, span, "E0201")?;
-            args.insert(key, self.expected_expr(scope, expr, &ty)?);
+        let provider_expr = required(&props, "provider", span, "E0201")?;
+        args.insert(
+            "provider",
+            self.expected_expr(scope, provider_expr, &Type::scalar("Provider"))?,
+        );
+        if let Some(expr) = props.get("context") {
+            args.insert("context", self.expected_expr(scope, expr, &Type::Context)?);
         }
         for key in ["model", "role"] {
             if let Some(expr) = props.get(key) {
@@ -1356,7 +1362,7 @@ impl<'s> Compiler<'s> {
             }
             args.insert("input", value);
         }
-        let timing = Timing::new(&props, span, false, true)?;
+        let timing = Timing::new(&props, span, false, true, false)?;
         let bound = timing.bound(span, true)?;
         let completion = args
             .values()
@@ -1417,7 +1423,8 @@ impl<'s> Compiler<'s> {
             )
         })?;
         let overflow = required(&props, "on_overflow", span, "E0201")?;
-        if name_value(overflow)? != "fail" {
+        let overflow_mode = name_value(overflow)?;
+        if !matches!(overflow_mode, "fail" | "truncate_tail") {
             return Err(error(
                 "E0201",
                 overflow.span,
@@ -1427,7 +1434,7 @@ impl<'s> Compiler<'s> {
         let trust = include
             .iter()
             .fold(mounts.trust, |trust, value| trust.meet(value.trust));
-        self.emit(path, "context", json!({"include": include, "mounts": mounts, "max_tokens": max_tokens, "on_overflow": "fail"}), span)?;
+        self.emit(path, "context", json!({"include": include, "mounts": mounts, "max_tokens": max_tokens, "on_overflow": overflow_mode}), span)?;
         Ok(Value::new(Type::Context, trust.meet(scope.pc), Json::Null).reference(path))
     }
 

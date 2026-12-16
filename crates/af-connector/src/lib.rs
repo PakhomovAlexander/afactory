@@ -1,16 +1,22 @@
 //! Public contract for one-shot AFL connectors. The trusted host selects the executable,
 //! declares operations, and supplies resource and egress authority.
 
+pub mod domain_packs;
+pub use af_extension::ext_test_report;
 pub use af_extension::protocol;
+pub use af_extension::windows_confinement;
 pub use af_extension::{
-    ArtifactMount, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
-    InferenceEndpoint, InferenceGrant, InferencePermit, InferenceTransport,
-    InferenceTransportError, Invocation, Operation, ReadPermit, WaitIdentity, schema_digest,
+    AppContainerProfile, EXT_TEST_REPORT_SCHEMA, Error, ExtTestReport, JobObjectPolicy,
+    LockedTargetKey, LockedTargetResult, Operation, OsPlatform, PlatformTestResult,
+    TargetTestStatus, WaitIdentity, WfpBlockAllPolicy, WinMappingAccess, WinRoMapping,
+    WindowsSandboxSpec, schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{
-    ConfinedInvocation, ConfinedOutput, ReadOnlyMount, ReadWriteMount, UnixMount, node_prompt,
-    receive_descriptors,
+    ArtifactMount, ConfinedInvocation, ConfinedOutput, HttpsInference, InferenceBinding,
+    InferenceChallenge, InferenceContext, InferenceEndpoint, InferenceGrant, InferencePermit,
+    InferenceTransport, InferenceTransportError, Invocation, ReadOnlyMount, ReadPermit,
+    ReadWriteMount, UnixMount, node_prompt, receive_descriptors,
 };
 #[cfg(all(unix, not(test)))]
 mod overlay;
@@ -26,17 +32,21 @@ pub use overlay::{
     MAX_PACK, Overlay, OverlayScope, OverlayTree,
 };
 
+#[cfg(unix)]
 use protocol::Protocol;
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
 /// An executable and its admitted operation table, using the private `--rpc-fd` socket.
 pub struct Connector {
     subprocess: af_extension::Connector,
-    #[cfg(unix)]
     overlay: Option<Overlay>,
 }
 
+#[cfg(unix)]
 impl Connector {
     pub fn new(
         program: PathBuf,
@@ -45,38 +55,26 @@ impl Connector {
     ) -> Result<Self, Error> {
         Ok(Self {
             subprocess: af_extension::Connector::new(program, protocol, operations)?,
-            #[cfg(unix)]
             overlay: None,
         })
     }
 
     /// Install an independently admitted local tool table and its resource scope.
-    #[cfg(unix)]
     pub fn with_overlay(mut self, overlay: Overlay) -> Self {
         self.overlay = Some(overlay);
         self
     }
 
     /// Retrieve bytes named by a local overlay result for export to a host artifact store.
-    #[cfg(unix)]
     pub fn overlay_artifact(&self, reference: &str) -> Option<Vec<u8>> {
         self.overlay.as_ref()?.artifact(reference)
     }
 
     pub fn invoke(&self, invocation: Invocation<'_>) -> Result<Value, Error> {
-        #[cfg(unix)]
-        {
-            self.invoke_with_descriptors(invocation, Vec::new())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (&self.subprocess, invocation);
-            Err(Error::ConfinementUnavailable)
-        }
+        self.invoke_with_descriptors(invocation, Vec::new())
     }
 
     /// Invoke an installed subprocess watch. Overlay tools have their own dispatch table.
-    #[cfg(unix)]
     pub fn invoke_watch(&self, invocation: Invocation<'_>) -> Result<protocol::WatchReply, Error> {
         if overlay::is_local_operation(invocation.operation) {
             return Err(Error::OperationUnavailable);
@@ -105,7 +103,6 @@ impl Connector {
     }
 
     /// Compose a signed inference permit with a trusted host transport over private RPC.
-    #[cfg(unix)]
     pub fn invoke_inference(
         &self,
         invocation: Invocation<'_>,
@@ -117,7 +114,6 @@ impl Connector {
             .invoke_inference(invocation, mounts, permit, transport)
     }
 
-    #[cfg(unix)]
     pub fn invoke_with_descriptors(
         &self,
         invocation: Invocation<'_>,
@@ -126,7 +122,6 @@ impl Connector {
         self.invoke_with_mounts(invocation, mounts, Vec::new(), Vec::new())
     }
 
-    #[cfg(unix)]
     pub fn invoke_with_mounts(
         &self,
         invocation: Invocation<'_>,

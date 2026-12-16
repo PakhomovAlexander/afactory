@@ -1,7 +1,9 @@
 use crate::Error;
 #[cfg(unix)]
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A host-admitted read-only directory or regular file exposed inside the confined
@@ -116,10 +118,12 @@ fn validate_mount_path(path: &Path, is_dir: bool) -> Result<PathBuf, Error> {
 }
 
 /// Launchers are selected by the host, with no PATH lookup or unconfined fallback.
-pub(crate) fn command(program: &Path) -> Result<Command, Error> {
+pub fn command(program: &Path) -> Result<Command, Error> {
     let program = executable(program)?;
     let mut command = platform_command(&program)?;
-    command.env_clear().current_dir("/");
+    command.env_clear();
+    #[cfg(unix)]
+    command.current_dir("/");
     Ok(command)
 }
 
@@ -583,6 +587,9 @@ fn build_seatbelt_mounts_profile<'a>(
 (allow file-read* file-test-existence (literal (param "WORKER") "/dev/null")
                   (subpath "/usr/lib" "/System/Library"))
 (allow process-exec (literal (param "WORKER")))
+; Rust's guard-page setup uses sysconf(_SC_PAGESIZE). Darwin's libc reads
+; the numeric CTL_HW/HW_PAGESIZE MIB, which Seatbelt sees as hw.pagesize_compat.
+(allow sysctl-read (sysctl-name "hw.pagesize_compat"))
 (deny network*)
 "#,
     );
@@ -687,7 +694,12 @@ fn seatbelt(profile: &str, program: &Path, paths: &[(&str, &Path)]) -> Result<Co
     Ok(command)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn platform_command(program: &Path) -> Result<Command, Error> {
+    crate::default_windows_sandbox(program, "local", "extension")?.prepare_command()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn platform_command(_: &Path) -> Result<Command, Error> {
     Err(Error::ConfinementUnavailable)
 }
@@ -709,6 +721,37 @@ fn platform_overlay(_: &Path, _: &Path, _: Option<&Path>, _: bool) -> Result<Com
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_profile_allows_page_size_but_denies_argument_limit() {
+        let getconf = Path::new("/usr/bin/getconf");
+        let plain = Command::new(getconf).arg("PAGESIZE").output().unwrap();
+        assert!(plain.status.success(), "{plain:?}");
+        let page_size: usize = std::str::from_utf8(&plain.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(page_size.is_power_of_two());
+        let confined = command(getconf).unwrap().arg("PAGESIZE").output().unwrap();
+        assert!(confined.status.success(), "{confined:?}");
+        assert_eq!(confined.stdout, plain.stdout);
+
+        // ARG_MAX queries the unrelated kern.argmax sysctl via the same libc API.
+        let plain = Command::new(getconf).arg("ARG_MAX").output().unwrap();
+        assert!(plain.status.success(), "{plain:?}");
+        let denied = command(getconf).unwrap().arg("ARG_MAX").output().unwrap();
+        assert_eq!(denied.status.code(), Some(71), "{denied:?}"); // EX_OSERR
+        let argument_limit_denied = String::from_utf8_lossy(&denied.stderr)
+            .contains("sysconf: ARG_MAX: Operation not permitted");
+        assert!(argument_limit_denied, "{denied:?}");
+        let confined_page_size = std::str::from_utf8(&confined.stdout).unwrap().trim();
+        println!(
+            "darwin_confinement plain_page_size={page_size} confined_page_size={confined_page_size} arg_max_plain_exit={} arg_max_confined_exit={} arg_max_denied={argument_limit_denied}",
+            plain.status.code().unwrap(),
+            denied.status.code().unwrap()
+        );
+    }
 
     #[test]
     fn macos_bench_seatbelt_profile_permits_work_dir_exec_while_preserving_restrictions() {

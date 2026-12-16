@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-af-connector-bin-issue-sync-ref-6f7ae3862407",
+  "name": "tests-binaries-af-connector-bin-issue-sync-ref-6f7ae3862407",
+  "kind": "docs",
+  "title": "tests-binaries af-connector::bin/issue-sync-ref",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "af-connector::bin/issue-sync-ref"
+  }
+}

@@ -491,15 +491,15 @@ fn quiet_poll_durability_and_schedule_anchor_survive_crash_and_restart() {
         VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
     let program = compile_program(dir.path(), ON_DIFF_SOURCE);
 
-    // Validate compiled IR against schemas/afl-ir-v3.json using AF_WORKSPACE_ROOT fallback.
-    let schema_path = workspace_root().join("schemas/afl-ir-v3.json");
+    // Validate compiled IR against schemas/afl-ir-v4.json using AF_WORKSPACE_ROOT fallback.
+    let schema_path = workspace_root().join("schemas/afl-ir-v4.json");
     let schema_json: Value =
         serde_json::from_str(&fs::read_to_string(&schema_path).unwrap()).unwrap();
     let validator = jsonschema::validator_for(&schema_json).unwrap();
     let ir_value = serde_json::to_value(program.ir()).unwrap();
     assert!(
         validator.is_valid(&ir_value),
-        "IR must satisfy afl-ir-v3.json"
+        "IR must satisfy afl-ir-v4.json"
     );
 
     let pin = default_pin(100_500);
