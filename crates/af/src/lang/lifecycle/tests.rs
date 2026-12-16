@@ -5045,7 +5045,7 @@ workflow unavailable {
         let _listener = configure(&f, "codex-personal");
         f.write("inputs.json", "{}");
         let base_wf = r#"afl 1
-workflow wall_cutover {
+workflow gated {
   limits { max_wall: 5m, max_active_wall: 4m }
   let first = 1
   step second = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1m, bind: [first])
