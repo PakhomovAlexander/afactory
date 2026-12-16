@@ -816,7 +816,7 @@ native_deps_cas = []
         refuses(
             lang(portable.path(), &[verb, "quick.ir.json"]),
             1,
-            "expected afl/ir@3",
+            "expected afl/ir@4",
         );
     }
     for (document, message) in [
@@ -1057,7 +1057,7 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
     let research_policy = research_policy.split_once("  }").unwrap().0;
     assert_eq!(
         research_policy.trim(),
-        "org_ns: Text\n    max_research_experiments: Int<1..6>"
+        "target_branch: git.Branch\n    org_ns: Text\n    max_research_experiments: Int<1..6>"
     );
     for (file, source) in [
         ("dev.afl", dev),
