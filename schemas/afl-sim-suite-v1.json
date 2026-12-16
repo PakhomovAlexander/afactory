@@ -163,7 +163,7 @@
         "mocks": {
           "type": "object",
           "propertyNames": {
-            "pattern": "^[A-Za-z_][A-Za-z_0-9]*(?:@(?:0|[1-9][0-9]*|\\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?(?:/[A-Za-z_][A-Za-z_0-9]*(?:@(?:0|[1-9][0-9]*|\\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?)*$"
+            "pattern": "^[A-Za-z_][A-Za-z_0-9]*(?:#poll@(?:0|[1-9][0-9]*|\\*)|(?:@(?:0|[1-9][0-9]*|\\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?)(?:/[A-Za-z_][A-Za-z_0-9]*(?:#poll@(?:0|[1-9][0-9]*|\\*)|(?:@(?:0|[1-9][0-9]*|\\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?))*$"
           },
           "additionalProperties": {
             "$ref": "#/$defs/Mock"
@@ -270,6 +270,10 @@
         },
         "error": {
           "type": "string"
+        },
+        "settled_observations": {
+          "type": "object",
+          "additionalProperties": { "type": "boolean" }
         }
       },
       "additionalProperties": true
@@ -319,16 +323,32 @@
           "minimum": 0
         },
         "events_observed": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
         },
         "derived_for_batch": {
           "type": "object"
         },
         "within_grant_limit": {
-          "type": "boolean"
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer",
+              "minimum": 0
+            }
+          ]
         }
       }
     }

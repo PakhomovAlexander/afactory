@@ -452,8 +452,8 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@3" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@3 in identity mode".into());
+        if self.schema != "afl/ir@4" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@4 in identity mode".into());
         }
         if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])
@@ -470,36 +470,17 @@ impl Ir {
             return Err("invalid IR input or output declaration".into());
         }
         if self.opcodes.iter().any(|opcode| {
-            !matches!(
-                opcode.op.as_str(),
-                "policy"
-                    | "limits"
-                    | "outputs"
-                    | "context"
-                    | "memory"
-                    | "monitor"
-                    | "let"
-                    | "require"
-                    | "escalate"
-                    | "decide"
-                    | "call"
-                    | "subflow"
-                    | "branch"
-                    | "match"
-                    | "cleanup"
-                    | "hook"
-                    | "parallel"
-                    | "revise"
-                    | "for"
-                    | "for_each"
-                    | "emit"
-                    | "yield"
-                    | "continue"
-                    | "break"
-                    | "abort"
-            ) || !(opcode.operands.is_object() || opcode.operands.is_array())
+            !IDENTITY_OPCODES.contains(&opcode.op.as_str())
+                || !(opcode.operands.is_object() || opcode.operands.is_array())
         }) {
             return Err("invalid RC1 opcode".into());
+        }
+        if self
+            .opcodes
+            .iter()
+            .any(|opcode| opcode.op == "monitor" && !monitor_operands(&opcode.operands))
+        {
+            return Err("invalid monitor operands".into());
         }
         let digest = self.compute_digest();
         if self.ir_digest != digest {
@@ -526,8 +507,81 @@ impl Ir {
     }
 }
 
+const IDENTITY_OPCODES: &[&str] = &[
+    "policy", "limits", "outputs", "context", "memory", "monitor", "let", "require", "escalate",
+    "decide", "call", "subflow", "branch", "match", "cleanup", "hook", "parallel", "revise", "for",
+    "for_each", "emit", "yield", "continue", "break", "abort",
+];
+
+fn monitor_operands(value: &Json) -> bool {
+    const FIELDS: &[&str] = &[
+        "name",
+        "mode",
+        "every_ms",
+        "max_events",
+        "max_events_upper",
+        "max_polls",
+        "max_polls_upper",
+        "watch",
+        "event_binding",
+        "handler_path",
+        "until",
+        "until_uses_event",
+        "on_exhaust",
+    ];
+    let Some(operands) = value.as_object() else {
+        return false;
+    };
+    let grant = operands.get("grant");
+    operands.len() == FIELDS.len() + usize::from(grant.is_some())
+        && FIELDS.iter().all(|field| operands.contains_key(*field))
+        && matches!(value["mode"].as_str(), Some("on_diff" | "on_tick"))
+        && value["every_ms"].as_u64().is_some_and(|ms| ms > 0)
+        && grant.is_none_or(|grant| {
+            closed_fields(
+                grant,
+                &[
+                    "name",
+                    "authority",
+                    "scope",
+                    "targets",
+                    "max_sends",
+                    "expires_ms",
+                ],
+            ) && grant["name"].is_string()
+                && grant["authority"].is_string()
+                && grant["scope"].is_object()
+                && grant["targets"].as_array().is_some_and(|targets| {
+                    !targets.is_empty() && targets.iter().all(Json::is_string)
+                })
+                && grant["max_sends"].as_u64().is_some_and(|n| n > 0)
+                && grant["expires_ms"].as_u64().is_some_and(|ms| ms > 0)
+        })
+}
+
 fn closed_fields(value: &Json, fields: &[&str]) -> bool {
     value.as_object().is_some_and(|object| {
         object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
     })
+}
+
+#[cfg(test)]
+mod identity_schema_tests {
+    use super::*;
+
+    #[test]
+    fn opcode_enum_matches_identity_reader() {
+        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v4.json"))
+            .expect("identity IR schema parses");
+        let variants = schema["$defs"]["Opcode"]["properties"]["op"]["enum"]
+            .as_array()
+            .expect("closed opcode enum");
+        assert_eq!(
+            variants,
+            &IDENTITY_OPCODES
+                .iter()
+                .map(|op| Json::from(*op))
+                .collect::<Vec<_>>()
+        );
+    }
 }

@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AFL issue-sync native qualification receipt v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "revision",
+    "target",
+    "package_digest",
+    "worker_digest",
+    "manifest_digest",
+    "command_exits",
+    "restart_outputs",
+    "qualified"
+  ],
+  "properties": {
+    "schema": {"const": "afl/reference-native-receipt@2"},
+    "revision": {"type": "string"},
+    "target": {
+      "enum": [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc"
+      ]
+    },
+    "package_digest": {"$ref": "#/$defs/digest"},
+    "worker_digest": {"$ref": "#/$defs/digest"},
+    "manifest_digest": {"$ref": "#/$defs/digest"},
+    "command_exits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rpc": {"type": ["integer", "null"]},
+        "network": {"type": ["integer", "null"]},
+        "rpc_status_after_restart": {"type": ["integer", "null"]},
+        "rpc_retry_after_restart": {"type": ["integer", "null"]},
+        "rpc_conflicting_key": {"type": ["integer", "null"]},
+        "rpc_lost_reply": {"type": ["integer", "null"]},
+        "rpc_status_after_lost_reply": {"type": ["integer", "null"]},
+        "rpc_retry_after_lost_reply": {"type": ["integer", "null"]},
+        "rpc_old_key_after_new_revision": {"type": ["integer", "null"]},
+        "rpc_other_scope": {"type": ["integer", "null"]},
+        "darwin_confinement": {"type": ["integer", "null"]},
+        "native_windows": {"type": ["integer", "null"]}
+      }
+    },
+    "restart_outputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rpc_status_after_restart": {"$ref": "#/$defs/transcript"},
+        "rpc_retry_after_restart": {"$ref": "#/$defs/transcript"},
+        "rpc_conflicting_key": {"$ref": "#/$defs/transcript"},
+        "rpc_lost_reply": {"$ref": "#/$defs/transcript"},
+        "rpc_status_after_lost_reply": {"$ref": "#/$defs/transcript"},
+        "rpc_retry_after_lost_reply": {"$ref": "#/$defs/transcript"},
+        "rpc_old_key_after_new_revision": {"$ref": "#/$defs/transcript"},
+        "rpc_other_scope": {"$ref": "#/$defs/transcript"}
+      }
+    },
+    "qualified": {"type": "boolean"}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "transcript": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stdout", "stderr"],
+      "properties": {
+        "stdout": {"$ref": "#/$defs/digest"},
+        "stderr": {"$ref": "#/$defs/digest"}
+      }
+    }
+  },
+  "if": {"properties": {"qualified": {"const": true}}},
+  "then": {
+    "properties": {
+      "command_exits": {
+        "required": [
+          "rpc",
+          "network",
+          "rpc_status_after_restart",
+          "rpc_retry_after_restart",
+          "rpc_conflicting_key",
+          "rpc_lost_reply",
+          "rpc_status_after_lost_reply",
+          "rpc_retry_after_lost_reply",
+          "rpc_old_key_after_new_revision",
+          "rpc_other_scope"
+        ],
+        "properties": {
+          "rpc": {"const": 0},
+          "network": {"const": 0},
+          "rpc_status_after_restart": {"const": 0},
+          "rpc_retry_after_restart": {"const": 0},
+          "rpc_conflicting_key": {"const": 1},
+          "rpc_lost_reply": {"const": 1},
+          "rpc_status_after_lost_reply": {"const": 0},
+          "rpc_retry_after_lost_reply": {"const": 0},
+          "rpc_old_key_after_new_revision": {"const": 0},
+          "rpc_other_scope": {"const": 0}
+        }
+      },
+      "restart_outputs": {
+        "required": [
+          "rpc_status_after_restart",
+          "rpc_retry_after_restart",
+          "rpc_conflicting_key",
+          "rpc_lost_reply",
+          "rpc_status_after_lost_reply",
+          "rpc_retry_after_lost_reply",
+          "rpc_old_key_after_new_revision",
+          "rpc_other_scope"
+        ]
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "qualified": {"const": true},
+          "target": {"const": "aarch64-apple-darwin"}
+        }
+      },
+      "then": {
+        "properties": {
+          "command_exits": {
+            "required": ["darwin_confinement"],
+            "properties": {"darwin_confinement": {"const": 0}}
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "qualified": {"const": true},
+          "target": {"const": "x86_64-pc-windows-msvc"}
+        }
+      },
+      "then": {
+        "properties": {
+          "command_exits": {
+            "required": ["native_windows"],
+            "properties": {"native_windows": {"const": 0}}
+          }
+        }
+      }
+    }
+  ]
+}

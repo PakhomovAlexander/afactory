@@ -49,7 +49,7 @@ or I/O failure during publication can leave earlier files in place.
 ## Workflow hooks and time bounds
 
 Workflow hooks support `on_step_start`, `on_step_complete`, `on_error`,
-`on_decision_requested`, and `on_budget_threshold`. A declaration registers
+`on_decision_requested`, `on_budget_threshold`, and `on_exhaust`. A declaration registers
 when execution reaches it and stays active within the containing block. A
 hook uses the values in scope at registration.
 The first four events accept an empty filter, a Boolean expression, or
@@ -57,15 +57,17 @@ The first four events accept an empty filter, a Boolean expression, or
 A budget hook accepts a Boolean expression over the reserved and settled
 percentage, such as `percent >= 90`. With an empty filter it uses the
 configured budget threshold or the cost ceiling by default. Each budget hook
-fires at most once. Hooks do not trigger other hooks.
+fires at most once. An `on_exhaust` hook runs when a monitor exhausts its bound.
+It accepts an empty filter, a Boolean expression, or `target: NAME` naming a monitor.
+Hooks do not trigger other hooks.
 
 Gate 6 accounts for hook calls and agent attempts. It conservatively charges
 step hooks for every possible step, including steps in bounded loops and
 parallel arms. A hook targeting a decision outside loops contributes at most
 one invocation.
 Hook bodies cannot wait for a decision. Workflows with zero verified time
-and agent attempts may omit `limits`. Stage 5 defers `on_exhaust`, `on_drain`,
-and `on_timeout` with diagnostic `E0901` in RC1.
+and agent attempts may omit `limits`. `on_drain` and `on_timeout` remain
+deferred with diagnostic `E0901`.
 
 ## Locks and local packages
 
@@ -74,8 +76,9 @@ resolving the inputs. The [lock schema](../../schemas/afl-lock-v1.json) records
 the exact source digest, import bindings, and resolved packages. It includes
 the installed compiler catalog, which supplies explicit package signatures and
 implicit types and agent operations. Built-in selectors are
-`@std/types@1`, `@std/agent@1`, `@std/exec@1`, `@std/notify@1`,
-`@af/git@1`, `@af/github@2`, and `@af/review@1`.
+`@af/calendar@1`, `@af/git@1`, `@af/github@2`, `@af/ledger@1`, `@af/media@1`,
+`@af/podcast@1`, `@af/release@1`, `@af/review@1`, `@ext/issue_sync_ref@1`,
+`@std/agent@1`, `@std/exec@1`, `@std/notify@1`, and `@std/types@1`.
 
 Use `import "./vendor/sample/afl-package.toml" as sample` for a file import,
 or `import "@ext/sample@1" as sample` to select the exact version at
@@ -121,8 +124,6 @@ leave workflow references symbolic and accept optional configuration for
 offline validation. For recognized Stage 1 deferrals, the commands skip
 local package lookup when no lock exists. After validating any existing
 lock and supplied configuration, the static verifier reports `E0901`.
-On standalone Stage 5B, the frozen podcast workflow reaches this diagnostic
-at its `@af/calendar@1` import because the calendar package is still deferred.
 Supported workflows with local imports require their packages and a matching lock.
 
 ```sh
@@ -207,14 +208,15 @@ compiled IR under those constraints.
 
 ## Compiler output
 
-Compile writes an [`afl/compilation@4` document](../../schemas/afl-compilation-v4.json)
+Compile writes an [`afl/compilation@5` document](../../schemas/afl-compilation-v5.json)
 with `ir`, `source_map`, exact `source` text, the package `closure` and its
 `closure_digest`, and base64-encoded `package_files`. The package files contain
 the exact transitive descriptors and referenced artifacts. Check and validate
 verify the embedded closure and recompile from those bytes without an adjacent
 lock or package directory. The compiled file is limited to 128 MiB and its
 decoded package files to 32 MiB total.
-The [IR schema](../../schemas/afl-ir-v3.json) defines the program envelope.
+The [`afl/ir@4` schema](../../schemas/afl-ir-v4.json) defines the program envelope,
+including the monitor opcode. Recompile earlier documents from AFL source.
 An opcode carries a structural path and operands. Named operations retain
 their names, parallel arms append the lane name, and lowered approvals use
 `<step>/approval`. Control operations carry their ordered blocks or lanes as

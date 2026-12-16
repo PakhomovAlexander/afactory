@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-afl-ext-test-report",
+  "name": "contract-families-afl-ext-test-report",
+  "kind": "docs",
+  "title": "AFL extension test report contracts",
+  "body": "{\n  \"name\": \"afl-ext-test-report\",\n  \"reader_writer\": [\n    \"crates/af-extension/src/ext_test_report.rs\"\n  ],\n  \"semantic_owner\": [\n    \"crates/af-extension/src/ext_test_report.rs\",\n    \"crates/af-connector/src/lib.rs\"\n  ],\n  \"tests\": [\n    \"crates/af-extension/src/ext_test_report.rs\"\n  ],\n  \"schemas\": [\n    \"schemas/afl-ext-test-report-v1.json\"\n  ]\n}",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "afl-ext-test-report"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

@@ -1,0 +1,5 @@
+afl-ext.toml text eol=lf
+schemas/fetch_status_in.json text eol=lf
+schemas/fetch_status_out.json text eol=lf
+schemas/sync_issue_in.json text eol=lf
+schemas/sync_issue_out.json text eol=lf

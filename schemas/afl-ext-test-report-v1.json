@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-ext-test-report:1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "package",
+    "manifest_digest",
+    "os_support",
+    "platform_results",
+    "locked_targets",
+    "cross_os_claim_eligible"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/ext-test-report@1"
+    },
+    "package": {
+      "type": "string",
+      "minLength": 1
+    },
+    "manifest_digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "os_support": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/OsPlatform"
+      }
+    },
+    "platform_results": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "linux": { "$ref": "#/$defs/PlatformTestResult" },
+        "macos": { "$ref": "#/$defs/PlatformTestResult" },
+        "windows": { "$ref": "#/$defs/PlatformTestResult" }
+      }
+    },
+    "locked_targets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/LockedTargetResult"
+      }
+    },
+    "cross_os_claim_eligible": {
+      "type": "boolean"
+    }
+  },
+  "$defs": {
+    "OsPlatform": {
+      "enum": ["linux", "macos", "windows"]
+    },
+    "TargetTestStatus": {
+      "enum": ["passed", "failed", "not_tested"]
+    },
+    "PlatformTestResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "raw_socket_denied", "confinement_mode"],
+      "properties": {
+        "status": { "$ref": "#/$defs/TargetTestStatus" },
+        "raw_socket_denied": { "type": "boolean" },
+        "confinement_mode": { "type": "string", "minLength": 1 }
+      }
+    },
+    "LockedTargetKey": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "os", "arch", "python_abi"],
+          "properties": {
+            "kind": { "const": "python" },
+            "os": { "$ref": "#/$defs/OsPlatform" },
+            "arch": { "type": "string", "minLength": 1 },
+            "libc": { "type": "string", "minLength": 1 },
+            "python_abi": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "os", "arch"],
+          "properties": {
+            "kind": { "const": "rust" },
+            "os": { "$ref": "#/$defs/OsPlatform" },
+            "arch": { "type": "string", "minLength": 1 },
+            "libc": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "os", "target"],
+          "properties": {
+            "kind": { "const": "wasm" },
+            "os": { "const": "wasi" },
+            "target": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "LockedTargetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "artifact_digest", "status"],
+      "properties": {
+        "target": { "$ref": "#/$defs/LockedTargetKey" },
+        "artifact_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "status": { "$ref": "#/$defs/TargetTestStatus" },
+        "harness_abi_version": { "type": "string", "minLength": 1 },
+        "wit_world_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        }
+      }
+    }
+  }
+}

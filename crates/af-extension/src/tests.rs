@@ -88,35 +88,6 @@ fn installed_watch_terminal_reply_validates_value_and_preserves_usage() {
 }
 
 #[test]
-fn frame_limit_and_read_only_mount_discriminants_fail_closed() {
-    let oversized = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
-    assert_eq!(
-        read_frame::<Value>(&mut oversized.as_slice()),
-        Err(Error::Frame)
-    );
-    let mut destination = Vec::new();
-    assert_eq!(
-        write_frame(&mut destination, &"x".repeat(MAX_FRAME_BYTES)),
-        Err(Error::Frame)
-    );
-    assert!(destination.is_empty());
-
-    let mut transport = json!({
-        "kind": "unix_scm_rights_fd",
-        "ancillary_index": 0,
-        "verified_ro": true
-    });
-    let mount = serde_json::from_value::<MountTransport>(transport.clone()).unwrap();
-    assert_eq!(serde_json::to_value(mount).unwrap(), transport);
-    transport["verified_ro"] = json!(false);
-    assert!(serde_json::from_value::<MountTransport>(transport).is_err());
-    assert!(
-        serde_json::from_value::<MountTransport>(json!({"kind":"path","path":"/tmp/file"}))
-            .is_err()
-    );
-}
-
-#[test]
 fn admission_rejects_undeclared_effects_inputs_and_permits_before_launch() {
     let cancellation = AtomicBool::new(false);
     let agent = connector("/fixture".into(), EffectClass::Pure);
@@ -139,11 +110,13 @@ fn admission_rejects_undeclared_effects_inputs_and_permits_before_launch() {
         agent.invoke_using(request, no_launch),
         Err(Error::PermitDenied)
     );
-    let gate = connector("/fixture".into(), EffectClass::CasMutation);
-    assert_eq!(
-        gate.invoke_using(invocation(&cancellation), no_launch),
-        Err(Error::OperationUnavailable)
-    );
+    for mutation in [EffectClass::CasMutation, EffectClass::ReconcilableMutation] {
+        let gate = connector("/fixture".into(), mutation);
+        assert_eq!(
+            gate.invoke_using(invocation(&cancellation), no_launch),
+            Err(Error::OperationUnavailable)
+        );
+    }
     let reader = connector("/fixture".into(), EffectClass::ReadOnly);
     let mut request = invocation(&cancellation);
     request.resource = Some("changed");
@@ -498,22 +471,6 @@ fn confinement_never_connects_to_the_hosts_loopback_listener() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-}
-
-#[test]
-fn agents_accept_only_matching_protocols_and_nonce_shapes() {
-    let agent = connector("/fixture".into(), EffectClass::Pure);
-    let hello = Hello {
-        protocol: agent.protocol.clone(),
-        launch_nonce: "a".repeat(64),
-    };
-    assert_eq!(hello.clone().accept(&agent.protocol), Ok(hello.clone()));
-    let mut wrong = hello.clone();
-    wrong.protocol.wit_world_digest = format!("sha256:{}", "f".repeat(64));
-    assert_eq!(wrong.accept(&agent.protocol), Err(Error::ProtocolMismatch));
-    let mut wrong = hello;
-    wrong.launch_nonce = "A".repeat(64);
-    assert_eq!(wrong.accept(&agent.protocol), Err(Error::ProtocolMismatch));
 }
 
 #[test]

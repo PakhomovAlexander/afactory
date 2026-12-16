@@ -51,7 +51,8 @@ fn render(ir_path: &str, mut epoch: impl FnMut(&str) -> Option<String>) -> Strin
         } else {
             segment
         };
-        if !visible.starts_with('$') {
+        // The internal on_event handler belongs to its monitor epoch.
+        if !visible.starts_with('$') && visible != "on_event" {
             rendered.push(format!("{visible}{}", epoch(&prefix).unwrap_or_default()));
         }
     }
@@ -67,6 +68,9 @@ fn ident(s: &str) -> bool {
 }
 
 fn parts(segment: &str) -> (&str, Option<&str>, Option<&str>) {
+    if let Some((name, poll)) = segment.split_once("#poll@") {
+        return (name, Some(poll), Some("#poll"));
+    }
     let (head, item) = segment
         .split_once('#')
         .map_or((segment, None), |(p, k)| (p, Some(k)));
@@ -80,7 +84,7 @@ fn valid(selector: &str) -> bool {
     selector.split('/').all(|segment| {
         let (name, epoch, item) = parts(segment);
         ident(name)
-            && item.is_none_or(ident)
+            && item.is_none_or(|item| item == "#poll" || ident(item))
             && epoch
                 .is_none_or(|e| e == "*" || e.parse::<usize>().is_ok_and(|n| n.to_string() == e))
     })
@@ -99,7 +103,8 @@ fn matches_path(selector: &str, frame: &str, pattern: bool) -> bool {
                         && be.is_some()
                         && (ae == Some("*") || pattern && be == Some("*")))
                     || (ae.is_none() && ai.is_some() && bi.is_some());
-                let items_match = ai == bi || ai.is_none() || pattern && bi == Some("*");
+                let items_match =
+                    ai == bi || bi != Some("#poll") && (ai.is_none() || pattern && bi == Some("*"));
                 if an != bn || !epochs_match || !items_match {
                     return false;
                 }
@@ -121,11 +126,15 @@ fn specificity(selector: &str) -> (usize, std::cmp::Reverse<usize>) {
 pub(super) fn template(plan: &Plan<'_>, op: &afl_ir::Opcode) -> String {
     render(&op.path, |p| {
         if p == op.path {
-            return (p.rsplit('/').next() == Some("$budget_pause")).then(|| "@*".into());
+            if op.op == "monitor" && op.operands["mode"] == "on_diff" {
+                return Some("#poll@*".into());
+            }
+            return (p.rsplit('/').next() == Some("$budget_pause") || op.op == "monitor")
+                .then(|| "@*".into());
         }
         match plan.ops.get(p)?.op.as_str() {
             "for_each" => Some("@*#*".into()),
-            "revise" | "for" => Some("@*".into()),
+            "revise" | "for" | "monitor" => Some("@*".into()),
             _ => None,
         }
     })
@@ -135,8 +144,13 @@ pub(super) fn validate(plan: &Plan<'_>, case: &Case) -> Result<()> {
     let templates: Vec<_> = plan
         .ops
         .values()
-        .filter(|op| matches!(op.op.as_str(), "call" | "decide"))
-        .map(|op| template(plan, op))
+        .filter(|op| matches!(op.op.as_str(), "call" | "decide" | "monitor"))
+        .flat_map(|op| {
+            let path = template(plan, op);
+            let retries = (op.op == "monitor" && op.operands["watch"]["timing"]["retries"] != 0)
+                .then(|| format!("{path}/attempt@*"));
+            std::iter::once(path).chain(retries)
+        })
         .collect();
     let mut seen: Vec<&str> = Vec::new();
     for selector in case.mocks.keys() {

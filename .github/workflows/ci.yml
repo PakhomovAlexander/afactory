@@ -19,3 +19,6 @@ jobs:
     # never published over one).
     with:
       release: ${{ startsWith(github.head_ref, 'release/') }}
+
+  afl-native-reference:
+    uses: ./.github/workflows/afl-native-reference.yml

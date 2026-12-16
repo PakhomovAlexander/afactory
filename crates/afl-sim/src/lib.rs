@@ -73,14 +73,21 @@ struct Trust {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Delegation {
-    #[serde(rename = "authority_group")]
-    _authority_group: String,
-    #[serde(rename = "allowed_ops")]
-    _allowed_ops: Vec<String>,
-    #[serde(rename = "max_sends")]
-    _max_sends: u64,
-    #[serde(rename = "scope_keys")]
-    _scope_keys: Vec<String>,
+    authority_group: String,
+    allowed_ops: Vec<String>,
+    max_sends: u64,
+    scope_keys: Vec<String>,
+}
+
+impl Delegation {
+    fn allows(&self, operation: &str) -> bool {
+        self.allowed_ops.iter().any(|allowed| {
+            allowed == operation
+                || operation
+                    .strip_suffix("@1")
+                    .is_some_and(|base| allowed == base)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -146,6 +153,7 @@ struct Mock {
     bound_payload_digest: Option<String>,
     decision_proof: Option<DecisionProof>,
     error: Option<String>,
+    settled_observations: Option<BTreeMap<String, bool>>,
     #[serde(flatten)]
     fields: Object,
 }
@@ -190,7 +198,7 @@ fn unique_mocks<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(Visitor)
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     Succeeded,
@@ -199,7 +207,7 @@ enum Status {
     Failed,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Reason {
     DecideExpired,
@@ -211,6 +219,20 @@ enum Reason {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum ExpectedEventsObserved {
+    Count(u64),
+    Names(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExpectedGrantLimit {
+    Flag(bool),
+    Limit(u64),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Expect {
     status: Status,
@@ -219,9 +241,9 @@ struct Expect {
     outputs: Option<Object>,
     audited_dropped_signers: Option<BTreeMap<String, Vec<String>>>,
     valid_quorum_count: Option<u64>,
-    events_observed: Option<Vec<String>>,
+    events_observed: Option<ExpectedEventsObserved>,
     derived_for_batch: Option<Object>,
-    within_grant_limit: Option<bool>,
+    within_grant_limit: Option<ExpectedGrantLimit>,
 }
 
 #[derive(Default, Serialize)]
@@ -260,6 +282,12 @@ pub struct CaseReport {
     valid_quorum_count: u64,
     events: Vec<Event>,
     failures: Vec<Failure>,
+    #[serde(skip)]
+    monitor_events_observed: u64,
+    #[serde(skip)]
+    grant_sends: u64,
+    #[serde(skip)]
+    grant_limit_exceeded: bool,
 }
 
 impl Suite {
@@ -306,8 +334,14 @@ impl Suite {
         {
             return Err(fail("E0801", "cases must have unique, nonempty names"));
         }
-        if !suite.trust.grant_delegations.is_empty() {
-            return Err(fail("E0801", "grant simulation is beyond RC1"));
+        for (name, delegation) in &suite.trust.grant_delegations {
+            if name.is_empty()
+                || delegation.authority_group.is_empty()
+                || delegation.allowed_ops.is_empty()
+                || delegation.max_sends == 0
+            {
+                return Err(fail("E0801", format!("invalid grant delegation `{name}`")));
+            }
         }
         for principal in suite
             .trust
@@ -455,18 +489,31 @@ impl CaseReport {
             ),
             (
                 "events_observed",
-                expect
-                    .events_observed
-                    .as_ref()
-                    .is_none_or(|v| v.iter().all(|event| events.contains(&event.as_str()))),
+                match &expect.events_observed {
+                    None => true,
+                    Some(ExpectedEventsObserved::Count(expected)) => {
+                        self.monitor_events_observed == *expected
+                    }
+                    Some(ExpectedEventsObserved::Names(names)) => {
+                        names.iter().all(|event| events.contains(&event.as_str()))
+                    }
+                },
             ),
             (
                 "derived_for_batch (beyond RC1)",
                 expect.derived_for_batch.is_none(),
             ),
             (
-                "within_grant_limit (beyond RC1)",
-                expect.within_grant_limit.is_none(),
+                "within_grant_limit",
+                match &expect.within_grant_limit {
+                    None => true,
+                    Some(ExpectedGrantLimit::Flag(expected)) => {
+                        self.grant_limit_exceeded != *expected
+                    }
+                    Some(ExpectedGrantLimit::Limit(limit)) => {
+                        !self.grant_limit_exceeded && self.grant_sends <= *limit
+                    }
+                },
             ),
         ];
         for (field, ok) in matches {
@@ -505,4 +552,422 @@ impl CaseReport {
 /// Describe the mock slots in verified IR, including loop wildcard selectors.
 pub fn scaffold(ir: &afl_ir::Ir) -> Object {
     engine::scaffold(ir)
+}
+
+#[cfg(test)]
+mod stage_5e_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn workspace_root() -> PathBuf {
+        if let Some(root) = std::env::var_os("AF_WORKSPACE_ROOT") {
+            return PathBuf::from(root);
+        }
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf()
+    }
+
+    const DIFF_MONITOR: &str = r#"afl 1
+import "@af/calendar@1" as cal
+workflow watch_event {
+  limits { max_active_wall: 1m, max_wall: 2m }
+  monitor watch_event {
+    watch: cal.event_status@1(event_id: "observed", timeout: 5ms)
+    retries: 1
+    retry_backoff: 2ms
+    mode: on_diff
+    every: 10ms
+    max_polls: 3
+    max_events: 2
+    until: ev.state == "complete"
+    on_exhaust: cancel("watch exhausted")
+    on_event(ev) {
+      step observe = call cal.event_status@1(event_id: ev.state, timeout: 5ms)
+    }
+  }
+  outputs { complete: true }
+}
+"#;
+
+    fn simulate_monitor(source: &str, mocks: Value, expect: Value) -> CaseReport {
+        let suite = Suite::parse(
+            &serde_json::json!({
+                "schema": "afl/sim-suite@1", "scenario": "watch_event", "mocks_mode": "strict",
+                "policy": {}, "trust": {"owners": {}},
+                "cases": [{
+                    "name": "monitor", "inputs": {}, "mocks": mocks, "expect": expect,
+                    "run_meta": {
+                        "started_by": "principal:tester",
+                        "start_time": "2026-01-01T00:00:00Z"
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ir = afl_ir::compile("watch_event.afl", source).unwrap().ir;
+        let report = suite.run(&ir, 1, false).pop().unwrap();
+        assert!(report.passed, "{}", report.failure_summary());
+        report
+    }
+
+    #[test]
+    fn tick_monitor_skips_elapsed_slots_on_the_original_cadence() {
+        let source = r#"afl 1
+import "@af/calendar@1" as cal
+workflow watch_event {
+  limits { max_active_wall: 2m, max_wall: 3m }
+  monitor watch_event {
+    watch: cal.event_status@1(event_id: "observed", timeout: 5s)
+    mode: on_tick
+    every: 10s
+    max_events: 2
+    until: ev.state == "complete"
+    on_event(ev) {
+      step observe = call cal.event_status@1(event_id: ev.state, timeout: 30s)
+    }
+  }
+  outputs { complete: true }
+}
+"#;
+        for (handler_ms, second_tick_ms) in [
+            (0, 20_000),
+            (3_000, 20_000),
+            (8_000, 30_000),
+            (23_000, 40_000),
+        ] {
+            let watch_ms = 2_000;
+            let report = simulate_monitor(
+                source,
+                serde_json::json!({
+                    "watch_event@0": {"state": "pending", "latency_ms": watch_ms},
+                    "watch_event@1": {"state": "complete", "latency_ms": watch_ms},
+                    "watch_event@0/observe": {"state": "pending", "latency_ms": handler_ms},
+                    "watch_event@1/observe": {"state": "complete"}
+                }),
+                serde_json::json!({"status": "succeeded", "events_observed": 2}),
+            );
+            let launched: Vec<_> = report
+                .events
+                .iter()
+                .filter(|event| event.kind == "monitor_event")
+                .map(|event| event.boot_ms - watch_ms)
+                .collect();
+            assert_eq!(
+                launched,
+                [10_000, second_tick_ms],
+                "handler latency {handler_ms}"
+            );
+            assert_eq!(report.active_ms, 2 * watch_ms + handler_ms);
+        }
+    }
+
+    #[test]
+    fn podcast_grant_requires_verified_scope_before_simulation() {
+        let file = "podcast-episode.afl";
+        let source = include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl");
+        let suite = Suite::parse(include_str!(
+            "../../afl-lang/tests/fixtures/podcast-episode.afl.sim.json"
+        ))
+        .unwrap();
+        let ir = afl_ir::compile(file, source).unwrap().ir;
+        let reports = suite.run(&ir, 1, false);
+        assert!(reports.iter().all(|report| report.passed));
+        assert_eq!(reports[0].grant_sends, 1);
+
+        let untrusted = source.replace(
+            "scope: { event_id: booking.event_id }",
+            "scope: { event_id: in.guest_name }",
+        );
+        let diagnostics = afl_ir::compile(file, &untrusted).unwrap_err();
+        assert_eq!(diagnostics.diagnostics[0].code, "E0401");
+        assert_eq!(
+            diagnostics.diagnostics[0].message,
+            "grant scope field requires VerifiedOp data and control"
+        );
+    }
+
+    #[test]
+    fn diff_monitor_runs_only_changed_values_at_event_epochs() {
+        let report = simulate_monitor(
+            &DIFF_MONITOR.replace("max_polls: 3", "max_polls: 4"),
+            serde_json::json!({
+                "watch_event#poll@0": {"state": "pending"},
+                "watch_event#poll@1": {"state": "pending"},
+                "watch_event#poll@2": {"state": "ready"},
+                "watch_event#poll@3": {"state": "ready"},
+                "watch_event#poll@4": {"state": "complete"},
+                "watch_event@0/observe": {"expect_input": {"event_id": "ready"}, "state": "ready"},
+                "watch_event@1/observe": {"expect_input": {"event_id": "complete"}, "state": "complete"}
+            }),
+            serde_json::json!({"status": "succeeded", "events_observed": 2}),
+        );
+        assert_eq!(report.counts.effect_calls, 2);
+        let observed: Vec<_> = report
+            .events
+            .iter()
+            .filter(|event| event.kind == "monitor_event")
+            .map(|event| (event.step.as_str(), event.boot_ms))
+            .collect();
+        assert_eq!(observed, [("watch_event@0", 20), ("watch_event@1", 40)]);
+    }
+
+    #[test]
+    fn diff_monitor_exhausts_exact_poll_or_event_bound() {
+        let exhausted = serde_json::json!({"status": "cancelled", "reason": "monitor_exhausted",
+            "events_observed": 0});
+        let report = simulate_monitor(
+            DIFF_MONITOR,
+            serde_json::json!({
+                "watch_event#poll@*": {"state": "complete"}
+            }),
+            exhausted,
+        );
+        assert_eq!(report.boot_ms, 30);
+        assert_eq!(report.counts.effect_calls, 0);
+        assert!(report.events.is_empty());
+
+        let report = simulate_monitor(
+            DIFF_MONITOR,
+            serde_json::json!({
+                "watch_event#poll@0": {"state": "pending"},
+                "watch_event#poll@1": {"state": "ready"},
+                "watch_event#poll@2": {"state": "active"},
+                "watch_event@*/observe": {"state": "observed"}
+            }),
+            serde_json::json!({"status": "cancelled", "reason": "monitor_exhausted",
+            "events_observed": 2}),
+        );
+        assert_eq!(report.boot_ms, 20);
+        assert_eq!(report.counts.effect_calls, 2);
+    }
+
+    #[test]
+    fn diff_monitor_evaluates_settlement_on_quiet_polls() {
+        let source = DIFF_MONITOR.replace(r#"ev.state == "complete""#, r#"settled("released")"#);
+        let report = simulate_monitor(
+            &source,
+            serde_json::json!({
+                "watch_event#poll@0": {"state": "pending", "settled_observations": {"released": false}},
+                "watch_event#poll@1": {"state": "pending", "settled_observations": {"released": true}}
+            }),
+            serde_json::json!({"status": "succeeded", "events_observed": 0}),
+        );
+        assert_eq!(report.boot_ms, 10);
+        assert_eq!(report.counts.effect_calls, 0);
+        assert!(report.events.is_empty());
+    }
+
+    #[test]
+    fn diff_monitor_caps_timeout_and_retries_only_confirmed_failure() {
+        let report = simulate_monitor(
+            DIFF_MONITOR,
+            serde_json::json!({
+                "watch_event#poll@0": {"state": "pending"},
+                "watch_event#poll@1": {"state": "complete", "latency_ms": 100}
+            }),
+            serde_json::json!({"status": "failed", "error_code": "E0702", "events_observed": 0}),
+        );
+        assert_eq!((report.boot_ms, report.active_ms), (15, 5));
+        assert_eq!(report.counts.effect_calls, 0);
+        assert!(report.events.is_empty());
+
+        let report = simulate_monitor(
+            DIFF_MONITOR,
+            serde_json::json!({
+                "watch_event#poll@0": {"state": "pending"},
+                "watch_event#poll@1": {"error": "read_failed", "latency_ms": 4},
+                "watch_event#poll@1/attempt@1": {"state": "pending", "latency_ms": 5},
+                "watch_event#poll@2": {"state": "complete"},
+                "watch_event@0/observe": {"state": "complete"}
+            }),
+            serde_json::json!({"status": "succeeded", "events_observed": 1}),
+        );
+        assert_eq!((report.boot_ms, report.active_ms), (30, 11));
+        assert_eq!(report.counts.effect_calls, 1);
+
+        let report = simulate_monitor(
+            DIFF_MONITOR,
+            serde_json::json!({
+                "watch_event#poll@0": {"error": "read_failed", "latency_ms": 4}
+            }),
+            serde_json::json!({"status": "failed", "error_code": "read_failed",
+            "events_observed": 0}),
+        );
+        assert_eq!((report.boot_ms, report.active_ms), (10, 10));
+        assert_eq!(report.counts.effect_calls, 0);
+        assert!(report.events.is_empty());
+    }
+
+    #[test]
+    fn podcast_episode_passes_100_seed_fault_injected_simulation() {
+        let root = workspace_root();
+        let scenario_path = root.join("docs/design/afl-v1/scenarios/podcast-episode.afl");
+        let suite_path = root.join("docs/design/afl-v1/scenarios/podcast-episode.afl.sim.json");
+        let source = std::fs::read_to_string(&scenario_path).expect("read podcast-episode.afl");
+        let suite_text =
+            std::fs::read_to_string(&suite_path).expect("read podcast-episode.afl.sim.json");
+
+        let suite = Suite::parse(&suite_text).expect("parse podcast-episode sim suite");
+        let compilation =
+            afl_ir::compile("podcast-episode.afl", &source).expect("compile podcast-episode.afl");
+
+        for seed in 1..=100 {
+            let reports = suite.run(&compilation.ir, seed, true);
+            assert_eq!(reports.len(), 3, "seed {seed}: expected 3 cases");
+            for report in &reports {
+                assert!(
+                    report.passed,
+                    "podcast-episode failed on seed {seed}: {} (status={:?}, reason={:?}, detail={:?})",
+                    report.failure_summary(),
+                    report.status,
+                    report.reason,
+                    report.detail,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn podcast_triage_refuses_a_changed_endorsed_timestamp() {
+        let source = include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl");
+        let mut document: Value = serde_json::from_str(include_str!(
+            "../../afl-lang/tests/fixtures/podcast-episode.afl.sim.json"
+        ))
+        .unwrap();
+        document["cases"][0]["mocks"]["sanitized_brief"]["target_release_at"] =
+            serde_json::json!("2026-12-20T12:00:01Z");
+
+        let ir = afl_ir::compile("podcast-episode.afl", source).unwrap().ir;
+        let suite = Suite::parse(&document.to_string()).unwrap();
+        let report = &suite.run(&ir, 1, false)[0];
+        assert_eq!(report.error_code.as_deref(), Some("E0506"));
+        assert_eq!(
+            report.detail.as_deref(),
+            Some(
+                "sanitized_brief: triage_untrusted promoted field differs from endorsed canonical JCS"
+            )
+        );
+    }
+
+    #[test]
+    fn podcast_monitor_refuses_missing_or_mismatched_delegation_before_observation() {
+        let source = include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl");
+        let suite = include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl.sim.json");
+        let ir = afl_ir::compile("podcast-episode.afl", source).unwrap().ir;
+        for mismatch in [
+            None,
+            Some(("authority_group", serde_json::json!("policy.other"))),
+            Some((
+                "allowed_ops",
+                serde_json::json!(["@af/calendar@1.event_status@1"]),
+            )),
+            Some(("scope_keys", serde_json::json!(["other_id"]))),
+            Some(("max_sends", serde_json::json!(7))),
+        ] {
+            let mut document: Value = serde_json::from_str(suite).unwrap();
+            let delegations = document["trust"]["grant_delegations"]
+                .as_object_mut()
+                .unwrap();
+            if let Some((field, value)) = mismatch {
+                delegations.get_mut("reminder_grant").unwrap()[field] = value;
+            } else {
+                delegations.remove("reminder_grant").unwrap();
+            }
+            let suite = Suite::parse(&document.to_string()).unwrap();
+            let report = &suite.run(&ir, 1, false)[0];
+            assert_eq!(report.error_code.as_deref(), Some("E0406"));
+            assert_eq!(report.monitor_events_observed, 0);
+            assert_eq!(report.grant_sends, 0);
+            assert!(report.detail.as_deref().unwrap().starts_with("cal_watch:"));
+        }
+    }
+
+    #[test]
+    fn podcast_granted_call_refuses_missing_delegation_before_dispatch() {
+        let source = include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl");
+        let mut ir = afl_ir::compile("podcast-episode.afl", source).unwrap().ir;
+        // Isolate call admission from the earlier monitor admission.
+        let monitor = ir.opcodes.iter_mut().find(|op| op.op == "monitor").unwrap();
+        monitor.operands.as_object_mut().unwrap().remove("grant");
+        let mut suite = Suite::parse(include_str!(
+            "../../afl-lang/tests/fixtures/podcast-episode.afl.sim.json"
+        ))
+        .unwrap();
+        suite
+            .trust
+            .grant_delegations
+            .remove("reminder_grant")
+            .unwrap();
+        let report = &suite.run(&ir, 1, false)[0];
+        assert_eq!(report.error_code.as_deref(), Some("E0406"));
+        assert_eq!(report.monitor_events_observed, 1);
+        assert_eq!(report.grant_sends, 0);
+        assert!(
+            report
+                .detail
+                .as_deref()
+                .unwrap()
+                .starts_with("cal_watch@0/nudge:")
+        );
+        assert!(
+            report
+                .events
+                .iter()
+                .all(|event| event.step != "cal_watch@0/nudge")
+        );
+    }
+
+    #[test]
+    fn podcast_calls_enforce_the_issued_send_limit_and_bound_event() {
+        let source = include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl");
+        let suite = Suite::parse(include_str!(
+            "../../afl-lang/tests/fixtures/podcast-episode.afl.sim.json"
+        ))
+        .unwrap();
+        let ir = afl_ir::compile("podcast-episode.afl", source).unwrap().ir;
+        let control = suite.run(&ir, 1, false);
+        assert!(control.iter().all(|report| report.passed));
+        assert_eq!(control[1].grant_sends, 4);
+
+        let restricted = source.replace("max_sends: 8", "max_sends: 1");
+        let ir = afl_ir::compile("podcast-episode.afl", &restricted)
+            .unwrap()
+            .ir;
+        let reports = suite.run(&ir, 1, false);
+        assert!(reports[0].passed);
+        assert_eq!(reports[0].grant_sends, 1);
+        let exhausted = &reports[1];
+        assert_eq!(exhausted.error_code.as_deref(), Some("E0701"));
+        assert_eq!(exhausted.grant_sends, 1);
+        assert_eq!(exhausted.monitor_events_observed, 2);
+        assert!(
+            !exhausted
+                .events
+                .iter()
+                .any(|event| { event.step == "cal_watch@1/nudge" && event.kind == "call_started" })
+        );
+
+        let wrong_subject = source.replace(
+            "event_id: booking.event_id\n            grant: reminder_grant",
+            "event_id: \"other-event\"\n            grant: reminder_grant",
+        );
+        let ir = afl_ir::compile("podcast-episode.afl", &wrong_subject)
+            .unwrap()
+            .ir;
+        let reports = suite.run(&ir, 1, false);
+        let rejected = &reports[0];
+        assert_eq!(rejected.error_code.as_deref(), Some("E0406"));
+        assert_eq!(rejected.grant_sends, 0);
+        assert_eq!(rejected.monitor_events_observed, 1);
+        assert!(
+            !rejected
+                .events
+                .iter()
+                .any(|event| { event.step == "cal_watch@0/nudge" && event.kind == "call_started" })
+        );
+    }
 }

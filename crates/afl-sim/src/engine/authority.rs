@@ -109,7 +109,19 @@ impl Execution<'_> {
                 if principal.is_null() {
                     continue;
                 } // Optional simulated requester omitted.
-                let Some(principal) = principal.as_str().filter(|p| values::principal(p)) else {
+                let resolved = principal.as_str().and_then(|value| {
+                    if values::principal(value) {
+                        Some(value.to_owned())
+                    } else {
+                        self.suite
+                            .trust
+                            .payee_directory
+                            .get(value)
+                            .filter(|mapped| values::principal(mapped))
+                            .cloned()
+                    }
+                });
+                let Some(principal) = resolved else {
                     self.event(frame, "decide_unsatisfiable_escalated");
                     return Err(terminal(
                         Status::Escalated,
@@ -117,7 +129,7 @@ impl Execution<'_> {
                         Some("unresolved excluded principal".into()),
                     ));
                 };
-                excluded.insert(principal.to_owned());
+                excluded.insert(principal);
             }
         }
         let groups = self.trust.map_or(

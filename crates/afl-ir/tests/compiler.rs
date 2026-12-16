@@ -207,13 +207,12 @@ fn deferrals_and_unknown_operations_fail_closed() {
             include_str!("../../afl-lang/tests/fixtures/parquet-etl.afl"),
             "E0901",
         ),
-        (
-            include_str!("../../afl-lang/tests/fixtures/podcast-episode.afl"),
-            "E0901",
-        ),
     ] {
         reject(source, code);
     }
+    verify(include_str!(
+        "../../afl-lang/tests/fixtures/podcast-episode.afl"
+    ));
     reject(
         "afl 1\nimport \"@std/control@1\" as control\nworkflow caller {\n  step child = call control.spawn_subrun@1()\n}",
         "E0901",
@@ -234,9 +233,8 @@ fn deferrals_and_unknown_operations_fail_closed() {
 }
 
 #[test]
-fn calendar_import_deferral_is_exact_and_requires_valid_syntax() {
+fn calendar_import_requires_the_supported_version_and_valid_syntax() {
     let source = "afl 1\nimport \"@af/calendar@1\" as cal\nworkflow calendar_flow {}";
-    reject(source, "E0901");
     reject(&source.replace("@af/calendar@1", "@af/calendar@2"), "E0102");
     reject(source.strip_suffix('}').unwrap(), "E0101");
 }
@@ -1562,10 +1560,10 @@ workflow shared_outer_frame_key {
 }
 
 #[test]
-fn ir_schema_v2_emitted_and_v1_refused_fail_closed() {
+fn ir_schema_v4_emitted_and_prior_versions_refused() {
     let artifact = verify(
         r#"afl 1
-workflow simple_v2 {
+workflow simple_v4 {
   limits {
     max_active_wall: 1h
     max_wall: 2h
@@ -1574,21 +1572,39 @@ workflow simple_v2 {
 }
 "#,
     );
-    assert_eq!(artifact.ir.schema, "afl/ir@3");
-    let v3_json = serde_json::to_string(&artifact.ir).unwrap();
-    afl_ir::Ir::parse_identity(&v3_json).expect("afl/ir@3 parses cleanly");
+    assert_eq!(artifact.ir.schema, "afl/ir@4");
+    let current_json = serde_json::to_string(&artifact.ir).unwrap();
+    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@4 parses cleanly");
 
-    for legacy in ["afl/ir@1", "afl/ir@2"] {
-        let mut old_value: serde_json::Value = serde_json::from_str(&v3_json).unwrap();
+    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3"] {
+        let mut old_value: serde_json::Value = serde_json::from_str(&current_json).unwrap();
         old_value["schema"] = serde_json::json!(legacy);
         let old_json = serde_json::to_string(&old_value).unwrap();
         let err =
             afl_ir::Ir::parse_identity(&old_json).expect_err(&format!("{legacy} must be refused"));
         assert!(
-            err.contains("afl/ir@3"),
+            err.contains("afl/ir@4"),
             "unexpected refusal error for {legacy}: {err}"
         );
     }
+}
+
+#[test]
+fn monitor_grant_round_trips_in_ir_v4_and_v3_is_refused() {
+    let artifact = verify(include_str!(
+        "../../afl-lang/tests/fixtures/podcast-episode.afl"
+    ));
+    assert_eq!(artifact.ir.schema, "afl/ir@4");
+    let current = serde_json::to_value(&artifact.ir).unwrap();
+    let parsed = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), current);
+    let monitor = parsed.opcodes.iter().find(|op| op.op == "monitor").unwrap();
+    assert_eq!(monitor.operands["grant"]["name"], "reminder_grant");
+
+    let mut old = parsed;
+    old.schema = "afl/ir@3".into();
+    let error = old.check_identity().unwrap_err();
+    assert!(error.contains("expected afl/ir@4"), "{error}");
 }
 
 #[test]
@@ -2478,7 +2494,7 @@ workflow watch_issue {
 }
 "#;
     let compiled = verify(on_diff_external_until);
-    assert_eq!(compiled.ir.schema, "afl/ir@3");
+    assert_eq!(compiled.ir.schema, "afl/ir@4");
     let mon = compiled
         .ir
         .opcodes
@@ -2531,6 +2547,59 @@ workflow tick_issue {
     assert_eq!(mon_tick.operands["mode"], "on_tick");
     assert!(mon_tick.operands["max_polls"].is_null());
     assert_eq!(mon_tick.operands["until_uses_event"], true);
+}
+
+#[test]
+fn monitor_grant_requires_verified_scope_data_and_control() {
+    let monitor = r#"
+    monitor watch_event {
+      watch: cal.event_status@1(event_id: "observed", timeout: 1s)
+      mode: on_tick
+      every: 10s
+      max_events: 1
+      grant reminder {
+        authority: policy.maintainers
+        scope: { event_id: "observed" }
+        targets: [cal.remind_guest@1]
+        max_sends: 1
+        expires: 1m
+      }
+    }
+"#;
+    let workflow = |body: &str| {
+        format!(
+            r#"afl 1
+import "@af/calendar@1" as cal
+workflow grant_scope {{
+  inputs {{ event_id: Text, enabled: Bool }}
+  limits {{ max_active_wall: 1m, max_wall: 2m }}
+  {body}
+  outputs {{ ok: true }}
+}}
+"#
+        )
+    };
+    let checked = verify(&workflow(monitor));
+    let issued = checked
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "monitor")
+        .unwrap();
+    assert_eq!(
+        issued.operands["grant"]["scope"]["event_id"]["trust"],
+        "Top"
+    );
+
+    let untrusted = monitor.replace(
+        r#"scope: { event_id: "observed" }"#,
+        "scope: { event_id: in.event_id }",
+    );
+    reject(&workflow(&untrusted), "E0401");
+
+    let untrusted_control =
+        format!("branch in.enabled {{ true => {{ {monitor} }} else => {{ }} }}");
+    reject(&workflow(&untrusted_control), "E0401");
 }
 
 #[test]

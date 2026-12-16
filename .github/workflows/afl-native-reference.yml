@@ -1,0 +1,154 @@
+name: AFL native reference
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Offline reference (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      AF_REFERENCE_TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install native Linux launch and link prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apparmor apparmor-profiles bubblewrap musl-tools
+          if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
+            # Ubuntu ships this opt-in profile outside /etc/apparmor.d.
+            packaged=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            active=/etc/apparmor.d/bwrap-userns-restrict
+            if sudo test -e "$active"; then
+              sudo cmp -- "$packaged" "$active"
+            else
+              sudo install -m 0644 -- "$packaged" "$active"
+            fi
+            sudo apparmor_parser -r -- "$active"
+          fi
+      - name: Build native worker and launcher
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          mkdir -p stage5e
+          rustup target add "$AF_REFERENCE_TARGET"
+          cargo build --locked -p af-connector --bins --target "$AF_REFERENCE_TARGET"
+          python -I scripts/issue-sync-ref.py export "$AF_REFERENCE_TARGET" \
+            "target/$AF_REFERENCE_TARGET/debug" stage5e/bundle.zip
+      - name: Build host-selected Windows confinement helper
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $installation) { throw 'MSVC tools are required' }
+          $setup = Join-Path $installation 'VC\Auxiliary\Build\vcvars64.bat'
+          $build = 'call "{0}" && cl /nologo /std:c++17 /EHsc /MT /W4 /O2 /Fo:stage5e\windows-confinement.obj /Fe:stage5e\windows-confinement.exe crates\af-extension\native\windows-confinement.cpp /link fwpuclnt.lib userenv.lib advapi32.lib ole32.lib shell32.lib uuid.lib ws2_32.lib' -f $setup
+          cmd /d /c $build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "AF_WIN_CONFINEMENT_HELPER=$((Resolve-Path stage5e/windows-confinement.exe).Path)" >> $env:GITHUB_ENV
+      - name: Exercise the narrow Apple Silicon worker startup policy
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          python -I scripts/issue-sync-ref.py darwin-proof stage5e "$GITHUB_SHA" \
+            confinement::tests::worker_profile_allows_page_size_but_denies_argument_limit
+      - name: Run installed bundle under native confinement
+        run: |
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          python -I scripts/issue-sync-ref.py qualify "$AF_REFERENCE_TARGET" \
+            "target/$AF_REFERENCE_TARGET/debug/issue-sync-ref-host$suffix" stage5e "$GITHUB_SHA"
+      - name: Check issue-sync status boundary across native host restarts
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          cargo test --locked -p af-connector --test issue_sync_ref --target "$AF_REFERENCE_TARGET" \
+            -- --ignored --exact native_host_preserves_the_status_boundary_across_restarts \
+            | tee stage5e/rpc_status_boundary_test.stdout
+          grep -Fx 'test native_host_preserves_the_status_boundary_across_restarts ... ok' \
+            stage5e/rpc_status_boundary_test.stdout
+      - name: Check bundle and receipt admission
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          AF_REFERENCE_REPORT_VERIFIER: target/x86_64-unknown-linux-gnu/debug/issue-sync-ref-verify
+        run: python -I scripts/test-issue-sync-ref.py
+      - name: Run podcast fault suite through the AFL CLI
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo build --locked -p af --bin af
+          set +e
+          target/debug/af lang test docs/design/afl-v1/scenarios/podcast-episode.afl.sim.json \
+            --faults --seed 1..100 --json > stage5e/podcast.json 2> stage5e/podcast.stderr
+          status=$?
+          printf '%s\n' "$status" > stage5e/podcast.exit
+          exit "$status"
+      - name: Persist native bundle and command evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage5e-${{ matrix.target }}
+          path: |
+            stage5e/bundle.zip
+            stage5e/receipt.json
+            stage5e/darwin_confinement.json
+            stage5e/*.stdout
+            stage5e/*.stderr
+            stage5e/podcast.json
+            stage5e/podcast.exit
+
+  qualify:
+    name: Qualify AFL native targets
+    needs: native
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: stage5e-*
+          path: receipts
+      - name: Check receipt and package matches
+        env:
+          AF_REFERENCE_NATIVE_RESULT: ${{ needs.native.result }}
+          AF_REFERENCE_APPROVED_LOCK: ${{ vars.AFL_REFERENCE_APPROVED_LOCK }}
+        run: |
+          test "$AF_REFERENCE_NATIVE_RESULT" = success
+          test -n "$AF_REFERENCE_APPROVED_LOCK"
+          printf '%s' "$AF_REFERENCE_APPROVED_LOCK" > approved-afl.lock
+          cargo build --locked -p af-connector --bin issue-sync-ref-verify
+          python -I scripts/issue-sync-ref.py aggregate receipts "$GITHUB_SHA" ext-test-report.json \
+            --lock approved-afl.lock \
+            --manifest docs/design/afl-v1/scenarios/ext/issue-sync-ref/afl-ext.toml \
+            --verifier target/debug/issue-sync-ref-verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: afl-ext-test-report
+          path: ext-test-report.json

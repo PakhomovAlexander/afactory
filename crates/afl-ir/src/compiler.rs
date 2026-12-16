@@ -381,6 +381,13 @@ impl<'s> Compiler<'s> {
                         int_range(range)?;
                         Type::scalar("Int")
                     }
+                    ("Text", [range]) => {
+                        let (min, _) = int_range(range)?;
+                        if min < 0 {
+                            return Err(invalid());
+                        }
+                        Type::scalar("Text")
+                    }
                     (
                         "Int" | "Text" | "Bool" | "Duration" | "Bytes" | "Uri" | "Principal"
                         | "Digest" | "Identifier" | "ArtifactRef" | "Timestamp" | "Size"
@@ -435,7 +442,35 @@ impl<'s> Compiler<'s> {
             let range = type_range(ty)?;
             value.range = range;
             if let Some(within) = within {
-                let allowed = self.lookup_path(scope, within)?;
+                let allowed = match self.lookup_path(scope, within) {
+                    Ok(allowed) => allowed,
+                    Err(err)
+                        if ty_resolved == Type::scalar("Principal")
+                            || ty_resolved == Type::list(Type::scalar("Principal")) =>
+                    {
+                        let path = path_text(within);
+                        if let Ok(group) = self.named_owner_group(scope, &path, within.span) {
+                            if self
+                                .owners
+                                .is_some_and(|owners| !owners.contains_key(&group))
+                            {
+                                return Err(error(
+                                    "E0406",
+                                    within.span,
+                                    "unknown pinned owner group in within refinement",
+                                ));
+                            }
+                            Value::new(
+                                Type::list(Type::scalar("Principal")),
+                                Trust::PolicyLiteral,
+                                json!({"ref": path}),
+                            )
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
                 self.check_within(&value, &allowed, within.span)?;
                 if !allowed.trust.satisfies(Trust::VerifiedOp) {
                     return Err(error(
@@ -542,7 +577,7 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         let mut ir = Ir {
-            schema: "afl/ir@3".into(),
+            schema: "afl/ir@4".into(),
             afl_version: 1,
             workflow_id: name.into(),
             ir_digest: String::new(),
@@ -778,6 +813,21 @@ impl<'s> Compiler<'s> {
                     }
                 }
                 ("on_budget_threshold", _) => 1,
+                ("on_exhaust", Some(target)) => {
+                    if workflow.is_some()
+                        && !self.opcodes.iter().any(|op| {
+                            matches!(op.op.as_str(), "monitor" | "revise" | "grant")
+                                && op.path.rsplit('/').next() == Some(target)
+                        })
+                    {
+                        return Err(error(
+                            "E0301",
+                            span,
+                            "on_exhaust hook target must identify a monitor, revise or grant",
+                        ));
+                    }
+                    1
+                }
                 (_, target) => {
                     if workflow.is_some()
                         && let Some(target) = target
@@ -830,7 +880,10 @@ impl<'s> Compiler<'s> {
 
 pub(crate) fn type_range(ty: &TypeNode<'_>) -> Result<Option<(i64, i64)>> {
     match &ty.kind {
-        TypeKind::Named { args, .. } if matches!(args.as_slice(), [arg] if matches!(arg.kind, TypeArgument::Range { .. })) => {
+        TypeKind::Named { path, args }
+            if path_text(path) == "Int"
+                && matches!(args.as_slice(), [arg] if matches!(arg.kind, TypeArgument::Range { .. })) =>
+        {
             int_range(&args[0]).map(Some)
         }
         _ => Ok(None),

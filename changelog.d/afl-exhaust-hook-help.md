@@ -1,0 +1,1 @@
+- `af lang help hook` lists `on_exhaust` as available and shows its supported filter forms.

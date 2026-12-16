@@ -6,6 +6,12 @@ pub(crate) const BENCH: &str = "@af/bench@1";
 pub(crate) const GIT: &str = "@af/git@1";
 pub(crate) const GITHUB: &str = "@af/github@2";
 pub(crate) const REVIEW: &str = "@af/review@1";
+pub(crate) const CALENDAR: &str = "@af/calendar@1";
+pub(crate) const MEDIA: &str = "@af/media@1";
+pub(crate) const LEDGER: &str = "@af/ledger@1";
+pub(crate) const PODCAST: &str = "@af/podcast@1";
+pub(crate) const RELEASE: &str = "@af/release@1";
+pub(crate) const ISSUE_SYNC_REF: &str = "@ext/issue_sync_ref@1";
 pub(crate) const EXEC: &str = "@std/exec@1";
 pub(crate) const NOTIFY: &str = "@std/notify@1";
 pub(crate) const TYPES: &str = "@std/types@1";
@@ -13,16 +19,32 @@ pub(crate) const TYPES: &str = "@std/types@1";
 pub(crate) const REPO: &str = "@af/git@1.RepoSlug";
 pub(crate) const SHA: &str = "@af/git@1.Sha";
 pub(crate) const BRANCH: &str = "@af/git@1.Branch";
+pub(crate) const EMAIL: &str = "@std/types@1.Email";
+pub(crate) const SLUG: &str = "@std/types@1.Slug";
 
-pub(crate) const PACKAGES: &[&str] = &[AGENT, BENCH, GIT, GITHUB, REVIEW, EXEC, NOTIFY, TYPES];
+pub(crate) const PACKAGES: &[&str] = &[
+    AGENT,
+    BENCH,
+    GIT,
+    GITHUB,
+    REVIEW,
+    CALENDAR,
+    MEDIA,
+    LEDGER,
+    PODCAST,
+    RELEASE,
+    ISSUE_SYNC_REF,
+    EXEC,
+    NOTIFY,
+    TYPES,
+];
 
 pub(crate) fn known_package(package: &str) -> bool {
     PACKAGES.contains(&package) || package == "@std/control@1"
 }
 
 pub(crate) fn deferred(name: &str) -> bool {
-    name == "@af/calendar@1"
-        || name.starts_with("@std/bytestore@")
+    name.starts_with("@std/bytestore@")
         || name.starts_with("@std/memory@")
         || name.starts_with("@std/calendar@")
         || name.starts_with("@std/control@")
@@ -57,6 +79,11 @@ pub(crate) const PATCH: &str = "@af/git@1/PatchCandidate";
 pub(crate) const PATCH_PROPOSAL: &str = "@af/bench@1/PatchProposal";
 pub(crate) const EXPERIMENT_METRIC: &str = "@af/bench@1/ExperimentMetric";
 pub(crate) const HYPOTHESIS_NOTE: &str = "@af/bench@1/HypothesisNote";
+pub(crate) const ARTWORK_OUTPUT: &str = "@af/media@1/ArtworkOutput";
+pub(crate) const EPISODE_OUTLINE: &str = "@af/podcast@1/EpisodeOutline";
+pub(crate) const QC_SUMMARY: &str = "@af/podcast@1/QcSummary";
+pub(crate) const RELEASE_PLAN: &str = "@af/release@1/ReleasePlan";
+pub(crate) const SYNC_RECORD: &str = "@ext/issue_sync_ref@1/SyncRecord";
 
 pub(crate) fn schema(id: &str) -> Option<Type> {
     let fields = match id {
@@ -74,6 +101,24 @@ pub(crate) fn schema(id: &str) -> Option<Type> {
             ("iter", "Int"),
             ("metric_seq", "Int"),
             ("hypothesis", "Text"),
+        ],
+        ARTWORK_OUTPUT => &[("image_ref", "ArtifactRef"), ("image_digest", "Digest")],
+        EPISODE_OUTLINE => &[
+            ("title", "Text"),
+            ("show_notes_markdown", "Text"),
+            ("running_gag", "Text"),
+            ("cue_sheet", "ArtifactRef"),
+        ],
+        QC_SUMMARY => &[("headline", "Text")],
+        RELEASE_PLAN => &[
+            ("version", "Text"),
+            ("tag", "Text"),
+            ("notes_markdown", "Text"),
+        ],
+        SYNC_RECORD => &[
+            ("external_id", "Text"),
+            ("synced", "Bool"),
+            ("revision", "Int"),
         ],
         _ => return None,
     };
@@ -113,6 +158,7 @@ pub(crate) struct Operation {
     pub exclusion: bool,
     pub reconcile: bool,
     pub remote_mutation: bool,
+    pub suspend_wait: bool,
 }
 
 impl Operation {
@@ -133,6 +179,7 @@ impl Operation {
             exclusion: false,
             reconcile: false,
             remote_mutation: false,
+            suspend_wait: false,
         }
     }
 
@@ -165,6 +212,11 @@ impl Operation {
         self.reconcile = reconcile;
         self.remote_mutation = true;
         self.completion = Trust::VerifiedOp;
+        self
+    }
+
+    fn suspend(mut self) -> Self {
+        self.suspend_wait = true;
         self
     }
 }
@@ -411,6 +463,151 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
             op.completion = Trust::VerifiedOp;
             op
         }
+        (AGENT, "triage_untrusted", "1") => {
+            let mut op = Op::new(
+                &[
+                    ("episode_slug", SLUG),
+                    ("host_owner", "Principal"),
+                    ("guest_email", EMAIL),
+                    ("topic", "Text"),
+                    ("guest_name", "Text"),
+                    ("sponsor_fee_cents", "Int"),
+                    ("target_release_at", "Timestamp"),
+                ],
+                &[
+                    ("verified_host", "Principal"),
+                    ("guest_email", EMAIL),
+                    ("topic", "Text"),
+                    ("guest_name", "Text"),
+                    ("sponsor_fee_cents", "Int"),
+                    ("target_release_at", "Timestamp"),
+                    ("episode_slug", SLUG),
+                ],
+            );
+            op.min_pc = Trust::VerifiedOp;
+            op.completion = Trust::VerifiedOp;
+            op
+        }
+        (CALENDAR, "propose_slots", "1") => Op::new(
+            &[
+                ("host", "Principal"),
+                ("guest_email", EMAIL),
+                ("duration", "Duration"),
+                ("window_days", "Int"),
+            ],
+            &[("event_id", "Text"), ("confirmed", "Bool")],
+        )
+        .mutation(false, true),
+        (CALENDAR, "event_status", "1") => Op::new(&[("event_id", "Text")], &[("state", "Text")])
+            .observer(&["state"])
+            .monitor_watch(),
+        (CALENDAR, "remind_guest", "1") => {
+            Op::new(&[("event_id", "Text")], &[("sent", "Bool")]).mutation(false, true)
+        }
+        (MEDIA, "record", "1") => Op::new(
+            &[
+                ("event_id", "Text"),
+                ("episode_slug", SLUG),
+                ("max_duration", "Duration"),
+            ],
+            &[("raw_capture", "ArtifactRef"), ("summary", "Text")],
+        )
+        .mutation(false, true)
+        .suspend(),
+        (MEDIA, "mix_and_master", "1") => Op::new(
+            &[
+                ("raw_capture", "ArtifactRef"),
+                ("notes", "ArtifactRef"),
+                ("target_lufs", "Int"),
+            ],
+            &[
+                ("audio_ref", "ArtifactRef"),
+                ("audio_digest", "Digest"),
+                ("qc_report", "Text"),
+            ],
+        ),
+        (MEDIA, "generate_art", "1") => Op::new(
+            &[("title", "Text"), ("episode_slug", SLUG)],
+            &[("image_ref", "ArtifactRef"), ("image_digest", "Digest")],
+        ),
+        (LEDGER, "disburse", "1") => Op::new(
+            &[
+                ("recipient", EMAIL),
+                ("amount_cents", "Int"),
+                ("memo", "Text"),
+            ],
+            &[("tx_id", "Text")],
+        )
+        .mutation(false, true),
+        (LEDGER, "lookup_tx", "1") => Op::new(
+            &[("tx_id", "Text")],
+            &[("state", "Text"), ("amount_cents", "Int")],
+        )
+        .observer(&["state", "amount_cents"]),
+        (PODCAST, "publish", "1") => Op::new(
+            &[
+                ("episode_slug", SLUG),
+                ("title", "Text"),
+                ("show_notes", "Text"),
+                ("audio_ref", "ArtifactRef"),
+                ("cover_ref", "ArtifactRef"),
+                ("release_at", "Timestamp"),
+            ],
+            &[("episode_url", "Uri")],
+        )
+        .mutation(false, true),
+        (PODCAST, "script_outline", "1") => Op::new(
+            &[("topic", "Text"), ("guest_name", "Text")],
+            &[
+                ("title", "Text"),
+                ("show_notes_markdown", "Text"),
+                ("running_gag", "Text"),
+                ("cue_sheet", "ArtifactRef"),
+            ],
+        ),
+        (RELEASE, "prepare", "1") => Op::new(
+            &[("repo", REPO), ("version", "Text"), ("base_sha", SHA)],
+            &[
+                ("release_id", "Text"),
+                ("tag", "Text"),
+                ("manifest_digest", "Digest"),
+            ],
+        )
+        .observer(&["release_id", "tag", "manifest_digest"]),
+        (RELEASE, "verify_artifacts", "1") => Op::new(
+            &[("release_id", "Text"), ("manifest_digest", "Digest")],
+            &[("verified", "Bool"), ("checks_digest", "Digest")],
+        )
+        .observer(&["verified", "checks_digest"]),
+        (RELEASE, "publish", "1") => Op::new(
+            &[
+                ("repo", REPO),
+                ("release_id", "Text"),
+                ("tag", "Text"),
+                ("manifest_digest", "Digest"),
+            ],
+            &[("release_url", "Uri"), ("published_at", "Timestamp")],
+        )
+        .mutation(false, true),
+        (RELEASE, "rollback", "1") => Op::new(
+            &[("repo", REPO), ("release_id", "Text"), ("reason", "Text")],
+            &[("rolled_back", "Bool")],
+        )
+        .mutation(false, true),
+        (ISSUE_SYNC_REF, "sync_issue", "1") => Op::new(
+            &[("issue_key", "Text"), ("title", "Text"), ("state", "Text")],
+            &[
+                ("external_id", "Text"),
+                ("synced", "Bool"),
+                ("revision", "Int"),
+            ],
+        )
+        .mutation(false, true),
+        (ISSUE_SYNC_REF, "fetch_status", "1") => Op::new(
+            &[("external_id", "Text")],
+            &[("state", "Text"), ("revision", "Int")],
+        )
+        .observer(&["state", "revision"]),
         _ => return None,
     })
 }

@@ -131,7 +131,7 @@ impl Construct {
                         "rc1",
                         &["none", "target", "expression"],
                     ),
-                    ("on_exhaust", "stage_5", &["none", "target", "expression"]),
+                    ("on_exhaust", "rc1", &["none", "target", "expression"]),
                     ("on_drain", "stage_5", &["none", "target", "expression"]),
                     ("on_timeout", "stage_5", &["none", "target", "expression"]),
                 ] {
