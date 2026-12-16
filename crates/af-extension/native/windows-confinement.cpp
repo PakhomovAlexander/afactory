@@ -372,11 +372,17 @@ static DWORD launch(int argc, wchar_t** argv, HANDLE owner, Profile& profile, St
     startup.StartupInfo.hStdError = stdio[2].value;
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION process{};
-    wchar_t environment[2]{};
+    std::wstring sysroot(MAX_PATH, L'\0');
+    const UINT sysroot_len = GetSystemWindowsDirectoryW(sysroot.data(), static_cast<UINT>(sysroot.size()));
+    require(sysroot_len > 0 && sysroot_len < sysroot.size(), "locate SystemRoot");
+    sysroot.resize(sysroot_len);
+    std::wstring env_block = L"SystemRoot=" + sysroot;
+    env_block.push_back(L'\0');
+    env_block.push_back(L'\0');
     require_launcher_alive(owner);
     require(CreateProcessW(stage.image.c_str(), command.data(), nullptr, nullptr, TRUE,
                 CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT
-                    | CREATE_UNICODE_ENVIRONMENT, environment, stage.directory.c_str(),
+                    | CREATE_UNICODE_ENVIRONMENT, env_block.data(), stage.directory.c_str(),
                 &startup.StartupInfo, &process) != 0, "start suspended AppContainer");
     ConfinedChild child{Handle(process.hProcess), job};
     Handle thread(process.hThread);

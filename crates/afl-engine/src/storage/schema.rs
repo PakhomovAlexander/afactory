@@ -58,9 +58,13 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         run_id TEXT NOT NULL REFERENCES runs,
         cost_microusd INTEGER NOT NULL CHECK (cost_microusd >= 0),
         tokens INTEGER NOT NULL CHECK (tokens >= 0),
-        reserved_cost_microusd INTEGER NOT NULL CHECK (reserved_cost_microusd >= cost_microusd),
-        reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= tokens),
+        reserved_cost_microusd INTEGER NOT NULL CHECK (reserved_cost_microusd >= 0 AND
+            (reserved_cost_microusd >= cost_microusd OR provider_failure_usage IS NOT NULL)),
+        reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0 AND
+            (reserved_tokens >= tokens OR provider_failure_usage IS NOT NULL)),
         launched INTEGER NOT NULL CHECK (launched IN (0, 1)),
+        provider_failure_usage TEXT CHECK (provider_failure_usage IS NULL OR
+            (launched = 1 AND watch_dispatched IS NULL AND json_valid(provider_failure_usage))),
         watch_started_utc_ms INTEGER CHECK (
             watch_started_utc_ms IS NULL OR (watch_started_utc_ms >= 0 AND launched = 1)
         ),

@@ -12,7 +12,7 @@ pub mod windows_confinement;
 #[cfg(unix)]
 pub use confinement::{
     ConfinedInvocation, ConfinedOutput, OverlayInvocation, OverlayOutput, ReadOnlyMount,
-    ReadWriteMount,
+    ReadWriteMount, node_prompt,
 };
 pub use ext_test_report::{
     EXT_TEST_REPORT_SCHEMA, ExtTestReport, ExtTestReportAuthority, LockedTargetKey,
