@@ -1546,7 +1546,10 @@ fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
     assert_eq!(copied.grant_name, "notify_grant");
     assert_eq!(copied.max_sends, 2);
     assert_eq!(copied.expires_at_ms, 10_000);
-    assert_eq!(store.grant_usage("target", &grant_frame).unwrap(), Some((1, 2)));
+    assert_eq!(
+        store.grant_usage("target", &grant_frame).unwrap(),
+        Some((1, 2))
+    );
 
     // 2nd send on target succeeds.
     let post_key_1 = EffectKey::new("auth-1", "eff-post-1").unwrap();
