@@ -882,7 +882,7 @@ impl Store {
             "cutover aborted: source has an unlaunched effect reservation",
             now_ms,
         )?;
-        tx.commit().map_err(Error::from)?;
+        tx.commit()?;
         Ok(Some(aborted))
     }
 
@@ -908,7 +908,7 @@ impl Store {
             )
             .map_err(Error::from)?;
         }
-        tx.commit().map_err(Error::from)?;
+        tx.commit()?;
         Ok(())
     }
 
