@@ -1429,11 +1429,23 @@ fn public_cutover_paths_reject_divergent_prefix_and_keep_unresolved_effect_fence
 fn cutover_rejects_changed_existing_input_default() {
     let (_dir, mut store) = make_store();
     let mut old_ir = sample_ir("default_wf", "build", "notify");
-    old_ir.inputs = vec![json!({"name": "mode", "type": "String", "default": "fast"})];
+    old_ir.inputs.push(json!({
+        "name": "mode",
+        "type": { "kind": "scalar", "value": "Text" },
+        "range": null,
+        "within": null,
+        "default": "fast"
+    }));
     old_ir.ir_digest.clear();
     old_ir.ir_digest = digest(&serde_json::to_vec(&old_ir).unwrap());
     let mut new_ir = sample_ir("default_wf", "build", "notify");
-    new_ir.inputs = vec![json!({"name": "mode", "type": "String", "default": "slow"})];
+    new_ir.inputs.push(json!({
+        "name": "mode",
+        "type": { "kind": "scalar", "value": "Text" },
+        "range": null,
+        "within": null,
+        "default": "slow"
+    }));
     new_ir.ir_digest.clear();
     new_ir.ir_digest = digest(&serde_json::to_vec(&new_ir).unwrap());
 
