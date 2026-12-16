@@ -238,7 +238,7 @@ fn active_dispatch_cancellation_holds_worker_lock_until_handler_exits_and_reconc
     use afl_engine::{
         pool::{
             PoolWorkerConfig, PoolWorkerServer, RemoteAllowance, RemoteDispatchRequest,
-            WorkerCallHandler, WorkerOutcome, admit_remote_pool_placement,
+            WorkerCallError, WorkerCallHandler, WorkerOutcome, admit_remote_pool_placement,
             dispatch_remote_pool_call_with_usage, generate_worker_signing_key,
             reconcile_remote_pool_call,
         },
@@ -261,7 +261,7 @@ fn active_dispatch_cancellation_holds_worker_lock_until_handler_exits_and_reconc
             &self,
             request: &RemoteDispatchRequest,
             cancellation: &AtomicBool,
-        ) -> Result<WorkerOutcome, String> {
+        ) -> Result<WorkerOutcome, WorkerCallError> {
             fs::write(&self.underlying_result, &request.idempotency_key).unwrap();
             self.started.send(()).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -286,7 +286,7 @@ fn active_dispatch_cancellation_holds_worker_lock_until_handler_exits_and_reconc
             &self,
             request: &RemoteDispatchRequest,
             _: &AtomicBool,
-        ) -> Result<Option<WorkerOutcome>, String> {
+        ) -> Result<Option<WorkerOutcome>, WorkerCallError> {
             assert_eq!(
                 fs::read_to_string(&self.underlying_result).unwrap(),
                 request.idempotency_key

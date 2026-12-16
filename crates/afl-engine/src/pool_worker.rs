@@ -57,13 +57,53 @@ const MAX_LEASE_TTL_MS: u64 = 10 * 60 * 1000;
 /// A validated result and the usage observed by the adapter, if available.
 pub type WorkerOutcome = (Value, Option<RemoteAllowance>);
 
+/// Typed worker call error that can preserve observed usage when a provider call fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerCallError {
+    pub message: String,
+    pub usage: Option<RemoteAllowance>,
+}
+
+impl WorkerCallError {
+    pub fn observed_usage(message: impl Into<String>, usage: RemoteAllowance) -> Self {
+        Self {
+            message: message.into(),
+            usage: Some(usage),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for WorkerCallError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            usage: None,
+        }
+    }
+}
+
+impl From<&str> for WorkerCallError {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            usage: None,
+        }
+    }
+}
+
 /// Handler invoked by the worker for an admitted remote operation or agent call.
 pub trait WorkerCallHandler: Send + Sync {
     fn execute(
         &self,
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
-    ) -> Result<WorkerOutcome, String>;
+    ) -> Result<WorkerOutcome, WorkerCallError>;
 
     /// Resolve an interrupted operation using the original invocation identity.
     /// An absent outcome gives no permission to execute the operation again.
@@ -71,7 +111,7 @@ pub trait WorkerCallHandler: Send + Sync {
         &self,
         _request: &RemoteDispatchRequest,
         _cancellation: &AtomicBool,
-    ) -> Result<Option<WorkerOutcome>, String> {
+    ) -> Result<Option<WorkerOutcome>, WorkerCallError> {
         Ok(None)
     }
 
@@ -80,7 +120,7 @@ pub trait WorkerCallHandler: Send + Sync {
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
         _fence: &af_connector::WorkerFence,
-    ) -> Result<WorkerOutcome, String> {
+    ) -> Result<WorkerOutcome, WorkerCallError> {
         self.execute(request, cancellation)
     }
 
@@ -89,7 +129,7 @@ pub trait WorkerCallHandler: Send + Sync {
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
         _fence: &af_connector::WorkerFence,
-    ) -> Result<Option<WorkerOutcome>, String> {
+    ) -> Result<Option<WorkerOutcome>, WorkerCallError> {
         self.reconcile(request, cancellation)
     }
 
@@ -99,7 +139,7 @@ pub trait WorkerCallHandler: Send + Sync {
         &self,
         _request: &RemoteDispatchRequest,
         _cancellation: &AtomicBool,
-    ) -> Result<Option<WorkerOutcome>, String> {
+    ) -> Result<Option<WorkerOutcome>, WorkerCallError> {
         Ok(None)
     }
 }
@@ -115,8 +155,8 @@ where
         &self,
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
-    ) -> Result<WorkerOutcome, String> {
-        (self.0)(request, cancellation)
+    ) -> Result<WorkerOutcome, WorkerCallError> {
+        (self.0)(request, cancellation).map_err(WorkerCallError::from)
     }
 }
 
@@ -142,16 +182,18 @@ impl WorkerCallHandler for ConnectorWorkerHandler {
         &self,
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
-    ) -> Result<WorkerOutcome, String> {
+    ) -> Result<WorkerOutcome, WorkerCallError> {
         self.invoke(request, cancellation, InvocationMode::Execute, None)
+            .map_err(WorkerCallError::from)
     }
 
     fn reconcile(
         &self,
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
-    ) -> Result<Option<WorkerOutcome>, String> {
+    ) -> Result<Option<WorkerOutcome>, WorkerCallError> {
         self.recover(request, cancellation, None)
+            .map_err(WorkerCallError::from)
     }
 
     fn execute_fenced(
@@ -159,8 +201,9 @@ impl WorkerCallHandler for ConnectorWorkerHandler {
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
         fence: &af_connector::WorkerFence,
-    ) -> Result<WorkerOutcome, String> {
+    ) -> Result<WorkerOutcome, WorkerCallError> {
         self.invoke(request, cancellation, InvocationMode::Execute, Some(fence))
+            .map_err(WorkerCallError::from)
     }
 
     fn reconcile_fenced(
@@ -168,8 +211,9 @@ impl WorkerCallHandler for ConnectorWorkerHandler {
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
         fence: &af_connector::WorkerFence,
-    ) -> Result<Option<WorkerOutcome>, String> {
+    ) -> Result<Option<WorkerOutcome>, WorkerCallError> {
         self.recover(request, cancellation, Some(fence))
+            .map_err(WorkerCallError::from)
     }
 }
 
@@ -969,6 +1013,10 @@ impl<'a> PoolWorkerServer<'a> {
                     handler.execute_fenced(&record.request, &cancellation, fence)
                 }) {
                     Ok(Ok(outcome)) => self.complete_invocation(record, outcome),
+                    Ok(Err(WorkerCallError {
+                        message,
+                        usage: Some(usage),
+                    })) => self.fail_invocation_with_usage(record, message, usage),
                     Ok(Err(error)) => internal(error),
                     Err(error) => internal(error),
                 }
@@ -1030,6 +1078,10 @@ impl<'a> PoolWorkerServer<'a> {
                 "Accepted",
                 json!({ "error": "invocation outcome unknown" }),
             ),
+            Ok(Err(WorkerCallError {
+                message,
+                usage: Some(usage),
+            })) => self.fail_invocation_with_usage(record, message, usage),
             Ok(Err(_)) => (
                 202,
                 "Accepted",
@@ -1041,15 +1093,38 @@ impl<'a> PoolWorkerServer<'a> {
 
     fn complete_invocation(
         &self,
-        mut record: InvocationRecord,
+        record: InvocationRecord,
         (result, usage): WorkerOutcome,
     ) -> (u16, &'static str, Value) {
-        let req = &record.request;
-        if usage.zip(req.ceiling).is_some_and(|(usage, ceiling)| {
-            usage.tokens > ceiling.tokens || usage.cost_microusd > ceiling.cost_microusd
-        }) {
-            return internal("worker result exceeds pinned allowance");
+        if let Some((usage, ceiling)) = usage.zip(record.request.ceiling)
+            && (usage.tokens > ceiling.tokens || usage.cost_microusd > ceiling.cost_microusd)
+        {
+            return self.fail_invocation_with_usage(
+                record,
+                "worker result exceeds pinned allowance".into(),
+                usage,
+            );
         }
+        self.persist_signed_response(record, result, usage, None)
+    }
+
+    fn fail_invocation_with_usage(
+        &self,
+        record: InvocationRecord,
+        error: String,
+        usage: RemoteAllowance,
+    ) -> (u16, &'static str, Value) {
+        self.persist_signed_response(record, Value::Null, Some(usage), Some(error))
+    }
+
+    fn persist_signed_response(
+        &self,
+        mut record: InvocationRecord,
+        result: Value,
+        usage: Option<RemoteAllowance>,
+        failed_error: Option<String>,
+    ) -> (u16, &'static str, Value) {
+        let req = &record.request;
         let result_digest = match compute_result_digest(&result, &req.pool_id) {
             Ok(digest) => digest,
             Err(err) => {
@@ -1066,6 +1141,7 @@ impl<'a> PoolWorkerServer<'a> {
             &req.idempotency_key,
             &result_digest,
             usage,
+            failed_error.as_deref(),
         ) {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -1085,6 +1161,7 @@ impl<'a> PoolWorkerServer<'a> {
             result_digest,
             result,
             usage,
+            failed_error,
             signature,
         };
 
@@ -1690,7 +1767,7 @@ mod tests {
                 &self,
                 _: &RemoteDispatchRequest,
                 _: &AtomicBool,
-            ) -> Result<WorkerOutcome, String> {
+            ) -> Result<WorkerOutcome, WorkerCallError> {
                 panic!("a pending dispatch must reconcile");
             }
 
@@ -1698,7 +1775,7 @@ mod tests {
                 &self,
                 request: &RemoteDispatchRequest,
                 _: &AtomicBool,
-            ) -> Result<Option<WorkerOutcome>, String> {
+            ) -> Result<Option<WorkerOutcome>, WorkerCallError> {
                 let key = fs::read_to_string(&self.0).unwrap();
                 assert_eq!(request.idempotency_key, key);
                 Ok(Some((

@@ -31,8 +31,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use crate::pool_worker::{
-    ConnectorWorkerHandler, FnWorkerHandler, PoolWorkerConfig, PoolWorkerServer, WorkerCallHandler,
-    WorkerOutcome,
+    ConnectorWorkerHandler, FnWorkerHandler, PoolWorkerConfig, PoolWorkerServer, WorkerCallError,
+    WorkerCallHandler, WorkerOutcome,
 };
 
 /// Default and mandatory minimum free disk space required before dispatching work (12 GiB).
@@ -79,6 +79,12 @@ pub enum PoolError {
     InvalidExtensionTarget(String),
     #[error("invalid pool placement reference `{0}`")]
     InvalidPlacementRef(String),
+    #[error("remote worker call failed for pool `{pool}` with observed usage: {detail}")]
+    RemoteUsageFailure {
+        pool: String,
+        detail: String,
+        usage: RemoteAllowance,
+    },
     #[error("unknown worker pool `{0}`")]
     UnknownPool(String),
     #[error("pool `{pool}` refused: launch.lock `{path}` is already held")]
@@ -902,17 +908,31 @@ pub(crate) fn dispatch_result_signing_preimage(
     idempotency_key: &str,
     result_digest: &str,
     usage: Option<RemoteAllowance>,
+    failed_error: Option<&str>,
 ) -> Result<Vec<u8>, PoolError> {
-    let canonical = af_contracts::canonical_json::canonicalize(&json!({
-        "worker_fingerprint": worker_fingerprint,
-        "adapter_digest": adapter_digest,
-        "idempotency_key": idempotency_key,
-        "result_digest": result_digest,
-        "usage": usage,
-    }))
-    .map_err(|error| PoolError::SignatureInvalid {
-        pool: "worker".into(),
-        detail: format!("cannot canonicalize dispatch result payload: {error}"),
+    let payload = if let Some(failed_error) = failed_error {
+        json!({
+            "worker_fingerprint": worker_fingerprint,
+            "adapter_digest": adapter_digest,
+            "idempotency_key": idempotency_key,
+            "result_digest": result_digest,
+            "usage": usage,
+            "failed_error": failed_error,
+        })
+    } else {
+        json!({
+            "worker_fingerprint": worker_fingerprint,
+            "adapter_digest": adapter_digest,
+            "idempotency_key": idempotency_key,
+            "result_digest": result_digest,
+            "usage": usage,
+        })
+    };
+    let canonical = af_contracts::canonical_json::canonicalize(&payload).map_err(|error| {
+        PoolError::SignatureInvalid {
+            pool: "worker".into(),
+            detail: format!("cannot canonicalize dispatch result payload: {error}"),
+        }
     })?;
     let mut preimage =
         Vec::with_capacity(REMOTE_DISPATCH_RESPONSE_SCHEMA.len() + 1 + canonical.len());
@@ -1032,6 +1052,8 @@ pub struct RemoteDispatchResponse {
     pub result: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RemoteAllowance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_error: Option<String>,
     pub signature: String,
 }
 
@@ -1186,6 +1208,7 @@ pub(crate) fn verify_dispatch_response(
         &response.idempotency_key,
         &response.result_digest,
         response.usage,
+        response.failed_error.as_deref(),
     )?;
     let sig = decode_signature(&response.signature, &target.pool_id)?;
     verifying_key
@@ -1314,6 +1337,19 @@ pub fn dispatch_remote_pool_call_with_usage(
         &call.pin.adapter_digest,
         &effect.idempotency_key,
     )?;
+    if let Some(detail) = response.failed_error {
+        let Some(usage) = response.usage else {
+            return Err(PoolError::RemoteDispatch {
+                pool: target.pool_id.clone(),
+                detail: format!("remote worker failed without usage: {detail}"),
+            });
+        };
+        return Err(PoolError::RemoteUsageFailure {
+            pool: target.pool_id.clone(),
+            detail,
+            usage,
+        });
+    }
     Ok((response.result, response.usage))
 }
 
@@ -1377,6 +1413,19 @@ pub fn reconcile_remote_pool_call(
         &call.pin.adapter_digest,
         &effect.idempotency_key,
     )?;
+    if let Some(detail) = response.failed_error {
+        let Some(usage) = response.usage else {
+            return Err(PoolError::RemoteDispatch {
+                pool: target.pool_id.clone(),
+                detail: format!("remote worker reconcile failed without usage: {detail}"),
+            });
+        };
+        return Err(PoolError::RemoteUsageFailure {
+            pool: target.pool_id.clone(),
+            detail,
+            usage,
+        });
+    }
     Ok(Some((response.result, response.usage)))
 }
 

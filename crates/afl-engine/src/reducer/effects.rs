@@ -648,8 +648,8 @@ impl Reducer {
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
-                        if let Error::ObservedProviderUsage { usage, .. } = &source {
-                            store.record_provider_failure(&effect.key, *usage)?;
+                        if let Some(usage) = observed_failure_usage(&source) {
+                            store.record_provider_failure(&effect.key, usage)?;
                         } else {
                             store.note_unknown(&effect.key)?;
                         }
@@ -670,9 +670,9 @@ impl Reducer {
                 {
                     call.timeout = call.timeout.min(Duration::from_millis(timeout));
                 }
-                match adapter.reconcile_with_usage(&call, &effect)? {
-                    (Observation::Completed(value), usage) => (value, usage),
-                    (Observation::Unknown | Observation::ReadFailed, _) => {
+                match adapter.reconcile_with_usage(&call, &effect) {
+                    Ok((Observation::Completed(value), usage)) => (value, usage),
+                    Ok((Observation::Unknown | Observation::ReadFailed, _)) => {
                         store.note_unknown(&effect.key)?;
                         if let Some((_, EffectState::Completed(bytes))) =
                             store.effect(&effect.key)?
@@ -680,6 +680,12 @@ impl Reducer {
                             return result(step, &call, serde_json::from_slice(&bytes)?);
                         }
                         return Err(Error::UnknownOutcome(frame.as_str().into()));
+                    }
+                    Err(source) => {
+                        if let Some(usage) = observed_failure_usage(&source) {
+                            store.record_provider_failure(&effect.key, usage)?;
+                        }
+                        return Err(source);
                     }
                 }
             }
@@ -740,6 +746,16 @@ impl Reducer {
                 Err(err)
             }
         }
+    }
+}
+
+fn observed_failure_usage(error: &Error) -> Option<crate::storage::Allowance> {
+    match error {
+        Error::ObservedProviderUsage { usage, .. } => Some(*usage),
+        Error::Pool(crate::pool::PoolError::RemoteUsageFailure { usage, .. }) => {
+            Some((*usage).into())
+        }
+        _ => None,
     }
 }
 

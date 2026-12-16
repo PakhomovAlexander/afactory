@@ -20,7 +20,7 @@ use af_connector::{
 use af_runner_pi::kimi;
 use afl_engine::{
     approval::{RunContext, VerifiedTrust},
-    pool::{RemoteDispatchRequest, WorkerCallHandler, WorkerOutcome},
+    pool::{RemoteDispatchRequest, WorkerCallError, WorkerCallHandler, WorkerOutcome},
     reducer::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
@@ -392,7 +392,7 @@ impl WorkerCallHandler for ProviderWorkerHandler<'_> {
         &self,
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
-    ) -> std::result::Result<WorkerOutcome, String> {
+    ) -> std::result::Result<WorkerOutcome, WorkerCallError> {
         self.invoke(request, cancellation, InvocationMode::Execute, None)
     }
 
@@ -400,7 +400,7 @@ impl WorkerCallHandler for ProviderWorkerHandler<'_> {
         &self,
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
-    ) -> std::result::Result<Option<WorkerOutcome>, String> {
+    ) -> std::result::Result<Option<WorkerOutcome>, WorkerCallError> {
         self.invoke(request, cancellation, InvocationMode::Reconcile, None)
             .map(Some)
     }
@@ -410,7 +410,7 @@ impl WorkerCallHandler for ProviderWorkerHandler<'_> {
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
         fence: &af_connector::WorkerFence,
-    ) -> std::result::Result<WorkerOutcome, String> {
+    ) -> std::result::Result<WorkerOutcome, WorkerCallError> {
         self.invoke(request, cancellation, InvocationMode::Execute, Some(fence))
     }
 
@@ -419,7 +419,7 @@ impl WorkerCallHandler for ProviderWorkerHandler<'_> {
         request: &RemoteDispatchRequest,
         cancellation: &AtomicBool,
         fence: &af_connector::WorkerFence,
-    ) -> std::result::Result<Option<WorkerOutcome>, String> {
+    ) -> std::result::Result<Option<WorkerOutcome>, WorkerCallError> {
         self.invoke(
             request,
             cancellation,
@@ -437,7 +437,7 @@ impl ProviderWorkerHandler<'_> {
         cancellation: &AtomicBool,
         mode: InvocationMode,
         fence: Option<&af_connector::WorkerFence>,
-    ) -> std::result::Result<WorkerOutcome, String> {
+    ) -> std::result::Result<WorkerOutcome, WorkerCallError> {
         let adapter = &self.adapter;
         if !request.read_only
             || !request.tools.is_empty()
@@ -493,7 +493,12 @@ impl ProviderWorkerHandler<'_> {
                 fence,
             )
             .map(|(value, usage)| (value, usage.map(Into::into)))
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                reducer::Error::ObservedProviderUsage { source, usage } => {
+                    WorkerCallError::observed_usage(source.to_string(), usage.into())
+                }
+                other => WorkerCallError::from(other.to_string()),
+            })
     }
 }
 
