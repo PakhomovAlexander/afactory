@@ -5615,7 +5615,11 @@ workflow gated {{
     let run: Value = serde_json::from_str(preimage).unwrap();
     let root_id = run["run"]["run_id"].as_str().unwrap().to_owned();
 
-    let started = f.json(&Fixture::signed_args(&parent_pin, &challenge, &proof), 0, None);
+    let started = f.json(
+        &Fixture::signed_args(&parent_pin, &challenge, &proof),
+        0,
+        None,
+    );
     assert_eq!(started["status"], "waiting_decision");
     let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
     let child_id: String = db
@@ -5625,8 +5629,13 @@ workflow gated {{
             |row| row.get(0),
         )
         .unwrap();
-    let inspect = f.json(&["decide", &child_id, "--step", "allow", "--inspect"], 0, None);
-    let decision_preimage = fixture_jcs(&inspect["choice_preimages"]["yes"]["canonical_jcs_object"]);
+    let inspect = f.json(
+        &["decide", &child_id, "--step", "allow", "--inspect"],
+        0,
+        None,
+    );
+    let decision_preimage =
+        fixture_jcs(&inspect["choice_preimages"]["yes"]["canonical_jcs_object"]);
     let receipt = json!({
         "schema": "afl/signed-decision@3",
         "canonical_preimage_jcs": decision_preimage,
