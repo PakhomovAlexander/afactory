@@ -5044,12 +5044,12 @@ workflow unavailable {
         let f = Fixture::new();
         let _listener = configure(&f, "codex-personal");
         f.write("inputs.json", "{}");
-        let base_wf = r#"workflow "wall-cutover" {
+        let base_wf = r#"afl 1
+workflow wall_cutover {
   limits { max_wall: 5m, max_active_wall: 4m }
-  outputs { value: int }
-  step first { return 1 }
-  step second { return first + 1 }
-  return { value: second }
+  let first = 1
+  step second = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1m, bind: [first])
+  outputs { value: first }
 }
 "#;
         let source_pin = f.pin(base_wf, true);
@@ -5108,7 +5108,7 @@ workflow unavailable {
         fs::create_dir(f.dir.path().join("next")).unwrap();
         f.write(
             "next/pipeline.afl",
-            &base_wf.replace("return first + 1", "return first + 2"),
+            &base_wf.replace("outputs { value: first }", "outputs { value: first + 1 }"),
         );
         f.json(&["pkg", "lock", "next/pipeline.afl"], 0, None);
         let next_pin = f.json(
