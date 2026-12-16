@@ -250,7 +250,8 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
         pin_digest TEXT NOT NULL CHECK (length(pin_digest) > 0),
-        header BLOB NOT NULL
+        header BLOB NOT NULL,
+        admitted_at_ms INTEGER CHECK (admitted_at_ms >= 0)
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE run_clocks (
         run_id TEXT PRIMARY KEY REFERENCES runs,
@@ -409,6 +410,7 @@ pub(super) fn open_admitted(location: &Location) -> Result<Store> {
         location: location.clone(),
         identity,
         lease,
+        observer: None,
     })
 }
 
@@ -687,7 +689,7 @@ fn validate_snapshot(probe: &mut Connection, integrity_check: bool) -> Result<La
 fn validate_layout(conn: &Connection) -> Result<Layout> {
     let app_id: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    // Earlier store versions (including 20, 21, 22, and 23) are refused fail-closed per ADR-0145.
+    // Earlier store versions are refused fail-closed per ADR-0145.
     if app_id != APPLICATION_ID || version != VERSION {
         return Err(Error::Unrecognized);
     }
@@ -1315,7 +1317,7 @@ mod compatibility {
         let path = fixture.path().join("store.sqlite");
         drop(Store::create(&path).unwrap());
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 30).unwrap();
+        connection.pragma_update(None, "user_version", 31).unwrap();
         drop(connection);
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));

@@ -14,10 +14,12 @@ mod github;
 mod guide;
 mod lifecycle;
 pub(crate) use lifecycle::inference_harness;
+mod otlp;
 mod run_report;
 mod scaffold;
 mod simulation;
 mod trust;
+mod watch;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -72,6 +74,8 @@ pub(crate) enum Command {
     Status(lifecycle::RunId),
     /// Report afl/status@1 at the current completion or external wait boundary
     Wait(lifecycle::RunId),
+    /// Watch an AFL run live (read-only) from the local store
+    Watch(watch::WatchArgs),
     /// Inspect afl/decision@3 or submit its detached signed receipt on stdin
     Decide(lifecycle::Decide),
     /// Revalidate the pin and replay the run
@@ -187,6 +191,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Start(args) => lifecycle::start(args),
         Command::Status(args) => lifecycle::observe(args, "status"),
         Command::Wait(args) => lifecycle::observe(args, "wait"),
+        Command::Watch(args) => watch::run(args),
         Command::Decide(args) => lifecycle::decide(args),
         Command::Resume(args) => lifecycle::resume(args),
         Command::Init(args) => init(args),

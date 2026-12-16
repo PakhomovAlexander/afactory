@@ -973,6 +973,26 @@ pub fn inspect_decision(
 
 pub const DECLINED: &str = "approval declined";
 
+/// Check a denial's persisted binding to the prepared choice and admitted run.
+/// Signature admission happens before the denial is committed.
+pub fn inspect_denial(store: &Store, key: &DecisionKey, pin_digest: &str) -> Result<()> {
+    let (prepared, status) = inspect(store, key)?;
+    let receipt = inspect_receipt(store, key)?.ok_or(Error::Binding)?;
+    let preimage: Preimage = serde_json::from_str(&receipt.canonical_preimage_jcs)?;
+    if status != DecisionStatus::Denied
+        || prepared.preimage.pin_digest != pin_digest
+        || prepared
+            .preimage
+            .authorized_choices
+            .contains(&preimage.choice)
+        || receipt.signatures.is_empty()
+        || receipt.canonical_preimage_jcs.as_bytes() != prepared.signing_bytes(&preimage.choice)?
+    {
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+
 /// Read the first signature evidence associated with a completed decision.
 pub fn inspect_receipt(store: &Store, key: &DecisionKey) -> Result<Option<SignedDecision>> {
     store

@@ -995,7 +995,7 @@ impl Store {
             }
         }
         if tx.execute(
-            "INSERT INTO runs VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
+            "INSERT INTO runs (run_id, pin_digest, header) VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
             params![
                 current.target_run_id,
                 params.target_header.pin_digest,
