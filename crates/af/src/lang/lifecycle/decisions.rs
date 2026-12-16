@@ -3,7 +3,7 @@ use std::io::Write;
 use afl_engine::{
     approval::{self, Admission, Outcome, RunContext, SignedDecision},
     reducer::execution::DecisionResponse,
-    storage::{DecisionKey, DecisionStatus, Reservation, Store},
+    storage::{DecisionDisposition, DecisionKey, DecisionStatus, Reservation, RunSnapshot, Store},
 };
 
 use super::{
@@ -26,18 +26,46 @@ pub(super) fn status<'a>(
             status.pending_decisions.push(document);
             Ok(status)
         }
-        DecisionStatus::Consumed { .. } | DecisionStatus::Revoked => {
-            let mut status = Status::new(context, "running");
-            status.active_frames.push(key.frame.as_str().into());
-            Ok(status)
-        }
-        DecisionStatus::Denied => {
-            // A structural denial is durable before the reducer writes the terminal checkpoint.
+        DecisionStatus::Denied
+            if document["consumer_op_id"] == approval::STRUCTURAL_DECISION_OP =>
+        {
             let mut status = Status::new(context, "cancelled");
             status.reason = Some(approval::DECLINED.into());
             Ok(status)
         }
+        DecisionStatus::Consumed { .. } | DecisionStatus::Revoked | DecisionStatus::Denied => {
+            let mut status = Status::new(context, "running");
+            status.active_frames.push(key.frame.as_str().into());
+            Ok(status)
+        }
     }
+}
+
+pub(super) fn observe<'a>(
+    store: &Store,
+    snapshot: &RunSnapshot,
+    context: &'a RunContext,
+) -> Result<Status<'a>> {
+    let mut active = snapshot.decisions.iter().filter(|decision| {
+        decision.status != DecisionDisposition::Revoked
+            && !snapshot
+                .checkpoints
+                .iter()
+                .any(|cp| cp.frame == decision.frame)
+    });
+    let Some(decision) = active.next() else {
+        return Ok(Status::new(context, "running"));
+    };
+    if active.next().is_some() {
+        return Err(refused("multiple active decisions"));
+    }
+    let key = DecisionKey {
+        run_id: context.run_id.clone(),
+        frame: decision.frame.clone(),
+        step_id: decision.step_id.clone(),
+        nonce: decision.nonce.clone(),
+    };
+    status(store, &key, context, &host::Host::load()?)
 }
 
 pub(super) fn run(args: &Decide) -> Result<()> {
@@ -128,6 +156,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             .record_run_utc_upper(&context.run_id, now()?)
             .map_err(refused)?,
     };
+    let export = super::super::otlp::Export::observe(&mut store);
     let response = if execution::BoundExecution::open(&state, &context)?.is_some() {
         let (prepared, _) = approval::inspect(&store, &key).map_err(refused)?;
         prepared
@@ -165,5 +194,5 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         slot.as_ref(),
         response,
     )?
-    .execution_result(args.run.json)
+    .execution_result(args.run.json, &state, &store, export)
 }

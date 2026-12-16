@@ -277,7 +277,44 @@ Each stage below advances via **self-hosted `af-dev-issue.afl` PRs**, keeping al
       requester binding and applies the same cleanup from the leaves up under the execution lease.
       Settlement records the current trusted time and works after the pinned trust expires.
   - Durable 4-state live migration cutover (`CutoverPending -> Reconciling -> Committed | AbortedUnfenced`) + committed-prefix IR/arg equivalence checker (`verify_migration()`, `af lang restart --pin --from`), paid-key COW index, sync OTLP Span Links, TUI live view.
+  - `af lang status` and `af lang watch` report a durable structural denial as cancelled
+    before and after the decision frame is checkpointed. An effect-bound denial keeps the run
+    active while the workflow follows the selected branch. Both commands give a committed
+    terminal result precedence. Watch and OTLP
+    use the same read-only subrun projection, requiring the completed host spawn effect,
+    deterministic child ID and matching child header. Missing spawn evidence leaves the child absent.
   - Pre-LSP 2-week paired coding-agent `edit_file` + `afl/diagnostics@1` bake-off + full Appendix A CI parser-closure doctest suite.
 - **What It Adds:** Multi-node horizontal scaling, bounded recursive workflow composition, and safe hot-upgrading of live multi-week runs.
 - **Why Unnecessary for RC1:** Single-host runs finish in hours; re-running from latest PR head avoids live IR migration complexity in RC1.
 - **Verifiable Acceptance Criteria:** Dedicated Etcd integration + fault-injection suite testing saturated depth tiers, stale owners, orphaned children, and crashes at every transition of 4-state live cutover (including unsettled external `E_idem`); 500-seed cluster chaos (`af lang test scenarios/*.afl.sim.json --faults --seed 1..500` + dedicated `spawn_subrun`/cutover suites) passes 100%; zero regressions in `afl-*` zero-telemetry or sync core checks.
+
+#### Stage 7D OTLP interoperability check
+
+The offline gate always runs the lifecycle and Store assertions. For the required Stage 7D
+qualification, set `AF_TEST_AFL_OTLP_PYTHON` to a provisioned interpreter with
+`opentelemetry-proto` and `protobuf` 6.31 or newer installed. Run this from the repository root
+and retain the output with the candidate's verification evidence. When set, `AF_WORKSPACE_ROOT`
+must point to the checkout whose decoder fixture the test should use.
+
+```sh
+(
+  set -eu
+  export AF_TEST_AFL_OTLP_PYTHON="${AF_TEST_AFL_OTLP_PYTHON:?set the offline Python interpreter}"
+  qualification_log=$(mktemp)
+  trap 'rm -f "$qualification_log"' EXIT
+  test_name=lang::lifecycle::tests::lifecycle_exports_run_span_only_after_terminal_commit_in_another_invocation
+  cargo nextest run --workspace --locked --profile ci --no-tests fail \
+    --success-output final --no-output-indent \
+    -E "binary_id(=af::bin/af) & test(=$test_name)" \
+    >"$qualification_log" 2>&1 || { cat "$qualification_log"; exit 1; }
+  cat "$qualification_log"
+  grep -Fx 'OTLP qualification passed: decoded both CLI exports and rejected invalid timestamps' \
+    "$qualification_log"
+)
+```
+
+Qualification requires the proof line printed after the OpenTelemetry Protobuf decoder processes
+the paused and terminal CLI exports, the lifecycle assertions verify resources, span timestamps,
+identities and the bound child link, and the decoder rejects timestamps outside the Protobuf
+uint64 range. A missing interpreter or package, a decoder failure, or a missing proof line fails
+qualification. An offline gate pass alone records only the offline assertions.
