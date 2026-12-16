@@ -759,10 +759,35 @@ impl ProviderAdapter<'_> {
     fn turn(
         &self,
         call: &Call<'_>,
+        arguments: Value,
+        deadline: Instant,
+        max_output_tokens: u32,
+        result_schema: Option<&Value>,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        let https = self.https()?;
+        call.with_local_worker_fence(|fence| {
+            self.turn_with_transport(
+                call,
+                arguments,
+                deadline,
+                max_output_tokens,
+                result_schema,
+                https,
+                fence,
+            )
+        })?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn turn_with_transport(
+        &self,
+        call: &Call<'_>,
         mut arguments: Value,
         deadline: Instant,
         max_output_tokens: u32,
         result_schema: Option<&Value>,
+        mut https: HttpsInference,
+        fence: Option<&af_connector::WorkerFence>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         self.materialize_memory_context(call, &mut arguments)?;
         let schema = result_schema.unwrap_or(&self.config.harness.result_schema);
@@ -799,46 +824,43 @@ impl ProviderAdapter<'_> {
             timeout: deadline.saturating_duration_since(Instant::now()),
             cancellation: call.cancellation,
         };
-        let mut https = self.https()?;
-        call.with_local_worker_fence(|fence| {
-            if let Some((route, input_limit)) = self.config.model_route().zip(input_limit) {
-                let mut transport = ModelTransport {
-                    adapter: self,
-                    https,
-                    pricing: &route.pricing,
-                    schema,
-                    input_limit,
-                    usage: None,
-                };
-                let result = scoped_connector
-                    .as_ref()
-                    .unwrap_or(&self.connector)
-                    .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence);
-                return with_observed_usage(result.map_err(Into::into), transport.usage);
-            }
-            #[cfg(test)]
-            if let Some(socket) = &self.config.fixture_socket {
-                let value = self.connector.invoke_inference_fenced(
-                    invocation,
-                    vec![],
-                    permit,
-                    &mut FixtureTransport {
-                        path: socket,
-                        https: &https,
-                    },
-                    fence,
-                )?;
-                return Ok((value, None));
-            }
+        if let Some((route, input_limit)) = self.config.model_route().zip(input_limit) {
+            let mut transport = ModelTransport {
+                adapter: self,
+                https,
+                pricing: &route.pricing,
+                schema,
+                input_limit,
+                usage: None,
+            };
+            let result = scoped_connector
+                .as_ref()
+                .unwrap_or(&self.connector)
+                .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence);
+            return with_observed_usage(result.map_err(Into::into), transport.usage);
+        }
+        #[cfg(test)]
+        if let Some(socket) = &self.config.fixture_socket {
             let value = self.connector.invoke_inference_fenced(
                 invocation,
                 vec![],
                 permit,
-                &mut https,
+                &mut FixtureTransport {
+                    path: socket,
+                    https: &https,
+                },
                 fence,
             )?;
-            Ok((value, None))
-        })?
+            return Ok((value, None));
+        }
+        let value = self.connector.invoke_inference_fenced(
+            invocation,
+            vec![],
+            permit,
+            &mut https,
+            fence,
+        )?;
+        Ok((value, None))
     }
 }
 
