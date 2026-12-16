@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod cluster_slot;
+pub(crate) use cluster_slot::journal_worker_main;
 mod decisions;
 mod execution;
 mod host;
@@ -697,6 +699,7 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
                 now()?,
             )
             .map_err(refused)?;
+        cluster_slot::bind(state, &context, host)?;
         state.put("inputs", &inputs.id, inputs.bytes.as_bytes())?;
         approval::admit_requester(
             &mut store,
@@ -710,6 +713,7 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         .map_err(refused)?;
     } else {
         execution::BoundExecution::bind(state, &mut context, &pin, host)?;
+        cluster_slot::bind(state, &context, host)?;
         state.put("inputs", &inputs.id, inputs.bytes.as_bytes())?;
         approval::admit_local_actor(
             &mut store,
@@ -720,7 +724,39 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         )
         .map_err(refused)?;
     }
-    advance(state, &mut store, &context, &pin, &inputs, host, None)?.execution_result(args.json)
+    let slot = cluster_slot::Slot::open(state, &mut store, &context, host)
+        .map_err(|error| refused(format!("AFL run {}: {}", context.run_id, error.message)))?;
+    #[cfg(test)]
+    if slot.is_some() {
+        cluster_slot::pause_fixture("slot-open");
+        if matches!(
+            std::env::var("AF_TEST_AFL_PAUSE_CLUSTER").as_deref(),
+            Ok("journal-authorized" | "journal-published" | "journal-project-writer")
+        ) {
+            store
+                .record_checkpoint(
+                    &context.run_id,
+                    &FrameKey::new("fk1:cluster-publication-fixture").unwrap(),
+                    b"fixture transaction",
+                )
+                .map_err(refused)?;
+        }
+    }
+    #[cfg(test)]
+    if slot.is_some() && std::env::var_os("AF_TEST_AFL_CRASH_WITH_SLOT").is_some() {
+        std::process::exit(86);
+    }
+    advance(
+        state,
+        &mut store,
+        &context,
+        &pin,
+        &inputs,
+        host,
+        slot.as_ref(),
+        None,
+    )?
+    .execution_result(args.json)
 }
 
 pub(super) fn start(args: &Start) -> i32 {
@@ -855,6 +891,7 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
         .transpose()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn advance<'a>(
     state: &State,
     store: &mut Store,
@@ -862,10 +899,17 @@ fn advance<'a>(
     pin: &LoadedPin,
     inputs: &Inputs,
     host: &host::Host,
+    slot: Option<&cluster_slot::Slot>,
     response: Option<(&DecisionKey, DecisionResponse)>,
 ) -> Result<Status<'a>> {
     let run = &context.run_id;
+    if let Some(slot) = slot {
+        slot.check().map_err(refused)?;
+    }
     if let Some(status) = terminal(store, context)? {
+        if let Some(slot) = slot {
+            slot.complete()?;
+        }
         return Ok(status);
     }
     let admission = approval::Admission {
@@ -874,7 +918,8 @@ fn advance<'a>(
         now_ms: now()?,
     };
     let result = if let Some(execution) = execution::BoundExecution::open(state, context)? {
-        let runtime = execution.runtime(state, host, pin, context, response)?;
+        let mut runtime = execution.runtime(state, host, pin, context, response)?;
+        runtime.cluster_slot = slot;
         crate::interrupt::forwarding(&runtime.cancellation, || {
             pin.program.execute_admitted(
                 store,
@@ -952,6 +997,9 @@ fn advance<'a>(
             &serde_json::to_vec(&document).map_err(invalid)?,
         )
         .map_err(refused)?;
+    if let Some(slot) = slot {
+        slot.complete()?;
+    }
     Ok(Status::terminal(context, outcome))
 }
 
@@ -965,10 +1013,13 @@ fn load_run_pin(
 ) -> Result<(RunContext, LoadedPin)> {
     let root = approval::admitted_root_id(store, id).map_err(refused)?;
     let header = approval::recorded_run(store, id).map_err(refused)?;
+    let retain_cluster_time = !record_time && cluster_slot::bound(state, &root)?;
     let admission_time = |store: &mut Store| {
         let observed = now()?;
         if record_time {
             store.record_run_utc_upper(&root, observed).map_err(refused)
+        } else if retain_cluster_time {
+            store.run_utc_upper(&root, observed).map_err(refused)
         } else {
             Ok(observed)
         }
@@ -1045,23 +1096,49 @@ pub(super) fn resume(args: &Resume) -> i32 {
         let host = host::Host::load()?;
         let root = approval::admitted_root_id(&store, &args.run.run_id).map_err(refused)?;
         reconcile_revoked(&state, &mut store, &root, &host)?;
-        let (context, pin) = load_run_pin(
+        let clustered = cluster_slot::bound(&state, &root)?;
+        let (context, mut pin) = load_run_pin(
             &state,
             &mut store,
             &args.run.run_id,
             &host,
             args.allow_unsafe_local_trust,
-            true,
+            !clustered,
         )?;
         if root == context.run_id {
+            let slot = cluster_slot::Slot::open(&state, &mut store, &context, &host)?;
+            if slot.is_some() {
+                (_, pin) = load_run_pin(
+                    &state,
+                    &mut store,
+                    &context.run_id,
+                    &host,
+                    args.allow_unsafe_local_trust,
+                    true,
+                )?;
+            }
             let at = store.record_run_utc_upper(&root, now()?).map_err(refused)?;
             approval::check_run(&context, &pin.trust, &host.revoked_principals, at)
                 .map_err(refused)?;
             let inputs = run_inputs(&state, &context)?;
-            return advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
-                .execution_result(args.run.json);
+            return advance(
+                &state,
+                &mut store,
+                &context,
+                &pin,
+                &inputs,
+                &host,
+                slot.as_ref(),
+                None,
+            )?
+            .execution_result(args.run.json);
         }
-        let (parent, parent_pin) = load_run_pin(&state, &mut store, &root, &host, false, true)?;
+        let (parent, mut parent_pin) =
+            load_run_pin(&state, &mut store, &root, &host, false, !clustered)?;
+        let slot = cluster_slot::Slot::open(&state, &mut store, &parent, &host)?;
+        if slot.is_some() {
+            (_, parent_pin) = load_run_pin(&state, &mut store, &root, &host, false, true)?;
+        }
         let at = store.record_run_utc_upper(&root, now()?).map_err(refused)?;
         approval::check_run(&parent, &parent_pin.trust, &host.revoked_principals, at)
             .map_err(refused)?;
@@ -1074,6 +1151,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
                 &parent_pin,
                 &inputs,
                 &host,
+                slot.as_ref(),
                 None,
             )?;
         }
