@@ -78,6 +78,16 @@ fn a_finding_keeps_the_review_task_at_changes_requested() {
 }
 
 #[test]
+fn a_minor_only_finding_passes_under_the_default_major_gate() {
+    run_case("minor_only");
+}
+
+#[test]
+fn a_major_finding_piggybacks_minor_findings_into_repair_claims() {
+    run_case("major_with_minor");
+}
+
+#[test]
 fn a_demand_keeps_the_review_task_at_changes_requested() {
     run_case("demand");
 }
@@ -430,7 +440,17 @@ fn run_case(case: &str) {
                 outcome: ReceiptOutcomeV1::Passed,
             });
             pipeline.nodes.push(reviewer);
-            let stage = json!({"reports":if case == "finding" && name=="correctness" {json!([{"severity":"major","file":"lib.rs","line":1,"title":"Missing behavior","body":"The implementation omits the required behavior\npassword=hunter2-planted-7781\n","fix":"Implement the requested behavior","confidence":0.9}])} else {json!([])},
+            let stage = json!({"reports": if case == "finding" && name == "correctness" {
+                json!([{"severity":"major","file":"lib.rs","line":1,"title":"Missing behavior","body":"The implementation omits the required behavior\npassword=hunter2-planted-7781\n","fix":"Implement the requested behavior","confidence":0.9}])
+            } else if case == "minor_only" && name == "correctness" {
+                json!([{"severity":"minor","file":"lib.rs","line":1,"title":"Minor style nit","body":"Optional naming polish","fix":"Rename local variable","confidence":0.9}])
+            } else if case == "major_with_minor" && name == "correctness" {
+                json!([{"severity":"major","file":"lib.rs","line":1,"title":"Missing behavior","body":"The implementation omits the required behavior","fix":"Implement the requested behavior","confidence":0.9}])
+            } else if case == "major_with_minor" && name == "bugs" {
+                json!([{"severity":"minor","file":"lib.rs","line":1,"title":"Piggybacked minor nit","body":"Optional cleanup alongside the major fix","fix":"Clean up unused helper","confidence":0.9}])
+            } else {
+                json!([])
+            },
                 "benchmark_demands":if case=="demand" && name=="correctness" {json!([{"claim":"Runtime is bounded","why":"Large inputs matter","suggested_method":"Measure the scaling"}])} else {json!([])},"dispositions":[]});
             let reply = json!({"schema":"af.worker-reply/1","outputs":{"result":[stage]}});
             let script = if case == "missing_reviewer" && name == "bugs" {
@@ -1143,8 +1163,8 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'result':[stage]}}}}
         assert_eq!(
             review.conclusion,
             match case {
-                "clean" => ReviewConclusionV1::Pass,
-                "finding" | "demand" => ReviewConclusionV1::ChangesRequested,
+                "clean" | "minor_only" => ReviewConclusionV1::Pass,
+                "finding" | "demand" | "major_with_minor" => ReviewConclusionV1::ChangesRequested,
                 _ => ReviewConclusionV1::Incomplete,
             }
         );
@@ -1165,6 +1185,49 @@ print(json.dumps({{'schema':'af.worker-reply/1','outputs':{{'result':[stage]}}}}
             assert_eq!(set.findings[0].status, "open");
             assert_eq!(result.domain_conclusion, "changes_requested");
             assert_eq!(review.conclusion.exit_code(), 3);
+        }
+        if case == "minor_only" {
+            let set: af_contracts::FindingSetV1 = serde_json::from_value(
+                cas.get_json(review.finding_set_id.as_ref().unwrap())
+                    .unwrap()["payload"]
+                    .clone(),
+            )
+            .unwrap();
+            assert_eq!(set.findings.len(), 1);
+            assert_eq!(set.findings[0].severity, Severity::Minor);
+            assert_eq!(set.findings[0].status, "open");
+            assert_eq!(result.domain_conclusion, "pass");
+            assert_eq!(review.conclusion.exit_code(), 0);
+        }
+        if case == "major_with_minor" {
+            let set: af_contracts::FindingSetV1 = serde_json::from_value(
+                cas.get_json(review.finding_set_id.as_ref().unwrap())
+                    .unwrap()["payload"]
+                    .clone(),
+            )
+            .unwrap();
+            assert_eq!(set.findings.len(), 2);
+            assert_eq!(result.domain_conclusion, "changes_requested");
+            assert_eq!(review.conclusion.exit_code(), 3);
+            let (_, (_, reduce_output)) = state
+                .execution
+                .as_ref()
+                .unwrap()
+                .outputs
+                .iter()
+                .find(|(n, _)| n.ends_with(".reduce") || *n == "reduce")
+                .unwrap();
+            let claims: af_contracts::task::repair::TaskReviewClaimsV1 = serde_json::from_value(
+                cas.get_json(&reduce_output.outputs["findings"].artifact_ids[0])
+                    .unwrap()["payload"]
+                    .clone(),
+            )
+            .unwrap();
+            let titles: BTreeSet<&str> = claims.claims.values().map(|c| c.title.as_str()).collect();
+            assert_eq!(
+                titles,
+                BTreeSet::from(["Missing behavior", "Piggybacked minor nit"])
+            );
         }
         let first_attempts = state.execution.as_ref().unwrap().budget.begun_attempts();
         if complete {
