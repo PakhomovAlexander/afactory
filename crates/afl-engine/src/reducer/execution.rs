@@ -1092,7 +1092,7 @@ fn calibrated_clock_keeps_observed_time_distinct_from_expiry_bound() {
 
 fn resolve_max_cost_usd(limits: &Value, state: &super::State) -> Result<Option<u64>> {
     if let Some(expr) = limits.get("max_cost_usd_expr").filter(|v| !v.is_null()) {
-        let value = super::Reducer.eval(expr, state)?;
+        let value = super::Reducer::default().eval(expr, state)?;
         let Some(usd) = value
             .as_i64()
             .and_then(|n| (n > 0).then(|| u64::try_from(n).ok()).flatten())

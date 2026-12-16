@@ -481,7 +481,7 @@ pub(crate) fn read_call_checkpoint(bytes: &[u8]) -> Result<Value> {
 fn effect_checkpoint(step: Step<'_>, value: Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&Checkpoint {
         schema: CHECKPOINT_SCHEMA.into(),
-        control: result(step, value)?,
+        control: bind_result(step, value)?,
         deferred_writes: None,
         drain_hooks: Vec::new(),
         obligations: Vec::new(),
