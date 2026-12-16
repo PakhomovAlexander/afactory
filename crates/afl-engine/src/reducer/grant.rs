@@ -624,7 +624,7 @@ impl Reducer {
             ) {
                 store.complete_operation(effect, bytes.to_vec(), None)?;
             }
-            return super::effects::result(step, value);
+            return super::effects::bind_result(step, value);
         }
 
         if record.phase == SuspendWaitPhase::TimedOut {
@@ -811,7 +811,7 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let bytes = canonical(&value)?;
-        let transition = super::effects::result(step, value)?;
+        let transition = super::effects::bind_result(step, value)?;
         let store = &mut journal
             .as_mut()
             .ok_or(Error::Invalid("suspend_wait journal"))?

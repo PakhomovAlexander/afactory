@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 32;
+const VERSION: i32 = 34;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -82,6 +82,7 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         watch_tokens INTEGER CHECK (
             (watch_tokens IS NULL) = (watch_cost_microusd IS NULL) AND (watch_tokens IS NULL OR watch_tokens >= 0)
         ),
+        remote_target BLOB CHECK (remote_target IS NULL OR length(remote_target) > 0),
         PRIMARY KEY (authority_id, effect_id),
         FOREIGN KEY (authority_id, effect_id) REFERENCES effects
     ) STRICT, WITHOUT ROWID";
@@ -204,7 +205,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@32')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@34')
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -1266,15 +1267,19 @@ mod compatibility {
 
     #[test]
     fn refuses_previous_store_version_without_reopening_it_for_writes() {
-        let fixture = tempfile::tempdir().unwrap();
-        let path = fixture.path().join("store.sqlite");
-        drop(Store::create(&path).unwrap());
-        let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 31).unwrap();
-        drop(connection);
-        let before = std::fs::read(&path).unwrap();
-        assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        for previous in [27, 28, 29, 30, 31, 32, 33] {
+            let fixture = tempfile::tempdir().unwrap();
+            let path = fixture.path().join("store.sqlite");
+            drop(Store::create(&path).unwrap());
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .pragma_update(None, "user_version", previous)
+                .unwrap();
+            drop(connection);
+            let before = std::fs::read(&path).unwrap();
+            assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub enum Error {
     #[error(transparent)]
     Store(#[from] storage::Error),
     #[error(transparent)]
+    Pool(#[from] crate::pool::PoolError),
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
 
@@ -354,6 +356,7 @@ impl Program {
                     | crate::subrun::Error::Json(_)
                     | crate::subrun::Error::UnresolvedLaunch { .. },
                 )
+                | Error::Pool(_)
                 | Error::PinMismatch
                 | Error::ObligationUnsettled(_)),
             ) => return Err(error),

@@ -197,12 +197,51 @@ fn approval_exclusions_must_be_verified_and_cover_the_target() {
 }
 
 #[test]
+fn autoresearch_blueprint_compiles_with_memory_and_bench_pool() {
+    let design = include_str!("../../../docs/design/afl-v1/scenarios/autoresearch.afl");
+    let fixture = include_str!("../../afl-lang/tests/fixtures/autoresearch.afl");
+    assert_eq!(
+        fixture, design,
+        "autoresearch fixture must stay byte-identical to docs/design/afl-v1/scenarios/autoresearch.afl"
+    );
+    let compilation = compile("docs/design/afl-v1/scenarios/autoresearch.afl", design)
+        .expect("autoresearch blueprint should compile");
+    assert_eq!(compilation.ir.workflow_id, "autoresearch_loop");
+    let memory_ops = compilation
+        .ir
+        .opcodes
+        .iter()
+        .filter(|op| op.op == "memory")
+        .count();
+    assert_eq!(memory_ops, 2);
+    let placed_ops = compilation
+        .ir
+        .opcodes
+        .iter()
+        .filter(|op| op.operands["placement"] == "env.bench_pool")
+        .count();
+    assert_eq!(placed_ops, 3);
+}
+
+#[test]
+fn issue_free_open_pr_requires_exclusions_for_the_exact_candidate() {
+    let source = include_str!("../../afl-lang/tests/fixtures/autoresearch.afl");
+    reject(
+        &source.replace("candidate.contributors, run.started_by", "run.started_by"),
+        "E0503",
+    );
+    let (prefix, suffix) = source.split_once("step candidate =").unwrap();
+    let wrong_subject = suffix.replacen(
+        "head_sha: search.best_patch_sha",
+        "head_sha: baseline.resolved_commit",
+        1,
+    );
+    reject(&format!("{prefix}step candidate ={wrong_subject}"), "E0503");
+}
+
+#[test]
 fn deferrals_and_unknown_operations_fail_closed() {
     for (source, code) in [
-        (
-            include_str!("../../afl-lang/tests/fixtures/autoresearch.afl"),
-            "E0901",
-        ),
         (
             include_str!("../../afl-lang/tests/fixtures/parquet-etl.afl"),
             "E0901",

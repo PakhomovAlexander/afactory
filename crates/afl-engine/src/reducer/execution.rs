@@ -258,6 +258,25 @@ pub struct Call<'a> {
     pub read_only: bool,
     pub result_type: &'a Value,
     pub cancellation: &'a AtomicBool,
+    /// Optional compiled pool placement reference (e.g. `env.bench_pool`).
+    pub placement: Option<&'a str>,
+    /// Admitted worker pool target populated after `admit_pool_placement` succeeds.
+    pub pool_target: Option<crate::pool::PoolTarget>,
+    /// The live worker-volume lock for a newly launched local placement.
+    pub local_launch_lock: Option<&'a crate::pool::LaunchLock>,
+}
+
+impl Call<'_> {
+    pub fn with_local_worker_fence<T>(
+        &self,
+        invoke: impl FnOnce(Option<&af_connector::WorkerFence>) -> T,
+    ) -> Result<T> {
+        if let Some(lock) = self.local_launch_lock {
+            Ok(lock.run_worker_call(|fence| invoke(Some(fence)))?)
+        } else {
+            Ok(invoke(None))
+        }
+    }
 }
 
 /// Authoritative reconciliation of the exact tuple in the Store. A negative or
@@ -383,6 +402,20 @@ pub trait Host {
 
     /// Reapply live target, capability and provider checks at admission and launch.
     fn authorize(&self, run: &RunContext, call: &Call<'_>) -> Result<()>;
+
+    /// Admit a pinned pool placement against `afl-env/1` before launching the call/agent.
+    /// The returned `PoolLease` (including `launch.lock`) is held for the dispatch lifecycle.
+    fn admit_placement(
+        &self,
+        _run: &RunContext,
+        call: &Call<'_>,
+        placement: &str,
+    ) -> Result<crate::pool::PoolLease> {
+        Err(Error::AdapterUnavailable(format!(
+            "{} (pool placement `{placement}` requires an afl-env/1 pool admission host)",
+            call.operation
+        )))
+    }
 
     /// Retrieve a signed response to this exact preimage. A host can keep the
     /// response in durable inbox storage until the reducer commits consumption.
@@ -529,10 +562,27 @@ pub trait Adapter {
     ) -> Result<SuspendResumeOutcome> {
         Ok(SuspendResumeOutcome::Pending)
     }
+
+    fn reconcile_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> Result<(Observation, Option<Allowance>)> {
+        self.reconcile(call, effect).map(|obs| (obs, None))
+    }
 }
 
 impl Adapter for Connector {
-    fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
+        self.dispatch_with_usage(call, effect)
+            .map(|(value, _)| value)
+    }
+
+    fn dispatch_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> Result<(Value, Option<Allowance>)> {
         if !matches!(
             call.pin.kind,
             DispatchKind::Local | DispatchKind::ReadOnlyObservation
@@ -540,7 +590,14 @@ impl Adapter for Connector {
         {
             return Err(Error::Invalid("local connector dispatch class"));
         }
-        Ok(self.invoke(Invocation {
+        if let Some(target) = call.pool_target.as_ref()
+            && target.dispatch_mode == crate::pool::PoolDispatchMode::Remote
+        {
+            let (value, usage) =
+                crate::pool::dispatch_remote_pool_call_with_usage(target, call, effect, None)?;
+            return Ok((value, usage.map(Into::into)));
+        }
+        let invocation = Invocation {
             operation: call.operation,
             arguments: call.arguments.clone(),
             mounts: Vec::new(),
@@ -548,7 +605,36 @@ impl Adapter for Connector {
             permit: None,
             timeout: call.timeout,
             cancellation: call.cancellation,
-        })?)
+        };
+        let value = call.with_local_worker_fence(|fence| {
+            if fence.is_some() {
+                self.invoke_pooled(invocation, None, fence)
+                    .map(|(value, _)| value)
+            } else {
+                self.invoke(invocation)
+            }
+        })??;
+        Ok((value, None))
+    }
+
+    fn reconcile(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Observation> {
+        self.reconcile_with_usage(call, effect).map(|(obs, _)| obs)
+    }
+
+    fn reconcile_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> Result<(Observation, Option<Allowance>)> {
+        if let Some(target) = call.pool_target.as_ref()
+            && target.dispatch_mode == crate::pool::PoolDispatchMode::Remote
+        {
+            return match crate::pool::reconcile_remote_pool_call(target, call, effect)? {
+                Some((value, usage)) => Ok((Observation::Completed(value), usage.map(Into::into))),
+                None => Ok((Observation::Unknown, None)),
+            };
+        }
+        Ok((Observation::Unknown, None))
     }
 }
 
@@ -744,7 +830,7 @@ impl Program {
             .as_u64()
             .ok_or(Error::Invalid("compiled execution deadline"))?;
         let mut run_ceiling = pin.run_ceiling;
-        if let Some(usd) = limits["max_cost_usd"].as_u64() {
+        if let Some(usd) = resolve_max_cost_usd(limits, &state)? {
             run_ceiling.cost_microusd =
                 run_ceiling.cost_microusd.min(usd.saturating_mul(1_000_000));
         }
@@ -941,6 +1027,29 @@ fn calibrated_clock_keeps_observed_time_distinct_from_expiry_bound() {
         utc_upper_bound(&pin, &sample),
         Err(Error::Deadline)
     ));
+}
+
+fn resolve_max_cost_usd(limits: &Value, state: &super::State) -> Result<Option<u64>> {
+    if let Some(expr) = limits.get("max_cost_usd_expr").filter(|v| !v.is_null()) {
+        let value = super::Reducer.eval(expr, state)?;
+        let Some(usd) = value
+            .as_i64()
+            .and_then(|n| (n > 0).then(|| u64::try_from(n).ok()).flatten())
+        else {
+            return Err(Error::Invalid(
+                "evaluated max_cost_usd_expr must be a positive integer",
+            ));
+        };
+        if let Some(static_max) = limits["max_cost_usd"].as_u64()
+            && usd > static_max
+        {
+            return Err(Error::Invalid(
+                "evaluated max_cost_usd_expr exceeds compiled static ceiling",
+            ));
+        }
+        return Ok(Some(usd));
+    }
+    Ok(limits["max_cost_usd"].as_u64())
 }
 
 impl Execution<'_> {

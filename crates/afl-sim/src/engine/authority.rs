@@ -50,11 +50,10 @@ impl Execution<'_> {
             };
             if let Some(&pause) = pause {
                 let operands = &pause.operands;
-                let percent = self
-                    .shared
-                    .borrow()
-                    .ledger
-                    .percent(number(&operands["max_cost_usd"]));
+                let limit = self
+                    .resolve_cost_limit(operands, scope)?
+                    .unwrap_or_else(|| number(&operands["max_cost_usd"]));
+                let percent = self.shared.borrow().ledger.percent(limit);
                 if percent >= number(&operands["percent"]) {
                     let selector = super::selectors::path(&pause.path, &self.iterations);
                     let frame = {

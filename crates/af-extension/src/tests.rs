@@ -64,11 +64,12 @@ fn installed_watch_terminal_reply_validates_value_and_preserves_usage() {
     let agent = connector("/usr/bin/python3".into(), EffectClass::ReadOnly);
     let cancellation = AtomicBool::new(false);
     let invoke = |mode| {
-        agent.invoke_with_reply(
+        agent.invoke_outcome(
             invocation(&cancellation),
             Transport::Pipes,
             None,
             None,
+            PooledInvocation::default(),
             fixture(mode),
         )
     };
@@ -85,6 +86,65 @@ fn installed_watch_terminal_reply_validates_value_and_preserves_usage() {
     }
     assert!(matches!(invoke("watch_invalid"), Err(Error::InvalidResult)));
     assert!(matches!(invoke("watch_malformed"), Err(Error::Frame)));
+}
+
+#[test]
+fn durable_connector_completion_preserves_cost_and_tokens_in_the_terminal_reply() {
+    let agent = connector("/usr/bin/python3".into(), EffectClass::ReadOnly);
+    let cancellation = AtomicBool::new(false);
+    let identity = InvocationIdentity {
+        idempotency_key: "recorded-key".into(),
+        request_digest: format!("sha256:{}", "9".repeat(64)),
+    };
+    let reply = agent
+        .invoke_outcome(
+            invocation(&cancellation),
+            Transport::Pipes,
+            None,
+            None,
+            PooledInvocation {
+                durable: Some((&identity, InvocationMode::Reconcile)),
+                fence: None,
+            },
+            fixture("durable_completed"),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reply.outcome,
+        WatchOutcome::Completed { value } if value == "original value"
+    ));
+    let usage = reply.usage.unwrap();
+    assert_eq!((usage.cost_microusd, usage.tokens), (17, 12));
+}
+
+#[test]
+fn frame_limit_and_read_only_mount_discriminants_fail_closed() {
+    let oversized = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes();
+    assert_eq!(
+        read_frame::<Value>(&mut oversized.as_slice()),
+        Err(Error::Frame)
+    );
+    let mut destination = Vec::new();
+    assert_eq!(
+        write_frame(&mut destination, &"x".repeat(MAX_FRAME_BYTES)),
+        Err(Error::Frame)
+    );
+    assert!(destination.is_empty());
+
+    let mut transport = json!({
+        "kind": "unix_scm_rights_fd",
+        "ancillary_index": 0,
+        "verified_ro": true
+    });
+    let mount = serde_json::from_value::<MountTransport>(transport.clone()).unwrap();
+    assert_eq!(serde_json::to_value(mount).unwrap(), transport);
+    transport["verified_ro"] = json!(false);
+    assert!(serde_json::from_value::<MountTransport>(transport).is_err());
+    assert!(
+        serde_json::from_value::<MountTransport>(json!({"kind":"path","path":"/tmp/file"}))
+            .is_err()
+    );
 }
 
 #[test]
@@ -125,6 +185,40 @@ fn admission_rejects_undeclared_effects_inputs_and_permits_before_launch() {
         reader.invoke_using(request, no_launch),
         Err(Error::PermitDenied)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_fence_refuses_a_bare_launcher_before_spawn() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("launch.active");
+    fs::write(&marker, []).unwrap();
+    let fence = WorkerFence::new(marker);
+    let agent = connector("/bin/true".into(), EffectClass::ReadOnly);
+    let cancellation = AtomicBool::new(true);
+    let invoke = || {
+        agent.invoke_outcome(
+            invocation(&cancellation),
+            Transport::RpcFd(vec![]),
+            None,
+            None,
+            PooledInvocation {
+                durable: None,
+                fence: Some(&fence),
+            },
+            |program| Ok(Command::new(program)),
+        )
+    };
+    assert!(matches!(invoke(), Err(Error::Cancelled)));
+    assert!(!fence.spawned.load(Ordering::Acquire));
+    assert!(fence.can_clear());
+
+    cancellation.store(false, Ordering::Release);
+    assert!(matches!(invoke(), Err(Error::ConfinementUnavailable)));
+    assert!(!fence.spawned.load(Ordering::Acquire));
+    assert!(fence.can_clear());
 }
 
 #[test]
@@ -528,4 +622,51 @@ fn macos_worker_launches_a_real_signed_child() {
         "/usr/bin/true: {} {stderr}",
         output.status
     );
+}
+
+pub(crate) fn pool_worker_evidence_schema() -> jsonschema::Validator {
+    let schema = serde_json::from_str(include_str!(
+        "../../../schemas/afl-pool-worker-evidence-v1.json"
+    ))
+    .unwrap();
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+#[test]
+fn versioned_pool_connector_calls_and_completions_match_evidence_schema() {
+    let identity = InvocationIdentity {
+        idempotency_key: "recorded-key".into(),
+        request_digest: format!("sha256:{}", "9".repeat(64)),
+    };
+    let call = || DurableCall {
+        identity: identity.clone(),
+        operation: "fetch".into(),
+        arguments: json!({}),
+    };
+    let schema = pool_worker_evidence_schema();
+    for call in [
+        HostMessage::Dispatch(call()),
+        HostMessage::Reconcile(call()),
+    ] {
+        let mut value = serde_json::to_value(call).unwrap();
+        assert!(schema.is_valid(&value));
+        assert!(serde_json::from_value::<HostMessage>(value.clone()).is_ok());
+        value["params"]["unexpected"] = json!(true);
+        assert!(!schema.is_valid(&value));
+        assert!(serde_json::from_value::<HostMessage>(value).is_err());
+    }
+    let receipt = AgentMessage::Completed(protocol::DurableResult {
+        identity,
+        result: json!({"title":"fixture"}),
+        usage: Some(ObservedUsage {
+            cost_microusd: 17,
+            tokens: 12,
+        }),
+    });
+    let value = serde_json::to_value(receipt).unwrap();
+    assert!(schema.is_valid(&value));
+    assert!(matches!(
+        serde_json::from_value(value),
+        Ok(AgentMessage::Completed(_))
+    ));
 }

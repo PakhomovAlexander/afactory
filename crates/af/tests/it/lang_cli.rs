@@ -69,7 +69,7 @@ fn frozen_workflows_reach_the_public_stage_one_boundary() {
         (
             "autoresearch",
             include_str!("../../../afl-lang/tests/fixtures/autoresearch.afl"),
-            false,
+            true,
         ),
         (
             "parquet-etl",
@@ -363,6 +363,10 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ("af lang run-report preimage", Some(json!([]))),
         ("af lang run-report attach", Some(json!([]))),
         ("af lang run-report verify", Some(json!([]))),
+        (
+            "af lang worker",
+            Some(json!([{"state": "files", "when": null}])),
+        ),
     ];
     let commands = document["commands"].as_array().unwrap();
     assert_eq!(commands.len(), expected.len());
@@ -804,6 +808,17 @@ native_deps_cas = []
             );
         }
     }
+    let mut mixed = compiled.clone();
+    mixed["ir"]["schema"] = serde_json::json!("afl/ir@2");
+    assert!(!schema.is_valid(&mixed));
+    write_portable(&mixed);
+    for verb in ["check", "validate"] {
+        refuses(
+            lang(portable.path(), &[verb, "quick.ir.json"]),
+            1,
+            "expected afl/ir@3",
+        );
+    }
     for (document, message) in [
         (missing, "missing embedded package file"),
         (descriptor_changed, "descriptor digest mismatch"),
@@ -1042,7 +1057,7 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
     let research_policy = research_policy.split_once("  }").unwrap().0;
     assert_eq!(
         research_policy.trim(),
-        "max_research_experiments: Int<1..6>"
+        "org_ns: Text\n    max_research_experiments: Int<1..6>"
     );
     for (file, source) in [
         ("dev.afl", dev),
@@ -1109,11 +1124,7 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
         "research-policy.ir.json",
     ] {
         let supported = check(file, &research_policy);
-        if file == "research.afl" {
-            refuses(supported, 1, "E0901");
-        } else {
-            success(supported);
-        }
+        success(supported);
         refuses(check(file, starter), 3, "unknown field `max_dev_rounds`");
         let over_limit = research_policy.replace(
             "max_research_experiments = 6",
@@ -1184,15 +1195,115 @@ fn kimi_cli_review_loop_simulates_one_bounded_repair_and_disposes_worktrees() {
 }
 
 #[test]
+fn issue_free_open_pr_refuses_candidate_contributor_and_bad_observations() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("autoresearch.afl"),
+        include_str!("../../../afl-lang/tests/fixtures/autoresearch.afl"),
+    )
+    .unwrap();
+    let mut suite: Value = serde_json::from_str(include_str!(
+        "../../../afl-lang/tests/fixtures/autoresearch.afl.sim.json"
+    ))
+    .unwrap();
+    let original = suite["cases"][0].clone();
+    let mut author = original.clone();
+    author["name"] = json!("candidate_contributor_cannot_approve");
+    let signer = &original["mocks"]["pr_pub/approve_pr"]["signers"][0];
+    assert_ne!(signer, &author["run_meta"]["started_by"]);
+    author["mocks"]["candidate"]["contributors"] = json!([signer]);
+    author["expect"] = json!({
+        "status": "cancelled",
+        "reason": "decide_excluded_and_expired",
+        "audited_dropped_signers": {"pr_pub/approve_pr": [signer]}
+    });
+    author["mocks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pr_pub/opened_pr");
+    // A different eligible owner keeps the decision satisfiable, but does not vote.
+    suite["trust"]["owners"]["research_owners"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("principal:other-owner@acme.example"));
+
+    let invalid = |name: &str, change: fn(&mut Value)| {
+        let mut case = original.clone();
+        case["name"] = json!(name);
+        change(&mut case["mocks"]["candidate"]);
+        let mocks = case["mocks"].as_object_mut().unwrap();
+        mocks.remove("pr_pub/approve_pr");
+        mocks.remove("pr_pub/opened_pr");
+        case["expect"] = json!({"status":"failed", "error_code":"E0803"});
+        case
+    };
+    suite["cases"] = json!([
+        author,
+        invalid("empty_candidate_contributors", |observation| {
+            observation["contributors"] = json!([]);
+        }),
+        invalid("candidate_subject_mismatch", |observation| {
+            observation["head_sha"] = observation["base_sha"].clone();
+        }),
+    ]);
+    std::fs::write(root.join("autoresearch.afl.sim.json"), suite.to_string()).unwrap();
+    let output = lang(
+        root,
+        &[
+            "test",
+            "autoresearch.afl.sim.json",
+            "--seed",
+            "1..1",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", err(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(report["failed"], 2);
+    let cases = report["suites"][0]["cases"].as_array().unwrap();
+    assert_eq!(cases[0]["reason"], "decide_excluded_and_expired");
+    assert_eq!(cases[0]["passed"], true);
+    for case in &cases[1..] {
+        assert_eq!(case["error_code"], "E0803");
+        assert_eq!(
+            case["failures"][0]["message"],
+            "candidate: missing or mismatched Git candidate contributor evidence"
+        );
+    }
+    for case in cases {
+        assert_eq!(case["counts"]["remote_mutations"], 0);
+    }
+}
+
+#[test]
 fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     let schema = validator("afl-sim-suite-v1.json");
     for fixture in [ISSUE_SUITE, REVIEW_SUITE] {
         valid(&schema, &serde_json::from_str(fixture).unwrap());
     }
     let fixtures = sim_fixtures();
+    let workspace_root = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let design_scenarios = workspace_root.join("docs/design/afl-v1/scenarios");
     let issue = fixtures.join("af-dev-issue.afl.sim.json");
     // A source argument discovers its neighboring suite.
     let review = fixtures.join("review-pipeline.afl");
+    let research = design_scenarios.join("autoresearch.afl");
+    assert_eq!(
+        std::fs::read(&research).unwrap(),
+        std::fs::read(fixtures.join("autoresearch.afl")).unwrap(),
+        "autoresearch.afl fixture must stay byte-identical to docs/design/afl-v1/scenarios/autoresearch.afl"
+    );
+    assert_eq!(
+        std::fs::read(design_scenarios.join("autoresearch.afl.sim.json")).unwrap(),
+        std::fs::read(fixtures.join("autoresearch.afl.sim.json")).unwrap(),
+        "autoresearch.afl.sim.json fixture must stay byte-identical to docs/design/afl-v1/scenarios/autoresearch.afl.sim.json"
+    );
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("no-store");
     std::fs::write(&store, "").unwrap();
@@ -1206,6 +1317,25 @@ fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
             .output()
             .unwrap()
     };
+    let research_run = af()
+        .current_dir(dir.path())
+        .env("XDG_STATE_HOME", &store)
+        .env("AF_VERSION", "unavailable")
+        .args(["lang", "test", "--faults"])
+        .arg(&research)
+        .args(["--seed", "1..100", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        research_run.status.success(),
+        "{}\n{}",
+        err(&research_run),
+        out(&research_run)
+    );
+    let research_report: Value = serde_json::from_slice(&research_run.stdout).unwrap();
+    valid(&validator("afl-sim-test-report-v2.json"), &research_report);
+    assert_eq!(research_report["passed"], 500);
+    assert_eq!(research_report["failed"], 0);
     let first = run("1..100");
     assert!(first.status.success(), "{}\n{}", err(&first), out(&first));
     let repeated_seed = run("2..2");

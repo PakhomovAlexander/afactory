@@ -4,7 +4,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{LazyLock, atomic::AtomicBool},
+    sync::{Arc, LazyLock, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -16,6 +16,7 @@ use af_connector::{
 use af_contracts::afl_callback::{self, RetentionHorizon};
 use afl_engine::{
     approval::{PreparedDecision, RunContext, VerifiedTrust},
+    pool::{ConnectorWorkerHandler, PoolWorkerServer},
     reducer::{
         self,
         execution::{
@@ -75,6 +76,24 @@ pub(super) struct Configuration {
     clock_contracts: BTreeMap<String, ClockContract>,
     #[serde(default)]
     settlement_sources: BTreeMap<String, BTreeMap<String, PathBuf>>,
+    #[serde(default)]
+    local_worker: Option<LocalWorkerConfiguration>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LocalWorkerConfiguration {
+    pub(super) work_dir: PathBuf,
+    #[serde(default)]
+    pub(super) placement_labels: BTreeSet<String>,
+    #[serde(default = "default_true")]
+    pub(super) ready: bool,
+    #[serde(default)]
+    pub(super) not_ready_reason: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Configuration {
@@ -1889,6 +1908,76 @@ fn valid_recipients(value: &Value) -> bool {
             .is_some_and(|group| !group.is_empty() && group.iter().all(principal))
 }
 
+pub(super) fn check_worker_admission(
+    host: &host::Host,
+    work_dir: &std::path::Path,
+    labels: &BTreeSet<String>,
+) -> Result<()> {
+    let config = host
+        .execution
+        .as_ref()
+        .ok_or_else(|| refused("worker requires host execution admission"))?;
+    let local_worker = config
+        .local_worker
+        .as_ref()
+        .filter(|worker| worker.work_dir == work_dir && worker.ready)
+        .ok_or_else(|| refused("worker work directory is not ready in host admission"))?;
+    if &local_worker.placement_labels != labels {
+        return Err(refused("worker labels differ from host admission"));
+    }
+    Ok(())
+}
+
+pub(super) fn register_worker_handlers<'a>(
+    host: &'a host::Host,
+    server: &PoolWorkerServer<'a>,
+    repository: &str,
+    pin: Option<&'a LoadedPin>,
+) -> Result<()> {
+    let config = host
+        .execution
+        .as_ref()
+        .ok_or_else(|| refused("worker requires host execution admission"))?;
+    let mut registered = false;
+    for (operation, connector) in &config.connectors {
+        if operation == NOTIFY || !connector.repositories.contains(repository) {
+            continue;
+        }
+        let declaration = connector.declaration(operation)?;
+        let handler = ConnectorWorkerHandler::new(
+            connector.connector()?,
+            connector.operation.effect_class == EffectClass::Pure,
+            declaration.ceiling.into(),
+        );
+        server.register_connector(operation, declaration.adapter_digest, Arc::new(handler));
+        registered = true;
+    }
+    if let Some(pin) = pin {
+        pin.trust
+            .repository(&pin.program.ir().workflow_id, Some(repository))
+            .map_err(refused)?;
+        for (id, config) in &config.providers {
+            if !config.applies(repository) || pin.environment.provider(id).is_none() {
+                continue;
+            }
+            let (declaration, handler) = config.worker_handler(id, pin)?;
+            server.register_provider(
+                provider::AGENT,
+                id,
+                declaration.adapter_digest,
+                Arc::new(handler),
+            );
+            registered = true;
+        }
+    }
+    if !registered {
+        return Err(refused(
+            "worker has no host-admitted handlers for the repository",
+        ));
+    }
+    Ok(())
+}
+
 /// The signed run ID commits to these bytes. The random ID preserves distinct runs
 /// of the same Pin and inputs, even when the clock gives them the same origin.
 #[derive(Deserialize, Serialize)]
@@ -2320,6 +2409,7 @@ impl BoundExecution {
             state,
             host,
             trust: &pin.trust,
+            pool_env: pin.environment.pool_environment(),
             max_slew_ppm: self.policy.max_slew_ppm,
             cancellation: AtomicBool::new(false),
             connectors,
@@ -2347,6 +2437,7 @@ pub(super) struct Runtime<'a> {
     state: &'a State,
     host: &'a host::Host,
     trust: &'a VerifiedTrust,
+    pool_env: &'a afl_engine::pool::Environment,
     max_slew_ppm: u32,
     pub(super) cancellation: AtomicBool,
     connectors: BTreeMap<&'a str, (RegisteredConnector<'a>, OperationPin)>,
@@ -2736,6 +2827,48 @@ impl Host for Runtime<'_> {
             b"false" | b"false\n" => Ok(false),
             _ => Err(unavailable()),
         }
+    }
+
+    fn admit_placement(
+        &self,
+        _run: &RunContext,
+        _call: &Call<'_>,
+        placement: &str,
+    ) -> reducer::Result<afl_engine::pool::PoolLease> {
+        let resolved = self.pool_env.resolve_pool(placement)?;
+        let request = afl_engine::pool::PlacementRequest::for_pool(placement);
+        let lease = match resolved.pool.effective_dispatch_mode() {
+            afl_engine::pool::PoolDispatchMode::Remote => {
+                afl_engine::pool::admit_remote_pool_placement(
+                    self.pool_env,
+                    &request,
+                    Some(&self.cancellation),
+                )?
+            }
+            afl_engine::pool::PoolDispatchMode::Local => {
+                let local_worker = self
+                    .host
+                    .execution
+                    .as_ref()
+                    .and_then(|config| config.local_worker.as_ref())
+                    .ok_or_else(|| afl_engine::pool::PoolError::WorkerNotReady {
+                        pool: resolved.id.clone(),
+                        reason:
+                            "local worker inventory/work_dir is not configured in host admission"
+                                .into(),
+                    })?;
+                let probe = afl_engine::pool::LocalHostProbe::from_host(
+                    &resolved.id,
+                    local_worker.work_dir.clone(),
+                    local_worker.placement_labels.clone(),
+                    0,
+                    local_worker.ready,
+                    local_worker.not_ready_reason.clone(),
+                )?;
+                probe.admit(self.pool_env, &request)?
+            }
+        };
+        Ok(lease)
     }
 }
 
@@ -3316,6 +3449,9 @@ tokens = 0
             cancellation: &dummy_cancel,
             memory_bindings: Vec::new(),
             memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
         };
         let admitted_anchor = runtime
             .bench_harness_anchor(&suite_call)
@@ -4683,6 +4819,9 @@ tokens = 0
                         cancellation: &AtomicBool::new(false),
                         memory_bindings: Vec::new(),
                         memory_snapshots: Vec::new(),
+                        placement: None,
+                        pool_target: None,
+                        local_launch_lock: None,
                     },
                     &effect,
                 )
@@ -4767,6 +4906,9 @@ tokens = 0
             cancellation: &cancel,
             memory_bindings: Vec::new(),
             memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
         };
         let effect_req = EffectRequest {
             key: EffectKey {
@@ -4788,6 +4930,7 @@ tokens = 0
             arguments: &distinct_args,
             memory_bindings: Vec::new(),
             memory_snapshots: Vec::new(),
+            pool_target: patch_call.pool_target.clone(),
             ..patch_call
         };
         let distinct_patch = b"--- nested/input\n+++ nested/input\n@@ -1 +1 @@\n-nested snapshot bytes\n+trial bytes\n";
@@ -4830,6 +4973,7 @@ tokens = 0
                     arguments: &earlier_args,
                     memory_bindings: Vec::new(),
                     memory_snapshots: Vec::new(),
+                    pool_target: patch_call.pool_target.clone(),
                     ..patch_call
                 },
                 &effect_req,
@@ -4844,6 +4988,7 @@ tokens = 0
             arguments: &stacked_args,
             memory_bindings: Vec::new(),
             memory_snapshots: Vec::new(),
+            pool_target: patch_call.pool_target.clone(),
             ..patch_call
         };
         for diff_case in ["incremental", "incomplete", "noncanonical", "wrong_commit"] {
@@ -4855,6 +5000,7 @@ tokens = 0
                         arguments: &args,
                         memory_bindings: Vec::new(),
                         memory_snapshots: Vec::new(),
+                        pool_target: patch_call.pool_target.clone(),
                         ..patch_call
                     },
                     &effect_req,
@@ -4923,6 +5069,7 @@ tokens = 0
                     arguments: &diff_only_args,
                     memory_bindings: Vec::new(),
                     memory_snapshots: Vec::new(),
+                    pool_target: patch_call.pool_target.clone(),
                     ..patch_call
                 },
                 &effect_req,
@@ -4949,6 +5096,7 @@ tokens = 0
                     arguments: &reopen_args,
                     memory_bindings: Vec::new(),
                     memory_snapshots: Vec::new(),
+                    pool_target: patch_call.pool_target.clone(),
                     ..patch_call
                 },
                 &effect_req,
@@ -4994,6 +5142,7 @@ tokens = 0
                     arguments,
                     memory_bindings: Vec::new(),
                     memory_snapshots: Vec::new(),
+                    pool_target: patch_call.pool_target.clone(),
                     ..patch_call
                 },
                 Instant::now() + Duration::from_secs(30),
@@ -5050,6 +5199,7 @@ tokens = 0
                     arguments: &readme_args,
                     memory_bindings: Vec::new(),
                     memory_snapshots: Vec::new(),
+                    pool_target: patch_call.pool_target.clone(),
                     ..patch_call
                 },
                 &effect_req,
@@ -5772,6 +5922,9 @@ int main(int argc, char **argv) {
                         cancellation: &cancel,
                         memory_bindings: Vec::new(),
                         memory_snapshots: Vec::new(),
+                        placement: None,
+                        pool_target: None,
+                        local_launch_lock: None,
                     },
                     &effect,
                 )
@@ -5800,6 +5953,9 @@ int main(int argc, char **argv) {
                 cancellation: &cancel,
                 memory_bindings: Vec::new(),
                 memory_snapshots: Vec::new(),
+                placement: None,
+                pool_target: None,
+                local_launch_lock: None,
             },
             &effect,
         ) {
@@ -6360,6 +6516,9 @@ int main(int argc, char **argv) {
                 cancellation: &cancel,
                 memory_bindings: Vec::new(),
                 memory_snapshots: Vec::new(),
+                placement: None,
+                pool_target: None,
+                local_launch_lock: None,
             },
             &effect,
         ) {
@@ -6444,6 +6603,9 @@ int main(int argc, char **argv) {
                 cancellation: &cancel,
                 memory_bindings: Vec::new(),
                 memory_snapshots: Vec::new(),
+                placement: None,
+                pool_target: None,
+                local_launch_lock: None,
             },
             &effect,
         );
@@ -6542,6 +6704,7 @@ int main(int argc, char **argv) {
             bench_harness: None,
             clock_contracts: BTreeMap::new(),
             settlement_sources: BTreeMap::new(),
+            local_worker: None,
         };
         assert!(
             required_without_evidence
@@ -6613,6 +6776,15 @@ protected_paths = []
             state: &state,
             host: &host,
             trust: &trust,
+            pool_env: &afl_engine::pool::Environment {
+                schema: "afl-env/1".into(),
+                runtime: afl_engine::pool::Runtime {
+                    max_slew_ppm: 100_500,
+                },
+                providers: BTreeMap::new(),
+                pools: BTreeMap::new(),
+                extensions: BTreeMap::new(),
+            },
             max_slew_ppm: 100_500,
             cancellation: AtomicBool::new(false),
             connectors: BTreeMap::new(),

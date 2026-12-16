@@ -25,6 +25,7 @@ const AGENT_PROPS: &[&str] = &[
     "provider",
     "model",
     "role",
+    "placement",
     "read_only",
     "tools",
     "memory",
@@ -351,6 +352,21 @@ impl<'s> Compiler<'s> {
         Ok((package, op.kind.into(), version.kind.into()))
     }
 
+    fn placement_pool(expr: &Expression<'_>) -> Result<String> {
+        if let ExpressionKind::Postfix { base, suffixes } = &expr.kind
+            && let (ExpressionKind::Name(root), [suffix]) = (&base.kind, suffixes.as_slice())
+            && root.kind == "env"
+            && let Postfix::Member(pool) = &suffix.kind
+        {
+            return Ok(pool.kind.into());
+        }
+        Err(error(
+            "E0201",
+            expr.span,
+            "placement must reference env.<pool>",
+        ))
+    }
+
     fn call(
         &mut self,
         scope: &mut Scope,
@@ -383,6 +399,10 @@ impl<'s> Compiler<'s> {
                 timing.insert(key, value);
             }
         }
+        let placement = props
+            .remove("placement")
+            .map(Self::placement_pool)
+            .transpose()?;
         let endorsement = props.remove("endorse_with");
         let grant_expr = props.remove("grant");
         if grant_expr.is_some() && (endorsement.is_some() || approval.is_some()) {
@@ -409,6 +429,13 @@ impl<'s> Compiler<'s> {
                 }
                 Some(expr) if package == catalog::NOTIFY && key == "recipient" => {
                     self.notify_recipient(scope, expr)?
+                }
+                Some(expr) if package == catalog::GIT && name == "open_pr" && key == "summary" => {
+                    let value = self.expr(scope, expr)?;
+                    if value.ty != Type::scalar("Text") && value.ty != Type::scalar("Digest") {
+                        expect(&value, &Type::scalar("Text"), expr.span)?;
+                    }
+                    value
                 }
                 Some(expr) => self.expected_expr(scope, expr, &catalog::ty(kind))?,
             };
@@ -693,6 +720,9 @@ impl<'s> Compiler<'s> {
             operands["attested_independent_of"] = json!(op.attested_independent_of);
             operands["attestation_backed_by"] = json!("harness_integrity_digest");
             operands["attested_fields"] = json!(op.verified_fields);
+        }
+        if let Some(pool) = placement {
+            operands["placement"] = json!(format!("env.{pool}"));
         }
         self.emit(path, "call", operands, span)?;
         scope.depend_on(completion);
@@ -1362,6 +1392,11 @@ impl<'s> Compiler<'s> {
             }
             args.insert("input", value);
         }
+        let placement = props
+            .get("placement")
+            .copied()
+            .map(Self::placement_pool)
+            .transpose()?;
         let timing = Timing::new(&props, span, false, true, false)?;
         let bound = timing.bound(span, true)?;
         let completion = args
@@ -1374,6 +1409,9 @@ impl<'s> Compiler<'s> {
         });
         if !agent_memories.is_empty() {
             operands["memory"] = json!(agent_memories);
+        }
+        if let Some(pool) = placement {
+            operands["placement"] = json!(format!("env.{pool}"));
         }
         self.emit(path, "call", operands, span)?;
         let result = Value::new(schema, completion.meet(scope.pc), Json::Null).reference(path);
@@ -1570,4 +1608,193 @@ fn result_schema(expr: &Expression<'_>) -> Result<Type> {
                 "result_schema must identify a bundled versioned record",
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    use crate::{
+        compile_resolved,
+        trust::{KeyQuorum, TrustAnchor, VerifiedTrust},
+    };
+
+    fn signed_trust(bench_attestations: &str) -> VerifiedTrust {
+        let root_key = SigningKey::from_bytes(&[7u8; 32]);
+        let admin_key = SigningKey::from_bytes(&[9u8; 32]);
+        let encode_pub = |key: &SigningKey| {
+            let mut hex = String::with_capacity(64);
+            for byte in key.verifying_key().as_bytes() {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            format!("ed25519:{hex}")
+        };
+        let root_pub = encode_pub(&root_key);
+        let admin_pub = encode_pub(&admin_key);
+        let body = format!(
+            r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2099-01-01T00:00:00Z"
+
+[packages."@af/bench@1"]
+max_output_trust = "VerifiedOp"
+allowed_ops = ["run_suite", "run_patch", "evaluate_delta"]
+allowed_effect_classes = ["sandbox_exec"]
+allowed_attestations = [{bench_attestations}]
+
+[packages."@std/agent@1"]
+max_output_trust = "TaskOutput"
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+allowed_attestations = []
+
+[packages."@std/notify@1"]
+max_output_trust = "VerifiedOp"
+allowed_ops = ["send"]
+allowed_effect_classes = ["idempotent_notify"]
+allowed_attestations = []
+
+[principals."principal:owner"]
+pubkey = "{root_pub}"
+
+[owners]
+research_owners = ["principal:owner"]
+
+[workflows.bench_measurement_trust]
+repositories = ["acme/repo"]
+allowed_ops = ["@af/bench@1.run_suite@1", "@af/bench@1.run_patch@1", "@std/agent@1.run@1", "@std/notify@1.send@1"]
+allow_self_approval = false
+quorum_group = "research_owners"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+        );
+        let preimage = VerifiedTrust::signing_bytes(&body).unwrap();
+        let sign = |signer: &str, key: &SigningKey| {
+            let mut entry = toml::Table::new();
+            entry.insert("signer".into(), toml::Value::String(signer.into()));
+            entry.insert(
+                "signature".into(),
+                toml::Value::String(format!(
+                    "ed25519:{}",
+                    URL_SAFE_NO_PAD.encode(key.sign(&preimage).to_bytes())
+                )),
+            );
+            toml::Value::Table(entry)
+        };
+        let mut table: toml::Table = toml::from_str(&body).unwrap();
+        table.insert(
+            "root_signatures".into(),
+            toml::Value::Array(vec![sign("root", &root_key)]),
+        );
+        table.insert(
+            "policy_admin_signatures".into(),
+            toml::Value::Array(vec![sign("admin", &admin_key)]),
+        );
+        let signed = toml::to_string(&table).unwrap();
+        let anchor = TrustAnchor {
+            minimum_serial: 1,
+            roots: KeyQuorum {
+                threshold: 1,
+                keys: BTreeMap::from([("root".into(), root_pub)]),
+            },
+            policy_admins: KeyQuorum {
+                threshold: 1,
+                keys: BTreeMap::from([("admin".into(), admin_pub)]),
+            },
+        };
+        VerifiedTrust::verify(&signed, &anchor, &BTreeSet::new(), 1_700_000_000_000).unwrap()
+    }
+
+    #[test]
+    fn run_patch_attested_fields_require_signed_measurement_attestation() {
+        let source = r#"afl 1
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+
+workflow bench_measurement_trust {
+  inputs {
+    repo_ref: git.RepoSlug within policy.allowed_repos
+    metric: Identifier within policy.allowed_metrics
+    candidate_patch: ArtifactRef
+  }
+  policy {
+    branch: git.Branch
+  }
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 10
+  }
+  step baseline = call bench.run_suite@1(
+    repo_ref: in.repo_ref
+    branch: policy.branch
+    metric: in.metric
+    timeout: 5m
+  )
+  step trial = call bench.run_patch@1(
+    repo_ref: baseline.verified_repo
+    origin_base_sha: baseline.resolved_commit
+    base_ref: baseline.resolved_commit
+    patch_ref: in.candidate_patch
+    metric: baseline.verified_metric
+    expected_worker_fingerprint: baseline.worker_fingerprint
+    timeout: 5m
+  )
+  outputs {
+    score: trial.score
+    harness: trial.harness_integrity_digest
+    patch_sha: trial.patch_sha
+  }
+}
+"#;
+        let output_trust = |compiled: &crate::Compilation, name: &str| {
+            compiled
+                .ir
+                .outputs
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .expect("output entry")["value"]["trust"]
+                .as_str()
+                .expect("trust string")
+                .to_owned()
+        };
+
+        // Without "measurement" in allowed_attestations, trial measurement fields
+        // must NOT gain VerifiedOp trust; they retain ordinary input-derived trust.
+        let without_measurement = signed_trust(r#""observation""#);
+        let compiled_without = compile_resolved(
+            "bench.afl",
+            source,
+            Some(without_measurement.owners()),
+            &BTreeMap::new(),
+            Some(&without_measurement),
+        )
+        .unwrap_or_else(|err| panic!("unexpected compile error: {err:#?}"));
+        assert_eq!(output_trust(&compiled_without, "score"), "Untrusted");
+        assert_eq!(output_trust(&compiled_without, "harness"), "Untrusted");
+        assert_eq!(output_trust(&compiled_without, "patch_sha"), "Untrusted");
+
+        // With "measurement" in allowed_attestations, attested measurement fields
+        // gain VerifiedOp trust while candidate-derived patch_sha remains Untrusted.
+        let with_measurement = signed_trust(r#""observation", "measurement""#);
+        let compiled_with = compile_resolved(
+            "bench.afl",
+            source,
+            Some(with_measurement.owners()),
+            &BTreeMap::new(),
+            Some(&with_measurement),
+        )
+        .unwrap_or_else(|err| {
+            panic!("expected compilation with measurement attestation: {err:#?}")
+        });
+        assert_eq!(output_trust(&compiled_with, "score"), "VerifiedOp");
+        assert_eq!(output_trust(&compiled_with, "harness"), "VerifiedOp");
+        assert_eq!(output_trust(&compiled_with, "patch_sha"), "Untrusted");
+    }
 }

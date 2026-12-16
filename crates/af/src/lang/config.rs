@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, path::Path};
 
+use afl_engine::pool::{self, PoolDispatchMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -42,6 +43,8 @@ pub(super) struct Environment {
     pools: BTreeMap<String, Pool>,
     #[serde(default)]
     extensions: BTreeMap<String, Extension>,
+    #[serde(skip)]
+    pool_env: Option<pool::Environment>,
 }
 
 #[derive(Deserialize)]
@@ -80,14 +83,26 @@ enum Os {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pool {
-    #[serde(rename = "os_targets")]
-    _os_targets: Vec<Os>,
+    os_targets: Vec<Os>,
     worker_fingerprint: String,
-    #[serde(rename = "max_lanes")]
-    _max_lanes: u32,
+    max_lanes: u32,
     #[serde(rename = "max_shm_bytes")]
     _max_shm_bytes: u64,
     placement_labels: Vec<String>,
+    #[serde(default)]
+    dispatch_mode: Option<PoolDispatchMode>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    min_free_disk_bytes: Option<u64>,
+    #[serde(default)]
+    #[serde(rename = "require_launch_lock")]
+    _require_launch_lock: Option<bool>,
+    #[serde(default)]
+    readiness_timeout_ms: Option<u32>,
+    #[serde(default)]
+    #[serde(rename = "worker_verifying_key")]
+    _worker_verifying_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -164,7 +179,9 @@ pub(super) fn simulation_costs(
 }
 
 pub(super) fn parse_environment(text: &str) -> Result<Environment, String> {
-    let environment: Environment = parse(text)?;
+    // Validate canonical afl-env/1 semantics through afl_engine::pool first.
+    let pool_env = pool::Environment::parse(text).map_err(|error| error.to_string())?;
+    let mut environment: Environment = parse(text)?;
     if environment.schema != "afl-env/1" {
         return Err("expected environment schema afl-env/1".into());
     }
@@ -186,7 +203,15 @@ pub(super) fn parse_environment(text: &str) -> Result<Environment, String> {
         }
     }
     for (id, pool) in &environment.pools {
-        if pool.worker_fingerprint.is_empty() || pool.placement_labels.iter().any(String::is_empty)
+        if pool.worker_fingerprint.is_empty()
+            || pool.placement_labels.iter().any(String::is_empty)
+            || pool.endpoint.as_ref().is_some_and(String::is_empty)
+            || (pool.dispatch_mode == Some(PoolDispatchMode::Remote) && pool.endpoint.is_none())
+            || pool._require_launch_lock == Some(false)
+            || pool
+                .min_free_disk_bytes
+                .is_some_and(|bytes| bytes < pool::MANDATORY_MIN_FREE_DISK_BYTES)
+            || pool.readiness_timeout_ms == Some(0)
         {
             return Err(format!("invalid pool binding `{id}`"));
         }
@@ -208,17 +233,33 @@ pub(super) fn parse_environment(text: &str) -> Result<Environment, String> {
             return Err(format!("invalid target override for `{id}`"));
         }
     }
+    environment.pool_env = Some(pool_env);
     Ok(environment)
 }
 
 impl Environment {
     pub(super) fn bindings(&self) -> serde_json::Value {
-        serde_json::Value::Object(
-            self.providers
-                .keys()
-                .map(|id| (id.clone(), serde_json::Value::String(id.clone())))
-                .collect(),
-        )
+        let mut map = serde_json::Map::new();
+        for id in self.providers.keys() {
+            map.insert(id.clone(), serde_json::Value::String(id.clone()));
+        }
+        for id in self.pools.keys() {
+            map.entry(id.clone())
+                .or_insert_with(|| serde_json::Value::String(id.clone()));
+        }
+        serde_json::Value::Object(map)
+    }
+
+    pub(super) fn has_valid_pool(&self, reference: &str) -> Result<(), String> {
+        let name = reference.strip_prefix("env.").unwrap_or(reference);
+        let pool = self
+            .pools
+            .get(name)
+            .ok_or_else(|| format!("unknown worker pool `{name}`"))?;
+        if pool.os_targets.is_empty() || pool.max_lanes == 0 {
+            return Err(format!("invalid pool binding `{name}`"));
+        }
+        Ok(())
     }
 
     pub(super) fn provider(&self, id: &str) -> Option<&Provider> {
@@ -227,6 +268,12 @@ impl Environment {
 
     pub(super) fn max_slew_ppm(&self) -> u32 {
         self.runtime.max_slew_ppm
+    }
+
+    pub(super) fn pool_environment(&self) -> &pool::Environment {
+        self.pool_env
+            .as_ref()
+            .expect("environment parsed via parse_environment carries pool::Environment")
     }
 }
 

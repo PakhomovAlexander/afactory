@@ -442,6 +442,21 @@ fn platform_node_prompt(_: &Path, _: &Path, _: Option<&Path>, _: &Path) -> Resul
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn worker_launcher(command: &Command) -> std::io::Result<Command> {
+    // The trusted descriptor wrapper runs first. The namespace pipe belongs
+    // to bubblewrap, before its options and the connector argument delimiter.
+    let mut launcher = descriptor_clean_command("/usr/bin/bwrap", "/proc/self/fd");
+    let mut args = command.get_args();
+    if launcher.get_program() != command.get_program()
+        || launcher.get_args().any(|arg| args.next() != Some(arg))
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    launcher.args(["--info-fd", "1"]).args(args);
+    Ok(launcher)
+}
+
+#[cfg(target_os = "linux")]
 fn bubblewrap() -> Result<Command, Error> {
     if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/perl").is_file() {
         return Err(Error::ConfinementUnavailable);

@@ -2,8 +2,8 @@
 
 use crate::broker::valid_https_route;
 use crate::protocol::{
-    InferenceRequest, InferenceResponse, InferenceResult, InferenceUsage, MAX_FRAME_BYTES,
-    valid_digest,
+    InferenceRequest, InferenceResponse, InferenceResult, InferenceUsage, InvocationIdentity,
+    InvocationMode, MAX_FRAME_BYTES, valid_digest,
 };
 use crate::{Error, Invocation, hex, nonce, schema_digest};
 use af_process::{ExitPolicy, run_supervised_duplex_cancellable_until};
@@ -312,6 +312,28 @@ pub struct HttpsInference {
     endpoint: InferenceEndpoint,
     environment_digest: String,
     bearer: String,
+    invocation: Option<(InvocationIdentity, InvocationMode)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    schema: String,
+    identity: InvocationIdentity,
+    response: String,
+}
+
+/// Decode the exact response returned by an authenticated original inference authority.
+pub fn recovered_response(
+    bytes: &[u8],
+    expected: &InvocationIdentity,
+) -> Result<Vec<u8>, InferenceTransportError> {
+    let completion: Completion =
+        serde_json::from_slice(bytes).map_err(|_| InferenceTransportError)?;
+    if completion.schema != "afl/inference-completed@1" || completion.identity != *expected {
+        return Err(InferenceTransportError);
+    }
+    Ok(completion.response.into_bytes())
 }
 
 impl HttpsInference {
@@ -335,12 +357,33 @@ impl HttpsInference {
             endpoint,
             environment_digest,
             bearer,
+            invocation: None,
         })
     }
 }
 
 impl HttpsInference {
-    /// POST a trusted host codec's JSON body using this exact signed endpoint.
+    /// Bind worker-owned identity and choose dispatch or a read-only outcome lookup.
+    pub fn with_invocation(
+        mut self,
+        identity: InvocationIdentity,
+        mode: InvocationMode,
+    ) -> Result<Self, Error> {
+        if !identity.valid() {
+            return Err(Error::InvalidDeclaration);
+        }
+        self.invocation = Some((identity, mode));
+        Ok(self)
+    }
+
+    pub fn invocation(&self) -> Option<(&InvocationIdentity, InvocationMode)> {
+        self.invocation
+            .as_ref()
+            .map(|(identity, mode)| (identity, *mode))
+    }
+
+    /// Exchange a trusted host codec's JSON body using this exact signed endpoint.
+    /// Recovery only performs GET on the original route and requires a completed receipt.
     pub fn post_json(
         &mut self,
         context: InferenceContext<'_>,
@@ -396,11 +439,30 @@ impl HttpsInference {
         };
         let max_bytes = binding.max_response_bytes;
         // curl's quoted config syntax needs both escapes. JSON emits no literal line breaks.
-        let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
-        let input = format!(
-            "header = \"Authorization: Bearer {}\"\ndata-binary = \"{escaped}\"\n",
-            self.bearer
-        );
+        let mut input = format!("header = \"Authorization: Bearer {}\"\n", self.bearer);
+        let recovery = self.invocation.as_ref().and_then(|(identity, mode)| {
+            use std::fmt::Write as _;
+
+            writeln!(
+                input,
+                "header = \"Idempotency-Key: {}\"",
+                identity.idempotency_key
+            )
+            .expect("writing to String cannot fail");
+            writeln!(
+                input,
+                "header = \"AFL-Invocation-Digest: {}\"",
+                identity.request_digest
+            )
+            .expect("writing to String cannot fail");
+            matches!(mode, InvocationMode::Reconcile).then_some(identity)
+        });
+        if recovery.is_none() {
+            use std::fmt::Write as _;
+
+            let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
+            writeln!(input, "data-binary = \"{escaped}\"").expect("writing to String cannot fail");
+        }
         let mut command = Command::new("/usr/bin/curl");
         command.env_clear().current_dir("/").args([
             "--disable",
@@ -411,7 +473,7 @@ impl HttpsInference {
             "=https",
             "--http1.1",
             "--request",
-            "POST",
+            if recovery.is_some() { "GET" } else { "POST" },
             "--path-as-is",
             "--resolve",
             &format!("{hostname}:{port}:{ip}"),
@@ -453,11 +515,21 @@ impl HttpsInference {
         }
         let end = bytes.len().checked_sub(4).ok_or(InferenceTransportError)?;
         let status = &bytes[end..];
-        if !status.starts_with(b"\n2") || !status[2..].iter().all(u8::is_ascii_digit) {
+        if (recovery.is_some() && status != b"\n200")
+            || !status.starts_with(b"\n2")
+            || !status[2..].iter().all(u8::is_ascii_digit)
+        {
             return Err(InferenceTransportError);
         }
         bytes.truncate(end);
         if String::from_utf8_lossy(&bytes).contains(&self.bearer) {
+            return Err(InferenceTransportError);
+        }
+        let bytes = match recovery {
+            Some(expected) => recovered_response(&bytes, expected)?,
+            None => bytes,
+        };
+        if bytes.len() > max_bytes || String::from_utf8_lossy(&bytes).contains(&self.bearer) {
             return Err(InferenceTransportError);
         }
         Ok(bytes)

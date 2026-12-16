@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AFL pool worker authority evidence",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/dispatch"
+    },
+    {
+      "$ref": "#/$defs/reconcile"
+    },
+    {
+      "$ref": "#/$defs/completed"
+    },
+    {
+      "$ref": "#/$defs/inferenceCompleted"
+    },
+    {
+      "$ref": "#/$defs/connectorNamespace"
+    }
+  ],
+  "$defs": {
+    "identity": {
+      "type": "object",
+      "properties": {
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9_.:-]+$"
+        },
+        "request_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "idempotency_key",
+        "request_digest"
+      ],
+      "additionalProperties": false
+    },
+    "connectorCall": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/identity"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "arguments": {}
+      },
+      "required": [
+        "identity",
+        "operation",
+        "arguments"
+      ],
+      "additionalProperties": false
+    },
+    "connectorResult": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/identity"
+        },
+        "result": {},
+        "usage": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "cost_microusd": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                "tokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                }
+              },
+              "required": [
+                "cost_microusd",
+                "tokens"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "identity",
+        "result",
+        "usage"
+      ],
+      "additionalProperties": false
+    },
+    "dispatch": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "afl/connector-dispatch@1"
+        },
+        "params": {
+          "$ref": "#/$defs/connectorCall"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "reconcile": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "afl/connector-reconcile@1"
+        },
+        "params": {
+          "$ref": "#/$defs/connectorCall"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "completed": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "afl/connector-completed@1"
+        },
+        "params": {
+          "$ref": "#/$defs/connectorResult"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "inferenceCompleted": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "afl/inference-completed@1"
+        },
+        "identity": {
+          "$ref": "#/$defs/identity"
+        },
+        "response": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "identity",
+        "response"
+      ],
+      "additionalProperties": false
+    },
+    "connectorNamespace": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "afl/connector-namespace@1"
+        },
+        "boot_id": {
+          "type": "string"
+        },
+        "proc_pid_namespace": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 2147483647
+        },
+        "start_ticks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "schema",
+        "boot_id",
+        "proc_pid_namespace",
+        "pid",
+        "start_ticks"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

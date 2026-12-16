@@ -250,6 +250,24 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
             "touches_protected_paths",
         ])
         .monitor_watch(),
+        (GIT, "inspect_candidate", "1") => Op::new(
+            &[
+                ("repo", REPO),
+                ("base_sha", SHA),
+                ("head_sha", SHA),
+                ("diff_ref", "ArtifactRef"),
+                ("diff_digest", "Digest"),
+            ],
+            &[
+                ("repo", REPO),
+                ("base_sha", SHA),
+                ("head_sha", SHA),
+                ("diff_ref", "ArtifactRef"),
+                ("diff_digest", "Digest"),
+                ("contributors", "[]Principal"),
+            ],
+        )
+        .observer(&["contributors"]),
         (GITHUB, "fetch_issue", "2") => Op::new(
             &[("repo", REPO), ("issue_number", "Int")],
             &[
@@ -298,23 +316,27 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
         (GIT, "tag", "1") => {
             Op::new(&[("repo", REPO), ("sha", SHA)], &[("commit_sha", SHA)]).mutation(false, false)
         }
-        (GIT, "open_pr", "1") => Op::new(
-            &[
-                ("repo", REPO),
-                ("base_branch", BRANCH),
-                ("base_sha", SHA),
-                ("head_sha", SHA),
-                ("tree_ref", "ArtifactRef"),
-                ("diff_ref", "ArtifactRef"),
-                ("diff_digest", "Digest"),
-                ("changed_paths", "[]Text"),
-                ("evidence_digest", "Digest"),
-                ("issue_number", "Int"),
-                ("summary", "Text"),
-            ],
-            &[("pr_url", "Uri")],
-        )
-        .mutation(true, true),
+        (GIT, "open_pr", "1") => {
+            let mut op = Op::new(
+                &[
+                    ("repo", REPO),
+                    ("base_branch", BRANCH),
+                    ("base_sha", SHA),
+                    ("head_sha", SHA),
+                    ("tree_ref", "ArtifactRef"),
+                    ("diff_ref", "ArtifactRef"),
+                    ("diff_digest", "Digest"),
+                    ("changed_paths", "[]Text"),
+                    ("evidence_digest", "Digest"),
+                    ("issue_number", "Int"),
+                    ("summary", "Text"),
+                ],
+                &[("pr_url", "Uri")],
+            )
+            .mutation(true, true);
+            op.optional = &["tree_ref", "evidence_digest", "issue_number"];
+            op
+        }
         (GIT, "seal_snapshot", "1") => Op::new(
             &[
                 ("base_tree_ref", "ArtifactRef"),
