@@ -282,7 +282,7 @@ impl Program {
         Self::bind_ir(&self.ir, inputs, policy, env)
     }
 
-    fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
+    pub(crate) fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
         if !policy.is_object() {
@@ -477,7 +477,41 @@ pub(crate) fn check_structural_cutover(
     {
         return Err(Error::PinMismatch);
     }
-    Program::bind_ir(input.new_ir, &new.inputs, &new.policy, &json!({})).map(drop)
+    let old_state = Program::bind_ir(input.old_ir, &old.inputs, &old.policy, &json!({}))?;
+    let new_state = Program::bind_ir(input.new_ir, &new.inputs, &new.policy, &json!({}))?;
+    for field in &input.old_ir.inputs {
+        let name = string(&field["name"])?;
+        if old_state.values["in"].get(name) != new_state.values["in"].get(name) {
+            return Err(Error::PinMismatch);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_structural_inputs_equal(
+    old_ir: &Ir,
+    old_pin_bytes: &[u8],
+    new_ir: &Ir,
+    new_pin_bytes: &[u8],
+) -> std::result::Result<bool, Error> {
+    let Ok(old) = serde_json::from_slice::<RunBindings>(old_pin_bytes) else {
+        return Ok(false);
+    };
+    let Ok(new) = serde_json::from_slice::<RunBindings>(new_pin_bytes) else {
+        return Ok(false);
+    };
+    if old.schema != "afl/structural-run@1" || new.schema != "afl/structural-run@1" {
+        return Ok(false);
+    }
+    let old_state = Program::bind_ir(old_ir, &old.inputs, &old.policy, &json!({}))?;
+    let new_state = Program::bind_ir(new_ir, &new.inputs, &new.policy, &json!({}))?;
+    for field in &old_ir.inputs {
+        let name = string(&field["name"])?;
+        if old_state.values["in"].get(name) != new_state.values["in"].get(name) {
+            return Err(Error::PinMismatch);
+        }
+    }
+    Ok(true)
 }
 
 fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {

@@ -1473,6 +1473,57 @@ fn cutover_rejects_changed_existing_input_default() {
 }
 
 #[test]
+fn cutover_rejects_omitted_input_default_when_referenced_policy_changes() {
+    let (_dir, mut store) = make_store();
+    let mut ir = sample_ir("policy_default_wf", "build", "notify");
+    ir.inputs.push(json!({
+        "name": "mode",
+        "type": { "kind": "scalar", "value": "Text" },
+        "range": null,
+        "within": null,
+        "default": { "expression": { "ref": "policy.default_mode" } }
+    }));
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+    let make_header = |default_mode: &str| {
+        let bytes = format!(
+            r#"{{"schema":"afl/structural-run@1","ir_digest":"{}","closure_digest":"{}","inputs":{{"repo":"local/example"}},"policy":{{"default_mode":"{}"}}}}"#,
+            ir.ir_digest,
+            digest(b"fixture closure"),
+            default_mode
+        )
+        .into_bytes();
+        RunHeader {
+            pin_digest: digest(&bytes),
+            bytes,
+        }
+    };
+    let old_header = make_header("fast");
+    let new_header = make_header("slow");
+    store.record_run("source", &old_header).unwrap();
+
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &old_header.pin_digest,
+        new_pin_digest: &new_header.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &old_header.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &new_header.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    let err = verify_migration(&store, &input)
+        .expect_err("omitted input whose policy-backed default changed must fail");
+    assert!(
+        matches!(err, MigrationError::PinIncompatible(_)),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
 fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
     let (_dir, mut store) = make_store();
     let mut ir = sample_ir("grant_wf", "build", "notify");

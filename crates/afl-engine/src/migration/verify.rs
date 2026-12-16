@@ -184,7 +184,7 @@ pub(super) fn verify(
             new_workflow: input.new_ir.workflow_id.clone(),
         });
     }
-    check_inputs_compatible(&input.old_ir.inputs, &input.new_ir.inputs)?;
+    check_inputs_compatible(input)?;
     if let Some(source_cap) = workflow_cost_cap(input.old_ir)
         && workflow_cost_cap(input.new_ir).is_none_or(|cap| cap > source_cap)
     {
@@ -734,10 +734,43 @@ fn canonical_default(field: &Value) -> Option<&Value> {
     field.get("default").filter(|v| !v.is_null())
 }
 
-fn check_inputs_compatible(
-    old_inputs: &[Value],
-    new_inputs: &[Value],
-) -> Result<(), MigrationError> {
+fn default_is_constant_literal(default: &Value) -> bool {
+    let expr = default.get("expression").unwrap_or(default);
+    expr.as_object()
+        .is_some_and(|obj| obj.len() == 1 && obj.contains_key("literal"))
+}
+
+fn pin_policy_and_env_identical(old_bytes: &[u8], new_bytes: &[u8]) -> bool {
+    if let (Ok(old), Ok(new)) = (
+        serde_json::from_slice::<super::pin::LocalPin>(old_bytes),
+        serde_json::from_slice::<super::pin::LocalPin>(new_bytes),
+    ) {
+        return old.policy_digest == new.policy_digest
+            && old.environment_digest == new.environment_digest;
+    }
+    if let (Ok(old), Ok(new)) = (
+        serde_json::from_slice::<crate::publication::Pin>(old_bytes),
+        serde_json::from_slice::<crate::publication::Pin>(new_bytes),
+    ) {
+        return old.env_digest == new.env_digest && old.lock_digest == new.lock_digest;
+    }
+    if let (Ok(old), Ok(new)) = (
+        serde_json::from_slice::<Value>(old_bytes),
+        serde_json::from_slice::<Value>(new_bytes),
+    ) && old["schema"].as_str() == Some("afl/execution-pin@1")
+        && new["schema"].as_str() == Some("afl/execution-pin@1")
+    {
+        return old.get("policy") == new.get("policy")
+            && old.get("policy_digest") == new.get("policy_digest")
+            && old.get("env") == new.get("env")
+            && old.get("environment_digest") == new.get("environment_digest");
+    }
+    false
+}
+
+fn check_inputs_compatible(input: &VerificationInput<'_>) -> Result<(), MigrationError> {
+    let old_inputs = &input.old_ir.inputs;
+    let new_inputs = &input.new_ir.inputs;
     let old_map: BTreeMap<&str, &Value> = old_inputs
         .iter()
         .filter_map(|v| Some((v.get("name")?.as_str()?, v)))
@@ -746,6 +779,18 @@ fn check_inputs_compatible(
         .iter()
         .filter_map(|v| Some((v.get("name")?.as_str()?, v)))
         .collect();
+
+    let structural_checked = crate::reducer::check_structural_inputs_equal(
+        input.old_ir,
+        input.old_pin_bytes,
+        input.new_ir,
+        input.new_pin_bytes,
+    )
+    .map_err(|_| {
+        MigrationError::PinIncompatible(
+            "existing input resolves to a different value under target pin".into(),
+        )
+    })?;
 
     for (name, old_field) in &old_map {
         let Some(new_field) = new_map.get(name) else {
@@ -761,6 +806,24 @@ fn check_inputs_compatible(
             return Err(MigrationError::PinIncompatible(format!(
                 "input `{name}` type, constraint, or default changed in target pin"
             )));
+        }
+        if !structural_checked
+            && let Some(default) = canonical_default(old_field)
+            && !default_is_constant_literal(default)
+        {
+            let explicitly_supplied = input.source_execution.as_ref().is_some_and(|src| {
+                src.binding
+                    .inputs
+                    .as_object()
+                    .is_some_and(|obj| obj.contains_key(*name))
+            });
+            if !explicitly_supplied
+                && !pin_policy_and_env_identical(input.old_pin_bytes, input.new_pin_bytes)
+            {
+                return Err(MigrationError::PinIncompatible(format!(
+                    "input `{name}` has a dynamic default and target pin policy or environment changed"
+                )));
+            }
         }
     }
 
