@@ -49,12 +49,8 @@ pub use inference::{
 use protocol::{
     AgentMessage, ArtifactResult, Call, DurableCall, EffectClass, Hello, HostMessage,
     InferenceResult, InvocationIdentity, InvocationMode, MAX_FRAME_BYTES, MountHandle,
-    MountTransport, ObservedUsage, SuspendInitiation,
+    MountTransport, ObservedUsage, SuspendInitiation, ToolDescriptor,
 };
-use protocol::{
-    PermitResult, Protocol, ToolDescriptor, WatchOutcome, WatchReply, read_frame, write_frame,
-};
-use protocol::{MAX_FRAME_BYTES, ToolDescriptor};
 #[cfg(unix)]
 use protocol::{PermitResult, Protocol, WatchOutcome, WatchReply, read_frame, write_frame};
 use serde_json::Value;

@@ -241,12 +241,10 @@ fn issue_free_open_pr_requires_exclusions_for_the_exact_candidate() {
 
 #[test]
 fn deferrals_and_unknown_operations_fail_closed() {
-    for (source, code) in [
-        (
-            include_str!("../../afl-lang/tests/fixtures/parquet-etl.afl"),
-            "E0901",
-        ),
-    ] {
+    for (source, code) in [(
+        include_str!("../../afl-lang/tests/fixtures/parquet-etl.afl"),
+        "E0901",
+    )] {
         reject(source, code);
     }
     verify(include_str!(
