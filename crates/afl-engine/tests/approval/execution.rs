@@ -3417,6 +3417,8 @@ readiness_timeout_ms = 15000
             )),
             _ => unreachable!(),
         }
+    }
+}
 
 #[test]
 fn cutover_checks_completed_decision_hook_trigger_scope_and_operation() {
