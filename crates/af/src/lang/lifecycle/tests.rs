@@ -3821,7 +3821,7 @@ workflow unavailable {{
         let f = Fixture::new();
         let listener = configure(&f, "unsupported-backend");
         f.write("inputs.json", "{}");
-        let pin = f.pin(&model_workflow(PROVIDER_WORKFLOW), true);
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
         let refused = f.run(
             &[
                 "auth-challenge",
@@ -3848,7 +3848,7 @@ workflow unavailable {{
         let f = Fixture::new();
         let _listener = configure(&f, "afl-https-inference");
         f.write("inputs.json", "{}");
-        let pin = f.pin(&model_workflow(PROVIDER_WORKFLOW), true);
+        let pin = f.pin(PROVIDER_WORKFLOW, true);
         let challenge = f.requester_challenge(&pin);
         let preimage: Value =
             serde_json::from_str(challenge["canonical_preimage_jcs"].as_str().unwrap()).unwrap();
