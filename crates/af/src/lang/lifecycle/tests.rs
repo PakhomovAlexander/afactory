@@ -5133,7 +5133,14 @@ workflow unavailable {
 
         // Widening max_wall or max_active_wall on migration must be refused.
         let err_wall = f.json(
-            &["restart", &source_run, "--pin", &wider_wall_pin, "--from", "second"],
+            &[
+                "restart",
+                &source_run,
+                "--pin",
+                &wider_wall_pin,
+                "--from",
+                "second",
+            ],
             3,
             None,
         );
@@ -5145,7 +5152,14 @@ workflow unavailable {
             "unexpected wider_wall error: {err_wall}"
         );
         let err_active = f.json(
-            &["restart", &source_run, "--pin", &wider_active_pin, "--from", "second"],
+            &[
+                "restart",
+                &source_run,
+                "--pin",
+                &wider_active_pin,
+                "--from",
+                "second",
+            ],
             3,
             None,
         );
@@ -5179,7 +5193,14 @@ workflow unavailable {
 
         // First migration preserves run_clock across cutover.
         let migrated_1 = f.json(
-            &["restart", &source_run, "--pin", &next_pin, "--from", "second"],
+            &[
+                "restart",
+                &source_run,
+                "--pin",
+                &next_pin,
+                "--from",
+                "second",
+            ],
             0,
             None,
         );
@@ -5197,7 +5218,14 @@ workflow unavailable {
 
         // Second repeated migration preserves the same run_clock floor and boot continuity.
         let migrated_2 = f.json(
-            &["restart", &target_1, "--pin", &next_pin, "--from", "second"],
+            &[
+                "restart",
+                &target_1,
+                "--pin",
+                &next_pin,
+                "--from",
+                "second",
+            ],
             0,
             None,
         );
