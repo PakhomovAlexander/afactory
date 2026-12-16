@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 32;
+const VERSION: i32 = 33;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -205,7 +205,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@32'),
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@33'),
         revision INTEGER NOT NULL CHECK (revision >= 0)
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (

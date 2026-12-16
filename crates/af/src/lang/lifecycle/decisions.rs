@@ -81,7 +81,8 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let state = State::locate(false)?;
     let mut store = state.store(false)?;
     let host = host::Host::load()?;
-    let clustered = super::cluster_slot::bound(&state, &args.run.run_id)?;
+    let root = approval::recorded_root_id(&store, &args.run.run_id).map_err(refused)?;
+    let clustered = super::cluster_slot::bound(&state, &root)?;
     let (context, mut pin) = load_run_pin(
         &state,
         &mut store,
@@ -93,10 +94,8 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let at = if args.inspect {
         now()?
     } else if clustered {
-        let root = approval::recorded_root_id(&store, &context.run_id).map_err(refused)?;
         store.run_utc_upper(&root, now()?).map_err(refused)?
     } else {
-        let root = approval::recorded_root_id(&store, &context.run_id).map_err(refused)?;
         store.record_run_utc_upper(&root, now()?).map_err(refused)?
     };
     approval::check_run(&context, &pin.trust, &host.revoked_principals, at).map_err(refused)?;
@@ -136,7 +135,12 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             &serde_json::to_string_pretty(&document).map_err(invalid)?,
         );
     }
-    let slot = super::cluster_slot::Slot::open(&state, &mut store, &context, &host)?;
+    let slot = if root == context.run_id {
+        super::cluster_slot::Slot::open(&state, &mut store, &context, &host)?
+    } else {
+        let (root_context, _) = load_run_pin(&state, &mut store, &root, &host, false, false)?;
+        super::cluster_slot::Slot::open(&state, &mut store, &root_context, &host)?
+    };
     if slot.is_some() {
         (_, pin) = load_run_pin(&state, &mut store, &context.run_id, &host, false, true)?;
         inputs = run_inputs(&state, &context)?;

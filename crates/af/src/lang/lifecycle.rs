@@ -986,7 +986,9 @@ fn advance<'a>(
         slot.check().map_err(refused)?;
     }
     if let Some(status) = terminal(store, context)? {
-        if let Some(slot) = slot {
+        if let Some(slot) = slot
+            && slot.run_id() == run
+        {
             slot.complete()?;
         }
         return Ok(status);
@@ -1078,7 +1080,9 @@ fn advance<'a>(
             &serde_json::to_vec(&document).map_err(invalid)?,
         )
         .map_err(refused)?;
-    if let Some(slot) = slot {
+    if let Some(slot) = slot
+        && slot.run_id() == run
+    {
         slot.complete()?;
     }
     Ok(Status::terminal(context, outcome))

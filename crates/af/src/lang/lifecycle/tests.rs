@@ -5554,6 +5554,125 @@ fn clustered_run_refuses_to_resume_without_its_admitted_profile() {
     );
 }
 
+#[test]
+fn clustered_child_decision_respects_root_slot_ownership_and_takeover() {
+    use afl_engine::cluster::{ClusterCoordinator, EtcdBackend, SlotLifecycle};
+
+    let Some(etcd) = etcd_process::EtcdProcess::start() else {
+        return;
+    };
+    let f = Fixture::new();
+    let mut trust: toml::Table =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    trust.remove("root_signatures");
+    trust.remove("policy_admin_signatures");
+    trust["packages"]["@std/control@1"]["allowed_ops"] =
+        toml::Value::try_from(json!(["decide", "spawn_subrun"])).unwrap();
+    trust["workflows"]["gated"]["allowed_ops"] = toml::Value::try_from(json!([
+        "@std/control@1.spawn_subrun@1",
+        "@std/control@1.decide@1"
+    ]))
+    .unwrap();
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "host.toml",
+        &format!(
+            "{host}\n[cluster]\nprofile = \"unused-by-test\"\ntest_endpoint = {:?}\n",
+            etcd.endpoint
+        ),
+    );
+    let checksum = digest(b"fixture");
+    let content = format!("artifact:{checksum}@text/plain:7");
+    let child_pin = f.pin_source("child/child.afl", DECISION, true);
+    let parent_source = format!(
+        r#"afl 1
+import "@std/control@1" as control
+workflow gated {{
+  inputs {{ content: Artifact<text/plain>, checksum: Text }}
+  limits {{ max_wall: 1m, max_active_wall: 30s, max_subrun_depth: 1 }}
+  step child = call control.spawn_subrun@1(
+    target: "gated",
+    pin_digest: "{child_pin}",
+    inputs: {{ content: in.content, checksum: in.checksum }},
+    child_max_active_wall: 20s,
+    child_max_wall: 40s,
+    child_admission_wait: 5s,
+    parent_slot_reacquire_wait: 5s
+  )
+  outputs {{ complete: true }}
+}}
+"#
+    );
+    f.write(
+        "inputs.json",
+        &json!({"content": content, "checksum": checksum}).to_string(),
+    );
+    let parent_pin = f.pin(&parent_source, true);
+    let challenge = f.requester_challenge(&parent_pin);
+    let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, preimage.as_bytes());
+    let run: Value = serde_json::from_str(preimage).unwrap();
+    let root_id = run["run"]["run_id"].as_str().unwrap().to_owned();
+
+    let started = f.json(&Fixture::signed_args(&parent_pin, &challenge, &proof), 0, None);
+    assert_eq!(started["status"], "waiting_decision");
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let child_id: String = db
+        .query_row(
+            "SELECT run_id FROM runs WHERE run_id != ?1",
+            rusqlite::params![&root_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let inspect = f.json(&["decide", &child_id, "--step", "allow", "--inspect"], 0, None);
+    let decision_preimage = fixture_jcs(&inspect["choice_preimages"]["yes"]["canonical_jcs_object"]);
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": decision_preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, decision_preimage.as_bytes())}],
+    });
+
+    // Acquire the root slot with a competing lease: child decision MUST be refused and leave the decision pending.
+    let mut coord =
+        ClusterCoordinator::connect_etcd(vec![etcd.endpoint.clone()], Default::default()).unwrap();
+    let lease = coord.backend_mut().grant_lease(30).unwrap();
+    let _fence = coord
+        .acquire_slot(&root_id, "root", "competing-owner", 0, Some(lease))
+        .unwrap();
+    let head_before = coord.root_journal_head(&root_id).unwrap();
+    f.json(
+        &["decide", &child_id, "--step", "allow", "--choice", "yes"],
+        3,
+        Some(&receipt),
+    );
+    let uses_while_owned: i64 = db
+        .query_row("SELECT count(*) FROM decision_uses", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(uses_while_owned, 0);
+
+    // Revoke the competing lease: child decision MUST now succeed through the fenced root slot without retiring root.
+    coord.backend_mut().revoke_lease(lease).unwrap();
+    let settled = f.json(
+        &["decide", &child_id, "--step", "allow", "--choice", "yes"],
+        0,
+        Some(&receipt),
+    );
+    assert_eq!(settled["status"], "succeeded");
+    assert_eq!(settled["run_id"], child_id);
+    let head_after_child = coord.root_journal_head(&root_id).unwrap();
+    assert_ne!(head_after_child, head_before);
+    let (slot_after_child, _) = coord.read_slot(&root_id, "root").unwrap();
+    assert_ne!(slot_after_child.state, SlotLifecycle::Completed);
+
+    // Resuming the root now completes the parent and retires the root slot.
+    let completed = f.json(&["resume", &root_id], 0, None);
+    assert_eq!(completed["status"], "succeeded");
+    assert_eq!(completed["run_id"], root_id);
+    let (slot_final, _) = coord.read_slot(&root_id, "root").unwrap();
+    assert_eq!(slot_final.state, SlotLifecycle::Completed);
+}
+
 fn stage_7d_command(f: &Fixture, args: &[&str]) -> Command {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args([

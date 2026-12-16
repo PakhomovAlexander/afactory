@@ -459,7 +459,7 @@ fn private_store_replays_exact_run_and_structural_checkpoints() {
 #[test]
 fn refusal_preserves_main_and_wal_bytes() {
     let dir = tempdir().unwrap();
-    for version in [18, 20, 21, 22, 24, 25] {
+    for version in [18, 20, 21, 22, 24, 25, 32, 33] {
         let path = dir.path().join(format!("foreign-{version}.sqlite"));
         let legacy = Connection::open(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1700,4 +1700,26 @@ fn rejected_provider_usage_survives_reopen_and_counts_against_run_budget() {
         store.reserve_operation(&next, budget),
         Err(Error::Budget)
     ));
+}
+
+#[test]
+fn refuses_previous_store_v32_layout() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("previous-v32.sqlite");
+    let legacy = Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    legacy
+        .pragma_update(None, "application_id", i32::from_be_bytes(*b"AFL\0"))
+        .unwrap();
+    legacy.pragma_update(None, "user_version", 32).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE store_identity (
+                 format TEXT PRIMARY KEY CHECK (format = 'afl/store@32')
+             ) STRICT, WITHOUT ROWID;
+             INSERT INTO store_identity VALUES ('afl/store@32');",
+        )
+        .unwrap();
+    drop(legacy);
+    assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
 }

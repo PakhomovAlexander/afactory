@@ -255,6 +255,10 @@ impl Slot {
         Ok(Some(slot))
     }
 
+    pub(super) fn run_id(&self) -> &str {
+        &self.ownership.run_id
+    }
+
     pub(super) fn check(&self) -> afl_engine::reducer::Result<()> {
         self.ownership
             .check()
