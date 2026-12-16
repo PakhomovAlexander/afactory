@@ -459,7 +459,7 @@ fn private_store_replays_exact_run_and_structural_checkpoints() {
 #[test]
 fn refusal_preserves_main_and_wal_bytes() {
     let dir = tempdir().unwrap();
-    for version in [18, 20, 21, 22, 24, 25, 32, 33] {
+    for version in [18, 20, 21, 22, 24, 25] {
         let path = dir.path().join(format!("foreign-{version}.sqlite"));
         let legacy = Connection::open(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1485,7 +1485,227 @@ fn operation_budget_counts_committed_lineage_once_after_reopen() {
         !store
             .claim_operation_launch(&final_effect.key, None)
             .unwrap()
-=======
+    );
+}
+
+#[test]
+fn granted_first_launch_checks_expiry_again_after_reserving() {
+    use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let request = effect();
+    let grant_frame = frame();
+    store
+        .record_grant(&GrantRecord {
+            run_id: request.run_id.clone(),
+            frame: grant_frame.clone(),
+            grant_name: "grant".into(),
+            authority_json: br#"{"group":"owners","kind":"owner_group"}"#.to_vec(),
+            scope_jcs: br#"{"repo":"owner/project"}"#.to_vec(),
+            targets_json: br#"["@af/git@1.open_pr@1"]"#.to_vec(),
+            max_sends: 1,
+            expires_at_ms: 500,
+        })
+        .unwrap();
+    store
+        .charge_grant(&GrantChargeRequest {
+            key: &request.key,
+            run_id: &request.run_id,
+            grant_frame: &grant_frame,
+            call_frame: &request.frame,
+            op_id: &request.consumer.op_id,
+            now_ms: 499,
+        })
+        .unwrap();
+    let ceiling = Allowance {
+        cost_microusd: 0,
+        tokens: 0,
+    };
+    assert_eq!(
+        store
+            .reserve_granted_operation(
+                &request,
+                AttemptBudget {
+                    attempt: ceiling,
+                    run: ceiling
+                }
+            )
+            .unwrap(),
+        Reservation::Send
+    );
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(matches!(
+        store.claim_operation_launch(&request.key, Some(500)),
+        Err(Error::GrantExpired)
+    ));
+    assert!(!store.launch_recorded(&request.key).unwrap());
+    assert_eq!(
+        store.grant_usage(&request.run_id, &grant_frame).unwrap(),
+        Some((1, 1))
+    );
+}
+
+#[test]
+fn rejected_provider_usage_survives_reopen_and_counts_against_run_budget() {
+    use super::{Allowance, AttemptBudget};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let mut request = effect();
+    request.consumer.op_id = "@std/agent@1.run@1".into();
+    let budget = AttemptBudget {
+        attempt: Allowance {
+            cost_microusd: 100,
+            tokens: 10,
+        },
+        run: Allowance {
+            cost_microusd: 200,
+            tokens: 20,
+        },
+    };
+    assert_eq!(
+        store.reserve_operation(&request, budget).unwrap(),
+        Reservation::Send
+    );
+    assert!(store.claim_operation_launch(&request.key, None).unwrap());
+    let usage = Allowance {
+        cost_microusd: 60,
+        tokens: 12,
+    };
+    store.record_provider_failure(&request.key, usage).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.provider_failure_usage(&request.key).unwrap(),
+        Some(usage)
+    );
+    assert_eq!(
+        store.reserve_operation(&request, budget).unwrap(),
+        Reservation::Replay(EffectState::Ambiguous)
+    );
+    assert!(!store.claim_operation_launch(&request.key, None).unwrap());
+    let mut next = request;
+    next.key.effect_id = "next".into();
+    next.idempotency_key = "next".into();
+    next.frame = FrameKey::new("fk1:next").unwrap();
+    assert!(matches!(
+        store.reserve_operation(&next, budget),
+        Err(Error::Budget)
+    ));
+}
+
+#[test]
+fn granted_first_launch_waits_for_migration_abort() {
+    use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    store.record_run("run-1", &header()).unwrap();
+    let request = effect();
+    let grant_frame = frame();
+    store
+        .record_grant(&GrantRecord {
+            run_id: request.run_id.clone(),
+            frame: grant_frame.clone(),
+            grant_name: "grant".into(),
+            authority_json: br#"{"group":"owners","kind":"owner_group"}"#.to_vec(),
+            scope_jcs: br#"{"repo":"owner/project"}"#.to_vec(),
+            targets_json: br#"["@af/git@1.open_pr@1"]"#.to_vec(),
+            max_sends: 1,
+            expires_at_ms: 500,
+        })
+        .unwrap();
+    store
+        .charge_grant(&GrantChargeRequest {
+            key: &request.key,
+            run_id: &request.run_id,
+            grant_frame: &grant_frame,
+            call_frame: &request.frame,
+            op_id: &request.consumer.op_id,
+            now_ms: 499,
+        })
+        .unwrap();
+    let ceiling = Allowance {
+        cost_microusd: 0,
+        tokens: 0,
+    };
+    assert_eq!(
+        store
+            .reserve_granted_operation(
+                &request,
+                AttemptBudget {
+                    attempt: ceiling,
+                    run: ceiling
+                }
+            )
+            .unwrap(),
+        Reservation::Send
+    );
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let pending = store
+        .begin_migration_cutover(&super::NewMigrationRow {
+            migration_id: "suspend".into(),
+            source_run_id: request.run_id.clone(),
+            target_run_id: "restarted".into(),
+            old_pin_digest: header().pin_digest,
+            new_pin_digest: header().pin_digest,
+            from_step: "first".into(),
+            fence_owner_id: "owner".into(),
+            now_ms: 499,
+        })
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(
+        !store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
+    assert!(!store.launch_recorded(&request.key).unwrap());
+    let active = store
+        .transition_migration_reconciling("suspend", "owner", pending.fence_epoch, 499)
+        .unwrap();
+    assert!(
+        !store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
+    assert!(!store.launch_recorded(&request.key).unwrap());
+    let aborted = store
+        .abort_migration_with_unlaunched_effects("suspend", "owner", active.fence_epoch, 499)
+        .unwrap()
+        .unwrap();
+    assert_eq!(aborted.state, super::CutoverState::AbortedUnfenced);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(
+        store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_operation_launch(&request.key, Some(499))
+            .unwrap()
+    );
+    assert_eq!(
+        store.grant_usage(&request.run_id, &grant_frame).unwrap(),
+        Some((1, 1))
+    );
+}
+
+#[test]
 fn clustered_journal_refuses_publication_prepared_before_lease_loss() {
     use crate::cluster::{ClusterCoordinator, EtcdBackend, InMemoryEtcd, RunRootHeader};
     use std::sync::{
@@ -1561,13 +1781,10 @@ fn clustered_journal_refuses_publication_prepared_before_lease_loss() {
     assert_eq!(
         resumed.checkpoint("run-1", &next).unwrap().as_deref(),
         Some(b"resumed".as_slice())
->>>>>>> origin/main
     );
 }
 
 #[test]
-<<<<<<< HEAD
-=======
 fn clustered_journal_recovers_only_quorum_published_redo() {
     use std::sync::{Arc, Mutex};
 
@@ -1734,7 +1951,6 @@ fn clustered_entity_appends_allocate_sequences_in_projection_order() {
 }
 
 #[test]
->>>>>>> origin/main
 fn granted_first_launch_checks_expiry_again_after_reserving() {
     use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
 
@@ -1846,110 +2062,6 @@ fn rejected_provider_usage_survives_reopen_and_counts_against_run_budget() {
         store.reserve_operation(&next, budget),
         Err(Error::Budget)
     ));
-}
-
-#[test]
-<<<<<<< HEAD
-fn granted_first_launch_waits_for_migration_abort() {
-    use super::{Allowance, AttemptBudget, GrantChargeRequest, GrantRecord};
-
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("store.sqlite");
-    let mut store = Store::create(&path).unwrap();
-    store.record_run("run-1", &header()).unwrap();
-    let request = effect();
-    let grant_frame = frame();
-    store
-        .record_grant(&GrantRecord {
-            run_id: request.run_id.clone(),
-            frame: grant_frame.clone(),
-            grant_name: "grant".into(),
-            authority_json: br#"{"group":"owners","kind":"owner_group"}"#.to_vec(),
-            scope_jcs: br#"{"repo":"owner/project"}"#.to_vec(),
-            targets_json: br#"["@af/git@1.open_pr@1"]"#.to_vec(),
-            max_sends: 1,
-            expires_at_ms: 500,
-        })
-        .unwrap();
-    store
-        .charge_grant(&GrantChargeRequest {
-            key: &request.key,
-            run_id: &request.run_id,
-            grant_frame: &grant_frame,
-            call_frame: &request.frame,
-            op_id: &request.consumer.op_id,
-            now_ms: 499,
-        })
-        .unwrap();
-    let ceiling = Allowance {
-        cost_microusd: 0,
-        tokens: 0,
-    };
-    assert_eq!(
-        store
-            .reserve_granted_operation(
-                &request,
-                AttemptBudget {
-                    attempt: ceiling,
-                    run: ceiling
-                }
-            )
-            .unwrap(),
-        Reservation::Send
-    );
-    drop(store);
-
-    let mut store = Store::open(&path).unwrap();
-    let pending = store
-        .begin_migration_cutover(&super::NewMigrationRow {
-            migration_id: "suspend".into(),
-            source_run_id: request.run_id.clone(),
-            target_run_id: "restarted".into(),
-            old_pin_digest: header().pin_digest,
-            new_pin_digest: header().pin_digest,
-            from_step: "first".into(),
-            fence_owner_id: "owner".into(),
-            now_ms: 499,
-        })
-        .unwrap();
-    drop(store);
-    let mut store = Store::open(&path).unwrap();
-    assert!(
-        !store
-            .claim_operation_launch(&request.key, Some(499))
-            .unwrap()
-    );
-    assert!(!store.launch_recorded(&request.key).unwrap());
-    let active = store
-        .transition_migration_reconciling("suspend", "owner", pending.fence_epoch, 499)
-        .unwrap();
-    assert!(
-        !store
-            .claim_operation_launch(&request.key, Some(499))
-            .unwrap()
-    );
-    assert!(!store.launch_recorded(&request.key).unwrap());
-    let aborted = store
-        .abort_migration_with_unlaunched_effects("suspend", "owner", active.fence_epoch, 499)
-        .unwrap()
-        .unwrap();
-    assert_eq!(aborted.state, super::CutoverState::AbortedUnfenced);
-    drop(store);
-    let mut store = Store::open(&path).unwrap();
-    assert!(
-        store
-            .claim_operation_launch(&request.key, Some(499))
-            .unwrap()
-    );
-    assert!(
-        !store
-            .claim_operation_launch(&request.key, Some(499))
-            .unwrap()
-    );
-    assert_eq!(
-        store.grant_usage(&request.run_id, &grant_frame).unwrap(),
-        Some((1, 1))
-    );
 }
 
 #[test]

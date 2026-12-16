@@ -5218,14 +5218,7 @@ workflow unavailable {
 
         // Second repeated migration preserves the same run_clock floor and boot continuity.
         let migrated_2 = f.json(
-            &[
-                "restart",
-                &target_1,
-                "--pin",
-                &next_pin,
-                "--from",
-                "second",
-            ],
+            &["restart", &target_1, "--pin", &next_pin, "--from", "second"],
             0,
             None,
         );
