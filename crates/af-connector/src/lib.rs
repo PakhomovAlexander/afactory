@@ -8,13 +8,10 @@ pub use af_extension::windows_confinement;
 #[cfg(target_os = "linux")]
 pub use af_extension::worker_namespace_terminated;
 pub use af_extension::{
-    AppContainerProfile, ArtifactMount, EXT_TEST_REPORT_SCHEMA, Error, ExtTestReport,
-    HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
-    InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError, Invocation,
-    JobObjectPolicy, LockedTargetKey, LockedTargetResult, Operation, OsPlatform,
-    PlatformTestResult, ReadPermit, TargetTestStatus, WaitIdentity, WfpBlockAllPolicy,
-    WinMappingAccess, WinRoMapping, WindowsSandboxSpec, WorkerFence, recovered_response,
-    schema_digest,
+    AppContainerProfile, EXT_TEST_REPORT_SCHEMA, Error, ExtTestReport, JobObjectPolicy,
+    LockedTargetKey, LockedTargetResult, Operation, OsPlatform, PlatformTestResult,
+    TargetTestStatus, WaitIdentity, WfpBlockAllPolicy, WinMappingAccess, WinRoMapping,
+    WindowsSandboxSpec, WorkerFence, recovered_response, schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{
