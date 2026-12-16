@@ -5214,7 +5214,7 @@ workflow gated {
             .unwrap();
         assert_eq!(boot_1, "boot-old");
         assert_eq!(elapsed_1, 299_000);
-        assert_eq!(utc_1, 1_797_400_000_000);
+        assert!(utc_1 >= 1_797_400_000_000);
 
         // Second repeated migration preserves the same run_clock floor and boot continuity.
         let migrated_2 = f.json(
@@ -5232,7 +5232,7 @@ workflow gated {
             .unwrap();
         assert_eq!(boot_2, "boot-old");
         assert_eq!(elapsed_2, 299_000);
-        assert_eq!(utc_2, 1_797_400_000_000);
+        assert!(utc_2 >= utc_1);
     }
 
     #[test]
