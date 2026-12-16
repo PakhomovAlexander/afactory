@@ -22,7 +22,9 @@ mod steps;
 pub mod trust;
 pub mod value;
 
-pub use authority::{OwnerGroups, distinct_signers};
+pub use authority::{
+    INSPECT_CANDIDATE, OwnerGroups, candidate_observation_matches, distinct_signers,
+};
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 
 /// Maximum nesting depth permitted for recursive `@std/control@1.spawn_subrun@1`

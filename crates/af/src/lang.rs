@@ -20,6 +20,7 @@ mod scaffold;
 mod simulation;
 mod trust;
 mod watch;
+mod worker;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
@@ -97,6 +98,8 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: run_report::Command,
     },
+    /// Run a remote AFL pool worker server holding authoritative launch.lock
+    Worker(worker::WorkerArgs),
 }
 
 #[derive(Debug, Args)]
@@ -233,6 +236,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::OpenPr(args) => run_report::open_pr(args),
         Command::Merge(args) => run_report::merge(args),
         Command::RunReport { command } => run_report::run(command),
+        Command::Worker(args) => worker::run(args),
     }
 }
 

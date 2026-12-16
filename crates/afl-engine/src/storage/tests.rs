@@ -1587,6 +1587,21 @@ fn rejected_provider_usage_survives_reopen_and_counts_against_run_budget() {
         store.provider_failure_usage(&request.key).unwrap(),
         Some(usage)
     );
+    // Replaying the exact same signed failure receipt is idempotent without double-charging.
+    store.record_provider_failure(&request.key, usage).unwrap();
+    assert_eq!(
+        store.provider_failure_usage(&request.key).unwrap(),
+        Some(usage)
+    );
+    // A conflicting failure receipt for the same attempt is rejected.
+    let conflicting = Allowance {
+        cost_microusd: usage.cost_microusd + 1,
+        tokens: usage.tokens,
+    };
+    assert!(matches!(
+        store.record_provider_failure(&request.key, conflicting),
+        Err(Error::Conflict(_))
+    ));
     assert_eq!(
         store.reserve_operation(&request, budget).unwrap(),
         Reservation::Replay(EffectState::Ambiguous)

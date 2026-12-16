@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AFL pool worker invocation record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "request", "floor", "response"],
+  "properties": {
+    "schema": {"const": "afl/worker-invocation@1"},
+    "floor": {"type": "integer", "minimum": 12884901888},
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema", "pool_id", "worker_fingerprint", "lease_id", "adapter_digest",
+        "run_id", "frame", "idempotency_key", "operation", "arguments", "read_only", "timeout_ms"
+      ],
+      "properties": {
+        "schema": {"const": "afl/remote-worker-dispatch@1"},
+        "pool_id": {"type": "string"},
+        "worker_fingerprint": {"type": "string"},
+        "lease_id": {"const": ""},
+        "adapter_digest": {"type": "string"},
+        "run_id": {"type": "string"},
+        "frame": {"type": "string"},
+        "idempotency_key": {"type": "string", "minLength": 1},
+        "operation": {"type": "string"},
+        "provider": {"type": "string"},
+        "arguments": true,
+        "tools": {"type": "array"},
+        "read_only": {"type": "boolean"},
+        "ceiling": {"$ref": "#/$defs/allowance"},
+        "timeout_ms": {"type": "integer", "minimum": 1}
+      }
+    },
+    "response": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "schema", "worker_fingerprint", "adapter_digest", "idempotency_key",
+        "result_digest", "result", "signature"
+      ],
+      "properties": {
+        "schema": {"const": "afl/remote-worker-dispatch-result@1"},
+        "worker_fingerprint": {"type": "string"},
+        "adapter_digest": {"type": "string"},
+        "idempotency_key": {"type": "string"},
+        "result_digest": {"type": "string"},
+        "result": true,
+        "usage": {"$ref": "#/$defs/allowance"},
+        "signature": {"type": "string"}
+      }
+    }
+  },
+  "$defs": {
+    "allowance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tokens", "cost_microusd"],
+      "properties": {
+        "tokens": {"type": "integer", "minimum": 0},
+        "cost_microusd": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

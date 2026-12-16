@@ -185,6 +185,9 @@ mod tests {
             memory_snapshots: Vec::new(),
             read_only: true,
             result_type: &Value::Null,
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
         };
         let completed_at = ClockEvidence {
             boot_id: "boot".into(),

@@ -473,3 +473,30 @@ fn native_permit_requires_exact_invocation_and_program_and_observes_cancellation
         Err(Error::Cancelled)
     );
 }
+
+#[test]
+fn inference_recovery_requires_the_original_identity_and_version() {
+    use crate::protocol::InvocationIdentity;
+    let identity = InvocationIdentity {
+        idempotency_key: "provider-recovery".into(),
+        request_digest: format!("sha256:{}", "1".repeat(64)),
+    };
+    let mut receipt = json!({
+        "schema": "afl/inference-completed@1", "identity":identity,
+        "response": "event: response.completed\ndata: {}\n\n",
+    });
+    let decode = |value: &Value| recovered_response(&serde_json::to_vec(value).unwrap(), &identity);
+    let schema = crate::tests::pool_worker_evidence_schema();
+    assert!(schema.is_valid(&receipt));
+    assert_eq!(
+        decode(&receipt).unwrap(),
+        b"event: response.completed\ndata: {}\n\n"
+    );
+    receipt["identity"]["request_digest"] = json!(format!("sha256:{}", "2".repeat(64)));
+    assert!(decode(&receipt).is_err());
+    receipt["identity"] = json!(identity);
+    receipt["schema"] = json!("afl/inference-completed@0");
+    assert!(!schema.is_valid(&receipt));
+    assert!(decode(&receipt).is_err());
+    assert!(decode(&json!({"status":"unknown"})).is_err());
+}

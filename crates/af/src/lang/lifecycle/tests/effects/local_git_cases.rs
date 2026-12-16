@@ -1325,6 +1325,9 @@ workflow local_git_fixture {
             cancellation: &std::sync::atomic::AtomicBool::new(false),
             memory_bindings: Vec::new(),
             memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
         };
         let sample = || {
             Ok(afl_engine::publication::LiveAdmission {

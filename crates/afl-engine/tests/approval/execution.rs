@@ -2799,6 +2799,626 @@ workflow provider_call {
 mod rejected_output;
 
 #[test]
+fn input_selected_max_cost_usd_enforces_bound_input_ceiling_on_run_and_replay() {
+    const SOURCE: &str = r#"afl 1
+workflow provider_call {
+  inputs {
+    budget_usd: Int<1..200>
+  }
+  limits { max_active_wall: 3m, max_wall: 3m, max_cost_usd: in.budget_usd }
+  agent worker {
+    provider: env.local
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx { include: ["hello"], max_tokens: 8, on_overflow: fail }
+  step first = agent.run(agent: worker, context: ctx)
+  step second = agent.run(agent: worker, context: ctx)
+  outputs { blockers: second.blockers }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let trust_doc = fixture.trust_document();
+    let trust = VerifiedTrust::verify(&trust_doc, &fixture.anchor(), NOW).unwrap();
+    let program = pinned(dir.path(), Some(SOURCE));
+    let inputs = json!({"budget_usd": 40});
+    let policy = json!({});
+    let exec_pin = ExecutionPolicy {
+        origin: ClockEvidence {
+            boot_id: "fixture-boot".into(),
+            boot_ms: 0,
+            utc_lower_ms: NOW,
+            utc_upper_ms: NOW,
+        },
+        max_slew_ppm: 100_500,
+        // Host run ceiling is 200 USD (matching the range max), so only the bound
+        // input (40 USD) will cap the second 25 USD attempt (25 + 25 = 50 > 40).
+        run_ceiling: Allowance {
+            cost_microusd: 200_000_000,
+            tokens: 100,
+        },
+        operations: BTreeMap::new(),
+        providers: BTreeMap::from([(
+            "local".into(),
+            OperationPin {
+                adapter_digest: digest('b'),
+                authority_instance_id: "fixture-provider".into(),
+                kind: DispatchKind::Provider,
+                ceiling: Allowance {
+                    cost_microusd: 25_000_000,
+                    tokens: 16,
+                },
+            },
+        )]),
+    };
+    let run_ctx = program
+        .execution_context(run(&trust, false), &inputs, &policy, &exec_pin)
+        .unwrap();
+    let store_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&store_path).unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &run_ctx,
+        &Admission {
+            trust: &trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+
+    struct BudgetHost<'a> {
+        trust: VerifiedTrust,
+        pin: &'a ExecutionPolicy,
+        cancellation: AtomicBool,
+        dispatched: Cell<u32>,
+    }
+    impl Adapter for BudgetHost<'_> {
+        fn dispatch(&self, _call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
+            self.dispatched.set(self.dispatched.get() + 1);
+            Ok(json!({"blockers": 0, "summary": "ok"}))
+        }
+    }
+    impl Host for BudgetHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.trust
+        }
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: ClockEvidence {
+                    boot_id: "fixture-boot".into(),
+                    boot_ms: 10,
+                    utc_lower_ms: NOW + 10,
+                    utc_upper_ms: NOW + 10,
+                },
+                observed_utc_ms: NOW + 10,
+            })
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancellation
+        }
+        fn adapter(&self, _call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            Ok((self, &self.pin.providers["local"]))
+        }
+        fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let host = BudgetHost {
+        trust,
+        pin: &exec_pin,
+        cancellation: AtomicBool::new(false),
+        dispatched: Cell::new(0),
+    };
+    // First attempt (25 USD) completes; second attempt (25 USD -> 50 USD total) exceeds 40 USD!
+    let err = program
+        .execute(
+            &mut store,
+            &run_ctx.run_id,
+            &inputs,
+            &policy,
+            &exec_pin,
+            &host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ReduceError::Store(afl_engine::storage::Error::Budget)
+    ));
+    assert_eq!(host.dispatched.get(), 1);
+
+    // Replay/resume on reopened store must STILL enforce the 40 USD ceiling and not re-dispatch step 1.
+    drop(store);
+    let mut reopened = Store::open(&store_path).unwrap();
+    let replay_err = program
+        .execute(
+            &mut reopened,
+            &run_ctx.run_id,
+            &inputs,
+            &policy,
+            &exec_pin,
+            &host,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        replay_err,
+        ReduceError::Store(afl_engine::storage::Error::Budget)
+    ));
+    assert_eq!(host.dispatched.get(), 1);
+}
+
+#[test]
+fn provider_context_truncate_tail_admits_under_budget_and_truncates_oversized_tail() {
+    const SOURCE_UNDER: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 3m, max_wall: 3m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.local
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx { include: ["short"], max_tokens: 6, on_overflow: truncate_tail }
+  step report = agent.run(agent: worker, context: ctx)
+  outputs { blockers: report.blockers }
+}
+"#;
+    const SOURCE_OVER: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 3m, max_wall: 3m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.local
+    timeout: 1m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: [
+      "head",
+      "this-tail-is-way-too-long-and-must-be-truncated-deterministically",
+      "dropped-completely"
+    ],
+    max_tokens: 6,
+    on_overflow: truncate_tail
+  }
+  step report = agent.run(agent: worker, context: ctx)
+  outputs { blockers: report.blockers }
+}
+"#;
+
+    struct ContextCaptureHost<'a> {
+        trust: VerifiedTrust,
+        pin: &'a ExecutionPolicy,
+        cancellation: AtomicBool,
+        captured: std::cell::RefCell<Option<Value>>,
+    }
+    impl Adapter for ContextCaptureHost<'_> {
+        fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
+            *self.captured.borrow_mut() = Some(call.arguments["context"].clone());
+            Ok(json!({"blockers": 0, "summary": "ok"}))
+        }
+    }
+    impl Host for ContextCaptureHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.trust
+        }
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: ClockEvidence {
+                    boot_id: "fixture-boot".into(),
+                    boot_ms: 10,
+                    utc_lower_ms: NOW + 10,
+                    utc_upper_ms: NOW + 10,
+                },
+                observed_utc_ms: NOW + 10,
+            })
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancellation
+        }
+        fn adapter(&self, _call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            Ok((self, &self.pin.providers["local"]))
+        }
+        fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let run_case = |source: &str| -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new();
+        let trust_doc = fixture.trust_document();
+        let trust = VerifiedTrust::verify(&trust_doc, &fixture.anchor(), NOW).unwrap();
+        let program = pinned(dir.path(), Some(source));
+        let exec_pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "fixture-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::new(),
+            providers: BTreeMap::from([(
+                "local".into(),
+                OperationPin {
+                    adapter_digest: digest('c'),
+                    authority_instance_id: "fixture-provider".into(),
+                    kind: DispatchKind::Provider,
+                    ceiling: Allowance {
+                        cost_microusd: 100_000,
+                        tokens: 16,
+                    },
+                },
+            )]),
+        };
+        let run_ctx = program
+            .execution_context(run(&trust, false), &json!({}), &json!({}), &exec_pin)
+            .unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &run_ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+        let host = ContextCaptureHost {
+            trust,
+            pin: &exec_pin,
+            cancellation: AtomicBool::new(false),
+            captured: std::cell::RefCell::new(None),
+        };
+        let outcome = program
+            .execute(
+                &mut store,
+                &run_ctx.run_id,
+                &json!({}),
+                &json!({}),
+                &exec_pin,
+                &host,
+            )
+            .unwrap();
+        assert!(matches!(outcome, RunOutcome::Succeeded(_)));
+        host.captured.into_inner().expect("captured context")
+    };
+
+    // Under budget: preserved untouched.
+    let under = run_case(SOURCE_UNDER);
+    assert_eq!(under["on_overflow"], "truncate_tail");
+    assert_eq!(under["include"], json!(["short"]));
+
+    // Oversized tail: deterministically truncated within max_tokens = 6.
+    let over = run_case(SOURCE_OVER);
+    assert_eq!(over["on_overflow"], "truncate_tail");
+    let items = over["include"].as_array().unwrap();
+    assert_eq!(items[0], "head");
+    assert_eq!(items.len(), 2, "third item must be dropped: {items:?}");
+    let truncated_second = items[1].as_str().unwrap();
+    assert!(
+        "this-tail-is-way-too-long-and-must-be-truncated-deterministically"
+            .starts_with(truncated_second)
+    );
+    assert!(truncated_second.len() < 20);
+}
+
+#[test]
+fn pool_placement_admits_remote_worker_holding_lock_and_refuses_failed_admission() {
+    use afl_engine::pool::{
+        DEFAULT_MIN_FREE_DISK_BYTES, Environment as PoolEnv, LaunchLock, Os, PlacementRequest,
+        PoolDispatchMode, PoolError, PoolLease, PoolTarget, ResolvedPool, WorkerProbe,
+        WorkerStatus, admit_pool_placement,
+    };
+
+    const SOURCE: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 3m, max_wall: 3m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.local
+    timeout: 1m
+    placement: env.bench_pool
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx { include: ["bench"], max_tokens: 8, on_overflow: fail }
+  step report = agent.run(agent: worker, context: ctx)
+  outputs { blockers: report.blockers }
+}
+"#;
+    const ENV_TOML: &str = r#"schema = "afl-env/1"
+
+[runtime]
+max_slew_ppm = 100500
+
+[pools.bench_pool]
+os_targets = ["linux"]
+worker_fingerprint = "hw:epyc-9354-linux-x86_64:rev4"
+max_lanes = 8
+max_shm_bytes = 17179869184
+placement_labels = ["af-homelab-pool", "isolated-bench"]
+dispatch_mode = "remote"
+endpoint = "ssh://bench-01.homelab.lan"
+worker_verifying_key = "O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik="
+min_free_disk_bytes = 12884901888
+require_launch_lock = true
+readiness_timeout_ms = 15000
+"#;
+
+    struct StaticProbe(WorkerStatus);
+    impl WorkerProbe for StaticProbe {
+        fn inspect(
+            &self,
+            _pool: &ResolvedPool<'_>,
+        ) -> std::result::Result<WorkerStatus, PoolError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn healthy_status() -> WorkerStatus {
+        WorkerStatus {
+            ready: true,
+            reason: None,
+            os: Os::Linux,
+            worker_fingerprint: "hw:epyc-9354-linux-x86_64:rev4".into(),
+            placement_labels: ["af-homelab-pool", "isolated-bench"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            active_lanes: 1,
+            available_shm_bytes: 8 * 1024 * 1024 * 1024,
+            free_disk_bytes: 64 * 1024 * 1024 * 1024,
+        }
+    }
+
+    struct PoolHost<'a> {
+        trust: VerifiedTrust,
+        pin: &'a ExecutionPolicy,
+        pool_env: PoolEnv,
+        lock_dir: std::path::PathBuf,
+        status: WorkerStatus,
+        cancellation: AtomicBool,
+        dispatched: Cell<u32>,
+        observed_target: std::cell::RefCell<Option<PoolTarget>>,
+        lock_busy_during_dispatch: Cell<bool>,
+    }
+
+    impl Adapter for PoolHost<'_> {
+        fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
+            self.dispatched.set(self.dispatched.get() + 1);
+            assert_eq!(call.placement, Some("env.bench_pool"));
+            let target = call
+                .pool_target
+                .clone()
+                .expect("admitted pool target must reach adapter dispatch");
+            *self.observed_target.borrow_mut() = Some(target);
+            // launch.lock must be held for the entire dispatch lifecycle.
+            let busy = matches!(
+                LaunchLock::try_acquire(&self.lock_dir, "bench_pool"),
+                Err(PoolError::LaunchLockBusy { .. })
+            );
+            self.lock_busy_during_dispatch.set(busy);
+            Ok(json!({"blockers": 0, "summary": "dispatched-remote"}))
+        }
+    }
+
+    impl Host for PoolHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.trust
+        }
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: ClockEvidence {
+                    boot_id: "fixture-boot".into(),
+                    boot_ms: 10,
+                    utc_lower_ms: NOW + 10,
+                    utc_upper_ms: NOW + 10,
+                },
+                observed_utc_ms: NOW + 10,
+            })
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancellation
+        }
+        fn adapter(&self, _call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            Ok((self, &self.pin.providers["local"]))
+        }
+        fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn admit_placement(
+            &self,
+            _run: &RunContext,
+            _call: &Call<'_>,
+            placement: &str,
+        ) -> Result<PoolLease> {
+            let probe = StaticProbe(self.status.clone());
+            Ok(admit_pool_placement(
+                &self.pool_env,
+                &PlacementRequest::for_pool(placement),
+                &self.lock_dir,
+                &probe,
+            )?)
+        }
+    }
+
+    let make_run = |dir: &Path, status: WorkerStatus| {
+        let fixture = Fixture::new();
+        let trust_doc = fixture.trust_document();
+        let trust = VerifiedTrust::verify(&trust_doc, &fixture.anchor(), NOW).unwrap();
+        let program = pinned(dir, Some(SOURCE));
+        let exec_pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "fixture-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::new(),
+            providers: BTreeMap::from([(
+                "local".into(),
+                OperationPin {
+                    adapter_digest: digest('d'),
+                    authority_instance_id: "fixture-provider".into(),
+                    kind: DispatchKind::Provider,
+                    ceiling: Allowance {
+                        cost_microusd: 100_000,
+                        tokens: 16,
+                    },
+                },
+            )]),
+        };
+        let run_ctx = program
+            .execution_context(run(&trust, false), &json!({}), &json!({}), &exec_pin)
+            .unwrap();
+        let mut store = Store::create(dir.join("store.sqlite")).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &run_ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+        (program, store, run_ctx, exec_pin, trust, status)
+    };
+
+    // 1. Admitted remote pool execution: routes to remote endpoint and holds launch.lock during dispatch.
+    let dir = tempfile::tempdir().unwrap();
+    let (program, mut store, run_ctx, exec_pin, trust, status) =
+        make_run(dir.path(), healthy_status());
+    let host = PoolHost {
+        trust,
+        pin: &exec_pin,
+        pool_env: PoolEnv::parse(ENV_TOML).unwrap(),
+        lock_dir: dir.path().to_path_buf(),
+        status,
+        cancellation: AtomicBool::new(false),
+        dispatched: Cell::new(0),
+        observed_target: std::cell::RefCell::new(None),
+        lock_busy_during_dispatch: Cell::new(false),
+    };
+    let outcome = program
+        .execute(
+            &mut store,
+            &run_ctx.run_id,
+            &json!({}),
+            &json!({}),
+            &exec_pin,
+            &host,
+        )
+        .unwrap();
+    assert!(matches!(outcome, RunOutcome::Succeeded(_)));
+    assert_eq!(host.dispatched.get(), 1);
+    assert!(host.lock_busy_during_dispatch.get());
+    let target = host.observed_target.into_inner().unwrap();
+    assert_eq!(target.pool_id, "bench_pool");
+    assert_eq!(target.dispatch_mode, PoolDispatchMode::Remote);
+    assert_eq!(
+        target.endpoint.as_deref(),
+        Some("ssh://bench-01.homelab.lan")
+    );
+    assert_eq!(target.worker_fingerprint, "hw:epyc-9354-linux-x86_64:rev4");
+    // Lock must be released after dispatch finishes.
+    assert!(LaunchLock::try_acquire(dir.path(), "bench_pool").is_ok());
+
+    // 2. Refusal cases: readiness, held lock, fingerprint mismatch, capacity exhausted, disk floor.
+    let mut not_ready = healthy_status();
+    not_ready.ready = false;
+    not_ready.reason = Some("draining".into());
+
+    let mut wrong_fp = healthy_status();
+    wrong_fp.worker_fingerprint = "hw:wrong:rev0".into();
+
+    let mut full_lanes = healthy_status();
+    full_lanes.active_lanes = 8;
+
+    let mut low_disk = healthy_status();
+    low_disk.free_disk_bytes = DEFAULT_MIN_FREE_DISK_BYTES - 1;
+
+    for (label, bad_status, hold_lock) in [
+        ("not_ready", not_ready, false),
+        ("lock_busy", healthy_status(), true),
+        ("fingerprint", wrong_fp, false),
+        ("capacity", full_lanes, false),
+        ("disk_floor", low_disk, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (program, mut store, run_ctx, exec_pin, trust, status) =
+            make_run(dir.path(), bad_status);
+        let _held = hold_lock.then(|| LaunchLock::try_acquire(dir.path(), "bench_pool").unwrap());
+        let host = PoolHost {
+            trust,
+            pin: &exec_pin,
+            pool_env: PoolEnv::parse(ENV_TOML).unwrap(),
+            lock_dir: dir.path().to_path_buf(),
+            status,
+            cancellation: AtomicBool::new(false),
+            dispatched: Cell::new(0),
+            observed_target: std::cell::RefCell::new(None),
+            lock_busy_during_dispatch: Cell::new(false),
+        };
+        let err = program
+            .execute(
+                &mut store,
+                &run_ctx.run_id,
+                &json!({}),
+                &json!({}),
+                &exec_pin,
+                &host,
+            )
+            .unwrap_err();
+        assert_eq!(
+            host.dispatched.get(),
+            0,
+            "{label}: adapter must not be dispatched on pool refusal"
+        );
+        match label {
+            "not_ready" => assert!(matches!(
+                err,
+                ReduceError::Pool(PoolError::WorkerNotReady { .. })
+            )),
+            "lock_busy" => assert!(matches!(
+                err,
+                ReduceError::Pool(PoolError::LaunchLockBusy { .. })
+            )),
+            "fingerprint" => assert!(matches!(
+                err,
+                ReduceError::Pool(PoolError::WorkerFingerprintMismatch { .. })
+            )),
+            "capacity" => assert!(matches!(
+                err,
+                ReduceError::Pool(PoolError::CapacityExhausted { .. })
+            )),
+            "disk_floor" => assert!(matches!(
+                err,
+                ReduceError::Pool(PoolError::DiskFloorRefused { .. })
+            )),
+            _ => unreachable!(),
+        }
+
+#[test]
 fn cutover_checks_completed_decision_hook_trigger_scope_and_operation() {
     use af_contracts::canonical_json::canonicalize;
     use afl_engine::{

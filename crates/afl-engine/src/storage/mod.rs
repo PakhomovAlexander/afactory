@@ -982,11 +982,31 @@ impl Store {
         key: &EffectKey,
         grant_time: Option<i64>,
     ) -> Result<bool> {
-        self.claim_timed(key, grant_time, None)
+        self.claim_timed(key, grant_time, None, None)
+    }
+
+    /// Atomically claim a launch and persist optional remote worker target metadata
+    /// so interrupted remote dispatches can reconcile after a client crash.
+    #[cfg(test)]
+    pub(crate) fn claim_launch_with_remote_target(
+        &mut self,
+        key: &EffectKey,
+        remote_target: Option<&[u8]>,
+    ) -> Result<bool> {
+        self.claim_with_placement(key, None, remote_target)
+    }
+
+    pub(crate) fn claim_with_placement(
+        &mut self,
+        key: &EffectKey,
+        grant_time: Option<i64>,
+        remote_target: Option<&[u8]>,
+    ) -> Result<bool> {
+        self.claim_timed(key, grant_time, None, remote_target)
     }
 
     pub(crate) fn claim_watch_launch(&mut self, key: &EffectKey, started: i64) -> Result<bool> {
-        self.claim_timed(key, None, Some(started))
+        self.claim_timed(key, None, Some(started), None)
     }
 
     fn claim_timed(
@@ -994,6 +1014,7 @@ impl Store {
         key: &EffectKey,
         grant_time: Option<i64>,
         watch_started_utc_ms: Option<i64>,
+        remote_target: Option<&[u8]>,
     ) -> Result<bool> {
         let tx = self.writer()?;
         if let Some(now_ms) = grant_time
@@ -1003,7 +1024,7 @@ impl Store {
             return Err(Error::GrantExpired);
         }
         let claimed = tx.execute(
-            "UPDATE operation_attempts SET launched = 1, watch_started_utc_ms = ?3,
+            "UPDATE operation_attempts SET launched = 1, remote_target = ?4, watch_started_utc_ms = ?3,
                 watch_dispatched = CASE WHEN ?3 IS NOT NULL THEN 0 END
              WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 0
                AND EXISTS (SELECT 1 FROM effects JOIN operation_attempts USING (authority_id, effect_id)
@@ -1012,7 +1033,7 @@ impl Store {
                                  SELECT 1 FROM migrations
                                  WHERE source_run_id = effects.run_id AND state <> 'aborted_unfenced'
                              ))",
-            params![key.authority_instance_id, key.effect_id, watch_started_utc_ms],
+            params![key.authority_instance_id, key.effect_id, watch_started_utc_ms, remote_target],
         )? == 1;
         tx.commit()?;
         Ok(claimed)
@@ -1139,6 +1160,14 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn remote_target(&self, key: &EffectKey) -> Result<Option<Vec<u8>>> {
+        Ok(self.connection().query_row(
+            "SELECT remote_target FROM operation_attempts WHERE authority_id = ?1 AND effect_id = ?2",
+            params![key.authority_instance_id, key.effect_id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
         launch_recorded(self.connection(), key)
     }
@@ -1260,7 +1289,8 @@ impl Store {
                 "UPDATE operation_attempts SET provider_failure_usage = ?3,
                  cost_microusd = max(cost_microusd, ?4), tokens = max(tokens, ?5)
              WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1
-               AND watch_dispatched IS NULL AND provider_failure_usage IS NULL",
+               AND watch_dispatched IS NULL
+               AND (provider_failure_usage IS NULL OR provider_failure_usage = ?3)",
                 params![
                     key.authority_instance_id,
                     key.effect_id,

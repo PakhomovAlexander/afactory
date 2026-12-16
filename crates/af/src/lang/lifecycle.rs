@@ -37,6 +37,31 @@ pub(crate) use restart::Restart;
 #[cfg(test)]
 mod tests;
 
+pub(super) fn serve_worker(args: &super::worker::WorkerArgs) -> std::result::Result<(), String> {
+    serve_admitted_worker(args).map_err(|error| error.message)
+}
+
+fn serve_admitted_worker(args: &super::worker::WorkerArgs) -> Result<()> {
+    let host = host::Host::load()?;
+    let pin = args
+        .pin
+        .as_deref()
+        .map(|id| LoadedPin::reopen(&State::locate(false)?, id, &host, false))
+        .transpose()?;
+    execution::check_worker_admission(&host, &args.work_dir, &args.labels())?;
+    super::worker::check_serving_directory(&args.work_dir).map_err(refused)?;
+    let server = super::worker::make_server(args).map_err(refused)?;
+    execution::register_worker_handlers(
+        &host,
+        &server,
+        args.repository
+            .as_deref()
+            .ok_or_else(|| refused("worker requires a repository"))?,
+        pin.as_ref(),
+    )?;
+    super::worker::listen(args, &server).map_err(refused)
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct TrustDevInit {
     /// Acknowledge that generated trust is for local development only
@@ -395,6 +420,9 @@ impl LoadedPin {
             .validate_config(&policy_values, &bindings, policy.is_some())
             .map_err(refused)?;
         for op in &program.ir().opcodes {
+            if let Some(placement) = op.operands["placement"].as_str() {
+                environment.has_valid_pool(placement).map_err(refused)?;
+            }
             if op.operands["harness"] != "afl-harness@1" {
                 continue;
             }

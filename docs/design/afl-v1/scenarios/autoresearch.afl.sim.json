@@ -3,6 +3,7 @@
   "scenario": "autoresearch.afl",
   "mocks_mode": "strict",
   "policy": {
+    "target_branch": "main",
     "allowed_repos": [
       "acme/af-engine"
     ],
@@ -31,7 +32,6 @@
       },
       "inputs": {
         "repo_ref": "acme/af-engine",
-        "target_branch": "main",
         "objective_metric": "p99_dispatch_us",
         "budget_usd": 40
       },
@@ -46,7 +46,8 @@
           "score": 840,
           "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
           "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
-          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
           "summary": "baseline=840us"
@@ -118,6 +119,16 @@
         "search@1/record_metric": {
           "seq": 2
         },
+        "candidate": {
+          "repo": "acme/af-engine",
+          "base_sha": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "head_sha": "sha1:1111111111111111111111111111111111111111",
+          "diff_ref": "artifact:sha256:fd75f3be3cecb8d77280f49cb797213203e4518dac5caf9302550d5cd74b841e@text/x-patch:2048",
+          "diff_digest": "sha256:7a8400cdb9a8c1d2295e9fe64855281c865bed5c4b7b01850583dbe420b0ce22",
+          "contributors": [
+            "principal:patch-author@acme.example"
+          ]
+        },
         "pr_pub/approve_pr": {
           "decision": "open_pr",
           "signers": [
@@ -147,7 +158,6 @@
       },
       "inputs": {
         "repo_ref": "acme/af-engine",
-        "target_branch": "main",
         "objective_metric": "p99_dispatch_us",
         "budget_usd": 40
       },
@@ -162,7 +172,8 @@
           "score": 840,
           "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
           "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
-          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
           "summary": "baseline=840us"
@@ -192,7 +203,6 @@
       },
       "inputs": {
         "repo_ref": "acme/af-engine",
-        "target_branch": "main",
         "objective_metric": "p99_dispatch_us",
         "budget_usd": 40
       },
@@ -207,7 +217,8 @@
           "score": 840,
           "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
           "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
-          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
           "summary": "baseline=840us"
@@ -292,6 +303,16 @@
         "search@1/record_note": {
           "seq": 2
         },
+        "candidate": {
+          "repo": "acme/af-engine",
+          "base_sha": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "head_sha": "sha1:2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb",
+          "diff_ref": "artifact:sha256:90b098b1651bcc27afa356e972941d2d52faa359f268254a27a0503898a5f46f@text/x-patch:3400",
+          "diff_digest": "sha256:43b96dea810b84d4317aa15b028400e762885f38a6427640e24fe43d4de2abcc",
+          "contributors": [
+            "principal:patch-author@acme.example"
+          ]
+        },
         "pr_pub/approve_pr": {
           "decision": "open_pr",
           "signers": [
@@ -332,7 +353,6 @@
       },
       "inputs": {
         "repo_ref": "acme/af-engine",
-        "target_branch": "main",
         "objective_metric": "p99_dispatch_us",
         "budget_usd": 40
       },
@@ -347,7 +367,8 @@
           "score": 840,
           "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
           "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
-          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
           "summary": "baseline=840us"
@@ -420,6 +441,16 @@
         },
         "search@1/record_metric": {
           "seq": 2
+        },
+        "candidate": {
+          "repo": "acme/af-engine",
+          "base_sha": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "head_sha": "sha1:1111111111111111111111111111111111111111",
+          "diff_ref": "artifact:sha256:fd75f3be3cecb8d77280f49cb797213203e4518dac5caf9302550d5cd74b841e@text/x-patch:2048",
+          "diff_digest": "sha256:7a8400cdb9a8c1d2295e9fe64855281c865bed5c4b7b01850583dbe420b0ce22",
+          "contributors": [
+            "principal:patch-author@acme.example"
+          ]
         },
         "pr_pub/approve_protected_pr": {
           "decision": "open_pr",
@@ -451,7 +482,6 @@
       },
       "inputs": {
         "repo_ref": "acme/af-engine",
-        "target_branch": "main",
         "objective_metric": "p99_dispatch_us",
         "budget_usd": 40
       },
@@ -466,7 +496,8 @@
           "score": 840,
           "report_digest": "sha256:263baa9f3fe8c0200d66eb95b8ebfdf2eacb8b00ab3705ced35bfe51ecfd381b",
           "worker_fingerprint": "hw:epyc-9354-linux-x86_64:rev4",
-          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536"
+          "profile_ref": "artifact:sha256:ad948fc48684bb9a52b3f2e6c95920870a58e9daa24d63ea5b685ead58170a5e@application/octet-stream:65536",
+          "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
           "summary": "baseline=840us"
@@ -539,6 +570,16 @@
         },
         "search@1/record_metric": {
           "seq": 2
+        },
+        "candidate": {
+          "repo": "acme/af-engine",
+          "base_sha": "sha1:0000aaaa0000aaaa0000aaaa0000aaaa0000aaaa",
+          "head_sha": "sha1:1111111111111111111111111111111111111111",
+          "diff_ref": "artifact:sha256:fd75f3be3cecb8d77280f49cb797213203e4518dac5caf9302550d5cd74b841e@text/x-patch:2048",
+          "diff_digest": "sha256:7a8400cdb9a8c1d2295e9fe64855281c865bed5c4b7b01850583dbe420b0ce22",
+          "contributors": [
+            "principal:patch-author@acme.example"
+          ]
         }
       },
       "expect": {

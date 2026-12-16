@@ -537,16 +537,28 @@ fn recorded_arguments(value: &Value) -> Result<Value> {
 
 impl Reducer<'_> {
     pub(super) fn context(&self, args: &Value, state: &State) -> Result<Value> {
-        let include = array(&args["include"])?
+        let mut include = array(&args["include"])?
             .iter()
             .map(|item| self.eval(&item["expression"], state))
             .collect::<Result<Vec<_>>>()?;
         let mounts = self.eval(&args["mounts"]["expression"], state)?;
+        let max_tokens = args["max_tokens"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or(Error::Invalid("context max_tokens"))?;
+        let on_overflow = string(&args["on_overflow"])?;
+        match on_overflow {
+            "fail" => {}
+            "truncate_tail" => {
+                include = truncate_include_tail(include, max_tokens)?;
+            }
+            _ => return Err(Error::Invalid("unsupported context overflow policy")),
+        }
         Ok(json!({
             "include": include,
             "mounts": mounts,
-            "max_tokens": args["max_tokens"],
-            "on_overflow": args["on_overflow"],
+            "max_tokens": max_tokens,
+            "on_overflow": on_overflow,
         }))
     }
 
@@ -890,6 +902,12 @@ impl Reducer<'_> {
             Some((key, response))
         };
         let is_suspend_wait = step.operands["timing"]["execution_mode"] == "suspend_wait";
+        if is_suspend_wait && call.placement.is_some() {
+            return Err(Error::Invalid(
+                "suspend_wait does not support pool placement",
+            ));
+        }
+
         if let (Some(sink), Some(deadline)) = (publication, publication_deadline) {
             if is_suspend_wait {
                 return Err(Error::Invalid("suspend_wait requires an external adapter"));
@@ -914,7 +932,7 @@ impl Reducer<'_> {
                 },
                 &live.admission(),
             )?;
-            return result(step, value);
+            return result(step, &call, value);
         }
         let adapter = if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
             None
@@ -1012,7 +1030,7 @@ impl Reducer<'_> {
             }
         })?;
         if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
-            return result(step, serde_json::from_slice(&bytes)?);
+            return result(step, &call, serde_json::from_slice(&bytes)?);
         }
 
         if is_suspend_wait {
@@ -1050,6 +1068,28 @@ impl Reducer<'_> {
             Some(adapter)
         };
         exec.authorize(&call)?;
+        let already_launched = store.launch_recorded(&effect.key)?;
+        let pool_lease = if let Some(placement) = call.placement
+            && !already_launched
+        {
+            let lease = exec.host.admit_placement(&exec.run, &call, placement)?;
+            call.pool_target = Some(lease.target());
+            Some(lease)
+        } else {
+            None
+        };
+        let persisted_remote_bytes = if let Some(target) = call.pool_target.as_ref()
+            && target.dispatch_mode == crate::pool::PoolDispatchMode::Remote
+        {
+            let persisted = crate::pool::PersistedRemoteTarget::from_target(
+                target,
+                &call.pin.adapter_digest,
+                &effect.idempotency_key,
+            )?;
+            Some(serde_json::to_vec(&persisted)?)
+        } else {
+            None
+        };
         let launch = exec.with_admission(store, |store, admission, remaining| {
             call.timeout = call.timeout.min(remaining);
             if store.launch_recorded(&effect.key)? {
@@ -1059,7 +1099,11 @@ impl Reducer<'_> {
                 let (prepared, _) = approval::inspect(store, key)?;
                 prepared.remaining_ms(admission.now_ms)?;
             }
-            Ok(store.claim_operation_launch(&effect.key, has_grant.then_some(admission.now_ms))?)
+            Ok(store.claim_with_placement(
+                &effect.key,
+                has_grant.then_some(admission.now_ms),
+                persisted_remote_bytes.as_deref(),
+            )?)
         });
         let launch = match launch {
             Err(Error::Store(crate::storage::Error::GrantExpired)) => {
@@ -1067,6 +1111,20 @@ impl Reducer<'_> {
             }
             other => other?,
         };
+        if !launch
+            && call.pool_target.is_none()
+            && let Some(bytes) = store.remote_target(&effect.key)?
+        {
+            let persisted: crate::pool::PersistedRemoteTarget = serde_json::from_slice(&bytes)?;
+            if persisted.adapter_digest != call.pin.adapter_digest
+                || persisted.idempotency_key != effect.idempotency_key
+            {
+                return Err(Error::Invalid(
+                    "persisted remote target differs from pinned call identity",
+                ));
+            }
+            call.pool_target = Some(persisted.to_pool_target());
+        }
         let (mut value, usage) = match (adapter, launch) {
             (Some(adapter), true) => {
                 if !has_grant {
@@ -1097,11 +1155,14 @@ impl Reducer<'_> {
                         Ok(())
                     })?;
                 }
+                call.local_launch_lock = pool_lease
+                    .as_ref()
+                    .and_then(|lease| lease.local_launch_lock());
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
-                        if let Error::ObservedProviderUsage { usage, .. } = &source {
-                            store.record_provider_failure(&effect.key, *usage)?;
+                        if let Some(usage) = observed_failure_usage(&source) {
+                            store.record_provider_failure(&effect.key, usage)?;
                         } else {
                             store.note_unknown(&effect.key)?;
                         }
@@ -1114,7 +1175,7 @@ impl Reducer<'_> {
             }
             (Some(adapter), false) => {
                 if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
-                    return result(step, serde_json::from_slice(&bytes)?);
+                    return result(step, &call, serde_json::from_slice(&bytes)?);
                 }
                 if let Some(timeout) = step.operands["timing"]["reconcile_timeout_ms"]
                     .as_u64()
@@ -1122,16 +1183,22 @@ impl Reducer<'_> {
                 {
                     call.timeout = call.timeout.min(Duration::from_millis(timeout));
                 }
-                match adapter.reconcile(&call, &effect)? {
-                    Observation::Completed(value) => (value, None),
-                    Observation::Unknown | Observation::ReadFailed => {
+                match adapter.reconcile_with_usage(&call, &effect) {
+                    Ok((Observation::Completed(value), usage)) => (value, usage),
+                    Ok((Observation::Unknown | Observation::ReadFailed, _)) => {
                         store.note_unknown(&effect.key)?;
                         if let Some((_, EffectState::Completed(bytes))) =
                             store.effect(&effect.key)?
                         {
-                            return result(step, serde_json::from_slice(&bytes)?);
+                            return result(step, &call, serde_json::from_slice(&bytes)?);
                         }
                         return Err(Error::UnknownOutcome(frame.as_str().into()));
+                    }
+                    Err(source) => {
+                        if let Some(usage) = observed_failure_usage(&source) {
+                            store.record_provider_failure(&effect.key, usage)?;
+                        }
+                        return Err(source);
                     }
                 }
             }
@@ -1175,8 +1242,9 @@ impl Reducer<'_> {
         };
         let outcome = validation.and_then(|()| {
             let bytes = canonical(&value)?;
-            Ok((bytes, result(step, value)?))
+            Ok((bytes, result(step, &call, value)?))
         });
+        drop(pool_lease);
         match outcome {
             Ok((bytes, transition)) => {
                 store.complete_operation(&effect, bytes, usage)?;
@@ -1191,6 +1259,16 @@ impl Reducer<'_> {
                 Err(err)
             }
         }
+    }
+}
+
+pub(super) fn observed_failure_usage(error: &Error) -> Option<crate::storage::Allowance> {
+    match error {
+        Error::ObservedProviderUsage { usage, .. } => Some(*usage),
+        Error::Pool(crate::pool::PoolError::RemoteUsageFailure { usage, .. }) => {
+            Some((*usage).into())
+        }
+        _ => None,
     }
 }
 
@@ -1306,6 +1384,9 @@ fn make_call<'a>(
         memory_snapshots: Vec::new(),
         read_only,
         result_type: &step.operands["result_type"],
+        placement: step.operands["placement"].as_str(),
+        pool_target: None,
+        local_launch_lock: None,
     })
 }
 
@@ -1422,7 +1503,15 @@ fn consumer(
                     .as_u64()
                     .filter(|n| *n > 0)
                     .ok_or(Error::Invalid("provider context ceiling"))?;
-                if max > call.pin.ceiling.tokens || value["on_overflow"] != "fail" {
+                let policy = value["on_overflow"].as_str();
+                if max > call.pin.ceiling.tokens
+                    || !matches!(policy, Some("fail" | "truncate_tail"))
+                {
+                    return Err(Error::Store(crate::storage::Error::Budget));
+                }
+                if policy == Some("truncate_tail")
+                    && context_include_tokens(&value["include"])? > max
+                {
                     return Err(Error::Store(crate::storage::Error::Budget));
                 }
                 Bindable::Digest(hash(&canonical(value)?))
@@ -1472,12 +1561,89 @@ pub(super) fn replay_result(step: Step<'_>, bytes: &[u8]) -> Result<Control> {
     if canonical(&value)? != bytes {
         return Err(Error::Invalid("completed effect result encoding"));
     }
-    result(step, value)
+    bind_result(step, value)
 }
 
-pub(super) fn result(step: Step<'_>, value: Value) -> Result<Control> {
+fn result(step: Step<'_>, call: &Call<'_>, value: Value) -> Result<Control> {
+    if call.operation == afl_ir::INSPECT_CANDIDATE
+        && !afl_ir::candidate_observation_matches(call.arguments, &value)
+    {
+        return Err(Error::Invalid(
+            "missing or mismatched Git candidate contributor evidence",
+        ));
+    }
+    bind_result(step, value)
+}
+
+pub(super) fn bind_result(step: Step<'_>, value: Value) -> Result<Control> {
     bindable(&step.operands["result_type"], &value)?.signing_bytes()?;
     Ok(Control::Bind(value))
+}
+
+fn context_item_tokens(item: &Value) -> Result<u64> {
+    Ok(canonical(item)?.len().div_ceil(4) as u64)
+}
+
+fn context_include_tokens(include: &Value) -> Result<u64> {
+    let mut total = 0u64;
+    for item in array(include)? {
+        total = total.saturating_add(context_item_tokens(item)?);
+    }
+    Ok(total)
+}
+
+fn truncate_string_tail(text: &str, max_tokens: u64) -> Result<Option<String>> {
+    if max_tokens == 0 || text.is_empty() {
+        return Ok(None);
+    }
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = &text[..boundaries[mid]];
+        if context_item_tokens(&Value::String(candidate.to_owned()))? <= max_tokens {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let prefix = &text[..boundaries[best]];
+    if prefix.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(prefix.to_owned()))
+    }
+}
+
+fn truncate_include_tail(items: Vec<Value>, max_tokens: u64) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut used = 0u64;
+    for item in items {
+        let cost = context_item_tokens(&item)?;
+        if used.saturating_add(cost) <= max_tokens {
+            out.push(item);
+            used = used.saturating_add(cost);
+            continue;
+        }
+        let remaining = max_tokens.saturating_sub(used);
+        if remaining > 0
+            && let Value::String(text) = &item
+            && let Some(truncated) = truncate_string_tail(text, remaining)?
+        {
+            out.push(Value::String(truncated));
+        }
+        break;
+    }
+    Ok(out)
 }
 
 pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
@@ -1649,6 +1815,9 @@ pub(super) fn dispatch_watch_call(
         memory_snapshots: Vec::new(),
         read_only: true,
         result_type: &watch["return_type"],
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
     };
 
     let (adapter, declaration) = exec.host.adapter(&call)?;
