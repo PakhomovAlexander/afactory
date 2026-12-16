@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn original_pin_preimage_binds_ir_body_and_digest() {
         let mut ir: Ir = serde_json::from_value(json!({
-            "schema": "afl/ir@3", "afl_version": 1, "workflow_id": "example",
+            "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "example",
             "ir_digest": "", "inputs": [], "outputs": [], "edges": [],
             "opcodes": [{"path": "first", "op": "let", "operands": {}}],
             "opt_mode": "none"

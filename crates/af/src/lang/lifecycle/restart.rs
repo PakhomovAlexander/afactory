@@ -110,6 +110,9 @@ fn execute(args: &Restart) -> Result<()> {
         None => state.store(false)?,
     };
     let host = host::Host::load()?;
+    if store.run(source_run_id).map_err(refused)?.is_none() {
+        return Err(refused(format!("source run `{source_run_id}` not found")));
+    }
     let (old_context, old_pin) = load_run_pin(
         &state,
         &mut store,

@@ -1877,7 +1877,7 @@ fn migration_ir(
         json!({"path":"gate","op":"let","operands":{}}),
     ]);
     let mut ir: afl_ir::Ir = serde_json::from_value(json!({
-        "schema":"afl/ir@3", "afl_version":1, "workflow_id":"owner",
+        "schema":"afl/ir@4", "afl_version":1, "workflow_id":"owner",
         "inputs":[], "outputs":[], "edges":[], "ir_digest":"", "opt_mode":"none",
         "opcodes":opcodes,
     }))

@@ -2799,7 +2799,7 @@ fn cutover_checks_completed_decision_hook_trigger_scope_and_operation() {
     use afl_ir::Ir;
     use sha2::Sha256;
     let mut ir: Ir = serde_json::from_value(json!({
-        "schema": "afl/ir@3", "afl_version": 1, "workflow_id": "tag_release",
+        "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "tag_release",
         "ir_digest": "", "opt_mode": "none", "outputs": [], "opcodes": [], "edges": [],
         "inputs": [{"name": "repo", "type": {"kind": "scalar", "value": "Text"},
                      "range": null, "within": null, "default": null}]

@@ -43,7 +43,7 @@ fn make_store() -> (tempfile::TempDir, Store) {
 
 fn sample_ir(workflow_id: &str, step1_arg: &str, step2_arg: &str) -> Ir {
     let raw = json!({
-        "schema": "afl/ir@3",
+        "schema": "afl/ir@4",
         "afl_version": 1,
         "workflow_id": workflow_id,
         "inputs": [

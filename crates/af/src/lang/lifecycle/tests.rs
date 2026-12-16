@@ -4795,15 +4795,16 @@ workflow unavailable {
         let f = Fixture::new();
         let listener = configure(&f, "codex-personal");
         f.write("inputs.json", "{}");
-        let source_pin = f.pin(PROVIDER_WORKFLOW, true);
+        let provider_wf = model_workflow(PROVIDER_WORKFLOW);
+        let source_pin = f.pin(&provider_wf, true);
         fs::create_dir(f.dir.path().join("next")).unwrap();
-        let decision = PROVIDER_WORKFLOW
+        let decision = provider_wf
             .lines()
             .find(|line| line.contains("step allow"))
             .unwrap();
         f.write(
             "next/pipeline.afl",
-            &PROVIDER_WORKFLOW
+            &provider_wf
                 .replace(decision, "  let allow = response.blockers")
                 .replace(
                     "outputs { value: response.blockers }",
