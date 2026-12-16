@@ -5046,7 +5046,7 @@ workflow unavailable {
         f.write("inputs.json", "{}");
         let base_wf = r#"afl 1
 workflow gated {
-  limits { max_wall: 5m, max_active_wall: 4m }
+  limits { max_wall: 5m, max_active_wall: 3m }
   let first = 1
   step second = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1m, bind: [first])
   outputs { value: first }
@@ -5055,7 +5055,7 @@ workflow gated {
         let source_pin = f.pin(base_wf, true);
         let state = State(f.dir.path().join("state/afl"));
 
-        // Pin targets that widen max_wall (6m > 5m) or max_active_wall (5m > 4m).
+        // Pin targets that widen max_wall (6m > 5m) or max_active_wall (4m > 3m).
         fs::create_dir(f.dir.path().join("wider_wall")).unwrap();
         f.write(
             "wider_wall/pipeline.afl",
@@ -5083,7 +5083,7 @@ workflow gated {
         fs::create_dir(f.dir.path().join("wider_active")).unwrap();
         f.write(
             "wider_active/pipeline.afl",
-            &base_wf.replace("max_active_wall: 4m", "max_active_wall: 5m"),
+            &base_wf.replace("max_active_wall: 3m", "max_active_wall: 4m"),
         );
         f.json(&["pkg", "lock", "wider_active/pipeline.afl"], 0, None);
         let wider_active_pin = f.json(
