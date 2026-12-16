@@ -170,6 +170,7 @@ pub(crate) struct CommitMigrationParams {
     pub target_challenge: Option<(String, Vec<u8>)>,
     pub prefix_checkpoints: Vec<(FrameKey, Vec<u8>)>,
     pub restored_checkpoints: Vec<(FrameKey, Vec<u8>)>,
+    pub prefix_obligations: Vec<FrameKey>,
     pub now_ms: i64,
 }
 
@@ -1045,15 +1046,17 @@ impl Store {
             )?;
         }
 
-        // Copy durable obligation records and settlement state for the migrated run
-        // so restored structural checkpoints can drain and settle obligations on target.
-        tx.execute(
-            "INSERT INTO obligations (run_id, obligation_name, frame_key, on_mode, settled)
-             SELECT ?2, obligation_name, frame_key, on_mode, settled
-             FROM obligations WHERE run_id = ?1
-             ON CONFLICT (run_id, frame_key) DO NOTHING",
-            params![current.source_run_id, current.target_run_id],
-        )?;
+        // Copy durable obligation records and settlement state only for obligations
+        // belonging to the verified committed prefix; suffix obligations register afresh.
+        for frame in &params.prefix_obligations {
+            tx.execute(
+                "INSERT INTO obligations (run_id, obligation_name, frame_key, on_mode, settled)
+                 SELECT ?2, obligation_name, frame_key, on_mode, settled
+                 FROM obligations WHERE run_id = ?1 AND frame_key = ?3
+                 ON CONFLICT (run_id, frame_key) DO NOTHING",
+                params![current.source_run_id, current.target_run_id, frame.as_str()],
+            )?;
+        }
 
         // Preserve source run clock continuity (elapsed floor, UTC upper bound, and boot anchors).
         tx.execute(

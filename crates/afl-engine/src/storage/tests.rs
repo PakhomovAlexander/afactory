@@ -1445,6 +1445,7 @@ fn operation_budget_counts_committed_lineage_once_after_reopen() {
                 target_challenge: None,
                 prefix_checkpoints: copied,
                 restored_checkpoints: Vec::new(),
+                prefix_obligations: Vec::new(),
                 now_ms: 103,
             })
             .unwrap();

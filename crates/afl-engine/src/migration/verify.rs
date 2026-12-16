@@ -90,6 +90,7 @@ pub(super) struct VerifiedCutover {
     pub report: VerificationReport,
     pub checkpoints: Vec<(FrameKey, Vec<u8>)>,
     pub restored_checkpoints: Vec<(FrameKey, Vec<u8>)>,
+    pub obligations: Vec<FrameKey>,
 }
 
 pub(super) fn verify(
@@ -631,6 +632,15 @@ pub(super) fn verify(
         }
     }
 
+    let prefix_obligations = store
+        .list_obligation_frames(input.source_run_id)?
+        .into_iter()
+        .filter(|frame| {
+            resolve_frame(input.old_ir, frame)
+                .is_some_and(|(opcode, trigger)| in_prefix(opcode, trigger))
+        })
+        .collect();
+
     let inherited_paid_key_count = store.list_effective_paid_keys(input.source_run_id)?.len();
 
     let report = VerificationReport {
@@ -651,6 +661,7 @@ pub(super) fn verify(
         report,
         checkpoints: prefix_checkpoints.into_iter().collect(),
         restored_checkpoints,
+        obligations: prefix_obligations,
     })
 }
 

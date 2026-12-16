@@ -1659,16 +1659,65 @@ fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
 #[test]
 fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_obligations() {
     let (_dir, mut store) = make_store();
-    let mut ir = sample_ir("obl_wf", "build", "notify");
-    ir.opcodes[0].op = "let".into();
-    ir.opcodes[0].operands = json!({"expression": {"literal": "ok"}});
+    let raw = json!({
+        "schema": "afl/ir@4",
+        "afl_version": 1,
+        "workflow_id": "obl_wf",
+        "inputs": [
+            {
+                "name": "repo",
+                "type": { "kind": "scalar", "value": "Text" },
+                "range": null,
+                "within": null,
+                "default": null
+            }
+        ],
+        "outputs": [],
+        "opcodes": [
+            {
+                "path": "fetch",
+                "op": "let",
+                "operands": { "expression": { "literal": "ok" } }
+            },
+            {
+                "path": "prefix_cleanup",
+                "op": "cleanup",
+                "operands": { "name": "cleanup", "on": "always" }
+            },
+            {
+                "path": "prefix_done",
+                "op": "cleanup",
+                "operands": { "name": "done", "on": "always" }
+            },
+            {
+                "path": "publish",
+                "op": "call",
+                "operands": {
+                    "operation": "@std/notify@1.send@1",
+                    "args": { "msg": "notify" }
+                }
+            },
+            {
+                "path": "suffix_cleanup",
+                "op": "cleanup",
+                "operands": { "name": "old_suffix", "on": "always" }
+            }
+        ],
+        "edges": [
+            { "from": "fetch", "to": "publish" }
+        ],
+        "ir_digest": "",
+        "opt_mode": "none"
+    });
+    let mut ir: Ir = serde_json::from_value(raw).unwrap();
     ir.ir_digest.clear();
     ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
     let pin = header(&ir);
     store.record_run("source", &pin).unwrap();
 
-    let obl_unsettled = FrameKey::new("fk1:fetch/$obl/cleanup").unwrap();
-    let obl_settled = FrameKey::new("fk1:fetch/$obl/done").unwrap();
+    let obl_unsettled = FrameKey::new("fk1:prefix_cleanup").unwrap();
+    let obl_settled = FrameKey::new("fk1:prefix_done").unwrap();
+    let obl_suffix = FrameKey::new("fk1:suffix_cleanup").unwrap();
     store
         .register_obligation("source", "cleanup", &obl_unsettled, "always")
         .unwrap();
@@ -1677,6 +1726,12 @@ fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_oblig
         .unwrap();
     store
         .mark_obligation_settled("source", &obl_settled)
+        .unwrap();
+    store
+        .register_obligation("source", "old_suffix", &obl_suffix, "always")
+        .unwrap();
+    store
+        .mark_obligation_settled("source", &obl_suffix)
         .unwrap();
 
     let request = CutoverRequest {
@@ -1728,7 +1783,7 @@ fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_oblig
         Err(StoreError::RunFenced)
     ));
 
-    // Commit cutover and verify obligations and settlement state transferred to target.
+    // Commit cutover and verify only prefix obligations transferred to target.
     let active =
         enter_reconciling(&mut store, "mig-obl", "owner", pending.fence_epoch, 1_001).unwrap();
     commit_cutover(
@@ -1748,6 +1803,18 @@ fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_oblig
     assert_eq!(
         store.obligation_settled("target", &obl_settled).unwrap(),
         Some(true)
+    );
+    // Suffix obligation must not be copied so target can register a changed suffix obligation afresh.
+    assert_eq!(
+        store.obligation_settled("target", &obl_suffix).unwrap(),
+        None
+    );
+    store
+        .register_obligation("target", "new_suffix", &obl_suffix, "cancel")
+        .unwrap();
+    assert_eq!(
+        store.obligation_settled("target", &obl_suffix).unwrap(),
+        Some(false)
     );
     store
         .mark_obligation_settled("target", &obl_unsettled)

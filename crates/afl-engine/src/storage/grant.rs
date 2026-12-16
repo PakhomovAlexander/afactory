@@ -568,6 +568,19 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Return the frames of all registered obligation instances for a run.
+    pub fn list_obligation_frames(&self, run_id: &str) -> Result<Vec<FrameKey>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT frame_key FROM obligations
+             WHERE run_id = ?1
+             ORDER BY frame_key ASC",
+        )?;
+        let rows = stmt
+            .query_map([run_id], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter().map(FrameKey::new).collect()
+    }
+
     /// Return the frames of registered obligation instances for a run that remain unsettled.
     pub fn unsettled_obligations(&self, run_id: &str) -> Result<Vec<FrameKey>> {
         let mut stmt = self.connection().prepare(

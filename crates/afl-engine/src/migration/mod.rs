@@ -334,6 +334,7 @@ pub fn commit_cutover(
         target_challenge: target.challenge,
         prefix_checkpoints: verified.checkpoints,
         restored_checkpoints: verified.restored_checkpoints,
+        prefix_obligations: verified.obligations,
         now_ms,
     })?;
 
