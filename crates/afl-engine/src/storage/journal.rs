@@ -344,8 +344,11 @@ mod tests {
             [crate::storage::STORE_ID],
         )
         .unwrap();
-        conn.execute("INSERT INTO runs VALUES ('run', 'pin', X'00')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, pin_digest, header) VALUES ('run', 'pin', X'00')",
+            [],
+        )
+        .unwrap();
 
         conn
     }
@@ -879,7 +882,10 @@ mod tests {
         let path = directory.path().join("concurrent-event-log");
         let mut first = fixture(&path);
         first
-            .execute("INSERT INTO runs VALUES ('peer', 'pin', X'01')", [])
+            .execute(
+                "INSERT INTO runs (run_id, pin_digest, header) VALUES ('peer', 'pin', X'01')",
+                [],
+            )
             .unwrap();
         let mut second = Connection::open(&path).unwrap();
         second.pragma_update(None, "foreign_keys", true).unwrap();
