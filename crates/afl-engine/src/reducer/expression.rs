@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::{Error, Reducer, Result, State, execution::Host};
 
-impl Reducer {
+impl Reducer<'_> {
     pub(super) fn values(&self, members: &Value, state: &State) -> Result<Value> {
         members
             .as_object()

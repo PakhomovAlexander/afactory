@@ -373,6 +373,7 @@ fn execute_open(args: &OpenPr) -> Result<String> {
         target: Target::Open {
             issue: args.issue,
             gate_frame: &FrameKey::new(&args.gate_frame)?,
+            local_tree_ref: None,
         },
     }
     .publish(

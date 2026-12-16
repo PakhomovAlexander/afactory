@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 34;
+const VERSION: i32 = 37;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -128,6 +128,47 @@ const MONITOR_EPOCHS: &str = "CREATE TABLE monitor_epochs (
         PRIMARY KEY (run_id, frame_key)
     ) STRICT, WITHOUT ROWID";
 
+const MIGRATIONS: &str = "CREATE TABLE migrations (
+        migration_id TEXT PRIMARY KEY CHECK (length(migration_id) > 0),
+        source_run_id TEXT NOT NULL REFERENCES runs,
+        target_run_id TEXT NOT NULL CHECK (length(target_run_id) > 0 AND target_run_id <> source_run_id),
+        old_pin_digest TEXT NOT NULL CHECK (length(old_pin_digest) > 0),
+        new_pin_digest TEXT NOT NULL CHECK (length(new_pin_digest) > 0),
+        from_step TEXT NOT NULL CHECK (length(from_step) > 0),
+        fence_owner_id TEXT NOT NULL CHECK (length(fence_owner_id) > 0),
+        fence_epoch INTEGER NOT NULL CHECK (fence_epoch >= 1),
+        state TEXT NOT NULL CHECK (state IN ('cutover_pending', 'reconciling', 'committed', 'aborted_unfenced')),
+        abort_reason TEXT CHECK ((state = 'aborted_unfenced') = (abort_reason IS NOT NULL)),
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        committed_at_ms INTEGER CHECK ((state = 'committed') = (committed_at_ms IS NOT NULL))
+    ) STRICT, WITHOUT ROWID";
+
+const ACTIVE_MIGRATION_SOURCE: &str = "CREATE UNIQUE INDEX active_migration_source ON migrations (source_run_id) WHERE state IN ('cutover_pending', 'reconciling')";
+const COMMITTED_MIGRATION_SOURCE: &str = "CREATE UNIQUE INDEX committed_migration_source ON migrations (source_run_id) WHERE state = 'committed'";
+const MIGRATION_TARGET: &str = "CREATE UNIQUE INDEX migration_target ON migrations (target_run_id)";
+
+const PAID_KEY_COW_LINEAGE: &str = "CREATE TABLE paid_key_cow_lineage (
+        run_id TEXT PRIMARY KEY REFERENCES runs,
+        parent_run_id TEXT NOT NULL REFERENCES runs,
+        migration_id TEXT NOT NULL REFERENCES migrations,
+        generation INTEGER NOT NULL CHECK (generation >= 1),
+        created_at_ms INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID";
+
+const PAID_KEY_COW_OVERLAY: &str = "CREATE TABLE paid_key_cow_overlay (
+        run_id TEXT NOT NULL REFERENCES runs,
+        authority_id TEXT NOT NULL CHECK (length(authority_id) > 0),
+        idem TEXT NOT NULL CHECK (length(idem) > 0),
+        effect_id TEXT NOT NULL CHECK (length(effect_id) > 0),
+        op_id TEXT NOT NULL CHECK (length(op_id) > 0),
+        args_digest TEXT NOT NULL CHECK (length(args_digest) > 0),
+        result_digest TEXT NOT NULL CHECK (length(result_digest) > 0),
+        cost_microusd INTEGER NOT NULL CHECK (cost_microusd >= 0),
+        recorded_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (run_id, authority_id, idem)
+    ) STRICT, WITHOUT ROWID";
+
 const GRANTS: &str = "CREATE TABLE grants (
         run_id TEXT NOT NULL REFERENCES runs,
         frame_key TEXT NOT NULL CHECK (substr(frame_key, 1, 4) = 'fk1:' AND length(frame_key) > 4),
@@ -206,7 +247,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@34'),
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@37'),
         revision INTEGER NOT NULL CHECK (revision >= 0)
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
@@ -264,6 +305,12 @@ pub(super) const SCHEMA: &[&str] = &[
     EFFECT_RECEIPT_INDEX,
     MEMORY_STORE,
     MONITOR_EPOCHS,
+    MIGRATIONS,
+    ACTIVE_MIGRATION_SOURCE,
+    COMMITTED_MIGRATION_SOURCE,
+    MIGRATION_TARGET,
+    PAID_KEY_COW_LINEAGE,
+    PAID_KEY_COW_OVERLAY,
     GRANTS,
     GRANT_LEDGER,
     OBLIGATIONS,

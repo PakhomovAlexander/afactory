@@ -81,20 +81,8 @@ pub(crate) enum Command {
     Decide(lifecycle::Decide),
     /// Revalidate the pin and replay the run
     Resume(lifecycle::Resume),
-    /// Report availability of restarting a live run
-    Restart {
-        /// ID of the run requested for restart
-        run_id: PathBuf,
-        /// New workflow pin requested for the restart
-        #[arg(long)]
-        pin: String,
-        /// Step from which to request the restart
-        #[arg(long)]
-        from: String,
-        /// Print the availability diagnostic as JSON
-        #[arg(long)]
-        json: bool,
-    },
+    /// Migrate and restart a live run onto a new pin using 4-state cutover
+    Restart(lifecycle::Restart),
     /// Open or reconcile a prepared and signed GitHub pull request
     #[command(
         override_usage = "af lang open-pr [OPTIONS] --repo <REPO> --source <SOURCE> --ir <IR>\n       --pin-digest <PIN_DIGEST> --repository <REPOSITORY> --base-branch <BASE_BRANCH>\n       --base-sha <BASE_SHA> --head-sha <HEAD_SHA> --trust <TRUST> --trust-anchor <TRUST_ANCHOR>\n       --revoked <REVOKED> --publisher-key <PUBLISHER_KEY> --publisher-login <PUBLISHER_LOGIN>\n       --pin <PIN> --publisher-secret <PUBLISHER_SECRET> --store <STORE>\n       --consumer-frame <CONSUMER_FRAME> --gate-frame <GATE_FRAME> --issue <ISSUE>\n       --prepared <PREPARED> --signed <SIGNED>"
@@ -233,7 +221,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Dev { file, json } => simulation::dev(file, *json),
         Command::Help { construct, json } => guide::help(construct.as_deref(), *json),
         Command::Explain { code, json } => guide::explain(code, *json),
-        Command::Restart { run_id, json, .. } => deferred(run_id, *json, "restart", "Stage 7"),
+        Command::Restart(args) => lifecycle::restart(args),
         Command::Pkg { command } => {
             let (args, feature) = match command {
                 PackageCommand::Add(args) => (args, "pkg add"),

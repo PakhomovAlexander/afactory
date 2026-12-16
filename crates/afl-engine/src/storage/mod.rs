@@ -14,6 +14,7 @@ mod journal_executor;
 #[doc(hidden)]
 pub mod journal_protocol;
 mod memory;
+mod migration;
 mod monitor;
 mod path;
 mod schema;
@@ -37,6 +38,11 @@ pub use memory::{
     BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, CasPutResult, EventLogAppend,
     EventLogAppendResult, EventLogEntry, KvEntry, MemoryScopeKey,
 };
+pub(crate) use migration::CommitMigrationParams;
+pub use migration::{
+    CowLineageEntry, CutoverState, MigrationRecord, NewMigrationRow, PaidKeyEntry,
+    PaidKeyOverlayRecord, PaidKeyWrite, RunEffectRecord, RunFenceStatus,
+};
 pub use monitor::{
     MonitorEpochState, MonitorMode, MonitorOutcome, MonitorPhase, MonitorPollSchedule,
 };
@@ -54,7 +60,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@34";
+pub const STORE_ID: &str = "afl/store@37";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -68,8 +74,14 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@34 database")]
+    #[error("unrecognized or malformed afl/store@37 database")]
     Unrecognized,
+    #[error("run is fenced by an active or committed live migration")]
+    RunFenced,
+    #[error("source remains fenced while a potentially launched effect is unresolved")]
+    UnresolvedMigrationEffect,
+    #[error("paid idempotency key was already settled in this run or an inherited COW ancestor")]
+    PaidKeyDoubleSpend,
     #[error("invalid or rolled back run clock")]
     InvalidClock,
     #[error("bounded grant send limit exhausted")]
@@ -513,6 +525,12 @@ impl Store {
         bytes: &[u8],
     ) -> Result<()> {
         let tx = self.writer()?;
+        if !matches!(
+            migration::run_fence_status_tx(&tx, run_id)?,
+            RunFenceStatus::Unfenced
+        ) {
+            return Err(Error::RunFenced);
+        }
         let inserted = insert_checkpoint(&tx, run_id, frame, bytes)?;
         tx.commit()?;
         if inserted {
@@ -621,6 +639,14 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn has_requester_challenge(&self, nonce: &str) -> Result<bool> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM requester_challenges WHERE nonce = ?1)",
+            [nonce],
+            |row| row.get(0),
+        )?)
     }
 
     pub(crate) fn challenge(&self, nonce: &str) -> Result<Option<Vec<u8>>> {
@@ -747,6 +773,25 @@ impl Store {
             .flatten())
     }
 
+    pub(crate) fn effect_decision(&self, effect: &EffectKey) -> Result<Option<DecisionKey>> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT run_id, frame_key, step_id, nonce FROM decision_uses
+             WHERE authority_id = ?1 AND effect_id = ?2",
+                params![effect.authority_instance_id, effect.effect_id],
+                |row| {
+                    Ok(DecisionKey {
+                        run_id: row.get(0)?,
+                        frame: FrameKey(row.get(1)?),
+                        step_id: row.get(2)?,
+                        nonce: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Reserves an effect that requires no decision receipt according to the reducer.
     pub fn reserve_effect(&mut self, effect: &EffectRequest) -> Result<Reservation> {
         self.reserve(effect, None, None, None, false)
@@ -775,6 +820,12 @@ impl Store {
         granted: bool,
     ) -> Result<Reservation> {
         let tx = self.writer()?;
+        if !matches!(
+            migration::run_fence_status_tx(&tx, &effect.run_id)?,
+            RunFenceStatus::Unfenced
+        ) {
+            return Err(Error::RunFenced);
+        }
         let recorded = read_effect(&tx, &effect.key)?;
         if let Some(saved) = &recorded {
             if &saved.request != effect
@@ -805,12 +856,59 @@ impl Store {
                     return Err(Error::Invalid("remote mutation requires signed approval"));
                 }
             }
+            if migration::lookup_paid_key_tx(
+                &tx,
+                &effect.run_id,
+                &effect.key.authority_instance_id,
+                &effect.idempotency_key,
+            )?
+            .is_some()
+            {
+                return Err(Error::PaidKeyDoubleSpend);
+            }
+        }
+
+        let key = &effect.key;
+        let attempt = if let Some(budget) = budget {
+            let cost = i64::try_from(budget.attempt.cost_microusd).map_err(|_| Error::Budget)?;
+            let tokens = i64::try_from(budget.attempt.tokens).map_err(|_| Error::Budget)?;
+            if let Some(saved) = &recorded {
+                let existing: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT reserved_cost_microusd, reserved_tokens FROM operation_attempts
+                         WHERE authority_id = ?1 AND effect_id = ?2",
+                        params![key.authority_instance_id, key.effect_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                // Check the reservation even when an earlier watch charge was settled.
+                if existing.is_none()
+                    || (!matches!(saved.state, EffectState::Completed(_))
+                        && existing != Some((cost, tokens)))
+                {
+                    return Err(Error::Conflict("operation attempt"));
+                }
+                None
+            } else {
+                let used = migration::lineage_usage(&tx, &effect.run_id)?;
+                if !fits(used.0, cost, budget.run.cost_microusd)
+                    || !fits(used.1, tokens, budget.run.tokens)
+                {
+                    return Err(Error::Budget);
+                }
+                Some((cost, tokens))
+            }
+        } else {
+            None
+        };
+
+        if recorded.is_none() {
             if tx.execute(
                 "INSERT INTO effects VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'reserved', NULL)
                  ON CONFLICT (authority_id, idem) DO NOTHING",
                 params![
-                    effect.key.authority_instance_id,
-                    effect.key.effect_id,
+                    key.authority_instance_id,
+                    key.effect_id,
                     effect.idempotency_key,
                     effect.run_id,
                     effect.frame.as_str(),
@@ -821,43 +919,7 @@ impl Store {
             {
                 return Err(Error::Conflict("effect idempotency key"));
             }
-        }
-
-        if let Some(budget) = budget {
-            let key = &effect.key;
-            let existing: Option<(i64, i64)> = tx
-                .query_row(
-                    "SELECT reserved_cost_microusd, reserved_tokens FROM operation_attempts
-                 WHERE authority_id = ?1 AND effect_id = ?2",
-                    params![key.authority_instance_id, key.effect_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            let amount = (
-                i64::try_from(budget.attempt.cost_microusd).map_err(|_| Error::Budget)?,
-                i64::try_from(budget.attempt.tokens).map_err(|_| Error::Budget)?,
-            );
-            if let Some(saved) = &recorded {
-                // Unresolved attempts retain their original reservation even after a
-                // definitive watch failure has settled the charge.
-                if existing.is_none()
-                    || (!matches!(saved.state, EffectState::Completed(_))
-                        && existing != Some(amount))
-                {
-                    return Err(Error::Conflict("operation attempt"));
-                }
-            } else {
-                let used: (i64, i64) = tx.query_row(
-                    "SELECT coalesce(sum(cost_microusd), 0), coalesce(sum(tokens), 0)
-                     FROM operation_attempts WHERE run_id = ?1",
-                    [&effect.run_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?;
-                if !fits(used.0, amount.0, budget.run.cost_microusd)
-                    || !fits(used.1, amount.1, budget.run.tokens)
-                {
-                    return Err(Error::Budget);
-                }
+            if let Some((cost, tokens)) = attempt {
                 tx.execute(
                     "INSERT INTO operation_attempts
                          (authority_id, effect_id, run_id, cost_microusd, tokens,
@@ -867,8 +929,8 @@ impl Store {
                         key.authority_instance_id,
                         key.effect_id,
                         effect.run_id,
-                        amount.0,
-                        amount.1
+                        cost,
+                        tokens
                     ],
                 )?;
             }
@@ -966,7 +1028,11 @@ impl Store {
                 watch_dispatched = CASE WHEN ?3 IS NOT NULL THEN 0 END
              WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 0
                AND EXISTS (SELECT 1 FROM effects JOIN operation_attempts USING (authority_id, effect_id)
-                           WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved'
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM migrations
+                                 WHERE source_run_id = effects.run_id AND state <> 'aborted_unfenced'
+                             ))",
             params![key.authority_instance_id, key.effect_id, watch_started_utc_ms, remote_target],
         )? == 1;
         tx.commit()?;
@@ -980,7 +1046,11 @@ impl Store {
             "UPDATE operation_attempts SET watch_dispatched = 1
              WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 0
                AND EXISTS (SELECT 1 FROM effects
-                           WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved')",
+                           WHERE authority_id = ?1 AND effect_id = ?2 AND state = 'reserved'
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM migrations
+                                 WHERE source_run_id = effects.run_id AND state <> 'aborted_unfenced'
+                             ))",
             params![key.authority_instance_id, key.effect_id],
         )? == 1;
         tx.commit()?;
@@ -1279,9 +1349,20 @@ impl Store {
         state: &EffectState,
         usage: Option<Allowance>,
     ) -> Result<()> {
-        let key = &effect.key;
         let tx = self.writer()?;
-        let saved = read_effect(&tx, key)?.ok_or(Error::Missing("effect reservation"))?;
+        Self::reconcile_tx(&tx, effect, state, usage)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn reconcile_tx(
+        tx: &rusqlite::Transaction<'_>,
+        effect: &EffectRequest,
+        state: &EffectState,
+        usage: Option<Allowance>,
+    ) -> Result<()> {
+        let key = &effect.key;
+        let saved = read_effect(tx, key)?.ok_or(Error::Missing("effect reservation"))?;
         if &saved.request != effect {
             return Err(Error::Conflict("effect reservation"));
         }
@@ -1328,7 +1409,6 @@ impl Store {
                 return Err(Error::Budget);
             }
         }
-        tx.commit()?;
         Ok(())
     }
 

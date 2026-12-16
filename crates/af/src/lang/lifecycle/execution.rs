@@ -2021,11 +2021,38 @@ impl BoundExecution {
         pin: &LoadedPin,
         host: &host::Host,
     ) -> Result<()> {
+        Self::bind_with_source(state, run, pin, host, None)
+    }
+
+    pub(super) fn bind_for_cutover(
+        state: &State,
+        run: &mut RunContext,
+        pin: &LoadedPin,
+        host: &host::Host,
+        source: &RunContext,
+    ) -> Result<()> {
+        let source_policy = Self::open(state, source)?.map(|binding| binding.policy);
+        Self::bind_with_source(state, run, pin, host, source_policy)
+    }
+
+    fn bind_with_source(
+        state: &State,
+        run: &mut RunContext,
+        pin: &LoadedPin,
+        host: &host::Host,
+        source_policy: Option<ExecutionPolicy>,
+    ) -> Result<()> {
+        let config = host.execution.as_ref().filter(|_| !pin.unsafe_local);
+        if let Some(source) = &source_policy
+            && config.map(|config| config.run_ceiling) != Some(source.run_ceiling)
+        {
+            return Err(refused("AFL execution ceilings differ from the source run"));
+        }
         let has_subruns =
             pin.program.ir().opcodes.iter().any(|op| {
                 op.operands["operation"].as_str() == Some(afl_engine::subrun::SUBRUN_OP_ID)
             });
-        let Some(config) = host.execution.as_ref().filter(|_| !pin.unsafe_local) else {
+        let Some(config) = config else {
             if has_subruns {
                 return Err(refused(
                     "subruns require signed host execution configuration",
@@ -2147,16 +2174,20 @@ impl BoundExecution {
                 &mut operations,
             )?;
         }
-        if operations.is_empty() && providers.is_empty() {
+        if source_policy.is_none() && operations.is_empty() && providers.is_empty() {
             return Ok(());
         }
         let max_slew_ppm = pin.environment.max_slew_ppm();
+        let origin = match source_policy {
+            Some(source) => source.origin,
+            None => config.clock.read(max_slew_ppm).map_err(refused)?.evidence,
+        };
         let binding = Self {
             schema: SCHEMA.into(),
             pin_digest: run.pin_digest.clone(),
             random_id: run.run_id.clone(),
             policy: ExecutionPolicy {
-                origin: config.clock.read(max_slew_ppm).map_err(refused)?.evidence,
+                origin,
                 max_slew_ppm,
                 run_ceiling: config.run_ceiling,
                 operations,
@@ -2591,6 +2622,31 @@ fn reopen_subrun(
 }
 
 #[cfg(test)]
+fn stop_after_reservation(run: &RunContext) {
+    let Ok(state) = State::locate(false) else {
+        return;
+    };
+    let marker = state.0.join("stop-after-operation-reservation");
+    if !marker.is_file() {
+        return;
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        state.0.join("runs.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("fixture Store");
+    let reserved: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM operation_attempts JOIN effects USING (run_id, authority_id, effect_id)
+                        WHERE run_id = ?1 AND launched = 0 AND state = 'reserved')",
+        [&run.run_id],
+        |row| row.get(0),
+    ).expect("fixture reservation");
+    if reserved && std::fs::remove_file(marker).is_ok() {
+        std::process::exit(99);
+    }
+}
+
+#[cfg(test)]
 impl<'a> Runtime<'a> {
     pub(super) fn provider_adapter(&self, id: &str) -> Option<&provider::ProviderAdapter<'a>> {
         self.providers.get(id).map(|(adapter, _)| adapter)
@@ -2673,6 +2729,8 @@ impl Host for Runtime<'_> {
     }
 
     fn authorize(&self, run: &RunContext, call: &Call<'_>) -> reducer::Result<()> {
+        #[cfg(test)]
+        stop_after_reservation(run);
         if let Some(slot) = self.cluster_slot {
             slot.check()?;
         }

@@ -1,5 +1,5 @@
 //! Durable linearizable `KeyValue<K, V>` and `EventLog<T>` Memory operations
-//! backed by `afl/store@34`.
+//! backed by `afl/store@37`.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -661,6 +661,14 @@ impl Store {
         });
 
         let tx = self.writer()?;
+        if let Some((run_id, _, _)) = checkpoint
+            && !matches!(
+                super::migration::run_fence_status_tx(&tx, run_id)?,
+                super::RunFenceStatus::Unfenced
+            )
+        {
+            return Err(Error::RunFenced);
+        }
         for put in kv_puts {
             validate_memory_name(&put.memory_name)?;
             apply_kv_put_idempotent(

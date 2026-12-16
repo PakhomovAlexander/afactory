@@ -1,0 +1,1 @@
+- Fix AFL restart replay for a signed `git.open_pr` backed by a sealed local snapshot.

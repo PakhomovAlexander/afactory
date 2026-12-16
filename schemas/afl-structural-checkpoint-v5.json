@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-structural-checkpoint:4",
+  "$id": "urn:af:schema:afl-structural-checkpoint:5",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9,7 +9,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/structural-checkpoint@4"
+      "const": "afl/structural-checkpoint@5"
     },
     "control": {
       "oneOf": [
@@ -261,7 +261,8 @@
         "epochs",
         "hook_trigger",
         "bench_roots",
-        "exit_bench_roots"
+        "exit_bench_roots",
+        "decision_hook"
       ],
       "properties": {
         "values": {
@@ -331,6 +332,28 @@
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "decision_hook": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "string",
+                  "pattern": "^fk1:.+"
+                }
+              ],
+              "minItems": 2,
+              "maxItems": 2
+            }
+          ]
         }
       }
     }

@@ -1,5 +1,5 @@
 //! Durable Stage 5B bounded grant ledger, obligation settlement tracking,
-//! and two-phase `suspend_wait` persistence backed by `afl/store@34`.
+//! and two-phase `suspend_wait` persistence backed by `afl/store@37`.
 
 use std::time::Duration;
 
@@ -238,11 +238,22 @@ pub(crate) struct SuspendWaitIdentity<'a> {
     pub reconcile_cancel_grace_ms: u64,
 }
 
+fn ensure_unfenced(tx: &rusqlite::Connection, run_id: &str) -> Result<()> {
+    if !matches!(
+        super::migration::run_fence_status_tx(tx, run_id)?,
+        super::RunFenceStatus::Unfenced
+    ) {
+        return Err(Error::RunFenced);
+    }
+    Ok(())
+}
+
 impl Store {
     /// Persist a grant definition idempotently. Re-recording the exact same
     /// grant record is a no-op; conflicting definitions fail closed.
     pub fn record_grant(&mut self, record: &GrantRecord) -> Result<()> {
         let tx = self.writer()?;
+        ensure_unfenced(&tx, &record.run_id)?;
         insert_grant(&tx, record)?;
         tx.commit()?;
         Ok(())
@@ -255,6 +266,7 @@ impl Store {
         endorsement: Option<(&DecisionReceipt, &EffectRequest, i64)>,
     ) -> Result<()> {
         let tx = self.writer()?;
+        ensure_unfenced(&tx, &record.run_id)?;
         insert_grant(&tx, record)?;
         if let Some((receipt, effect, now_ms)) = endorsement {
             if effect.run_id != record.run_id
@@ -352,6 +364,7 @@ impl Store {
             return Err(Error::Invalid("grant charge request"));
         }
         let tx = self.writer()?;
+        ensure_unfenced(&tx, request.run_id)?;
         let Some((max_sends_i64, expires_at_ms)): Option<(i64, i64)> = tx
             .query_row(
                 "SELECT max_sends, expires_at_ms FROM grants WHERE run_id = ?1 AND frame_key = ?2",
@@ -412,7 +425,15 @@ impl Store {
         }
 
         let used_i64: i64 = tx.query_row(
-            "SELECT count(*) FROM grant_ledger WHERE run_id = ?1 AND grant_frame_key = ?2",
+            "WITH RECURSIVE lineage(run_id) AS (
+                SELECT ?1
+                UNION ALL
+                SELECT l.parent_run_id
+                FROM paid_key_cow_lineage l
+                JOIN lineage a ON l.run_id = a.run_id
+             )
+             SELECT count(*) FROM grant_ledger
+             WHERE grant_frame_key = ?2 AND run_id IN (SELECT run_id FROM lineage)",
             params![request.run_id, request.grant_frame.as_str()],
             |row| row.get(0),
         )?;
@@ -461,7 +482,15 @@ impl Store {
             return Ok(None);
         };
         let used_i64: i64 = self.connection().query_row(
-            "SELECT count(*) FROM grant_ledger WHERE run_id = ?1 AND grant_frame_key = ?2",
+            "WITH RECURSIVE lineage(run_id) AS (
+                SELECT ?1
+                UNION ALL
+                SELECT l.parent_run_id
+                FROM paid_key_cow_lineage l
+                JOIN lineage a ON l.run_id = a.run_id
+             )
+             SELECT count(*) FROM grant_ledger
+             WHERE grant_frame_key = ?2 AND run_id IN (SELECT run_id FROM lineage)",
             params![run_id, grant_frame.as_str()],
             |row| row.get(0),
         )?;
@@ -485,6 +514,7 @@ impl Store {
             return Err(Error::Invalid("obligation registration"));
         }
         let tx = self.writer()?;
+        ensure_unfenced(&tx, run_id)?;
         let existing: Option<(String, String)> = tx
             .query_row(
                 "SELECT obligation_name, on_mode FROM obligations
@@ -514,6 +544,7 @@ impl Store {
     /// Mark an obligation as durably settled.
     pub fn mark_obligation_settled(&mut self, run_id: &str, frame: &FrameKey) -> Result<()> {
         let tx = self.writer()?;
+        ensure_unfenced(&tx, run_id)?;
         let updated = tx.execute(
             "UPDATE obligations SET settled = 1 WHERE run_id = ?1 AND frame_key = ?2",
             params![run_id, frame.as_str()],
@@ -535,6 +566,19 @@ impl Store {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Return the frames of all registered obligation instances for a run.
+    pub fn list_obligation_frames(&self, run_id: &str) -> Result<Vec<FrameKey>> {
+        let mut stmt = self.connection().prepare(
+            "SELECT frame_key FROM obligations
+             WHERE run_id = ?1
+             ORDER BY frame_key ASC",
+        )?;
+        let rows = stmt
+            .query_map([run_id], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter().map(FrameKey::new).collect()
     }
 
     /// Return the frames of registered obligation instances for a run that remain unsettled.
@@ -576,6 +620,7 @@ impl Store {
             .map_err(|_| Error::Invalid("reconcile_cancel_grace_ms"))?;
 
         let tx = self.writer()?;
+        ensure_unfenced(&tx, request.run_id)?;
         if let Some(existing) = read_suspend_wait(&tx, request.key)? {
             existing.validate_recovery(
                 &tx,

@@ -11,9 +11,14 @@ mod expression;
 mod grant;
 mod memory;
 mod monitor;
+mod replay;
 mod review;
 pub(crate) mod subruns;
 
+pub use effects::reconcile_cutover_effects;
+pub(crate) use effects::{
+    call_checkpoint, check_call_checkpoint, completed_call_value, read_call_checkpoint,
+};
 pub use monitor::MonitorWait;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,6 +32,8 @@ use crate::{
     storage::{self, BarrierOutbox, DecisionKey, FrameKey, RunHeader, Store, SuspendWaitKey},
 };
 use expression::{array, boolean};
+pub use replay::SourceExecution;
+pub(crate) use replay::VERIFY_GOAL;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -274,6 +281,10 @@ impl Program {
     }
 
     fn bind_with_env(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
+        Self::bind_ir(&self.ir, inputs, policy, env)
+    }
+
+    fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
         if !policy.is_object() {
@@ -282,12 +293,12 @@ impl Program {
         state.values.insert("policy".into(), policy.clone());
         let mut bound = serde_json::Map::new();
         let inputs = inputs.as_object().ok_or(Error::Invalid("input bindings"))?;
-        for field in &self.ir.inputs {
+        for field in &ir.inputs {
             let name = string(&field["name"])?;
             let value = match inputs.get(name) {
                 Some(value) => decode_input(&field["type"], value)?,
                 None if !field["default"].is_null() => {
-                    Reducer.eval(&field["default"]["expression"], &state)?
+                    Reducer::default().eval(&field["default"]["expression"], &state)?
                 }
                 None => return Err(Error::Reference(format!("in.{name}"))),
             };
@@ -313,16 +324,7 @@ impl Program {
             .values
             .entry("run".into())
             .or_insert_with(|| json!({"id": run_id}));
-        let ops: Vec<_> = self
-            .ir
-            .opcodes
-            .iter()
-            .map(|op| Step {
-                path: &op.path,
-                opcode: &op.op,
-                operands: &op.operands,
-            })
-            .collect();
+        let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let mut journal = Some(Journal {
             store,
             run_id,
@@ -336,7 +338,7 @@ impl Program {
             barriers: Vec::new(),
             pending_barrier_commit: None,
         });
-        let result = Reducer.block(&ops, "", &mut state, &mut journal);
+        let result = Reducer::default().block(&ops, "", &mut state, &mut journal);
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
@@ -368,7 +370,7 @@ impl Program {
                     Ok(_) => "succeeded",
                 };
                 let drain_frame = FrameKey::new("fk1:$drain")?;
-                Reducer.fire_hooks(
+                Reducer::default().fire_hooks(
                     &ops,
                     "on_drain",
                     &self.ir.workflow_id,
@@ -403,7 +405,7 @@ impl Program {
                     captured
                         .settled_obligations
                         .extend(state.settled_obligations.iter().cloned());
-                    match Reducer.block(&ops, &path, &mut captured, &mut journal) {
+                    match Reducer::default().block(&ops, &path, &mut captured, &mut journal) {
                         Ok(Control::Next) => {
                             journal
                                 .as_mut()
@@ -422,7 +424,7 @@ impl Program {
                         .settled_obligations
                         .extend(state.settled_obligations.iter().cloned());
                     if !matches!(
-                        Reducer.block(&ops, &path, &mut captured, &mut journal)?,
+                        Reducer::default().block(&ops, &path, &mut captured, &mut journal)?,
                         Control::Next
                     ) {
                         return Err(Error::Invalid("workflow cleanup exit"));
@@ -458,6 +460,93 @@ struct RunBindings {
     policy: Value,
 }
 
+pub(crate) fn check_structural_cutover(
+    source: &RunHeader,
+    target: &RunHeader,
+    input: &crate::migration::VerificationInput<'_>,
+) -> Result<()> {
+    let old: RunBindings = serde_json::from_slice(&source.bytes)?;
+    let new: RunBindings = serde_json::from_slice(&target.bytes)?;
+    if source.bytes != input.old_pin_bytes
+        || target.bytes != input.new_pin_bytes
+        || serde_json::to_vec(&old)? != source.bytes
+        || serde_json::to_vec(&new)? != target.bytes
+        || old.schema != "afl/structural-run@1"
+        || new.schema != old.schema
+        || !af_contracts::is_digest(&old.closure_digest)
+        || !af_contracts::is_digest(&new.closure_digest)
+        || old.inputs != new.inputs
+        || input.old_ir.workflow_id != input.new_ir.workflow_id
+    {
+        return Err(Error::PinMismatch);
+    }
+    let old_state = Program::bind_ir(input.old_ir, &old.inputs, &old.policy, &json!({}))?;
+    let new_state = Program::bind_ir(input.new_ir, &new.inputs, &new.policy, &json!({}))?;
+    for field in &input.old_ir.inputs {
+        let name = string(&field["name"])?;
+        if old_state.values["in"].get(name) != new_state.values["in"].get(name) {
+            return Err(Error::PinMismatch);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_structural_inputs_equal(
+    old_ir: &Ir,
+    old_pin_bytes: &[u8],
+    new_ir: &Ir,
+    new_pin_bytes: &[u8],
+) -> std::result::Result<bool, Error> {
+    let Ok(old) = serde_json::from_slice::<RunBindings>(old_pin_bytes) else {
+        return Ok(false);
+    };
+    let Ok(new) = serde_json::from_slice::<RunBindings>(new_pin_bytes) else {
+        return Ok(false);
+    };
+    if old.schema != "afl/structural-run@1" || new.schema != "afl/structural-run@1" {
+        return Ok(false);
+    }
+    let old_state = Program::bind_ir(old_ir, &old.inputs, &old.policy, &json!({}))?;
+    let new_state = Program::bind_ir(new_ir, &new.inputs, &new.policy, &json!({}))?;
+    for field in &old_ir.inputs {
+        let name = string(&field["name"])?;
+        if old_state.values["in"].get(name) != new_state.values["in"].get(name) {
+            return Err(Error::PinMismatch);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn resolve_workflow_cost_cap(
+    ir: &Ir,
+    pin_bytes: &[u8],
+    admitted: Option<(&Value, &Value, &Value)>,
+) -> std::result::Result<Option<u64>, Error> {
+    let Some(limits) = ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "$limits" && op.op == "limits")
+        .map(|op| &op.operands)
+    else {
+        return Ok(None);
+    };
+    if limits.get("max_cost_usd_expr").is_none_or(Value::is_null) {
+        return Ok(limits["max_cost_usd"].as_u64());
+    }
+    let state = if let Ok(bindings) = serde_json::from_slice::<RunBindings>(pin_bytes)
+        && bindings.schema == "afl/structural-run@1"
+    {
+        Program::bind_ir(ir, &bindings.inputs, &bindings.policy, &json!({}))?
+    } else if let Some((inputs, policy, env)) = admitted {
+        Program::bind_ir(ir, inputs, policy, env)?
+    } else {
+        return Err(Error::Invalid(
+            "dynamic max_cost_usd_expr requires authenticated bindings",
+        ));
+    };
+    execution::resolve_max_cost_usd(limits, &state)
+}
+
 fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
     if let Some(range) = field["range"].as_array() {
         let [min, max] = range.as_slice() else {
@@ -475,7 +564,7 @@ fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
         }
     }
     if let Some(path) = field["within"].as_str() {
-        let allowed = Reducer.eval(&json!({"ref": path}), state)?;
+        let allowed = Reducer::default().eval(&json!({"ref": path}), state)?;
         if !array(&allowed)?.contains(value) {
             return Err(Error::Invalid("input outside allowlist"));
         }
@@ -533,6 +622,8 @@ struct State {
     epochs: Vec<(String, u64)>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     hook_trigger: Option<FrameKey>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    decision_hook: Option<(String, FrameKey)>,
     /// Maps completed benchmark step paths (`run_suite`, `run_patch`, `evaluate_delta`)
     /// and derived binding/field paths (`let`, `revise` `$state`, `subflow` `$args`, etc.)
     /// to the exact producing `run_suite` `FrameKey` so independent root suites with
@@ -544,11 +635,34 @@ struct State {
 }
 
 impl State {
-    fn frame(&self, path: &str) -> Result<FrameKey> {
-        let mut full = self.hook_trigger.as_ref().map_or_else(
-            || String::from("fk1:"),
-            |trigger| format!("{}/$hook/", trigger.as_str()),
+    fn bind_actor(
+        &mut self,
+        run: &approval::RunContext,
+        owners: &afl_ir::OwnerGroups,
+    ) -> Result<()> {
+        self.values.insert(
+            "run".into(),
+            json!({"started_by": run.started_by, "requested_by": run.on_behalf_of}),
         );
+        self.values
+            .insert("$owners".into(), serde_json::to_value(owners)?);
+        Ok(())
+    }
+
+    fn frame(&self, path: &str) -> Result<FrameKey> {
+        let mut full = match &self.decision_hook {
+            Some((hook, trigger))
+                if path
+                    .strip_prefix(hook)
+                    .is_some_and(|tail| tail.starts_with('/')) =>
+            {
+                format!("{}/$hook/", trigger.as_str())
+            }
+            _ => self.hook_trigger.as_ref().map_or_else(
+                || String::from("fk1:"),
+                |trigger| format!("{}/$hook/", trigger.as_str()),
+            ),
+        };
         let mut current = String::new();
         for (index, component) in path.split('/').enumerate() {
             if index > 0 {
@@ -587,7 +701,11 @@ enum Control {
 struct Checkpoint {
     schema: String,
     control: Control,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_outbox",
+        skip_serializing_if = "Option::is_none"
+    )]
     deferred_writes: Option<crate::storage::BarrierOutbox>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     obligations: Vec<Obligation>,
@@ -595,7 +713,7 @@ struct Checkpoint {
     drain_hooks: Vec<DrainHook>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@4";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@5";
 
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -603,8 +721,44 @@ impl Checkpoint {
         if checkpoint.schema != CHECKPOINT_SCHEMA {
             return Err(Error::Invalid("checkpoint schema"));
         }
+
+        // Derived Serde readers also accept positional structs. Check the original
+        // record shapes separately so typed decoding still catches duplicate fields
+        // and the shape check leaves opaque business values alone.
+        let wire: Value = serde_json::from_slice(bytes)?;
+        let outbox = &wire["deferred_writes"];
+        let writes = [&outbox["kv_puts"], &outbox["event_appends"]];
+        let drains = [&wire["obligations"], &wire["drain_hooks"]];
+        if !wire.is_object()
+            || !wire["control"].is_object()
+            || wire
+                .get("deferred_writes")
+                .is_some_and(|value| !value.is_object())
+            || writes
+                .into_iter()
+                .flat_map(Value::as_array)
+                .flatten()
+                .any(|write| !write.is_object())
+            || drains
+                .into_iter()
+                .flat_map(Value::as_array)
+                .flatten()
+                .any(|drain| !drain.is_object() || !drain["captured"].is_object())
+        {
+            return Err(Error::Invalid("checkpoint object encoding"));
+        }
         Ok(checkpoint)
     }
+}
+
+pub(crate) fn check_structural_checkpoint(bytes: &[u8]) -> Result<()> {
+    Checkpoint::decode(bytes).map(drop)
+}
+
+fn deserialize_outbox<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<crate::storage::BarrierOutbox>, D::Error> {
+    crate::storage::BarrierOutbox::deserialize(deserializer).map(Some)
 }
 
 /// Read a cancellation reason from a valid reducer checkpoint without replaying it.
@@ -698,9 +852,22 @@ struct Step<'a> {
     operands: &'a Value,
 }
 
-struct Reducer;
+impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
+    fn from(op: &'a afl_ir::Opcode) -> Self {
+        Self {
+            path: &op.path,
+            opcode: &op.op,
+            operands: &op.operands,
+        }
+    }
+}
 
-impl Reducer {
+#[derive(Default)]
+struct Reducer<'a> {
+    replay: Option<replay::BindingReplay<'a>>,
+}
+
+impl Reducer<'_> {
     fn block(
         &self,
         ops: &[Step<'_>],
@@ -711,8 +878,15 @@ impl Reducer {
         let hook_count = journal
             .as_ref()
             .map_or(0, |entry| entry.decision_hooks.len());
+        let replay_hook_count = self
+            .replay
+            .as_ref()
+            .map(|replay| replay.hooks.borrow().len());
         let event_hook_count = journal.as_ref().map_or(0, |entry| entry.event_hooks.len());
         let result = self.block_steps(ops, prefix, state, journal);
+        if let (Some(replay), Some(count)) = (&self.replay, replay_hook_count) {
+            replay.hooks.borrow_mut().truncate(count);
+        }
         if let Some(entry) = journal {
             entry.decision_hooks.truncate(hook_count);
             if !prefix.is_empty() {
@@ -743,9 +917,18 @@ impl Reducer {
             }
             if step.opcode == "hook" {
                 let event = string(&step.operands["event"])?;
-                if let Some(journal) = journal.as_mut()
-                    && state.hook_trigger.is_none()
+                if state.hook_trigger.is_some() || state.decision_hook.is_some() {
+                    continue;
+                }
+                if let Some(replay) = &self.replay
+                    && event == "on_decision_requested"
                 {
+                    replay
+                        .hooks
+                        .borrow_mut()
+                        .push((step.path.into(), state.clone()));
+                }
+                if let Some(journal) = journal.as_mut() {
                     if event == "on_decision_requested" {
                         journal
                             .decision_hooks
@@ -794,15 +977,21 @@ impl Reducer {
                 }
                 continue;
             }
-            if prefix.is_empty()
-                && step.opcode == "cleanup"
-                && let Some(journal) = journal.as_mut().filter(|entry| entry.execution.is_some())
-            {
-                if step.operands["on"] != "always" {
-                    return Err(Error::Invalid("workflow cleanup mode"));
+            if prefix.is_empty() && step.opcode == "cleanup" {
+                if let Some(replay) = &self.replay {
+                    replay
+                        .cleanups
+                        .borrow_mut()
+                        .push((step.path.into(), state.clone()));
+                    continue;
                 }
-                journal.cleanups.push((step.path.to_owned(), state.clone()));
-                continue;
+                if let Some(journal) = journal.as_mut().filter(|entry| entry.execution.is_some()) {
+                    if step.operands["on"] != "always" {
+                        return Err(Error::Invalid("workflow cleanup mode"));
+                    }
+                    journal.cleanups.push((step.path.to_owned(), state.clone()));
+                    continue;
+                }
             }
             state.exit_bench_roots.clear();
             match self.frame(ops, *step, state, journal)? {
@@ -907,6 +1096,11 @@ impl Reducer {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
+        if let Some(replay) = &self.replay
+            && let Some(control) = self.replay_frame(replay, ops, step, state, &key)?
+        {
+            return Ok(control);
+        }
         if let Some(journal) = journal.as_mut()
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
         {
@@ -998,7 +1192,10 @@ impl Reducer {
             "monitor" => self.monitor(ops, step, state, journal)?,
             "grant" => self.grant_step(ops, step, state, journal)?,
             "let" => Control::Bind(expression()?),
-            "context" if journal.as_ref().is_some_and(|j| j.execution.is_some()) => {
+            "context"
+                if self.replay.is_some()
+                    || journal.as_ref().is_some_and(|j| j.execution.is_some()) =>
+            {
                 Control::Bind(self.context(args, state)?)
             }
             "emit" | "yield" => Control::Emit(expression()?),
@@ -1526,6 +1723,73 @@ pub(super) fn bench_root_from_args(
     let mut found = std::collections::BTreeSet::new();
     collect(args, bench_roots, &mut found);
     (found.len() == 1).then(|| found.into_iter().next().expect("len == 1"))
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn structural_checkpoint_decoder_rejects_positional_records() {
+        for (case, bytes) in [
+            (
+                "positional",
+                br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#.as_slice(),
+            ),
+            (
+                "positional-control",
+                br#"{"schema":"afl/structural-checkpoint@5","control":["bind",["replayed"]]}"#,
+            ),
+            (
+                "positional-outbox",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
+            ),
+            (
+                "positional-write",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                     "deferred_writes":{"event_appends":[],"kv_puts":[
+                       ["run","idem","sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                        "kv","fk1:result",0,[1],[2]]
+                     ]}}"#,
+            ),
+            (
+                "positional-hook-state",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{}]}]}"#,
+            ),
+            (
+                "duplicate-field",
+                br#"{"schema":"afl/structural-checkpoint@5","schema":"afl/structural-checkpoint@5","control":{"transition":"next"}}"#,
+            ),
+            (
+                "unknown-field",
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"other":true}"#,
+            ),
+        ] {
+            let result = Checkpoint::decode(bytes);
+            if matches!(case, "duplicate-field" | "unknown-field") {
+                assert!(matches!(result, Err(Error::Json(_))), "{case}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Invalid("checkpoint object encoding"))),
+                    "{case}"
+                );
+            }
+        }
+
+        let canonical = br#" {"control":{"value":["replayed"],"transition":"bind"},
+                              "deferred_writes":{"kv_puts":[],"event_appends":[]},
+                              "drain_hooks":[{"path":"hook","captured":{
+                                "values":{},"settled":[],"obligation_frames":{},"settled_obligations":[],
+                                "path":"hook","epochs":[["loop",0]],"hook_trigger":null,
+                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{}
+                              }}],
+                              "schema":"afl/structural-checkpoint@5"} "#;
+        let checkpoint = Checkpoint::decode(canonical).unwrap();
+        assert!(matches!(checkpoint.control, Control::Bind(value) if value == json!(["replayed"])));
+        assert!(checkpoint.deferred_writes.is_some());
+        assert_eq!(checkpoint.drain_hooks.len(), 1);
+    }
 }
 
 #[cfg(test)]

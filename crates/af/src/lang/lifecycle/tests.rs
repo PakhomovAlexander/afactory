@@ -1547,12 +1547,72 @@ workflow unavailable {
         failed,
         f.json(&["status", failed["run_id"].as_str().unwrap()], 0, None)
     );
-    let rejected = f.json(
+    let missing = f.json(
         &["restart", "run", "--pin", &pin, "--from", "send"],
-        1,
+        3,
         None,
     );
-    assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
+    assert!(missing["error"].as_str().unwrap().contains("not found"));
+    let source_run_id = failed["run_id"].as_str().unwrap();
+    let dry = f.json(
+        &[
+            "restart",
+            "--pin",
+            &pin,
+            "--from",
+            source_run_id,
+            "--dry-run",
+        ],
+        0,
+        None,
+    );
+    assert_eq!(dry["schema"], "afl/migration@1");
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["compatible"], true);
+    assert_eq!(dry["verification"]["from_step"], "send");
+
+    let state = State(f.dir.path().join("state/afl"));
+    fs::write(state.0.join("stop-after-cutover-pending"), []).unwrap();
+    let incompatible = ["restart", source_run_id, "--pin", &pin, "--from", "missing"];
+    assert_eq!(f.run(&incompatible, None).status.code(), Some(99));
+    let store = state.store(false).ok().unwrap();
+    let pending = store
+        .active_migration_for_source(source_run_id)
+        .unwrap()
+        .unwrap();
+    let refused = f.json(&incompatible, 3, None);
+    assert!(refused["error"].as_str().unwrap().contains("missing"));
+    let aborted = store.migration(&pending.migration_id).unwrap().unwrap();
+    assert_eq!(
+        aborted.state,
+        afl_engine::storage::CutoverState::AbortedUnfenced
+    );
+    assert_eq!(aborted.fence_epoch, pending.fence_epoch + 1);
+    assert!(store.run(&pending.target_run_id).unwrap().is_none());
+
+    let migrated = f.json(
+        &["restart", "--pin", &pin, "--from", source_run_id],
+        0,
+        None,
+    );
+    assert_eq!(migrated["schema"], "afl/migration@1");
+    assert_eq!(migrated["state"], "committed");
+    assert_eq!(migrated["source_run_id"], source_run_id);
+    let target_run_id = migrated["target_run_id"].as_str().unwrap();
+    assert_ne!(target_run_id, source_run_id);
+    let target_status = f.json(&["status", target_run_id], 0, None);
+    assert_eq!(target_status["run_id"], target_run_id);
+    assert_eq!(target_status["pin_digest"], pin);
+
+    assert_eq!(
+        f.json(
+            &["restart", "--pin", &pin, "--from", source_run_id],
+            0,
+            None
+        ),
+        migrated,
+    );
+
     let rejected = f.json(&["compile", "pipeline.afl", "--opt=default"], 1, None);
     assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
 }
@@ -5877,6 +5937,327 @@ workflow unavailable {
             }
             assert!(frames.is_empty());
         }
+    }
+
+    #[test]
+    fn restart_restores_completed_provider_checkpoint_without_a_new_call() {
+        use afl_engine::storage::EffectState;
+
+        let f = Fixture::new();
+        let listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let provider_wf = model_workflow(PROVIDER_WORKFLOW);
+        let source_pin = f.pin(&provider_wf, true);
+        fs::create_dir(f.dir.path().join("next")).unwrap();
+        let decision = provider_wf
+            .lines()
+            .find(|line| line.contains("step allow"))
+            .unwrap();
+        f.write(
+            "next/pipeline.afl",
+            &provider_wf
+                .replace(decision, "  let allow = response.blockers")
+                .replace(
+                    "outputs { value: response.blockers }",
+                    "outputs { value: allow }",
+                ),
+        );
+        f.json(&["pkg", "lock", "next/pipeline.afl"], 0, None);
+        let target = f.json(
+            &[
+                "pin",
+                "next/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        );
+        let target_pin = target["pin_digest"].as_str().unwrap();
+
+        let state = State(f.dir.path().join("state/afl"));
+        let confined = can_confine();
+        let (run, original_checkpoint) = if confined {
+            let socket = listener.try_clone().unwrap();
+            let service =
+                std::thread::spawn(move || fixture_reply(socket, |_| Some(codex_completion())));
+            let (run, _) = local_git_cases::signed_start(&f, &source_pin, 0);
+            assert!(service.join().unwrap().is_some());
+            let store = state.store(false).ok().unwrap();
+            let effect = store.list_run_effects(&run).unwrap().pop().unwrap();
+            let checkpoint = store
+                .checkpoint(&run, &effect.request.frame)
+                .unwrap()
+                .unwrap();
+            // Keep the completed receipt and recreate the crash boundary before checkpointing.
+            let db = rusqlite::Connection::open(state.0.join("runs.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                    rusqlite::params![run, effect.request.frame.as_str()]
+                )
+                .unwrap(),
+                1
+            );
+            (run, checkpoint)
+        } else {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            let (run, _) = local_git_cases::signed_start(&f, &source_pin, 3);
+            let mut store = state.store(false).ok().unwrap();
+            let effect = store.list_run_effects(&run).unwrap().pop().unwrap();
+            assert_eq!(effect.state, EffectState::Ambiguous);
+            // Exercise recovery offline from a durable, definitive fixture observation.
+            store
+                .record_reconciliation(
+                    &effect.request,
+                    &EffectState::Completed(
+                        br#"{"blockers":7,"summary":"Codex fixture"}"#.to_vec(),
+                    ),
+                )
+                .unwrap();
+            (
+                run,
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"blockers":7,"summary":"Codex fixture"}}}"#.to_vec(),
+            )
+        };
+        let store = state.store(false).ok().unwrap();
+        let effect = store.list_run_effects(&run).unwrap().pop().unwrap();
+        assert!(matches!(effect.state, EffectState::Completed(_)));
+        assert!(
+            store
+                .checkpoint(&run, &effect.request.frame)
+                .unwrap()
+                .is_none()
+        );
+        let saved = attempt(&f, &run);
+        let args = ["restart", &run, "--pin", target_pin, "--from", "allow"];
+        fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
+        assert_eq!(f.run(&args, None).status.code(), Some(99));
+        let interrupted = store.active_migration_for_source(&run).unwrap().unwrap();
+        let migrated = f.json(&args, 0, None);
+        assert_eq!(migrated["migration_id"], interrupted.migration_id);
+        assert_eq!(migrated["fence_epoch"], interrupted.fence_epoch + 1);
+        assert_eq!(f.json(&args, 0, None), migrated);
+        let target_run = migrated["target_run_id"].as_str().unwrap();
+        assert_eq!(target_run, interrupted.target_run_id);
+        assert_eq!(
+            f.json(&["resume", target_run], 0, None)["outputs"]["value"],
+            7
+        );
+        let rebuilt = store
+            .checkpoint(&run, &effect.request.frame)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt, original_checkpoint);
+        assert_eq!(
+            store.checkpoint(target_run, &effect.request.frame).unwrap(),
+            Some(rebuilt)
+        );
+        assert_eq!(attempt(&f, &run), saved);
+        assert!(store.list_run_effects(target_run).unwrap().is_empty());
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn restart_preserves_wall_deadline_origin_and_run_clock_across_migrations() {
+        let f = Fixture::new();
+        let _listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let base_wf = r#"afl 1
+workflow gated {
+  limits { max_wall: 5m, max_active_wall: 3m }
+  let first = 1
+  step second = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1m, bind: [first])
+  outputs { value: first }
+}
+"#;
+        let source_pin = f.pin(base_wf, true);
+        let state = State(f.dir.path().join("state/afl"));
+
+        // Pin targets that widen max_wall (6m > 5m) or max_active_wall (4m > 3m).
+        fs::create_dir(f.dir.path().join("wider_wall")).unwrap();
+        f.write(
+            "wider_wall/pipeline.afl",
+            &base_wf.replace("max_wall: 5m", "max_wall: 6m"),
+        );
+        f.json(&["pkg", "lock", "wider_wall/pipeline.afl"], 0, None);
+        let wider_wall_pin = f.json(
+            &[
+                "pin",
+                "wider_wall/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        )["pin_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        fs::create_dir(f.dir.path().join("wider_active")).unwrap();
+        f.write(
+            "wider_active/pipeline.afl",
+            &base_wf.replace("max_active_wall: 3m", "max_active_wall: 4m"),
+        );
+        f.json(&["pkg", "lock", "wider_active/pipeline.afl"], 0, None);
+        let wider_active_pin = f.json(
+            &[
+                "pin",
+                "wider_active/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        )["pin_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Pin a valid continuation keeping the same wall-time allowance.
+        fs::create_dir(f.dir.path().join("next")).unwrap();
+        f.write(
+            "next/pipeline.afl",
+            &base_wf.replace("outputs { value: first }", "outputs { value: first + 1 }"),
+        );
+        f.json(&["pkg", "lock", "next/pipeline.afl"], 0, None);
+        let next_pin = f.json(
+            &[
+                "pin",
+                "next/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        )["pin_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (source_run, _) = local_git_cases::signed_start(&f, &source_pin, 0);
+
+        // Widening max_wall or max_active_wall on migration must be refused.
+        let err_wall = f.json(
+            &[
+                "restart",
+                &source_run,
+                "--pin",
+                &wider_wall_pin,
+                "--from",
+                "second",
+            ],
+            3,
+            None,
+        );
+        assert!(
+            err_wall["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("wall-time limit"),
+            "unexpected wider_wall error: {err_wall}"
+        );
+        let err_active = f.json(
+            &[
+                "restart",
+                &source_run,
+                "--pin",
+                &wider_active_pin,
+                "--from",
+                "second",
+            ],
+            3,
+            None,
+        );
+        assert!(
+            err_active["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("active wall-time limit"),
+            "unexpected wider_active error: {err_active}"
+        );
+
+        // Record retained run_clock evidence near the 5m (300_000ms) deadline on the source run.
+        let db = rusqlite::Connection::open(state.0.join("runs.sqlite")).unwrap();
+        db.execute(
+            "INSERT INTO run_clocks
+                (run_id, boot_id, boot_ms, elapsed_ms, utc_upper_ms,
+                 anchor_boot_ms, anchor_utc_ms, last_raw_utc_ms)
+             VALUES (?1, 'boot-old', 1000, 299000, 1797400000000,
+                     1000, 1797400000000, 1797400000000)
+             ON CONFLICT (run_id) DO UPDATE SET
+                boot_id = excluded.boot_id,
+                boot_ms = excluded.boot_ms,
+                elapsed_ms = excluded.elapsed_ms,
+                utc_upper_ms = excluded.utc_upper_ms,
+                anchor_boot_ms = excluded.anchor_boot_ms,
+                anchor_utc_ms = excluded.anchor_utc_ms,
+                last_raw_utc_ms = excluded.last_raw_utc_ms",
+            rusqlite::params![source_run],
+        )
+        .unwrap();
+
+        // First migration preserves run_clock across cutover.
+        let migrated_1 = f.json(
+            &[
+                "restart",
+                &source_run,
+                "--pin",
+                &next_pin,
+                "--from",
+                "second",
+            ],
+            0,
+            None,
+        );
+        let target_1 = migrated_1["target_run_id"].as_str().unwrap().to_owned();
+        let (boot_1, elapsed_1, utc_1): (String, i64, i64) = db
+            .query_row(
+                "SELECT boot_id, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
+                [&target_1],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(boot_1, "boot-old");
+        assert_eq!(elapsed_1, 299_000);
+        assert!(utc_1 >= 1_797_400_000_000);
+
+        // Second repeated migration preserves the same run_clock floor and boot continuity.
+        let migrated_2 = f.json(
+            &["restart", &target_1, "--pin", &next_pin, "--from", "second"],
+            0,
+            None,
+        );
+        let target_2 = migrated_2["target_run_id"].as_str().unwrap().to_owned();
+        let (boot_2, elapsed_2, utc_2): (String, i64, i64) = db
+            .query_row(
+                "SELECT boot_id, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
+                [&target_2],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(boot_2, "boot-old");
+        assert_eq!(elapsed_2, 299_000);
+        assert!(utc_2 >= utc_1);
     }
 
     #[test]

@@ -1,16 +1,23 @@
 use crate::approval_fixture::*;
 use af_connector::{Connector, Operation, protocol, schema_digest};
 use afl_engine::reducer::{
-    Error as ReduceError, Outcome as RunOutcome, Program, Result,
+    Error as ReduceError, Outcome as RunOutcome, Program, Result, SourceExecution,
     execution::{
-        Adapter, Allowance, Call, ClockEvidence, ClockSample, DecisionResponse, DispatchKind,
-        ExecutionPolicy, Host, Observation, OperationPin, PinnedSubrun, builtin_review,
+        Adapter, AdmittedExecution, Allowance, Call, ClockEvidence, ClockSample, DecisionResponse,
+        DispatchKind, ExecutionPolicy, Host, Observation, OperationPin, PinnedSubrun,
+        builtin_review,
     },
 };
-use afl_engine::storage::EffectRequest;
 use afl_engine::{
     approval::{self, Admission, PreparedDecision, RunContext, VerifiedTrust},
-    storage::{DecisionStatus, EffectKey, EffectState, FrameKey, Store},
+    migration::{
+        CutoverRequest, MigrationError, RecoveryAction, VerificationInput, abort_cutover,
+        begin_cutover, enter_reconciling, execute_cutover, recover_migration,
+    },
+    storage::{
+        CutoverState, DecisionStatus, EffectKey, EffectRequest, EffectState, Error as StoreError,
+        FrameKey, Reservation, Store,
+    },
 };
 use afl_ir::package::{self, LockMode};
 use ed25519_dalek::SigningKey;
@@ -1237,6 +1244,25 @@ fn execute(
     program.execute(store, "run_reference", &inputs, &policy, host.pin, host)
 }
 
+fn attested_source<'a>(
+    run: &'a RunContext,
+    inputs: &'a Value,
+    policy: &'a Value,
+    host: &'a TestHost<'_>,
+) -> SourceExecution<'a> {
+    SourceExecution {
+        binding: AdmittedExecution {
+            run,
+            inputs,
+            policy,
+            env: &Value::Null,
+            execution: host.pin,
+        },
+        owners: host.trust.owners(),
+        inputs_bytes: None,
+    }
+}
+
 fn child(dir: &Path, mode: &str) -> Child {
     Command::new(std::env::current_exe().unwrap())
         .args([
@@ -1299,6 +1325,310 @@ fn assert_remote(dir: &Path, calls: usize, committed: bool) {
     let actual = fs::read_to_string(dir.join("calls")).map_or(0, |s| s.lines().count());
     assert_eq!(actual, calls);
     assert_eq!(dir.join("commit").is_file(), committed);
+}
+
+fn tag_cutover(store: &Store) -> CutoverRequest {
+    let source_run_id = "run_reference";
+    CutoverRequest {
+        migration_id: "tag-migration".into(),
+        source_run_id: source_run_id.into(),
+        target_run_id: "tag-target".into(),
+        old_pin_digest: store.run(source_run_id).unwrap().unwrap().pin_digest,
+        new_pin_digest: digest('b'),
+        from_step: "tag".into(),
+        fence_owner_id: "initial-owner".into(),
+    }
+}
+
+#[test]
+fn cutover_restores_and_reconciles_the_original_pinned_remote_adapter() {
+    for already_completed in [true, false] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let pin = pin(REMOTE, 2);
+        let (program, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
+        drop(store);
+        if already_completed {
+            kill_at(path, "after", "committed");
+        } else {
+            kill_at(path, "unknown", "dispatched");
+        }
+        let mut store = Store::open(path.join("store.sqlite")).unwrap();
+        let mut request = tag_cutover(&store);
+        let host = TestHost::new(path, &pin, "resume");
+        let run = approval::read_run(&store, &request.source_run_id, host.trust()).unwrap();
+        let (inputs, policy) = bindings(REMOTE);
+        let source = attested_source(&run, &inputs, &policy, &host);
+        let effect = store.list_run_effects(&run.run_id).unwrap().pop().unwrap();
+        let value = json!({"commit_sha": SHA});
+        if already_completed {
+            store
+                .record_reconciliation(
+                    &effect.request,
+                    &EffectState::Completed(serde_json::to_vec(&value).unwrap()),
+                )
+                .unwrap();
+            // The durable result alone must be enough to recover this frame.
+            fs::remove_file(path.join("commit")).unwrap();
+        }
+        assert!(
+            store
+                .checkpoint(&run.run_id, &effect.request.frame)
+                .unwrap()
+                .is_none()
+        );
+        let target = program
+            .execution_context(
+                RunContext {
+                    run_id: request.target_run_id.clone(),
+                    ..run.clone()
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        request.new_pin_digest.clone_from(&target.pin_digest);
+        let old_pin_bytes = program
+            .execution_pin_bytes(&run, &inputs, &policy, &pin)
+            .unwrap();
+        let new_pin_bytes = program
+            .execution_pin_bytes(&target, &inputs, &policy, &pin)
+            .unwrap();
+        let (header, nonce, proof) =
+            approval::prepare_migrated_local_actor(target, host.trust(), &BTreeSet::new(), NOW)
+                .unwrap();
+        let revoked = BTreeSet::new();
+        let admission = afl_engine::migration::TargetRunAdmission {
+            run_id: request.target_run_id.clone(),
+            header,
+            challenge: Some((nonce, proof)),
+            authority: Some(Admission {
+                trust: host.trust(),
+                revoked: &revoked,
+                now_ms: NOW,
+            }),
+        };
+        let input = VerificationInput {
+            source_run_id: &run.run_id,
+            old_pin_digest: &run.pin_digest,
+            new_pin_digest: &request.new_pin_digest,
+            old_ir: program.ir(),
+            new_ir: program.ir(),
+            old_pin_bytes: &old_pin_bytes,
+            new_pin_bytes: &new_pin_bytes,
+            from_step: &request.from_step,
+            source_execution: Some(source),
+            active_fence: None,
+        };
+        let pending = begin_cutover(&mut store, &request, &input, &admission, NOW).unwrap();
+        let mut current = enter_reconciling(
+            &mut store,
+            &pending.migration_id,
+            &pending.fence_owner_id,
+            pending.fence_epoch,
+            NOW,
+        )
+        .unwrap();
+
+        for epoch in 1..=4 {
+            if !already_completed && epoch == 3 {
+                fs::write(
+                    path.join("commit"),
+                    serde_json::to_vec(&json!({
+                        "identity": effect.request.idempotency_key,
+                        "result": value,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            let stale = current;
+            let RecoveryAction::ResumeReconciling(recovered) =
+                recover_migration(&mut store, &stale.migration_id, "recovery", NOW + epoch)
+                    .unwrap()
+            else {
+                panic!("expected active reconciliation");
+            };
+            let reconcile = |store: &mut Store, migration| {
+                afl_engine::reducer::reconcile_cutover_effects(
+                    program.ir(),
+                    store,
+                    migration,
+                    &source,
+                    &old_pin_bytes,
+                    &host,
+                )
+            };
+            assert!(matches!(
+                reconcile(&mut store, &stale),
+                Err(MigrationError::FenceMismatch { .. })
+            ));
+            current = recovered;
+            reconcile(&mut store, &current).unwrap();
+            let saved = store.list_run_effects(&run.run_id).unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].request, effect.request);
+            assert_eq!(saved[0].cost_microusd, effect.cost_microusd);
+            let checkpoint = store
+                .checkpoint(&run.run_id, &effect.request.frame)
+                .unwrap();
+            if already_completed || epoch >= 3 {
+                assert_eq!(
+                    saved[0].state,
+                    EffectState::Completed(serde_json::to_vec(&value).unwrap())
+                );
+                assert!(checkpoint.is_some());
+            } else {
+                assert_eq!(saved[0].state, EffectState::Ambiguous);
+                assert!(checkpoint.is_none());
+            }
+            assert_remote(path, 1, !already_completed && epoch >= 3);
+        }
+        assert_eq!(host.checks.get(), if already_completed { 0 } else { 3 });
+    }
+}
+
+#[test]
+fn cutover_retains_claimed_effects_after_prefix_or_pin_verification_errors() {
+    for mismatched_pin in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let pin = pin(REMOTE, 2);
+        let (program, store) = setup(path, REMOTE_SOURCE, REMOTE, &pin);
+        drop(store);
+        kill_at(path, "unknown", "dispatched");
+        let mut store = Store::open(path.join("store.sqlite")).unwrap();
+        let mut request = tag_cutover(&store);
+        let before = store.list_run_effects(&request.source_run_id).unwrap();
+        assert_eq!(before[0].state, EffectState::Reserved);
+        let changed = pinned(
+            path,
+            Some(&REMOTE_SOURCE.replace("Tag declined", "Source changed")),
+        );
+        let host = TestHost::new(path, &pin, "resume");
+        let trust = host.trust();
+        let revoked = BTreeSet::new();
+        let source = approval::read_run(&store, &request.source_run_id, trust).unwrap();
+        let (inputs, policy) = bindings(REMOTE);
+        let target = changed
+            .execution_context(
+                RunContext {
+                    run_id: request.target_run_id.clone(),
+                    ..source.clone()
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        request.new_pin_digest.clone_from(&target.pin_digest);
+        let old_pin_bytes = program
+            .execution_pin_bytes(&source, &inputs, &policy, &pin)
+            .unwrap();
+        let new_pin_bytes = changed
+            .execution_pin_bytes(&target, &inputs, &policy, &pin)
+            .unwrap();
+        let (header, nonce, proof) =
+            approval::prepare_migrated_local_actor(target, trust, &revoked, NOW).unwrap();
+        let input = VerificationInput {
+            source_run_id: &request.source_run_id,
+            old_pin_digest: &request.old_pin_digest,
+            new_pin_digest: &request.new_pin_digest,
+            old_ir: program.ir(),
+            old_pin_bytes: &old_pin_bytes,
+            source_execution: None,
+            new_ir: if mismatched_pin {
+                program.ir()
+            } else {
+                changed.ir()
+            },
+            new_pin_bytes: &new_pin_bytes,
+            from_step: &request.from_step,
+            active_fence: None,
+        };
+        let error = execute_cutover(
+            &mut store,
+            &request,
+            &input,
+            afl_engine::migration::TargetRunAdmission {
+                run_id: request.target_run_id.clone(),
+                header,
+                challenge: Some((nonce, proof)),
+                authority: Some(Admission {
+                    trust,
+                    revoked: &revoked,
+                    now_ms: NOW,
+                }),
+            },
+            NOW,
+        )
+        .unwrap_err();
+        if mismatched_pin {
+            assert!(
+                matches!(error, MigrationError::PinIncompatible(_)),
+                "{error}"
+            );
+            assert!(store.migration(&request.migration_id).unwrap().is_none());
+            assert_eq!(
+                store.list_run_effects(&request.source_run_id).unwrap(),
+                before
+            );
+            assert_eq!(
+                store.run_fence_status(&request.source_run_id).unwrap(),
+                afl_engine::storage::RunFenceStatus::Unfenced
+            );
+            continue;
+        }
+        assert!(
+            matches!(error, MigrationError::PrefixDivergence { .. }),
+            "{error}"
+        );
+        let initial = store
+            .active_migration_for_source(&request.source_run_id)
+            .unwrap()
+            .unwrap();
+        for epoch in 1..=2 {
+            let RecoveryAction::ResumeReconciling(current) =
+                recover_migration(&mut store, &initial.migration_id, "next-owner", NOW + epoch)
+                    .unwrap()
+            else {
+                panic!("expected active reconciliation");
+            };
+            assert_eq!(current.state, CutoverState::Reconciling);
+            assert_eq!(current.fence_epoch, initial.fence_epoch + epoch as u64);
+            assert!(matches!(
+                abort_cutover(
+                    &mut store,
+                    &initial.migration_id,
+                    &initial.fence_owner_id,
+                    initial.fence_epoch,
+                    "stale owner",
+                    NOW
+                ),
+                Err(MigrationError::Store(StoreError::Conflict(
+                    "migration fence ownership"
+                )))
+            ));
+            assert!(matches!(
+                abort_cutover(
+                    &mut store,
+                    &current.migration_id,
+                    &current.fence_owner_id,
+                    current.fence_epoch,
+                    "incompatible target",
+                    NOW
+                ),
+                Err(MigrationError::Store(StoreError::UnresolvedMigrationEffect))
+            ));
+            assert_eq!(
+                store.list_run_effects(&request.source_run_id).unwrap(),
+                before
+            );
+            assert!(store.run(&request.target_run_id).unwrap().is_none());
+            assert_remote(path, 1, false);
+        }
+    }
 }
 
 #[test]
@@ -1525,13 +1855,8 @@ fn pin_budget_deadline_and_signed_denial_refuse_before_dispatch() {
     assert_remote(path, 0, false);
 }
 
-#[test]
-fn decision_requested_hook_precedes_bound_pending_decision() {
-    let dir = tempdir().unwrap();
-    let path = dir.path();
-    let mut policy = pin(REMOTE, 4);
-    policy.operations.extend(pin(LOCAL, 2).operations);
-    let source = REMOTE_SOURCE
+fn decision_hook_source() -> String {
+    REMOTE_SOURCE
         .replace("afl 1", "afl 1\nimport \"@std/notify@1\" as notify")
         .replace(
             "  step approve",
@@ -1540,7 +1865,16 @@ fn decision_requested_hook_precedes_bound_pending_decision() {
     step print = call notify.send@1(recipient: policy.maintainers, message: message, timeout: 1m)
   }
   step approve"#,
-        );
+        )
+}
+
+#[test]
+fn decision_requested_hook_precedes_bound_pending_decision() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let mut policy = pin(REMOTE, 4);
+    policy.operations.extend(pin(LOCAL, 2).operations);
+    let source = decision_hook_source();
     let (program, mut store) = setup(path, &source, REMOTE, &policy);
     let host = TestHost::new(path, &policy, "pending");
     let first = execute(&program, &mut store, &host, REMOTE).unwrap();
@@ -1560,6 +1894,223 @@ fn decision_requested_hook_precedes_bound_pending_decision() {
         fs::read_to_string(path.join("notification")).unwrap(),
         notification
     );
+}
+
+#[test]
+fn cutover_replays_completed_decision_hook_through_engine() {
+    for lose_frame in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let store_path = path.join("store.sqlite");
+        let mut pin = pin(REMOTE, 4);
+        pin.operations.extend(self::pin(LOCAL, 2).operations);
+        let (program, mut store) = setup(path, &decision_hook_source(), REMOTE, &pin);
+        let waiting = TestHost::new(path, &pin, "pending");
+        assert!(matches!(
+            execute(&program, &mut store, &waiting, REMOTE).unwrap(),
+            RunOutcome::Waiting(_)
+        ));
+        let host = TestHost::new(path, &pin, "resume");
+        let original = execute(&program, &mut store, &host, REMOTE).unwrap();
+        assert_eq!(original, RunOutcome::Succeeded(json!({"commit_sha": SHA})));
+        let source = approval::read_run(&store, "run_reference", &host.trust).unwrap();
+        let effects = store.list_run_effects(&source.run_id).unwrap();
+        let notification = fs::read(path.join("notification")).unwrap();
+        let frame = FrameKey::new("fk1:approve/$hook/notify_owners/print").unwrap();
+        let saved = store.checkpoint(&source.run_id, &frame).unwrap().unwrap();
+        drop(store);
+        if lose_frame {
+            assert_eq!(
+                rusqlite::Connection::open(&store_path)
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                        [&source.run_id, frame.as_str()],
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+
+        let mut store = Store::open(&store_path).unwrap();
+        let from_step = afl_engine::migration::infer_restart_step(
+            &store,
+            &source.run_id,
+            program.ir(),
+            program.ir(),
+        )
+        .unwrap();
+        assert_eq!(from_step, "$outputs");
+        let (inputs, policy) = bindings(REMOTE);
+        let target = program
+            .execution_context(
+                RunContext {
+                    run_id: "target".into(),
+                    ..source.clone()
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let (header, nonce, proof) = approval::prepare_migrated_local_actor(
+            target.clone(),
+            &host.trust,
+            &BTreeSet::new(),
+            NOW,
+        )
+        .unwrap();
+        let request = CutoverRequest {
+            migration_id: "hook-cutover".into(),
+            source_run_id: source.run_id.clone(),
+            target_run_id: target.run_id.clone(),
+            old_pin_digest: source.pin_digest.clone(),
+            new_pin_digest: target.pin_digest.clone(),
+            from_step: from_step.clone(),
+            fence_owner_id: "original".into(),
+        };
+        let old_pin_bytes = program
+            .execution_pin_bytes(&source, &inputs, &policy, &pin)
+            .unwrap();
+        let new_pin_bytes = program
+            .execution_pin_bytes(&target, &inputs, &policy, &pin)
+            .unwrap();
+        let input = VerificationInput {
+            source_run_id: &source.run_id,
+            old_pin_digest: &source.pin_digest,
+            new_pin_digest: &target.pin_digest,
+            old_ir: program.ir(),
+            old_pin_bytes: &old_pin_bytes,
+            new_ir: program.ir(),
+            new_pin_bytes: &new_pin_bytes,
+            source_execution: Some(attested_source(&source, &inputs, &policy, &host)),
+            from_step: &from_step,
+            active_fence: None,
+        };
+        let empty_revocations = BTreeSet::new();
+        let authority = || Admission {
+            trust: &host.trust,
+            revoked: &empty_revocations,
+            now_ms: NOW,
+        };
+        let (foreign_header, foreign_nonce, foreign_proof) =
+            approval::prepare_migrated_local_actor(
+                RunContext {
+                    run_id: "other_run".into(),
+                    ..target.clone()
+                },
+                &host.trust,
+                &empty_revocations,
+                NOW,
+            )
+            .unwrap();
+        let (wrong_inputs, inputs_nonce, inputs_proof) = approval::prepare_migrated_local_actor(
+            RunContext {
+                inputs_digest: digest('f'),
+                ..target.clone()
+            },
+            &host.trust,
+            &empty_revocations,
+            NOW,
+        )
+        .unwrap();
+        let (wrong_requester, req_nonce, req_proof) = approval::prepare_migrated_local_actor(
+            RunContext {
+                on_behalf_of: CI.into(),
+                ..target.clone()
+            },
+            &host.trust,
+            &empty_revocations,
+            NOW,
+        )
+        .unwrap();
+        let (wrong_starter, starter_nonce, starter_proof) = approval::prepare_migrated_local_actor(
+            RunContext {
+                started_by: CI.into(),
+                ..target.clone()
+            },
+            &host.trust,
+            &empty_revocations,
+            NOW,
+        )
+        .unwrap();
+        for (bad_header, challenge) in [
+            (header.clone(), None),
+            (
+                header.clone(),
+                Some((foreign_nonce.clone(), foreign_proof.clone())),
+            ),
+            (foreign_header, Some((foreign_nonce, foreign_proof))),
+            (wrong_inputs, Some((inputs_nonce, inputs_proof))),
+            (wrong_requester, Some((req_nonce, req_proof))),
+            (wrong_starter, Some((starter_nonce, starter_proof))),
+        ] {
+            let refused = execute_cutover(
+                &mut store,
+                &request,
+                &input,
+                afl_engine::migration::TargetRunAdmission {
+                    run_id: target.run_id.clone(),
+                    header: bad_header,
+                    challenge,
+                    authority: Some(authority()),
+                },
+                NOW,
+            );
+            assert!(
+                matches!(refused, Err(MigrationError::InvalidTargetAdmission(_))),
+                "{refused:?}"
+            );
+            assert!(store.migration(&request.migration_id).unwrap().is_none());
+            assert!(store.run(&request.target_run_id).unwrap().is_none());
+            assert_eq!(
+                store.run_fence_status(&source.run_id).unwrap(),
+                afl_engine::storage::RunFenceStatus::Unfenced
+            );
+        }
+        let result = execute_cutover(
+            &mut store,
+            &request,
+            &input,
+            afl_engine::migration::TargetRunAdmission {
+                run_id: target.run_id.clone(),
+                header,
+                challenge: Some((nonce, proof)),
+                authority: Some(Admission {
+                    trust: &host.trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                }),
+            },
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(result.record.state, CutoverState::Committed);
+        drop(store);
+
+        for _ in 0..2 {
+            let mut store = Store::open(&store_path).unwrap();
+            assert_eq!(store.run_admitted_at_ms(&target.run_id).unwrap(), Some(NOW));
+            assert_eq!(
+                recover_migration(&mut store, &request.migration_id, "reopened", NOW).unwrap(),
+                RecoveryAction::AlreadyCommitted(result.record.clone()),
+            );
+            assert_eq!(
+                store.checkpoint(&target.run_id, &frame).unwrap(),
+                Some(saved.clone())
+            );
+            assert_eq!(
+                program
+                    .execute(&mut store, &target.run_id, &inputs, &policy, &pin, &host)
+                    .unwrap(),
+                original
+            );
+            assert_eq!(store.list_run_effects(&source.run_id).unwrap(), effects);
+            assert!(store.list_run_effects(&target.run_id).unwrap().is_empty());
+            assert_eq!(fs::read(path.join("notification")).unwrap(), notification);
+            assert_remote(path, 1, true);
+        }
+    }
 }
 
 #[test]
@@ -2866,5 +3417,470 @@ readiness_timeout_ms = 15000
             )),
             _ => unreachable!(),
         }
+    }
+}
+
+#[test]
+fn cutover_checks_completed_decision_hook_trigger_scope_and_operation() {
+    use af_contracts::canonical_json::canonicalize;
+    use afl_engine::{
+        migration::{commit_cutover, infer_restart_step},
+        publication::{Check, GateEvidence},
+        storage::RunFenceStatus,
+    };
+
+    const NOTIFY: &str = "@std/notify@1.send@1";
+    const VERIFY: &str = "@af/review@1.verify_goal@1";
+    const FRAME: &str = "fk1:loop@2/approve/$hook/loop@2/notify/alert";
+    let hash = |b: &[u8]| {
+        format!(
+            "sha256:{}",
+            Sha256::digest(b)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+    };
+    use afl_ir::Ir;
+    use sha2::Sha256;
+    let mut ir: Ir = serde_json::from_value(json!({
+        "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "tag_release",
+        "ir_digest": "", "opt_mode": "none", "outputs": [], "opcodes": [], "edges": [],
+        "inputs": [{"name": "repo", "type": {"kind": "scalar", "value": "Text"},
+                     "range": null, "within": null, "default": null}]
+    }))
+    .unwrap();
+    let typed = |expression, kind, value| {
+        json!({
+            "expression": expression, "ty": {"kind": kind, "value": value}
+        })
+    };
+    let notify_args = json!({
+        "recipient": typed(json!({"literal": [OWNER]}), "list", json!({"kind": "scalar", "value": "Principal"})),
+        "message": typed(json!({"ref": "loop/message"}), "scalar", json!("Text"))
+    });
+    let review_args = json!({
+        "goal": typed(json!({"ref": "loop/message"}), "scalar", json!("Text"))
+    });
+    ir.opcodes = serde_json::from_value(json!([
+        {"path": "loop", "op": "revise", "operands": {
+            "upper_bound": 4, "initial": {"expression":{"literal": 0}},
+            "max_iterations": {"expression":{"literal": 4}}
+        }},
+        {"path": "loop/message", "op": "let", "operands": {"expression": {"ref": "in.repo"}}},
+        {"path": "loop/notify", "op": "hook", "operands": {
+            "event": "on_decision_requested", "target": "approve", "workflow": "tag_release"
+        }},
+        {"path": "loop/notify/alert", "op": "call", "operands": {
+            "operation": NOTIFY, "args": notify_args, "timing": {"timeout_ms": 1},
+            "result_type": {"kind": "scalar", "value": "Bool"}
+        }},
+        {"path": "loop/build", "op": "call", "operands": {"operation": "@std/exec@1.run@1"}},
+        {"path": "loop/other", "op": "decide", "operands": {}},
+        {"path": "loop/approve", "op": "decide", "operands": {}},
+        {"path": "loop/advance", "op": "continue", "operands": {"expression": {"literal": 0}}},
+        {"path": "after", "op": "call", "operands": {"operation": NOTIFY}}
+    ]))
+    .unwrap();
+    ir.edges.clear();
+    let ir_fixture = serde_json::to_value(ir).unwrap();
+
+    let mut execution = ExecutionPolicy {
+        origin: ClockEvidence {
+            boot_id: "boot".into(),
+            boot_ms: 0,
+            utc_upper_ms: 100,
+            utc_lower_ms: 100,
+        },
+        max_slew_ppm: 100_500,
+        run_ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        },
+        operations: [(
+            NOTIFY.into(),
+            OperationPin {
+                adapter_digest: format!("sha256:{}", "a".repeat(64)),
+                authority_instance_id: "auth-1".into(),
+                kind: DispatchKind::Local,
+                ceiling: Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                },
+            },
+        )]
+        .into(),
+        providers: Default::default(),
+    };
+
+    execution.operations.insert(
+        VERIFY.into(),
+        afl_engine::reducer::execution::builtin_review(VERIFY).unwrap(),
+    );
+
+    for (case, execute) in [
+        "valid",
+        "missing-checkpoint",
+        "trigger-outside-prefix",
+        "wrong-pin",
+        "wrong-operation",
+        "wrong-authority",
+        "wrong-repository",
+        "wrong-recipient",
+        "wrong-message",
+        "missing-message",
+        "wrong-message-missing-checkpoint",
+        "malformed-checkpoint",
+        "different-checkpoint-result",
+        "missing-trigger",
+        "not-a-decision",
+        "wrong-target",
+        "wrong-iteration",
+        "spurious-epoch",
+        "unknown-hook",
+        "ordinary-unmapped",
+        "review-valid",
+        "review-missing-checkpoint",
+        "review-missing-evidence",
+        "review-conflicting-evidence",
+        "review-wrong-goal",
+    ]
+    .into_iter()
+    .flat_map(|case| [false, true].map(|execute| (case, execute)))
+    {
+        let valid = matches!(
+            case,
+            "valid" | "missing-checkpoint" | "review-valid" | "review-missing-checkpoint"
+        );
+        let review = case.starts_with("review-");
+        let mut ir: Ir = serde_json::from_value(ir_fixture.clone()).unwrap();
+        if review {
+            ir.opcodes[3].operands = json!({
+                "operation": VERIFY, "args": review_args, "timing": {"timeout_ms": 1}, "result_type": {"kind": "record", "value": {
+                    "accepted": {"kind": "scalar", "value": "Bool"},
+                    "evidence_digest": {"kind": "scalar", "value": "Digest"}
+                }}
+            });
+        }
+        let frame = match case {
+            "missing-trigger" => "fk1:loop@2/notify/alert",
+            "not-a-decision" => "fk1:loop@2/build/$hook/loop@2/notify/alert",
+            "wrong-target" => "fk1:loop@2/other/$hook/loop@2/notify/alert",
+            "wrong-iteration" => "fk1:loop@2/approve/$hook/loop@1/notify/alert",
+            "spurious-epoch" => "fk1:loop@2/approve@0/$hook/loop@2/notify/alert",
+            "unknown-hook" => "fk1:loop@2/approve/$hook/loop@2/unknown/alert",
+            "ordinary-unmapped" => "fk1:unmapped",
+            _ => FRAME,
+        };
+        let operation = if case == "wrong-operation" {
+            "@std/exec@1.run@1"
+        } else if review {
+            VERIFY
+        } else {
+            NOTIFY
+        };
+        let boundary = if case == "trigger-outside-prefix" {
+            "loop/approve"
+        } else {
+            "after"
+        };
+        let repository = if case == "wrong-repository" {
+            "local/other"
+        } else {
+            REPO
+        };
+
+        let dir = tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("afl-store.sqlite")).unwrap();
+        let fixture = Fixture::new();
+        let trust =
+            VerifiedTrust::verify(&fixture.trust_document(), &fixture.anchor(), NOW).unwrap();
+        let revoked = BTreeSet::new();
+        let inputs = json!({"repo": REPO});
+        ir.ir_digest.clear();
+        ir.ir_digest = hash(&serde_json::to_vec(&ir).unwrap());
+        let pin_bytes = serde_json::to_vec(&json!({
+            "schema": "afl/pin@1", "source": "workflow.afl", "env": "env.toml",
+            "trust": "trust.toml", "policy": null, "source_digest": digest('a'),
+            "ir_digest": ir.ir_digest, "closure_digest": digest('b'),
+            "environment_digest": digest('c'), "trust_digest": trust.digest(),
+            "trust_document_digest": digest('d'), "policy_digest": null
+        }))
+        .unwrap();
+        let pin_id = hash(&pin_bytes);
+        let run = RunContext {
+            run_id: "source".into(),
+            workflow: "tag_release".into(),
+            pin_digest: pin_id.clone(),
+            inputs_digest: hash(&canonicalize(&inputs).unwrap()),
+            ..run(&trust, true)
+        };
+        approval::admit_local_actor(&mut store, run.clone(), &trust, &revoked, NOW).unwrap();
+        let target = || {
+            let (header, nonce, proof) = approval::prepare_migrated_local_actor(
+                RunContext {
+                    run_id: "target".into(),
+                    ..run.clone()
+                },
+                &trust,
+                &revoked,
+                NOW,
+            )
+            .unwrap();
+            afl_engine::migration::TargetRunAdmission {
+                run_id: "target".into(),
+                header,
+                challenge: Some((nonce, proof)),
+                authority: Some(Admission {
+                    trust: &trust,
+                    revoked: &revoked,
+                    now_ms: NOW,
+                }),
+            }
+        };
+        let effect_pin = if case == "wrong-pin" {
+            digest('e')
+        } else {
+            pin_id.clone()
+        };
+        let mut predecessors = Vec::new();
+        for epoch in 0..=2 {
+            let finished = [
+                ("build", json!(true)),
+                ("other", json!({"choice": "approve"})),
+                ("approve", json!({"choice": "approve"})),
+            ];
+            for (path, value) in finished.into_iter().take(if epoch < 2 { 3 } else { 2 }) {
+                let frame = FrameKey::new(format!("fk1:loop@{epoch}/{path}")).unwrap();
+                let bytes = serde_json::to_vec(&json!({
+                    "schema": "afl/structural-checkpoint@5",
+                    "control": {"transition": "bind", "value": value}
+                }))
+                .unwrap();
+                store.record_checkpoint("source", &frame, &bytes).unwrap();
+                predecessors.push((frame, bytes));
+            }
+        }
+        let identity = serde_json::to_vec(&json!([
+            "afl/effect@1",
+            effect_pin,
+            "source",
+            frame,
+            operation
+        ]))
+        .unwrap();
+        let effect_id = format!(
+            "sha256:{}",
+            af_contracts::hex::encode(&Sha256::digest(identity))
+        );
+        let mut effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "auth-1".into(),
+                effect_id: effect_id.clone(),
+            },
+            run_id: run.run_id.clone(),
+            frame: FrameKey::new(frame).unwrap(),
+            idempotency_key: effect_id,
+            consumer: afl_engine::storage::ConsumerBinding {
+                op_id: operation.into(),
+                args_jcs: Vec::new(),
+            },
+        };
+        if review {
+            effect.key.authority_instance_id =
+                execution.operations[VERIFY].authority_instance_id.clone();
+        }
+        if case == "wrong-authority" {
+            effect.key.authority_instance_id = "other-authority".into();
+        }
+        effect.consumer.op_id = operation.into();
+        let mut arguments = if review {
+            json!({"goal": REPO})
+        } else {
+            json!({"recipient": [{"$principal": OWNER}], "message": REPO})
+        };
+        match case {
+            "wrong-recipient" => {
+                arguments["recipient"] = json!([{"$principal": "principal:other"}])
+            }
+            "wrong-message" | "wrong-message-missing-checkpoint" => {
+                arguments["message"] = json!("different message");
+            }
+            "missing-message" => {
+                arguments.as_object_mut().unwrap().remove("message");
+            }
+            "review-wrong-goal" => arguments["goal"] = json!("different goal"),
+            _ => {}
+        }
+        effect.consumer.args_jcs = canonicalize(&json!({
+            "business_args": arguments, "consumer_frame": frame, "git": null,
+            "repository": repository, "workflow": "tag_release"
+        }))
+        .unwrap();
+        assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+        let mut evidence_to_copy = None;
+        let value = if review {
+            let mut gate = GateEvidence {
+                schema: "afl/publication-gate@1".into(),
+                commit_sha: "a".repeat(40),
+                diff_digest: format!("sha256:{}", "b".repeat(64)),
+                checks: [(
+                    "task".into(),
+                    Check {
+                        passed: true,
+                        receipt_digest: format!("sha256:{}", "c".repeat(64)),
+                    },
+                )]
+                .into(),
+                review_digest: format!("sha256:{}", "d".repeat(64)),
+                evaluation_digest: format!("sha256:{}", "e".repeat(64)),
+            };
+            let result =
+                json!({"accepted": true, "evidence_digest": gate.evidence_digest().unwrap()});
+            if case != "review-missing-evidence" {
+                if case == "review-conflicting-evidence" {
+                    gate.evaluation_digest = format!("sha256:{}", "f".repeat(64));
+                }
+                let evidence_frame = GateEvidence::review_frame(&effect.frame).unwrap();
+                gate.record(&mut store, "source", &evidence_frame).unwrap();
+                let bytes = store
+                    .checkpoint("source", &evidence_frame)
+                    .unwrap()
+                    .unwrap();
+                evidence_to_copy = Some((evidence_frame, bytes));
+            }
+            result
+        } else {
+            json!(true)
+        };
+        let completed = EffectState::Completed(canonicalize(&value).unwrap());
+        store.record_reconciliation(&effect, &completed).unwrap();
+        let checkpoint = format!(
+            r#"{{"schema":"afl/structural-checkpoint@5","control":{{"transition":"bind","value":{value}}}}}"#
+        ).into_bytes();
+        if !matches!(
+            case,
+            "missing-checkpoint" | "review-missing-checkpoint" | "wrong-message-missing-checkpoint"
+        ) {
+            let saved: &[u8] = match case {
+                "malformed-checkpoint" => b"true",
+                "different-checkpoint-result" =>
+                    br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":false}}"#,
+                _ => &checkpoint,
+            };
+            store
+                .record_checkpoint("source", &effect.frame, saved)
+                .unwrap();
+        }
+        let request = CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin_id.clone(),
+            new_pin_digest: pin_id.clone(),
+            from_step: boundary.into(),
+            fence_owner_id: "owner".into(),
+        };
+        if valid {
+            assert_eq!(
+                infer_restart_step(&store, "source", &ir, &ir).unwrap(),
+                "after"
+            );
+        }
+        let empty = json!({});
+        let owners = Default::default();
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin_id,
+            new_pin_digest: &pin_id,
+            old_ir: &ir,
+            old_pin_bytes: &pin_bytes,
+            source_execution: Some(SourceExecution {
+                binding: AdmittedExecution {
+                    run: &run,
+                    inputs: &inputs,
+                    policy: &empty,
+                    env: &empty,
+                    execution: &execution,
+                },
+                owners: &owners,
+                inputs_bytes: None,
+            }),
+            new_ir: &ir,
+            new_pin_bytes: &pin_bytes,
+            from_step: boundary,
+            active_fence: None,
+        };
+        drop(store);
+        let mut store = Store::open(dir.path().join("afl-store.sqlite")).unwrap();
+        let result = if !execute {
+            let pending =
+                begin_cutover(&mut store, &request, &input, &target(), NOW + 100).unwrap();
+            let active =
+                enter_reconciling(&mut store, "migration", "owner", pending.fence_epoch, 101)
+                    .unwrap();
+            commit_cutover(
+                &mut store,
+                "migration",
+                "owner",
+                active.fence_epoch,
+                &input,
+                target(),
+                NOW + 102,
+            )
+        } else {
+            execute_cutover(&mut store, &request, &input, target(), NOW + 102)
+        };
+        if valid {
+            assert_eq!(result.unwrap().record.state, CutoverState::Committed);
+            let mut copied = predecessors;
+            copied.push((effect.frame.clone(), checkpoint));
+            copied.extend(evidence_to_copy);
+            copied.sort();
+            assert_eq!(store.list_checkpoints("target").unwrap(), copied);
+        } else {
+            assert!(
+                if case == "ordinary-unmapped" {
+                    matches!(result, Err(MigrationError::InvalidCheckpointLineage(_)))
+                } else {
+                    matches!(result, Err(MigrationError::InvalidEffectReplay(_)))
+                },
+                "{case} {frame}: {result:?}"
+            );
+            if matches!(
+                case,
+                "wrong-recipient"
+                    | "wrong-message"
+                    | "missing-message"
+                    | "wrong-message-missing-checkpoint"
+                    | "review-wrong-goal"
+            ) {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("completed effect consumer binding")
+                );
+            }
+            assert!(store.run("target").unwrap().is_none());
+            assert!(store.list_checkpoints("target").unwrap().is_empty());
+            assert!(store.list_run_effects("target").unwrap().is_empty());
+            let fence = store.run_fence_status("source").unwrap();
+            if case == "ordinary-unmapped" && execute {
+                assert_eq!(fence, RunFenceStatus::Unfenced);
+            } else {
+                assert!(matches!(
+                    fence,
+                    RunFenceStatus::CutoverActive {
+                        state: CutoverState::Reconciling,
+                        ..
+                    }
+                ));
+            }
+        }
+        assert_eq!(
+            store.effect(&effect.key).unwrap(),
+            Some((effect, completed))
+        );
     }
 }

@@ -294,7 +294,7 @@ impl VerifiedTrust {
             .ok_or(Error::Trust("unresolved authority group"))
     }
 
-    pub(super) fn known(&self, name: &str) -> bool {
+    pub fn known(&self, name: &str) -> bool {
         self.body.principals.contains_key(name)
     }
 
