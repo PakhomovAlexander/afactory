@@ -536,3 +536,30 @@ A claimed initiation keeps its original reservation and is never sent a second t
 runtime clamps a parked wait to the earlier of the initiation anchor and the suspended time
 plus the compiled suspend timeout. Signed Git publication and provider harnesses retain their
 own dispatch paths.
+
+## Watch a live AFL run
+
+Use `af lang watch RUN_ID` to refresh the read-only view until the run reaches a
+terminal state or you press Ctrl-C. Use `--once` for one human-readable view or
+`--json` for a snapshot document. The view shows recorded checkpoints, effects,
+decisions, memory, barrier epochs and subruns. Grant and monitor state is
+unavailable until the runtime persists typed records for those resources.
+
+A durable structural denial appears as `cancelled` before and after its decision frame is
+checkpointed. After an effect-bound denial, watch keeps following the selected branch.
+Both `status` and `watch` give the committed terminal result precedence and report an error
+if the evidence needed to project a denial is invalid.
+
+On the operator's machine, set `AF_AFL_OTLP_ENDPOINT` to an OTLP/HTTP JSON
+receiver such as `http://127.0.0.1:4318/v1/traces` to export Span Links from
+`start`, `resume` and `decide`. The CLI flushes the command result before
+sending and gives DNS, connection and HTTP I/O a shared two-second deadline.
+Export problems, including partial span rejection and invalid or incomplete
+responses, are reported on stderr when it is writable. The command outcome is
+preserved. The exporter keeps no local copy.
+
+A run span uses the time recorded at admission and the time observed at its
+terminal commit, including when another command resumes or decides a paused
+run. Checkpoint, barrier and decision commits observed by the exporting
+command are represented as points in time. Historical records without timing
+evidence are omitted from export. The watch command can still display them.

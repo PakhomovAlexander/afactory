@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -14,7 +14,7 @@ use afl_engine::{
             AdmittedExecution, DecisionResponse, builtin_bench, builtin_review, builtin_subrun,
         },
     },
-    storage::{DecisionKey, FrameKey, Store},
+    storage::{DecisionDisposition, DecisionKey, FrameKey, RunSnapshot, Store},
 };
 use afl_ir::package::{self, LockMode};
 use clap::{ArgGroup, Args};
@@ -148,9 +148,9 @@ pub(crate) struct Decide {
 type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug)]
-struct Failure {
+pub(super) struct Failure {
     exit: i32,
-    message: String,
+    pub(super) message: String,
 }
 
 fn refused(error: impl ToString) -> Failure {
@@ -179,7 +179,7 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
     if machine {
         println!("{}", serde_json::to_string(document).map_err(invalid)?);
     } else {
-        println!("{}", crate::terminal_text(human));
+        println!("{}", crate::terminal_lines(human));
     }
     Ok(())
 }
@@ -188,6 +188,10 @@ fn now() -> Result<i64> {
     #[cfg(test)]
     if let Ok(now) = std::env::var("AF_TEST_AFL_UTC_MS") {
         return now.parse().map_err(refused);
+    }
+    #[cfg(test)]
+    if let Ok(fixed) = std::env::var("AF_TEST_AFL_NOW_MS") {
+        return fixed.parse().map_err(refused);
     }
     #[cfg(test)]
     if let Some(clock) = execution::fixture_clock().map_err(refused)? {
@@ -278,8 +282,12 @@ impl State {
         Ok(Self(path))
     }
 
+    fn store_path(&self) -> PathBuf {
+        self.0.join("runs.sqlite")
+    }
+
     fn store(&self, create: bool) -> Result<Store> {
-        let path = self.0.join("runs.sqlite");
+        let path = self.store_path();
         if create && !path.exists() {
             match Store::create(&path) {
                 Ok(store) => return Ok(store),
@@ -680,6 +688,7 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         return Err(refused("host policy requires --inputs-signature"));
     }
     let mut store = state.store(true)?;
+    let export = super::otlp::Export::observe(&mut store);
     approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
     if let (Some(nonce), Some(signature)) = (&args.requester_nonce, &args.requester_signature) {
         let challenge = approval::inspect_auth_challenge(&store, nonce).map_err(refused)?;
@@ -720,7 +729,8 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         )
         .map_err(refused)?;
     }
-    advance(state, &mut store, &context, &pin, &inputs, host, None)?.execution_result(args.json)
+    advance(state, &mut store, &context, &pin, &inputs, host, None)?
+        .execution_result(args.json, state, &store, export)
 }
 
 pub(super) fn start(args: &Start) -> i32 {
@@ -745,11 +755,22 @@ struct Status<'a> {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum TerminalOutcome {
+pub(super) enum TerminalOutcome {
     Succeeded { outputs: Value },
     Cancelled { reason: String },
     Escalated { reason: String },
     Failed { reason: String },
+}
+
+impl TerminalOutcome {
+    pub(super) fn status(&self) -> &'static str {
+        match self {
+            Self::Succeeded { .. } => "succeeded",
+            Self::Cancelled { .. } => "cancelled",
+            Self::Escalated { .. } => "escalated",
+            Self::Failed { .. } => "failed",
+        }
+    }
 }
 
 impl<'a> Status<'a> {
@@ -768,11 +789,12 @@ impl<'a> Status<'a> {
     }
 
     fn terminal(context: &'a RunContext, outcome: TerminalOutcome) -> Self {
-        let (status, reason, outputs) = match outcome {
-            TerminalOutcome::Succeeded { outputs } => ("succeeded", None, Some(outputs)),
-            TerminalOutcome::Cancelled { reason } => ("cancelled", Some(reason), None),
-            TerminalOutcome::Escalated { reason } => ("escalated", Some(reason), None),
-            TerminalOutcome::Failed { reason } => ("failed", Some(reason), None),
+        let status = outcome.status();
+        let (reason, outputs) = match outcome {
+            TerminalOutcome::Succeeded { outputs } => (None, Some(outputs)),
+            TerminalOutcome::Cancelled { reason }
+            | TerminalOutcome::Escalated { reason }
+            | TerminalOutcome::Failed { reason } => (Some(reason), None),
         };
         Self {
             reason,
@@ -781,8 +803,19 @@ impl<'a> Status<'a> {
         }
     }
 
-    fn execution_result(&self, machine: bool) -> Result<()> {
+    fn execution_result(
+        &self,
+        machine: bool,
+        state: &State,
+        store: &Store,
+        export: Option<super::otlp::Export>,
+    ) -> Result<()> {
         self.emit(machine)?;
+        if let Some(export) = export
+            && io::stdout().lock().flush().is_ok()
+        {
+            export.send(&state.store_path(), store, self.run_id);
+        }
         if self.status == "failed" {
             return Err(Failure {
                 exit: 1,
@@ -800,15 +833,17 @@ impl<'a> Status<'a> {
             self,
             &format!(
                 "{} {status}\n{}",
-                self.run_id,
+                crate::terminal_text(self.run_id),
                 serde_json::to_string_pretty(&value).map_err(invalid)?
             ),
         )
     }
 }
 
+pub(super) const TERMINAL_FRAME: &str = "fk1:$cli_terminal";
+
 fn terminal_frame() -> FrameKey {
-    FrameKey::new("fk1:$cli_terminal").expect("reserved structural frame")
+    FrameKey::new(TERMINAL_FRAME).expect("reserved structural frame")
 }
 
 const TERMINAL_SCHEMA: &str = "afl/cli-terminal@1";
@@ -841,18 +876,63 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
         .checkpoint(&context.run_id, &terminal_frame())
         .map_err(refused)?
         .map(|bytes| {
-            let mut document: serde_json::Map<String, Value> =
-                serde_json::from_slice(&bytes).map_err(refused)?;
-            if document.remove("schema") != Some(json!(TERMINAL_SCHEMA))
-                || document.remove("run_id") != Some(json!(context.run_id))
-                || document.remove("pin_digest") != Some(json!(context.pin_digest))
-            {
-                return Err(refused("invalid run status binding"));
-            }
-            let outcome = serde_json::from_value(Value::Object(document)).map_err(refused)?;
-            Ok(Status::terminal(context, outcome))
+            decode_terminal(&bytes, &context.run_id, &context.pin_digest)
+                .map(|outcome| Status::terminal(context, outcome))
         })
         .transpose()
+}
+
+fn decode_terminal(bytes: &[u8], run_id: &str, pin_digest: &str) -> Result<TerminalOutcome> {
+    let mut document: serde_json::Map<String, Value> =
+        serde_json::from_slice(bytes).map_err(refused)?;
+    if document.remove("schema") != Some(json!(TERMINAL_SCHEMA))
+        || document.remove("run_id") != Some(json!(run_id))
+        || document.remove("pin_digest") != Some(json!(pin_digest))
+    {
+        return Err(refused("invalid run status binding"));
+    }
+    serde_json::from_value(Value::Object(document)).map_err(refused)
+}
+
+/// Read the terminal result or project a durable denial from the same Store snapshot.
+pub(super) fn observed_outcome(
+    store: &Store,
+    snapshot: &RunSnapshot,
+) -> Result<Option<TerminalOutcome>> {
+    if let Some(terminal) = snapshot
+        .checkpoints
+        .iter()
+        .find(|cp| cp.frame.as_str() == TERMINAL_FRAME)
+    {
+        return decode_terminal(&terminal.bytes, &snapshot.run_id, &snapshot.pin_digest).map(Some);
+    }
+    let mut cancellation = None;
+    for decision in &snapshot.decisions {
+        if decision.status != DecisionDisposition::Denied {
+            continue;
+        }
+        let key = DecisionKey {
+            run_id: snapshot.run_id.clone(),
+            frame: decision.frame.clone(),
+            step_id: decision.step_id.clone(),
+            nonce: decision.nonce.clone(),
+        };
+        approval::inspect_denial(store, &key, &snapshot.pin_digest).map_err(refused)?;
+        let checkpoint = snapshot.checkpoints.iter().find(|cp| cp.frame == key.frame);
+        let reason = checkpoint
+            .map(|cp| reducer::checkpoint_cancellation(&cp.bytes))
+            .transpose()
+            .map_err(refused)?;
+        if decision.op_id == approval::STRUCTURAL_DECISION_OP {
+            let reason = match reason {
+                None => approval::DECLINED.into(),
+                Some(Some(reason)) => reason,
+                Some(None) => return Err(refused("structural denial checkpoint did not cancel")),
+            };
+            cancellation.get_or_insert(TerminalOutcome::Cancelled { reason });
+        }
+    }
+    Ok(cancellation)
 }
 
 fn advance<'a>(
@@ -868,6 +948,8 @@ fn advance<'a>(
     if let Some(status) = terminal(store, context)? {
         return Ok(status);
     }
+    #[cfg(test)]
+    tests::interrupt_at_commit(store);
     let admission = approval::Admission {
         trust: &pin.trust,
         revoked: &host.revoked_principals,
@@ -1042,6 +1124,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
     let run = || {
         let state = State::locate(false)?;
         let mut store = state.store(false)?;
+        let export = super::otlp::Export::observe(&mut store);
         let host = host::Host::load()?;
         let root = approval::admitted_root_id(&store, &args.run.run_id).map_err(refused)?;
         reconcile_revoked(&state, &mut store, &root, &host)?;
@@ -1059,7 +1142,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
                 .map_err(refused)?;
             let inputs = run_inputs(&state, &context)?;
             return advance(&state, &mut store, &context, &pin, &inputs, &host, None)?
-                .execution_result(args.run.json);
+                .execution_result(args.run.json, &state, &store, export);
         }
         let (parent, parent_pin) = load_run_pin(&state, &mut store, &root, &host, false, true)?;
         let at = store.record_run_utc_upper(&root, now()?).map_err(refused)?;
@@ -1079,7 +1162,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
         }
         terminal(&store, &context)?
             .unwrap_or_else(|| Status::new(&context, "running"))
-            .execution_result(args.run.json)
+            .execution_result(args.run.json, &state, &store, export)
     };
     finish("resume", &args.run.run_id, args.run.json, run())
 }
@@ -1090,10 +1173,17 @@ pub(super) fn observe(args: &RunId, verb: &str) -> i32 {
         let context = approval::recorded_run(&store, &args.run_id).map_err(refused)?;
         let status = if let Some(status) = terminal(&store, &context)? {
             status
-        } else if let Some(key) =
-            approval::waiting_decision(&store, &context.run_id).map_err(refused)?
+        } else if let Some(status) = store
+            .inspect_run_with(&context.run_id, |snapshot| {
+                if let Some(outcome) = observed_outcome(&store, &snapshot)? {
+                    Ok(Status::terminal(&context, outcome))
+                } else {
+                    decisions::observe(&store, &snapshot, &context)
+                }
+            })
+            .map_err(refused)?
         {
-            decisions::status(&store, &key, &context, &host::Host::load()?)?
+            status?
         } else {
             Status::new(&context, "running")
         };
