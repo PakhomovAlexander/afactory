@@ -66,12 +66,17 @@ impl Type {
             (lhs, Type::Union(variants)) => variants.iter().all(|variant| lhs.accepts(variant)),
             (Type::Union(variants), rhs) => variants.iter().any(|ty| ty.accepts(rhs)),
             (Type::List(a), Type::List(b)) | (Type::Optional(a), Type::Optional(b)) => a.accepts(b),
-            (Type::Record(a), Type::Record(b)) => {
+            (Type::Record(a), Type::Record(b)) | (Type::Schema(_, a), Type::Record(b)) => {
                 a.len() == b.len()
                     && a.iter()
                         .all(|(k, ty)| b.get(k).is_some_and(|actual| ty.accepts(actual)))
             }
-            (Type::Scalar(a), Type::Scalar(b)) if a == "Uri" && b == "@std/types@1.Url" => true,
+            (Type::Scalar(a), Type::Scalar(b))
+                if (a == "Uri" && b == "@std/types@1.Url")
+                    || (a == "Text" && b == "Identifier") =>
+            {
+                true
+            }
             _ => self == provided,
         }
     }
@@ -563,7 +568,7 @@ impl Ir {
 }
 
 const IDENTITY_OPCODES: &[&str] = &[
-    "policy", "limits", "outputs", "context", "memory", "monitor", "let", "require", "escalate",
+    "policy", "limits", "memory", "outputs", "context", "monitor", "let", "require", "escalate",
     "decide", "call", "subflow", "branch", "match", "cleanup", "hook", "parallel", "revise", "for",
     "for_each", "emit", "yield", "continue", "break", "abort",
 ];

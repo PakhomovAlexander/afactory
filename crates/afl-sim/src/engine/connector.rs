@@ -244,10 +244,11 @@ impl Execution<'_> {
                 let cost = self
                     .costs
                     .ceiling(args.get("provider").and_then(Value::as_str))?;
+                let max_cost_usd = self.max_cost_usd();
                 self.shared
                     .borrow_mut()
                     .ledger
-                    .reserve(self.limits()["max_cost_usd"].as_u64(), cost)?;
+                    .reserve(max_cost_usd, cost)?;
                 Some(cost)
             } else {
                 None
@@ -291,7 +292,7 @@ impl Execution<'_> {
                 self.shared.borrow_mut().ledger.settle(cost);
             }
             if cost.is_some()
-                && let Some(limit) = self.limits()["max_cost_usd"].as_u64()
+                && let Some(limit) = self.max_cost_usd()
             {
                 let percent = self.shared.borrow().ledger.percent(limit);
                 self.pause_for_budget(&op.path, scope).await?;
@@ -349,6 +350,7 @@ impl Execution<'_> {
                 if !lose_completion {
                     let result = output(
                         response.expect("observed response"),
+                        &args,
                         operands,
                         frame,
                         self.suite.mocks_mode,
@@ -380,7 +382,8 @@ impl Execution<'_> {
                             self.event(frame, "remote_ambiguous");
                             return Err(ambiguous(frame));
                         };
-                        let result = output(response, operands, frame, self.suite.mocks_mode)?;
+                        let result =
+                            output(response, &args, operands, frame, self.suite.mocks_mode)?;
                         self.shared.borrow_mut().report.counts.fault_reconciliations += 1;
                         self.event(frame, "remote_reconciled");
                         return Ok(result);
@@ -627,9 +630,12 @@ fn is_diagnostic_code(code: &str) -> bool {
 }
 
 fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {
-    let incomparable_fp_error = mock.error.as_deref() == Some("IncomparableWorkerFingerprint")
-        && mock.value.is_none()
-        && mock.fields.keys().all(|key| key == "worker_fingerprint");
+    let allowed_error_fields = mock.error.as_deref() == Some("IncomparableWorkerFingerprint")
+        && mock.fields.len() == 1
+        && mock
+            .fields
+            .get("worker_fingerprint")
+            .is_some_and(Value::is_string);
     if mock.decision.is_some()
         || mock.signers.is_some()
         || mock.bound_payload_digest.is_some()
@@ -638,8 +644,7 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
         || mock.present == Some(false) && (mock.value.is_some() || !mock.fields.is_empty())
         || mock.value.is_some() && !mock.fields.is_empty()
         || mock.error.is_some()
-            && !incomparable_fp_error
-            && (mock.value.is_some() || !mock.fields.is_empty())
+            && (mock.value.is_some() || (!mock.fields.is_empty() && !allowed_error_fields))
     {
         return Err(fail(
             "E0803",
@@ -674,7 +679,13 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
     Ok(())
 }
 
-fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<Value> {
+fn output(
+    response: Value,
+    args: &Object,
+    operands: &Value,
+    frame: &str,
+    mode: Mode,
+) -> Result<Value> {
     let ty = &operands["result_type"];
     let operation = text(&operands["operation"]);
     if !response.is_object() {
@@ -685,6 +696,14 @@ fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<
     }
     if ty.is_null() && operation.starts_with("@std/memory@1.") {
         return Ok(response);
+    }
+    if operation == afl_ir::INSPECT_CANDIDATE
+        && !afl_ir::candidate_observation_matches(&json!(args), &response)
+    {
+        return Err(fail(
+            "E0803",
+            format!("{frame}: missing or mismatched Git candidate contributor evidence"),
+        ));
     }
     let mut fields = object(response);
     // Wire observations in the normative fixtures include these connector
@@ -730,6 +749,58 @@ fn output(response: Value, operands: &Value, frame: &str, mode: Mode) -> Result<
         }
     }
     let output = json!(fields);
+    if ty.is_null() && operation.starts_with("@std/memory@1.") {
+        let deferred = operands["deferred"].as_bool().unwrap_or(false);
+        let valid = match operation {
+            "@std/memory@1.event_log.recent@1" => {
+                fields.get("summary").is_some_and(Value::is_string)
+                    && fields.get("entries").is_none_or(Value::is_array)
+                    && fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "summary" | "entries"))
+            }
+            "@std/memory@1.event_log.append_entry@1" => {
+                if deferred {
+                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
+                } else {
+                    fields.len() == 1 && fields.get("seq").is_some_and(Value::is_i64)
+                }
+            }
+            "@std/memory@1.kv.get@1" => {
+                fields.get("version").is_some_and(Value::is_i64)
+                    && fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "version" | "value"))
+            }
+            "@std/memory@1.kv.put@1" => {
+                if deferred {
+                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
+                } else {
+                    fields.len() == 1 && fields.get("version").is_some_and(Value::is_i64)
+                }
+            }
+            "@std/memory@1.kv.cas_put@1" => {
+                fields.len() == 2
+                    && fields.get("applied").is_some_and(Value::is_boolean)
+                    && fields.get("version").is_some_and(Value::is_i64)
+            }
+            "@std/memory@1.kv.delete@1" => {
+                if deferred {
+                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
+                } else {
+                    fields.len() == 1 && fields.get("deleted").is_some_and(Value::is_boolean)
+                }
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(fail(
+                "E0803",
+                format!("{frame}: missing, unknown or invalid mock output field"),
+            ));
+        }
+        return Ok(output);
+    }
     if !values::typed(&output, ty, mode == Mode::Strict) {
         return Err(fail(
             "E0803",

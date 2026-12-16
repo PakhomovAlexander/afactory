@@ -467,5 +467,5 @@ fn finish(
             crate::subrun::Error::DeadlineExpired { .. } => Error::Deadline,
             other => other.into(),
         })?;
-    effects::result(step, serde_json::to_value(completion.outcome)?)
+    effects::bind_result(step, serde_json::to_value(completion.outcome)?)
 }

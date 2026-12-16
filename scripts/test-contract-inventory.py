@@ -55,6 +55,13 @@ class InventoryTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             INVENTORY.check()
 
+    def test_pool_worker_evidence_has_one_canonical_family(self):
+        schema = 'schemas/afl-pool-worker-evidence-v1.json'
+        owners = [family for family in INVENTORY.declaration()['families']
+                  if schema in family['schemas']]
+        self.assertEqual([family['name'] for family in owners], ['afl-pool-worker-evidence'])
+        self.assertEqual(owners[0]['schemas'], [schema])
+
     def test_simulation_family_owns_capture_and_both_retained_report_schemas(self):
         families = {family['name']: family for family in INVENTORY.declaration()['families']}
         self.assertIn('schemas/afl-sim-repository-capture-v1.json', families['afl-simulation']['schemas'])

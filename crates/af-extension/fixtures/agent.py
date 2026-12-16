@@ -112,6 +112,13 @@ elif mode.startswith("watch_"):
         "watch_malformed": {"status": "read_failed", "value": 42},
     }[mode]
     write("watch.result@1", {"outcome": outcome, "usage": {"cost_microusd": 4, "tokens": 2}})
+elif mode == "durable_completed":
+    assert request["method"] == "afl/connector-reconcile@1"
+    write("afl/connector-completed@1", {
+        "identity": request["params"]["identity"],
+        "result": "original value",
+        "usage": {"cost_microusd": 17, "tokens": 12},
+    })
 else:
     assert call["operation"] == "fixture.read@1"
     write("req.consume_permit", "forged")

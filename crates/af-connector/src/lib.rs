@@ -5,18 +5,20 @@ pub mod domain_packs;
 pub use af_extension::ext_test_report;
 pub use af_extension::protocol;
 pub use af_extension::windows_confinement;
+#[cfg(target_os = "linux")]
+pub use af_extension::worker_namespace_terminated;
 pub use af_extension::{
     AppContainerProfile, EXT_TEST_REPORT_SCHEMA, Error, ExtTestReport, JobObjectPolicy,
     LockedTargetKey, LockedTargetResult, Operation, OsPlatform, PlatformTestResult,
     TargetTestStatus, WaitIdentity, WfpBlockAllPolicy, WinMappingAccess, WinRoMapping,
-    WindowsSandboxSpec, schema_digest,
+    WindowsSandboxSpec, WorkerFence, schema_digest,
 };
 #[cfg(unix)]
 pub use af_extension::{
     ArtifactMount, ConfinedInvocation, ConfinedOutput, HttpsInference, InferenceBinding,
     InferenceChallenge, InferenceContext, InferenceEndpoint, InferenceGrant, InferencePermit,
     InferenceTransport, InferenceTransportError, Invocation, ReadOnlyMount, ReadPermit,
-    ReadWriteMount, UnixMount, node_prompt, receive_descriptors,
+    ReadWriteMount, UnixMount, node_prompt, receive_descriptors, recovered_response,
 };
 #[cfg(all(unix, not(test)))]
 mod overlay;
@@ -102,6 +104,20 @@ impl Connector {
         self.subprocess.validate_result(operation, value)
     }
 
+    /// Call a pinned connector using the pool worker's durable invocation identity.
+    #[cfg(unix)]
+    pub fn invoke_pooled(
+        &self,
+        invocation: Invocation<'_>,
+        durable: Option<(&protocol::InvocationIdentity, protocol::InvocationMode)>,
+        fence: Option<&WorkerFence>,
+    ) -> Result<(Value, Option<protocol::ObservedUsage>), Error> {
+        if overlay::is_local_operation(invocation.operation) {
+            return Err(Error::OperationUnavailable);
+        }
+        self.subprocess.invoke_pooled(invocation, durable, fence)
+    }
+
     /// Compose a signed inference permit with a trusted host transport over private RPC.
     pub fn invoke_inference(
         &self,
@@ -114,6 +130,21 @@ impl Connector {
             .invoke_inference(invocation, mounts, permit, transport)
     }
 
+    /// Use the same supervised RPC while recording the pool worker's namespace evidence.
+    #[cfg(unix)]
+    pub fn invoke_inference_fenced(
+        &self,
+        invocation: Invocation<'_>,
+        mounts: Vec<UnixMount>,
+        permit: InferencePermit,
+        transport: &mut dyn InferenceTransport,
+        fence: Option<&WorkerFence>,
+    ) -> Result<Value, Error> {
+        self.subprocess
+            .invoke_inference_fenced(invocation, mounts, permit, transport, fence)
+    }
+
+    #[cfg(unix)]
     pub fn invoke_with_descriptors(
         &self,
         invocation: Invocation<'_>,

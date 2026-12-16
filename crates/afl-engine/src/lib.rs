@@ -4,6 +4,8 @@ pub mod storage;
 
 pub mod approval;
 pub mod cluster;
+pub mod pool;
+mod pool_worker;
 pub mod publication;
 
 pub mod reducer;

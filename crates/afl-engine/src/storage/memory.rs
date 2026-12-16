@@ -1,5 +1,5 @@
 //! Durable linearizable `KeyValue<K, V>` and `EventLog<T>` Memory operations
-//! backed by `afl/store@24`.
+//! backed by `afl/store@34`.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};

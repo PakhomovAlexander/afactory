@@ -400,6 +400,34 @@ where
     F: FnOnce(&mut std::os::unix::net::UnixStream) -> Result<(), I> + Send,
     G: FnOnce(&mut std::os::unix::net::UnixStream) -> R + Send,
 {
+    run_supervised_socket_with_stdout(
+        command,
+        deadline,
+        exit_policy,
+        signals,
+        Stdio::null(),
+        writer,
+        |socket, _| reader(socket),
+    )
+}
+
+/// Supervise private RPC with stdout reserved for a trusted launcher's separate channel.
+#[cfg(unix)]
+pub fn run_supervised_socket_with_stdout<I, R, F, G>(
+    command: &mut std::process::Command,
+    deadline: Instant,
+    exit_policy: ExitPolicy,
+    signals: &[&std::sync::atomic::AtomicBool],
+    stdout: Stdio,
+    writer: F,
+    reader: G,
+) -> Result<SupervisedDuplexOutput<I, R>, SupervisedError>
+where
+    I: Send,
+    R: Send,
+    F: FnOnce(&mut std::os::unix::net::UnixStream) -> Result<(), I> + Send,
+    G: FnOnce(&mut std::os::unix::net::UnixStream, u32) -> R + Send,
+{
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     let (mut input, mut output, agent) = {
@@ -413,12 +441,13 @@ where
         deadline,
         signals,
         Stdio::from(OwnedFd::from(agent)),
-        Stdio::null(),
+        stdout,
     );
     // Command keeps the original Stdio after spawning. Release the child's endpoint here,
     // or the parent's read won't see EOF when the child exits.
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::null()).stdout(Stdio::null());
     let child = child?;
+    let pid = child.id();
     supervise_duplex_child(
         child,
         deadline,
@@ -429,7 +458,7 @@ where
             let _ = input.shutdown(std::net::Shutdown::Write);
             result
         },
-        move || reader(&mut output),
+        move || reader(&mut output, pid),
     )
 }
 

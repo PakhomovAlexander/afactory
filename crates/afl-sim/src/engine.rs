@@ -55,6 +55,7 @@ impl<'a> Plan<'a> {
         let shared = Rc::new(RefCell::new(Shared {
             connector: Connector::new(seed, faults),
             ledger: Ledger::default(),
+            max_cost_usd: None,
             fired_budget_hooks: BTreeSet::new(),
             budget_pauses: BTreeMap::new(),
             cleanups: Vec::new(),
@@ -248,6 +249,7 @@ struct Hook<'a> {
 struct Shared<'a> {
     connector: Connector,
     ledger: Ledger,
+    max_cost_usd: Option<u64>,
     fired_budget_hooks: BTreeSet<&'a str>,
     budget_pauses: BTreeMap<String, u64>,
     cleanups: Vec<Cleanup<'a>>,
@@ -432,6 +434,8 @@ impl<'a> Execution<'a> {
             policy_decls,
         )?;
         scope.insert("in".into(), json!(inputs));
+        let max_cost_usd = self.resolve_cost_limit(self.limits(), &scope)?;
+        self.shared.borrow_mut().max_cost_usd = max_cost_usd;
         let mut result = self.block("", &mut scope).await;
         loop {
             let cleanup = self.shared.borrow_mut().cleanups.pop();
@@ -455,6 +459,39 @@ impl<'a> Execution<'a> {
             .ops
             .get("$limits")
             .map_or(&Value::Null, |op| &op.operands)
+    }
+
+    pub(super) fn max_cost_usd(&self) -> Option<u64> {
+        self.shared.borrow().max_cost_usd
+    }
+
+    pub(super) fn resolve_cost_limit(
+        &self,
+        operands: &Value,
+        scope: &Object,
+    ) -> StepResult<Option<u64>> {
+        if let Some(expr) = operands.get("max_cost_usd_expr").filter(|v| !v.is_null()) {
+            let value = eval(expr, scope, "$limits")?;
+            let Some(usd) = value
+                .as_i64()
+                .and_then(|n| (n > 0).then(|| u64::try_from(n).ok()).flatten())
+            else {
+                return Err(denied(
+                    "E0701",
+                    "evaluated max_cost_usd_expr must be a positive integer",
+                ));
+            };
+            if let Some(static_max) = operands["max_cost_usd"].as_u64()
+                && usd > static_max
+            {
+                return Err(denied(
+                    "E0701",
+                    "evaluated max_cost_usd_expr exceeds compiled static ceiling",
+                ));
+            }
+            return Ok(Some(usd));
+        }
+        Ok(operands["max_cost_usd"].as_u64())
     }
 
     fn agent_attempt_limit(&self) -> u64 {
