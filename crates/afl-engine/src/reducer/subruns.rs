@@ -137,7 +137,7 @@ fn limit(value: &Value, field: &str) -> Result<u64> {
         .ok_or(Error::Invalid("compiled subrun limit"))
 }
 
-impl Reducer {
+impl Reducer<'_> {
     pub(super) fn spawn_subrun(
         &self,
         step: Step<'_>,

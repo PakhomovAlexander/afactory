@@ -7,7 +7,7 @@ use super::{Control, Error, Journal, Reducer, Result, State, Step, array, execut
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
 use crate::storage::Store;
 
-impl Reducer {
+impl Reducer<'_> {
     pub(super) fn structural_decision(
         &self,
         ops: &[Step<'_>],
@@ -149,26 +149,8 @@ impl Reducer {
                 Err(Error::Approval(approval::Error::Unsatisfiable)) => return Ok(None),
                 Err(error) => return Err(error),
             }
-            for (path, mut captured) in entry.decision_hooks.clone() {
-                let hook = ops
-                    .iter()
-                    .find(|op| op.path == path)
-                    .ok_or(Error::Invalid("registered hook"))?;
-                let args = hook.operands;
-                if args["target"]
-                    .as_str()
-                    .is_some_and(|target| target != spec.step_id)
-                    || !args["filter"].is_null() && self.eval(&args["filter"], &captured)? != true
-                {
-                    continue;
-                }
-                captured.hook_trigger = Some(spec.frame.clone());
-                if !matches!(
-                    self.block(ops, &path, &mut captured, journal)?,
-                    Control::Next
-                ) {
-                    return Err(Error::Invalid("decision hook exit"));
-                }
+            for (path, captured) in entry.decision_hooks.clone() {
+                self.decision_hook(ops, &path, captured, &spec.frame, &spec.step_id, journal)?;
             }
         }
         match prepare(journal.as_mut().expect("decision journal"), true) {
@@ -176,6 +158,36 @@ impl Reducer {
             Err(Error::Approval(approval::Error::Unsatisfiable)) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+    pub(super) fn decision_hook(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        mut captured: State,
+        frame: &crate::storage::FrameKey,
+        step_id: &str,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        let hook = ops
+            .iter()
+            .find(|op| op.path == path)
+            .ok_or(Error::Invalid("registered hook"))?;
+        let args = hook.operands;
+        if args["target"]
+            .as_str()
+            .is_some_and(|target| target != step_id)
+            || !args["filter"].is_null() && self.eval(&args["filter"], &captured)? != true
+        {
+            return Ok(());
+        }
+        captured.decision_hook = Some((path.into(), frame.clone()));
+        if !matches!(
+            self.block(ops, path, &mut captured, journal)?,
+            Control::Next
+        ) {
+            return Err(Error::Invalid("decision hook exit"));
+        }
+        Ok(())
     }
 }
 

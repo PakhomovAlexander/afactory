@@ -109,7 +109,7 @@ pub(crate) fn initiate_active_bound_ms(timing: &Value) -> u64 {
         .saturating_add(retries.saturating_mul(reconcile_per_attempt))
 }
 
-impl Reducer {
+impl Reducer<'_> {
     pub(super) fn grant_step(
         &self,
         ops: &[Step<'_>],
@@ -483,7 +483,7 @@ impl Reducer {
         caller_state: &State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<()> {
-        if caller_state.hook_trigger.is_some() {
+        if caller_state.hook_trigger.is_some() || caller_state.decision_hook.is_some() {
             return Ok(());
         }
         let Some(entry) = journal.as_ref() else {

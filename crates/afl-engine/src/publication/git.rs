@@ -1,5 +1,6 @@
 use super::{Error, Result, digest};
 use af_process::{ExitPolicy, run_supervised_captured_bounded, sanitized_path};
+use afl_ir::value::{ArtifactRef, is_sha256_digest};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Command, time::Duration};
 
@@ -54,6 +55,24 @@ pub(crate) fn oid(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && value.bytes().any(|b| b != b'0')
+}
+
+/// Use the same SHA-1 spelling in the live consumer and source replay.
+pub fn publication_oid(value: &str) -> &str {
+    value
+        .strip_prefix("sha1:")
+        .filter(|_| afl_ir::valid_git_sha(value))
+        .unwrap_or(value)
+}
+
+pub const LOCAL_TREE_MEDIA_TYPE: &str = "application/vnd.afl.local-tree+json";
+
+pub(super) fn local_tree_reference(value: &str) -> bool {
+    ArtifactRef::parse(value).is_some_and(|reference| {
+        reference.media_type == LOCAL_TREE_MEDIA_TYPE
+            && is_sha256_digest(reference.digest)
+            && (1..=af_connector::MAX_DIFF as u64).contains(&reference.size)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,17 +156,29 @@ pub(super) struct GitArtifacts {
 }
 
 impl GitArtifacts {
-    pub fn read(repo: &Path, evidence: &GitEvidence, patch: &[u8]) -> Result<Self> {
-        let tree = git(repo, &["cat-file", "tree", &evidence.tree_sha])?;
-        let tree_digest = digest(&tree);
-        Ok(Self {
-            tree: afl_ir::value::ArtifactRef {
-                digest: &tree_digest,
+    pub fn read(
+        repo: &Path,
+        evidence: &GitEvidence,
+        patch: &[u8],
+        local_tree_ref: Option<&str>,
+    ) -> Result<Self> {
+        let tree = if let Some(reference) = local_tree_ref {
+            if !local_tree_reference(reference) {
+                return Err(Error::Invalid("local snapshot reference"));
+            }
+            reference.to_owned()
+        } else {
+            let tree = git(repo, &["cat-file", "tree", &evidence.tree_sha])?;
+            ArtifactRef {
+                digest: &digest(&tree),
                 media_type: "application/vnd.af.tree",
                 size: tree.len() as u64,
             }
-            .to_string(),
-            patch: afl_ir::value::ArtifactRef {
+            .to_string()
+        };
+        Ok(Self {
+            tree,
+            patch: ArtifactRef {
                 digest: &evidence.diff_digest,
                 media_type: "text/x-patch",
                 size: patch.len() as u64,

@@ -120,6 +120,138 @@ impl RunReport {
         self.payload.issue
     }
 
+    pub(super) fn check_dispatch_replay(
+        &self,
+        target: &OpenMutation,
+        effect: &EffectRequest,
+        run: &approval::RunContext,
+        decision: &PreparedDecision,
+        decision_digest: &str,
+        binding: &Value,
+    ) -> Result<()> {
+        let p = &self.payload;
+        if self.signature.is_empty()
+            || self.digest != digest(&p.signing_bytes()?)
+            || p.pin.digest()? != run.pin_digest
+            || p.run != *run
+            || p.run.run_id != effect.run_id
+            || p.pin.trust_digest != p.run.trust_digest
+            || p.pin.trust_serial != p.run.trust_serial
+            || binding["workflow"] != p.run.workflow
+            || p.run.repository != p.subject.repository
+            || p.decision != *decision
+            || p.decision_digest != decision_digest
+            || digest(&canonical(&p.approval)?) != decision_digest
+            || p.consumer_frame != effect.frame.as_str()
+            || p.effect_id != effect.key.effect_id
+            || p.idempotency_key != effect.idempotency_key
+            || p.subject != target.subject
+            || p.publisher_login != target.publisher_login
+            || target.head_ref != head_ref(&effect.idempotency_key)
+            || binding["git"]["cumulative_diff_digest"]["$digest"] != p.git.diff_digest
+            || binding["git"]["changed_paths"] != json!(p.git.changed_paths)
+            || binding["business_args"]["evidence_digest"]["$digest"] != p.evidence_digest
+            || binding["business_args"]["summary"] != p.body
+            || p.body_digest != digest(p.body.as_bytes())
+            || p.checks_digest != digest(&canonical(&p.gate.checks)?)
+            || p.gate.evidence_digest()? != p.evidence_digest
+            || binding["business_args"]["issue_number"]["$i64"]
+                .as_str()
+                .and_then(|number| number.parse().ok())
+                != Some(p.issue)
+            || p.issue <= 0
+            || p.gate.body(p.issue)? != p.body
+        {
+            return Err(Error::Report);
+        }
+        p.gate.verify(&p.subject, &p.git)
+    }
+
+    fn verify_head_ref(&self, actual: &str) -> Result<()> {
+        if actual != head_ref(&self.payload.idempotency_key) {
+            return Err(Error::WrongPullRequest);
+        }
+        Ok(())
+    }
+
+    fn check_pr(&self, pr: &PullRequest, git: &GitEvidence) -> Result<()> {
+        let p = &self.payload;
+        self.verify_head_ref(&pr.head_ref)?;
+        if pr.subject != p.subject
+            || pr.author_login != p.publisher_login
+            || pr.body != self.body()?
+            || git != &p.git
+        {
+            return Err(Error::WrongPullRequest);
+        }
+        Ok(())
+    }
+
+    fn check_sponsor_link(&self, store: &Store, pr: &PullRequest) -> Result<()> {
+        let p = &self.payload;
+        let key = EffectKey {
+            authority_instance_id: p.run.run_id.clone(),
+            effect_id: p.effect_id.clone(),
+        };
+        let (saved, state) = store.effect(&key)?.ok_or(Error::AmbiguousEffect)?;
+        if saved.idempotency_key != p.idempotency_key
+            || state != EffectState::Completed(canonical(&Receipt::Open { number: pr.number })?)
+        {
+            return Err(Error::AmbiguousEffect);
+        }
+        let frame = dispatch_frame(&key)?;
+        let bytes = store
+            .checkpoint(&p.run.run_id, &frame)?
+            .ok_or(Error::AmbiguousEffect)?;
+        let dispatch: Dispatch =
+            serde_json::from_slice(&bytes).map_err(|_| Error::AmbiguousEffect)?;
+        if dispatch.schema != "afl/git-dispatch@1"
+            || dispatch.decision_digest != p.decision_digest
+            || !matches!(dispatch.mutation, Mutation::Open { target } if target.body == pr.body)
+        {
+            return Err(Error::AmbiguousEffect);
+        }
+        Ok(())
+    }
+
+    fn merge_claim(&self, effect: &str, actor: Option<&str>) -> Result<(FrameKey, String)> {
+        let frame = super::replay::merge_claim_frame(&self.payload.effect_id)?;
+        let binding = digest(&canonical(&(effect, actor))?);
+        Ok((frame, binding))
+    }
+
+    pub(super) fn check_merge_claim(
+        &self,
+        store: &Store,
+        effect: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        let (frame, binding) = self.merge_claim(effect, actor)?;
+        if store
+            .checkpoint(&self.payload.run.run_id, &frame)?
+            .as_deref()
+            != Some(binding.as_bytes())
+        {
+            return Err(Error::AmbiguousEffect);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_merge_dispatch(&self, store: &Store, pr: &PullRequest) -> Result<()> {
+        self.check_pr(pr, &self.payload.git)?;
+        self.check_sponsor_link(store, pr)
+    }
+
+    pub(super) fn check_merge_replay(&self, store: &Store, pr: &PullRequest) -> Result<()> {
+        self.check_merge_dispatch(store, pr)?;
+        let frame = super::replay::merge_claim_frame(&self.payload.effect_id)?;
+        let claim = store.checkpoint(&self.payload.run.run_id, &frame)?;
+        if !super::replay::valid_merge_claim(claim.as_deref().unwrap_or_default()) {
+            return Err(Error::AmbiguousEffect);
+        }
+        Ok(())
+    }
+
     pub(super) fn check_publisher(
         &self,
         publisher: &Publisher<'_>,
@@ -184,7 +316,14 @@ impl RunReport {
             frame: &frame,
             admission: &admitted,
         };
-        let artifacts = git::GitArtifacts::read(verification.git, &actual, &patch)?;
+        // The publisher verified the local descriptor when it reconstructed the candidate.
+        // The portable verifier checks the Git evidence above against the actual repository
+        // and carries the exact approved descriptor reference into the consumer comparison.
+        let args = p.decision.consumer_arguments()?;
+        let local_tree_ref = args["business_args"]["tree_ref"]["$artifact_ref"]
+            .as_str()
+            .filter(|reference| git::local_tree_reference(reference));
+        let artifacts = git::GitArtifacts::read(verification.git, &actual, &patch, local_tree_ref)?;
         let consumer = binding.open(&p.gate, p.issue, &sponsors, artifacts)?;
         p.verify(&admitted, &consumer)?;
         Ok(VerifiedReport {
@@ -214,7 +353,7 @@ impl UnsignedReport {
 
     fn verify(&self, admission: &Admission<'_>, consumer: &Consumer) -> Result<()> {
         let frame = FrameKey::new(&self.consumer_frame)?;
-        let expected = effect_key(&self.run, &frame);
+        let expected = effect_key(&self.run.pin_digest, &self.run.run_id, &frame);
         self.gate.verify(&self.subject, &self.git)?;
         let sponsors = resolve(admission, self.sponsor_logins.clone())?;
         let mut all_sponsors = sponsors.clone();
@@ -279,59 +418,15 @@ impl VerifiedReport {
 
     /// Check the branch allocated to the signed publication effect.
     pub fn verify_head_ref(&self, actual: &str) -> Result<()> {
-        if actual != head_ref(&self.report.payload.idempotency_key) {
-            return Err(Error::WrongPullRequest);
-        }
-        Ok(())
+        self.report.verify_head_ref(actual)
     }
 
     pub(super) fn check_pr(&self, pr: &PullRequest, git: &GitEvidence) -> Result<()> {
-        let p = &self.report.payload;
-        self.verify_head_ref(&pr.head_ref)?;
-        if pr.subject != p.subject
-            || pr.author_login != p.publisher_login
-            || pr.body != self.report.body()?
-            || git != &p.git
-        {
-            return Err(Error::WrongPullRequest);
-        }
-        Ok(())
+        self.report.check_pr(pr, git)
     }
 
     pub(super) fn check_sponsor_link(&self, store: &Store, pr: &PullRequest) -> Result<()> {
-        let p = &self.report.payload;
-        let key = EffectKey {
-            authority_instance_id: p.run.run_id.clone(),
-            effect_id: p.effect_id.clone(),
-        };
-        let (saved, state) = store.effect(&key)?.ok_or(Error::AmbiguousEffect)?;
-        if saved.idempotency_key != p.idempotency_key
-            || state != EffectState::Completed(canonical(&Receipt::Open { number: pr.number })?)
-        {
-            return Err(Error::AmbiguousEffect);
-        }
-        let frame = FrameKey::new(format!("fk1:git-publication/{}", p.effect_id))?;
-        let bytes = store
-            .checkpoint(&p.run.run_id, &frame)?
-            .ok_or(Error::AmbiguousEffect)?;
-        let dispatch: Dispatch =
-            serde_json::from_slice(&bytes).map_err(|_| Error::AmbiguousEffect)?;
-        if dispatch.schema != "afl/git-dispatch@1"
-            || dispatch.decision_digest != p.decision_digest
-            || !matches!(dispatch.mutation, Mutation::Open { target } if target.body == pr.body)
-        {
-            return Err(Error::AmbiguousEffect);
-        }
-        Ok(())
-    }
-
-    fn merge_claim(&self, effect: &str, actor: Option<&str>) -> Result<(FrameKey, String)> {
-        let frame = FrameKey::new(format!(
-            "fk1:git-merge-claim/v1/{}",
-            self.report.payload.effect_id
-        ))?;
-        let binding = digest(&canonical(&(effect, actor))?);
-        Ok((frame, binding))
+        self.report.check_sponsor_link(store, pr)
     }
 
     /// Only one merge effect can own the branch transition for this opening
@@ -342,7 +437,7 @@ impl VerifiedReport {
         effect: &str,
         actor: Option<&str>,
     ) -> Result<()> {
-        let (frame, binding) = self.merge_claim(effect, actor)?;
+        let (frame, binding) = self.report.merge_claim(effect, actor)?;
         Ok(store.record_checkpoint(&self.report.payload.run.run_id, &frame, binding.as_bytes())?)
     }
 
@@ -352,15 +447,7 @@ impl VerifiedReport {
         effect: &str,
         actor: Option<&str>,
     ) -> Result<()> {
-        let (frame, binding) = self.merge_claim(effect, actor)?;
-        if store
-            .checkpoint(&self.report.payload.run.run_id, &frame)?
-            .as_deref()
-            != Some(binding.as_bytes())
-        {
-            return Err(Error::AmbiguousEffect);
-        }
-        Ok(())
+        self.report.check_merge_claim(store, effect, actor)
     }
 
     pub(super) fn body(&self) -> Result<String> {
@@ -435,7 +522,13 @@ pub(super) fn prepare_report(
         body_digest: digest(current.body.as_bytes()),
         issue,
         consumer_frame: current.consumer.frame.as_str().to_owned(),
-        effect_id: effect_key(draft.run, &current.consumer.frame).0.effect_id,
+        effect_id: effect_key(
+            &draft.run.pin_digest,
+            &draft.run.run_id,
+            &current.consumer.frame,
+        )
+        .0
+        .effect_id,
         idempotency_key: draft.idempotency_key.into(),
         sponsor_logins: current.issue_logins.clone(),
         sponsors,

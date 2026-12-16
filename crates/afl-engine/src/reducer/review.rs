@@ -481,7 +481,7 @@ pub(super) fn dispatch(
             {
                 return Ok(rejected("Invalid cumulative changed paths"));
             }
-            let issue = super::Reducer
+            let issue = super::Reducer::default()
                 .eval(&json!({"ref": "in.issue_number"}), state)
                 .ok()
                 .and_then(|v| v.as_i64())

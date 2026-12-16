@@ -1,0 +1,913 @@
+//! Committed-prefix IR/arg equivalence, pin compatibility, fence ownership,
+//! structural checkpoint lineage, and unsettled-effect verification for live migration.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use afl_ir::{Ir, Opcode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::MigrationError;
+use crate::publication::{self, GateEvidence};
+use crate::reducer::{
+    SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
+    check_structural_checkpoint, completed_call_value, read_call_checkpoint,
+};
+
+use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
+
+/// Expected active fence when verifying inside a live cutover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedFence<'a> {
+    pub migration_id: &'a str,
+    pub fence_owner_id: &'a str,
+    pub fence_epoch: u64,
+}
+
+/// Inputs to `verify_migration()`.
+#[derive(Debug, Clone)]
+pub struct VerificationInput<'a> {
+    pub source_run_id: &'a str,
+    pub old_pin_digest: &'a str,
+    pub new_pin_digest: &'a str,
+    pub old_ir: &'a Ir,
+    pub old_pin_bytes: &'a [u8],
+    /// Source execution policy authenticated by the embedding host against the source run.
+    pub source_execution: Option<SourceExecution<'a>>,
+    pub new_ir: &'a Ir,
+    pub new_pin_bytes: &'a [u8],
+    pub from_step: &'a str,
+    pub active_fence: Option<ExpectedFence<'a>>,
+}
+
+/// An in-flight effect on the source run that is not yet in `Completed` state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreconciledEffect {
+    pub authority_instance_id: String,
+    pub effect_id: String,
+    pub idempotency_key: String,
+    pub frame_key: String,
+    pub op_id: String,
+    pub state: String,
+}
+
+/// Verified migration compatibility report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationReport {
+    pub source_run_id: String,
+    pub old_pin_digest: String,
+    pub new_pin_digest: String,
+    pub workflow_id: String,
+    pub from_step: String,
+    pub committed_prefix_steps: Vec<String>,
+    pub prefix_checkpoints_to_copy: Vec<String>,
+    pub inherited_paid_key_count: usize,
+    pub source_was_terminal: bool,
+}
+
+/// Verifies all fail-closed invariants before a live migration cutover may commit:
+/// 1. Pin and workflow/input schema compatibility.
+/// 2. Fence ownership (active fence matches owner/epoch, or source is unfenced for dry-run).
+/// 3. Zero un-reconciled in-flight effects (`reserved`, `absent`, `ambiguous`).
+/// 4. Committed-prefix IR and argument equivalence strictly before `from_step`.
+/// 5. Structural checkpoint lineage validity.
+pub fn verify_migration(
+    store: &Store,
+    input: &VerificationInput<'_>,
+) -> Result<VerificationReport, MigrationError> {
+    Ok(verify(store, input, false)?.report)
+}
+
+/// Rebuilds the report for an already committed cutover under its permanent fence.
+pub fn verify_committed_migration(
+    store: &Store,
+    input: &VerificationInput<'_>,
+) -> Result<VerificationReport, MigrationError> {
+    Ok(verify(store, input, true)?.report)
+}
+
+pub(super) struct VerifiedCutover {
+    pub report: VerificationReport,
+    pub checkpoints: Vec<(FrameKey, Vec<u8>)>,
+    pub restored_checkpoints: Vec<(FrameKey, Vec<u8>)>,
+}
+
+pub(super) fn verify(
+    store: &Store,
+    input: &VerificationInput<'_>,
+    committed: bool,
+) -> Result<VerifiedCutover, MigrationError> {
+    // 1. Source run existence and pin digest match.
+    let source_run = store
+        .run(input.source_run_id)?
+        .ok_or_else(|| MigrationError::SourceRunNotFound(input.source_run_id.to_string()))?;
+    if source_run.pin_digest != input.old_pin_digest {
+        return Err(MigrationError::PinMismatch {
+            expected: source_run.pin_digest,
+            actual: input.old_pin_digest.to_string(),
+        });
+    }
+
+    // 2. Fence ownership check.
+    if let Some(expected) = input.active_fence {
+        let record = store
+            .migration(expected.migration_id)?
+            .ok_or_else(|| MigrationError::MigrationNotFound(expected.migration_id.to_string()))?;
+        if record.source_run_id != input.source_run_id
+            || record.old_pin_digest != input.old_pin_digest
+            || record.new_pin_digest != input.new_pin_digest
+            || record.from_step != input.from_step
+        {
+            return Err(MigrationError::PinIncompatible(
+                "active migration record does not match verification parameters".into(),
+            ));
+        }
+        if if committed {
+            record.state != CutoverState::Committed
+        } else {
+            !record.state.is_active()
+        } {
+            return Err(MigrationError::InvalidStateTransition {
+                from: record.state,
+                to: CutoverState::Committed,
+            });
+        }
+        if record.fence_owner_id != expected.fence_owner_id
+            || record.fence_epoch != expected.fence_epoch
+        {
+            return Err(MigrationError::FenceMismatch {
+                expected_owner: record.fence_owner_id,
+                expected_epoch: record.fence_epoch,
+                actual_owner: expected.fence_owner_id.to_string(),
+                actual_epoch: expected.fence_epoch,
+            });
+        }
+    } else {
+        if committed {
+            return Err(MigrationError::PinIncompatible(
+                "missing committed fence".into(),
+            ));
+        }
+        match store.run_fence_status(input.source_run_id)? {
+            RunFenceStatus::Unfenced => {}
+            RunFenceStatus::CutoverActive {
+                migration_id,
+                state,
+                ..
+            } => {
+                return Err(MigrationError::SourceAlreadyFenced {
+                    run_id: input.source_run_id.to_string(),
+                    reason: format!(
+                        "active migration {migration_id} in state {}",
+                        state.as_str()
+                    ),
+                });
+            }
+            RunFenceStatus::Migrated {
+                migration_id,
+                target_run_id,
+                ..
+            } => {
+                return Err(MigrationError::SourceAlreadyFenced {
+                    run_id: input.source_run_id.to_string(),
+                    reason: format!("already migrated to {target_run_id} by {migration_id}"),
+                });
+            }
+        }
+    }
+
+    // 3. IR schema, workflow, and input compatibility.
+    check_programs(input)?;
+    if input.old_ir.workflow_id != input.new_ir.workflow_id {
+        return Err(MigrationError::WorkflowMismatch {
+            old_workflow: input.old_ir.workflow_id.clone(),
+            new_workflow: input.new_ir.workflow_id.clone(),
+        });
+    }
+    check_inputs_compatible(&input.old_ir.inputs, &input.new_ir.inputs)?;
+    if let Some(source_cap) = workflow_cost_cap(input.old_ir)
+        && workflow_cost_cap(input.new_ir).is_none_or(|cap| cap > source_cap)
+    {
+        return Err(MigrationError::PinIncompatible(
+            "target pin would widen the source workflow cost limit".into(),
+        ));
+    }
+
+    // Locate `from_step` in both IRs.
+    let old_cut_idx = find_step_index(&input.old_ir.opcodes, input.from_step).ok_or_else(|| {
+        MigrationError::StepNotFound {
+            step: input.from_step.to_string(),
+            which: "old_ir",
+        }
+    })?;
+    let new_cut_idx = find_step_index(&input.new_ir.opcodes, input.from_step).ok_or_else(|| {
+        MigrationError::StepNotFound {
+            step: input.from_step.to_string(),
+            which: "new_ir",
+        }
+    })?;
+
+    // 4. Committed-prefix IR and argument equivalence.
+    let old_prefix = &input.old_ir.opcodes[..old_cut_idx];
+    let new_prefix = &input.new_ir.opcodes[..new_cut_idx];
+    if old_prefix.len() != new_prefix.len() {
+        return Err(MigrationError::PrefixDivergence {
+            step: input.from_step.to_string(),
+            detail: format!(
+                "committed prefix length changed from {} to {} opcodes before `{}`",
+                old_prefix.len(),
+                new_prefix.len(),
+                input.from_step
+            ),
+        });
+    }
+    let mut prefix_paths = BTreeSet::new();
+    let mut committed_prefix_steps = Vec::new();
+    for (old_op, new_op) in old_prefix.iter().zip(new_prefix.iter()) {
+        if old_op.path != new_op.path
+            || old_op.op != new_op.op
+            || old_op.operands != new_op.operands
+        {
+            return Err(MigrationError::PrefixDivergence {
+                step: old_op.path.clone(),
+                detail: format!(
+                    "opcode `{}` (`{}`) differs in committed prefix (new path=`{}`, op=`{}`)",
+                    old_op.path, old_op.op, new_op.path, new_op.op
+                ),
+            });
+        }
+        prefix_paths.insert(old_op.path.clone());
+        if old_op.is_step() {
+            committed_prefix_steps.push(old_op.path.clone());
+        }
+    }
+
+    // Verify control edges within the committed prefix are preserved identically.
+    let old_prefix_edges: BTreeSet<(&str, &str)> = input
+        .old_ir
+        .edges
+        .iter()
+        .filter(|e| prefix_paths.contains(&e.from) && prefix_paths.contains(&e.to))
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    let new_prefix_edges: BTreeSet<(&str, &str)> = input
+        .new_ir
+        .edges
+        .iter()
+        .filter(|e| prefix_paths.contains(&e.from) && prefix_paths.contains(&e.to))
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    if old_prefix_edges != new_prefix_edges {
+        return Err(MigrationError::PrefixDivergence {
+            step: input.from_step.to_string(),
+            detail: "committed prefix control-flow edges differ between old and new IR".into(),
+        });
+    }
+
+    // 5. Zero un-reconciled in-flight effects on source_run_id.
+    let effects = store.list_run_effects(input.source_run_id)?;
+    let mut unreconciled = Vec::new();
+    let mut dispatch_frames = BTreeSet::new();
+    let mut merge_claim_frames = BTreeSet::new();
+    let mut expected_checkpoints = BTreeMap::new();
+    let mut ordinary_checkpoints = BTreeMap::new();
+    let mut review_results = BTreeMap::new();
+    let mut seen_completed = BTreeSet::new();
+    let in_prefix = |op: &Opcode, trigger: Option<&Opcode>| {
+        prefix_paths.contains(&op.path)
+            && trigger.is_none_or(|decision| prefix_paths.contains(&decision.path))
+    };
+    for eff in &effects {
+        match &eff.state {
+            EffectState::Completed(result) => {
+                let frame = &eff.request.frame;
+                let publication = publication::owns_effect(input.old_pin_digest, &eff.request);
+                let Some((opcode, trigger)) = resolve_frame(input.old_ir, frame) else {
+                    if publication || has_hook_path(input.old_ir, frame) {
+                        return Err(invalid_frame(frame, "no matching source call and trigger"));
+                    }
+                    return Err(MigrationError::InvalidCheckpointLineage(format!(
+                        "completed effect frame `{}` does not map to any opcode in old IR",
+                        eff.request.frame.as_str()
+                    )));
+                };
+                if !seen_completed.insert(frame) {
+                    return Err(invalid_frame(frame, "multiple completed effects"));
+                }
+                let operation = opcode.operands["operation"].as_str();
+                let verification = opcode.op == "call" && operation == Some(VERIFY_GOAL);
+                let git_mutation = opcode.op == "call"
+                    && matches!(operation, Some(publication::OPEN | publication::MERGE));
+                if publication {
+                    let invalid = |detail: &dyn std::fmt::Display| invalid_frame(frame, detail);
+                    if !in_prefix(opcode, trigger)
+                        || opcode.op != "call"
+                        || opcode.operands["operation"] != eff.request.consumer.op_id
+                    {
+                        return Err(invalid(
+                            &"completed effect is outside the matching call prefix",
+                        ));
+                    }
+                    let source = input.source_execution.ok_or_else(|| {
+                        invalid(&"missing attested source execution for publication replay")
+                    })?;
+                    source
+                        .check_consumer(store, input.old_ir, &effects, &eff.request)
+                        .map_err(|error| invalid(&error))?;
+                    let value = publication::completed_replay(
+                        store,
+                        input.old_pin_digest,
+                        &input.old_ir.workflow_id,
+                        &eff.request,
+                        result,
+                    )
+                    .map_err(|error| invalid(&error))?;
+                    let checkpoint =
+                        call_checkpoint(opcode, value).map_err(|error| invalid(&error))?;
+                    expected_checkpoints.insert(frame.clone(), checkpoint);
+                    dispatch_frames.insert(
+                        publication::dispatch_frame(&eff.request.key)
+                            .map_err(|error| invalid(&error))?,
+                    );
+                    if eff.request.consumer.op_id == publication::OPEN {
+                        merge_claim_frames.insert(
+                            publication::merge_claim_frame(&eff.request.key.effect_id)
+                                .map_err(|error| invalid(&error))?,
+                        );
+                    }
+                } else if trigger.is_some() || verification || git_mutation {
+                    // A Git call with a different key must prove its ordinary
+                    // adapter identity, even if its dispatch record is missing.
+                    let run = crate::approval::recorded_run(store, input.source_run_id)
+                        .map_err(|error| invalid_frame(frame, error))?;
+                    let source = input.source_execution.ok_or_else(|| {
+                        invalid_frame(frame, "missing attested source execution policy")
+                    })?;
+                    if run != *source.binding.run || run.workflow != input.old_ir.workflow_id {
+                        return Err(invalid_frame(frame, "source workflow binding"));
+                    }
+                    if trigger.is_some() || verification || in_prefix(opcode, trigger) {
+                        source
+                            .check_consumer(store, input.old_ir, &effects, &eff.request)
+                            .map_err(|error| invalid_frame(frame, error))?;
+                    }
+                    let value = completed_call_value(
+                        opcode,
+                        &run,
+                        source.binding.execution,
+                        &eff.request,
+                        result,
+                    )
+                    .map_err(|error| invalid_frame(frame, error))?;
+                    if verification {
+                        review_results
+                            .insert(frame.clone(), (value.clone(), in_prefix(opcode, trigger)));
+                    }
+                    let checkpoint = call_checkpoint(opcode, value)
+                        .map_err(|error| invalid_frame(frame, error))?;
+                    let checkpoints = if trigger.is_some() || verification {
+                        &mut expected_checkpoints
+                    } else {
+                        &mut ordinary_checkpoints
+                    };
+                    checkpoints.insert(frame.clone(), checkpoint);
+                } else if opcode.op == "grant"
+                    && eff.request.consumer.op_id == afl_ir::ISSUE_GRANT_OP
+                    && eff.request.key.authority_instance_id == "afl-core"
+                {
+                    // Grant issuance records its own checkpoint and effect atomically.
+                    continue;
+                } else if in_prefix(opcode, trigger) {
+                    let source = input.source_execution.ok_or_else(|| {
+                        invalid_frame(
+                            frame,
+                            "missing attested source execution for completed call",
+                        )
+                    })?;
+                    source
+                        .check_consumer(store, input.old_ir, &effects, &eff.request)
+                        .map_err(|error| invalid_frame(frame, error))?;
+                    let value = completed_call_value(
+                        opcode,
+                        source.binding.run,
+                        source.binding.execution,
+                        &eff.request,
+                        result,
+                    )
+                    .map_err(|error| invalid_frame(frame, error))?;
+                    ordinary_checkpoints.insert(
+                        frame.clone(),
+                        call_checkpoint(opcode, value)
+                            .map_err(|error| invalid_frame(frame, error))?,
+                    );
+                }
+            }
+            EffectState::Reserved => unreconciled.push(UnreconciledEffect {
+                authority_instance_id: eff.request.key.authority_instance_id.clone(),
+                effect_id: eff.request.key.effect_id.clone(),
+                idempotency_key: eff.request.idempotency_key.clone(),
+                frame_key: eff.request.frame.as_str().to_string(),
+                op_id: eff.request.consumer.op_id.clone(),
+                state: "reserved".into(),
+            }),
+            EffectState::Absent => unreconciled.push(UnreconciledEffect {
+                authority_instance_id: eff.request.key.authority_instance_id.clone(),
+                effect_id: eff.request.key.effect_id.clone(),
+                idempotency_key: eff.request.idempotency_key.clone(),
+                frame_key: eff.request.frame.as_str().to_string(),
+                op_id: eff.request.consumer.op_id.clone(),
+                state: "absent".into(),
+            }),
+            EffectState::Ambiguous => unreconciled.push(UnreconciledEffect {
+                authority_instance_id: eff.request.key.authority_instance_id.clone(),
+                effect_id: eff.request.key.effect_id.clone(),
+                idempotency_key: eff.request.idempotency_key.clone(),
+                frame_key: eff.request.frame.as_str().to_string(),
+                op_id: eff.request.consumer.op_id.clone(),
+                state: "ambiguous".into(),
+            }),
+        }
+    }
+
+    if !unreconciled.is_empty() {
+        return Err(MigrationError::UnreconciledEffects(unreconciled));
+    }
+
+    // 6. Structural checkpoint lineage verification.
+    let checkpoints = store.list_checkpoints(input.source_run_id)?;
+    let completed_frames = store.completed_effect_frames(input.source_run_id)?;
+    let lineage = store.paid_key_lineage(input.source_run_id)?;
+    // A later migration can inherit a verification checkpoint without a local
+    // effect record. It must still carry the evidence attested by that checkpoint.
+    for (frame, bytes) in &checkpoints {
+        if let Some((opcode, trigger)) = resolve_frame(input.old_ir, frame)
+            && opcode.op == "call"
+            && let Some(operation) = opcode.operands["operation"].as_str()
+        {
+            let verification = operation == VERIFY_GOAL;
+            let completed = completed_frames.binary_search(frame).is_ok();
+            if (completed
+                || verification
+                || trigger.is_some() && !operation.starts_with("@std/memory@1."))
+                && !seen_completed.contains(frame)
+            {
+                let parent = lineage.first().ok_or_else(|| {
+                    invalid_frame(frame, "checkpoint has no completed source effect")
+                })?;
+                if !completed
+                    || store.checkpoint(&parent.parent_run_id, frame)?.as_ref() != Some(bytes)
+                {
+                    return Err(invalid_frame(
+                        frame,
+                        "checkpoint differs from its inherited source",
+                    ));
+                }
+                let value =
+                    read_call_checkpoint(bytes).map_err(|error| invalid_frame(frame, error))?;
+                call_checkpoint(opcode, value).map_err(|error| invalid_frame(frame, error))?;
+            }
+            if verification
+                && let std::collections::btree_map::Entry::Vacant(entry) =
+                    review_results.entry(frame.clone())
+            {
+                let value =
+                    read_call_checkpoint(bytes).map_err(|error| invalid_frame(frame, error))?;
+                call_checkpoint(opcode, value.clone())
+                    .map_err(|error| invalid_frame(frame, error))?;
+                entry.insert((value, in_prefix(opcode, trigger)));
+            }
+        }
+    }
+    let mut review_frames = BTreeMap::new();
+    for (frame, (result, copy)) in review_results {
+        let evidence =
+            GateEvidence::review_frame(&frame).map_err(|error| invalid_frame(&frame, error))?;
+        match result["accepted"].as_bool() {
+            Some(true) => {
+                let bytes = store
+                    .checkpoint(input.source_run_id, &evidence)?
+                    .ok_or_else(|| invalid_frame(&frame, "missing publication gate evidence"))?;
+                let gate = GateEvidence::validate_checkpoint(&bytes)
+                    .map_err(|error| invalid_frame(&frame, error))?;
+                let digest = gate
+                    .evidence_digest()
+                    .map_err(|error| invalid_frame(&frame, error))?;
+                if result["evidence_digest"] != digest {
+                    return Err(invalid_frame(
+                        &frame,
+                        "publication evidence differs from the completed result",
+                    ));
+                }
+                review_frames.insert(evidence, copy);
+            }
+            Some(false) if store.checkpoint(input.source_run_id, &evidence)?.is_none() => {}
+            _ => {
+                return Err(invalid_frame(
+                    &frame,
+                    "invalid publication gate result or evidence",
+                ));
+            }
+        }
+    }
+    let mut source_was_terminal = false;
+    let mut prefix_checkpoints = BTreeMap::new();
+    for (frame, bytes) in checkpoints {
+        if frame.as_str() == "fk1:$cli_terminal" {
+            source_was_terminal = true;
+            continue;
+        }
+        // Dispatch and claim evidence stays with the original publication owner.
+        if dispatch_frames.contains(&frame)
+            || merge_claim_frames.contains(&frame) && publication::valid_merge_claim(&bytes)
+        {
+            continue;
+        }
+        let expected = ordinary_checkpoints
+            .remove(&frame)
+            .or_else(|| expected_checkpoints.remove(&frame));
+        if let Some(expected) = &expected {
+            check_call_checkpoint(&bytes, expected)
+                .map_err(|error| invalid_frame(&frame, error))?;
+        }
+        if let Some(copy) = review_frames.get(&frame) {
+            if *copy {
+                prefix_checkpoints.insert(frame, bytes);
+            }
+            continue;
+        }
+        let Some((opcode, trigger)) = resolve_frame(input.old_ir, &frame) else {
+            if has_hook_path(input.old_ir, &frame)
+                || frame.as_str().starts_with("fk1:review-publication/")
+                || frame.as_str().starts_with("fk1:git-publication/")
+                || frame.as_str().starts_with("fk1:git-merge-claim/")
+            {
+                return Err(invalid_frame(&frame, "unbound replay checkpoint"));
+            }
+            return Err(MigrationError::InvalidCheckpointLineage(format!(
+                "checkpoint `{}` does not belong to source IR `{}`",
+                frame.as_str(),
+                input.old_ir.workflow_id
+            )));
+        };
+        if in_prefix(opcode, trigger) {
+            if expected.is_none() {
+                check_structural_checkpoint(&bytes)
+                    .map_err(|error| invalid_frame(&frame, error))?;
+            }
+            prefix_checkpoints.insert(frame, bytes);
+        }
+    }
+
+    // Run IDs change on cutover, so a call without its inherited checkpoint
+    // could dispatch again under a different effect identity.
+    for frame in &completed_frames {
+        if !resolve_frame(input.old_ir, frame)
+            .is_some_and(|(opcode, trigger)| in_prefix(opcode, trigger))
+        {
+            let detail = "completed effect must be in the checkpointed migration prefix";
+            if has_hook_path(input.old_ir, frame) {
+                return Err(invalid_frame(frame, detail));
+            }
+            return Err(MigrationError::InvalidCheckpointLineage(format!(
+                "{}: {detail}",
+                frame.as_str()
+            )));
+        }
+    }
+    let mut restored_checkpoints = Vec::new();
+    for frame in completed_frames {
+        if prefix_checkpoints.contains_key(&frame) {
+            continue;
+        }
+        if !committed && let Some(bytes) = expected_checkpoints.remove(&frame) {
+            prefix_checkpoints.insert(frame.clone(), bytes.clone());
+            restored_checkpoints.push((frame, bytes));
+        } else {
+            return Err(MigrationError::MissingEffectCheckpoint(
+                frame.as_str().into(),
+            ));
+        }
+    }
+
+    let inherited_paid_key_count = store.list_effective_paid_keys(input.source_run_id)?.len();
+
+    let report = VerificationReport {
+        source_run_id: input.source_run_id.to_string(),
+        old_pin_digest: input.old_pin_digest.to_string(),
+        new_pin_digest: input.new_pin_digest.to_string(),
+        workflow_id: input.new_ir.workflow_id.clone(),
+        from_step: input.from_step.to_string(),
+        committed_prefix_steps,
+        prefix_checkpoints_to_copy: prefix_checkpoints
+            .keys()
+            .map(|frame| frame.as_str().into())
+            .collect(),
+        inherited_paid_key_count,
+        source_was_terminal,
+    };
+    Ok(VerifiedCutover {
+        report,
+        checkpoints: prefix_checkpoints.into_iter().collect(),
+        restored_checkpoints,
+    })
+}
+
+/// Chooses a default restart step when `--step` is omitted (e.g. `af lang restart --pin <pin> --from <run-id>`).
+/// Uses a divergent or unfinished boundary, preserving durable completed effects in the prefix.
+pub fn infer_restart_step(
+    store: &Store,
+    source_run_id: &str,
+    old_ir: &Ir,
+    new_ir: &Ir,
+) -> Result<String, MigrationError> {
+    Ok(store.infer_restart_step(source_run_id, old_ir, new_ir)?)
+}
+
+pub(crate) fn infer_from_frames(
+    old_ir: &Ir,
+    new_ir: &Ir,
+    checkpoints: &[FrameKey],
+    completed: &[FrameKey],
+) -> Option<String> {
+    let checkpointed_steps: BTreeSet<String> = checkpoints
+        .iter()
+        .filter(|frame| frame.as_str() != "fk1:$cli_terminal")
+        .filter_map(|frame| resolve_frame(old_ir, frame).map(|(opcode, _)| opcode.path.clone()))
+        .collect();
+    let completed_steps: BTreeSet<&str> = completed
+        .iter()
+        .filter_map(|frame| resolve_frame(old_ir, frame))
+        .flat_map(|(opcode, trigger)| std::iter::once(opcode).chain(trigger))
+        .map(|opcode| opcode.path.as_str())
+        .collect();
+    let completed_prefix_len = old_ir
+        .opcodes
+        .iter()
+        .rposition(|op| completed_steps.contains(op.path.as_str()))
+        .map_or(0, |index| index + 1);
+
+    let divergence = old_ir
+        .opcodes
+        .iter()
+        .zip(&new_ir.opcodes)
+        .position(|(old, new)| {
+            old.path != new.path || old.op != new.op || old.operands != new.operands
+        });
+
+    // Leave room to reconstruct checkpoints for calls already settled. A
+    // divergence in that prefix must still be checked by the verifier.
+    if completed_prefix_len > 0
+        && let Some((_, boundary)) = old_ir
+            .opcodes
+            .iter()
+            .enumerate()
+            .skip(completed_prefix_len)
+            .find(|(index, op)| {
+                let outputs = op.path == "$outputs" && op.op == "outputs";
+                (op.is_step() || op.op == "let" || outputs)
+                    && (outputs
+                        || !checkpointed_steps.contains(&op.path)
+                        || divergence.is_some_and(|first| *index >= first))
+                    && find_step_index(&new_ir.opcodes, &op.path).is_some()
+            })
+    {
+        return Some(boundary.path.clone());
+    }
+
+    if let Some(op) = divergence.map(|index| &old_ir.opcodes[index])
+        && op.is_step()
+        && find_step_index(&new_ir.opcodes, &op.path).is_some()
+    {
+        return Some(op.path.clone());
+    }
+    old_ir
+        .opcodes
+        .iter()
+        .skip(completed_prefix_len)
+        .find(|op| op.is_step() && !checkpointed_steps.contains(&op.path))
+        .or_else(|| old_ir.opcodes.iter().find(|op| op.is_step()))
+        .or_else(|| new_ir.opcodes.iter().find(|op| op.is_step()))
+        .map(|op| op.path.clone())
+}
+
+fn workflow_cost_cap(ir: &Ir) -> Option<u64> {
+    ir.opcodes
+        .iter()
+        .find(|op| op.path == "$limits" && op.op == "limits")
+        .and_then(|op| op.operands["max_cost_usd"].as_u64())
+}
+
+pub(super) fn check_programs(input: &VerificationInput<'_>) -> Result<(), MigrationError> {
+    super::pin::check_pin(input.old_pin_digest, input.old_pin_bytes, input.old_ir)?;
+    super::pin::check_pin(input.new_pin_digest, input.new_pin_bytes, input.new_ir)
+}
+
+fn check_inputs_compatible(
+    old_inputs: &[Value],
+    new_inputs: &[Value],
+) -> Result<(), MigrationError> {
+    let old_map: BTreeMap<&str, &Value> = old_inputs
+        .iter()
+        .filter_map(|v| Some((v.get("name")?.as_str()?, v)))
+        .collect();
+    let new_map: BTreeMap<&str, &Value> = new_inputs
+        .iter()
+        .filter_map(|v| Some((v.get("name")?.as_str()?, v)))
+        .collect();
+
+    for (name, old_field) in &old_map {
+        let Some(new_field) = new_map.get(name) else {
+            return Err(MigrationError::PinIncompatible(format!(
+                "input `{name}` was removed in target pin"
+            )));
+        };
+        if old_field.get("type") != new_field.get("type")
+            || old_field.get("range") != new_field.get("range")
+            || old_field.get("within") != new_field.get("within")
+        {
+            return Err(MigrationError::PinIncompatible(format!(
+                "input `{name}` type or constraint changed in target pin"
+            )));
+        }
+    }
+
+    for (name, new_field) in &new_map {
+        if !old_map.contains_key(name) && new_field.get("default").is_none_or(Value::is_null) {
+            return Err(MigrationError::PinIncompatible(format!(
+                "new required input `{name}` without default added in target pin"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn find_step_index(opcodes: &[Opcode], step_path: &str) -> Option<usize> {
+    opcodes.iter().position(|op| op.path == step_path)
+}
+
+/// Resolves the body and, for a registered hook, its triggering decision.
+/// Callers retain the original frame for checkpoint and effect identity.
+pub(crate) fn resolve_frame<'a>(
+    ir: &'a Ir,
+    frame: &FrameKey,
+) -> Option<(&'a Opcode, Option<&'a Opcode>)> {
+    let raw = frame.as_str().strip_prefix("fk1:")?;
+    let lookup = |path| ir.opcodes.iter().position(|op| op.path == path);
+    let Some((trigger, body)) = raw.split_once("/$hook/") else {
+        let path = canonical_path(raw);
+        if in_hook(ir, &path) {
+            return None;
+        }
+        return Some((&ir.opcodes[lookup(path)?], None));
+    };
+    let trigger_index = lookup(epoch_frame_path(ir, trigger)?)?;
+    let decision = &ir.opcodes[trigger_index];
+    let body_path = epoch_frame_path(ir, body)?;
+    let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
+    if decision.op != "decide" {
+        return None;
+    }
+
+    let mut hooks = ir
+        .opcodes
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.op == "hook" && is_descendant(&body_path, &op.path));
+    let (hook_index, hook) = hooks.next()?;
+    if hooks.next().is_some()
+        || hook_index >= trigger_index
+        || hook.operands["event"] != "on_decision_requested"
+        || hook.operands["workflow"] != ir.workflow_id
+        || in_hook(ir, &decision.path)
+    {
+        return None;
+    }
+    let step_id = decision.path.rsplit('/').next()?;
+    if !hook.operands["target"].is_null() && hook.operands["target"] != step_id {
+        return None;
+    }
+    if let Some((scope, _)) = hook.path.rsplit_once('/') {
+        if !is_descendant(&decision.path, scope) {
+            return None;
+        }
+        // Captured state and the trigger must share the registration scope's iteration.
+        let depth = scope.split('/').count();
+        if !trigger
+            .split('/')
+            .take(depth)
+            .eq(body.split('/').take(depth))
+        {
+            return None;
+        }
+    }
+    Some((opcode, Some(decision)))
+}
+
+// Runtime frames use the reducer's actual epoch spelling. An epoch belongs
+// to an enclosing loop, never to an arbitrary segment or a leaf decision.
+fn epoch_frame_path(ir: &Ir, raw: &str) -> Option<String> {
+    let mut path = String::new();
+    let mut segments = raw.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        let (component, epoch) = match segment.split_once('@') {
+            Some((name, epoch)) => {
+                let index = epoch.parse::<u64>().ok()?;
+                if index.to_string() != epoch {
+                    return None;
+                }
+                (name, Some(index))
+            }
+            None => (segment, None),
+        };
+        if component.is_empty() || component == "$hook" || component.contains('#') {
+            return None;
+        }
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(component);
+        let owner = ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == path && matches!(op.op.as_str(), "revise" | "for_each"));
+        match (owner.filter(|_| segments.peek().is_some()), epoch) {
+            (None, None) => {}
+            (Some(owner), Some(index))
+                if owner.operands["upper_bound"]
+                    .as_u64()
+                    .is_some_and(|max| index < max) => {}
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+fn has_hook_path(ir: &Ir, frame: &FrameKey) -> bool {
+    let raw = frame
+        .as_str()
+        .strip_prefix("fk1:")
+        .expect("validated FrameKey");
+    raw.contains("/$hook/") || in_hook(ir, &canonical_path(raw))
+}
+
+fn in_hook(ir: &Ir, path: &str) -> bool {
+    ir.opcodes
+        .iter()
+        .any(|op| op.op == "hook" && is_descendant(path, &op.path))
+}
+
+fn is_descendant(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor)
+        .is_some_and(|tail| tail.starts_with('/'))
+}
+
+fn invalid_frame(frame: &FrameKey, detail: impl std::fmt::Display) -> MigrationError {
+    MigrationError::InvalidEffectReplay(format!("{}: {detail}", frame.as_str()))
+}
+
+fn canonical_path(raw: &str) -> String {
+    raw.split('/')
+        .map(|segment| {
+            let without_at = segment.split('@').next().unwrap_or(segment);
+            without_at.split('#').next().unwrap_or(without_at)
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inferred_restart_includes_the_decision_that_triggered_a_completed_hook() {
+        let ir: Ir = serde_json::from_value(json!({
+            "schema": "afl/ir@3", "afl_version": 1, "workflow_id": "issue",
+            "inputs": [], "outputs": [], "edges": [], "ir_digest": "", "opt_mode": "none",
+            "opcodes": [
+                {"path": "notify_owner", "op": "hook", "operands": {
+                    "event": "on_decision_requested", "target": "approve_pr", "workflow": "issue"
+                }},
+                {"path": "notify_owner/alert", "op": "call", "operands": {}},
+                {"path": "pr_pub", "op": "branch", "operands": {}},
+                {"path": "pr_pub/$arm0/approve_protected_pr", "op": "decide", "operands": {}},
+                {"path": "pr_pub/$arm1/approve_pr", "op": "decide", "operands": {}},
+                {"path": "pr_pub/$arm1/open", "op": "call", "operands": {}},
+                {"path": "$outputs", "op": "outputs", "operands": []}
+            ]
+        }))
+        .unwrap();
+        let hook = FrameKey::new("fk1:pr_pub/$arm1/approve_pr/$hook/notify_owner/alert").unwrap();
+        let (body, decision) = resolve_frame(&ir, &hook).unwrap();
+        assert_eq!(body.path, "notify_owner/alert");
+        assert_eq!(decision.unwrap().path, "pr_pub/$arm1/approve_pr");
+        assert_eq!(
+            infer_from_frames(&ir, &ir, &[], &[hook]).as_deref(),
+            Some("pr_pub/$arm1/open")
+        );
+        let wrong = FrameKey::new("fk1:pr_pub/$arm0/approve_protected_pr/$hook/notify_owner/alert")
+            .unwrap();
+        assert!(resolve_frame(&ir, &wrong).is_none());
+    }
+}

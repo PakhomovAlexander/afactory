@@ -8,6 +8,7 @@ use std::{
 
 use afl_engine::{
     approval::{self, Proof, RecordedSubrunStatus, RunContext, VerifiedTrust},
+    migration::LocalPin as Pin,
     reducer::{
         self, Program,
         execution::{
@@ -28,7 +29,9 @@ mod host;
 mod local_git;
 mod provider;
 mod publication;
+mod restart;
 pub(crate) use provider::inference_harness;
+pub(crate) use restart::Restart;
 #[cfg(test)]
 mod tests;
 
@@ -327,23 +330,6 @@ impl State {
     fn get(&self, kind: &str, id: &str) -> Result<String> {
         String::from_utf8(self.verified_object(kind, id)?).map_err(refused)
     }
-}
-
-#[derive(PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Pin {
-    schema: String,
-    source: PathBuf,
-    env: PathBuf,
-    trust: PathBuf,
-    policy: Option<PathBuf>,
-    source_digest: String,
-    ir_digest: String,
-    closure_digest: String,
-    environment_digest: String,
-    trust_digest: String,
-    trust_document_digest: String,
-    policy_digest: Option<String>,
 }
 
 struct LoadedPin {
@@ -1109,4 +1095,8 @@ pub(super) fn decide(args: &Decide) -> i32 {
         args.run.json,
         decisions::run(args),
     )
+}
+
+pub(super) fn restart(args: &Restart) -> i32 {
+    restart::run(args)
 }

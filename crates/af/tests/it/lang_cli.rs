@@ -349,7 +349,10 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             "af lang resume",
             Some(json!([{"state": "store", "when": null}])),
         ),
-        ("af lang restart", Some(json!([]))),
+        (
+            "af lang restart",
+            Some(json!([{"state": "store", "when": null}])),
+        ),
         (
             "af lang open-pr",
             Some(json!([{"state": "store", "when": null}, {"state": "remote", "when": null}])),
@@ -2559,9 +2562,9 @@ fn offline_help_explain_and_deferred_commands_follow_closed_contracts() {
     let catalog: Value = serde_json::from_str(&success(lang(root, &["help", "--json"]))).unwrap();
     valid(&help, &catalog);
     assert_eq!(catalog["default_opt_mode"], "none");
-    for (command, stage) in [
-        ("af lang pkg export", "stage_5"),
-        ("af lang restart", "stage_7"),
+    for (command, stage, unsupported) in [
+        ("af lang pkg export", "stage_5", Some("E0901")),
+        ("af lang restart", "stage_7", None),
     ] {
         let entry = catalog["commands"]
             .as_array()
@@ -2570,7 +2573,7 @@ fn offline_help_explain_and_deferred_commands_follow_closed_contracts() {
             .find(|entry| entry["command"] == command)
             .unwrap();
         assert_eq!(entry["availability"], stage);
-        assert_eq!(entry["unsupported_error_code"], "E0901");
+        assert_eq!(entry["unsupported_error_code"].as_str(), unsupported);
     }
     let text = success(lang(root, &["help"]));
     for gate in 1..=7 {
@@ -2608,10 +2611,15 @@ fn offline_help_explain_and_deferred_commands_follow_closed_contracts() {
         &["validate", "--write", "missing.afl", "--json"],
         &["compile", "--opt=default", "missing.afl", "--json"],
         &["pkg", "export", "missing", "--json"],
-        &["restart", "run", "--pin", "new", "--from", "step", "--json"],
     ] {
         let output = lang(root, args);
-        assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}\nstdout: {}\nstderr: {}",
+            out(&output),
+            err(&output)
+        );
         let document: Value = serde_json::from_slice(&output.stdout).unwrap();
         valid(&validator("afl-diagnostics-v1.json"), &document);
         assert_eq!(document["diagnostics"][0]["code"], "E0901");
@@ -2623,6 +2631,52 @@ fn offline_help_explain_and_deferred_commands_follow_closed_contracts() {
         Some(2)
     );
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn restart_refuses_missing_source_run_without_writing() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let schema = validator("error-v2.json");
+    let assert_refusal = |reason: &str| {
+        let output = run_in_offline_directory(
+            root,
+            &["restart", "run", "--pin", "new", "--from", "step", "--json"],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "stdout: {}\nstderr: {}",
+            out(&output),
+            err(&output)
+        );
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        valid(&schema, &document);
+        assert_eq!(document["schema"], "af/error@2");
+        assert_eq!(document["command"], "af lang restart");
+        assert_eq!(document["exit_code"], 3);
+        assert_eq!(document["error"], format!("run: {reason}"));
+        assert_eq!(err(&output), "");
+    };
+
+    assert_refusal(&std::io::Error::from_raw_os_error(nix::libc::ENOENT).to_string());
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+
+    let state = root.join("state/afl");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    let store = state.join("runs.sqlite");
+    drop(afl_engine::storage::Store::create(&store).unwrap());
+    let before = std::fs::read(&store).unwrap();
+
+    assert_refusal("run was not found");
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 1);
 }
 
 #[test]

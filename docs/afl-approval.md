@@ -89,10 +89,12 @@ The engine's `reducer::Program` API takes a loaded package closure and compiles 
 verified IR. It writes an `afl/structural-run@1` header that binds the IR and closure
 digests, input values, and policy values. Resume loads the recorded bindings
 and verifies the same program and closure digests. Completed structural frames
-use `afl/structural-checkpoint@4` records. A completed frame records the pending
-obligations and drain hooks it registered, with captured bindings and epoch-qualified
-frame identity. Drain hooks run in registration order. Replay reuses completed hook effects
-and settled obligations by run and frame.
+use `afl/structural-checkpoint@5` records. Replay rejects earlier checkpoint identities.
+A completed frame records the pending obligations and drain hooks it registered,
+with captured bindings and epoch-qualified frame identity. Each captured state
+requires `decision_hook`, with explicit null outside a decision hook. Drain hooks
+run in registration order. Replay reuses completed hook effects and settled
+obligations by run and frame.
 
 The live adapter declaration must match the signed operation pin before suspend-wait
 preparation, polling, dispatch, or reconciliation. An authenticated run with a durable

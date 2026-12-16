@@ -4,4 +4,4 @@
   Account for its loop epochs in the compiled execution limits.
 - Reject same-boot UTC rollback across Store reopen while preserving conservative wait and run
   deadlines. The AFL Store now uses `afl/store@29` and structural checkpoints use
-  `afl/structural-checkpoint@4`.
+  `afl/structural-checkpoint@5`.

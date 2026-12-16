@@ -1,6 +1,7 @@
 use super::encoding::{Int, canonical, digest, identifier, nonce, principal};
 use super::{Error, Proof, Result, VerifiedTrust};
 use crate::storage::{RunHeader, Store};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -165,6 +166,34 @@ pub fn admit_local_actor(
     Ok(())
 }
 
+/// Prepare an admitted local-actor `RunHeader` and `(nonce, proof)` pair without writing
+/// to the Store yet, so `commit_cutover` can persist them atomically with migration commit.
+pub fn prepare_migrated_local_actor(
+    run: RunContext,
+    trust: &VerifiedTrust,
+    revoked: &BTreeSet<String>,
+    now_ms: i64,
+) -> Result<(RunHeader, String, Vec<u8>)> {
+    if run.started_by != run.on_behalf_of {
+        return Err(Error::Challenge);
+    }
+    check_run(&run, trust, revoked, now_ms)?;
+    let expires = now_ms.checked_add(TTL_MS).ok_or(Error::Challenge)?;
+    let challenge = AuthChallenge {
+        schema: CHALLENGE.into(),
+        nonce: nonce()?,
+        issued_at_ms: Int(now_ms),
+        expires_at_ms: Int(expires),
+        run,
+    };
+    let bytes = challenge.signing_bytes()?;
+    let header = RunHeader {
+        pin_digest: challenge.run.pin_digest.clone(),
+        bytes,
+    };
+    Ok((header, challenge.nonce, LOCAL_PROOF.to_vec()))
+}
+
 fn admitted_header(store: &Store, run_id: &str) -> Result<(AuthChallenge, Vec<u8>)> {
     let header = store.run(run_id)?.ok_or(Error::Challenge)?;
     let challenge: AuthChallenge = serde_json::from_slice(&header.bytes)?;
@@ -325,4 +354,52 @@ pub fn check_run(
     }
     trust.workflow(&run.workflow, &run.repository)?;
     Ok(())
+}
+
+pub(crate) fn check_migrated_admission(
+    store: &Store,
+    header: &RunHeader,
+    nonce: &str,
+    proof: &[u8],
+    authority: &super::Admission<'_>,
+    now_ms: i64,
+) -> Result<RunContext> {
+    let challenge: AuthChallenge = serde_json::from_slice(&header.bytes)?;
+    let run = &challenge.run;
+    if challenge.schema != CHALLENGE
+        || challenge.nonce != nonce
+        || !nonce.strip_prefix("n_").is_some_and(|bytes| {
+            URL_SAFE_NO_PAD
+                .decode(bytes)
+                .is_ok_and(|bytes| bytes.len() == 32)
+        })
+        || run.pin_digest != header.pin_digest
+        || header.bytes != challenge.signing_bytes()?
+        || challenge.issued_at_ms.0 < 0
+        || challenge.issued_at_ms.0.checked_add(TTL_MS) != Some(challenge.expires_at_ms.0)
+        || now_ms < challenge.issued_at_ms.0
+        || now_ms >= challenge.expires_at_ms.0
+    {
+        return Err(Error::Challenge);
+    }
+    if proof == LOCAL_PROOF {
+        if run.started_by != run.on_behalf_of || store.has_requester_challenge(nonce)? {
+            return Err(Error::Challenge);
+        }
+        check_run(run, authority.trust, authority.revoked, now_ms)?;
+    } else {
+        if store.challenge(nonce)?.as_deref() != Some(&header.bytes) {
+            return Err(Error::Challenge);
+        }
+        let parsed: Proof = serde_json::from_slice(proof)?;
+        if proof != canonical(&parsed)? {
+            return Err(Error::Challenge);
+        }
+        challenge.verify(run, &parsed, authority.trust, authority.revoked, now_ms)?;
+    }
+    Ok(run.clone())
+}
+
+pub(crate) fn is_local_proof(proof: &[u8]) -> bool {
+    proof == LOCAL_PROOF
 }

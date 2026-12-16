@@ -1516,12 +1516,72 @@ workflow unavailable {
         failed,
         f.json(&["status", failed["run_id"].as_str().unwrap()], 0, None)
     );
-    let rejected = f.json(
+    let missing = f.json(
         &["restart", "run", "--pin", &pin, "--from", "send"],
-        1,
+        3,
         None,
     );
-    assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
+    assert!(missing["error"].as_str().unwrap().contains("not found"));
+    let source_run_id = failed["run_id"].as_str().unwrap();
+    let dry = f.json(
+        &[
+            "restart",
+            "--pin",
+            &pin,
+            "--from",
+            source_run_id,
+            "--dry-run",
+        ],
+        0,
+        None,
+    );
+    assert_eq!(dry["schema"], "afl/migration@1");
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["compatible"], true);
+    assert_eq!(dry["verification"]["from_step"], "send");
+
+    let state = State(f.dir.path().join("state/afl"));
+    fs::write(state.0.join("stop-after-cutover-pending"), []).unwrap();
+    let incompatible = ["restart", source_run_id, "--pin", &pin, "--from", "missing"];
+    assert_eq!(f.run(&incompatible, None).status.code(), Some(99));
+    let store = state.store(false).ok().unwrap();
+    let pending = store
+        .active_migration_for_source(source_run_id)
+        .unwrap()
+        .unwrap();
+    let refused = f.json(&incompatible, 3, None);
+    assert!(refused["error"].as_str().unwrap().contains("missing"));
+    let aborted = store.migration(&pending.migration_id).unwrap().unwrap();
+    assert_eq!(
+        aborted.state,
+        afl_engine::storage::CutoverState::AbortedUnfenced
+    );
+    assert_eq!(aborted.fence_epoch, pending.fence_epoch + 1);
+    assert!(store.run(&pending.target_run_id).unwrap().is_none());
+
+    let migrated = f.json(
+        &["restart", "--pin", &pin, "--from", source_run_id],
+        0,
+        None,
+    );
+    assert_eq!(migrated["schema"], "afl/migration@1");
+    assert_eq!(migrated["state"], "committed");
+    assert_eq!(migrated["source_run_id"], source_run_id);
+    let target_run_id = migrated["target_run_id"].as_str().unwrap();
+    assert_ne!(target_run_id, source_run_id);
+    let target_status = f.json(&["status", target_run_id], 0, None);
+    assert_eq!(target_status["run_id"], target_run_id);
+    assert_eq!(target_status["pin_digest"], pin);
+
+    assert_eq!(
+        f.json(
+            &["restart", "--pin", &pin, "--from", source_run_id],
+            0,
+            None
+        ),
+        migrated,
+    );
+
     let rejected = f.json(&["compile", "pipeline.afl", "--opt=default"], 1, None);
     assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
 }
@@ -4726,6 +4786,130 @@ workflow unavailable {
             }
             assert!(frames.is_empty());
         }
+    }
+
+    #[test]
+    fn restart_restores_completed_provider_checkpoint_without_a_new_call() {
+        use afl_engine::storage::EffectState;
+
+        let f = Fixture::new();
+        let listener = configure(&f, "codex-personal");
+        f.write("inputs.json", "{}");
+        let source_pin = f.pin(PROVIDER_WORKFLOW, true);
+        fs::create_dir(f.dir.path().join("next")).unwrap();
+        let decision = PROVIDER_WORKFLOW
+            .lines()
+            .find(|line| line.contains("step allow"))
+            .unwrap();
+        f.write(
+            "next/pipeline.afl",
+            &PROVIDER_WORKFLOW
+                .replace(decision, "  let allow = response.blockers")
+                .replace(
+                    "outputs { value: response.blockers }",
+                    "outputs { value: allow }",
+                ),
+        );
+        f.json(&["pkg", "lock", "next/pipeline.afl"], 0, None);
+        let target = f.json(
+            &[
+                "pin",
+                "next/pipeline.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--policy",
+                "policy.toml",
+            ],
+            0,
+            None,
+        );
+        let target_pin = target["pin_digest"].as_str().unwrap();
+
+        let state = State(f.dir.path().join("state/afl"));
+        let confined = can_confine();
+        let (run, original_checkpoint) = if confined {
+            let socket = listener.try_clone().unwrap();
+            let service =
+                std::thread::spawn(move || fixture_reply(socket, |_| Some(codex_completion())));
+            let (run, _) = local_git_cases::signed_start(&f, &source_pin, 0);
+            assert!(service.join().unwrap().is_some());
+            let store = state.store(false).ok().unwrap();
+            let effect = store.list_run_effects(&run).unwrap().pop().unwrap();
+            let checkpoint = store
+                .checkpoint(&run, &effect.request.frame)
+                .unwrap()
+                .unwrap();
+            // Keep the completed receipt and recreate the crash boundary before checkpointing.
+            let db = rusqlite::Connection::open(state.0.join("runs.sqlite")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "DELETE FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                    rusqlite::params![run, effect.request.frame.as_str()]
+                )
+                .unwrap(),
+                1
+            );
+            (run, checkpoint)
+        } else {
+            assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+            let (run, _) = local_git_cases::signed_start(&f, &source_pin, 3);
+            let mut store = state.store(false).ok().unwrap();
+            let effect = store.list_run_effects(&run).unwrap().pop().unwrap();
+            assert_eq!(effect.state, EffectState::Ambiguous);
+            // Exercise recovery offline from a durable, definitive fixture observation.
+            store
+                .record_reconciliation(
+                    &effect.request,
+                    &EffectState::Completed(
+                        br#"{"blockers":7,"summary":"Codex fixture"}"#.to_vec(),
+                    ),
+                )
+                .unwrap();
+            (
+                run,
+                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"blockers":7,"summary":"Codex fixture"}}}"#.to_vec(),
+            )
+        };
+        let store = state.store(false).ok().unwrap();
+        let effect = store.list_run_effects(&run).unwrap().pop().unwrap();
+        assert!(matches!(effect.state, EffectState::Completed(_)));
+        assert!(
+            store
+                .checkpoint(&run, &effect.request.frame)
+                .unwrap()
+                .is_none()
+        );
+        let saved = attempt(&f, &run);
+        let args = ["restart", &run, "--pin", target_pin, "--from", "allow"];
+        fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
+        assert_eq!(f.run(&args, None).status.code(), Some(99));
+        let interrupted = store.active_migration_for_source(&run).unwrap().unwrap();
+        let migrated = f.json(&args, 0, None);
+        assert_eq!(migrated["migration_id"], interrupted.migration_id);
+        assert_eq!(migrated["fence_epoch"], interrupted.fence_epoch + 1);
+        assert_eq!(f.json(&args, 0, None), migrated);
+        let target_run = migrated["target_run_id"].as_str().unwrap();
+        assert_eq!(target_run, interrupted.target_run_id);
+        assert_eq!(
+            f.json(&["resume", target_run], 0, None)["outputs"]["value"],
+            7
+        );
+        let rebuilt = store
+            .checkpoint(&run, &effect.request.frame)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebuilt, original_checkpoint);
+        assert_eq!(
+            store.checkpoint(target_run, &effect.request.frame).unwrap(),
+            Some(rebuilt)
+        );
+        assert_eq!(attempt(&f, &run), saved);
+        assert!(store.list_run_effects(target_run).unwrap().is_empty());
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
     }
 
     #[test]

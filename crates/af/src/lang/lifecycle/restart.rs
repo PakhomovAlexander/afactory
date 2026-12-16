@@ -1,0 +1,490 @@
+use std::path::{Path, PathBuf};
+
+use afl_engine::{
+    approval::{self, RunContext},
+    migration::{
+        CutoverCommitResult, CutoverRequest, ExpectedFence, MigrationError, RecoveryAction,
+        TargetRunAdmission, VerificationInput, abort_cutover, abort_unlaunched_cutover,
+        begin_cutover, begin_inferred_cutover, commit_cutover, enter_reconciling,
+        infer_restart_step, recover_migration, verify_committed_migration, verify_migration,
+    },
+    reducer::{SourceExecution, execution::AdmittedExecution, reconcile_cutover_effects},
+    storage::{CutoverState, Error as StoreError, MigrationRecord, RunFenceStatus, Store},
+};
+use clap::Args;
+use serde_json::{Value, json};
+
+use super::{
+    LoadedPin, Pin, Result, State, digest, emit, execution::BoundExecution, finish, host,
+    load_run_pin, now, read_text, refused, run_inputs,
+};
+
+#[derive(Debug, Args)]
+pub(crate) struct Restart {
+    /// Source run ID (when omitted, `--from` supplies the source run ID)
+    pub(super) run_id: Option<String>,
+    /// New workflow pin digest (or path to a pin JSON file)
+    #[arg(long)]
+    pub(super) pin: String,
+    /// Step path to restart from (when `<run_id>` is given) or source run ID (when `<run_id>` is omitted)
+    #[arg(long)]
+    pub(super) from: String,
+    /// Optional step path to restart from when `--from` specifies the source run ID
+    #[arg(long)]
+    pub(super) step: Option<String>,
+    /// Optional explicit path to the AFL Store database
+    #[arg(long)]
+    pub(super) store: Option<PathBuf>,
+    /// Verify migration compatibility without mutating the Store or committing cutover
+    #[arg(long)]
+    pub(super) dry_run: bool,
+    /// Allow development trust when enabled by host policy
+    #[arg(long)]
+    pub(super) allow_unsafe_local_trust: bool,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(super) json: bool,
+}
+
+pub(super) fn run(args: &Restart) -> i32 {
+    let subject = args.run_id.as_deref().unwrap_or(&args.from);
+    finish("restart", subject, args.json, execute(args))
+}
+
+fn load_target_pin(
+    state: &State,
+    pin_arg: &str,
+    host: &host::Host,
+    allow_unsafe: bool,
+) -> Result<(String, LoadedPin)> {
+    if pin_arg.starts_with("sha256:") {
+        let loaded = LoadedPin::reopen(state, pin_arg, host, allow_unsafe)?;
+        return Ok((pin_arg.to_string(), loaded));
+    }
+
+    let path = Path::new(pin_arg);
+    let raw = read_text(path)?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(refused)?;
+    if let Some(pin_digest) = parsed.get("pin_digest").and_then(Value::as_str)
+        && pin_digest.starts_with("sha256:")
+    {
+        let loaded = LoadedPin::reopen(state, pin_digest, host, allow_unsafe)?;
+        return Ok((pin_digest.to_string(), loaded));
+    }
+    let pin: Pin = serde_json::from_value(parsed).map_err(refused)?;
+    let encoded = serde_json::to_vec(&pin).map_err(refused)?;
+    let pin_digest = digest(&encoded);
+    let loaded = LoadedPin::load(
+        pin.source.clone(),
+        pin.env.clone(),
+        pin.trust.clone(),
+        pin.policy.clone(),
+        Some(&pin.closure_digest),
+        |trust| host.verify(trust, allow_unsafe, now()?),
+    )
+    .map_err(|err| refused(err.message))?;
+    if loaded.pin != pin {
+        return Err(refused(
+            "source, closure, environment, trust or policy differs from the pin file",
+        ));
+    }
+    state.put("pin", &pin_digest, &encoded)?;
+    Ok((pin_digest, loaded))
+}
+
+fn random_id(prefix: &str) -> Result<String> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(refused)?;
+    Ok(format!("{prefix}-{}", af_contracts::hex::encode(&random)))
+}
+
+fn execute(args: &Restart) -> Result<()> {
+    let (source_run_id, explicit_step) = match args.run_id.as_deref() {
+        Some(run_id) => (run_id, Some(args.from.as_str())),
+        None => (args.from.as_str(), args.step.as_deref()),
+    };
+
+    let state = State::locate(false)?;
+    let mut store = match &args.store {
+        Some(path) => Store::open(path).map_err(refused)?,
+        None => state.store(false)?,
+    };
+    let host = host::Host::load()?;
+    let (old_context, old_pin) = load_run_pin(
+        &state,
+        &mut store,
+        source_run_id,
+        &host,
+        args.allow_unsafe_local_trust,
+        !args.dry_run,
+    )?;
+    let inputs = run_inputs(&state, &old_context)?;
+    let (new_pin_digest, new_pin) =
+        load_target_pin(&state, &args.pin, &host, args.allow_unsafe_local_trust)?;
+
+    new_pin
+        .program
+        .validate_bindings(&inputs.values, &new_pin.policy, &new_pin.env)
+        .map_err(refused)?;
+
+    let recorded = if args.dry_run {
+        None
+    } else {
+        match store.run_fence_status(source_run_id).map_err(refused)? {
+            RunFenceStatus::Unfenced => None,
+            RunFenceStatus::CutoverActive { migration_id, .. }
+            | RunFenceStatus::Migrated { migration_id, .. } => Some(
+                store
+                    .migration(&migration_id)
+                    .map_err(refused)?
+                    .ok_or_else(|| refused("missing recorded migration"))?,
+            ),
+        }
+    };
+    if let Some(record) = &recorded
+        && (record.old_pin_digest != old_context.pin_digest
+            || record.new_pin_digest != new_pin_digest
+            || explicit_step.is_some_and(|step| step != record.from_step))
+    {
+        return Err(refused(
+            "requested pin or step differs from the recorded migration",
+        ));
+    }
+
+    let source_execution = BoundExecution::open(&state, &old_context)?;
+    let old_pin_bytes = state.get("pin", &old_context.pin_digest)?;
+    let new_pin_bytes = state.get("pin", &new_pin_digest)?;
+    let verification_input = VerificationInput {
+        source_run_id,
+        old_pin_digest: &old_context.pin_digest,
+        new_pin_digest: &new_pin_digest,
+        old_ir: old_pin.program.ir(),
+        old_pin_bytes: old_pin_bytes.as_bytes(),
+        source_execution: source_execution.as_ref().map(|execution| SourceExecution {
+            binding: AdmittedExecution {
+                run: &old_context,
+                inputs: &inputs.values,
+                policy: &old_pin.policy,
+                env: &old_pin.env,
+                execution: execution.policy(),
+            },
+            owners: old_pin.trust.owners(),
+            inputs_bytes: Some(inputs.bytes.as_bytes()),
+        }),
+        new_ir: new_pin.program.ir(),
+        new_pin_bytes: new_pin_bytes.as_bytes(),
+        from_step: "",
+        active_fence: None,
+    };
+
+    if args.dry_run {
+        let inferred_step;
+        let from_step = if let Some(step) = explicit_step {
+            step
+        } else {
+            inferred_step = infer_restart_step(
+                &store,
+                source_run_id,
+                old_pin.program.ir(),
+                new_pin.program.ir(),
+            )
+            .map_err(refused)?;
+            &inferred_step
+        };
+        let input = VerificationInput {
+            from_step,
+            ..verification_input
+        };
+        let report = verify_migration(&store, &input).map_err(refused)?;
+        let document = json!({
+            "schema": "afl/migration@1",
+            "dry_run": true,
+            "compatible": true,
+            "verification": report,
+        });
+        return emit(
+            args.json,
+            &document,
+            &format!(
+                "Compatible live migration: {source_run_id} -> {new_pin_digest} from `{from_step}` ({} prefix checkpoints, {} inherited paid keys)",
+                report.prefix_checkpoints_to_copy.len(),
+                report.inherited_paid_key_count,
+            ),
+        );
+    }
+
+    let target_context = |run_id| -> Result<RunContext> {
+        let actor = host.actor(new_pin.unsafe_local)?;
+        let workflow = new_pin.program.ir().workflow_id.clone();
+        let repository = new_pin
+            .trust
+            .repository(&workflow, inputs.values["repo"].as_str())
+            .map_err(refused)?;
+        Ok(RunContext {
+            pin_digest: new_pin_digest.clone(),
+            trust_digest: new_pin.trust.digest().into(),
+            trust_serial: new_pin.trust.serial(),
+            workflow,
+            run_id,
+            repository,
+            inputs_digest: old_context.inputs_digest.clone(),
+            on_behalf_of: actor.clone(),
+            started_by: actor,
+        })
+    };
+    let prepare_target = |target: RunContext, timestamp| -> Result<TargetRunAdmission<'_>> {
+        let run_id = target.run_id.clone();
+        let (header, nonce, proof) = approval::prepare_migrated_local_actor(
+            target,
+            &new_pin.trust,
+            &host.revoked_principals,
+            timestamp,
+        )
+        .map_err(refused)?;
+        Ok(TargetRunAdmission {
+            run_id,
+            header,
+            challenge: Some((nonce, proof)),
+            authority: Some(approval::Admission {
+                trust: &new_pin.trust,
+                revoked: &host.revoked_principals,
+                now_ms: timestamp,
+            }),
+        })
+    };
+    let owner = random_id("cli-restart")?;
+    let record = if let Some(record) = recorded {
+        match recover_migration(&mut store, &record.migration_id, &owner, now()?)
+            .map_err(refused)?
+        {
+            RecoveryAction::ResumeCutoverPending(record)
+            | RecoveryAction::ResumeReconciling(record)
+            | RecoveryAction::AlreadyCommitted(record) => record,
+            RecoveryAction::AlreadyAborted(record) => {
+                return Err(refused(
+                    record
+                        .abort_reason
+                        .unwrap_or_else(|| "migration aborted".into()),
+                ));
+            }
+        }
+    } else {
+        let mut target = target_context(random_id("run")?)?;
+        BoundExecution::bind_for_cutover(&state, &mut target, &new_pin, &host, &old_context)?;
+        let request = CutoverRequest {
+            migration_id: random_id("mig")?,
+            source_run_id: source_run_id.into(),
+            target_run_id: target.run_id.clone(),
+            old_pin_digest: old_context.pin_digest.clone(),
+            new_pin_digest: new_pin_digest.clone(),
+            from_step: explicit_step.unwrap_or_default().into(),
+            fence_owner_id: owner,
+        };
+        let timestamp = now()?;
+        let admission = prepare_target(target, timestamp)?;
+        let input = VerificationInput {
+            from_step: &request.from_step,
+            ..verification_input.clone()
+        };
+        if explicit_step.is_some() {
+            begin_cutover(&mut store, &request, &input, &admission, timestamp)
+        } else {
+            begin_inferred_cutover(&mut store, &request, &input, &admission, timestamp)
+        }
+        .map_err(refused)?
+    };
+    #[cfg(test)]
+    if record.state == CutoverState::CutoverPending {
+        stop_after(&state, "stop-after-cutover-pending");
+    }
+    if record.state == CutoverState::Committed {
+        let verification =
+            verify_committed_migration(&store, &fenced(&verification_input, &record))
+                .map_err(refused)?;
+        return emit_commit(
+            args,
+            CutoverCommitResult {
+                copied_checkpoints: verification.prefix_checkpoints_to_copy.len(),
+                record,
+                verification,
+            },
+        );
+    }
+    let record = if record.state == CutoverState::CutoverPending {
+        enter_reconciling(
+            &mut store,
+            &record.migration_id,
+            &record.fence_owner_id,
+            record.fence_epoch,
+            now()?,
+        )
+        .map_err(refused)?
+    } else {
+        record
+    };
+    #[cfg(test)]
+    stop_after(&state, "stop-after-cutover-reconciling");
+    let checked_input = fenced(&verification_input, &record);
+    let needs_recovery = match verify_migration(&store, &checked_input) {
+        Ok(_) => false,
+        Err(
+            MigrationError::UnreconciledEffects(_) | MigrationError::MissingEffectCheckpoint(_),
+        ) => true,
+        Err(
+            error @ (MigrationError::Store(_)
+            | MigrationError::FenceMismatch { .. }
+            | MigrationError::InvalidEffectReplay(_)),
+        ) => {
+            return Err(refused(error));
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            match abort(&mut store, &record, &reason, now()?) {
+                Ok(_) => return Err(refused(reason)),
+                Err(MigrationError::Store(StoreError::UnresolvedMigrationEffect)) => true,
+                Err(error) => return Err(refused(error)),
+            }
+        }
+    };
+    abort_if_unlaunched(&mut store, &record)?;
+    if needs_recovery
+        && let Some((execution, source)) = source_execution
+            .as_ref()
+            .zip(checked_input.source_execution.as_ref())
+    {
+        let runtime = execution.runtime(&state, &host, &old_pin, &old_context, None)?;
+        crate::interrupt::forwarding(&runtime.cancellation, || {
+            reconcile_cutover_effects(
+                old_pin.program.ir(),
+                &mut store,
+                &record,
+                source,
+                old_pin_bytes.as_bytes(),
+                &runtime,
+            )
+        })
+        .map_err(refused)?;
+    }
+    abort_if_unlaunched(&mut store, &record)?;
+    match verify_migration(&store, &checked_input) {
+        Ok(_) => {}
+        Err(MigrationError::UnreconciledEffects(effects)) => {
+            return Err(refused(format!(
+                "migration {} remains reconciling: {}",
+                record.migration_id,
+                effects
+                    .iter()
+                    .map(|effect| format!("{} ({})", effect.frame_key, effect.state))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )));
+        }
+        Err(
+            error @ (MigrationError::Store(_)
+            | MigrationError::FenceMismatch { .. }
+            | MigrationError::InvalidEffectReplay(_)),
+        ) => {
+            return Err(refused(error));
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            return match abort(&mut store, &record, &reason, now()?) {
+                Ok(_) => Err(refused(reason)),
+                Err(error) => Err(refused(format!("{reason}. {error}"))),
+            };
+        }
+    }
+
+    let target = target_context(record.target_run_id.clone())?;
+    BoundExecution::open(&state, &target)?;
+    let timestamp_ms = now()?;
+    let result = commit_cutover(
+        &mut store,
+        &record.migration_id,
+        &record.fence_owner_id,
+        record.fence_epoch,
+        &checked_input,
+        prepare_target(target, timestamp_ms)?,
+        timestamp_ms,
+    )
+    .map_err(refused)?;
+    emit_commit(args, result)
+}
+
+fn abort_if_unlaunched(store: &mut Store, record: &MigrationRecord) -> Result<()> {
+    if let Some(aborted) = abort_unlaunched_cutover(store, record, now()?).map_err(refused)? {
+        return Err(refused(format!(
+            "migration {}: {}",
+            aborted.migration_id,
+            aborted.abort_reason.as_deref().unwrap_or("cutover aborted"),
+        )));
+    }
+    Ok(())
+}
+
+fn fenced<'a>(input: &VerificationInput<'a>, record: &'a MigrationRecord) -> VerificationInput<'a> {
+    VerificationInput {
+        from_step: &record.from_step,
+        active_fence: Some(ExpectedFence {
+            migration_id: &record.migration_id,
+            fence_owner_id: &record.fence_owner_id,
+            fence_epoch: record.fence_epoch,
+        }),
+        ..input.clone()
+    }
+}
+
+fn abort(
+    store: &mut Store,
+    record: &MigrationRecord,
+    reason: &str,
+    now_ms: i64,
+) -> afl_engine::migration::Result<MigrationRecord> {
+    abort_cutover(
+        store,
+        &record.migration_id,
+        &record.fence_owner_id,
+        record.fence_epoch,
+        reason,
+        now_ms,
+    )
+}
+
+fn emit_commit(args: &Restart, result: CutoverCommitResult) -> Result<()> {
+    let from_step = &result.record.from_step;
+    let document = json!({
+        "schema": "afl/migration@1",
+        "dry_run": false,
+        "migration_id": result.record.migration_id,
+        "state": result.record.state,
+        "source_run_id": result.record.source_run_id,
+        "target_run_id": result.record.target_run_id,
+        "old_pin_digest": result.record.old_pin_digest,
+        "new_pin_digest": result.record.new_pin_digest,
+        "from_step": result.record.from_step,
+        "fence_epoch": result.record.fence_epoch,
+        "copied_checkpoints": result.copied_checkpoints,
+        "inherited_paid_keys": result.verification.inherited_paid_key_count,
+        "verification": result.verification,
+    });
+
+    emit(
+        args.json,
+        &document,
+        &format!(
+            "Committed live migration {} ({} -> {}, from `{from_step}`, {} checkpoints copied, {} paid keys inherited)",
+            result.record.migration_id,
+            result.record.source_run_id,
+            result.record.target_run_id,
+            result.copied_checkpoints,
+            result.verification.inherited_paid_key_count,
+        ),
+    )
+}
+
+#[cfg(test)]
+fn stop_after(state: &State, marker: &str) {
+    if std::fs::remove_file(state.0.join(marker)).is_ok() {
+        std::process::exit(99);
+    }
+}

@@ -1,16 +1,18 @@
 use std::{
     collections::BTreeSet,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
 use super::{
-    Control, Error, Journal, Reducer, Result, State, Step, array,
+    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, Reducer, Result, SourceExecution,
+    State, Step, array,
     execution::{
-        AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, Observation,
-        PublicationCall, WatchObservation, builtin_bench, builtin_review, capture_memory_snapshots,
-        memory_snapshot_digest, recorded_response,
+        AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, ExecutionPolicy,
+        Host, Observation, PublicationCall, WatchObservation, builtin_bench, builtin_review,
+        capture_memory_snapshots, memory_snapshot_digest, recorded_response,
     },
     monitor::{MonitorWait, poll_is_due, retry_poll_at},
     string,
@@ -20,14 +22,520 @@ use crate::{
         self, Bindable, Consumer, Consumption, DecisionSpec, Quorum,
         encoding::{canonical, hash},
     },
+    migration::verify::resolve_frame,
     publication::{self, PublicationTiming},
     storage::{
         AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey,
-        MemoryScopeKey, MonitorEpochState, Reservation,
+        MemoryScopeKey, MigrationRecord, MonitorEpochState, Reservation, Store,
     },
 };
 
-impl Reducer {
+/// Reconcile source calls under their original admission and reservation. This
+/// path never claims a launch or invokes a dispatch method.
+pub fn reconcile_cutover_effects(
+    ir: &afl_ir::Ir,
+    store: &mut Store,
+    migration: &MigrationRecord,
+    source: &SourceExecution<'_>,
+    pin_bytes: &[u8],
+    host: &dyn Host,
+) -> crate::migration::Result<()> {
+    use crate::migration::MigrationError;
+
+    let run = source.binding.run;
+    crate::migration::pin::check_pin(&migration.old_pin_digest, pin_bytes, ir)?;
+    let policy = source.binding.execution;
+    let checked = approval::read_run(store, &run.run_id, host.trust())
+        .map_err(|error| MigrationError::PinIncompatible(error.to_string()))?;
+    if &checked != run
+        || source.owners != host.trust().owners()
+        || run.workflow != ir.workflow_id
+        || migration.source_run_id != run.run_id
+        || migration.old_pin_digest != run.pin_digest
+    {
+        return Err(MigrationError::PinIncompatible(
+            "source execution binding".into(),
+        ));
+    }
+    let execution = Execution::new(ir, checked, policy, host)
+        .map_err(|error| MigrationError::PinIncompatible(error.to_string()))?;
+    let effects = store.list_run_effects(&run.run_id)?;
+    for effect in &effects {
+        store.check_reconciling_owner(migration)?;
+        let request = &effect.request;
+        if publication::owns_effect(&run.pin_digest, request) {
+            if matches!(effect.state, EffectState::Completed(_)) {
+                continue;
+            }
+            let invalid = |detail: &dyn std::fmt::Display| {
+                MigrationError::InvalidEffectReplay(format!("{}: {detail}", request.frame.as_str()))
+            };
+            let (opcode, _) = resolve_frame(ir, &request.frame)
+                .ok_or_else(|| invalid(&"missing source publication call"))?;
+            source
+                .check_consumer(store, ir, &effects, request)
+                .map_err(|error| invalid(&error))?;
+            let observed = observe_cutover_publication(store, &execution, opcode, request)
+                .map_err(|error| invalid(&error))?;
+            if let Some(state) = observed {
+                store.reconcile_migration_effect(
+                    &migration.migration_id,
+                    &migration.fence_owner_id,
+                    migration.fence_epoch,
+                    request,
+                    &state,
+                    None,
+                )?;
+            }
+            continue;
+        }
+        let resolved = resolve_frame(ir, &request.frame);
+        if let Some((op, trigger)) = resolved
+            && (trigger.is_some() || op.operands["operation"] == super::replay::VERIFY_GOAL)
+        {
+            let validation = || {
+                source.check_consumer(store, ir, &effects, request)?;
+                if let EffectState::Completed(bytes) = &effect.state
+                    && let Some(checkpoint) = store.checkpoint(&run.run_id, &request.frame)?
+                {
+                    let expected = call_checkpoint(
+                        op,
+                        completed_call_value(op, run, policy, request, bytes)?,
+                    )?;
+                    check_call_checkpoint(&checkpoint, &expected)?;
+                }
+                Ok::<(), Error>(())
+            };
+            validation().map_err(|error| {
+                MigrationError::InvalidEffectReplay(format!("{}: {error}", request.frame.as_str()))
+            })?;
+        }
+        if matches!(effect.state, EffectState::Completed(_))
+            && resolved.is_some()
+            && store.checkpoint(&run.run_id, &request.frame)?.is_some()
+        {
+            continue;
+        }
+        let Some((op, _)) = resolved.filter(|(op, _)| {
+            op.op == "call" && op.operands["operation"] == request.consumer.op_id
+        }) else {
+            return Err(MigrationError::PinIncompatible(format!(
+                "effect frame {} does not match its source call",
+                request.frame.as_str()
+            )));
+        };
+        let observed = observe_cutover_effect(store, &execution, op, request, &effect.state)
+            .map_err(|error| {
+                MigrationError::PinIncompatible(format!(
+                    "reconciliation at {}: {error}",
+                    request.frame.as_str()
+                ))
+            })?;
+        let Some((state, checkpoint)) = observed else {
+            continue;
+        };
+        store.reconcile_migration_effect(
+            &migration.migration_id,
+            &migration.fence_owner_id,
+            migration.fence_epoch,
+            request,
+            &state,
+            checkpoint.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn observe_cutover_publication(
+    store: &mut Store,
+    exec: &Execution<'_>,
+    opcode: &afl_ir::Opcode,
+    effect: &EffectRequest,
+) -> Result<Option<EffectState>> {
+    let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+    let arguments = recorded_arguments(&bound["business_args"])?;
+    let mut call = make_call(
+        exec.pin,
+        exec.host.cancellation(),
+        Step::from(opcode),
+        &State::default(),
+        &effect.frame,
+        &arguments,
+    )?;
+    let observed = exec.with_admission(store, |store, _, remaining| {
+        exec.authorize(&call)?;
+        call.timeout = reconciliation_timeout(&opcode.operands, call.timeout).min(remaining);
+        let lookup =
+            publication::lookup_dispatch(store, &exec.run, effect).map_err(publication_error)?;
+        let adapter = exec
+            .host
+            .publication(&call)
+            .ok_or_else(|| Error::AdapterUnavailable(call.operation.into()))?;
+        adapter.lookup(&call, &lookup)
+    })?;
+    let Some(receipt) = observed else {
+        return Ok(None);
+    };
+    let bytes = canonical(&receipt)?;
+    let value = publication::completed_replay(
+        store,
+        &exec.run.pin_digest,
+        &exec.run.workflow,
+        effect,
+        &bytes,
+    )
+    .map_err(publication_error)?;
+    call_checkpoint(opcode, value)?;
+    Ok(Some(EffectState::Completed(bytes)))
+}
+
+fn observe_cutover_effect(
+    store: &mut Store,
+    exec: &Execution<'_>,
+    opcode: &afl_ir::Opcode,
+    effect: &EffectRequest,
+    state: &EffectState,
+) -> Result<Option<(EffectState, Option<Vec<u8>>)>> {
+    let operation = effect.consumer.op_id.as_str();
+    if let EffectState::Completed(bytes) = state {
+        let value = completed_call_value(opcode, &exec.run, exec.pin, effect, bytes)?;
+        return Ok(Some((state.clone(), Some(call_checkpoint(opcode, value)?))));
+    }
+    // Only claimed launches can have an external outcome. The provider
+    // context is recorded as a digest, which is insufficient for adapter lookup.
+    if !opcode.operands["harness"].is_null()
+        || builtin_review(operation).is_some()
+        || !store.launch_recorded(&effect.key)?
+    {
+        return Ok(None);
+    }
+    let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+    let arguments = recorded_arguments(&bound["business_args"])?;
+    let step = Step {
+        path: &opcode.path,
+        opcode: &opcode.op,
+        operands: &opcode.operands,
+    };
+    let mut call = make_call(
+        exec.pin,
+        exec.host.cancellation(),
+        step,
+        &State::default(),
+        &effect.frame,
+        &arguments,
+    )?;
+    if exec.host.publication(&call).is_some() {
+        return Err(Error::Invalid("publication owns reconciliation"));
+    }
+    let key = operation_key(exec, &effect.frame, operation, call.pin)?;
+    let subject = approval::GIT_OPS
+        .contains(&operation)
+        .then(|| recorded_git_subject(effect))
+        .transpose()?;
+    if key != effect.key
+        || key.effect_id != effect.idempotency_key
+        || crate::storage::ConsumerBinding::from(
+            &consumer(&call, &step.operands["args"], || {
+                subject.map_or_else(|| exec.host.git_subject(&call), Ok)
+            })?
+            .binding(&exec.run)?,
+        ) != effect.consumer
+    {
+        return Err(Error::Invalid("reserved effect binding"));
+    }
+    let (adapter, declaration) = exec.host.adapter(&call)?;
+    if declaration != call.pin {
+        return Err(Error::Invalid(
+            "live adapter differs from pinned declaration",
+        ));
+    }
+    let observation = exec.with_admission(store, |_, _, remaining| {
+        exec.authorize(&call)?;
+        call.timeout = reconciliation_timeout(step.operands, call.timeout).min(remaining);
+        adapter.reconcile(&call, effect)
+    })?;
+    match observation {
+        Observation::Completed(value) => Ok(Some((
+            EffectState::Completed(canonical(&value)?),
+            Some(effect_checkpoint(step, value)?),
+        ))),
+        Observation::Unknown if *state == EffectState::Reserved => {
+            Ok(Some((EffectState::Ambiguous, None)))
+        }
+        Observation::Unknown | Observation::ReadFailed => Ok(None),
+    }
+}
+
+fn reconciliation_timeout(operands: &Value, timeout: Duration) -> Duration {
+    operands["timing"]["reconcile_timeout_ms"]
+        .as_u64()
+        .filter(|ms| *ms > 0)
+        .map_or(timeout, |ms| timeout.min(Duration::from_millis(ms)))
+}
+
+impl Reducer<'_> {
+    pub(super) fn call_state(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Option<Control>> {
+        if let Some(approval) = inline_approval(ops, step) {
+            let value = match self.frame(ops, approval, state, journal)? {
+                Control::Bind(value) => value,
+                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(Some(exit)),
+                _ => return Err(Error::Invalid("inline approval transition")),
+            };
+            if value["choice"] != "approve" {
+                return Ok(Some(Control::Cancelled(approval::DECLINED.into())));
+            }
+            state.values.insert(approval.path.into(), value);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn check_replayed_consumer(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        source: &SourceExecution<'_>,
+        effect: &EffectRequest,
+    ) -> Result<()> {
+        let run = source.binding.run;
+        let frame = state.frame(step.path)?;
+        let operation = string(&step.operands["operation"])?;
+        let mut arguments = self.values(&step.operands["args"], state)?;
+        if (operation == super::bench::RUN_PATCH || operation == super::bench::EVALUATE_DELTA)
+            && let Some(root) =
+                super::bench_root_from_args(&step.operands["args"], &state.bench_roots)
+            && let Some(obj) = arguments.as_object_mut()
+        {
+            obj.insert("_root_suite_frame".into(), Value::String(root));
+        }
+        if publication::owns_effect(&run.pin_digest, effect) {
+            return check_publication_arguments(step, &frame, &arguments, effect);
+        }
+        let cancellation = AtomicBool::new(false);
+        let mut call = make_call(
+            source.binding.execution,
+            &cancellation,
+            step,
+            state,
+            &frame,
+            &arguments,
+        )?;
+        if !call.memory_bindings.is_empty() {
+            call.memory_snapshots = recorded_memory_snapshots(effect, &call.memory_bindings)?;
+        }
+        let expected = consumer(&call, &step.operands["args"], || {
+            recorded_git_subject(effect)
+        })?;
+        let binding = crate::storage::ConsumerBinding::from(&expected.binding(run)?);
+        let id = operation_effect_id(&run.pin_digest, &run.run_id, &frame, call.operation)?;
+        if binding != effect.consumer
+            || effect.frame != frame
+            || effect.run_id != run.run_id
+            || effect.key.authority_instance_id != call.pin.authority_instance_id
+            || effect.key.effect_id != id
+            || effect.idempotency_key != id
+        {
+            return Err(Error::Invalid("completed effect consumer binding"));
+        }
+        Ok(())
+    }
+}
+
+fn check_publication_arguments(
+    step: Step<'_>,
+    frame: &FrameKey,
+    arguments: &Value,
+    effect: &EffectRequest,
+) -> Result<()> {
+    let invalid = Error::Invalid("publication arguments differ from pinned source call");
+    let stored: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+    let fields = step.operands["args"]
+        .as_object()
+        .ok_or(Error::Invalid("compiled publication argument types"))?;
+    if frame != &effect.frame || step.operands["operation"] != effect.consumer.op_id {
+        return Err(invalid);
+    }
+    let original = stored["business_args"]
+        .as_object()
+        .ok_or(Error::Invalid("recorded publication arguments"))?;
+    for (name, field) in fields {
+        let value = &arguments[name];
+        if name == "review_summary"
+            && effect.consumer.op_id == publication::MERGE
+            && value.is_null()
+        {
+            continue;
+        }
+        let ty = field.get("ty").unwrap_or(&field["type"]);
+        let argument = if matches!(name.as_str(), "base_sha" | "head_sha") {
+            Bindable::Text(publication::publication_oid(string(value)?).into())
+        } else {
+            bindable(ty, value)?
+        };
+        let expected: Value = serde_json::from_slice(&argument.signing_bytes()?)?;
+        if original.get(name) != Some(&expected) {
+            return Err(invalid);
+        }
+    }
+    if original.keys().any(|name| {
+        !(fields.contains_key(name)
+            || matches!(name.as_str(), "protected_paths" | "sponsors")
+            || name == "pr_body_digest" && effect.consumer.op_id == publication::MERGE)
+    }) {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+pub(crate) fn completed_call_value(
+    opcode: &afl_ir::Opcode,
+    run: &approval::RunContext,
+    policy: &super::execution::ExecutionPolicy,
+    effect: &EffectRequest,
+    bytes: &[u8],
+) -> Result<Value> {
+    let operation = effect.consumer.op_id.as_str();
+    let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+    let pin = if opcode.operands["harness"] == "afl-harness@1" {
+        let provider = string(&bound["business_args"]["provider"]["$ident"])?;
+        if opcode.operands["args"]["provider"]["expression"]["ref"]
+            .as_str()
+            .and_then(|reference| reference.strip_prefix("env."))
+            != Some(provider)
+        {
+            return Err(Error::Invalid("completed provider binding"));
+        }
+        policy.providers.get(provider)
+    } else {
+        policy.operations.get(operation)
+    }
+    .ok_or_else(|| Error::AdapterUnavailable(operation.into()))?;
+    if effect.key.authority_instance_id != pin.authority_instance_id
+        || bound["repository"] != run.repository
+        || bound["workflow"] != run.workflow
+        || !bound["business_args"].is_object()
+        || canonical(&bound)? != effect.consumer.args_jcs
+    {
+        return Err(Error::Invalid("completed effect binding"));
+    }
+    check_completed_call_identity(opcode, &run.pin_digest, &run.run_id, effect)?;
+    decode_completed_call_result(bytes)
+}
+
+fn check_completed_call_identity(
+    opcode: &afl_ir::Opcode,
+    pin_digest: &str,
+    run_id: &str,
+    effect: &EffectRequest,
+) -> Result<()> {
+    let operation = &effect.consumer.op_id;
+    let id = operation_effect_id(pin_digest, run_id, &effect.frame, operation)?;
+    if opcode.op != "call"
+        || opcode.operands["operation"] != *operation
+        || effect.run_id != run_id
+        || effect.key.effect_id != id
+        || effect.idempotency_key != id
+        || serde_json::from_slice::<Value>(&effect.consumer.args_jcs)?["consumer_frame"]
+            != effect.frame.as_str()
+    {
+        return Err(Error::Invalid("completed effect binding"));
+    }
+    Ok(())
+}
+
+fn decode_completed_call_result(bytes: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(bytes)?;
+    if canonical(&value)? != bytes {
+        return Err(Error::Invalid("completed effect result encoding"));
+    }
+    Ok(value)
+}
+
+pub(crate) fn check_call_checkpoint(bytes: &[u8], expected: &[u8]) -> Result<()> {
+    let checkpoint = Checkpoint::decode(bytes)?;
+    let expected = Checkpoint::decode(expected)?;
+    // Compare parsed values without normalizing a float into an AFL Int.
+    if serde_json::to_value(checkpoint)? != serde_json::to_value(expected)? {
+        return Err(Error::Invalid("checkpoint differs from completed effect"));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_call_checkpoint(bytes: &[u8]) -> Result<Value> {
+    let checkpoint = Checkpoint::decode(bytes)?;
+    if checkpoint.deferred_writes.is_none()
+        && checkpoint.drain_hooks.is_empty()
+        && checkpoint.obligations.is_empty()
+        && let Control::Bind(value) = checkpoint.control
+    {
+        return Ok(value);
+    }
+    Err(Error::Invalid("call checkpoint"))
+}
+
+fn effect_checkpoint(step: Step<'_>, value: Value) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Checkpoint {
+        schema: CHECKPOINT_SCHEMA.into(),
+        control: result(step, value)?,
+        deferred_writes: None,
+        drain_hooks: Vec::new(),
+        obligations: Vec::new(),
+    })?)
+}
+
+pub(crate) fn call_checkpoint(op: &afl_ir::Opcode, value: Value) -> Result<Vec<u8>> {
+    effect_checkpoint(
+        Step {
+            path: &op.path,
+            opcode: &op.op,
+            operands: &op.operands,
+        },
+        value,
+    )
+}
+
+fn recorded_arguments(value: &Value) -> Result<Value> {
+    match value {
+        Value::Object(fields) => {
+            if fields.len() == 1
+                && let Some((tag, value)) = fields.iter().next()
+                && tag.starts_with('$')
+            {
+                return match tag.as_str() {
+                    "$i64" | "$dur_ms" | "$ts_ms" => {
+                        Ok(json!(string(value)?.parse::<i64>().map_err(|_| {
+                            Error::Invalid("recorded integer argument")
+                        })?))
+                    }
+                    "$ident" | "$principal" | "$digest" | "$uri" | "$artifact_ref" => {
+                        Ok(json!(string(value)?))
+                    }
+                    _ => Err(Error::Invalid("recorded argument type")),
+                };
+            }
+            Ok(Value::Object(
+                fields
+                    .iter()
+                    .map(|(key, value)| Ok((key.clone(), recorded_arguments(value)?)))
+                    .collect::<Result<_>>()?,
+            ))
+        }
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .iter()
+                .map(recorded_arguments)
+                .collect::<Result<_>>()?,
+        )),
+        value => Ok(value.clone()),
+    }
+}
+
+impl Reducer<'_> {
     pub(super) fn context(&self, args: &Value, state: &State) -> Result<Value> {
         let include = array(&args["include"])?
             .iter()
@@ -175,7 +683,14 @@ impl Reducer {
         } else {
             let arguments = self.values(&binding["args"], state)?;
             let consumer_frame = spec.consumer.frame.clone();
-            let mut call = make_call(exec, *target, state, &consumer_frame, &arguments)?;
+            let mut call = make_call(
+                exec.pin,
+                exec.host.cancellation(),
+                *target,
+                state,
+                &consumer_frame,
+                &arguments,
+            )?;
             let publication = exec.host.publication(&call);
             if publication.is_none() {
                 let (_, remaining) = exec.time(store)?;
@@ -206,7 +721,8 @@ impl Reducer {
                     Some((sink, deadline, publication_gate(ops, state, &call)?))
                 }
                 _ => {
-                    spec.consumer = consumer(&call, &binding["args"], exec, None)?;
+                    spec.consumer =
+                        consumer(&call, &binding["args"], || exec.host.git_subject(&call))?;
                     None
                 }
             };
@@ -277,20 +793,8 @@ impl Reducer {
             return Err(Error::AdapterUnavailable(operation.into()));
         }
         let mut nested = state.clone();
-        let approval_path = format!("{}/approval", step.path);
-        if let Some(inline) = ops
-            .iter()
-            .find(|op| op.path == approval_path && op.opcode == "decide")
-        {
-            let value = match self.frame(ops, *inline, &mut nested, journal)? {
-                Control::Bind(value) => value,
-                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
-                _ => return Err(Error::Invalid("inline approval transition")),
-            };
-            if value["choice"] != "approve" {
-                return Ok(Control::Cancelled(approval::DECLINED.into()));
-            }
-            nested.values.insert(approval_path, value);
+        if let Some(exit) = self.call_state(ops, step, &mut nested, journal)? {
+            return Ok(exit);
         }
 
         let Some(Journal {
@@ -311,7 +815,14 @@ impl Reducer {
         {
             obj.insert("_root_suite_frame".into(), Value::String(root));
         }
-        let mut call = make_call(exec, step, &nested, &frame, &arguments)?;
+        let mut call = make_call(
+            exec.pin,
+            exec.host.cancellation(),
+            step,
+            &nested,
+            &frame,
+            &arguments,
+        )?;
         if !barriers.is_empty()
             && call
                 .memory_bindings
@@ -443,7 +954,9 @@ impl Reducer {
                 )?
             };
         }
-        let consumer = consumer(&call, &step.operands["args"], exec, subject)?;
+        let consumer = consumer(&call, &step.operands["args"], || {
+            subject.map_or_else(|| exec.host.git_subject(&call), Ok)
+        })?;
         let effect = EffectRequest {
             key,
             run_id: exec.run.run_id.clone(),
@@ -711,21 +1224,36 @@ pub(super) fn operation_key(
     operation: &str,
     pin: &super::execution::OperationPin,
 ) -> Result<EffectKey> {
-    let effect_id = hash(&canonical(&json!([
-        "afl/effect@1",
-        exec.run.pin_digest,
-        exec.run.run_id,
-        frame.as_str(),
-        operation
-    ]))?);
     Ok(EffectKey {
         authority_instance_id: pin.authority_instance_id.clone(),
-        effect_id,
+        effect_id: operation_effect_id(&exec.run.pin_digest, &exec.run.run_id, frame, operation)?,
     })
 }
 
+pub(crate) fn operation_effect_id(
+    pin_digest: &str,
+    run_id: &str,
+    frame: &FrameKey,
+    operation: &str,
+) -> Result<String> {
+    Ok(hash(&canonical(&json!([
+        "afl/effect@1",
+        pin_digest,
+        run_id,
+        frame.as_str(),
+        operation
+    ]))?))
+}
+
+pub(super) fn inline_approval<'a>(ops: &[Step<'a>], step: Step<'_>) -> Option<Step<'a>> {
+    ops.iter()
+        .copied()
+        .find(|op| op.opcode == "decide" && op.path.strip_suffix("/approval") == Some(step.path))
+}
+
 fn make_call<'a>(
-    exec: &Execution<'a>,
+    policy: &'a ExecutionPolicy,
+    cancellation: &'a AtomicBool,
     step: Step<'a>,
     state: &State,
     frame: &'a FrameKey,
@@ -735,7 +1263,7 @@ fn make_call<'a>(
     let (pin, kind, provider) = if step.operands["harness"] == "afl-harness@1" {
         let provider = string(&arguments["provider"])?;
         (
-            exec.pin.providers.get(provider),
+            policy.providers.get(provider),
             DispatchKind::Provider,
             Some(provider),
         )
@@ -745,7 +1273,7 @@ fn make_call<'a>(
         } else {
             DispatchKind::Local
         };
-        (exec.pin.operations.get(operation), kind, None)
+        (policy.operations.get(operation), kind, None)
     };
     let pin = pin.ok_or_else(|| Error::AdapterUnavailable(operation.into()))?;
     if (pin.kind != kind
@@ -772,7 +1300,7 @@ fn make_call<'a>(
         provider,
         pin,
         timeout: Duration::from_millis(timeout),
-        cancellation: exec.host.cancellation(),
+        cancellation,
         tools: step.operands["tools"].as_array().map_or(&[], Vec::as_slice),
         memory_bindings,
         memory_snapshots: Vec::new(),
@@ -879,8 +1407,7 @@ fn recorded_git_subject(effect: &EffectRequest) -> Result<approval::GitSubject> 
 fn consumer(
     call: &Call<'_>,
     fields: &Value,
-    exec: &Execution<'_>,
-    recorded: Option<approval::GitSubject>,
+    git_subject: impl FnOnce() -> Result<approval::GitSubject>,
 ) -> Result<Consumer> {
     let fields = fields
         .as_object()
@@ -914,10 +1441,7 @@ fn consumer(
         args.insert("_root_suite_frame".into(), Bindable::Text(root.to_owned()));
     }
     let git = if approval::GIT_OPS.contains(&call.operation) {
-        let subject = match recorded {
-            Some(subject) => subject,
-            None => exec.host.git_subject(call)?,
-        };
+        let subject = git_subject()?;
         if call.arguments["base_sha"].as_str() != Some(&subject.base)
             || call.arguments["head_sha"].as_str() != Some(&subject.head)
             || call.arguments["diff_digest"].as_str() != Some(&subject.cumulative_diff_digest)
@@ -941,6 +1465,14 @@ fn consumer(
         git,
         memory_snapshots: call.memory_snapshots.clone(),
     })
+}
+
+pub(super) fn replay_result(step: Step<'_>, bytes: &[u8]) -> Result<Control> {
+    let value: Value = serde_json::from_slice(bytes)?;
+    if canonical(&value)? != bytes {
+        return Err(Error::Invalid("completed effect result encoding"));
+    }
+    result(step, value)
 }
 
 pub(super) fn result(step: Step<'_>, value: Value) -> Result<Control> {
@@ -1126,7 +1658,7 @@ pub(super) fn dispatch_watch_call(
         ));
     }
     exec.authorize(&call)?;
-    let consumer = consumer(&call, &watch["arguments"], exec, None)?;
+    let consumer = consumer(&call, &watch["arguments"], || exec.host.git_subject(&call))?;
     let binding = consumer.binding(&exec.run)?;
     let budget = AttemptBudget {
         attempt: call.pin.ceiling,
@@ -1287,6 +1819,163 @@ pub(super) fn dispatch_watch_call(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::reducer::execution::ExecutionPolicy;
+
+    #[test]
+    fn completed_hook_checkpoint_requires_the_pinned_binding_and_result() {
+        let operation = "@std/notify@1.send@1";
+        let opcode: afl_ir::Opcode = serde_json::from_value(json!({
+            "path": "notify/alert", "op": "call", "operands": {
+                "operation": operation, "result_type": {"kind": "scalar", "value": "Bool"},
+                "timing": {"timeout_ms": 1},
+                "args": {
+                    "recipient": {"expression": {"literal": ["principal:owner"]},
+                        "ty": {"kind": "list", "value": {"kind": "scalar", "value": "Principal"}}},
+                    "message": {"expression": {"ref": "notify/message"},
+                        "ty": {"kind": "scalar", "value": "Text"}}
+                }
+            }
+        }))
+        .unwrap();
+        let mut binding = json!({
+            "business_args": {
+                "recipient": [{"$principal": "principal:owner"}], "message": "original message"
+            },
+            "consumer_frame": "fk1:approve/$hook/notify/alert",
+            "git": null, "repository": "local/example", "workflow": "issue"
+        });
+        let run = approval::RunContext {
+            pin_digest: hash(b"pin"),
+            trust_digest: hash(b"trust"),
+            trust_serial: 1,
+            workflow: "issue".into(),
+            run_id: "source".into(),
+            repository: "local/example".into(),
+            inputs_digest: hash(b"inputs"),
+            on_behalf_of: "principal:requester".into(),
+            started_by: "principal:requester".into(),
+        };
+        let policy: ExecutionPolicy = serde_json::from_value(json!({
+            "origin": {"boot_id": "boot", "boot_ms": 0, "utc_lower_ms": 0, "utc_upper_ms": 0},
+            "max_slew_ppm": 100500, "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+            "operations": {operation: {
+                "adapter_digest": hash(b"adapter"), "authority_instance_id": "notify-adapter",
+                "kind": "local", "ceiling": {"cost_microusd": 0, "tokens": 0}
+            }},
+            "providers": {}
+        }))
+        .unwrap();
+        let frame = FrameKey::new(binding["consumer_frame"].as_str().unwrap()).unwrap();
+        let id = operation_effect_id(&run.pin_digest, &run.run_id, &frame, operation).unwrap();
+        let mut request = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "notify-adapter".into(),
+                effect_id: id.clone(),
+            },
+            run_id: run.run_id.clone(),
+            frame,
+            idempotency_key: id,
+            consumer: crate::storage::ConsumerBinding {
+                op_id: operation.into(),
+                args_jcs: canonical(&binding).unwrap(),
+            },
+        };
+        let empty = json!({});
+        let source = SourceExecution {
+            binding: crate::reducer::execution::AdmittedExecution {
+                run: &run,
+                inputs: &empty,
+                policy: &empty,
+                env: &empty,
+                execution: &policy,
+            },
+            owners: &Default::default(),
+            inputs_bytes: None,
+        };
+        let state = State {
+            decision_hook: Some(("notify".into(), FrameKey::new("fk1:approve").unwrap())),
+            values: [("notify/message".into(), json!("original message"))].into(),
+            ..State::default()
+        };
+        let check = |request: &EffectRequest| {
+            Reducer::default().check_replayed_consumer(
+                Step::from(&opcode),
+                &state,
+                &source,
+                request,
+            )
+        };
+        check(&request).unwrap();
+        let mut altered = request.clone();
+        for (name, value) in [
+            ("recipient", json!([{"$principal": "principal:other"}])),
+            ("message", json!("altered message")),
+        ] {
+            let mut wrong_binding = binding.clone();
+            wrong_binding["business_args"][name] = value;
+            altered.consumer.args_jcs = canonical(&wrong_binding).unwrap();
+            assert!(matches!(
+                check(&altered),
+                Err(Error::Invalid("completed effect consumer binding"))
+            ));
+        }
+        let mut missing_binding = binding.clone();
+        missing_binding["business_args"]
+            .as_object_mut()
+            .unwrap()
+            .remove("message");
+        altered.consumer.args_jcs = canonical(&missing_binding).unwrap();
+        assert!(matches!(
+            check(&altered),
+            Err(Error::Invalid("completed effect consumer binding"))
+        ));
+
+        let result = completed_call_value(&opcode, &run, &policy, &request, b"true").unwrap();
+        let checkpoint = call_checkpoint(&opcode, result).unwrap();
+        check_call_checkpoint(&checkpoint, &checkpoint).unwrap();
+        assert!(check_call_checkpoint(b"true", &checkpoint).is_err());
+        let left = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"z":0,"a":true}}}"#;
+        let right = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
+        check_call_checkpoint(left, right).unwrap();
+        let obsolete = br#"{"schema":"afl/structural-checkpoint@4","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
+        assert!(check_call_checkpoint(obsolete, right).is_err());
+        let float = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"a":true,"z":0.0}}}"#;
+        assert!(check_call_checkpoint(float, right).is_err());
+        let different = call_checkpoint(&opcode, json!(false)).unwrap();
+        assert!(check_call_checkpoint(&different, &checkpoint).is_err());
+
+        request.key.authority_instance_id = "different-adapter".into();
+        assert!(completed_call_value(&opcode, &run, &policy, &request, b"true").is_err());
+        request.key.authority_instance_id = "notify-adapter".into();
+        binding["repository"] = json!("local/other");
+        request.consumer.args_jcs = canonical(&binding).unwrap();
+        assert!(completed_call_value(&opcode, &run, &policy, &request, b"true").is_err());
+    }
+
+    #[test]
+    fn hook_frame_keeps_captured_review_dependencies_at_their_original_address() {
+        let state = State {
+            epochs: vec![("loop".into(), 1)],
+            decision_hook: Some((
+                "loop/notify".into(),
+                FrameKey::new("fk1:loop@1/approve").unwrap(),
+            )),
+            ..State::default()
+        };
+        assert_eq!(
+            state.frame("loop/notify/verify").unwrap().as_str(),
+            "fk1:loop@1/approve/$hook/loop@1/notify/verify"
+        );
+        assert_eq!(
+            state.frame("loop/review").unwrap().as_str(),
+            "fk1:loop@1/review"
+        );
+    }
+}
+
+#[cfg(test)]
+mod git_sha_tests {
     use super::*;
 
     #[test]
