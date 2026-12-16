@@ -1112,7 +1112,7 @@ impl Execution<'_> {
         ))
     }
 
-    fn clock_bounds(&self, store: &Store) -> Result<(i64, ClockEvidence, Duration)> {
+    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, ClockEvidence, Duration)> {
         // Persist the observation before any refusal, including a wall deadline.
         let (clock, (utc, now)) = store.update_run_clock(
             &self
@@ -1146,12 +1146,12 @@ impl Execution<'_> {
         Ok((utc, now, Duration::from_millis(remaining)))
     }
 
-    pub(super) fn time(&self, store: &Store) -> Result<(i64, Duration)> {
+    pub(super) fn time(&self, store: &mut Store) -> Result<(i64, Duration)> {
         let (utc, _, remaining) = self.clock_bounds(store)?;
         Ok((utc, remaining))
     }
 
-    pub(super) fn clock(&self, store: &Store) -> Result<(ClockEvidence, Duration)> {
+    pub(super) fn clock(&self, store: &mut Store) -> Result<(ClockEvidence, Duration)> {
         let (_, now, remaining) = self.clock_bounds(store)?;
         Ok((now, remaining))
     }

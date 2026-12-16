@@ -480,7 +480,7 @@ impl Store {
         let tx = self.writer()?;
         let result = apply_event_append(&tx, entry)?;
         tx.commit()?;
-        Ok(result)
+        self.projected_event_result(entry, result)
     }
 
     /// Returns up to `limit` most recent entries of an `EventLog<T>` Memory table in
@@ -682,8 +682,9 @@ impl Store {
             )?;
         }
         let mut results = Vec::with_capacity(event_appends.len());
-        for append in event_appends {
-            let entry = EventLogAppend {
+        let entries = event_appends
+            .into_iter()
+            .map(|append| EventLogAppend {
                 run_id: &append.run_id,
                 scope: &append.scope,
                 memory_name: &append.memory_name,
@@ -692,8 +693,10 @@ impl Store {
                 canonical_frame_key: &append.canonical_frame_key,
                 local_seq: append.local_seq,
                 payload: &append.payload,
-            };
-            results.push(apply_event_append(&tx, &entry)?);
+            })
+            .collect::<Vec<_>>();
+        for entry in &entries {
+            results.push(apply_event_append(&tx, entry)?);
         }
         let changed_checkpoint = if let Some((run_id, frame_key, bytes)) = checkpoint {
             let changed = tx.execute(
@@ -710,7 +713,24 @@ impl Store {
         if let Some((run_id, frame)) = changed_checkpoint {
             self.observe(run_id, super::RunCommit::Checkpoint(frame));
         }
-        Ok(results)
+        entries
+            .iter()
+            .zip(results)
+            .map(|(entry, result)| self.projected_event_result(entry, result))
+            .collect()
+    }
+
+    fn projected_event_result(
+        &self,
+        entry: &EventLogAppend<'_>,
+        mut result: EventLogAppendResult,
+    ) -> Result<EventLogAppendResult> {
+        if self.journal.is_some() {
+            let (_, seq) = event_append_receipt(self.connection(), entry)?
+                .ok_or(Error::Missing("projected AFL EventLog receipt"))?;
+            result.seq = u64::try_from(seq).map_err(|_| Error::Unrecognized)?;
+        }
+        Ok(result)
     }
 }
 
@@ -829,7 +849,28 @@ fn apply_kv_put(
     Ok(next)
 }
 
-fn apply_event_append(
+pub(super) fn event_append_receipt(
+    conn: &Connection,
+    entry: &EventLogAppend<'_>,
+) -> Result<Option<(String, i64)>> {
+    Ok(conn
+        .query_row(
+            "SELECT meta, version
+             FROM memory_store
+             WHERE kind = 'idem_log' AND scope_key = ?1 AND memory_name = ?2
+               AND run_key = ?3 AND seq = 0 AND entry_key = ?4",
+            params![
+                entry.scope.as_str(),
+                entry.memory_name,
+                entry.run_id,
+                entry.idempotency_key.as_bytes()
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?)
+}
+
+pub(super) fn apply_event_append(
     tx: &Transaction<'_>,
     entry: &EventLogAppend<'_>,
 ) -> Result<EventLogAppendResult> {
@@ -850,22 +891,7 @@ fn apply_event_append(
         entry.payload,
     );
 
-    if let Some((saved_digest, seq)) = tx
-        .query_row(
-            "SELECT meta, version
-             FROM memory_store
-             WHERE kind = 'idem_log' AND scope_key = ?1 AND memory_name = ?2
-               AND run_key = ?3 AND seq = 0 AND entry_key = ?4",
-            params![
-                entry.scope.as_str(),
-                entry.memory_name,
-                entry.run_id,
-                entry.idempotency_key.as_bytes()
-            ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        )
-        .optional()?
-    {
+    if let Some((saved_digest, seq)) = event_append_receipt(tx, entry)? {
         if saved_digest != digest {
             return Err(Error::Conflict("memory event_log idempotency key"));
         }

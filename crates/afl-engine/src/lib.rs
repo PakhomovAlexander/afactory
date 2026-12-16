@@ -3,6 +3,7 @@
 pub mod storage;
 
 pub mod approval;
+pub mod cluster;
 pub mod migration;
 pub mod publication;
 

@@ -1,3 +1,4 @@
+use super::journal_protocol::Request;
 use super::path::{Location, SIDECARS, regular};
 use super::wal::{self, MAX_DATABASE_BYTES};
 use super::{Error, Result, STORE_ID, Store};
@@ -243,9 +244,10 @@ const DECISION_USE_INDEX: &str =
 const EFFECT_RECEIPT_INDEX: &str =
     "CREATE UNIQUE INDEX effect_receipt ON decision_uses (authority_id, effect_id)";
 
-const SCHEMA: &[&str] = &[
+pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@37')
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@37'),
+        revision INTEGER NOT NULL CHECK (revision >= 0)
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
         run_id TEXT PRIMARY KEY CHECK (length(run_id) > 0),
@@ -283,6 +285,17 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (authority_id, effect_id)
     ) STRICT, WITHOUT ROWID",
     "CREATE UNIQUE INDEX effect_idempotency ON effects (authority_id, idem)",
+    "CREATE TABLE cluster_journal (
+        run_id TEXT PRIMARY KEY REFERENCES runs,
+        epoch INTEGER NOT NULL CHECK (epoch > 0),
+        settled TEXT,
+        applied INTEGER CHECK (applied IN (0, 1)),
+        pending TEXT,
+        base INTEGER,
+        changes TEXT,
+        CHECK ((settled IS NULL) = (applied IS NULL)),
+        CHECK ((pending IS NULL) = (base IS NULL) AND (pending IS NULL) = (changes IS NULL))
+    ) STRICT, WITHOUT ROWID",
     OPERATION_ATTEMPTS,
     DECISIONS,
     CURRENT_DECISION,
@@ -363,7 +376,7 @@ pub(super) fn create_admitted(location: &Location) -> Result<Store> {
     for statement in SCHEMA {
         tx.execute(statement, [])?;
     }
-    tx.execute("INSERT INTO store_identity VALUES (?1)", [STORE_ID])?;
+    tx.execute("INSERT INTO store_identity VALUES (?1, 0)", [STORE_ID])?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)?;
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
@@ -410,13 +423,66 @@ pub(super) fn open_admitted(location: &Location) -> Result<Store> {
         location: location.clone(),
         identity,
         lease,
+        journal: None,
+        staging: None,
         observer: None,
     })
+}
+
+/// File identity checks for the journal worker's own SQLite connection.
+/// The worker admits journal authority and opens the connection.
+pub struct JournalTarget<'a> {
+    location: Location,
+    identity: FileStat,
+    path: &'a Path,
+}
+
+impl<'a> JournalTarget<'a> {
+    pub fn admit(path: &'a Path, request: &Request<'_>) -> Result<Self> {
+        Self::check(Location::admit(path)?, path, request)
+    }
+
+    pub(super) fn check(location: Location, path: &'a Path, request: &Request<'_>) -> Result<Self> {
+        let identity = location
+            .stat("")?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if (identity.st_dev, identity.st_ino) != (request.device, request.inode) {
+            return Err(Error::Invalid("AFL journal Store identity"));
+        }
+        check_path(&location, path, &identity)?;
+        Ok(Self {
+            location,
+            identity,
+            path,
+        })
+    }
+
+    /// Verify and configure a connection the caller already opened.
+    pub fn prepare(&self, conn: &Connection) -> Result<()> {
+        conn.pragma_update(None, "trusted_schema", false)?;
+        configure_live_connection(conn, &self.location, self.path, &self.identity)?;
+        let format: String =
+            conn.query_row("SELECT format FROM store_identity", [], |row| row.get(0))?;
+        if format != STORE_ID {
+            return Err(Error::Unrecognized);
+        }
+        Ok(())
+    }
 }
 
 fn live_connection(location: &Location, path: &Path, identity: &FileStat) -> Result<Connection> {
     check_path(location, path, identity)?;
     let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    configure_live_connection(&conn, location, path, identity)?;
+    Ok(conn)
+}
+
+fn configure_live_connection(
+    conn: &Connection,
+    location: &Location,
+    path: &Path,
+    identity: &FileStat,
+) -> Result<()> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     check_path(location, path, identity)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -435,7 +501,7 @@ fn live_connection(location: &Location, path: &Path, identity: &FileStat) -> Res
         row.get::<_, String>(0)
     })?;
     check_path(location, path, identity)?;
-    Ok(conn)
+    Ok(())
 }
 
 fn check_path(location: &Location, path: &Path, identity: &FileStat) -> Result<()> {
@@ -1309,6 +1375,22 @@ mod compatibility {
             .unwrap();
         assert_eq!(ver, VERSION);
         assert_eq!(validate_layout(&conn).unwrap(), Layout::Current);
+    }
+
+    #[test]
+    fn cluster_journal_schema_validates_current_layout() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in SCHEMA {
+            conn.execute(sql, []).unwrap();
+        }
+        conn.execute("INSERT INTO store_identity VALUES (?1, 0)", [STORE_ID])
+            .unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", VERSION).unwrap();
+        assert_eq!(validate_layout(&conn).unwrap(), Layout::Current);
+        conn.pragma_update(None, "user_version", 28).unwrap();
+        assert!(matches!(validate_layout(&conn), Err(Error::Unrecognized)));
     }
 
     #[test]

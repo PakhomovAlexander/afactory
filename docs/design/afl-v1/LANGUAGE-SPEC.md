@@ -131,14 +131,65 @@ workflow quick_pr_check {
 ### 3.2 High-Throughput ETL, Content-Addressed Shards & Tiered Admission
 1. **O(1) `ManifestRef<T>`, Merkle Chunking & `for_batch` Range Semantics:**
    - Core defines `ManifestRef<T> := { digest: Digest, shard_count: Int, rows: Int, roaring_bitmap_digest: Digest }` (~256 B control metadata backed by a 256-ary Merkle chunk tree — O(N) CAS writes, zero O(N^2) rewrites, and **zero** domain source URIs inside Core) plus closed `QuarantinedShard := { shard_id: Identifier, error_code: Identifier, receipt_digest: Digest }`. Domain scan ops return typed wrappers (e.g. `@std/bytestore@1.scan_parquet` returns `{ manifest: ManifestRef<ParquetShard>, verified_source_uri: Uri }`).
-   - `for_batch <ident> in <PathExpr> with (batch_size: N, max_items: M, parallel: P, buffer_batches: K, max_batch_shm_bytes: S, max_uncompressed_shard_bytes: U, batch_timeout: D, max_quarantine: Q, checkpoint: cursor_bitmap, on_item_error: quarantine) { ... }` returns `{ output_manifest: ManifestRef<OutT>, dlq_manifest: ManifestRef<QuarantinedShard>, dlq_count: Int }`: Gate 6 enforces **`1 <= batch_size <= 256`** (`E0701`, bounding worst-case `sub_receipts[]` below `48 KiB <= 64 KiB`), and `min(parallel, ceil(max_items / batch_size)) <= K <= 1024` (fixed `<= 128 B` sliding window bitset in the `< 1 KiB` Etcd coordinator slot). `max_items` and `max_quarantine` count underlying shard units: if runtime `manifest.shard_count > max_items` (or `len(list) > max_items` in `for_each`/`SeqFor`), execution **fails closed before dispatching item `0`** (never silently truncating). Coalesced batches (`batch_size > 1`) produce a typed union shard view and fall back to **sequential binary bisection inside the owning worker's single `(owner_epoch, gen)` lease** before quarantining failing shards (preserving 1-bit coordinator state and single `/receipts/<for_batch_id>/<batch_idx>` key fencing).
+   - `for_batch <ident> in <PathExpr> with (batch_size: N, max_items: M, parallel: P, buffer_batches: K, max_batch_shm_bytes: S, max_uncompressed_shard_bytes: U, batch_timeout: D, max_quarantine: Q, checkpoint: cursor_bitmap, on_item_error: quarantine) { ... }` returns `{ output_manifest: ManifestRef<OutT>, dlq_manifest: ManifestRef<QuarantinedShard>, dlq_count: Int }`: Gate 6 enforces **`1 <= batch_size <= 256`** (`E0701`), and `min(parallel, ceil(max_items / batch_size)) <= K <= 1024` (fixed `<= 128 B` sliding window bitset in the `< 1 KiB` Etcd coordinator slot). `max_items` and `max_quarantine` count underlying shard units: if runtime `manifest.shard_count > max_items` (or `len(list) > max_items` in `for_each`/`SeqFor`), execution **fails closed before dispatching item `0`** (never silently truncating). Coalesced batches (`batch_size > 1`) produce a typed union shard view and fall back to **sequential binary bisection inside the owning worker's single `(owner_epoch, gen)` lease** before quarantining failing shards (preserving 1-bit coordinator state and single `/receipts/<for_batch_id>/<batch_idx>` key fencing).
    - **Windowed Batch Wave Time, Joint Admission & Monotonic Release (`B >= 1`):** Let `B = batch_size`, `M_b = ceil(max_items / B)`. For `per_tenant_profile` pools and host SHM, run admission atomically reserves `peak_run_pool_lanes(run, p)` AND `limits.max_shm_bytes` (+ frontier direct-commit credits) **before `max_active_wall` starts** (`queueing` or failing admission `E0703`), setting **`P_eff = min(parallel, min_{p in body_pools} floor(reserved_pool_concurrency(p) / peak_body_concurrency(body, p)), floor(reserved_shm_credits / max_batch_shm_bytes))`** (and summing `P_eff * peak_body_concurrency(body, p)` across concurrent outer `parallel` arms; defaulting pool factor to `parallel` if `body_pools` is empty — pure WASM). Each reservation on pool `p` or SHM monotonically releases once the committed DAG frontier passes the last reachable node referencing it (freeing `@ext/geo_enricher` before post-ETL `decide` waits). When `B == 1`, `batch_waves = ceil(M_b / P_eff) * batch_timeout`. When `B > 1`, let `K_eff = max(1, buffer_batches)`, `W_win = ceil(M_b / K_eff)` and `M_w = min(K_eff, M_b)`; unless a lower `max_splits: S` limit is declared and runtime-enforced (failing with `E0701`), coalesced healthy batches can legitimately overflow batch ceilings and succeed on singleton retries (consuming zero `max_quarantine`), so Gate 6 charges worst-case splits over all batches: `batch_waves = W_win * (ceil((M_w * (2 * B - 1)) / P_eff) + (2 * B - 2)) * batch_timeout` (with `S` replacing `M_w` inside `ceil((M_w + S * (2 * B - 2)) / P_eff)` when `max_splits: S` is declared) and verifies `inner_steps_critical_path <= batch_timeout` (`E0702`).
 2. **Per-`RecordBatch` WASM Streaming (`af:bytestore/stream@1`):**
    - `let` pure WASM stages compile against a stateless per-`RecordBatch -> RecordBatch` WIT kernel interface (`af:bytestore/stream@1`) with explicit static scratch ceiling `max_wasm_scratch_bytes` (default `16MiB`), enabling single-pass streaming without buffering 128 MiB intermediate shards. `af-connector` normatively enforces host-side Arrow IPC stream slicing so every incoming `RecordBatch` entering a WASM kernel satisfies **`max_record_batch_bytes <= floor(max_wasm_scratch_bytes / 4)`** (default `4 MiB`): any single row exceeding that ceiling raises canonical `PureTransformTrap` (`OversizedRecordRow`) and quarantines the **entire containing shard** into `ManifestRef<QuarantinedShard>` (bisecting when `B > 1`, preserving 1-bit `is_dlq` receipts and shard-unit `max_quarantine`).
 3. **Content-Addressed Shard Staging (`afl/batch-item@2`) & Atomic `<= 64`-Batch Merkle Compaction:**
    - Staged shard outputs and `QuarantinedShard` DLQ receipts hash deterministically: `receipt_digest = SHA256("afl/batch-item@2" || canonical_receipt_bytes)`.
-   - Workers write `(batch_idx, shard_range, receipt_digest, is_dlq)` (or a bounded `sub_receipts[]` array capped at `<= 64 KiB` encoded request bytes — statically guaranteed by `batch_size <= 256`) strictly via `(owner_epoch, gen)`-fenced writes: locally via the Stage 6 SQLite receipt index, and distributed in Stage 7 at out-of-slot Etcd keys `/af/v2/runs/<id>/receipts/<for_batch_id>/<batch_idx>`.
-   - **Window-Anchored CAS Merkle Frontier Compaction:** `for_batch` sliding-window admission is strictly anchored at `batch_idx < last_compacted_cursor + buffer_batches`. Whenever `contiguous_cursor > last_compacted_cursor`, **`last_compacted_cursor` advances strictly inside the SAME `(owner_epoch, gen)`-fenced Etcd `Txn`** that folds `[last_compacted_cursor .. min(contiguous_cursor, last_compacted_cursor + 64))` into the new CAS `merkle_frontier_digest` AND deletes those exact `<= 64` `/receipts/` Etcd keys (looping up to `ceil(buffer_batches / 64) <= 16` atomic `Txn`s after straggler catch-up so `--max-txn-ops = 128` is never exceeded AND live Etcd receipt keys NEVER exceed `buffer_batches` even across crashes mid-drain). Workers release SHM before frontier waits and keep contiguous-cursor direct-commit credits reserved.
+   - Workers write `(batch_idx, shard_range, receipt_digest, is_dlq)` (or a `sub_receipts[]` array smaller than 48 KiB of canonical JSON in Stage 7A) strictly via `(owner_epoch, gen)`-fenced writes: locally via the Stage 6 SQLite receipt index, and distributed in Stage 7 at out-of-slot Etcd keys `/af/v2/runs/<id>/receipts/<for_batch_id>/<batch_idx>`.
+     Stage 7A persists the out-of-slot record as `afl/batch-item@4` and addresses the
+     compact sub-receipt payload under `afl/sub-receipts-cas@3`. For a batch of `n`
+     sub-receipts, each shard ID and optional error code share an ASCII byte allowance
+     of `floor((49151 - 24) / n) - 60`. That leaves 131 bytes per entry at 256 shards.
+     At that size, a 128-byte shard ID leaves three bytes for the optional error code.
+     Before dispatch, the producer derives the bound for each batch from the ordered shard
+     inventory and the longest code in the vocabulary, including all quarantine outcomes.
+     The final partial batch uses its actual width. The coordinator atomically binds a
+     digest of the inventory, code vocabulary and receipt contract in the window's
+     `af/cluster-batch-claim@5` record. Initialization retry and successor-owner
+     resumption both require the same contract. The active fence and window progress gate
+     work access. A receipt with per-shard outcomes must match the admitted shard ID at
+     each index and use only declared codes. The admitted producer can fold a complete
+     set of healthy outcomes into an ordinary aggregate. The aggregate carries the
+     producing contract digest and the coordinator requires the producer-created value
+     at submission. Decoding stored bytes does not create a submit-ready aggregate.
+     The compact decoder enforces the same allowance and verifies complete coverage
+     and the encoded size.
+
+     The claim keeps one digest of the contract and exact canonical bytes for each live
+     receipt. Receipt commit writes this evidence, the receipt and its bitmap bit in
+     the same fenced transaction. Recovery and compaction validate stored content and
+     matching CAS payloads before accepting progress. Compaction removes the corresponding
+     live evidence in the transaction that anchors the validated receipt in the Merkle
+     frontier. The live evidence stays outside the slot and the sub-receipt payload.
+     The canonical payload is `[base, entries]`, where `base` is the lowest shard
+     index (zero for an empty list). Each entry stores unpadded base64url of its one-byte
+     relative index, eight-byte big-endian row count and 32-byte SHA-256 digest, followed
+     by `!` for quarantined entries or `:` otherwise, the shard ID, `:` and its
+     optional error code. An absent code leaves the suffix empty. The formula reserves
+     24 bytes for outer framing and the full base, and 60 bytes per entry for metadata and
+     delimiters. Staged shard digest preimages retain the `afl/batch-item@2` domain.
+   - **Window-Anchored CAS Merkle Frontier Compaction:** A receipt must satisfy
+     `batch_idx < last_compacted_cursor + buffer_batches`. When `contiguous_cursor >
+     last_compacted_cursor`, each fenced Etcd transaction folds and deletes a slice of
+     at most 64 contiguous receipts and advances the cursor with the new Merkle frontier.
+     On HTTP Etcd, recovery, receipt commits, and compaction compare the revision of every
+     validated live receipt, including those outside the selected slice. They also
+     compare sub-receipt CAS entries or require their continued absence. Receipt
+     commit validates and compares the incoming receipt's CAS entry as well, and
+     completion binds its empty receipt-prefix observation to the closing transaction.
+     The 128-operation transaction budget gives the HTTP coordinator 57 receipt credits,
+     shared by dispatched batches and live receipts. The coordinator records a
+     reservation in the claim before exposing shards to the dispatcher. If there is
+     no compactable prefix, the missing batch at the cursor has first claim on the
+     remaining credit. Receipt commit atomically converts a reservation to a live
+     receipt. Compaction releases the credit. A dispatcher can cancel a reservation
+     once its work has stopped and gives up any pending outcome. Cancellation advances
+     the fence before the credit can be reused. Takeover retains reservations by batch
+     index so a successor can reconcile outcomes or cancel abandoned dispatches.
+     Retrying an ambiguous dispatch for the same batch reuses its reservation. Workers
+     release SHM before waiting for frontier progress.
 4. **Deadlock-Free Liveness SHM Accounting (`max_batch_shm_bytes` / `max_shm_bytes`):**
    - `for_batch` declares mandatory `max_batch_shm_bytes` and `max_uncompressed_shard_bytes`. Gate 6 verifies `batch_size * max_uncompressed_shard_bytes` (and any intermediate pure-WASM `max_output_shm_bytes`) `<= first_shm_step.max_input_shm_bytes` (without inspecting opaque package kwargs!), checks `peak_lane_shm_bytes <= max_batch_shm_bytes` across simultaneous liveness of `(initial shard.arrow_stream + max_wasm_scratch_bytes + active step input/output Arrow IPC arenas)`, verifies workflow-wide `peak_concurrent_shm_bytes <= limits.max_shm_bytes`, and Stage-2 admission checks `limits.max_shm_bytes <= host.max_shm_bytes`. Runtime Arrow stream overflows trigger clean `on_item_error: quarantine`.
    - At runtime, `af-connector` atomically pre-reserves the lane's `max_batch_shm_bytes` credit quantum at dispatch, while allocating and closing step `memfd_create(MFD_ALLOW_SEALING)` handles strictly along the static liveness schedule (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` on Linux; RO `mmap` + copy-once RO CAS on macOS/Windows).

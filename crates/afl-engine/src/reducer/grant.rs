@@ -396,7 +396,7 @@ impl Reducer<'_> {
 
         let (run_id, now_ms) = {
             let entry = journal
-                .as_ref()
+                .as_mut()
                 .ok_or(Error::Invalid("grant execution journal"))?;
             let now_ms = if let Some(exec) = &entry.execution {
                 exec.clock(entry.store)?.0.utc_upper_ms
@@ -566,7 +566,7 @@ impl Reducer<'_> {
 
         let (clock, max_slew_ppm) = {
             let entry = journal
-                .as_ref()
+                .as_mut()
                 .ok_or(Error::Invalid("suspend_wait journal"))?;
             let exec = entry
                 .execution
@@ -736,7 +736,7 @@ impl Reducer<'_> {
         }
 
         let entry = journal
-            .as_ref()
+            .as_mut()
             .ok_or(Error::Invalid("suspend_wait journal"))?;
         let exec = entry
             .execution

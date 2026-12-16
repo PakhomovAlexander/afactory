@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-batch-item:4",
+  "title": "AFL cluster batch receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema", "batch_idx", "shard_start", "shard_end", "row_count",
+    "owner_epoch", "gen", "receipt_digest", "is_dlq", "sub_receipts"
+  ],
+  "properties": {
+    "schema": { "const": "afl/batch-item@4" },
+    "batch_idx": { "$ref": "#/$defs/u64" },
+    "shard_start": { "$ref": "#/$defs/u64" },
+    "shard_end": { "$ref": "#/$defs/u64" },
+    "row_count": { "$ref": "#/$defs/u64" },
+    "owner_epoch": { "$ref": "#/$defs/u64" },
+    "gen": { "$ref": "#/$defs/u64" },
+    "receipt_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "is_dlq": { "type": "boolean" },
+    "aggregate_contract_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "sub_receipts": {
+      "type": "array",
+      "description": "Canonical sub-receipt payload shared with afl/sub-receipts-cas@3. The runtime validates the array's exact byte cap, per-entry allowance, relative indices and row totals.",
+      "minItems": 2,
+      "prefixItems": [
+        { "$ref": "#/$defs/u64" },
+        {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{55}[:!][A-Za-z_][A-Za-z0-9_.-]*:([A-Za-z_][A-Za-z0-9_.-]*)?$"
+          }
+        }
+      ],
+      "items": false
+    }
+  },
+  "if": {
+    "properties": { "sub_receipts": { "prefixItems": [{ "const": 0 }, { "maxItems": 0 }] } }
+  },
+  "then": {
+    "required": ["aggregate_contract_digest"],
+    "properties": { "is_dlq": { "const": false } }
+  },
+  "else": { "not": { "required": ["aggregate_contract_digest"] } },
+  "$defs": {
+    "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 }
+  }
+}
