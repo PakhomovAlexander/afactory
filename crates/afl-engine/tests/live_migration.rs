@@ -1729,8 +1729,8 @@ fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_oblig
     ));
 
     // Commit cutover and verify obligations and settlement state transferred to target.
-    let active = enter_reconciling(&mut store, "mig-obl", "owner", pending.fence_epoch, 1_001)
-        .unwrap();
+    let active =
+        enter_reconciling(&mut store, "mig-obl", "owner", pending.fence_epoch, 1_001).unwrap();
     commit_cutover(
         &mut store,
         "mig-obl",
