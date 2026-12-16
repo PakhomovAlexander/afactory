@@ -1,1 +1,0 @@
-- Classify the AFL issue-sync reference verifier binary in the functional test inventory.
