@@ -1434,7 +1434,7 @@ fn cutover_rejects_changed_existing_input_default() {
         "type": { "kind": "scalar", "value": "Text" },
         "range": null,
         "within": null,
-        "default": "fast"
+        "default": { "literal": "fast" }
     }));
     old_ir.ir_digest.clear();
     old_ir.ir_digest = digest(&serde_json::to_vec(&old_ir).unwrap());
@@ -1444,7 +1444,7 @@ fn cutover_rejects_changed_existing_input_default() {
         "type": { "kind": "scalar", "value": "Text" },
         "range": null,
         "within": null,
-        "default": "slow"
+        "default": { "literal": "slow" }
     }));
     new_ir.ir_digest.clear();
     new_ir.ir_digest = digest(&serde_json::to_vec(&new_ir).unwrap());
