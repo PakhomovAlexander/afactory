@@ -597,8 +597,8 @@ impl Store {
 
     /// Reads a migration record by its `migration_id`.
     pub(crate) fn is_committed_migration_target(&self, run_id: &str) -> Result<bool> {
-        let tx = self.reader()?;
-        let found: Option<i64> = tx
+        let found: Option<i64> = self
+            .connection()
             .query_row(
                 "SELECT 1 FROM migrations WHERE target_run_id = ?1 AND state = 'committed' LIMIT 1",
                 [run_id],
