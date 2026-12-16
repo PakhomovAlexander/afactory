@@ -217,7 +217,7 @@ impl Store {
             return Ok(None);
         };
 
-        let checkpoints = self.list_checkpoints(run_id)?;
+        let checkpoints = self.list_checkpoint_records(run_id)?;
         let effects = self.list_effects(run_id)?;
         let decisions = self.list_decisions(run_id)?;
         let memory = self.list_memory_records(run_id)?;
@@ -252,7 +252,7 @@ impl Store {
         Ok(Some(projected))
     }
 
-    fn list_checkpoints(&self, run_id: &str) -> Result<Vec<CheckpointRecord>> {
+    fn list_checkpoint_records(&self, run_id: &str) -> Result<Vec<CheckpointRecord>> {
         let mut stmt = self.connection().prepare(
             "SELECT frame_key, checkpoint FROM checkpoints
              WHERE run_id = ?1
@@ -462,7 +462,7 @@ impl Store {
                 continue;
             }
 
-            let checkpoint_count = self.list_checkpoints(&child_id)?.len();
+            let checkpoint_count = self.list_checkpoint_records(&child_id)?.len();
             let pending_decisions = self
                 .list_decisions(&child_id)?
                 .iter()

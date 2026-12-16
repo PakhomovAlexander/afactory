@@ -694,16 +694,6 @@ fn deserialize_outbox<'de, D: serde::Deserializer<'de>>(
     crate::storage::BarrierOutbox::deserialize(deserializer).map(Some)
 }
 
-impl Checkpoint {
-    fn decode(bytes: &[u8]) -> Result<Self> {
-        let checkpoint: Self = serde_json::from_slice(bytes)?;
-        if checkpoint.schema != CHECKPOINT_SCHEMA {
-            return Err(Error::Invalid("checkpoint schema"));
-        }
-        Ok(checkpoint)
-    }
-}
-
 /// Read a cancellation reason from a valid reducer checkpoint without replaying it.
 pub fn checkpoint_cancellation(bytes: &[u8]) -> Result<Option<String>> {
     Ok(match Checkpoint::decode(bytes)?.control {
