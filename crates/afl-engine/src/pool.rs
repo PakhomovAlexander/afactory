@@ -2137,9 +2137,9 @@ impl LaunchLock {
                 Some(outcome),
             ));
         }
-        fs::remove_file(&marker)
-            .and_then(|()| parent.sync_all())
-            .map_err(|e| (io_error(e), None))?;
+        if let Err(error) = fs::remove_file(&marker).and_then(|()| parent.sync_all()) {
+            return Err((io_error(error), Some(outcome)));
+        }
         Ok(outcome)
     }
 }

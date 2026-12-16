@@ -770,7 +770,7 @@ impl ProviderAdapter<'_> {
         result_schema: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let https = self.https()?;
-        call.with_local_worker_fence(|fence| {
+        call.with_local_worker_fence_usage(|fence| {
             self.turn_with_transport(
                 call,
                 arguments,
@@ -780,7 +780,7 @@ impl ProviderAdapter<'_> {
                 https,
                 fence,
             )
-        })?
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

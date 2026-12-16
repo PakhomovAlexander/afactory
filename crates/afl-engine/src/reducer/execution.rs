@@ -277,6 +277,33 @@ impl Call<'_> {
             Ok(invoke(None))
         }
     }
+
+    pub fn with_local_worker_fence_usage(
+        &self,
+        invoke: impl FnOnce(Option<&af_connector::WorkerFence>) -> Result<(Value, Option<Allowance>)>,
+    ) -> Result<(Value, Option<Allowance>)> {
+        let Some(lock) = self.local_launch_lock else {
+            return invoke(None);
+        };
+        match lock.run_worker_call_preserving_outcome(|fence| invoke(Some(fence))) {
+            Ok(outcome) => outcome,
+            Err((error, Some(outcome))) => {
+                let observed = match &outcome {
+                    Ok((_, Some(usage))) => Some(*usage),
+                    Err(err) => super::effects::observed_failure_usage(err),
+                    _ => None,
+                };
+                if let Some(usage) = observed {
+                    return Err(Error::ObservedProviderUsage {
+                        source: Box::new(error.into()),
+                        usage,
+                    });
+                }
+                Err(error.into())
+            }
+            Err((error, None)) => Err(error.into()),
+        }
+    }
 }
 
 /// Authoritative reconciliation of the exact tuple in the Store. A negative or

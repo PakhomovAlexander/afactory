@@ -749,7 +749,7 @@ impl Reducer {
     }
 }
 
-fn observed_failure_usage(error: &Error) -> Option<crate::storage::Allowance> {
+pub(super) fn observed_failure_usage(error: &Error) -> Option<crate::storage::Allowance> {
     match error {
         Error::ObservedProviderUsage { usage, .. } => Some(*usage),
         Error::Pool(crate::pool::PoolError::RemoteUsageFailure { usage, .. }) => {
