@@ -1432,7 +1432,7 @@ fn cutover_rejects_changed_existing_input_default() {
     old_ir.inputs = vec![json!({"name": "mode", "type": "String", "default": "fast"})];
     old_ir.ir_digest.clear();
     old_ir.ir_digest = digest(&serde_json::to_vec(&old_ir).unwrap());
-    let mut new_ir = old_ir.clone();
+    let mut new_ir = sample_ir("default_wf", "build", "notify");
     new_ir.inputs = vec![json!({"name": "mode", "type": "String", "default": "slow"})];
     new_ir.ir_digest.clear();
     new_ir.ir_digest = digest(&serde_json::to_vec(&new_ir).unwrap());
