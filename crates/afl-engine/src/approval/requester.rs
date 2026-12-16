@@ -176,9 +176,6 @@ pub fn prepare_migrated_local_actor(
     revoked: &BTreeSet<String>,
     now_ms: i64,
 ) -> Result<(RunHeader, String, Vec<u8>)> {
-    if run.started_by != run.on_behalf_of {
-        return Err(Error::Challenge);
-    }
     check_run(&run, trust, revoked, now_ms)?;
     let expires = now_ms.checked_add(TTL_MS).ok_or(Error::Challenge)?;
     let challenge = AuthChallenge {
@@ -314,7 +311,9 @@ pub(crate) fn read_root_run(
         .requester_proof(&challenge.nonce, &bytes)?
         .ok_or(Error::Challenge)?;
     if proof == LOCAL_PROOF {
-        if challenge.run.started_by != challenge.run.on_behalf_of {
+        if challenge.run.started_by != challenge.run.on_behalf_of
+            && !store.is_committed_migration_target(&challenge.run.run_id)?
+        {
             return Err(Error::Challenge);
         }
     } else {
@@ -385,7 +384,7 @@ pub(crate) fn check_migrated_admission(
         return Err(Error::Challenge);
     }
     if proof == LOCAL_PROOF {
-        if run.started_by != run.on_behalf_of || store.has_requester_challenge(nonce)? {
+        if store.has_requester_challenge(nonce)? {
             return Err(Error::Challenge);
         }
         check_run(run, authority.trust, authority.revoked, now_ms)?;

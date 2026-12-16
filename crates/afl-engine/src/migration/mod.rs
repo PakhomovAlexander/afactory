@@ -267,8 +267,12 @@ fn validate_cutover_admission(
                 || run.workflow != input.new_ir.workflow_id
                 || run.inputs_digest != source_run.inputs_digest
                 || run.repository != source_run.repository
+                || run.on_behalf_of != source_run.on_behalf_of
+                || run.started_by != source_run.started_by
             {
-                return Err(invalid("target run, workflow, inputs or repository"));
+                return Err(invalid(
+                    "target run, workflow, inputs, repository, requester or starter",
+                ));
             }
             pin::check_target_trust(input.new_pin_bytes, &run)?;
         }

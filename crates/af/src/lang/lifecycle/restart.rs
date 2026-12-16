@@ -216,8 +216,11 @@ fn execute(args: &Restart) -> Result<()> {
         );
     }
 
+    let restart_actor = host.actor(new_pin.unsafe_local)?;
+    if !new_pin.trust.known(&restart_actor) || host.revoked_principals.contains(&restart_actor) {
+        return Err(refused("unresolved or revoked restart actor"));
+    }
     let target_context = |run_id| -> Result<RunContext> {
-        let actor = host.actor(new_pin.unsafe_local)?;
         let workflow = new_pin.program.ir().workflow_id.clone();
         let repository = new_pin
             .trust
@@ -231,8 +234,8 @@ fn execute(args: &Restart) -> Result<()> {
             run_id,
             repository,
             inputs_digest: old_context.inputs_digest.clone(),
-            on_behalf_of: actor.clone(),
-            started_by: actor,
+            on_behalf_of: old_context.on_behalf_of.clone(),
+            started_by: old_context.started_by.clone(),
         })
     };
     let prepare_target = |target: RunContext, timestamp| -> Result<TargetRunAdmission<'_>> {
@@ -255,7 +258,7 @@ fn execute(args: &Restart) -> Result<()> {
             }),
         })
     };
-    let owner = random_id("cli-restart")?;
+    let owner = format!("cli-restart:{restart_actor}:{}", random_id("op")?);
     let record = if let Some(record) = recorded {
         match recover_migration(&mut store, &record.migration_id, &owner, now()?)
             .map_err(refused)?

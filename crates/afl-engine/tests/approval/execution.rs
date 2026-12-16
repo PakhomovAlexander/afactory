@@ -2014,6 +2014,26 @@ fn cutover_replays_completed_decision_hook_through_engine() {
             NOW,
         )
         .unwrap();
+        let (wrong_requester, req_nonce, req_proof) = approval::prepare_migrated_local_actor(
+            RunContext {
+                on_behalf_of: CI.into(),
+                ..target.clone()
+            },
+            &host.trust,
+            &empty_revocations,
+            NOW,
+        )
+        .unwrap();
+        let (wrong_starter, starter_nonce, starter_proof) = approval::prepare_migrated_local_actor(
+            RunContext {
+                started_by: CI.into(),
+                ..target.clone()
+            },
+            &host.trust,
+            &empty_revocations,
+            NOW,
+        )
+        .unwrap();
         for (bad_header, challenge) in [
             (header.clone(), None),
             (
@@ -2022,6 +2042,8 @@ fn cutover_replays_completed_decision_hook_through_engine() {
             ),
             (foreign_header, Some((foreign_nonce, foreign_proof))),
             (wrong_inputs, Some((inputs_nonce, inputs_proof))),
+            (wrong_requester, Some((req_nonce, req_proof))),
+            (wrong_starter, Some((starter_nonce, starter_proof))),
         ] {
             let refused = execute_cutover(
                 &mut store,
@@ -2068,6 +2090,7 @@ fn cutover_replays_completed_decision_hook_through_engine() {
 
         for _ in 0..2 {
             let mut store = Store::open(&store_path).unwrap();
+            assert_eq!(store.run_admitted_at_ms(&target.run_id).unwrap(), Some(NOW));
             assert_eq!(
                 recover_migration(&mut store, &request.migration_id, "reopened", NOW).unwrap(),
                 RecoveryAction::AlreadyCommitted(result.record.clone()),

@@ -596,6 +596,18 @@ impl Store {
     }
 
     /// Reads a migration record by its `migration_id`.
+    pub(crate) fn is_committed_migration_target(&self, run_id: &str) -> Result<bool> {
+        let tx = self.reader()?;
+        let found: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM migrations WHERE target_run_id = ?1 AND state = 'committed' LIMIT 1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn migration(&self, migration_id: &str) -> Result<Option<MigrationRecord>> {
         read_migration_tx(self.connection(), migration_id)
     }
@@ -994,12 +1006,18 @@ impl Store {
                 return Err(Error::ReceiptUsed);
             }
         }
+        let admitted_at_ms = params
+            .target_challenge
+            .as_ref()
+            .filter(|_| params.now_ms >= 0)
+            .map(|_| params.now_ms);
         if tx.execute(
-            "INSERT INTO runs (run_id, pin_digest, header) VALUES (?1, ?2, ?3) ON CONFLICT (run_id) DO NOTHING",
+            "INSERT INTO runs (run_id, pin_digest, header, admitted_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (run_id) DO NOTHING",
             params![
                 current.target_run_id,
                 params.target_header.pin_digest,
-                params.target_header.bytes
+                params.target_header.bytes,
+                admitted_at_ms
             ],
         )? != 1
         {
