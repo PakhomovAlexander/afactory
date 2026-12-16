@@ -1159,6 +1159,7 @@ fn reconcile_revoked(state: &State, store: &mut Store, id: &str, host: &host::Ho
     // Check signatures and scope at the authenticated challenge's issuance.
     // This trust is consumed only by reconciliation and never by advance.
     let (trust, _) = host.verify(&trust_bytes, false, challenge.issued_at_ms())?;
+    let _slot = cluster_slot::Slot::open(state, store, context, host)?;
     let clock = binding.settlement_clock(host)?;
     reducer::execution::reconcile_revoked_subruns(
         store,
