@@ -62,6 +62,11 @@ pub enum Error {
     UncertainDispatch { frame: String, source: Box<Error> },
     #[error("AFL subrun capacity is temporarily unavailable")]
     SubrunCapacity,
+    #[error("{source}")]
+    ObservedProviderUsage {
+        source: Box<Error>,
+        usage: storage::Allowance,
+    },
     #[error("AFL deadline, cancellation or boot continuity check failed")]
     Deadline,
     #[error(transparent)]

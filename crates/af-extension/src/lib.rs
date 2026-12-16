@@ -6,7 +6,7 @@ mod inference;
 #[cfg(unix)]
 pub use confinement::{
     ConfinedInvocation, ConfinedOutput, OverlayInvocation, OverlayOutput, ReadOnlyMount,
-    ReadWriteMount,
+    ReadWriteMount, node_prompt,
 };
 pub mod protocol;
 #[cfg(unix)]

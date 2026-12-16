@@ -1093,6 +1093,61 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
 }
 
 #[test]
+fn kimi_cli_review_loop_simulates_one_bounded_repair_and_disposes_worktrees() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = "kimi-cli-review-loop.afl";
+    let environment = "afl.env.example.toml";
+    let suite =
+        include_str!("../../../../docs/design/afl-v1/scenarios/kimi-cli-review-loop.afl.sim.json");
+    valid(
+        &validator("afl-sim-suite-v1.json"),
+        &serde_json::from_str(suite).unwrap(),
+    );
+    std::fs::write(
+        root.join(source),
+        include_str!("../../../../docs/design/afl-v1/scenarios/kimi-cli-review-loop.afl"),
+    )
+    .unwrap();
+    std::fs::write(root.join("kimi-cli-review-loop.afl.sim.json"), suite).unwrap();
+    std::fs::write(
+        root.join(environment),
+        include_str!("../../../../docs/design/afl-v1/scenarios/afl.env.example.toml"),
+    )
+    .unwrap();
+    let report: Value = serde_json::from_str(&success(run_in_offline_directory(
+        root,
+        &["test", "--json", "--env", environment, source],
+    )))
+    .unwrap();
+    assert_eq!(report["passed"], 3);
+    assert_eq!(report["failed"], 0);
+    let cases = report["suites"][0]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for (case, (name, status, attempts, ceiling)) in cases.iter().zip([
+        ("clean", "succeeded", 1, "1"),
+        ("repaired", "succeeded", 3, "3"),
+        ("exhausted", "cancelled", 3, "3"),
+    ]) {
+        assert_eq!(case["name"], name);
+        assert_eq!(case["status"], status);
+        assert_eq!(case["counts"]["agent_attempts"], attempts);
+        assert_eq!(case["counts"]["remote_mutations"], 0);
+        assert_eq!(case["cost"]["paid_budget_verified"], status == "succeeded");
+        assert_eq!(case["cost"]["settled_ceiling_usd"], ceiling);
+        assert_eq!(case["cost"]["outstanding_ceiling_usd"], "0");
+        let final_event = case["events"].as_array().unwrap().last().unwrap();
+        assert_eq!(final_event["step"], "release");
+        assert_eq!(final_event["kind"], "call_completed");
+    }
+    assert_eq!(
+        cases[2]["detail"],
+        "Kimi CLI review loop exhausted its single repair"
+    );
+    assert_eq!(cases[2]["outputs"], serde_json::json!({}));
+}
+
+#[test]
 fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     let schema = validator("afl-sim-suite-v1.json");
     for fixture in [ISSUE_SUITE, REVIEW_SUITE] {

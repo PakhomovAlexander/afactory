@@ -5,9 +5,10 @@ mod profile;
 mod stream;
 mod worker;
 
-pub use profile::{Profile, configured_models};
+pub use profile::{BrokerProfile, Profile, configured_models};
 pub use stream::{KimiProtocol, Turn};
 pub use worker::KimiWorker;
+pub use worker::unwrap_json_fence;
 
 use af_contracts::{Arg, Command};
 use af_runner::cli::{CliFlag, CliInvocation};

@@ -587,7 +587,11 @@ impl Reducer {
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
-                        store.note_unknown(&effect.key)?;
+                        if let Error::ObservedProviderUsage { usage, .. } = &source {
+                            store.record_provider_failure(&effect.key, *usage)?;
+                        } else {
+                            store.note_unknown(&effect.key)?;
+                        }
                         return Err(Error::UncertainDispatch {
                             frame: frame.as_str().into(),
                             source: Box::new(source),
@@ -646,31 +650,31 @@ impl Reducer {
                 }
             }
         };
-        if operation == super::bench::RUN_SUITE {
-            if let Err(err) = super::bench::verify_run_suite(exec, &call, &mut value) {
-                store.note_unknown(&effect.key)?;
-                return Err(err);
+        let validation = match operation {
+            super::bench::RUN_SUITE => super::bench::verify_run_suite(exec, &call, &mut value),
+            super::bench::RUN_PATCH => {
+                super::bench::verify_run_patch(step, exec, &call, &mut value)
             }
-        } else if operation == super::bench::RUN_PATCH {
-            if let Err(err) = super::bench::verify_run_patch(step, exec, &call, &mut value) {
-                store.note_unknown(&effect.key)?;
-                return Err(err);
-            }
-        } else if operation == super::bench::TRIAGE_UNTRUSTED
-            && let Err(err) =
+            super::bench::TRIAGE_UNTRUSTED => {
                 super::bench::verify_triage_output(step, &call, &value, endorsement.is_some())
-        {
-            store.note_unknown(&effect.key)?;
-            return Err(err);
-        }
-        let bytes = canonical(&value)?;
-        match result(step, value) {
-            Ok(transition) => {
+            }
+            _ => Ok(()),
+        };
+        let outcome = validation.and_then(|()| {
+            let bytes = canonical(&value)?;
+            Ok((bytes, result(step, value)?))
+        });
+        match outcome {
+            Ok((bytes, transition)) => {
                 store.complete_operation(&effect, bytes, usage)?;
                 Ok(transition)
             }
             Err(err) => {
-                store.note_unknown(&effect.key)?;
+                if let Some(usage) = usage {
+                    store.record_provider_failure(&effect.key, usage)?;
+                } else {
+                    store.note_unknown(&effect.key)?;
+                }
                 Err(err)
             }
         }

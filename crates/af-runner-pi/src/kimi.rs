@@ -88,9 +88,16 @@ impl Usage {
 /// Confirm one ordinary Pi/Kimi stream. A text delta, EOF or even a stop without
 /// the final observed usage and SSE terminator cannot settle a turn.
 pub fn completed(bytes: &[u8]) -> Option<(Value, Usage)> {
+    let (result, usage) = completed_with_usage(bytes)?;
+    Some((result?, usage))
+}
+
+/// Preserve usage from a confirmed terminal stream whose reply is invalid JSON.
+pub fn completed_with_usage(bytes: &[u8]) -> Option<(Option<Value>, Usage)> {
     let mut data = String::new();
     let mut text = String::new();
     let mut stopped = false;
+    let mut accepted = true;
     let mut done = false;
     let mut usage = None;
     let mut turn_id = None;
@@ -128,19 +135,26 @@ pub fn completed(bytes: &[u8]) -> Option<(Value, Usage)> {
                         || delta
                             .get("role")
                             .is_some_and(|role| !role.is_null() && role != "assistant")
-                        || ["tool_calls", "function_call", "refusal"]
-                            .into_iter()
-                            .any(|key| !choice["delta"][key].is_null())
                     {
                         return None;
                     }
+                    accepted &= ["tool_calls", "function_call", "refusal"]
+                        .into_iter()
+                        .all(|key| choice["delta"][key].is_null());
                     let content = &choice["delta"]["content"];
                     if !content.is_null() {
-                        text.push_str(content.as_str()?);
+                        if let Some(content) = content.as_str() {
+                            text.push_str(content);
+                        } else {
+                            accepted = false;
+                        }
                     }
                     match &choice["finish_reason"] {
                         Value::Null => {}
-                        reason if reason == "stop" => stopped = true,
+                        Value::String(reason) => {
+                            stopped = true;
+                            accepted &= reason == "stop";
+                        }
                         _ => return None,
                     }
                 }
@@ -158,5 +172,8 @@ pub fn completed(bytes: &[u8]) -> Option<(Value, Usage)> {
     if !done || !data.is_empty() || !usage.valid() {
         return None;
     }
-    Some((serde_json::from_str(&text).ok()?, usage))
+    Some((
+        accepted.then(|| serde_json::from_str(&text).ok()).flatten(),
+        usage,
+    ))
 }

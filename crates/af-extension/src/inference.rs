@@ -154,6 +154,41 @@ impl InferenceChallenge {
 pub struct InferencePermit(InferenceGrant);
 
 impl InferencePermit {
+    /// Run a single native request relay using the same signed invocation and program binding.
+    #[cfg(unix)]
+    pub fn native<T>(
+        self,
+        invocation: &Invocation<'_>,
+        program: &Path,
+        run: impl FnOnce(InferenceContext<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if !invocation.mounts.is_empty() || invocation.permit.is_some() {
+            return Err(Error::PermitDenied);
+        }
+        let deadline = self.admit(invocation)?.min(
+            Instant::now()
+                .checked_add(invocation.timeout)
+                .ok_or(Error::TimedOut)?,
+        );
+        let active = || {
+            if invocation.cancellation.load(Ordering::Acquire) {
+                Err(Error::Cancelled)
+            } else if Instant::now() >= deadline {
+                Err(Error::TimedOut)
+            } else {
+                Ok(())
+            }
+        };
+        self.verify_program(program, active)?;
+        let response = run(InferenceContext {
+            binding: &self.0.binding,
+            deadline,
+            cancellation: invocation.cancellation,
+        })?;
+        active()?;
+        Ok(response)
+    }
+
     pub(crate) fn invocation_id(&self) -> &str {
         &self.0.invocation_id
     }
@@ -311,6 +346,34 @@ impl HttpsInference {
         context: InferenceContext<'_>,
         body: &str,
     ) -> Result<Vec<u8>, InferenceTransportError> {
+        self.post(context, body, &[])
+    }
+
+    /// Relay the Kimi CLI's request identity while keeping authorization host-side.
+    pub fn post_kimi_cli(
+        &mut self,
+        context: InferenceContext<'_>,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, InferenceTransportError> {
+        if headers.iter().any(|(name, value)| {
+            !matches!(
+                *name,
+                "user-agent" | "x-msh-platform" | "x-msh-version" | "x-msh-device-id"
+            ) || !(1..=256).contains(&value.len())
+                || !value.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        }) {
+            return Err(InferenceTransportError);
+        }
+        self.post(context, body, headers)
+    }
+
+    fn post(
+        &mut self,
+        context: InferenceContext<'_>,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, InferenceTransportError> {
         let binding = context.binding;
         if !context.is_active()
             || body.len() > binding.max_request_bytes
@@ -360,9 +423,11 @@ impl HttpsInference {
             "\n%{http_code}",
             "--config",
             "-",
-            "--",
-            &format!("https://{hostname}:{port}{path}"),
         ]);
+        for (name, value) in headers {
+            command.arg("--header").arg(format!("{name}: {value}"));
+        }
+        command.args(["--", &format!("https://{hostname}:{port}{path}")]);
         let output = run_supervised_duplex_cancellable_until(
             &mut command,
             context.deadline,

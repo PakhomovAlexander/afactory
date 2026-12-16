@@ -2243,3 +2243,6 @@ workflow provider_call {
         .unwrap();
     assert_eq!(outcome2, RunOutcome::Succeeded(json!({"summary": "v2"})));
 }
+
+#[path = "rejected_output.rs"]
+mod rejected_output;

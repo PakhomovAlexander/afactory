@@ -1016,6 +1016,59 @@ impl Store {
             .map_err(Into::into)
     }
 
+    pub(crate) fn record_provider_failure(
+        &mut self,
+        key: &EffectKey,
+        usage: Allowance,
+    ) -> Result<()> {
+        let observed = serde_json::to_string(&usage).map_err(|_| Error::Unrecognized)?;
+        // Retain the reservation as an accounting floor for an unresolved result.
+        // The exact receipt is stored separately even if it exceeds SQLite's integer range.
+        let cost = i64::try_from(usage.cost_microusd).unwrap_or(i64::MAX);
+        let tokens = i64::try_from(usage.tokens).unwrap_or(i64::MAX);
+        let tx = self.writer()?;
+        if tx.execute(
+            "UPDATE effects SET state = 'ambiguous'
+             WHERE authority_id = ?1 AND effect_id = ?2 AND state IN ('reserved', 'ambiguous')",
+            params![key.authority_instance_id, key.effect_id],
+        )? != 1
+            || tx.execute(
+                "UPDATE operation_attempts SET provider_failure_usage = ?3,
+                 cost_microusd = max(cost_microusd, ?4), tokens = max(tokens, ?5)
+             WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1
+               AND watch_dispatched IS NULL AND provider_failure_usage IS NULL",
+                params![
+                    key.authority_instance_id,
+                    key.effect_id,
+                    observed,
+                    cost,
+                    tokens
+                ],
+            )? != 1
+        {
+            return Err(Error::Conflict("provider attempt failure"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns provider usage observed even though the attempt yielded no confirmed result.
+    pub fn provider_failure_usage(&self, key: &EffectKey) -> Result<Option<Allowance>> {
+        let observed: Option<String> = self
+            .connection()
+            .query_row(
+                "SELECT provider_failure_usage FROM operation_attempts
+             WHERE authority_id = ?1 AND effect_id = ?2",
+                params![key.authority_instance_id, key.effect_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        observed
+            .map(|bytes| serde_json::from_str(&bytes).map_err(|_| Error::Unrecognized))
+            .transpose()
+    }
+
     /// Records a remote observation without granting permission to send. Competing
     /// inconclusive observations cannot replace each other, and a definitive result
     /// can settle any unresolved state. A settled result is immutable.

@@ -1,0 +1,1 @@
+- AFL provider binding refusals identify the first mismatched field without exposing its values.

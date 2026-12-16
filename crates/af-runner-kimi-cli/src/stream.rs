@@ -20,8 +20,8 @@ impl HarnessStreamParser for KimiProtocol {
     }
 }
 
-/// Settlement view of one complete stdout capture. Native tool and resume frames are evidence
-/// only. The resume hint never authorizes restoring a transcript.
+/// Settlement view of the frames observed in one stdout capture. Native tool and resume frames
+/// are evidence only. The resume hint never authorizes restoring a transcript.
 #[derive(Debug, Default)]
 pub struct Turn {
     pub version: Option<String>,
@@ -30,53 +30,70 @@ pub struct Turn {
     pub resume_session: Option<String>,
     pub usage_frames: Vec<Value>,
     pub malformed: bool,
-    pub(crate) auth_rejected: bool,
+    pub auth_rejected: bool,
+    pub tool_events: bool,
 }
 
 impl Turn {
     pub fn parse(stdout: &[u8]) -> Self {
         let mut turn = Self::default();
         for line in stdout.split(|byte| *byte == b'\n') {
-            if line.trim_ascii().is_empty() {
-                continue;
-            }
-            let Some(event) = KimiProtocol.parse(line) else {
-                turn.malformed = true;
-                continue;
-            };
-            let frame = event.frame();
-            if let Some(usage) = frame.get("usage") {
-                turn.usage_frames.push(usage.clone());
-            } else if matches!(event.kind(), "usage" | "turn.usage") {
-                turn.usage_frames.push(frame.clone());
-            }
-            match event.kind() {
-                "system.version" => {
-                    turn.version = text(frame, "version");
-                    if let Some(model) = text(frame, "model") {
-                        match &turn.reported_model {
-                            Some(previous) if previous != &model => turn.malformed = true,
-                            _ => turn.reported_model = Some(model),
-                        }
-                    }
-                }
-                "assistant" if frame.get("tool_calls").is_none_or(Value::is_null) => {
-                    turn.reply = text(frame, "content");
-                    turn.malformed |= turn.reply.is_none();
-                }
-                "assistant" | "tool" => turn.reply = None,
-                "session.resume_hint" => turn.resume_session = text(frame, "session_id"),
-                "turn.step.retrying" => {
-                    turn.auth_rejected |= frame["error_message"].as_str().is_some_and(|message| {
-                        let message = message.to_ascii_lowercase();
-                        message.contains("authorization grant is invalid")
-                            || message.contains("re-login required")
-                    });
-                }
-                _ => {}
-            }
+            turn.push_line(line);
         }
         turn
+    }
+
+    /// Record one frame from the caller's bounded stdout reader.
+    pub fn push_line(&mut self, line: &[u8]) {
+        if line.trim_ascii().is_empty() {
+            return;
+        }
+        let Some(event) = KimiProtocol.parse(line) else {
+            self.malformed = true;
+            return;
+        };
+        let frame = event.frame();
+        if let Some(usage) = frame.get("usage") {
+            self.usage_frames.push(usage.clone());
+        } else if matches!(event.kind(), "usage" | "turn.usage") {
+            let mut usage = frame
+                .as_object()
+                .expect("decoded event is an object")
+                .clone();
+            usage.remove("role");
+            if event.kind() == "turn.usage" {
+                usage.remove("type");
+            }
+            self.usage_frames.push(Value::Object(usage));
+        }
+        match event.kind() {
+            "system.version" => {
+                self.version = text(frame, "version");
+                if let Some(model) = text(frame, "model") {
+                    match &self.reported_model {
+                        Some(previous) if previous != &model => self.malformed = true,
+                        _ => self.reported_model = Some(model),
+                    }
+                }
+            }
+            "assistant" if frame.get("tool_calls").is_none_or(Value::is_null) => {
+                self.reply = text(frame, "content");
+                self.malformed |= self.reply.is_none();
+            }
+            "assistant" | "tool" => {
+                self.reply = None;
+                self.tool_events = true;
+            }
+            "session.resume_hint" => self.resume_session = text(frame, "session_id"),
+            "turn.step.retrying" => {
+                self.auth_rejected |= frame["error_message"].as_str().is_some_and(|message| {
+                    let message = message.to_ascii_lowercase();
+                    message.contains("authorization grant is invalid")
+                        || message.contains("re-login required")
+                });
+            }
+            _ => {}
+        }
     }
 }
 

@@ -1,0 +1,107 @@
+afl 1
+
+import "@af/git@1" as git
+import "@std/exec@1" as exec
+
+agent template kimi_worker {
+  timeout: 5m
+  retries: 0
+  provider: env.kimi_cli
+}
+
+workflow kimi_cli_review_loop {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    base_branch: git.Branch = "main"
+    issue_number: Int<1..999999>
+    goal: Text
+    initial_patch: ArtifactRef
+  }
+
+  limits {
+    max_active_wall: 1h
+    max_wall: 1h
+    max_cost_usd: 3
+  }
+
+  agent reviewer from kimi_worker {
+    read_only: true
+    role: "Review the cumulative patch against the goal and report blockers."
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  agent repairer from kimi_worker {
+    role: "Repair the blocking findings and failed checks in the isolated candidate."
+    result_schema: "@af/git@1/PatchCandidate"
+    tools: [exec.run, git.apply_patch]
+  }
+
+  step worktree = call git.checkout_worktree@1(
+    repo: in.repo
+    branch: in.base_branch
+    issue_number: in.issue_number
+    timeout: 2m
+    retries: 0
+  )
+  cleanup(on: always) {
+    step release = call git.release_worktree@1(worktree_ref: worktree.worktree_ref, timeout: 2m, retries: 0)
+  }
+
+  step initial = call git.seal_snapshot@1(
+    base_tree_ref: worktree.tree_ref
+    base_sha: worktree.base_sha
+    patch_ref: in.initial_patch
+    timeout: 2m
+    retries: 0
+  )
+  step initial_checks = call exec.run@1(tree_ref: initial.tree_ref, profile: "task", timeout: 10m, retries: 0)
+  context initial_review {
+    include: [in.goal, initial_checks.summary]
+    mounts: { diff_patch: initial.diff_ref }
+    max_tokens: 16000
+    on_overflow: fail
+  }
+  step review = agent.run(agent: reviewer, context: initial_review)
+
+  step selected = branch initial_checks.passed && review.blockers == 0 {
+    true => {
+      emit { tree_ref: initial.tree_ref, diff_ref: initial.diff_ref, repairs: 0 }
+    }
+    else => {
+      context fix_context {
+        include: [in.goal, review.summary, initial_checks.summary]
+        mounts: { source_tree: initial.tree_ref, prior_diff: initial.diff_ref }
+        max_tokens: 16000
+        on_overflow: fail
+      }
+      step patch = agent.run(
+        agent: repairer
+        context: fix_context
+        input: { base_sha: worktree.base_sha, base_tree_ref: initial.tree_ref, prior_sha: initial.commit_sha }
+      )
+      step repaired = call git.seal_snapshot@1(
+        base_tree_ref: initial.tree_ref
+        base_sha: worktree.base_sha
+        patch_ref: patch.patch_ref
+        timeout: 2m
+        retries: 0
+      )
+      step repaired_checks = call exec.run@1(tree_ref: repaired.tree_ref, profile: "task", timeout: 10m, retries: 0)
+      context repaired_review {
+        include: [in.goal, repaired_checks.summary]
+        mounts: { diff_patch: repaired.diff_ref }
+        max_tokens: 16000
+        on_overflow: fail
+      }
+      step rereview = agent.run(agent: reviewer, context: repaired_review)
+      require repaired_checks.passed && rereview.blockers == 0 else cancel("Kimi CLI review loop exhausted its single repair")
+      emit { tree_ref: repaired.tree_ref, diff_ref: repaired.diff_ref, repairs: 1 }
+    }
+  }
+
+  outputs {
+    tree_ref: selected.tree_ref
+    diff_ref: selected.diff_ref
+    repairs: selected.repairs
+  }
+}
