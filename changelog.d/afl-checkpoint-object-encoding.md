@@ -1,1 +1,0 @@
-- Reject positional arrays in AFL structural checkpoints during replay and live cutover.
