@@ -304,27 +304,6 @@ fn stage_node(source: &Path, directory: &Path) -> PathBuf {
     let staged = directory.join("node");
     fs::copy(source, &staged).unwrap();
     fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
-    // Homebrew Node on macOS dynamically links `@rpath/libnode.*.dylib` from `../lib` relative
-    // to the binary; expose sibling `libnode*.dylib` next to the staged copy so dyld resolves it.
-    #[cfg(target_os = "macos")]
-    if let Ok(real) = source.canonicalize()
-        && let Some(lib_dir) = real
-            .parent()
-            .and_then(Path::parent)
-            .map(|prefix| prefix.join("lib"))
-        && let Ok(entries) = fs::read_dir(&lib_dir)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let text = name.to_string_lossy();
-            if text.starts_with("libnode") && text.ends_with(".dylib") {
-                let target = directory.join(&name);
-                if !target.exists() {
-                    let _ = std::os::unix::fs::symlink(entry.path(), target);
-                }
-            }
-        }
-    }
     staged.canonicalize().unwrap()
 }
 
@@ -387,6 +366,15 @@ fn confined_node(node: &Path) -> bool {
         .unwrap()
         .output()
         .unwrap();
+    // On macOS, `platform_node_prompt` intentionally restricts executable mappings to `/usr/lib`
+    // and `/System/Library`; a Homebrew Node linked against external `@rpath/libnode.*.dylib`
+    // cannot execute inside that strict Seatbelt profile, so report confined Node unavailable.
+    #[cfg(target_os = "macos")]
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("Library not loaded: @rpath/libnode")
+    {
+        return false;
+    }
     assert!(output.status.success(), "confined Node probe: {output:?}");
     assert_eq!(output.stdout, b"ready\n");
     true
