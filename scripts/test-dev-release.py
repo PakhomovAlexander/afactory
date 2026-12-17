@@ -134,7 +134,7 @@ def fixture_barrier(path, args, command='git'):
         # Hold find_pr BEFORE running it, never claim its response was consumed.
         expected = ['pr', 'list', '--head', state.get('plan', {}).get('branch'),
                     '--state', 'all', '--json',
-                    'number,url,state,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels',
+                    'number,url,state,isDraft,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels',
                     '--repo', state.get('plan', {}).get('repo')]
         if (command != 'gh' or args != expected or state.get('stage') != 'validation'
                 or state.get('status') != 'complete'
@@ -915,7 +915,7 @@ class FixtureHandshake(unittest.TestCase):
                         {'driver': 123, 'generation': 7, 'candidate': 'head',
                          'token': 'fresh', 'sequence': 20, 'kind': 'pr', 'pr': 'MERGED'}]}
             args = ['pr', 'list', '--head', 'release/v1', '--state', 'all', '--json',
-                    'number,url,state,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels',
+                    'number,url,state,isDraft,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels',
                     '--repo', 'o/r']
             marker = Path(str(db) + '.barrier-123-validation-7')
             env = {'FIXTURE_RUN_STATE': str(state_path), 'FIXTURE_DRIVER_TOKEN': 'fresh'}
