@@ -366,6 +366,15 @@ fn confined_node(node: &Path) -> bool {
         .unwrap()
         .output()
         .unwrap();
+    // On macOS, `platform_node_prompt` intentionally restricts executable mappings to `/usr/lib`
+    // and `/System/Library`; a Homebrew Node linked against external `@rpath/libnode.*.dylib`
+    // cannot execute inside that strict Seatbelt profile, so report confined Node unavailable.
+    #[cfg(target_os = "macos")]
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("Library not loaded: @rpath/libnode")
+    {
+        return false;
+    }
     assert!(output.status.success(), "confined Node probe: {output:?}");
     assert_eq!(output.stdout, b"ready\n");
     true

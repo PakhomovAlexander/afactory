@@ -52,9 +52,13 @@ jobs:
       - name: Build native worker and launcher
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
         run: |
           mkdir -p stage5e
           rustup target add "$AF_REFERENCE_TARGET"
+          if [[ "$AF_REFERENCE_TARGET" == x86_64-pc-windows-msvc ]]; then
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=/Brepro -C link-arg=/EMITTOOLVERSIONINFO:NO -C link-arg=/DEBUG:NONE -C link-arg=/NOCOFFGRPINFO"
+          fi
           cargo build --locked -p af-connector --bins --target "$AF_REFERENCE_TARGET"
           python -I scripts/issue-sync-ref.py export "$AF_REFERENCE_TARGET" \
             "target/$AF_REFERENCE_TARGET/debug" stage5e/bundle.zip

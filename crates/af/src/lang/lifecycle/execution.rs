@@ -4709,6 +4709,20 @@ tokens = 0
             bound.policy(),
             &runtime,
         );
+        if matches!(
+            &outcome,
+            Err(reducer::Error::UncertainDispatch { source, .. })
+                if matches!(
+                    **source,
+                    reducer::Error::Connector(af_connector::Error::ConfinementUnavailable)
+                )
+        ) {
+            assert!(
+                std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none(),
+                "required overlay confinement unavailable for bench_harness_adapter ({branch})"
+            );
+            return;
+        }
         if branch != "main" {
             let error = outcome.unwrap_err();
             assert!(

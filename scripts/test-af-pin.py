@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -21,6 +22,12 @@ from release_fixture import fixture_umask  # noqa: E402
 GIT = shutil.which('git')
 TARGETS = ['aarch64-apple-darwin', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl']
 CHECKSUM_FILES = ('SHA256SUMS', 'SHA256SUMS.minisig')
+
+
+def _minisign_ed25519_flags(binary='minisign'):
+    result = subprocess.run([binary, '-v'], capture_output=True, text=True, timeout=10)
+    match = re.search(r'minisign\s+(\d+)\.', result.stdout + result.stderr)
+    return ['-E'] if match and int(match.group(1)) >= 2 else []
 
 
 def evidence_paths(version):
@@ -88,7 +95,8 @@ if args[0] == 'api':
         comment = 'af v'+os.environ.get('COMMENT_VERSION', version)
         signature = assets / hashlib.sha256((secret + comment + sums).encode()).hexdigest()
         if not signature.exists():
-            subprocess.run([os.environ['REAL_MINISIGN'], '-S', '-q', '-m', str(assets/'SHA256SUMS'),
+            ed = os.environ.get('MINISIGN_ED25519', '').split()
+            subprocess.run([os.environ['REAL_MINISIGN'], '-S', '-q', *ed, '-m', str(assets/'SHA256SUMS'),
                 '-s', secret, '-t', comment, '-x', str(signature)], check=True)
         (assets/'SHA256SUMS.minisig').write_bytes(signature.read_bytes())
         if os.environ.get('BAD_SIGNATURE'): (assets/'SHA256SUMS').write_text(sums+'tamper')
@@ -243,10 +251,12 @@ class Repository(unittest.TestCase):
             key = self.repo / 'crates/af/keys/release.pub'
             key.parent.mkdir(parents=True)
             secret = self.root / 'release.key'
-            subprocess.run(['minisign', '-G', '-W', '-p', str(key), '-s', str(secret)],
+            ed25519 = _minisign_ed25519_flags()
+            subprocess.run(['minisign', '-G', '-W', *ed25519, '-p', str(key), '-s', str(secret)],
                            check=True, capture_output=True)
             self.env.update(FIXTURE_ASSETS=str(assets), FIXTURE_SECRET=str(secret),
-                            REAL_MINISIGN=shutil.which('minisign'))
+                            REAL_MINISIGN=shutil.which('minisign'),
+                            MINISIGN_ED25519=' '.join(ed25519))
             self.seed_evidence('0.2.0')
             self.git('add', '.')
             self.git('commit', '-qm', 'fixture')
@@ -387,7 +397,8 @@ class Repository(unittest.TestCase):
     def test_real_wrong_key_and_tamper_fail_before_write(self):
         before = (self.repo / '.af/af.lock').read_bytes()
         other_secret = self.root / 'wrong.key'
-        subprocess.run(['minisign', '-G', '-W', '-p', str(self.root / 'wrong.pub'),
+        subprocess.run(['minisign', '-G', '-W', *_minisign_ed25519_flags(),
+                        '-p', str(self.root / 'wrong.pub'),
                         '-s', str(other_secret)], check=True, capture_output=True)
         self.env['FIXTURE_SECRET'] = str(other_secret)
         self.assertEqual(self.helper().returncode, 1)
