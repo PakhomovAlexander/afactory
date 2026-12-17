@@ -1275,7 +1275,7 @@ class Controller:
     def find_pr(self):
         p = self.state['plan']
         rows = json.loads(self.gh('pr', 'list', '--head', p['branch'], '--state', 'all',
-                                  '--json', 'number,url,state,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels'))
+                                  '--json', 'number,url,state,isDraft,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels'))
         if len(rows) > 1:
             raise Refusal('pr_collision: multiple PRs')
         if rows:
@@ -1285,7 +1285,15 @@ class Controller:
                 raise Refusal('pr_collision: foreign head or base')
             selected = {label['name'] for label in row['labels']
                         if label['name'].startswith(('release:', 'test:', 'no-'))}
-            allowed = (set(), {'release:fast'}) if p['profile'] == 'fast' else ({'release:full'},)
+            is_draft = bool(row.get('isDraft'))
+            if p['profile'] == 'fast':
+                allowed = (set(), {'release:fast'})
+            elif is_draft:
+                # A full-profile PR is created as draft without labels, then labeled and
+                # marked ready so CI runs once on ready_for_review without opened/labeled races.
+                allowed = (set(), {'release:full'})
+            else:
+                allowed = ({'release:full'},)
             if selected not in allowed:
                 raise Refusal('profile_conflict: release PR labels differ from captured validation policy')
             if row['state'] == 'CLOSED':
@@ -1327,16 +1335,25 @@ class Controller:
             self.branch_output_path().unlink(missing_ok=True)
             if not pr:
                 self.receipt('pr', 'intent')
-                # An unlabeled release PR already selects fast. Adding a label during
-                # creation also emits a labeled event that races the opened event.
-                labels = ['--label', 'release:full'] if p['profile'] == 'full' else []
+                # An unlabeled fast PR already emits a single opened event. For full
+                # profile, create as draft (CI skips draft release/* PRs), attach
+                # release:full, then mark ready so exactly one full CI run starts.
+                create_flags = ['--draft'] if p['profile'] == 'full' else []
                 self.gh('pr', 'create', '--base', 'main', '--head', p['branch'],
-                        '--title', 'release: v' + p['version'], *labels,
+                        '--title', 'release: v' + p['version'], *create_flags,
                         '--body', 'Release identity `' + self.state['identity'] + '`; exact source `' +
                         p['source'] + '`.\n\n' + p['policy']['compatibility'] +
                         '\n\nValidation profile: ' + p['profile'] + '; platform/archive/signature checks remain mandatory. Pin adoption is separate.')
                 pr = self.find_pr()
                 if not pr:
+                    raise Refusal('pr_ambiguous: reconcile with resume')
+            if pr.get('isDraft'):
+                if (p['profile'] == 'full'
+                        and 'release:full' not in {label['name'] for label in pr['labels']}):
+                    self.gh('pr', 'edit', str(pr['number']), '--add-label', 'release:full')
+                self.gh('pr', 'ready', str(pr['number']))
+                pr = self.find_pr()
+                if not pr or pr.get('isDraft'):
                     raise Refusal('pr_ambiguous: reconcile with resume')
             self.receipt('pr', 'complete', url=pr['url'], number=pr['number'])
             checks = self.pr_checks(pr)

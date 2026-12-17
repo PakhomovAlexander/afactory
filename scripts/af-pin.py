@@ -163,7 +163,7 @@ def release_key(root):
 
 
 def minisign_ed25519_flags(binary="minisign"):
-    """Minisign 2.x defaults to SLH-DSA (.minisig2) and requires -E for Ed25519."""
+    """Minisign 2.x defaults to SLH-DSA (.minisig2) and requires -E for Ed25519 keygen (-G)."""
     result = subprocess.run([binary, "-v"], capture_output=True, text=True, timeout=10)
     match = re.search(r"minisign\s+(\d+)\.", (result.stdout + result.stderr).strip())
     return ["-E"] if match and int(match.group(1)) >= 2 else []

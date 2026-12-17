@@ -367,7 +367,7 @@ jobs:
   lint:
     name: lint
     needs: [resolve, base, classes, container-probes, telemetry-build-smoke, telemetry-runtime-smoke]
-    if: always()
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -441,7 +441,7 @@ jobs:
   check:
     name: check (${{ matrix.os }})
     needs: [resolve, base, classes, container-probes, telemetry-build-smoke, telemetry-runtime-smoke]
-    if: always()
+    if: always() && !cancelled()
     strategy:
       fail-fast: false
       matrix:

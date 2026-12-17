@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -13,6 +13,9 @@ concurrency:
 
 jobs:
   validation:
+    # Skip transient draft release PR creation/labeling so --profile full starts
+    # exactly one CI run on ready_for_review instead of racing opened + labeled.
+    if: ${{ !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) }}
     uses: ./.github/workflows/validate.yml
     # A release pull request runs the Linux and macOS legs the release itself runs, so a
     # macOS-only failure stops it before its merge cuts the tag (v0.14.0-rc.2 was tagged and
@@ -21,4 +24,5 @@ jobs:
       release: ${{ startsWith(github.head_ref, 'release/') }}
 
   afl-native-reference:
+    if: ${{ !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) }}
     uses: ./.github/workflows/afl-native-reference.yml

@@ -95,8 +95,7 @@ if args[0] == 'api':
         comment = 'af v'+os.environ.get('COMMENT_VERSION', version)
         signature = assets / hashlib.sha256((secret + comment + sums).encode()).hexdigest()
         if not signature.exists():
-            ed = os.environ.get('MINISIGN_ED25519', '').split()
-            subprocess.run([os.environ['REAL_MINISIGN'], '-S', '-q', *ed, '-m', str(assets/'SHA256SUMS'),
+            subprocess.run([os.environ['REAL_MINISIGN'], '-S', '-q', '-m', str(assets/'SHA256SUMS'),
                 '-s', secret, '-t', comment, '-x', str(signature)], check=True)
         (assets/'SHA256SUMS.minisig').write_bytes(signature.read_bytes())
         if os.environ.get('BAD_SIGNATURE'): (assets/'SHA256SUMS').write_text(sums+'tamper')
@@ -255,8 +254,7 @@ class Repository(unittest.TestCase):
             subprocess.run(['minisign', '-G', '-W', *ed25519, '-p', str(key), '-s', str(secret)],
                            check=True, capture_output=True)
             self.env.update(FIXTURE_ASSETS=str(assets), FIXTURE_SECRET=str(secret),
-                            REAL_MINISIGN=shutil.which('minisign'),
-                            MINISIGN_ED25519=' '.join(ed25519))
+                            REAL_MINISIGN=shutil.which('minisign'))
             self.seed_evidence('0.2.0')
             self.git('add', '.')
             self.git('commit', '-qm', 'fixture')
