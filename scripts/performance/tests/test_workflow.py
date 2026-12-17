@@ -168,7 +168,7 @@ class RequiredPythonCompatibility(unittest.TestCase):
             self.assertEqual(key(gate, "needs"),
                              "[resolve, base, classes, container-probes, "
                              "telemetry-build-smoke, telemetry-runtime-smoke]")
-            self.assertEqual(key(gate, "if"), "always()")
+            self.assertEqual(key(gate, "if"), "always() && !cancelled()")
             text = "\n".join(gate)
             self.assertIn("scripts/test-classes.py aggregate", text)
             self.assertIn("--evidence target/class-receipts", text)
