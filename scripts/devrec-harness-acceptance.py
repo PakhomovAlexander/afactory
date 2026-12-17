@@ -121,14 +121,16 @@ class Acceptance(HarnessRecords):
             key = checkout / AF_PIN['RELEASE_KEY']
             key.parent.mkdir(parents=True)
             secret = checkout / 'fixture.key'
-            subprocess.run(['minisign', '-G', '-W', '-p', key, '-s', secret],
+            ed25519 = AF_PIN['minisign_ed25519_flags']()
+            subprocess.run(['minisign', '-G', '-W', *ed25519, '-p', key, '-s', secret],
                            check=True, capture_output=True)
             with self.assertRaisesRegex(ValueError, 'missing or unexpected signed release checksum evidence'):
                 adopt_published_pin(checkout, version)
             self.assertEqual(lock.read_bytes(), before)
 
             def sign():
-                subprocess.run(['minisign', '-S', '-q', '-s', secret, '-m', sums, '-t', f'af v{version}'],
+                subprocess.run(['minisign', '-S', '-q', *ed25519, '-s', secret, '-m', sums,
+                                '-x', f'{sums}.minisig', '-t', f'af v{version}'],
                                check=True, capture_output=True)
 
             sign()
@@ -257,9 +259,10 @@ class Acceptance(HarnessRecords):
             key.parent.mkdir(parents=True, exist_ok=True)
             key.unlink(missing_ok=True)
             secret = scratch / 'fixture-release.key'
-            run(['minisign', '-G', '-W', '-p', str(key), '-s', str(secret)])
-            run(['minisign', '-S', '-q', '-s', str(secret), '-m', str(sums),
-                 '-t', f'af v{version}'])
+            ed25519 = AF_PIN['minisign_ed25519_flags']()
+            run(['minisign', '-G', '-W', *ed25519, '-p', str(key), '-s', str(secret)])
+            run(['minisign', '-S', '-q', *ed25519, '-s', str(secret), '-m', str(sums),
+                 '-x', f'{sums}.minisig', '-t', f'af v{version}'])
             run([*git, 'add', '--', evidence.as_posix(), AF_PIN['RELEASE_KEY'].as_posix()])
         adopt_published_pin(checkout, version)
         if run([*git, 'status', '--porcelain']).stdout:

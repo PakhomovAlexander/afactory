@@ -162,6 +162,13 @@ def release_key(root):
     return read_release_file(path)
 
 
+def minisign_ed25519_flags(binary="minisign"):
+    """Minisign 2.x defaults to SLH-DSA (.minisig2) and requires -E for Ed25519."""
+    result = subprocess.run([binary, "-v"], capture_output=True, text=True, timeout=10)
+    match = re.search(r"minisign\s+(\d+)\.", (result.stdout + result.stderr).strip())
+    return ["-E"] if match and int(match.group(1)) >= 2 else []
+
+
 def signed_checksums(version, archives, evidence, key):
     """Verify the original publication bytes, then admit only this tag's complete inventory."""
     checksums, signature = evidence
@@ -170,7 +177,8 @@ def signed_checksums(version, archives, evidence, key):
         for name, body in zip((*CHECKSUM_FILES, "release.pub"), (*evidence, key)):
             (directory / name).write_bytes(body)
         result = subprocess.run(
-            ["minisign", "-V", "-q", "-m", CHECKSUM_FILES[0], "-p", "release.pub"],
+            ["minisign", "-V", "-q", "-m", CHECKSUM_FILES[0],
+             "-x", CHECKSUM_FILES[1], "-p", "release.pub"],
             cwd=directory, capture_output=True, timeout=30)
     if result.returncode:
         raise ValueError("release checksum signature does not verify against the release key")

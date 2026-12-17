@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import runpy
 from pathlib import Path
 import shutil
@@ -1485,9 +1486,17 @@ def fixture_archive(version, target):
     return f'af-v{version}-{target}.tar.gz'
 
 
+def _minisign_ed25519_flags(binary=None):
+    exe = binary or MINISIGN or 'minisign'
+    result = subprocess.run([exe, '-v'], capture_output=True, text=True, timeout=10)
+    match = re.search(r'minisign\s+(\d+)\.', result.stdout + result.stderr)
+    return ['-E'] if match and int(match.group(1)) >= 2 else []
+
+
 def sign_fixture_sums(secret_key, sums, version):
-    subprocess.run([MINISIGN, '-S', '-q', '-s', str(secret_key), '-m', str(sums),
-                    '-t', f'af v{version}'], check=True, capture_output=True)
+    subprocess.run([MINISIGN, '-S', '-q', *_minisign_ed25519_flags(MINISIGN),
+                    '-s', str(secret_key), '-m', str(sums),
+                    '-x', f'{sums}.minisig', '-t', f'af v{version}'], check=True, capture_output=True)
 
 
 def write_fixture_pin(source, targets, secret_key, version, publication=None):
@@ -1573,7 +1582,8 @@ def _release_cli_template(root):
     secret_key = base / 'release.key'
     public_key = source / 'crates/af/keys/release.pub'
     public_key.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([MINISIGN, '-G', '-W', '-s', str(secret_key), '-p', str(public_key)],
+    subprocess.run([MINISIGN, '-G', '-W', *_minisign_ed25519_flags(MINISIGN),
+                    '-s', str(secret_key), '-p', str(public_key)],
                    check=True, capture_output=True)
     (source / 'CHANGELOG.md').write_text(
         '# Changelog\n\n## [Unreleased]\n\n'
@@ -3729,19 +3739,20 @@ class ReleaseCLI(unittest.TestCase):
         public = runner / 'crates/af/keys/release.pub'
         def sign(*args):
             subprocess.run([minisign, *map(str, args)], check=True, capture_output=True)
-        sign('-G', '-W', '-s', secret, '-p', public)
+        ed25519 = _minisign_ed25519_flags(minisign)
+        sign('-G', '-W', *ed25519, '-s', secret, '-p', public)
         sums = runner / 'SHA256SUMS'
         signature = runner / 'SHA256SUMS.minisig'
-        sign('-S', '-s', secret, '-m', sums, '-t', 'original')
+        sign('-S', *ed25519, '-s', secret, '-m', sums, '-x', signature, '-t', 'original')
         retained = runner / 'retained'
         retained.mkdir()
         shutil.copytree(runner / 'dist', retained / 'dist')
         for name in ('SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh'):
             shutil.copyfile(runner / name, retained / name)
         original = signature.read_bytes()
-        sign('-S', '-s', secret, '-m', sums, '-t', 'different valid signature')
+        sign('-S', *ed25519, '-s', secret, '-m', sums, '-x', signature, '-t', 'different valid signature')
         self.assertNotEqual(signature.read_bytes(), original)
-        sign('-V', '-m', sums, '-p', public)
+        sign('-V', '-m', sums, '-x', signature, '-p', public)
         remote_assets = runner / 'remote'
         remote_assets.mkdir()
         shutil.copyfile(signature, remote_assets / signature.name)

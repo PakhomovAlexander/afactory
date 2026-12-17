@@ -453,7 +453,10 @@ else:
         key = root / 'crates/af/keys/release.pub'
         key.parent.mkdir(parents=True)
         secret = scratch / 'release.key'
-        run(['minisign', '-G', '-W', '-p', str(key), '-s', str(secret)])
+        minisign_ver = subprocess.run(['minisign', '-v'], capture_output=True, text=True, timeout=10)
+        ver_match = re.search(r'minisign\s+(\d+)\.', minisign_ver.stdout + minisign_ver.stderr)
+        ed25519_flags = ['-E'] if ver_match and int(ver_match.group(1)) >= 2 else []
+        run(['minisign', '-G', '-W', *ed25519_flags, '-p', str(key), '-s', str(secret)])
         git('remote', 'add', 'origin', 'https://github.com/fixture/repo.git')
         git('add', 'crates/af/keys/release.pub')
         git('commit', '-qm', 'fixture release verification key')
@@ -468,7 +471,8 @@ else:
                 f'{digest}  {rows[target]}\n' for target, digest in sorted(digests.items())
                 if target != missing))
             (assets / 'SHA256SUMS.minisig').unlink(missing_ok=True)
-            run(['minisign', '-S', '-q', '-m', str(assets / 'SHA256SUMS'), '-s', str(secret),
+            run(['minisign', '-S', '-q', *ed25519_flags, '-m', str(assets / 'SHA256SUMS'),
+                 '-x', str(assets / 'SHA256SUMS.minisig'), '-s', str(secret),
                  '-t', 'af ' + tag])
             names = [*rows.values(), 'SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh']
             (assets / 'release.json').write_text(json.dumps({

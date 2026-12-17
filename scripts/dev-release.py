@@ -1431,6 +1431,7 @@ class Controller:
             # Read back public bytes, never trust presence or API digest alone.
             self.gh('release', 'download', tag, '--pattern', name, '--dir', assets, '--clobber')
         run(['minisign', '-V', '-q', '-m', assets / 'SHA256SUMS',
+             '-x', assets / 'SHA256SUMS.minisig',
              '-p', self.tree / 'crates/af/keys/release.pub'])
         sums = {}
         for line in (assets / 'SHA256SUMS').read_text().splitlines():

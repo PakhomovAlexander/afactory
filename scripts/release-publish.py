@@ -50,6 +50,7 @@ def publish(tag, source, files, notes):
     if {p.name for p in files if p.suffix == '.gz'} != expected_archives:
         raise ValueError('platform archive inventory differs from reviewed policy')
     subprocess.run(['minisign', '-V', '-q', '-m', 'SHA256SUMS',
+                    '-x', 'SHA256SUMS.minisig',
                     '-p', 'crates/af/keys/release.pub'], check=True)
     sums = dict((name, checksum) for checksum, name in
                 (line.split() for line in Path('SHA256SUMS').read_text().splitlines()))

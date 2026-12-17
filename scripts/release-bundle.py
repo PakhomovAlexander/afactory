@@ -64,6 +64,7 @@ def restore(tag, source):
                 or str(provenance['run_id']) != str(origin['id'])):
             raise ValueError('signed bundle provenance differs')
         subprocess.run(['minisign', '-V', '-q', '-m', str(root / 'SHA256SUMS'),
+                        '-x', str(root / 'SHA256SUMS.minisig'),
                         '-p', 'crates/af/keys/release.pub'], check=True)
         shutil.rmtree('dist')
         shutil.copytree(root / 'dist', 'dist')
