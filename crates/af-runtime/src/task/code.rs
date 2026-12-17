@@ -2414,6 +2414,47 @@ AF_TOOLCHAIN_SNAPSHOT ",
                 .is_some_and(|result| result["status"] != "passed")
         });
         let acceptance = super::source::task_acceptance(cas, &input.plan_id)?;
+        let summaries = checks
+            .iter()
+            .filter_map(|(name, id)| {
+                let value = cas.get_json(id).ok()?;
+                let status = match value.get("status").and_then(|v| v.as_str())? {
+                    "passed" => af_contracts::task::verification::TaskCheckStatusV2::Passed,
+                    "failed" => af_contracts::task::verification::TaskCheckStatusV2::Failed,
+                    "not_run" => af_contracts::task::verification::TaskCheckStatusV2::NotRun,
+                    _ => return None,
+                };
+                let exit_code = value
+                    .get("exit_code")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok());
+                let duration_ms = value.get("duration_ms").and_then(|v| v.as_u64());
+                let reason = value
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if s.len() <= 512 {
+                            s.to_string()
+                        } else {
+                            let mut end = 512;
+                            while !s.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            s[..end].to_string()
+                        }
+                    });
+                Some((
+                    name.clone(),
+                    af_contracts::task::verification::TaskCheckSummaryV2 {
+                        status,
+                        exit_code,
+                        duration_ms,
+                        reason,
+                    },
+                ))
+            })
+            .collect();
         let mut receipt = TaskCheckReceiptV2 {
             plan_id: input.plan_id.clone(),
             snapshot_id: snapshot_id.clone(),
@@ -2421,6 +2462,7 @@ AF_TOOLCHAIN_SNAPSHOT ",
             outcome: ReceiptOutcomeV1::Inconclusive,
             checks,
             stopped,
+            summaries,
             acceptance,
         };
         receipt.outcome = self.check_outcome(cas, &receipt)?;

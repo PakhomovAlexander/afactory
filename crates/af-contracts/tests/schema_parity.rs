@@ -604,6 +604,7 @@ fn task_verification_contracts_preserve_negative_results_and_require_positive_ev
             outcome,
             checks: std::collections::BTreeMap::from([("unit".into(), id.clone())]),
             stopped: Default::default(),
+            summaries: Default::default(),
             acceptance: None,
         };
         check.validate().unwrap();
