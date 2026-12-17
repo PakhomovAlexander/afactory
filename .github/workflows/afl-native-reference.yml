@@ -57,7 +57,7 @@ jobs:
           mkdir -p stage5e
           rustup target add "$AF_REFERENCE_TARGET"
           if [[ "$AF_REFERENCE_TARGET" == x86_64-pc-windows-msvc ]]; then
-            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=/Brepro"
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=/Brepro -C link-arg=/EMITTOOLVERSIONINFO:NO -C link-arg=/DEBUG:NONE -C link-arg=/NOCOFFGRPINFO"
           fi
           cargo build --locked -p af-connector --bins --target "$AF_REFERENCE_TARGET"
           python -I scripts/issue-sync-ref.py export "$AF_REFERENCE_TARGET" \
