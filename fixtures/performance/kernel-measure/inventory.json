@@ -96,6 +96,16 @@
    "size": 1128
   },
   {
+   "path": ".config/devrec/.devrec/fragments/contract-families-afl-ext-test-report.json",
+   "sha256": "sha256:724d5977c384b4fef5322e21b5595ad6d18b99b4196e06e2aafd661c299fc608",
+   "size": 891
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/contract-families-afl-pool-worker-evidence.json",
+   "sha256": "sha256:dd466cf31e80e418e18056fba74923f8c065b0a609c52597cd09b66d4eeaec7a",
+   "size": 1340
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/contract-families-afl-publication-integration.json",
    "sha256": "sha256:91da45ef9a263e38a671b1911876c2becada008c22e0c310cb9e07317685d558",
    "size": 1410
@@ -107,7 +117,7 @@
   },
   {
    "path": ".config/devrec/.devrec/fragments/contract-families-afl-structural-replay.json",
-   "sha256": "sha256:1950753f97d95a286982ede1fbee6e573b3a5ccf85f9f7fe49dff41262743516",
+   "sha256": "sha256:0d3afff879d47aff72919946b28facbfc26724119e19d141df399f39fea132ab",
    "size": 939
   },
   {
@@ -921,6 +931,16 @@
    "size": 432
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-2f1d6fe8c366384d6b80ec529115bf5d.json",
+   "sha256": "sha256:f3e852b42dbb9423ef3e1e86517a1ca10edc929baed141ac17381fca72ecb078",
+   "size": 921
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-33617298c075f9d1ae3cdc2717b893fe.json",
+   "sha256": "sha256:df70ba4cefee18cae62781bbf99e6b955888e4b3e9406a7da18b82625728fe5a",
+   "size": 585
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-43c11f978262abed0ad9436459982eda.json",
    "sha256": "sha256:d78d172ace2bed19a316ab17b6a745df5e68ad11aa13b693a047e76f46279321",
    "size": 602
@@ -946,6 +966,11 @@
    "size": 415
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-779e691c591e2cc243e0291476e1af0a.json",
+   "sha256": "sha256:77c365d16afd1f8f100e9a8c904ca5fcf0eef3d269a9153c57560787c4ac70d6",
+   "size": 509
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-7c915d0b67ccfb6d58c08a6a1a51ef24.json",
    "sha256": "sha256:9813ea9fc8da6cd4bb8359a57beae13fc840ddb28717e2a1900658e886bc665e",
    "size": 1472
@@ -966,6 +991,11 @@
    "size": 402
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-8c22b86344602c5f060f5b197f955243.json",
+   "sha256": "sha256:4b88eb542214f1d8ba2fc72a6010406956eb9865256d1226cea53949a878b630",
+   "size": 518
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-8d8839ed1b9806c4bddac9a7d7821248.json",
    "sha256": "sha256:dea0cbb03e4781ae4ff2e8572de3dd41523ae9c45fc23d001bbc7d927f98dbc8",
    "size": 507
@@ -976,9 +1006,19 @@
    "size": 411
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-8fe858be9742595d52e0b224bddab3ee.json",
+   "sha256": "sha256:1d9d6f1cb45a0e8aa64ec963ca306146ecbd08e4c64605c01a1167ccfea2b271",
+   "size": 581
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-996337b03cad77ed20692bb40a4d1a2f.json",
    "sha256": "sha256:2286e25e08bf0abfa6f08283eb7ea4c8a5560df707b41c5734d3666c7aeefcd4",
    "size": 775
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-9d05133266787d6f7383cc9d912c7fb3.json",
+   "sha256": "sha256:e9ed39a3f3fdd3f0894f25c146f10c1e42dd5343d014a708edea0c45441cf9a4",
+   "size": 593
   },
   {
    "path": ".config/devrec/.devrec/fragments/docs-abd246ed32ea56b020ea2c848eaffc6f.json",
@@ -996,6 +1036,11 @@
    "size": 921
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-b50697024ca03e4fe02cc794541b6268.json",
+   "sha256": "sha256:56af103fe00e074a3054cee03fe56cc6a7c91c151b38eacfdceef0b56e268b75",
+   "size": 552
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-b51c93320c29c115c59a0804ca012359.json",
    "sha256": "sha256:05b0ee7b3e82f656aea0d7fe9453cf867829dde59d0f13127f4e3b99fc1164fe",
    "size": 454
@@ -1007,13 +1052,23 @@
   },
   {
    "path": ".config/devrec/.devrec/fragments/docs-bbdd24c5576dca1d.json",
-   "sha256": "sha256:06a32f50b57600d1abc18a054e9a6d23482f25d3be4ff5f4122f80e04c3aafa1",
+   "sha256": "sha256:50e728371d99ff7455ef924369ca3120c6d57fc49a05cf2868712e8099105dde",
    "size": 1060
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-be03451568ba9d748e4e15ee4e815bb1.json",
+   "sha256": "sha256:19f8a134a77057de671b894fea49d83f10124ccaeff92c231f78742d69059ed6",
+   "size": 565
   },
   {
    "path": ".config/devrec/.devrec/fragments/docs-classify-afl-engine-approval-91bcb6cb693d.json",
    "sha256": "sha256:e42548776facc05f520307539d362c8ae2c1d2ecf9081d3e0aecdff5d74ba4be",
    "size": 455
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-d20373647c0420baf686e4214440c04e.json",
+   "sha256": "sha256:209313f280c3100697eba2b08f4481da384779c6066522080123a4c1978952e4",
+   "size": 921
   },
   {
    "path": ".config/devrec/.devrec/fragments/docs-d32d0859c0e673fdda7e676d36726953.json",
@@ -1031,6 +1086,11 @@
    "size": 396
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-dd261c08bc374899458c6ccb396de148.json",
+   "sha256": "sha256:dedc882b03dd5a8a10651150ec5cc248ca0de67e54c3f9bd9e1ef11a68255aad",
+   "size": 1125
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-e3069964a6ad5946.json",
    "sha256": "sha256:9e26b37ca14999951806a0a8e955f22188bf518a85bba8637d19c6ce30f0ef35",
    "size": 957
@@ -1041,14 +1101,39 @@
    "size": 534
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-e6a4d02c6248fd146bb023981c22a139.json",
+   "sha256": "sha256:703f2a66a56947ae9b73935f895047c213b0560bf7c266af7235014877012bd1",
+   "size": 428
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-ea8f6eaf9fe5f0119c6732c13c77348d.json",
+   "sha256": "sha256:5d4849d0cf50ef895bf59ee79367225ab9f4edae0496215f0d1babce70670c0c",
+   "size": 789
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-ed62c862303db8cf4968ce53d7064169.json",
    "sha256": "sha256:c289aea8229f83fea70ba185b39b2ff735e2d3c993db9d7d712c1e27583328cc",
    "size": 431
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-f86f662f84d6e364074b868ad88fe5f9.json",
+   "sha256": "sha256:aeca3426e79b4575614d0195e3e584ff1d63acbd8cf64b295b69d7ace2480905",
+   "size": 486
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-own-afl-cli-execution.json",
-   "sha256": "sha256:4d3df2862ab13d1aadc118b70d139d5f48959268bf37c453995785b7cfc231a5",
-   "size": 812
+   "sha256": "sha256:5fc8eb81335bcec8b4edcb11853b44c02221f4749f99556e9a52ee8098b9a390",
+   "size": 1019
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-own-afl-local-subrun-wake.json",
+   "sha256": "sha256:114635e8e93d4b2a6cf86471d0889359c91c2b0bc15df8717db13cea63001fde",
+   "size": 877
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-own-afl-local-subrun.json",
+   "sha256": "sha256:d789d3b3e016266bb4546010da93d1f4cb99eae1dc06f488cbc0adf8cd0856c5",
+   "size": 797
   },
   {
    "path": ".config/devrec/.devrec/fragments/docs-own-afl-offline-guide.json",
@@ -1084,6 +1169,11 @@
    "path": ".config/devrec/.devrec/fragments/docs-own-afl-simulation.json",
    "sha256": "sha256:20df5d793d343e1ae6f633c3d2dfec0ef34b5c903cc294ca10726b46b1f9080a",
    "size": 727
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-own-afl-worker-invocation.json",
+   "sha256": "sha256:2b511c06d0b2d76a8dac9d7e99e6131dadc522e952f6e163fd3f6d39ca55c1f9",
+   "size": 808
   },
   {
    "path": ".config/devrec/.devrec/fragments/performance-measure-perf_canonical_serialize_small-e0f0410bb586.json",
@@ -2706,6 +2796,21 @@
    "size": 341
   },
   {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-af-connector-bin-issue-sync-ref-6f7ae3862407.json",
+   "sha256": "sha256:e064f27eb6c83d1df59d4983b3973cb81a6090cf40c736e2288f102978709b7f",
+   "size": 377
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-af-connector-bin-issue-sync-ref-host-510a77e32d3c.json",
+   "sha256": "sha256:ee3de4b8bc69ccb05e48bf744b8bbd9e51640d5604e26c8abb37aeae5314f8c7",
+   "size": 397
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-af-connector-issue-sync-ref-cc8fbcbec61c.json",
+   "sha256": "sha256:6c124ab244199b94298ff0e8e4e501888d2648996b4c607b3eb90ba02dae4101",
+   "size": 361
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/tests-binaries-af-contracts-b143636ba8da.json",
    "sha256": "sha256:cb15bc26cabfe3cbc803dcb1577b66aac3918ee6fcb6fb8eefc27c020ae1f83b",
    "size": 299
@@ -2729,6 +2834,21 @@
    "path": ".config/devrec/.devrec/fragments/tests-binaries-af-extension-0ff1c321f3fb.json",
    "sha256": "sha256:651401c642d01c081c258da9eb9e25f7d8570b65f04792bab8fa3df6f17632bf",
    "size": 299
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-af-gateway-bin.json",
+   "sha256": "sha256:3566b273f44c0db03f59e9d6d8613a176faf72ace7032a510c5dafb60d3a2d6a",
+   "size": 509
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-af-gateway-gateway.json",
+   "sha256": "sha256:2366aec7d0782a2cef0dde7fcf57c484d0df6e8a8c9c1f228335ddcbb4cfa672",
+   "size": 503
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-af-gateway.json",
+   "sha256": "sha256:70356b4b3e8a6eca1beb8df24bb9a81b1f0a7c27e58014968a248caae62845ce",
+   "size": 469
   },
   {
    "path": ".config/devrec/.devrec/fragments/tests-binaries-af-graph-835631f56c6b.json",
@@ -2956,9 +3076,54 @@
    "size": 507
   },
   {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-cluster-etcd-v2.json",
+   "sha256": "sha256:3c95d4d1a69131ba40871fead582b1958889262023a642393df4a78126f0dad3",
+   "size": 535
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-grant-suspend.json",
+   "sha256": "sha256:b34041faf65a483afd8ba6b45a68152c892062558d69d0f550650d7732e7dafa",
+   "size": 527
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-live-migration.json",
+   "sha256": "sha256:30fe69cbb0199cfdc63f265e6fb7630aacf39b3d07af5abe061d4fc1de36568b",
+   "size": 531
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-memory.json",
+   "sha256": "sha256:b5f100c2ff0411fdfa27f576203f759523099ab33144eb387fa8c3c0bc691d13",
+   "size": 499
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-monitor.json",
+   "sha256": "sha256:63d72f728a06cd39f2c43c0138864c1a93bf4471ea51957b43a6e651212cf2b5",
+   "size": 503
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-pool_dispatch.json",
+   "sha256": "sha256:34ccdc53524f6564f12840ca56d79b21623dedaf731ab2cb6812d0032f44608b",
+   "size": 527
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-reducer.json",
    "sha256": "sha256:2d85889545ecbb9ad41b863f68d9b36d795788a0df553ed7bdadc9fac7ebc90c",
    "size": 503
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-engine-subrun.json",
+   "sha256": "sha256:b4a4562d53e5c411678a7e11c5f5ffb697baed216716be8c3616630e149aa8d3",
+   "size": 499
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-lang-appendix-a-doctests.json",
+   "sha256": "sha256:304ff795d885a530b5833e64b3449f2483080eca592b8b6fbe814e51f80fd543",
+   "size": 543
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/tests-binaries-afl-sim-stage4b.json",
+   "sha256": "sha256:406192979b7263c53ffaad144e29d1df52cad979421c28637f8139b19b27a1ab",
+   "size": 491
   },
   {
    "path": ".config/devrec/.devrec/fragments/tests-exact-af-bin-af-self_optimizer-optimization_adapters-tests-codex_continued_ran-72806a07a804.json",
@@ -4296,6 +4461,11 @@
    "size": 319
   },
   {
+   "path": ".config/devrec/.devrec/fragments/tests-scripts-test-issue-sync-ref-py-4e02b0de56bb.json",
+   "sha256": "sha256:b4dbceb59f9ca041966332e73d26372175496e78e9fe068d25d17280936cdb1d",
+   "size": 335
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/tests-scripts-test-issue-workflows-py-6a80fc8d8404.json",
    "sha256": "sha256:408509e2617bd72cb023abc6f0bf1daa49e89f104379ad2651bfd78690d04471",
    "size": 339
@@ -4452,13 +4622,13 @@
   },
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:f8bb0e38c0491aed0d4b6900f9685ad9e2859aebe7665ddb81df39ff34661d7a",
-   "size": 77196
+   "sha256": "sha256:03fe7e1851c15cfc4058941df888c5ddccfa1b69173b98bba8e05fb3a15e397b",
+   "size": 77721
   },
   {
    "path": "Cargo.toml",
-   "sha256": "sha256:3077474b856e589a8b9e7985115aae4c1a60f96eaca310a11f67f7a383ed9fae",
-   "size": 3193
+   "sha256": "sha256:5292a230a67cba1d4d313ab4d127ecb85b9839ee2708ad538775e70e7b01db6e",
+   "size": 3219
   },
   {
    "path": "crates/af-attempt/Cargo.toml",
@@ -4472,13 +4642,18 @@
   },
   {
    "path": "crates/af-connector/Cargo.toml",
-   "sha256": "sha256:b21a0eb3c7f701fb104922d216a9764fc21a4af9048deedaf329d5de29225af7",
-   "size": 520
+   "sha256": "sha256:d1a8c46dc66555c03be039795b06037069ff222f447e10ff95c6abe598027e36",
+   "size": 761
+  },
+  {
+   "path": "crates/af-connector/build.rs",
+   "sha256": "sha256:c96032d24c97a7551438da37489688fb44280275130e7557a74809bcfca26293",
+   "size": 558
   },
   {
    "path": "crates/af-contracts/Cargo.toml",
-   "sha256": "sha256:bf41a656f4bbe92c684384a78ad67d8aeeaaea8ae995f1879fff6b085a4199d9",
-   "size": 1253
+   "sha256": "sha256:ae159166199374f14bbf28617f17dd98c24bc46c295b9be2c2bfa0164842bb8a",
+   "size": 1332
   },
   {
    "path": "crates/af-contracts/build.rs",
@@ -4497,8 +4672,13 @@
   },
   {
    "path": "crates/af-extension/Cargo.toml",
-   "sha256": "sha256:f8cf026143a2b20323b5b95f90c0f5a22b369d3dc7655553841ee09e6743a876",
-   "size": 773
+   "sha256": "sha256:ba16ba582bf884f59cc6c92cbe79b1faf4f2e9462e85b151426d24b46f789da8",
+   "size": 803
+  },
+  {
+   "path": "crates/af-gateway/Cargo.toml",
+   "sha256": "sha256:bf3e31029b603197f65c795d135ac8e2254890d5465291cb3ff20a51104b0fa9",
+   "size": 868
   },
   {
    "path": "crates/af-graph/Cargo.toml",
@@ -4517,8 +4697,8 @@
   },
   {
    "path": "crates/af-process/Cargo.toml",
-   "sha256": "sha256:d0b422b785894c73901df73c3bbab97bc800543da9db0e36a4a0663bdd25b6c1",
-   "size": 1269
+   "sha256": "sha256:c2af7fb8bd7001793c2e27dd9c807de2ea65e2bc9b82da382bb58c85d7e8080b",
+   "size": 1288
   },
   {
    "path": "crates/af-process/build.rs",
@@ -4652,8 +4832,8 @@
   },
   {
    "path": "crates/af/Cargo.toml",
-   "sha256": "sha256:cc74d3d74a44ebf0285783b6ca249182562850b305f3b4e519f72fff68852161",
-   "size": 4244
+   "sha256": "sha256:795d7b5b559318b2e68e72ba76cf095a4121fbe02d918f5d0d732106cda497a7",
+   "size": 4327
   },
   {
    "path": "crates/af/build.rs",
@@ -8602,8 +8782,8 @@
   },
   {
    "path": "scripts/performance/tests/test_kernel_guard.py",
-   "sha256": "sha256:df452855d120a65dbd7ebfc0d90fedbb71ba1d71add030cec81831a33560c207",
-   "size": 89294
+   "sha256": "sha256:0a888916666de2eb7169aa6da8d69df8bafe5e3922d45aa9c7caad30aeedef96",
+   "size": 89393
   },
   {
    "path": "scripts/performance/tests/test_local_calibration.py",
@@ -8792,8 +8972,8 @@
   },
   {
    "path": "scripts/performance/tests/test_telemetry_workflow.py",
-   "sha256": "sha256:2ea5abb9c3c66b9ccac501a8e21e54c551f83cefac70ec0d18beea6419773aab",
-   "size": 20557
+   "sha256": "sha256:92befe6aeacf1c3b00e81ab1b7b9f3899dae5f15f2733582a13cee51b3559e7b",
+   "size": 20573
   },
   {
    "path": "scripts/performance/tests/test_transport.py",
@@ -8817,8 +8997,8 @@
   },
   {
    "path": "scripts/performance/tests/test_workflow.py",
-   "sha256": "sha256:fa115817cbaf3858a4993e989fb539ec1b3196d3f48f259a148e47c2ca1d315b",
-   "size": 12024
+   "sha256": "sha256:46d5f45cca69789906e77c450e6810d9c0734874f84a0680572ab0a819e1d3dd",
+   "size": 12040
   },
   {
    "path": "scripts/performance/tests/tool_run_supervised.py",
@@ -8916,7 +9096,7 @@
    "size": 9295
   }
  ],
- "harness_digest": "sha256:ac413ef832d3f1ed4278055ac0116bb6638887214b0bde66fdc8b78e4ea7202f",
+ "harness_digest": "sha256:64c5fb83108171751897239c489e3d428316ee754cdde87cceb365232368d1f9",
  "inner_metric": "pending",
  "inner_metric_reason": "the selected inner metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",
