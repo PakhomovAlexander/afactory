@@ -42,7 +42,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(text.key(job, 'timeout-minutes'), '95')
         for gate in ('lint', 'check'):
             self.assertIn('telemetry-runtime-smoke', text.key(jobs[gate], 'needs'))
-            self.assertEqual(text.key(jobs[gate], 'if'), 'always()')
+            self.assertEqual(text.key(jobs[gate], 'if'), 'always() && !cancelled()')
         for step in text.steps(job):
             if any('uses:' in line for line in step):
                 action = next(line.split('uses: ', 1)[1].split()[0]
