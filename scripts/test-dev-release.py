@@ -412,8 +412,22 @@ if a[:2]==['pr','create']:
   d['pr_branch']=head
   d.pop('ci_merge',None)
   labels=[{'name':a[a.index('--label')+1]}] if '--label' in a else []
-  d['pr']={'number':1,'url':'https://example.test/pr/1','state':'OPEN','headRefOid':sha,'baseRefName':'main','mergeCommit':None,'isCrossRepository':False,'labels':labels}
+  d['pr']={'number':1,'url':'https://example.test/pr/1','state':'OPEN','isDraft':'--draft' in a,'headRefOid':sha,'baseRefName':'main','mergeCommit':None,'isCrossRepository':False,'labels':labels}
+  d.setdefault('pr_ops',[]).append(['create', '--draft' if '--draft' in a else 'ready', [l['name'] for l in labels]])
  effect('pr',create);print('https://example.test/pr/1');sys.exit(0)
+if a[:2]==['pr','edit']:
+ def edit():
+  if '--add-label' in a:
+   name=a[a.index('--add-label')+1]
+   if all(l['name']!=name for l in d['pr']['labels']):
+    d['pr']['labels'].append({'name':name})
+   d.setdefault('pr_ops',[]).append(['edit', name])
+ effect('pr_label',edit);sys.exit(0)
+if a[:2]==['pr','ready']:
+ def ready():
+  d['pr']['isDraft']=False
+  d.setdefault('pr_ops',[]).append(['ready'])
+ effect('pr_ready',ready);sys.exit(0)
 if a[:2]==['pr','checks']:
  if d.get('formal_checks') is None:
   print('no required checks reported on the release branch',file=sys.stderr);sys.exit(1)
@@ -1494,7 +1508,7 @@ def _minisign_ed25519_flags(binary=None):
 
 
 def sign_fixture_sums(secret_key, sums, version):
-    subprocess.run([MINISIGN, '-S', '-q', *_minisign_ed25519_flags(MINISIGN),
+    subprocess.run([MINISIGN, '-S', '-q',
                     '-s', str(secret_key), '-m', str(sums),
                     '-x', f'{sums}.minisig', '-t', f'af v{version}'], check=True, capture_output=True)
 
@@ -3470,6 +3484,31 @@ class ReleaseCLI(unittest.TestCase):
         self.assertEqual(evidence['plan']['profile'], 'full')
         self.assertEqual(self.data()['effects'].count('merge'), 1)
 
+    def test_full_profile_creates_draft_labels_then_marks_ready_and_recovers(self):
+        # Crash after draft creation, then after labeling, and prove resume finishes cleanly.
+        self.data(crash='pr:after')
+        self.assertNotEqual(self.cli('rc', '--profile', 'full', ok=False).returncode, 0)
+        self.assertTrue(self.data()['pr']['isDraft'])
+        self.assertEqual(self.data()['pr']['labels'], [])
+        self.assertEqual(self.data()['pr_ops'], [['create', '--draft', []]])
+
+        self.data(crash='pr_label:after')
+        self.assertNotEqual(self.cli('resume', ok=False).returncode, 0)
+        self.assertTrue(self.data()['pr']['isDraft'])
+        self.assertEqual(self.data()['pr']['labels'], [{'name': 'release:full'}])
+
+        self.data(crash='', checks='pass', ci_plan_labels=['release:full'])
+        self.cli('resume')
+        self.assertFalse(self.data()['pr']['isDraft'])
+        self.assertEqual(self.data()['pr']['labels'], [{'name': 'release:full'}])
+        self.assertEqual(self.data()['pr_ops'], [
+            ['create', '--draft', []],
+            ['edit', 'release:full'],
+            ['ready'],
+        ])
+        self.assertEqual(self.data()['effects'].count('pr'), 1)
+        self.assertEqual(self.data()['effects'].count('merge'), 1)
+
     def test_unlabeled_fast_pr_reuses_passing_run_behind_cancelled_duplicate(self):
         self.data(no_label=True, ci_run_id=20, ci_prior_run=True, ci_superseded=True,
                   checks='pending', ci_plan_missing=True, formal_checks='pending')
@@ -3743,14 +3782,14 @@ class ReleaseCLI(unittest.TestCase):
         sign('-G', '-W', *ed25519, '-s', secret, '-p', public)
         sums = runner / 'SHA256SUMS'
         signature = runner / 'SHA256SUMS.minisig'
-        sign('-S', *ed25519, '-s', secret, '-m', sums, '-x', signature, '-t', 'original')
+        sign('-S', '-s', secret, '-m', sums, '-x', signature, '-t', 'original')
         retained = runner / 'retained'
         retained.mkdir()
         shutil.copytree(runner / 'dist', retained / 'dist')
         for name in ('SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh'):
             shutil.copyfile(runner / name, retained / name)
         original = signature.read_bytes()
-        sign('-S', *ed25519, '-s', secret, '-m', sums, '-x', signature, '-t', 'different valid signature')
+        sign('-S', '-s', secret, '-m', sums, '-x', signature, '-t', 'different valid signature')
         self.assertNotEqual(signature.read_bytes(), original)
         sign('-V', '-m', sums, '-x', signature, '-p', public)
         remote_assets = runner / 'remote'

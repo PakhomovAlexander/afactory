@@ -215,6 +215,19 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
         self.assertIn('labeled, unlabeled', (workflows / 'ci.yml').read_text())
         self.assertNotIn('nobuild', (workflows / 'pr-report.yml').read_text())
 
+    def test_release_pr_workflow_prevents_opened_labeled_race_and_cancel_deadlock(self):
+        workflows = ROOT / '.github/workflows'
+        ci = (workflows / 'ci.yml').read_text()
+        self.assertIn('ready_for_review', ci)
+        guard = "!(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft)"
+        ci_jobs = workflow_text.jobs(ci)
+        for job_name in ('validation', 'afl-native-reference'):
+            self.assertIn(guard, workflow_text.key(ci_jobs[job_name], 'if') or '')
+        validate = (workflows / 'validate.yml').read_text()
+        val_jobs = workflow_text.jobs(validate)
+        for gate in ('lint', 'check'):
+            self.assertEqual(workflow_text.key(val_jobs[gate], 'if'), 'always() && !cancelled()')
+
     @fixture_umask()
     def check_nobuild_recipe(self, recipe, scratch, summary):
         records = PREFLIGHT.devrec_records
@@ -471,7 +484,7 @@ else:
                 f'{digest}  {rows[target]}\n' for target, digest in sorted(digests.items())
                 if target != missing))
             (assets / 'SHA256SUMS.minisig').unlink(missing_ok=True)
-            run(['minisign', '-S', '-q', *ed25519_flags, '-m', str(assets / 'SHA256SUMS'),
+            run(['minisign', '-S', '-q', '-m', str(assets / 'SHA256SUMS'),
                  '-x', str(assets / 'SHA256SUMS.minisig'), '-s', str(secret),
                  '-t', 'af ' + tag])
             names = [*rows.values(), 'SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh']
