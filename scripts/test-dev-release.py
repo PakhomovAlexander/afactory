@@ -1494,7 +1494,7 @@ def _minisign_ed25519_flags(binary=None):
 
 
 def sign_fixture_sums(secret_key, sums, version):
-    subprocess.run([MINISIGN, '-S', '-q', *_minisign_ed25519_flags(MINISIGN),
+    subprocess.run([MINISIGN, '-S', '-q',
                     '-s', str(secret_key), '-m', str(sums),
                     '-x', f'{sums}.minisig', '-t', f'af v{version}'], check=True, capture_output=True)
 
@@ -3743,14 +3743,14 @@ class ReleaseCLI(unittest.TestCase):
         sign('-G', '-W', *ed25519, '-s', secret, '-p', public)
         sums = runner / 'SHA256SUMS'
         signature = runner / 'SHA256SUMS.minisig'
-        sign('-S', *ed25519, '-s', secret, '-m', sums, '-x', signature, '-t', 'original')
+        sign('-S', '-s', secret, '-m', sums, '-x', signature, '-t', 'original')
         retained = runner / 'retained'
         retained.mkdir()
         shutil.copytree(runner / 'dist', retained / 'dist')
         for name in ('SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh'):
             shutil.copyfile(runner / name, retained / name)
         original = signature.read_bytes()
-        sign('-S', *ed25519, '-s', secret, '-m', sums, '-x', signature, '-t', 'different valid signature')
+        sign('-S', '-s', secret, '-m', sums, '-x', signature, '-t', 'different valid signature')
         self.assertNotEqual(signature.read_bytes(), original)
         sign('-V', '-m', sums, '-x', signature, '-p', public)
         remote_assets = runner / 'remote'

@@ -129,7 +129,7 @@ class Acceptance(HarnessRecords):
             self.assertEqual(lock.read_bytes(), before)
 
             def sign():
-                subprocess.run(['minisign', '-S', '-q', *ed25519, '-s', secret, '-m', sums,
+                subprocess.run(['minisign', '-S', '-q', '-s', secret, '-m', sums,
                                 '-x', f'{sums}.minisig', '-t', f'af v{version}'],
                                check=True, capture_output=True)
 
@@ -261,7 +261,7 @@ class Acceptance(HarnessRecords):
             secret = scratch / 'fixture-release.key'
             ed25519 = AF_PIN['minisign_ed25519_flags']()
             run(['minisign', '-G', '-W', *ed25519, '-p', str(key), '-s', str(secret)])
-            run(['minisign', '-S', '-q', *ed25519, '-s', str(secret), '-m', str(sums),
+            run(['minisign', '-S', '-q', '-s', str(secret), '-m', str(sums),
                  '-x', f'{sums}.minisig', '-t', f'af v{version}'])
             run([*git, 'add', '--', evidence.as_posix(), AF_PIN['RELEASE_KEY'].as_posix()])
         adopt_published_pin(checkout, version)

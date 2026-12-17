@@ -471,7 +471,7 @@ else:
                 f'{digest}  {rows[target]}\n' for target, digest in sorted(digests.items())
                 if target != missing))
             (assets / 'SHA256SUMS.minisig').unlink(missing_ok=True)
-            run(['minisign', '-S', '-q', *ed25519_flags, '-m', str(assets / 'SHA256SUMS'),
+            run(['minisign', '-S', '-q', '-m', str(assets / 'SHA256SUMS'),
                  '-x', str(assets / 'SHA256SUMS.minisig'), '-s', str(secret),
                  '-t', 'af ' + tag])
             names = [*rows.values(), 'SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh']
