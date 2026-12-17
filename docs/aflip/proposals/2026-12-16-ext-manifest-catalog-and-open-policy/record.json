@@ -1,0 +1,14 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-16-ext-manifest-catalog-and-open-policy",
+  "title": "Manifest-driven @ext/* static catalog and workflow-declared policy allowlists",
+  "kind": "package",
+  "status": "draft",
+  "steward": "Antigravity (draft author)",
+  "next_action": "Submit frozen draft (Astra advisory verdict: ready, 0 blockers) for formal Terra and Kimi design review and owner decision.",
+  "requires": [],
+  "supersedes": [],
+  "review": null,
+  "decision": null,
+  "availability": []
+}
