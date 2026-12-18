@@ -814,28 +814,25 @@ impl ProviderAdapter<'_> {
                 )?;
                 // Prove before dispatch that even the conservative 1-byte-per-token
                 // upper bound (body.len()) fits within the attempt's authorized
-                // token and cost ceilings, so provider spend cannot exceed the
-                // reserved budget on high-entropy inputs.
+                // token and cost ceilings (including the route's hard cost cap when
+                // hard enforcement is configured), so provider spend cannot exceed
+                // reserved or hard-capped limits on high-entropy inputs.
                 let turns = if self.config.codex_implementer.is_some() {
                     3u64
                 } else {
                     1u64
                 };
-                let worst_case_input = (body.len() as u64).max(input_limit);
-                let worst_case_tokens = worst_case_input
-                    .checked_add(u64::from(request.max_output_tokens))
-                    .and_then(|tokens| tokens.checked_mul(turns))
-                    .ok_or(afl_engine::storage::Error::Budget)?;
-                let worst_case_cost = route
-                    .pricing
-                    .maximum(worst_case_input, u64::from(request.max_output_tokens))
-                    .and_then(|cost| cost.checked_mul(turns))
-                    .ok_or(afl_engine::storage::Error::Budget)?;
-                if worst_case_tokens > call.pin.ceiling.tokens
-                    || worst_case_cost > call.pin.ceiling.cost_microusd
-                {
-                    return Err(afl_engine::storage::Error::Budget.into());
-                }
+                let hard_cap = matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard)
+                    .then_some(self.config.hard_cost_cap_microusd);
+                check_worst_case_budget(
+                    &route.pricing,
+                    body.len() as u64,
+                    input_limit,
+                    u64::from(request.max_output_tokens),
+                    turns,
+                    call.pin.ceiling,
+                    hard_cap,
+                )?;
                 Ok::<_, reducer::Error>(input_limit)
             })
             .transpose()?;
@@ -1065,6 +1062,32 @@ fn inference_request(arguments: &Value) -> std::result::Result<InferenceRequest,
     })
 }
 
+fn check_worst_case_budget(
+    pricing: &Pricing,
+    body_bytes: u64,
+    input_limit: u64,
+    output_tokens: u64,
+    turns: u64,
+    ceiling: Allowance,
+    hard_cost_cap_microusd: Option<u64>,
+) -> reducer::Result<()> {
+    let worst_case_input = body_bytes.max(input_limit);
+    let worst_case_tokens = worst_case_input
+        .checked_add(output_tokens)
+        .and_then(|tokens| tokens.checked_mul(turns))
+        .ok_or(afl_engine::storage::Error::Budget)?;
+    let worst_case_cost = pricing
+        .maximum(worst_case_input, output_tokens)
+        .and_then(|cost| cost.checked_mul(turns))
+        .ok_or(afl_engine::storage::Error::Budget)?;
+    let effective_cost_ceiling =
+        hard_cost_cap_microusd.map_or(ceiling.cost_microusd, |cap| ceiling.cost_microusd.min(cap));
+    if worst_case_tokens > ceiling.tokens || worst_case_cost > effective_cost_ceiling {
+        return Err(afl_engine::storage::Error::Budget.into());
+    }
+    Ok(())
+}
+
 const MAX_BYTES_PER_INPUT_TOKEN: u64 = 4;
 
 // Pre-flight check on serialized UTF-8 bytes before sending. The provider-reported
@@ -1162,6 +1185,28 @@ fn shared_model_request_checks_both_limits_after_rendering_memory() {
     let large_req = inference_request(&large_args).unwrap();
     assert!(bounded_model_body(&large_req, &schema, false, 262_144, 64_000).is_ok());
     assert!(bounded_model_body(&large_req, &schema, false, 262_144, 40_000).is_err());
+
+    // Hard-cap enforcement: declared input_limit (1000) fits hard_cost_cap (3000 microusd),
+    // and body_bytes (2500) fits the attempt ceiling (10000 microusd), but the byte-based
+    // worst-case cost (5100 microusd) exceeds hard_cost_cap and must be refused before dispatch.
+    let pricing = Pricing {
+        input: 2_000_000,
+        cached_input: 500_000,
+        output: 5_000_000,
+    };
+    let attempt_ceiling = Allowance {
+        cost_microusd: 10_000,
+        tokens: 10_000,
+    };
+    assert!(
+        check_worst_case_budget(&pricing, 1_000, 1_000, 20, 1, attempt_ceiling, Some(3_000))
+            .is_ok()
+    );
+    assert!(
+        check_worst_case_budget(&pricing, 2_500, 1_000, 20, 1, attempt_ceiling, Some(3_000))
+            .is_err()
+    );
+    assert!(check_worst_case_budget(&pricing, 2_500, 1_000, 20, 1, attempt_ceiling, None).is_ok());
 }
 
 fn messages(
