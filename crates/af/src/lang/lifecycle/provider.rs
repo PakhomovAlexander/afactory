@@ -800,18 +800,42 @@ impl ProviderAdapter<'_> {
         let input_limit = self
             .config
             .model_route()
-            .map(|_| {
+            .map(|route| {
                 let input_limit = arguments["context"]["max_tokens"]
                     .as_u64()
                     .ok_or(afl_engine::storage::Error::Budget)?;
                 let request = inference_request(&arguments)?;
-                bounded_model_body(
+                let body = bounded_model_body(
                     &request,
                     schema,
                     pi,
                     self.config.max_request_bytes,
                     input_limit,
                 )?;
+                // Prove before dispatch that even the conservative 1-byte-per-token
+                // upper bound (body.len()) fits within the attempt's authorized
+                // token and cost ceilings, so provider spend cannot exceed the
+                // reserved budget on high-entropy inputs.
+                let turns = if self.config.codex_implementer.is_some() {
+                    3u64
+                } else {
+                    1u64
+                };
+                let worst_case_input = (body.len() as u64).max(input_limit);
+                let worst_case_tokens = worst_case_input
+                    .checked_add(u64::from(request.max_output_tokens))
+                    .and_then(|tokens| tokens.checked_mul(turns))
+                    .ok_or(afl_engine::storage::Error::Budget)?;
+                let worst_case_cost = route
+                    .pricing
+                    .maximum(worst_case_input, u64::from(request.max_output_tokens))
+                    .and_then(|cost| cost.checked_mul(turns))
+                    .ok_or(afl_engine::storage::Error::Budget)?;
+                if worst_case_tokens > call.pin.ceiling.tokens
+                    || worst_case_cost > call.pin.ceiling.cost_microusd
+                {
+                    return Err(afl_engine::storage::Error::Budget.into());
+                }
                 Ok::<_, reducer::Error>(input_limit)
             })
             .transpose()?;
