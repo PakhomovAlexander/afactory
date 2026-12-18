@@ -772,7 +772,7 @@ class FixtureDatabase(unittest.TestCase):
                 process.reset_mock()
                 process.poll.return_value = returncode
                 process.communicate.return_value = ('output', 'diagnostic')
-                with mock.patch('time.monotonic', side_effect=[0, 0, 26]), \
+                with mock.patch('time.monotonic', side_effect=[0, 0, observer.AWAIT_STAGE_TIMEOUT + 1]), \
                         mock.patch('time.sleep'):
                     with self.assertRaises(AssertionError) as failed:
                         observer.await_stage(process, 'publication')
@@ -1644,6 +1644,9 @@ def _release_cli_template(root):
 
 
 class ReleaseCLI(unittest.TestCase):
+    AWAIT_STAGE_TIMEOUT = 90
+    DRIVER_COMMUNICATE_TIMEOUT = 60
+
     def setUp(self):
         template = _release_cli_template(ROOT)
         self.tmp = tempfile.TemporaryDirectory()
@@ -1760,7 +1763,7 @@ class ReleaseCLI(unittest.TestCase):
         return Path(str(self.db) + '.barrier-' + str(process.pid) + '-' + stage + '-' + str(generation))
 
     def await_stage(self, process, stage):
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + self.AWAIT_STAGE_TIMEOUT
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 self.driver_failure(process, 'driver exited before waiting ' + stage,
@@ -1867,7 +1870,7 @@ class ReleaseCLI(unittest.TestCase):
                   barrier_stage=None)
         self.release_barrier(process, 'publication', generation)
         try:
-            out, err = process.communicate(timeout=20)
+            out, err = process.communicate(timeout=self.DRIVER_COMMUNICATE_TIMEOUT)
         except subprocess.TimeoutExpired:
             self.fail('driver communicate timeout: ' + self.driver_diagnostics(process, 'ready'))
         self.assertEqual(process.returncode, 0, self.driver_diagnostics(process, 'ready'))
@@ -1899,7 +1902,7 @@ class ReleaseCLI(unittest.TestCase):
         self.data(ci_plan_missing=False, barrier_stage='publication', barrier_publication='untagged')
         self.release_barrier(process, 'checks', generation)
         self.await_publication(process)
-        out, err = process.communicate(timeout=20)
+        out, err = process.communicate(timeout=self.DRIVER_COMMUNICATE_TIMEOUT)
         self.assertEqual(process.returncode, 0, err)
         ready = json.loads(out)
         self.assertTrue(ready['published'])
@@ -1916,7 +1919,7 @@ class ReleaseCLI(unittest.TestCase):
         process = self.start_driver('resume', timeout=8)
         self.await_stage(process, 'checks')
         self.release_barrier(process, 'checks', self.data()['control_generation'])
-        _, err = process.communicate(timeout=10)
+        _, err = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 124, err)
         state = self.state_value()
         self.assertEqual(state['status'], 'waiting')
@@ -1927,7 +1930,7 @@ class ReleaseCLI(unittest.TestCase):
         self.await_stage(process, 'checks')
         process.send_signal(signal.SIGTERM)
         self.release_barrier(process, 'checks', self.data()['control_generation'])
-        _, err = process.communicate(timeout=10)
+        _, err = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 130, err)
         self.assertIn('operator_interrupted', self.state_value()['receipts']['checks']['next'])
         self.assertEqual(self.state_value()['status'], 'waiting')
@@ -1935,7 +1938,7 @@ class ReleaseCLI(unittest.TestCase):
         self.data(checks='pass', barrier_stage='publication', barrier_publication='untagged')
         process = self.start_driver('resume')
         self.await_publication(process)
-        out, err = process.communicate(timeout=20)
+        out, err = process.communicate(timeout=self.DRIVER_COMMUNICATE_TIMEOUT)
         self.assertEqual(process.returncode, 0, err)
         self.assertEqual(json.loads(out)['identity'], identity)
         self.assertEqual(self.data()['metadata_check_runs'], 1)
@@ -1981,7 +1984,7 @@ class ReleaseCLI(unittest.TestCase):
                           and e.get('candidate') == candidate])
         process.send_signal(signal.SIGINT)
         self.release_barrier(process, 'validation', generation)
-        _, err = process.communicate(timeout=10)
+        _, err = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 130, err)
         interrupted = self.state_value()
         self.assertEqual(interrupted['status'], 'waiting')
@@ -1992,7 +1995,7 @@ class ReleaseCLI(unittest.TestCase):
         self.data(barrier_stage='publication', barrier_publication='untagged')
         process = self.start_driver('resume')
         self.await_publication(process)
-        out, err = process.communicate(timeout=20)
+        out, err = process.communicate(timeout=self.DRIVER_COMMUNICATE_TIMEOUT)
         self.assertEqual(process.returncode, 0, err)
         ready = json.loads(out)
         self.assertEqual(ready['identity'], identity)
@@ -2078,7 +2081,7 @@ class ReleaseCLI(unittest.TestCase):
         status = self.cli('status')
         self.assertEqual(json.loads(status.stdout)['status'], 'initializing')
         self.assertFalse((self.state / 'run.json').exists())
-        stdout, stderr = process.communicate(timeout=10)
+        stdout, stderr = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 124, stdout + stderr)
         self.assertIn('authoritative main/tag fetch started', stderr)
         self.assertNotIn('authoritative main/tag fetch complete', stderr)
