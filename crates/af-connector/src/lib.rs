@@ -17,8 +17,9 @@ pub use af_extension::{
 pub use af_extension::{
     ArtifactMount, ConfinedInvocation, ConfinedOutput, HttpsInference, InferenceBinding,
     InferenceChallenge, InferenceContext, InferenceEndpoint, InferenceGrant, InferencePermit,
-    InferenceTransport, InferenceTransportError, Invocation, ReadOnlyMount, ReadPermit,
-    ReadWriteMount, UnixMount, node_prompt, receive_descriptors, recovered_response,
+    InferenceTransport, InferenceTransportError, Invocation, MAX_STREAM_RESPONSE_BYTES,
+    ReadOnlyMount, ReadPermit, ReadWriteMount, UnixMount, node_prompt, receive_descriptors,
+    recovered_response,
 };
 #[cfg(all(unix, not(test)))]
 mod overlay;
