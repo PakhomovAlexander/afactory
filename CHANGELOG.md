@@ -565,20 +565,18 @@ Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bund
   local process, so takeover can proceed while the old owner is stopped. Bind completion
   replay to the owner fence and allocate concurrent EventLog sequences during projection.
 
----
-kind: fixed
----
-Route `af-gateway` clock-probe subprocess reaps through `af_process::reap::output` and keep `every_child_reap_outside_af_process_is_locked` green across `af`, `af-extension`, and `af-gateway`.
-
----
-kind: fixed
----
-Fix macOS full-profile release CI compatibility for `minisign` 2.x (`-E` / `-x SHA256SUMS.minisig`), Homebrew dynamically linked `@rpath/libnode` detection in `kimi_cli_cases::confined_node`, `AF_REQUIRE_OVERLAY_CONFINEMENT` guarding in `bench_harness_adapter_*` tests, and deterministic Windows MSVC `/Brepro` linking for `afl-native-reference`.
-
----
-kind: fixed
----
-Prevent duplicate `opened` + `labeled` CI runs and cancelled-run macOS aggregator deadlocks on `--profile full` release PRs by creating full-profile release PRs as draft, attaching `release:full`, then marking ready (`ready_for_review`), skipping draft `release/*` runs in `ci.yml`, guarding `validate.yml` `lint`/`check` gates with `always() && !cancelled()`, and omitting `-E` from `minisign -S -s` fixture signing calls for minisign 2.x compatibility.
+- Route `af-gateway` clock-probe subprocess reaps through `af_process::reap::output` and keep
+  `every_child_reap_outside_af_process_is_locked` green across `af`, `af-extension`, and
+  `af-gateway`.
+- Fix macOS full-profile release CI compatibility for `minisign` 2.x (`-E` / `-x SHA256SUMS.minisig`),
+  Homebrew dynamically linked `@rpath/libnode` detection in `kimi_cli_cases::confined_node`,
+  `AF_REQUIRE_OVERLAY_CONFINEMENT` guarding in `bench_harness_adapter_*` tests, and deterministic
+  Windows MSVC `/Brepro` linking for `afl-native-reference`.
+- Prevent duplicate `opened` + `labeled` CI runs and cancelled-run macOS aggregator deadlocks on
+  `--profile full` release PRs by creating full-profile release PRs as draft, attaching
+  `release:full`, then marking ready (`ready_for_review`), skipping draft `release/*` runs in
+  `ci.yml`, guarding `validate.yml` `lint`/`check` gates with `always() && !cancelled()`, and
+  omitting `-E` from `minisign -S -s` fixture signing calls for minisign 2.x compatibility.
 
 ## [0.15.4] - 2026-12-09
 

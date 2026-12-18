@@ -1,0 +1,76 @@
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2027-12-31T00:00:00Z"
+
+[principals."principal:ci-owner@afactory.example"]
+pubkey = "minisign:RWTMl5P5tX15xPqvGV+pnSYSPo4GcQwng5wDXH2U9+tnIg41drriSW+x"
+
+[principals."principal:maintainer@afactory.example"]
+pubkey = "minisign:RWQo+JXN4nGgFe/r8fX06aij8ANFzee3OB2D7mRHGOF3irBW44Q845n8"
+
+[principals."principal:owner@afactory.example"]
+pubkey = "minisign:RWSzWX3dMlTKawsiiml8JwO+PkbsiYd9LxVOfSBlwSOZWdA2qB76nH22"
+
+[owners]
+ci_owners = ["principal:ci-owner@afactory.example"]
+maintainers = ["principal:maintainer@afactory.example", "principal:owner@afactory.example"]
+
+[identity_directory]
+"github:pakhomovalexander" = "principal:owner@afactory.example"
+
+[workflows.solve_issue_426]
+repositories = ["PakhomovAlexander/afactory"]
+allowed_ops = ["@af/git@1.apply_patch@1", "@af/git@1.checkout_worktree@1", "@af/git@1.open_pr@1", "@af/git@1.release_worktree@1", "@af/git@1.seal_snapshot@1", "@af/github@2.fetch_issue@2", "@af/review@1.evaluate_gate@1", "@af/review@1.verify_goal@1", "@std/agent@1.run@1", "@std/control@1.decide@1", "@std/exec@1.run@1", "@std/notify@1.send@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+all_of_groups = []
+protected_group = "ci_owners"
+protected_paths = [".cargo/**", ".github/**", "build.rs"]
+
+[packages."@af/git@1"]
+allowed_ops = ["apply_patch", "checkout_worktree", "open_pr", "release_worktree", "seal_snapshot"]
+allowed_effect_classes = ["read_only", "cas_mutation", "reconcilable_mutation"]
+protected_paths = [".cargo/**", ".github/**", "build.rs"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["independent", "observation"]
+
+[packages."@af/github@2"]
+allowed_ops = ["fetch_issue"]
+allowed_effect_classes = ["read_only"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["observation"]
+
+[packages."@af/review@1"]
+allowed_ops = ["evaluate_gate", "verify_goal"]
+allowed_effect_classes = ["read_only"]
+max_output_trust = "VerifiedOp"
+allowed_attestations = ["independent"]
+
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+max_output_trust = "VerifiedOp"
+
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+
+[packages."@std/exec@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+max_output_trust = "VerifiedOp"
+
+[packages."@std/notify@1"]
+allowed_ops = ["send"]
+allowed_effect_classes = ["idempotent_notify"]
+max_output_trust = "VerifiedOp"
+
+[[root_signatures]]
+signer = "owner"
+signature = "untrusted comment: signature from minisign secret key\nRUSQhs9RrS706npn5jzYJhMRtDTqhp3Qu0+emUTyGimBJyI4n9wYopEuCToIOuEgri5esJlwgl7curKzbAAXQmd/Hvb7QU37HAU=\ntrusted comment: timestamp:1797504093\tfile:.tmp_preimage.jcs\thashed\nyPb4iQPBNSrG+dA04nCnS8x92ldXBVxF8tvdX3ME1jnsEA8pN6SSp///8vJ2KVmudihqMkV4Cbw63QoM+pQ0Aw==\n"
+
+[[policy_admin_signatures]]
+signer = "policy"
+signature = "untrusted comment: signature from minisign secret key\nRUSE5BqFr89VnHCXKoXEiMgrP6YWBb0m+Ncjcvh0y7jG0Zh0P6LJ96NNi+LTn0ibvcg09cbQJWJobX4zKm0X+JTWaHeck0HnAgE=\ntrusted comment: timestamp:1797504093\tfile:.tmp_preimage.jcs\thashed\n8sv8o0BjczJXa2VtpE2mTcEX6BOHJP5iLmGjybpaOhRLOPbg9py5hfVrw6+sKIxhByjs5QzpoXnIxzKt2vExDg==\n"

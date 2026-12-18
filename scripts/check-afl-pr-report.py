@@ -115,10 +115,18 @@ def check(args):
     publisher = publisher.decode('ascii').strip() if publisher is not None else None
     if publisher is not None and not re.fullmatch(r'[A-Za-z0-9_-]+(?:\[bot\])?', publisher):
         raise Refused('trusted setup has an invalid publisher login')
+    mode_raw = base_input(args.repo, base['sha'], 'publisher-mode', optional=True)
+    publisher_mode = mode_raw.decode('ascii').strip() if mode_raw is not None else 'dedicated'
+    if publisher_mode not in ('dedicated', 'shared-maintainer'):
+        raise Refused('trusted setup has an invalid publisher mode')
     author = (pull.get('user') or {}).get('login') or ''
     body = pull['body'] or ''
-    if not (publication_branch or (publisher and author.casefold() == publisher.casefold())
-            or event_claim or MARKER in body):
+    author_requires_afl = (
+        publisher_mode == 'dedicated'
+        and bool(publisher)
+        and author.casefold() == publisher.casefold()
+    )
+    if not (publication_branch or author_requires_afl or event_claim or MARKER in body):
         print('AFL run report: not required for this pull request')
         return False
 

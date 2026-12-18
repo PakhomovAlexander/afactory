@@ -1,0 +1,15 @@
+{
+  "minimum_serial": 1,
+  "roots": {
+    "threshold": 1,
+    "keys": {
+      "owner": "minisign:RWSQhs9RrS706nnmzxZtRMZU+iqhWueOm8sHYk2wlOx+3LzOHWj5rbxM"
+    }
+  },
+  "policy_admins": {
+    "threshold": 1,
+    "keys": {
+      "policy": "minisign:RWSE5BqFr89VnEMQkzVxsfveZN5XXXh49qOKWgshNmdwMOva+1lGYEm+"
+    }
+  }
+}
