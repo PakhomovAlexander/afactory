@@ -797,7 +797,14 @@ impl ProviderAdapter<'_> {
         self.materialize_memory_context(call, &mut arguments)?;
         let schema = result_schema.unwrap_or(&self.config.harness.result_schema);
         let pi = self.config.pi.is_some();
-        let input_limit = self
+        let turns = if self.config.codex_implementer.is_some() {
+            3u64
+        } else {
+            1u64
+        };
+        let hard_cap = matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard)
+            .then_some(self.config.hard_cost_cap_microusd);
+        let preflight = self
             .config
             .model_route()
             .map(|route| {
@@ -817,13 +824,6 @@ impl ProviderAdapter<'_> {
                 // token and cost ceilings (including the route's hard cost cap when
                 // hard enforcement is configured), so provider spend cannot exceed
                 // reserved or hard-capped limits on high-entropy inputs.
-                let turns = if self.config.codex_implementer.is_some() {
-                    3u64
-                } else {
-                    1u64
-                };
-                let hard_cap = matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard)
-                    .then_some(self.config.hard_cost_cap_microusd);
                 check_worst_case_budget(
                     &route.pricing,
                     body.len() as u64,
@@ -833,7 +833,7 @@ impl ProviderAdapter<'_> {
                     call.pin.ceiling,
                     hard_cap,
                 )?;
-                Ok::<_, reducer::Error>(input_limit)
+                Ok::<_, reducer::Error>((input_limit, body))
             })
             .transpose()?;
         let scoped_connector = result_schema
@@ -850,13 +850,19 @@ impl ProviderAdapter<'_> {
             timeout: deadline.saturating_duration_since(Instant::now()),
             cancellation: call.cancellation,
         };
-        if let Some((route, input_limit)) = self.config.model_route().zip(input_limit) {
+        if let Some((route, (input_limit, expected_body))) =
+            self.config.model_route().zip(preflight)
+        {
             let mut transport = ModelTransport {
                 adapter: self,
                 https,
                 pricing: &route.pricing,
                 schema,
                 input_limit,
+                turns,
+                ceiling: call.pin.ceiling,
+                hard_cost_cap_microusd: hard_cap,
+                expected_body,
                 usage: None,
             };
             let result = scoped_connector
@@ -910,6 +916,10 @@ struct ModelTransport<'a> {
     pricing: &'a Pricing,
     schema: &'a Value,
     input_limit: u64,
+    turns: u64,
+    ceiling: Allowance,
+    hard_cost_cap_microusd: Option<u64>,
+    expected_body: String,
     usage: Option<Allowance>,
 }
 
@@ -926,6 +936,22 @@ impl InferenceTransport for ModelTransport<'_> {
             pi,
             context.binding.max_request_bytes,
             self.input_limit,
+        )
+        .map_err(|_| InferenceTransportError)?;
+        // Bind the dispatched wire body to the exact preflight-authorized body and
+        // re-verify the 1-byte/token worst-case budget against the kernel-owned
+        // attempt ceiling and hard cap before any HTTPS egress.
+        if body != self.expected_body {
+            return Err(InferenceTransportError);
+        }
+        check_worst_case_budget(
+            self.pricing,
+            body.len() as u64,
+            self.input_limit,
+            u64::from(request.max_output_tokens),
+            self.turns,
+            self.ceiling,
+            self.hard_cost_cap_microusd,
         )
         .map_err(|_| InferenceTransportError)?;
         // The request and parser are the same for production HTTPS and the disposable fixture.
@@ -1207,6 +1233,51 @@ fn shared_model_request_checks_both_limits_after_rendering_memory() {
             .is_err()
     );
     assert!(check_worst_case_budget(&pricing, 2_500, 1_000, 20, 1, attempt_ceiling, None).is_ok());
+
+    // Harness-submitted larger message: preflight body fits 1100-token ceiling, while
+    // a substituted 2000-byte body passes the 4x byte bound for 1000 tokens but exceeds
+    // the 1100-token worst-case ceiling and must be refused before dispatch.
+    let tight_ceiling = Allowance {
+        cost_microusd: 10_000,
+        tokens: 1_100,
+    };
+    let preflight_args = json!({
+        "model": "gpt-6.2-sol", "effort": "medium", "max_output_tokens": 100,
+        "context": { "include": ["a".repeat(200)] }
+    });
+    let preflight_req = inference_request(&preflight_args).unwrap();
+    let preflight_body = bounded_model_body(&preflight_req, &schema, false, 4096, 1_000).unwrap();
+    assert!(
+        check_worst_case_budget(
+            &pricing,
+            preflight_body.len() as u64,
+            1_000,
+            100,
+            1,
+            tight_ceiling,
+            None,
+        )
+        .is_ok()
+    );
+    let larger_args = json!({
+        "model": "gpt-6.2-sol", "effort": "medium", "max_output_tokens": 100,
+        "context": { "include": ["a".repeat(2_000)] }
+    });
+    let larger_req = inference_request(&larger_args).unwrap();
+    let larger_body = bounded_model_body(&larger_req, &schema, false, 4096, 1_000).unwrap();
+    assert_ne!(larger_body, preflight_body);
+    assert!(
+        check_worst_case_budget(
+            &pricing,
+            larger_body.len() as u64,
+            1_000,
+            100,
+            1,
+            tight_ceiling,
+            None,
+        )
+        .is_err()
+    );
 }
 
 fn messages(
