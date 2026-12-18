@@ -16,6 +16,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub const MAX_STREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Exact route selected by the host. An SDK transport also receives this binding.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,7 +391,22 @@ impl HttpsInference {
         context: InferenceContext<'_>,
         body: &str,
     ) -> Result<Vec<u8>, InferenceTransportError> {
-        self.post(context, body, &[])
+        self.post_bounded(context, body, &[], context.binding.max_response_bytes)
+    }
+
+    /// Exchange a streaming JSON/SSE model response whose raw wire stream may exceed the
+    /// single-frame connector response limit before the host extracts a compact final value.
+    pub fn post_json_stream(
+        &mut self,
+        context: InferenceContext<'_>,
+        body: &str,
+        max_stream_bytes: usize,
+    ) -> Result<Vec<u8>, InferenceTransportError> {
+        let limit = max_stream_bytes.clamp(
+            context.binding.max_response_bytes,
+            MAX_STREAM_RESPONSE_BYTES,
+        );
+        self.post_bounded(context, body, &[], limit)
     }
 
     /// Relay the Kimi CLI's request identity while keeping authorization host-side.
@@ -408,14 +425,15 @@ impl HttpsInference {
         }) {
             return Err(InferenceTransportError);
         }
-        self.post(context, body, headers)
+        self.post_bounded(context, body, headers, context.binding.max_response_bytes)
     }
 
-    fn post(
+    fn post_bounded(
         &mut self,
         context: InferenceContext<'_>,
         body: &str,
         headers: &[(&str, &str)],
+        max_bytes: usize,
     ) -> Result<Vec<u8>, InferenceTransportError> {
         let binding = context.binding;
         if !context.is_active()
@@ -437,7 +455,6 @@ impl HttpsInference {
             IpAddr::V4(ip) => ip.to_string(),
             IpAddr::V6(ip) => format!("[{ip}]"),
         };
-        let max_bytes = binding.max_response_bytes;
         // curl's quoted config syntax needs both escapes. JSON emits no literal line breaks.
         let mut input = format!("header = \"Authorization: Bearer {}\"\n", self.bearer);
         let recovery = self.invocation.as_ref().and_then(|(identity, mode)| {

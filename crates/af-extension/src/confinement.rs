@@ -542,6 +542,9 @@ fn platform_overlay(
     git_entropy: bool,
 ) -> Result<Command, Error> {
     let mut command = bubblewrap()?;
+    // Mount an isolated /proc for the unshared PID namespace so confined Rust build
+    // scripts and test binaries can resolve /proc/self/exe without seeing host PIDs.
+    command.args(["--proc", "/proc"]);
     if git_entropy {
         // Bubblewrap adds nodev on regular binds and on --remount-ro.
         // Git needs an operable kernel entropy device for temporary files.

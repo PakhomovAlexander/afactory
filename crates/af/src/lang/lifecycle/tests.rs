@@ -6382,7 +6382,7 @@ workflow gated {
             let source = if mode == "too-large" {
                 // The rendered request with memory exceeds this token limit and
                 // remains inside the configured 4096-byte transport limit.
-                source.replace("max_tokens: 1024", "max_tokens: 550")
+                source.replace("max_tokens: 1024", "max_tokens: 100")
             } else {
                 source
             };

@@ -43,7 +43,7 @@ pub use broker::ReadPermit;
 pub use inference::{
     HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
     InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError,
-    recovered_response,
+    MAX_STREAM_RESPONSE_BYTES, recovered_response,
 };
 #[cfg(unix)]
 use protocol::{
