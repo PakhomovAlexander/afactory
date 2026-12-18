@@ -1493,6 +1493,29 @@ def hosted_afl_verification(af):
             check_hosted(dict(pr, body=BLOCK), code=1, diagnostic='expected one signed AFL envelope')
             check_hosted(dict(pr, body=BLOCK, head=dict(pr['head'], ref='ordinary')),
                          code=1, diagnostic='requires the configured publisher')
+            # In shared-maintainer mode, ordinary non-AFL PRs by the publisher do not require AFL
+            # evidence, while af-publication/* branches and AFL-claimed PRs still verify strictly.
+            (repo / '.af/afl-pr-report/publisher-mode').write_text('shared-maintainer\n')
+            git('add', '.af/afl-pr-report/publisher-mode')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '-q', '-m', 'enable shared-maintainer publisher mode')
+            shared_base = git('rev-parse', 'HEAD')
+            shared_pr = dict(pr, base=dict(pr['base'], sha=shared_base))
+            check_hosted(dict(shared_pr, body=BLOCK, head=dict(shared_pr['head'], ref='ordinary')),
+                         code=0, required=False, diagnostic='not required for this pull request')
+            check_hosted(dict(shared_pr, body=BLOCK, head=dict(shared_pr['head'], ref='release/v0.16.0')),
+                         code=0, required=False, diagnostic='not required for this pull request')
+            check_hosted(dict(shared_pr, body=BLOCK), code=1, diagnostic='expected one signed AFL envelope')
+            check_hosted(dict(shared_pr, body=signed, head=dict(shared_pr['head'], ref='ordinary')),
+                         code=1, diagnostic='requires the configured publisher')
+            (repo / '.af/afl-pr-report/publisher-mode').write_text('invalid-mode\n')
+            git('add', '.af/afl-pr-report/publisher-mode')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '-q', '-m', 'invalid publisher mode')
+            bad_mode_base = git('rev-parse', 'HEAD')
+            check_hosted(dict(pr, base=dict(pr['base'], sha=bad_mode_base)),
+                         code=1, diagnostic='invalid publisher mode')
+            git('checkout', '-q', '--detach', base)
             check_hosted(pr, live=dict(pr, body=BLOCK),
                          code=1, diagnostic='expected one signed AFL envelope')
             check_hosted(dict(pr, body=attach(sample['payload'], 'unsigned')),
