@@ -19,6 +19,567 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.16.0-rc.5] - 2026-12-18
+
+<!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 12, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 24 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `0d86ffa560b6f529b7cc09464263d47b7c0d7de2`; collected change notes follow.
+
+- Refuse PR descriptions in `scripts/check-pr-report.py` whose `af task report` final round or Receipt reports a failed gate, non-passing outcome, or unresolved blocker/major findings (#1347).
+
+- Add automatic bounded warm-cache reclamation when below `[storage] min_free_bytes`, run `storage::after_run()` after `af cluster worker run`, and enforce disk-floor reclamation before `af cluster worker advertise` and `af cluster worker run` (#1340).
+
+- Implement Stage 4A durable linearizable `KeyValue<K, V>` and `EventLog<T>` Memory in
+  `afl-engine` (`afl/store@20`), `afl-lang`, and `afl-ir`, including atomic `cas_put` with pre-CAS
+  `E_idem` replay, deterministic `(join_barrier_epoch, canonical_frame_key, local_seq)` `EventLog`
+  ordering, SHA-256 tenant scope keys, and conservative `E0407` verification across scopes.
+
+- Pass `AF_CHECK_CHANGED_FILES` from `af-runtime` local check dispatch and skip Rust build/fmt/clippy/nextest in `scripts/verify-body.sh --profile task` when all changed files are non-Rust (fail-closed) (#1351).
+
+- Add isolated async `crates/af-gateway` HTTP upload and webhook ingress daemon (Stage 5C) with
+  bounded UTC clock width and contiguous window `W` validation, durable SQLite `H_redelivery`
+  idempotent deduplication, `host_wait_token` early callback buffering, upfront header and payload
+  size limits, and `crates/af-redact` credential scrubbing while keeping `crates/afl-*` and
+  `crates/af-connector` free of any `af-gateway` or `af-telemetry` dependency.
+
+- Implement Stage 5A two-phase `MonitorEpoch` in `afl-lang`, `afl-ir` (`afl/ir@3` /
+  `afl/compilation@4`), and `afl-engine` (`afl/store@24`): mandatory `max_polls` validation on
+  `mode: on_diff`, durable quiet-poll `(poll_count, last_poll_digest, next_poll_at)` checkpoints,
+  atomic Phase-1 diff commit `(diff_epoch, Phase2Running, ev_payload_ref)`, external `until:`
+  predicate evaluation, and NTP slew-aware clock + `err_remote` deadline accounting.
+
+- Implement AFL Stage 7D: synchronous OTLP Span Links exporter in `crates/af` (preserving zero
+  `af-telemetry` edges in `crates/afl-*` and `crates/af-connector`), read-only live TUI monitor
+  `af lang watch <run-id>` (with deterministic `--once` and `--json` snapshot modes), read-only
+  `Store::inspect_run` snapshot queries in `afl-engine`, and the full Appendix A CI parser-closure
+  doctest suite in `crates/afl-lang/tests/appendix_a_doctests.rs`.
+
+- Add the AFL Improvement Proposal registry at `docs/aflip/README.md` with offline discovery,
+  validation, and records of design decisions and release availability. See the
+  [governance ADR](
+  https://github.com/PakhomovAlexander/afactory/blob/main/docs/adr/2026-12-09-aflip-governance.md).
+
+- Recover an installed AFL monitor watch from its original Connector receipt after a process
+  exits before committing the watch outcome. Recovery keeps the original observation and known
+  usage, preserves definitive failure backoff, and leaves attempts without valid evidence
+  unresolved.
+
+- Restore offline `af lang check` and `af lang validate` for compiled AFL documents
+  containing `on_tick` or `on_diff` monitors.
+
+- Keep AFL monitors on their original wall deadline across clock adjustment and reboot while
+  preserving the UTC bounds for signed authority, poll cadence and remote retention.
+  Persist consumed wall time and the highest signed-admission clock bound in `afl/store@29`
+  so a restart cannot replenish time already spent or revive expired authority.
+
+- Verify that an AFL run stays expired after a clock rollback, reboot, or Store reopen, and
+  exercise pending approvals, budget refusal, and signer exclusion on a fresh run.
+
+- Resume definitive AFL monitor watch failures with their original reservation, including when
+  the Connector charges less or reports zero usage. Resume preserves the recorded backoff and
+  charges each attempt once. The AFL Store format is now `afl/store@29`.
+
+- AFL monitors admit explicitly declared read-only watches, persist retry backoff and observation
+  timestamps across restarts, and skip missed polling slots. The signed CLI binds external
+  settlement observations to repository-scoped host sources and reports unavailable sources.
+- Apply the admitted slew bound to anchor-relative monitor deadlines after reboot and recover
+  interrupted installed Connector watches from their original durable result or failure receipt.
+  Store format 26 lets durably unsent watches dispatch once and leaves ambiguous attempts unresolved.
+
+- Align signed AFL execution checks with the monitor execution schema and verify that frozen
+  issue fetches are classified as read-only observations.
+
+- Document the ordered Stage 5A regression runs and their candidate and verifier identities.
+  See the [regression evidence](../docs/design/afl-v1/STAGE-5A-REGRESSION-EVIDENCE.md).
+
+- AFL lifecycle commands can send timestamped Span Links to an opt-in OTLP/HTTP receiver after
+  printing their result. The export uses one deadline and leaves no local telemetry file.
+- AFL watch preserves terminal layout and shows barrier epochs by their recorded frame. Grant
+  and monitor state appears only when supported by typed runtime records.
+
+- Show AFL subruns and export their trace links only when a completed host spawn effect and
+  the child header agree on the parent, child and spawn frame.
+- Stop live AFL watch when a durable denial cancels the run, including before the terminal
+  checkpoint is written.
+- Report invalid denial receipts and decision checkpoints as errors in AFL status and watch.
+- Run the AFL lifecycle and subrun regression in the offline gate, with a separate required
+  OpenTelemetry decoder qualification for Stage 7D.
+
+- Export AFL run spans when the run reaches a terminal state, using its recorded admission time
+  across pauses and separate `start`, `resume` and `decide` invocations.
+- Decode bounded OTLP collector responses and report partial rejection without changing the
+  lifecycle exit status. Escape control characters in human-readable AFL output paths.
+
+- Keep `af lang status` and `af lang watch` accurate across signed denials and resume. Structural
+  denials report cancellation as soon as they commit. Effect-bound denials leave the run active
+  while the workflow follows the selected branch.
+
+- Keep AFL watch active after an effect-bound denial and report structural cancellation even
+  when the decision checkpoint precedes the terminal checkpoint.
+
+- Validate formatting, Task policy and contract inventory before the local Task build. Add focused configuration checks and bounded test execution evidence.
+- Reject invalid review gates and reviewer roles in both project catalogs before build. Retain exact class commands and harness case names in bounded diagnostic chunks.
+- Exercise AFL machine-anchor precedence on provisioned hosts and run owner-anchor tests in isolated fixtures.
+- Validate installed and staged Task catalogs, package references and approved code policy
+  before compilation and in `make check-config`.
+- Check pinned Pipeline dependencies and the native Provider alias length limit in both catalogs.
+
+- Add a direct AFL Kimi Code CLI broker and a bounded review loop with strict simulations
+  for a clean candidate, one successful repair and exhaustion. The source route uses a
+  host-pinned CLI profile and a network-denied harness. The review loop declares its
+  timeouts and retry limits explicitly. Review and repair can share one provider
+  while retaining their distinct result contracts. The broker verifies private
+  OAuth file ownership and records supported standalone usage frames.
+  Real-model validation is pending.
+- Restore captured read-only AFL memory in provider turns, including direct
+  Kimi CLI prompts, under the configured request byte ceiling.
+- Admit read-only memory as the only provider context. Bound complete Codex and
+  Pi requests by the reserved input allowance before signing, and retain
+  observed usage from rejected model turns and direct Kimi CLI replies in `afl/store@29`.
+- Retain measured provider usage when AFL rejects benchmark attestations or endorsed triage
+  output. Reopening the Store preserves the observation and the original dispatch fence.
+- The signed Kimi patch fixture checks that valid content passes in isolation and that incomplete
+  check evidence rejects the patch on macOS.
+- The signed Kimi review and patch fixtures pin a private Node copy with explicit executable
+  permissions so the CI tool cache's file modes do not affect harness admission.
+- The prior Linux acceptance reported successful focused catalog, direct adapter, and strict
+  scenario runs. The implementation sandbox reported the following from `uname -a`.
+
+  ```text
+  Linux task-604 6.12.115+deb13.1-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.115-2 (2026-11-01) x86_64 GNU/Linux
+  ```
+
+  ```sh
+  cargo nextest run --locked -p af --test it catalog_digest::
+  cargo nextest run --locked -p af --bin af lang::lifecycle::tests::kimi_cli_cases
+  cargo nextest run --locked -p af --test it kimi_cli_review_loop_simulates_one_bounded_repair_and_disposes_worktrees
+  ```
+
+  The sandbox rerun passed the catalog and strict scenario tests. Both direct adapter fixtures
+  stopped at loopback socket setup with `Operation not permitted`.
+
+- `make release VERSION=…` accepts an explicit RC on the immediately following minor line from
+  published stable main. Implicit cuts still select the next patch line. See the
+  [release decision](
+  https://github.com/PakhomovAlexander/afactory/blob/main/docs/adr/2026-12-14-cut-next-minor-rc.md).
+
+- Refuse AFL benchmark evaluations when equal reports leave the candidate or retained winning
+  trial ambiguous. Check source lineage against the uniquely identified signed trial.
+
+- AFL benchmark patch attestations bind the measured tree reference, cumulative diff reference
+  and digest, and changed paths carried forward to publication.
+
+- AFL benchmark trials now measure a host-materialized candidate tree. The host verifies that
+  the reported diff recreates that tree from the original base before attesting changed paths
+  and protected-path status, including across stacked trials.
+- AFL verifies that the benchmark evaluator returns the host-prepared commit for the measured
+  tree and checks the commit again when a later trial reconstructs that predecessor.
+- Patch evaluators measure the read-only candidate tree outside the candidate's writable
+  scratch directory.
+
+- Keep the current AFL benchmark baseline usable when a later iteration repeats the winning
+  trial's signed report. Historical winner lookup checks producer chronology before uniqueness.
+
+- Preserve an unrelated suite's AFL benchmark baseline when all signed producers of a
+  rootless delta can be traced to another suite's prior winning baseline.
+
+- Keep a suite's AFL benchmark baseline available when an ambiguous historical delta
+  has only independently valid trial bindings to other suites' attested baselines.
+
+- Verify staged baseline patch bytes before signing and require the canonical zero-byte patch
+  reference and matching SHA-256 digest when the AFL engine admits a signed baseline receipt.
+
+- AFL patch evaluators receive the read-only cumulative patch and its artifact reference so they
+  can report stacked changes from the original base. The host still verifies the staged patch
+  against the measured tree before attesting.
+
+- Keep valid disjoint-suite baseline lookups working when a matching AFL benchmark trial
+  was recorded in a later iteration of the same search loop, including repeats of an
+  accepted winner in the baseline's ancestry.
+
+- AFL benchmark trials retain a local Git snapshot for the measured commit and return the
+  canonical cumulative patch and digest used by publication checks.
+
+- AFL benchmark runs capture the selected Git snapshots within the existing pack limit,
+  so deleted files in unrelated history no longer prevent measuring small snapshots.
+
+- Refuse to skip an ambiguous rootless AFL benchmark delta if any possible producer used a
+  superseded baseline, including at earlier links in the trial's ancestry.
+
+- Measure AFL benchmark baselines from the resolved branch commit in a private read-only
+  snapshot. Verify the evaluator's commit and canonical Git tree before attesting the result.
+- Issue AFL publication decisions and reports with observed UTC. Recheck the conservative
+  clock bound and live authority after preflight and before remote writes, and retain the
+  exact signed report with its reservation for read-only recovery.
+
+- Track the initial wall-budget clock sample for AFL publication preparation and dispatch
+  so rollback at the start of preflight prevents approval or publication.
+
+- Sign AFL publication reports with the host's observed dispatch time so they can be verified
+  immediately. The calibrated upper bound still governs approval expiry and wall budgets.
+- Refuse AFL publication when the dispatch clock rolls back or the dispatch sample grows stale
+  before a write. Recheck the signed opening authority and live revocations before merge.
+
+- AFL Git publication accepts typed SHA-1 commit IDs when opening and merging pull requests.
+  Sealed snapshots and benchmark trials report changed paths in publication's canonical spelling,
+  and benchmark trials retain the evaluator's exact verified cumulative patch reference and digest.
+  The publication regression verifies the signed PR report from a public workflow Pin and checks
+  that literal percent signs travel in exactly one canonical spelling.
+
+- Implement AFL Stage 4B attested benchmarking (`@af/bench@1`: `run_suite@1`, `run_patch@1` with
+  `attested_independent_of` backed by `harness_integrity_digest`, and `evaluate_delta@1`) and
+  `@std/agent@1.triage_untrusted@1` canonical JCS promotion checks across `afl-ir`, `afl-engine`,
+  and `afl-sim`, keeping `crates/afl-*` and `crates/af-connector` free of `af-telemetry`.
+- Fix Linux benchmark launch when the caller holds multi-digit file descriptors. The launcher
+  closes inherited descriptors above standard I/O before Bubblewrap starts. Benchmark failures
+  identify the candidate operation and exit status. Evaluator frames and descriptor transfers
+  use the same private Unix socket transport.
+- Make the confined benchmark smoke fixture apply its one-line patch using only the mounted
+  inputs and writable work directory. The test checks that the measured score and verified
+  harness digest are recorded together.
+- Record the verified evaluator executable digest in benchmark receipts and check the captured
+  adapter binding independently. Refuse to resume runs captured with the previous benchmark
+  binding. Clear Bubblewrap's injected working-directory variable before starting the confined
+  benchmark so the workload receives an empty environment.
+- Record the verified cumulative diff and protected-path status for stacked AFL benchmark trials,
+  including changes inherited from earlier trials.
+
+- AFL provider binding refusals identify the first mismatched field without exposing its values.
+
+- Let confined AFL extension workers on macOS read the page size needed by Rust at startup.
+  Seatbelt allows only the exact read-only `hw.pagesize_compat` query.
+
+- Refuse a direct AFL grant charge retry when its persisted suspend wait has lost the matching
+  charge, including at grant expiry.
+
+- `af lang help hook` lists `on_exhaust` as available and shows its supported filter forms.
+
+- Fix AFL grant-backed Git calls that use compiled SHA literals. Runtime bindings accept
+  canonical SHA-1 and SHA-256 values and preserve the exact spelling in signed arguments.
+
+- Add opt-in installed CLI coverage for AFL suspend-wait completion, authenticated callback
+  recovery across process restarts, and timeout cleanup.
+
+- Report `on_exhaust`, `on_drain`, and `on_timeout` and their filters as supported Stage 5 hooks
+  in `af lang help hook --json`.
+
+- Implement Stage 5B bounded `grant` ledger `(authority_instance_id, effect_id)` in `afl-lang`,
+  `afl-ir`, and `afl-engine` (`afl/store@24`) with explicit `authority`, verified resource `scope`,
+  `obligation`, `.settled` tracking, `on_exhaust`/`on_drain`/`on_timeout` hook dispatch, and
+  two-phase `Initiating(deadline_anchor) -> Suspended(min(deadline_anchor, suspended_at + suspend_timeout))`
+  `execution_mode = "suspend_wait"` RPC handshake with `reconcile_active_bound` Phase-2 accounting
+  and crash-safe resumption.
+
+- Recognize both benchmark root maps in AFL structural checkpoints so captured hooks pass schema
+  validation after suspend waits.
+
+- Stabilize AFL signed suspend and resume coverage across reboot, callback settlement, and
+  timeout replay. Validate the Stage 1 deferral and hook examples against the current
+  compilation schema.
+
+- Restore the Stage 5B build with mounted synchronous connector calls and keep endorsed triage
+  synchronous while supported operations retain `suspend_wait`.
+
+- Require matching native Apple Silicon startup proof alongside installed issue-sync RPC and
+  network evidence. Bind all four target receipts and bundles to an independently approved
+  manifest and lock. Clear stale eligibility reports before verification and publish the
+  replacement atomically after verification.
+- Require delegated authority for simulated named grants and classify issue-sync writes as
+  reconcilable mutations, preserving idempotent replay. Monitor IR uses `afl/ir@4` inside
+  `afl/compilation@5` ([decision](../docs/adr/2026-12-13-version-afl-monitor-ir.md)).
+- Enforce each simulated grant's issued send ceiling and bound resource. Require explicit host
+  approval and same-session reconciliation for mutations in the confined issue-sync package.
+- Bind issue-sync keys to their mutation arguments, preserve worker JSON-RPC errors, and enforce
+  the probe input limit and exact JSON types in native qualification evidence.
+- Simulate a silent diff baseline, quiet polls, distinct event epochs and bounded watch attempts.
+  Correct the Windows confinement helper's process attribute cleanup declaration.
+
+- Implement AFL Stage 5E domain packs (`@af/calendar@1`, `@af/media@1`, `@af/ledger@1`,
+  `@af/podcast@1`, `@af/release@1`), non-SHM JSON-RPC reference extension
+  `@ext/issue_sync_ref@1`, Windows AppContainer/WFP/JobObject/`win_ro_mapping` confinement
+  modules (`unsafe_code = "forbid"`), `afl/ext-test-report@1` with `cross_os_claim_eligible`
+  derivation, and 100-seed fault-injected simulation for `podcast-episode.afl`.
+
+- Persist issue-sync revisions and idempotency keys across confined worker exchanges in a private
+  host-selected scope. Reject empty platform confinement modes when building or verifying AFL
+  extension test reports.
+
+- Refuse issue-sync exchanges if a database switches to WAL during admission. Keep the rollback
+  journal mode stable through commit so a later status exchange can read the new revision.
+
+- Keep status-only issue-sync exchanges read-only and enforce the serialized status limit before
+  publishing a new store or committing revisions and idempotency keys. Require the restart
+  outcomes and transcripts in native issue-sync qualification receipts.
+
+- Refuse WAL-mode issue-sync databases before opening them for approved writes, preserving the
+  database, sidecars, revision and idempotency keys on refusal.
+
+- Keep simulated AFL tick monitors on their original cadence after watches and handlers.
+- Require verified grant scope expressions and control context when AFL monitors issue grants.
+
+- Package the AFL issue-sync reference executable and its operation schemas for Linux GNU,
+  Linux musl, macOS arm64, and Windows x86_64. CI qualifies each installed offline bundle
+  with native confinement and aggregates evidence from all four targets for the same revision.
+  The functional gate checks bundle and receipt admission. The reference host uses the confined
+  extension transport for bounded, supervised request and response batches.
+- Forward issue-sync mutation errors only after a same-session lookup confirms the effect is
+  absent. Withhold replies when that lookup fails to settle the mutation.
+- Fix the Windows native reference build by compiling the Unix connector implementation only
+  on Unix.
+
+- Restore the Stage 5E podcast simulation by using the promoted episode slug in the stalled
+  escalation and comparing typed triage values against the exact decision endorsement.
+
+- Verify AFL extension test reports against the admitted extension identity, manifest and complete
+  locked artifact set. Reclaim the Windows AppContainer profile and staged worker image when
+  the host terminates the launcher.
+
+- Classify the AFL issue-sync reference verifier binary in the functional test inventory.
+
+- Check live AFL suspend-wait adapter declarations against the signed operation pin before
+  preparation, polling, dispatch, and reconciliation.
+- Preserve each nested AFL drain hook and its captured bindings when replaying a completed frame.
+  Account for its loop epochs in the compiled execution limits.
+- Reject same-boot UTC rollback across Store reopen while preserving conservative wait and run
+  deadlines. The AFL Store now uses `afl/store@29` and structural checkpoints use
+  `afl/structural-checkpoint@5`.
+
+- Persist AFL suspend-wait reconciliation attempts and their active allowances in
+  `afl/store@31`. An adapter error or restart consumes the reservation. Initiation
+  and timeout reconciliation share the compiled limit, with one attempt held
+  for timeout reconciliation after an uncertain initiation.
+
+- Keep AFL callback registration and replay available to the CLI through the durable SQLite handoff
+  with the independent gateway daemon.
+- Preserve signed AFL trust pins when grants are absent or empty and include every populated grant
+  delegation in the signed trust body.
+
+- Validate a grant-backed AFL suspend wait before recording grant expiry or firing its timeout
+  hook. Recovery refuses mismatched wait identities, missing or mismatched grant charges, and
+  suspended waits or spent probes without a recorded launch.
+
+- Refuse AFL suspend-wait recovery when a spent reconciliation probe has no recorded operation
+  launch, preventing a second mutation after an interrupted initiation.
+
+- Run AFL `suspend_wait` calls through admitted subprocess connectors. Persist the wait identity
+  before sending, and resume from signed gateway callbacks or the compiled wait deadline.
+
+- Require signed delegation or an exact signed decision to issue an AFL grant. Commit issuance,
+  receipt consumption and the workflow checkpoint together, and enforce expiry when claiming a
+  first send. Claimed operations retain their original paid key for reconciliation.
+  AFL opens the new run-store format `afl/store@25` and refuses older stores.
+
+- Resume authenticated AFL waits across host reboots within their original run and wait
+  deadlines. Settle each loop obligation independently and replay pending cleanup after a restart.
+
+- The issue-sync reference host forwards a worker rejection when the matching lookup confirms
+  absence. A refused mutation leaves its key available for retry, and subsequent reads see the
+  last successful issue revision.
+
+- Keep the issue-sync reference manifest and schemas byte-identical across Git checkouts so the
+  aggregate verifier can compare Windows bundle contents with the pinned release inputs.
+
+- The Windows issue-sync reference host uses native launcher pipe supervision with the existing
+  AppContainer, network denial and JobObject confinement.
+
+- Reject positional arrays in AFL structural checkpoints during replay and live cutover.
+
+- Require the internal AFL journal worker to verify the committed Etcd journal head against
+  the run's admitted cluster and live fence through projection or recovery. The Etcd transport
+  accepts root-controlled curl installations in `/usr/bin` and `/usr/local/bin`.
+
+- AFL cluster journal recovery preserves pending writes when Etcd returns an inconsistent
+  single-key response. The private CLI journal worker checks the run's recorded Etcd binding
+  against protected host configuration before opening its SQLite writer.
+
+- Bind Stage 7A cluster batch receipts to the admitted shard inventory and error code
+  domain. Reject substituted receipt content before recovering or compacting a batch.
+- Guard every validated live HTTP Etcd receipt against concurrent deletion or replacement
+  before publishing a new owner fence or batch progress. Reserve a receipt credit for the
+  missing batch at the cursor so the bounded transaction can always drain a healthy window.
+- Reserve durable receipt credits before dispatch so out-of-order work can always
+  record its outcome. Guard incoming receipt CAS content and the empty receipt prefix
+  before committing or completing a batch.
+- Refuse Stage 7A batch initialization if a receipt appears for that batch before
+  its claim, window and owner fence can commit.
+
+- Require AFL structural checkpoint version 5 for replay. Captured state includes
+  the required decision-hook field under
+  [ADR-0145](../docs/adr/0145-read-only-what-this-release-writes-and-version-every-changed-shape.md).
+- Validate completed ordinary call checkpoints against their source effects and
+  typed results before publishing an AFL live migration target.
+
+- Refuse inconsistent Etcd quota and lock ranges before admitting Stage 7A writes. Report
+  post-commit revision drift and document the dedicated Etcd cluster required for the revision
+  floor.
+
+- AFL binds eligible reads delegated to explicitly pinned child workflows even when the root does
+  not call them. Installed status and resume accept the returned child ID through its parent
+  handoffs.
+- AFL reconstructs the root's remaining active allowance across nested suspension and restart
+  while enforcing its total wall deadline.
+
+- Resume a local AFL subrun with the same coordinator after an interruption between child
+  settlement and parent wake. A suspended child keeps its reserved return slot while replay
+  follows its existing handoff to a reconciled descendant.
+
+- Run pinned AFL child workflows through the local `af lang start` and `af lang resume` lifecycle,
+  with deterministic child identities and durable return values.
+
+- Fix AFL restart replay for a signed `git.open_pr` backed by a sealed local snapshot.
+
+- Bind placed connector and provider calls to their durable invocation identity and require
+  matching completion evidence from the pinned authority during recovery.
+- Recover a Linux worker volume after the kernel confirms that the previous connector's PID
+  namespace has terminated.
+- Fence local placed connectors and providers on the worker volume across client exit.
+  Verify namespace termination after a possible launch, including timeouts before hello.
+- Restart a crashed AFL worker on its original Unix socket while preserving invocation recovery
+  and excluding competing starters on the same endpoint.
+- On Linux, publish the worker endpoint after recording ownership so a crash during listener
+  startup also permits safe restart while preserving unrelated socket paths.
+
+- AFL restart replays completed decision hooks under their original frames after verifying
+  the registered hook, triggering decision and call binding in the committed prefix.
+
+- AFL live migration always verifies the committed prefix before cutover.
+  Restart reuses settled Git publication receipts and restores a missing
+  workflow checkpoint without sending the publication again.
+
+- Replay pinned source bindings when validating completed AFL decision-hook and review
+  verification calls during live migration. A mismatch in the original consumer keeps the
+  source fenced even when the journal already contains the call checkpoint.
+
+- Validate completed AFL decision-hook calls against the source execution binding and durable
+  result during restart. Preserve review publication evidence under the original hook frame
+  and keep the source fenced when effect replay evidence is invalid.
+
+- AFL restart can infer a named binding before a later call or the outputs
+  immediately after the last completed call. It reconstructs missing call
+  checkpoints from durable results and verifies the committed prefix before
+  admitting the target run.
+
+- AFL restart resumes recorded cutovers after interruption and reconciles admitted
+  effect receipts before handing ownership to the target pin. Unknown outcomes
+  keep the source fenced and are reported on retry. A missing source run returns
+  exit code 3 with an `af/error@2` document under `--json`.
+
+- Give Linux placed workers a bounded grace period to confirm namespace teardown before releasing
+  their launch fence. Preserve the exact observed cost and token counts of connector replies.
+
+- Bind AFL cluster batch admission to the ordered shard inventory and permitted error codes.
+  Reject oversized receipt contracts before dispatch and resume partial windows with the same
+  contract under the successor owner fence.
+
+- Implement Stage 4C `afl-env/1` homelab worker pool dispatch and placement admission in
+  `afl-engine` (`launch.lock`, worker readiness, hardware fingerprint/label/capacity checks, and
+  minimum disk-floor refusal), and enable `memory`, `@af/bench@1`, and `env.bench_pool` placement
+  so `autoresearch.afl` compiles and passes `af lang test --faults --seed 1..100`.
+- Load host-admitted worker adapters before serving pool requests. Coordinate local placement
+  and daemon dispatch on the worker volume, journal invocations and signed outcomes, and keep
+  the worker lease until a cancelled handler stops.
+- Record each client's run before reserving effects in the pool cancellation regression test.
+  Check that the worker journals the original run and idempotency key before reconciliation.
+- Record the sealed Stage 4C executable's read-only placed call and 500 passing autoresearch
+  fault-simulation case-seed combinations in the
+  [Stage 4C validation receipt](../docs/design/afl-v1/STAGE-4C-VALIDATION.md).
+- Reserve control capacity for worker lease release, retry interrupted release exchanges, and
+  fence local and remote placement when a worker crashes with an unconfirmed adapter exit.
+  Preserve pending invocations when the original adapter cannot confirm an outcome.
+- Record the installed provider harness namespace under the worker launch lock so interrupted
+  calls can recover their original completion after termination is verified. Settle successful
+  placed Connector calls with their signed usage when the worker supplies it.
+- Write portable compilations as `afl/compilation@4` with `afl/ir@3`. Require candidate-bound
+  contributor exclusions for issue-free PR approvals in autoresearch.
+
+- Implement AFL Stage 7B (`@std/control@1.spawn_subrun@1`) in `afl-ir` and `afl-engine`, enforcing
+  `max_subrun_depth <= 4` statically and at runtime, deterministic idempotent `child_run_id`
+  derivation recorded atomically under the parent fence before child dispatch, deadline and
+  cancellation propagation, deadlock-free reserved return slot capacity on `SubrunSuspended`,
+  atomic per-depth slot/byte/worker fit checks, orphaned child cleanup, and Gate 6 (`E0701`)
+  loop-multiplicity parent reacquisition, child admission wait, and split active vs suspended
+  child wall accounting. Nested subruns check the original requester identity while retaining
+  each child's deterministic execution ID for durable replay. Each child stays within the depth
+  delegated at its spawn, and recovery checks the recorded start against its admission window.
+  Resuming a run with a revoked requester or starter cancels its pending descendant subruns.
+
+- AFL restart validates both pinned programs and the target run admission
+  before fencing the source. Publication checkpoints require replay of the
+  original call and endorsement, including calls in decision hooks.
+- Restart can settle an interrupted Git publication through a lookup of the
+  original dispatch. An unknown outcome leaves the migration fenced and pending.
+
+- **AFL Stage 7C Live Migration Cutover & Paid-Key COW Index (`afl-engine`, `af`)**:
+  - Implemented the durable 4-state live migration cutover state machine (`CutoverPending -> Reconciling -> Committed | AbortedUnfenced`) with `verify_migration()` (pin/workflow/input compatibility, fence ownership, committed-prefix IR/arg equivalence, structural checkpoint lineage, and zero un-reconciled in-flight effects) and crash recovery at every transition boundary in `crates/afl-engine/src/migration/` backed by `afl/store@24`.
+  - Implemented the durable Paid-Key Copy-on-Write (COW) index (`paid_key_cow_lineage` and `paid_key_cow_overlay`) so migrated runs inherit committed paid/idempotent keys read-only without copying historical payloads while writing new mutations into a local overlay and failing closed on double-spend attempts.
+  - Wired `af lang restart --pin <pin> --from <run-id>` (also supporting `<run-id> --pin <pin> --from <step>`, `--store`, `--dry-run`, and `--json`) in `crates/af/src/lang.rs` and updated `crates/af/src/command_catalog.rs`.
+  - Restart safely releases the source fence for proven unlaunched reservations and restores
+    missing call checkpoints from durable results. Cutover requires completed-effect checkpoint
+    replay, and new calls account for cost and tokens across the committed run lineage.
+  - With no explicit step, restart accounts for completed effects as it installs the source fence.
+    Ordinary remote mutations recover through their pinned adapters, and a target verification
+    failure retains the fence while a potentially launched source effect is unresolved.
+
+- AFL subrun cleanup preserves the handoff chain to a durable ambiguous effect even when the
+  Store has no operation attempt for it. Safe branches can still settle.
+
+- Preserve a nested AFL subrun's active allowance during suspension, including across restart, while
+  enforcing its total wall deadline. Resume settles revoked subrun trees with the current trusted
+  time even after the pinned trust expires.
+- Check requester authority and cancellation before committing a child result, including after
+  its last frame has completed.
+- Keep unresolved AFL child effects reachable for reconciliation when cancellation races dispatch
+  and across repeated recovery after cancellation, expiry, or requester revocation.
+
+- Verify installed AFL subrun cleanup against the original ambiguous request with and without
+  launch bookkeeping. The CLI regression checks connector receipts and reuses the capacity
+  probe that was rejected while the original execution held the Store lease.
+  The engine regression retains one constrained coordinator through cancellation, expiry,
+  and revocation for both launch histories. A local retry reuses its original admission
+  and child expiry releases the settled descendant slots on that same coordinator.
+
+- Restore AFL child status for pending local subruns and subruns cancelled before admission.
+
+- Added the Stage 7A Cluster Etcd v2 slot coordinator (`afl_engine::cluster`) with fenced
+  `/af/v2/runs/<id>/slots/<slot_id>` (`< 1 KiB`), `/af/v2/runs/<id>/header` (`<= 192 KiB`),
+  window-anchored `/af/v2/runs/<id>/receipts/<for_batch_id>/<batch_idx>` (`sub_receipts[] < 48 KiB`)
+  with atomic `<= 64`-key `last_compacted_cursor` folding and deletion Txns, Etcd v3 MVCC
+  compaction and headroom budget enforcement, depth-partitioned `0..=4` slot quotas, and a
+  deterministic fault-injecting in-memory Etcd backend.
+- Keep Stage 7A Etcd transaction guards and bitmap chunks wire-bounded as receipt and
+  Merkle keys accumulate. Define the per-shard metadata allowance for receipt arrays smaller than 48 KiB
+  and acquire fenced root slots for host-admitted AFL starts and resumes.
+- Recover Stage 7A receipt windows using bounded Etcd key pages pinned to a single revision.
+- Detect external writes that leave a newer live key with one Etcd range comparison.
+- Encode Stage 7A sub-receipts below 48 KiB for batches of 256 shards with 128-byte shard
+  IDs and up to three bytes of error code per shard. Apply the same allowance on write and replay.
+- Register the Stage 7A batch receipt schema in the contract inventory and reject decoded
+  sub-receipts that exceed the per-entry allowance.
+- Let installed AFL root owners hand short clustered SQLite transactions to an independent
+  local process, so takeover can proceed while the old owner is stopped. Bind completion
+  replay to the owner fence and allocate concurrent EventLog sequences during projection.
+
+---
+kind: fixed
+---
+Route `af-gateway` clock-probe subprocess reaps through `af_process::reap::output` and keep `every_child_reap_outside_af_process_is_locked` green across `af`, `af-extension`, and `af-gateway`.
+
+---
+kind: fixed
+---
+Fix macOS full-profile release CI compatibility for `minisign` 2.x (`-E` / `-x SHA256SUMS.minisig`), Homebrew dynamically linked `@rpath/libnode` detection in `kimi_cli_cases::confined_node`, `AF_REQUIRE_OVERLAY_CONFINEMENT` guarding in `bench_harness_adapter_*` tests, and deterministic Windows MSVC `/Brepro` linking for `afl-native-reference`.
+
+---
+kind: fixed
+---
+Prevent duplicate `opened` + `labeled` CI runs and cancelled-run macOS aggregator deadlocks on `--profile full` release PRs by creating full-profile release PRs as draft, attaching `release:full`, then marking ready (`ready_for_review`), skipping draft `release/*` runs in `ci.yml`, guarding `validate.yml` `lint`/`check` gates with `always() && !cancelled()`, and omitting `-E` from `minisign -S -s` fixture signing calls for minisign 2.x compatibility.
+
 ## [0.15.4] - 2026-12-09
 
 <!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
