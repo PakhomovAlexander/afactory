@@ -627,7 +627,7 @@ impl Repository<'_> {
                 if is_binary_patch(&normalized) {
                     return Err(Error::AgentFailed);
                 }
-                self.git(
+                if let Err(Error::AgentFailed) = self.git(
                     &[
                         "apply",
                         "--cached",
@@ -636,8 +636,21 @@ impl Repository<'_> {
                         "--whitespace=nowarn",
                         "-",
                     ],
-                    Some(normalized),
-                )?;
+                    Some(normalized.clone()),
+                ) {
+                    self.git(
+                        &[
+                            "apply",
+                            "--cached",
+                            "--recount",
+                            "-C0",
+                            "--ignore-space-change",
+                            "--whitespace=nowarn",
+                            "-",
+                        ],
+                        Some(normalized),
+                    )?;
+                }
             }
             Err(error) => return Err(error),
         }
