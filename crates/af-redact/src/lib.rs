@@ -252,10 +252,12 @@ fn without_documentation_hosts(text: &str) -> std::borrow::Cow<'_, str> {
 /// object id or a SHA-256 digest (`sha256:` and 64 hex) is an identity, never a secret; both pass.
 /// High-precision credential check for structured model outputs (such as code patches and
 /// reviews) where ordinary source-code identifiers like `tokens: u64` or `key: &str` must
-/// not be rejected as secret assignments.
+/// not be rejected as secret assignments, while explicit passwords, wrapped tokens, and all
+/// other high-precision credential detectors remain enforced.
 pub fn looks_like_embedded_credential(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    mysql_password(&lower)
+    password_assignment(&lower)
+        || mysql_password(&lower)
         || url_userinfo(&lower)
         || bearer_token(&lower)
         || authorization_header(&lower)
@@ -266,11 +268,12 @@ pub fn looks_like_embedded_credential(line: &str) -> bool {
         || device_code(line, &lower)
         || ACCOUNT_PHRASES.iter().any(|phrase| lower.contains(phrase))
         || carries_auth_material(line.as_bytes())
+        || joined_words(line)
 }
 
 pub fn looks_like_credential(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    secret_assignment(&lower) || looks_like_embedded_credential(line) || joined_words(line)
+    secret_assignment(&lower) || looks_like_embedded_credential(line)
 }
 
 /// Whether a JSON member name, or an assignment's name, matches the secret-name rule: it holds
@@ -322,6 +325,31 @@ fn spaced_value(rest: &str) -> bool {
         && !PROSE_AFTER_PASSWORD.contains(&bare)
 }
 
+fn is_password_name(name: &str) -> bool {
+    SPACED_SECRET_NAME_PARTS
+        .iter()
+        .any(|part| name.contains(part))
+        || name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|segment| SECRET_NAME_SEGMENTS.contains(&segment))
+}
+
+fn password_assignment(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(start) = rest.find(is_name_char) {
+        let after_start = &rest[start..];
+        let end = after_start
+            .find(|c: char| !is_name_char(c))
+            .unwrap_or(after_start.len());
+        let (name, after) = after_start.split_at(end);
+        if is_password_name(name) && (assigned_after(after) || spaced_value(after)) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 fn secret_assignment(lower: &str) -> bool {
     let mut rest = lower;
     while let Some(start) = rest.find(is_name_char) {
@@ -333,13 +361,7 @@ fn secret_assignment(lower: &str) -> bool {
         if secret_name(name) && assigned_after(after) {
             return true;
         }
-        let spaced = SPACED_SECRET_NAME_PARTS
-            .iter()
-            .any(|part| name.contains(part))
-            || name
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|segment| SECRET_NAME_SEGMENTS.contains(&segment));
-        if spaced && spaced_value(after) {
+        if is_password_name(name) && spaced_value(after) {
             return true;
         }
         rest = after;
@@ -685,5 +707,11 @@ mod embedded_credential_tests {
         assert!(looks_like_embedded_credential(
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
         ));
+        assert!(looks_like_embedded_credential("sk- ant-api03-Xy7kL9mN2pQ4"));
+        assert!(looks_like_embedded_credential("password: hunter2"));
+        assert!(looks_like_embedded_credential(
+            "login alice password hunter2"
+        ));
+        assert!(looks_like_embedded_credential("DB_PW=hunter2"));
     }
 }

@@ -500,3 +500,67 @@ fn inference_recovery_requires_the_original_identity_and_version() {
     assert!(decode(&receipt).is_err());
     assert!(decode(&json!({"status":"unknown"})).is_err());
 }
+
+#[test]
+fn inference_response_screening_allows_code_identifiers_and_rejects_credentials() {
+    struct StaticTransport(Vec<u8>);
+
+    impl InferenceTransport for StaticTransport {
+        fn infer(
+            &mut self,
+            _context: InferenceContext<'_>,
+            _request: &InferenceRequest,
+        ) -> Result<InferenceResponse, InferenceTransportError> {
+            Ok(InferenceResponse {
+                bytes: self.0.clone(),
+                usage: InferenceUsage::Unknown {},
+            })
+        }
+    }
+
+    let request = InferenceRequest {
+        model: "fixture-model".into(),
+        effort: "low".into(),
+        max_output_tokens: 12,
+        messages: vec![crate::protocol::InferenceMessage {
+            role: crate::protocol::InferenceRole::User,
+            content: "fixture prompt".into(),
+        }],
+    };
+    let cancelled = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    let allowed = b"+    tokens: round.tokens,\n+    key: &str,\n".to_vec();
+    let mut ok_transport = StaticTransport(allowed.clone());
+    assert_eq!(
+        issue(binding(b"fixture binary")).consume(
+            &request,
+            &mut ok_transport,
+            deadline,
+            &cancelled
+        ),
+        crate::protocol::InferenceResult::Ok {
+            response: InferenceResponse {
+                bytes: allowed,
+                usage: InferenceUsage::Unknown {},
+            },
+        }
+    );
+
+    for secret in [
+        b"sk- ant-api03-Xy7kL9mN2pQ4".as_slice(),
+        b"password: hunter2".as_slice(),
+        b"login alice password hunter2".as_slice(),
+    ] {
+        let mut secret_transport = StaticTransport(secret.to_vec());
+        assert_eq!(
+            issue(binding(b"fixture binary")).consume(
+                &request,
+                &mut secret_transport,
+                deadline,
+                &cancelled
+            ),
+            crate::protocol::InferenceResult::Failed {}
+        );
+    }
+}
