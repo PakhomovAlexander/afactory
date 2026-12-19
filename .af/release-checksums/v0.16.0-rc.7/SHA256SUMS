@@ -1,0 +1,4 @@
+11ed0aaa16fe9b2fe7762459cbc029c6465ee126d670a59ed1ff8899aad57c82  af-v0.16.0-rc.7-aarch64-apple-darwin.tar.gz
+81c56d47d32d899d95f8ef78c2e464974be483fd57120a1ba243cceeaed79cf0  af-v0.16.0-rc.7-aarch64-unknown-linux-musl.tar.gz
+aa6b1b72fcbd2ff8db8a323e740c307be2b1680bd32b2f1ce7f6020c42f11265  af-v0.16.0-rc.7-x86_64-unknown-linux-musl.tar.gz
+fb1b4f6f17494160b30d09b611fe76772944836ae7ae301ed8595d9b117165c9  release-provenance.json
