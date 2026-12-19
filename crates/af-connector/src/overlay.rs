@@ -533,7 +533,7 @@ impl Repository<'_> {
             return Err(Error::MountUnavailable);
         }
         if !diff.is_empty() {
-            self.apply(diff)?;
+            self.apply_strict(diff)?;
         }
         if self.write_tree()? != tree.git_tree_sha {
             return Err(Error::InvalidResult);
@@ -600,11 +600,41 @@ impl Repository<'_> {
         Ok(output.stdout)
     }
 
-    fn apply(&self, patch: &[u8]) -> Result<(), Error> {
+    fn apply_strict(&self, patch: &[u8]) -> Result<(), Error> {
         self.git(
             &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
             Some(patch.to_vec()),
         )?;
+        // Check the actual index against the pinned base after each apply. Comparing the
+        // final cumulative diff alone would miss an out-of-scope change followed by a revert.
+        self.changed_paths()?;
+        Ok(())
+    }
+
+    fn apply(&self, patch: &[u8]) -> Result<(), Error> {
+        match self.git(
+            &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
+            Some(patch.to_vec()),
+        ) {
+            Ok(_) => {}
+            Err(Error::AgentFailed) if !patch.contains(&0) => {
+                // Model-authored unified diffs frequently have slightly off hunk counts
+                // or outer context lines; recount with -C1 and let seal() emit a strict
+                // canonical git diff while still enforcing path-scope confinement below.
+                self.git(
+                    &[
+                        "apply",
+                        "--cached",
+                        "--recount",
+                        "-C1",
+                        "--whitespace=nowarn",
+                        "-",
+                    ],
+                    Some(patch.to_vec()),
+                )?;
+            }
+            Err(error) => return Err(error),
+        }
         // Check the actual index against the pinned base after each apply. Comparing the
         // final cumulative diff alone would miss an out-of-scope change followed by a revert.
         self.changed_paths()?;
