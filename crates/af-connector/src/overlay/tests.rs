@@ -1074,3 +1074,52 @@ fn apply_refuses_recount_fallback_for_git_binary_patch_without_nul_bytes() {
         Err(Error::AgentFailed)
     ));
 }
+
+#[test]
+fn apply_normalizes_leading_space_before_model_diff_header() {
+    let fixture = Fixture::new();
+    let cancellation = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned(), "extra.txt".to_owned()]
+                .into_iter()
+                .collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+    let patch = concat!(
+        "diff --git a/answer b/answer\n",
+        "--- a/answer\n",
+        "+++ b/answer\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-before\n",
+        "+after\n",
+        " diff --git a/extra.txt b/extra.txt\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/extra.txt\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+hello\n",
+    );
+    let sealed = overlay
+        .snapshot(
+            fixture.pack.clone(),
+            None,
+            Some(patch.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .unwrap();
+    let diff = String::from_utf8(sealed.1).unwrap();
+    assert!(diff.contains("diff --git a/answer b/answer"));
+    assert!(diff.contains("diff --git a/extra.txt b/extra.txt"));
+    assert!(diff.contains("+hello"));
+}
