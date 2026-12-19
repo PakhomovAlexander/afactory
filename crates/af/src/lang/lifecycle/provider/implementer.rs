@@ -207,15 +207,13 @@ impl Configuration {
                 call,
             )?;
 
+            let expected_check = json!({"tree_ref": tree_ref, "profile": PROFILE});
             arguments["context"]["include"] = json!([format!(
-                "git.apply_patch returned {}. Call exec.run by returning that exact tree_ref and the task profile.",
+                "git.apply_patch returned {}. Call exec.run by returning {expected_check}.",
                 json!({"tree_ref": tree_ref, "patch_ref": patch_ref})
             )]);
-            let check = turn(
-                arguments.clone(),
-                Some(&action_schema(&["tree_ref", "profile"])),
-            )?;
-            if check != json!({"tree_ref": tree_ref, "profile": PROFILE}) {
+            let check = turn(arguments.clone(), Some(&check_action_schema(&tree_ref)))?;
+            if check != expected_check {
                 return Err(Error::PermitDenied.into());
             }
             let result = repository.check(&tree_ref, PROFILE, deadline, call)?;
@@ -270,6 +268,18 @@ fn action_schema(fields: &[&str]) -> Value {
         .map(|&name| (name.to_owned(), json!({"type": "string"})))
         .collect();
     json!({"type": "object", "required": fields, "additionalProperties": false, "properties": properties})
+}
+
+fn check_action_schema(tree_ref: &str) -> Value {
+    json!({
+        "type": "object",
+        "required": ["tree_ref", "profile"],
+        "additionalProperties": false,
+        "properties": {
+            "tree_ref": {"type": "string", "enum": [tree_ref]},
+            "profile": {"type": "string", "enum": [PROFILE]},
+        }
+    })
 }
 
 fn collect_turn_usage(
@@ -331,5 +341,23 @@ fn collects_observed_usage_through_a_rejected_later_turn() {
             cost_microusd: 220,
             tokens: 76
         })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn check_action_schema_pins_exact_tree_ref_and_profile() {
+    let tree_ref = "artifact:sha256:0123456789abcdef@application/vnd.afl.local-tree+json:617";
+    let schema = check_action_schema(tree_ref);
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["tree_ref", "profile"]));
+    assert_eq!(
+        schema["properties"]["tree_ref"],
+        json!({"type": "string", "enum": [tree_ref]})
+    );
+    assert_eq!(
+        schema["properties"]["profile"],
+        json!({"type": "string", "enum": [PROFILE]})
     );
 }
