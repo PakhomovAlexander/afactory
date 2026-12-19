@@ -964,3 +964,113 @@ fn benchmark_trial_verifies_cumulative_diff_against_the_materialized_tree() {
     assert_eq!(tree.changed_paths, [".github/workflows/ci.yml"]);
     fixture.clean();
 }
+
+#[test]
+fn apply_recounts_imprecise_hunk_headers_and_still_enforces_changed_paths() {
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancellation = AtomicBool::new(false);
+    let make_overlay = |changed_paths| {
+        let mut overlay = Overlay::new(
+            OverlayScope {
+                base_tree_ref: digest(&fixture.pack),
+                base_sha: fixture.base.clone(),
+                changed_paths,
+            },
+            fixture.git.clone(),
+            fixture.root.path().to_owned(),
+            BTreeMap::new(),
+            [],
+        )
+        .unwrap();
+        overlay.fixture_execute = Some(execute_fixture);
+        overlay
+    };
+    let overlay = make_overlay(["answer".to_owned()].into_iter().collect());
+    // Inaccurate hunk counts (99 instead of 1) fail strict git apply, but succeed under
+    // --recount -C1 and seal into a canonical strict diff accepted by restore().
+    let imprecise = b"--- a/answer\n+++ b/answer\n@@ -1,99 +1,99 @@\n-before\n+after\n";
+    let (tree, canonical) = overlay
+        .snapshot(
+            fixture.pack.clone(),
+            None,
+            Some(imprecise),
+            deadline,
+            &cancellation,
+        )
+        .unwrap();
+    assert_eq!(tree.changed_paths, ["answer"]);
+    // Replaying the sealed canonical diff via restore() succeeds strictly.
+    let (replayed, _) = overlay
+        .snapshot(
+            fixture.pack.clone(),
+            Some((&tree, &canonical)),
+            None,
+            deadline,
+            &cancellation,
+        )
+        .unwrap();
+    assert!(replayed == tree);
+    // Out-of-scope paths remain rejected even when --recount -C1 fallback runs.
+    let out_of_scope = b"--- a/other\n+++ b/other\n@@ -1,99 +1,99 @@\n-keep\n+changed\n";
+    assert!(matches!(
+        overlay.snapshot(
+            fixture.pack.clone(),
+            None,
+            Some(out_of_scope),
+            deadline,
+            &cancellation,
+        ),
+        Err(Error::PermitDenied)
+    ));
+}
+
+#[test]
+fn apply_refuses_recount_fallback_for_git_binary_patch_without_nul_bytes() {
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancellation = AtomicBool::new(false);
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned(), "bin.dat".to_owned()]
+                .into_iter()
+                .collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+    // NUL-free patch containing a `GIT binary patch` header combined with an inaccurate
+    // text hunk count must fail strictly without entering the `--recount -C1` fallback.
+    let mixed = concat!(
+        "diff --git a/bin.dat b/bin.dat\n",
+        "new file mode 100644\n",
+        "index 0000000..e69de29\n",
+        "GIT binary patch\n",
+        "literal 0\n",
+        "HcmV?d00001\n",
+        "\n",
+        "diff --git a/answer b/answer\n",
+        "--- a/answer\n",
+        "+++ b/answer\n",
+        "@@ -1,99 +1,99 @@\n",
+        "-before\n",
+        "+after\n",
+    );
+    assert!(!mixed.as_bytes().contains(&0));
+    assert!(matches!(
+        overlay.snapshot(
+            fixture.pack.clone(),
+            None,
+            Some(mixed.as_bytes()),
+            deadline,
+            &cancellation,
+        ),
+        Err(Error::AgentFailed)
+    ));
+}
