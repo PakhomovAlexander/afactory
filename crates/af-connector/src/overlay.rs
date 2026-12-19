@@ -618,9 +618,15 @@ impl Repository<'_> {
         ) {
             Ok(_) => {}
             Err(Error::AgentFailed) if !is_binary_patch(patch) => {
-                // Model-authored unified diffs frequently have slightly off hunk counts
-                // or outer context lines; recount with -C1 and let seal() emit a strict
-                // canonical git diff while still enforcing path-scope confinement below.
+                // Model-authored unified diffs frequently have slightly off hunk counts,
+                // outer context lines, or an accidental leading space before a file header;
+                // normalize leading-space diff headers, re-verify the binary guard, and
+                // recount with -C1 while seal() emits a strict canonical git diff and
+                // changed_paths() enforces path-scope confinement below.
+                let normalized = normalize_diff_headers(patch);
+                if is_binary_patch(&normalized) {
+                    return Err(Error::AgentFailed);
+                }
                 self.git(
                     &[
                         "apply",
@@ -630,7 +636,7 @@ impl Repository<'_> {
                         "--whitespace=nowarn",
                         "-",
                     ],
-                    Some(patch.to_vec()),
+                    Some(normalized),
                 )?;
             }
             Err(error) => return Err(error),
@@ -835,4 +841,60 @@ fn is_binary_patch(patch: &[u8]) -> bool {
             line == b"GIT binary patch"
                 || (line.starts_with(b"Binary files ") && line.ends_with(b" differ"))
         })
+}
+
+fn is_diff_file_header_continuation(line: &[u8]) -> bool {
+    let trimmed = line.strip_prefix(b" ").unwrap_or(line);
+    [
+        b"--- ".as_slice(),
+        b"+++ ".as_slice(),
+        b"index ".as_slice(),
+        b"new file mode ".as_slice(),
+        b"deleted file mode ".as_slice(),
+        b"old mode ".as_slice(),
+        b"new mode ".as_slice(),
+        b"rename from ".as_slice(),
+        b"rename to ".as_slice(),
+        b"copy from ".as_slice(),
+        b"copy to ".as_slice(),
+        b"similarity index ".as_slice(),
+        b"dissimilarity index ".as_slice(),
+        b"Binary files ".as_slice(),
+        b"GIT binary patch".as_slice(),
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Strip an accidental single leading space before `diff --git ` (and any immediately
+/// following git file-header lines) when a model-authored unified diff mistakes a file
+/// header boundary for a context line.
+fn normalize_diff_headers(patch: &[u8]) -> Vec<u8> {
+    let lines: Vec<&[u8]> = patch.split_inclusive(|&b| b == b'\n').collect();
+    let mut out = Vec::with_capacity(patch.len());
+    let mut in_header = false;
+    for (idx, &line) in lines.iter().enumerate() {
+        if let Some(rest) = line.strip_prefix(b" diff --git ")
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| is_diff_file_header_continuation(next))
+        {
+            out.extend_from_slice(b"diff --git ");
+            out.extend_from_slice(rest);
+            in_header = true;
+            continue;
+        }
+        if line.starts_with(b"diff --git ") {
+            out.extend_from_slice(line);
+            in_header = true;
+            continue;
+        }
+        if in_header && is_diff_file_header_continuation(line) {
+            out.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
+            continue;
+        }
+        in_header = false;
+        out.extend_from_slice(line);
+    }
+    out
 }
