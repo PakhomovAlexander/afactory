@@ -617,7 +617,7 @@ impl Repository<'_> {
             Some(patch.to_vec()),
         ) {
             Ok(_) => {}
-            Err(Error::AgentFailed) if !patch.contains(&0) => {
+            Err(Error::AgentFailed) if !is_binary_patch(patch) => {
                 // Model-authored unified diffs frequently have slightly off hunk counts
                 // or outer context lines; recount with -C1 and let seal() emit a strict
                 // canonical git diff while still enforcing path-scope confinement below.
@@ -826,4 +826,13 @@ fn lower_hex(value: &str) -> bool {
     value
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_binary_patch(patch: &[u8]) -> bool {
+    patch.contains(&0)
+        || patch.split(|&b| b == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line == b"GIT binary patch"
+                || (line.starts_with(b"Binary files ") && line.ends_with(b" differ"))
+        })
 }
