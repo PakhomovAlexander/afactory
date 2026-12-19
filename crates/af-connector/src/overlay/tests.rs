@@ -1188,3 +1188,68 @@ fn apply_falls_back_to_c0_ignore_space_change_and_rejects_normalized_binary_patc
     assert!(diff.contains("-before"));
     assert!(diff.contains("+after"));
 }
+
+#[test]
+fn apply_propagates_non_apply_error_from_c1_recount_on_nonempty_parent() {
+    let fixture = Fixture::new();
+    let cancellation = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned()].into_iter().collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+    let initial = concat!(
+        "diff --git a/answer b/answer\n",
+        "--- a/answer\n",
+        "+++ b/answer\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-before\n",
+        "+middle\n",
+    );
+    let parent = overlay
+        .snapshot(
+            fixture.pack.clone(),
+            None,
+            Some(initial.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .unwrap();
+
+    fn fail_c1_with_confinement(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+        if invocation.arguments.contains(&"-C1") {
+            return Err(Error::ConfinementUnavailable);
+        }
+        execute_fixture(invocation)
+    }
+    overlay.fixture_execute = Some(fail_c1_with_confinement);
+
+    let drifted = concat!(
+        "diff --git a/answer b/answer\n",
+        "--- a/answer\n",
+        "+++ b/answer\n",
+        "@@ -1,2 +1,2 @@\n",
+        "-middle\n",
+        "+after\n",
+        " non-matching-context\n",
+    );
+    assert!(matches!(
+        overlay.snapshot(
+            fixture.pack.clone(),
+            Some((&parent.0, parent.1.as_slice())),
+            Some(drifted.as_bytes()),
+            deadline,
+            &cancellation,
+        ),
+        Err(Error::ConfinementUnavailable)
+    ));
+}
