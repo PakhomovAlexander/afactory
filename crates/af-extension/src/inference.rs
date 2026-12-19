@@ -262,7 +262,7 @@ impl InferencePermit {
             || af_redact::carries_auth_material(&response.bytes)
             || String::from_utf8_lossy(&response.bytes)
                 .lines()
-                .any(af_redact::looks_like_credential)
+                .any(af_redact::looks_like_embedded_credential)
         {
             return InferenceResult::Failed {};
         }

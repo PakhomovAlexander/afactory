@@ -250,10 +250,12 @@ fn without_documentation_hosts(text: &str) -> std::borrow::Cow<'_, str> {
 /// by one space that pass for one of these together. A run of letters alone is a word, an option
 /// or a path segment (`--dangerously-bypass-approvals-…`, `/Users/alice/projects/af`), and a git
 /// object id or a SHA-256 digest (`sha256:` and 64 hex) is an identity, never a secret; both pass.
-pub fn looks_like_credential(line: &str) -> bool {
+/// High-precision credential check for structured model outputs (such as code patches and
+/// reviews) where ordinary source-code identifiers like `tokens: u64` or `key: &str` must
+/// not be rejected as secret assignments.
+pub fn looks_like_embedded_credential(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    secret_assignment(&lower)
-        || mysql_password(&lower)
+    mysql_password(&lower)
         || url_userinfo(&lower)
         || bearer_token(&lower)
         || authorization_header(&lower)
@@ -264,7 +266,11 @@ pub fn looks_like_credential(line: &str) -> bool {
         || device_code(line, &lower)
         || ACCOUNT_PHRASES.iter().any(|phrase| lower.contains(phrase))
         || carries_auth_material(line.as_bytes())
-        || joined_words(line)
+}
+
+pub fn looks_like_credential(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    secret_assignment(&lower) || looks_like_embedded_credential(line) || joined_words(line)
 }
 
 /// Whether a JSON member name, or an assignment's name, matches the secret-name rule: it holds
@@ -648,5 +654,36 @@ mod tests {
         let plain = "é".repeat(MAX_CLI_LINE_CHARS);
         let input = format!("{plain} API_KEY=synthetic-fixture");
         assert_eq!(bounded_cli_line(&input), WITHHELD_LINE);
+    }
+}
+
+#[cfg(test)]
+mod embedded_credential_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_credential_allows_rust_code_identifiers_and_rejects_real_secrets() {
+        assert!(!looks_like_embedded_credential("    tokens: round.tokens,"));
+        assert!(!looks_like_embedded_credential("    pub tokens: u64,"));
+        assert!(!looks_like_embedded_credential("    key: &str,"));
+        assert!(!looks_like_embedded_credential(
+            r#"data: {"text":"{"patch":"+    tokens: 0,\n"}"}"#
+        ));
+
+        assert!(looks_like_embedded_credential(
+            "Authorization: Bearer secret-value"
+        ));
+        assert!(looks_like_embedded_credential(
+            "token = sk-proj-1234567890abcdef"
+        ));
+        assert!(looks_like_embedded_credential(
+            "ghp_1234567890abcdef1234567890abcdef1234"
+        ));
+        assert!(looks_like_embedded_credential(
+            "https://alice:hunter2@example.com/repo"
+        ));
+        assert!(looks_like_embedded_credential(
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+        ));
     }
 }
