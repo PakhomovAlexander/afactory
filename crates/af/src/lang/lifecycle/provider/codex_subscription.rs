@@ -265,7 +265,6 @@ impl Subscription<'_> {
         call: &Call<'_>,
         arguments: &Value,
         deadline: Instant,
-        input_limit: u64,
         request_limit: usize,
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
@@ -395,7 +394,9 @@ impl Subscription<'_> {
         let result = (|| {
             if !clean_turn
                 || transcript.usage.is_some_and(|(input, output)| {
-                    input > input_limit || output > config.max_output_tokens || usage.is_none()
+                    input > config.max_input_tokens
+                        || output > config.max_output_tokens
+                        || usage.is_none()
                 })
             {
                 return Err(Error::InvalidResult.into());
@@ -469,14 +470,7 @@ impl Adapter for Subscription<'_> {
                 deadline,
                 request_limit,
                 |arguments, schema| {
-                    self.run_cli_turn(
-                        call,
-                        &arguments,
-                        deadline,
-                        input_limit,
-                        request_limit,
-                        schema,
-                    )
+                    self.run_cli_turn(call, &arguments, deadline, request_limit, schema)
                 },
             );
         }
@@ -487,7 +481,7 @@ impl Adapter for Subscription<'_> {
             request_limit,
             self.local_git.as_ref(),
         )?;
-        self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
+        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
     }
 }
 
