@@ -579,6 +579,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang pkg mirror", READS),
     ("af lang pkg import", READS),
     ("af lang trust-dev-init", writes(&[(Files, None)])),
+    ("af lang trust-preimage", READS),
     ("af lang auth-challenge", writes(&[(Store, None)])),
     ("af lang pin", writes(&[(Store, None)])),
     ("af lang start", writes(&[(Store, None)])),

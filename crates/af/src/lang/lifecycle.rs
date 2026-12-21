@@ -585,6 +585,17 @@ impl Inputs {
     }
 }
 
+pub(super) fn trust_preimage(file: &Path) -> i32 {
+    let result = (|| {
+        let preimage = VerifiedTrust::signing_bytes(&read_text(file)?).map_err(refused)?;
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&preimage).map_err(refused)?;
+        stdout.flush().map_err(refused)
+    })();
+    finish("trust-preimage", file, false, result)
+}
+
 pub(super) fn trust_dev_init(args: &TrustDevInit) -> i32 {
     finish("trust-dev-init", &args.out, args.json, host::init(args))
 }

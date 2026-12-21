@@ -523,6 +523,12 @@ pub trait PublicationAdapter {
 }
 
 pub trait Adapter {
+    /// An independently admitted subscription adapter can reserve tokens without
+    /// allocating metered provider dollars. Ordinary provider adapters need both ceilings.
+    fn uses_token_only_budget(&self) -> bool {
+        false
+    }
+
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value>;
 
     /// A trusted adapter may return actual usage with its confirmed result.
@@ -1410,6 +1416,12 @@ impl Execution<'_> {
             return Err(Error::Invalid("operation outside signed workflow"));
         }
         trust.check_execution_operation(call.operation)?;
+        if call.pin.kind == DispatchKind::Provider && call.pin.ceiling.cost_microusd == 0 {
+            let (adapter, live) = self.host.adapter(call)?;
+            if live != call.pin || !adapter.uses_token_only_budget() {
+                return Err(Error::Invalid("pinned provider monetary ceiling"));
+            }
+        }
         if call
             .arguments
             .get("repo")

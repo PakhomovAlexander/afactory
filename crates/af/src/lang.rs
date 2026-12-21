@@ -65,6 +65,11 @@ pub(crate) enum Command {
     },
     /// Create a disposable development trust document
     TrustDevInit(lifecycle::TrustDevInit),
+    /// Emit the exact canonical bytes for offline root and policy-admin signatures
+    TrustPreimage {
+        /// Trust document to sign
+        file: PathBuf,
+    },
     /// Issue a single-use requester challenge for exact inputs
     AuthChallenge(lifecycle::Challenge),
     /// Verify and pin a workflow and its authority
@@ -189,6 +194,7 @@ enum Optimizer {
 pub(crate) fn run(command: &Command) -> i32 {
     match command {
         Command::TrustDevInit(args) => lifecycle::trust_dev_init(args),
+        Command::TrustPreimage { file } => lifecycle::trust_preimage(file),
         Command::AuthChallenge(args) => lifecycle::auth_challenge(args),
         Command::Pin(args) => lifecycle::pin(args),
         Command::Start(args) => lifecycle::start(args),

@@ -511,3 +511,68 @@ worker_verifying_key = "{}"
     assert_eq!(result.0, json!("committed"));
     assert_eq!(result.1.unwrap().cost_microusd, 3);
 }
+
+#[test]
+fn codex_subscription_uses_zero_metered_cost_without_relaxing_api_ceilings() {
+    let schema = env_schema();
+    for (backend, endpoint, cost, enforcement, accepted) in [
+        (
+            "codex-subscription",
+            "codex-cli",
+            "0.0",
+            "soft_per_attempt",
+            true,
+        ),
+        ("codex-subscription", "codex-cli", "0.0", "hard", false),
+        (
+            "codex-subscription",
+            "codex-cli",
+            "0.1",
+            "soft_per_attempt",
+            false,
+        ),
+        (
+            "codex-subscription",
+            "https://example.invalid",
+            "0.0",
+            "soft_per_attempt",
+            false,
+        ),
+        (
+            "codex-personal",
+            "https://example.invalid",
+            "0.0",
+            "soft_per_attempt",
+            false,
+        ),
+        (
+            "afl-https-inference",
+            "https://example.invalid",
+            "0.1",
+            "hard",
+            true,
+        ),
+    ] {
+        let text = format!(
+            r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 100
+[providers.fixture]
+backend = "{backend}"
+endpoint = "{endpoint}"
+model = "fixture"
+reasoning_effort = "low"
+max_attempt_cost_usd = {cost}
+budget_enforcement = "{enforcement}"
+credential_ref = "fixture:profile"
+"#
+        );
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            schema.is_valid(&serde_json::to_value(value).unwrap()),
+            accepted,
+            "{text}"
+        );
+        assert_eq!(Environment::parse(&text).is_ok(), accepted, "{text}");
+    }
+}

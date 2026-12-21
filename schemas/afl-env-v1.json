@@ -40,6 +40,15 @@
           "max_attempt_cost_usd",
           "budget_enforcement"
         ],
+        "if": {"properties": {"backend": {"const": "codex-subscription"}}},
+        "then": {
+          "properties": {
+            "endpoint": {"const": "codex-cli"},
+            "max_attempt_cost_usd": {"const": 0},
+            "budget_enforcement": {"const": "soft_per_attempt"}
+          }
+        },
+        "else": {"properties": {"max_attempt_cost_usd": {"exclusiveMinimum": 0}}},
         "properties": {
           "backend": {
             "type": "string",
@@ -62,8 +71,7 @@
             "minLength": 1
           },
           "max_attempt_cost_usd": {
-            "type": "number",
-            "exclusiveMinimum": 0
+            "type": "number"
           },
           "budget_enforcement": {
             "enum": [

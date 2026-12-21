@@ -1360,8 +1360,9 @@ fn make_call<'a>(
             && afl_ir::is_monitor_watch(operation)))
         || pin.authority_instance_id.is_empty()
         || !af_contracts::is_digest(&pin.adapter_digest)
-        || kind == DispatchKind::Provider
-            && (pin.ceiling.cost_microusd == 0 || pin.ceiling.tokens == 0)
+        // The host admits the route's monetary ceiling. A subscription route
+        // reserves tokens without allocating any metered provider spend.
+        || kind == DispatchKind::Provider && pin.ceiling.tokens == 0
     {
         return Err(Error::Invalid("pinned operation declaration"));
     }

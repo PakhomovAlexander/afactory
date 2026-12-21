@@ -359,6 +359,110 @@ af lang status "$RUN_ID" --json
 Set `PIN` from the pin response, `NONCE` and `SIGNATURE` from the signed requester
 challenge, and `RUN_ID` from the start response.
 
+#### Codex CLI with a ChatGPT subscription
+
+Use `backend = "codex-subscription"` with the bundled
+[critic and verifier workflow](../fixtures/afl-approval/codex-subscription.afl) and
+[public input](../fixtures/afl-approval/codex-subscription.inputs.json).
+Copy the [environment fixture](../fixtures/afl-approval/codex-subscription.env.toml) and replace
+`gpt-6.2-sol` with a model available on the subscription. The `credential_ref` identifies
+the admitted profile. It carries no credential.
+
+The host administrator installs the official Codex CLI as a root-controlled native executable
+and provisions a dedicated `CODEX_HOME` with mode `0700`, owned by the account running AFL and
+under root-controlled directories. As that account, sign in using the official CLI.
+
+```sh
+CODEX_HOME=/var/lib/af-codex/personal /usr/local/libexec/codex \
+  -c 'cli_auth_credentials_store="file"' -c 'forced_login_method="chatgpt"' login
+```
+
+Keep the CLI's profile private. Leave the dedicated profile free of custom endpoint
+configuration. AF checks the official CLI's login status and launches the pinned executable in
+an empty private work directory with a cleared environment, ephemeral sessions, read-only
+sandboxing, and agent tools disabled. Only the CLI accesses the authentication store.
+[Codex authentication](https://learn.chatgpt.com/docs/auth) ·
+[Non-interactive Codex CLI](https://developers.openai.com/codex/noninteractive)
+
+Use a trust body with the following package and workflow scope. Populate the public principal
+key, owner group, serial and expiry as described in [Host and trust](#host-and-trust).
+
+```toml
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+
+[workflows.subscription_review]
+repositories = ["local/example"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+```
+
+Run `af lang trust-preimage trust.toml > trust.jcs`. Have the host anchor's root and policy-admin
+quorums sign those exact bytes offline. Insert the detached proofs into the top-level
+`root_signatures` and `policy_admin_signatures` arrays. Build the package lock with
+`af lang pkg lock codex-subscription.afl`, then create the Pin using the signed trust and the
+edited environment. Read the `pin_digest` from `af lang pin --json`.
+
+The administrator enrolls that exact digest in the root-owned host admission file. The following
+example uses placeholder digests and model. The alias, model, effort and credential reference
+must match the environment. Set the run's token allowance in `[execution.run_ceiling]` alongside
+the host clock calibration. For a dedicated two-call host, the example needs `tokens = 4352`
+and can use `cost_microusd = 0`.
+
+```toml
+[execution.codex_subscriptions.personal]
+pin_digest = "<pin_digest>"
+repository = "local/example"
+authority_instance_id = "subscription-review-personal"
+executable = "/usr/local/libexec/codex"
+executable_digest = "sha256:<codex_executable_digest>"
+codex_home = "/var/lib/af-codex/personal"
+credential_ref = "codex-profile:fixture"
+model = "gpt-6.2-sol"
+effort = "low"
+max_attempts = 2
+max_attempt_ms = 5000
+max_input_tokens = 2048
+max_output_tokens = 128
+max_stream_bytes = 1048576
+max_result_bytes = 8192
+
+[execution.codex_subscriptions.personal.result_schema]
+type = "object"
+additionalProperties = false
+required = ["blockers", "summary"]
+
+[execution.codex_subscriptions.personal.result_schema.properties.blockers]
+type = "integer"
+
+[execution.codex_subscriptions.personal.result_schema.properties.summary]
+type = "string"
+```
+
+Use the requester challenge and signed start shown above. The requester signs the exact Pin,
+inputs and bound host route. Source, trust or environment changes require a new Pin and host
+enrollment. Start and resume revalidate the declaration. Use a local, tool-free workflow with
+bounded read-only provider calls, no retries, and explicit AFL run and call deadlines.
+
+AFL reserves the admitted input and output tokens before launch. Prompt and schema bytes must
+fit within the context token allowance using a conservative byte bound. The CLI supplies its
+own request framing and generation controls, so the token limit is soft for an in-flight turn.
+AFL refuses a result whose observed counters exceed either bound and retains observed usage
+on schema failure. Complete counters settle the reservation using total input and output
+tokens, including cached input in the input total. Without complete counters the full token
+reservation stays charged. Zero microdollars on this route denotes the absence of a metered API
+allocation. It conveys no information about subscription pricing or remaining quota.
+
+Resume reads the durable result or reports an unresolved launched Attempt. It uses the existing
+effect identity and issues no second Codex launch for that Attempt. The bundled CLI fixture
+exercises the signed workflow and the native journal with synthetic events. It provides no
+live subscription or macOS qualification evidence.
+
 #### Codex issue implementer
 
 To admit the frozen development workflow's `env.codex_sol` implementer, add a
