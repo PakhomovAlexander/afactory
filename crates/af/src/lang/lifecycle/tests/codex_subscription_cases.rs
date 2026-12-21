@@ -569,3 +569,153 @@ protected_paths = []
     f.json(&["resume", &run], 0, None);
     assert_eq!(dispatches(&f), "critic-keep\nverifier-keep\ncritic-drop\n");
 }
+
+#[test]
+fn codex_subscription_mounts_artifact_directory() {
+    let workflow = r#"afl 1
+workflow mount_subscription_review {
+  inputs { requirements: ArtifactRef }
+  limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent reviewer {
+    read_only: true
+    provider: env.personal
+    model: "gpt-6.2-sol"
+    role: "Artifact reviewer"
+    result_schema: "@std/agent@1/EvalVerdict"
+    timeout: 5s
+  }
+  context ctx {
+    include: ["Check requirements"]
+    mounts: { requirements: in.requirements }
+    max_tokens: 1024
+    on_overflow: fail
+  }
+  step verdict = agent.run(agent: reviewer, context: ctx, input: { check: true }, timeout: 5s)
+  outputs { verdict: verdict }
+}
+"#;
+    let codex_script = r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" login status ") echo 'Logged in using ChatGPT' >&2; exit 0 ;;
+esac
+prompt=$(cat)
+case "$prompt" in
+    *'Context artifact requirements:'*'Must verify mounted spec'*) ;;
+    *) exit 61 ;;
+esac
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"accepted\":true,\"reason\":\"mounted\"}"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":30,"output_tokens":10}}'
+"#;
+    let f = Fixture::new();
+    let mut trust: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    let scope: toml::Value = toml::from_str(
+        r#"
+repositories = ["local/example"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+    )
+    .unwrap();
+    trust["workflows"]
+        .as_table_mut()
+        .unwrap()
+        .insert("mount_subscription_review".into(), scope);
+    for key in ["root_signatures", "policy_admin_signatures"] {
+        trust.as_table_mut().unwrap().remove(key);
+    }
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+    f.write(
+        "env.toml",
+        include_str!("../../../../../../fixtures/afl-approval/codex-subscription.env.toml"),
+    );
+    let requirements = b"Must verify mounted spec";
+    let requirements_digest = digest(requirements);
+    let artifacts = f.dir.path().join("artifacts");
+    fs::create_dir(&artifacts).unwrap();
+    fs::write(
+        artifacts.join(requirements_digest.strip_prefix("sha256:").unwrap()),
+        requirements,
+    )
+    .unwrap();
+    let req_ref = format!(
+        "artifact:{requirements_digest}@text/plain:{}",
+        requirements.len()
+    );
+    f.write("inputs.json", &json!({"requirements": req_ref}).to_string());
+    f.write("codex-fixture", codex_script);
+    let binary = f.dir.path().join("codex-fixture").canonicalize().unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("codex-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = f.pin(workflow, false);
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = toml::Value::try_from(json!({
+        "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+        "run_ceiling": {"cost_microusd": 0, "tokens": 4096},
+        "codex_subscriptions": {"personal": {
+            "pin_digest": pin, "repository": "local/example",
+            "authority_instance_id": "fixture-subscription",
+            "executable": binary, "executable_digest": digest(codex_script.as_bytes()),
+            "codex_home": home.canonicalize().unwrap(), "credential_ref": "codex-profile:fixture",
+            "model": "gpt-6.2-sol", "effort": "low",
+            "max_attempts": 1, "max_attempt_ms": 5000,
+            "max_input_tokens": 1024, "max_output_tokens": 128,
+            "max_stream_bytes": 8192, "max_result_bytes": 1024,
+            "max_request_bytes": 8192,
+            "artifact_directory": artifacts.canonicalize().unwrap(),
+            "result_schema": {
+                "type": "object", "additionalProperties": false,
+                "required": ["accepted", "reason"],
+                "properties": {"accepted": {"type": "boolean"}, "reason": {"type": "string"}}
+            }
+        }}
+    }))
+    .unwrap();
+    host.as_table_mut()
+        .unwrap()
+        .insert("execution".into(), execution);
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let (run, status) = signed_start(&f, &pin, 0);
+    assert_eq!(
+        status["outputs"]["verdict"],
+        json!({"accepted": true, "reason": "mounted"})
+    );
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let totals: (i64, i64) = db
+        .query_row(
+            "SELECT sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (0, 40));
+
+    // max_request_bytes above context.max_tokens * MAX_BYTES_PER_INPUT_TOKEN must never bypass
+    // the pre-dispatch input_tokens byte bound (1024 * 4 = 4096 bytes < 4200 < max_request_bytes=8192).
+    let oversized = vec![b'x'; 4200];
+    let oversized_digest = digest(&oversized);
+    fs::write(
+        artifacts.join(oversized_digest.strip_prefix("sha256:").unwrap()),
+        &oversized,
+    )
+    .unwrap();
+    let oversized_ref = format!("artifact:{oversized_digest}@text/plain:{}", oversized.len());
+    f.write(
+        "inputs.json",
+        &json!({"requirements": oversized_ref}).to_string(),
+    );
+    let (_, failed) = signed_start(&f, &pin, 3);
+    assert!(
+        failed.to_string().contains("MountUnavailable")
+            || failed.to_string().contains("InvalidArguments"),
+        "{failed}"
+    );
+}

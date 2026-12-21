@@ -11,7 +11,7 @@ use std::{
 use af_connector::Error;
 use af_process::{ExitPolicy, run_supervised_captured_bounded_until};
 use afl_engine::{
-    approval::RunContext,
+    approval::{RunContext, VerifiedTrust},
     pool::CODEX_SUBSCRIPTION_BACKEND,
     reducer::{
         self,
@@ -22,8 +22,16 @@ use afl_engine::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{AGENT, LoadedPin, LocalGit, Result, alias, context, digest, messages, refused};
-use crate::lang::{config::Provider, lifecycle::execution::verify_executable_file};
+use super::{
+    AGENT, LoadedPin, LocalGit, Result, alias, context, digest, implementer, messages, refused,
+};
+use crate::lang::{
+    config::Provider,
+    lifecycle::{
+        execution::verify_executable_file,
+        local_git::{self, APPLY, CHECK},
+    },
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +52,12 @@ pub(in crate::lang::lifecycle) struct Configuration {
     max_stream_bytes: usize,
     max_result_bytes: usize,
     result_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_request_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_implementer: Option<implementer::Configuration>,
 }
 
 impl Configuration {
@@ -52,6 +66,7 @@ impl Configuration {
         id: &str,
         run: &RunContext,
         pin: &LoadedPin,
+        repository: Option<&local_git::Configuration>,
     ) -> Result<OperationPin> {
         let settings = settings(id, pin)?;
         af_runner::models::check_static(
@@ -72,6 +87,14 @@ impl Configuration {
                 "AFL Codex subscription differs from the admitted Pin or scope",
             ));
         }
+        if let Some(directory) = &self.artifact_directory {
+            context::check_artifact_directory(directory)?;
+        }
+        if let Some(limit) = self.max_request_bytes
+            && !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024).contains(&limit)
+        {
+            return Err(refused("invalid AFL Codex subscription limits"));
+        }
         if !pin
             .trust
             .allows_workflow_operation(&run.workflow, &run.repository, AGENT)
@@ -84,9 +107,17 @@ impl Configuration {
         pin.trust
             .check_execution_operation(AGENT)
             .map_err(refused)?;
-        let ceiling = self
+        let per_turn = self
             .max_input_tokens
             .checked_add(self.max_output_tokens)
+            .ok_or_else(|| refused("invalid AFL Codex subscription token ceiling"))?;
+        let turns = if self.codex_implementer.is_some() {
+            implementer::TURNS
+        } else {
+            1
+        };
+        let ceiling = per_turn
+            .checked_mul(turns)
             .filter(|tokens| i64::try_from(*tokens).is_ok())
             .ok_or_else(|| refused("invalid AFL Codex subscription token ceiling"))?;
         if self.max_attempt_ms == 0
@@ -97,17 +128,30 @@ impl Configuration {
         {
             return Err(refused("invalid AFL Codex subscription limits"));
         }
-        let count =
-            bounded_subscription_attempts(&pin.program.ir().opcodes, id, self.max_attempt_ms)?;
+        let count = bounded_subscription_attempts(
+            &pin.program.ir().opcodes,
+            id,
+            self.max_attempt_ms,
+            self.codex_implementer.is_some(),
+        )?;
         if !(1..=self.max_attempts).contains(&count) {
             return Err(refused(
                 "AFL Codex subscription exceeds the admitted attempt count",
             ));
         }
+        let adapter_digest = if let Some(implementer) = &self.codex_implementer {
+            implementer.admit_subscription(id, settings)?;
+            let repository =
+                repository.ok_or_else(|| refused("missing AFL implementer repository"))?;
+            digest(
+                &serde_json::to_vec(&("afl/codex-subscription-implementer@1", self, repository))
+                    .map_err(refused)?,
+            )
+        } else {
+            digest(&serde_json::to_vec(&("afl/codex-subscription@1", self)).map_err(refused)?)
+        };
         Ok(OperationPin {
-            adapter_digest: digest(
-                &serde_json::to_vec(&("afl/codex-subscription@1", self)).map_err(refused)?,
-            ),
+            adapter_digest,
             authority_instance_id: self.authority_instance_id.clone(),
             kind: DispatchKind::Provider,
             ceiling: Allowance {
@@ -171,6 +215,7 @@ pub(in crate::lang::lifecycle) struct Subscription<'a> {
 impl Subscription<'_> {
     pub(in crate::lang::lifecycle) fn authorize(
         &self,
+        trust: &VerifiedTrust,
         run: &RunContext,
         call: &Call<'_>,
     ) -> reducer::Result<()> {
@@ -179,8 +224,6 @@ impl Subscription<'_> {
             || call.provider != Some(self.id)
             || call.operation != AGENT
             || call.pin.kind != DispatchKind::Provider
-            || !call.read_only
-            || !call.tools.is_empty()
             || !call.memory_bindings.is_empty()
             || call.placement.is_some()
             || call.timeout > Duration::from_millis(self.config.max_attempt_ms)
@@ -189,6 +232,11 @@ impl Subscription<'_> {
                 .get("model")
                 .is_some_and(|model| model != &self.config.model)
         {
+            return Err(Error::PermitDenied.into());
+        }
+        if let Some(implementer) = &self.config.codex_implementer {
+            implementer.authorize_scope(self.local_git, trust, run, call)?;
+        } else if !call.read_only || !call.tools.is_empty() {
             return Err(Error::PermitDenied.into());
         }
         self.input_limit(call)?;
@@ -202,55 +250,33 @@ impl Subscription<'_> {
             .ok_or_else(|| afl_engine::storage::Error::Budget.into())
     }
 
-    fn command(&self, scratch: &std::path::Path) -> Command {
-        let mut command = Command::new(&self.config.executable);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", scratch)
-            .env("TMPDIR", scratch)
-            .env("CODEX_HOME", &self.config.codex_home)
-            .current_dir(scratch)
-            .args([
-                "-c",
-                "cli_auth_credentials_store=\"file\"",
-                "-c",
-                "forced_login_method=\"chatgpt\"",
-            ]);
-        command
-    }
-}
-
-impl Adapter for Subscription<'_> {
-    fn uses_token_only_budget(&self) -> bool {
-        true
+    fn request_limit(&self, input_limit: u64) -> reducer::Result<usize> {
+        let token_byte_bound =
+            usize::try_from(input_limit.saturating_mul(super::MAX_BYTES_PER_INPUT_TOKEN))
+                .map_err(|_| Error::InvalidArguments)?;
+        Ok(match self.config.max_request_bytes {
+            Some(limit) => limit.min(token_byte_bound),
+            None => usize::try_from(input_limit).map_err(|_| Error::InvalidArguments)?,
+        })
     }
 
-    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
-        self.dispatch_with_usage(call, effect)
-            .map(|(value, _)| value)
-    }
-
-    fn dispatch_with_usage(
+    fn run_cli_turn(
         &self,
         call: &Call<'_>,
-        _effect: &EffectRequest,
+        arguments: &Value,
+        deadline: Instant,
+        request_limit: usize,
+        schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let deadline = Instant::now()
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
         let config = self.config;
-        let input_limit = self.input_limit(call)?;
-        let input_bytes = usize::try_from(input_limit).map_err(|_| Error::InvalidArguments)?;
-        let mut arguments = call.arguments.clone();
-        context::prepare(None, &mut arguments, input_bytes, self.local_git.as_ref())?;
-        let prompt = messages(&arguments, false)?
+        let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
             .collect::<Vec<_>>()
             .join("\n\n");
-        let schema = serde_json::to_vec(&config.result_schema)?;
-        if prompt.len().saturating_add(schema.len()) > input_bytes
+        let active_schema = schema_override.unwrap_or(&config.result_schema);
+        let schema = serde_json::to_vec(active_schema)?;
+        if prompt.len().saturating_add(schema.len()) > request_limit
             || af_telemetry::redact::carries_auth_material(prompt.as_bytes())
         {
             return Err(Error::InvalidArguments.into());
@@ -325,6 +351,10 @@ impl Adapter for Subscription<'_> {
                 "features.multi_agent=false",
                 "-c",
                 "features.view_image=false",
+                "-c",
+                "features.code_mode=false",
+                "-c",
+                "features.code_mode_host=false",
                 "exec",
                 "--json",
                 "--ephemeral",
@@ -364,7 +394,9 @@ impl Adapter for Subscription<'_> {
         let result = (|| {
             if !clean_turn
                 || transcript.usage.is_some_and(|(input, output)| {
-                    input > input_limit || output > config.max_output_tokens || usage.is_none()
+                    input > config.max_input_tokens
+                        || output > config.max_output_tokens
+                        || usage.is_none()
                 })
             {
                 return Err(Error::InvalidResult.into());
@@ -376,17 +408,86 @@ impl Adapter for Subscription<'_> {
                 return Err(Error::InvalidResult.into());
             }
             let value = serde_json::from_str(&reply).map_err(|_| Error::InvalidResult)?;
-            if !self.schema.is_valid(&value) {
+            let valid = match schema_override {
+                Some(override_schema) => jsonschema::validator_for(override_schema)
+                    .map_err(|_| Error::InvalidDeclaration)?
+                    .is_valid(&value),
+                None => self.schema.is_valid(&value),
+            };
+            if !valid {
                 return Err(Error::InvalidResult.into());
             }
             Ok(value)
         })();
         super::with_observed_usage(result, confirmed_usage)
     }
+
+    fn command(&self, scratch: &std::path::Path) -> Command {
+        let mut command = Command::new(&self.config.executable);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", scratch)
+            .env("TMPDIR", scratch)
+            .env("CODEX_HOME", &self.config.codex_home)
+            .current_dir(scratch)
+            .args([
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
+                "-c",
+                "forced_login_method=\"chatgpt\"",
+            ]);
+        command
+    }
+}
+
+impl Adapter for Subscription<'_> {
+    fn uses_token_only_budget(&self) -> bool {
+        true
+    }
+
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        self.dispatch_with_usage(call, effect)
+            .map(|(value, _)| value)
+    }
+
+    fn dispatch_with_usage(
+        &self,
+        call: &Call<'_>,
+        _effect: &EffectRequest,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        let deadline = Instant::now()
+            .checked_add(call.timeout)
+            .ok_or(reducer::Error::Deadline)?;
+        let input_limit = self.input_limit(call)?;
+        let request_limit = self.request_limit(input_limit)?;
+        if let Some(implementer) = &self.config.codex_implementer {
+            let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
+            return implementer.dispatch_turns(
+                repository,
+                call,
+                call.arguments.clone(),
+                deadline,
+                request_limit,
+                |arguments, schema| {
+                    self.run_cli_turn(call, &arguments, deadline, request_limit, schema)
+                },
+            );
+        }
+        let mut arguments = call.arguments.clone();
+        context::prepare(
+            self.config.artifact_directory.as_deref(),
+            &mut arguments,
+            request_limit,
+            self.local_git.as_ref(),
+        )?;
+        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+    }
 }
 
 #[derive(Default)]
 struct Transcript {
+    started: bool,
     completed: bool,
     invalid: bool,
     usage: Option<(u64, u64)>,
@@ -422,8 +523,13 @@ impl Transcript {
                 (
                     Some("item.started" | "item.updated" | "item.completed"),
                     Some("reasoning" | "agent_message"),
-                ) => {}
-                (Some("thread.started" | "turn.started"), _) if !turn.completed => {}
+                ) if !turn.completed => {}
+                (Some("item.completed"), Some("error"))
+                    if !turn.started && !turn.completed && turn.reply.is_none() => {}
+                (Some("thread.started"), _) if !turn.started && !turn.completed => {}
+                (Some("turn.started"), _) if !turn.started && !turn.completed => {
+                    turn.started = true;
+                }
                 _ => turn.invalid = true,
             }
         }
@@ -435,6 +541,7 @@ fn bounded_subscription_attempts(
     opcodes: &[afl_ir::Opcode],
     id: &str,
     max_attempt_ms: u64,
+    is_implementer: bool,
 ) -> Result<usize> {
     let mut matching_calls = 0usize;
     for op in opcodes {
@@ -443,10 +550,21 @@ fn bounded_subscription_attempts(
             continue;
         }
         matching_calls += 1;
-        if args["read_only"] != true
-            || args["tools"]
-                .as_array()
-                .is_none_or(|tools| !tools.is_empty())
+        let scope_ok = if is_implementer {
+            args["read_only"] == false
+                && args["tools"].as_array().is_some_and(|tools| {
+                    tools.len() == 2
+                        && [APPLY, CHECK]
+                            .iter()
+                            .all(|name| tools.iter().any(|tool| tool == *name))
+                })
+        } else {
+            args["read_only"] == true
+                && args["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.is_empty())
+        };
+        if !scope_ok
             || args.get("memory").is_some()
             || args.get("placement").is_some()
             || args["timing"]["retries"] != 0
@@ -563,4 +681,47 @@ fn bounded_subscription_attempts(
         ));
     }
     Ok(total)
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_rejects_item_events_after_turn_completed() {
+    let trailing = concat!(
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"accepted\":true}"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+        "\n",
+        r#"{"type":"item.updated","item":{"type":"reasoning","text":"trailing"}}"#,
+        "\n"
+    );
+    let parsed = Transcript::parse(trailing.as_bytes());
+    assert!(parsed.invalid);
+
+    // Pre-turn startup diagnostics (e.g. disabled code-mode host) before turn.started are allowed,
+    // while errors emitted after turn.started remain invalid.
+    let pre_turn_notice = concat!(
+        r#"{"type":"thread.started","thread_id":"t1"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable"}}"#,
+        "\n",
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"accepted\":true}"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+        "\n"
+    );
+    let parsed_notice = Transcript::parse(pre_turn_notice.as_bytes());
+    assert!(!parsed_notice.invalid && parsed_notice.completed);
+    assert_eq!(parsed_notice.usage, Some((10, 5)));
+
+    let mid_turn_error = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"turn failed"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+        "\n"
+    );
+    assert!(Transcript::parse(mid_turn_error.as_bytes()).invalid);
 }
