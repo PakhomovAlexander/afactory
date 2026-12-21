@@ -1,0 +1,19 @@
+afl 1
+workflow subscription_review {
+  inputs { excerpt: Text }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent reviewer {
+    provider: env.personal
+    timeout: 5s
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context candidate {
+    include: [in.excerpt]
+    max_tokens: 2048
+    on_overflow: fail
+  }
+  step critique = agent.run(agent: reviewer, context: candidate, role: "critic")
+  step verdict = agent.run(agent: reviewer, context: candidate, role: "verifier", input: critique)
+  outputs { verdict: verdict }
+}

@@ -36,6 +36,7 @@ use super::{
 use crate::lang::config::{BudgetEnforcement, Provider};
 
 mod codex;
+pub(super) mod codex_subscription;
 mod context;
 mod implementer;
 pub(super) mod kimi_cli;

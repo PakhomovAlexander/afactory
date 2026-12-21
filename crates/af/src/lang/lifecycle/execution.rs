@@ -67,6 +67,8 @@ pub(super) struct Configuration {
     #[serde(default)]
     providers: BTreeMap<String, provider::Configuration>,
     #[serde(default)]
+    codex_subscriptions: BTreeMap<String, provider::codex_subscription::Configuration>,
+    #[serde(default)]
     local_repositories: BTreeMap<String, local_git::Configuration>,
     #[serde(default)]
     github_publication: BTreeMap<String, publication::Configuration>,
@@ -472,7 +474,7 @@ fn is_bench_harness_op(operation: &str) -> bool {
     matches!(operation, BENCH_RUN_SUITE | BENCH_RUN_PATCH)
 }
 
-fn verify_executable_file(executable: &Path, expected_digest: &str) -> Result<()> {
+pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -> Result<()> {
     if !executable.is_absolute() || fs::canonicalize(executable).map_err(refused)? != executable {
         return Err(refused(
             "AFL connector requires a canonical executable path",
@@ -2074,7 +2076,15 @@ impl BoundExecution {
                         "AFL agent provider must reference a declared env alias",
                     ));
                 };
-                if let Some(provider) = config
+                if pin.environment.provider(id).is_some_and(|provider| {
+                    provider.backend == afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND
+                }) {
+                    let route = config
+                        .codex_subscriptions
+                        .get(id)
+                        .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
+                    providers.insert(id.into(), route.declaration(id, run, pin)?);
+                } else if let Some(provider) = config
                     .providers
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
@@ -2391,11 +2401,24 @@ impl BoundExecution {
                 Ok((operation, (connector, live)))
             })
             .collect::<Result<_>>()?;
-        let providers = self
-            .policy
-            .providers
-            .iter()
-            .map(|(id, pinned)| {
+        let mut subscriptions = BTreeMap::new();
+        let mut api_providers = BTreeMap::new();
+        for (id, pinned) in &self.policy.providers {
+            if pin.environment.provider(id).is_some_and(|provider| {
+                provider.backend == afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND
+            }) {
+                let route = config
+                    .codex_subscriptions
+                    .get(id)
+                    .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
+                let live = route.declaration(id, run, pin)?;
+                if &live != pinned {
+                    return Err(refused(
+                        "AFL subscription route differs from the signed run",
+                    ));
+                }
+                subscriptions.insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
+            } else {
                 let repository = config.local_repositories.get(&run.repository);
                 let config = config
                     .providers
@@ -2406,9 +2429,9 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL provider differs from the signed run"));
                 }
-                Ok((id.as_str(), (config.adapter(id, pin, local_git)?, live)))
-            })
-            .collect::<Result<_>>()?;
+                api_providers.insert(id.as_str(), (config.adapter(id, pin, local_git)?, live));
+            }
+        }
         let mut clock_contracts = BTreeMap::new();
         for (operation, pinned_contract) in &self.clock_contracts {
             let valid = validate_clock_contract(*pinned_contract)?;
@@ -2448,7 +2471,8 @@ impl BoundExecution {
             bench_harness,
             local_git,
             local_operations,
-            providers,
+            providers: api_providers,
+            subscriptions,
             publication,
             clock_contracts,
             settlement_sources: &self.settlement_sources,
@@ -2478,6 +2502,8 @@ pub(super) struct Runtime<'a> {
     local_git: Option<local_git::LocalGit<'a>>,
     local_operations: BTreeMap<&'a str, &'a OperationPin>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
+    subscriptions:
+        BTreeMap<&'a str, (provider::codex_subscription::Subscription<'a>, OperationPin)>,
     publication: Option<publication::GitHubPublication<'a>>,
     clock_contracts: BTreeMap<&'a str, ClockContract>,
     settlement_sources: &'a BTreeMap<String, PathBuf>,
@@ -2702,6 +2728,9 @@ impl Host for Runtime<'_> {
 
     fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
         if let Some(id) = call.provider {
+            if let Some((adapter, declaration)) = self.subscriptions.get(id) {
+                return Ok((adapter, declaration));
+            }
             let (adapter, declaration) = self
                 .providers
                 .get(id)
@@ -2735,6 +2764,9 @@ impl Host for Runtime<'_> {
             slot.check()?;
         }
         if let Some(id) = call.provider {
+            if let Some((adapter, _)) = self.subscriptions.get(id) {
+                return adapter.authorize(run, call);
+            }
             let (adapter, _) = self
                 .providers
                 .get(id)
@@ -6779,6 +6811,7 @@ int main(int argc, char **argv) {
                 },
             )]),
             providers: BTreeMap::new(),
+            codex_subscriptions: BTreeMap::new(),
             local_repositories: BTreeMap::new(),
             github_publication: BTreeMap::new(),
             bench_harness: None,
@@ -6872,6 +6905,7 @@ protected_paths = []
             local_git: None,
             local_operations: BTreeMap::new(),
             providers: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
             publication: None,
             bench_harness: None,
             clock_contracts: BTreeMap::from([(watch_op, contract)]),

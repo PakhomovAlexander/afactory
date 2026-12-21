@@ -168,6 +168,9 @@ pub(super) fn simulation_costs(
         .into_iter()
         .map(|(id, provider)| {
             let token = &text[provider.max_attempt_cost_usd.span()];
+            if provider.backend == pool::CODEX_SUBSCRIPTION_BACKEND {
+                return Ok((id, afl_sim::AttemptCost::ZERO));
+            }
             let cost = afl_sim::AttemptCost::from_decimal(token).ok_or_else(|| {
                 format!(
                     "provider `{id}`: max_attempt_cost_usd is outside the exact simulation range"
@@ -184,23 +187,6 @@ pub(super) fn parse_environment(text: &str) -> Result<Environment, String> {
     let mut environment: Environment = parse(text)?;
     if environment.schema != "afl-env/1" {
         return Err("expected environment schema afl-env/1".into());
-    }
-    for (id, provider) in &environment.providers {
-        let cost = *provider.max_attempt_cost_usd.get_ref();
-        if !cost.is_finite()
-            || cost <= 0.0
-            || [
-                &provider.backend,
-                &provider.endpoint,
-                &provider.model,
-                &provider.reasoning_effort,
-                &provider.credential_ref,
-            ]
-            .iter()
-            .any(|value| value.is_empty())
-        {
-            return Err(format!("invalid provider binding `{id}`"));
-        }
     }
     for (id, pool) in &environment.pools {
         if pool.worker_fingerprint.is_empty()

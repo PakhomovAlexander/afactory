@@ -1,0 +1,571 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+const WORKFLOW: &str =
+    include_str!("../../../../../../fixtures/afl-approval/codex-subscription.afl");
+const CODEX: &str = r#"#!/bin/sh
+set -eu
+test -z "${OPENAI_API_KEY+x}${CODEX_API_KEY+x}"
+case " $* " in
+    *" forced_login_method=\"chatgpt\" "*) ;;
+    *) exit 47 ;;
+esac
+case " $* " in
+    *" login status ")
+        if [ "$(cat "$CODEX_HOME/mode")" = api ]; then
+            echo 'Logged in using an API key' >&2
+        else
+            echo 'Logged in using ChatGPT' >&2
+        fi
+        exit 0
+        ;;
+esac
+for expected in '--ephemeral' '--ignore-user-config' '--ignore-rules' '--sandbox read-only' 'features.shell_tool=false' '--ask-for-approval never'; do
+    case " $* " in
+        *" $expected "*) ;;
+        *) exit 48 ;;
+    esac
+done
+prompt=$(cat)
+case "$prompt" in
+    *'Reviewer role: critic'*) role=critic ;;
+    *'Reviewer role: verifier'*'Critic reviewed the excerpt'*) role=verifier ;;
+    *) exit 49 ;;
+esac
+printf '%s\n' "$role" >> "$CODEX_HOME/dispatches"
+mode=$(cat "$CODEX_HOME/mode")
+case "$mode" in
+    interrupted) kill -TERM "$$"; exit 143 ;;
+    invalid) reply='{"blockers":"none","summary":"wrong type"}' ;;
+    *) if [ "$role" = critic ]; then
+           reply='{"blockers":0,"summary":"Critic reviewed the excerpt"}'
+       else
+           reply='{"blockers":0,"summary":"Verified the critique"}'
+       fi ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}' '{"type":"turn.started"}'
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$(printf '%s' "$reply" | sed 's/"/\\"/g')"
+case "$mode" in
+    unknown) printf '%s\n' '{"type":"turn.completed"}' ;;
+    overrun) printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":129}}' ;;
+    *) printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":3,"output_tokens":7}}' ;;
+esac
+"#;
+
+fn configure(f: &Fixture, mode: &str) -> String {
+    let mut trust: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    let scope = toml::from_str(
+        r#"repositories = ["local/example"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+    )
+    .unwrap();
+    trust["workflows"]
+        .as_table_mut()
+        .unwrap()
+        .insert("subscription_review".into(), scope);
+    for key in ["root_signatures", "policy_admin_signatures"] {
+        trust.as_table_mut().unwrap().remove(key);
+    }
+    let unsigned = toml::to_string(&trust).unwrap();
+    f.write("unsigned.toml", &unsigned);
+    let canonical = f.run(&["trust-preimage", "unsigned.toml"], None);
+    assert!(canonical.status.success());
+    assert!(
+        canonical
+            .stdout
+            .ends_with(&VerifiedTrust::signing_bytes(&unsigned).unwrap())
+    );
+    f.sign_trust(&unsigned);
+
+    f.write(
+        "env.toml",
+        include_str!("../../../../../../fixtures/afl-approval/codex-subscription.env.toml"),
+    );
+    f.write(
+        "inputs.json",
+        include_str!("../../../../../../fixtures/afl-approval/codex-subscription.inputs.json"),
+    );
+    f.write("codex-fixture", CODEX);
+    let binary = f.dir.path().join("codex-fixture").canonicalize().unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("codex-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("mode"), mode).unwrap();
+
+    let pin = f.pin(WORKFLOW, false);
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = toml::Value::try_from(json!({
+        "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+        "run_ceiling": {"cost_microusd": 0, "tokens": 4352},
+        "codex_subscriptions": {"personal": {
+            "pin_digest": pin, "repository":"local/example",
+            "authority_instance_id":"fixture-subscription",
+            "executable": binary, "executable_digest": digest(CODEX.as_bytes()),
+            "codex_home": home.canonicalize().unwrap(), "credential_ref":"codex-profile:fixture",
+            "model":"gpt-6.2-sol", "effort":"low",
+            "max_attempts":2, "max_attempt_ms":5000,
+            "max_input_tokens":2048, "max_output_tokens":128,
+            "max_stream_bytes":8192, "max_result_bytes":1024,
+            "result_schema":{
+                "type":"object", "additionalProperties":false,
+                "required":["blockers","summary"],
+                "properties":{"blockers":{"type":"integer"},"summary":{"type":"string"}}
+            }
+        }}
+    }))
+    .unwrap();
+    host.as_table_mut()
+        .unwrap()
+        .insert("execution".into(), execution);
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    pin
+}
+
+fn signed_start(f: &Fixture, pin: &str, exit: i32) -> (String, Value) {
+    let challenge = f.requester_challenge(pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let request: Value = serde_json::from_str(canonical).unwrap();
+    let run = request["run"]["run_id"].as_str().unwrap().to_owned();
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let result = f.json(&Fixture::signed_args(pin, &challenge, &proof), exit, None);
+    (run, result)
+}
+
+fn dispatches(f: &Fixture) -> String {
+    fs::read_to_string(f.dir.path().join("codex-home/dispatches")).unwrap_or_default()
+}
+
+#[test]
+fn exact_pin_runs_critic_then_typed_verifier_with_observed_or_reserved_usage() {
+    for (mode, tokens) in [("observed", 36), ("unknown", 4352)] {
+        let f = Fixture::new();
+        let pin = configure(&f, mode);
+        let (run, status) = signed_start(&f, &pin, 0);
+        assert_eq!(
+            status["outputs"]["verdict"],
+            json!({
+                "blockers": 0, "summary": "Verified the critique"
+            })
+        );
+        assert_eq!(dispatches(&f), "critic\nverifier\n");
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let totals: (i64, i64, i64) = db.query_row(
+            "SELECT count(*), sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            [&run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(totals, (2, 0, tokens));
+        f.json(&["resume", &run], 0, None);
+        assert_eq!(dispatches(&f), "critic\nverifier\n");
+    }
+}
+
+#[test]
+fn host_pin_mismatch_refuses_requester_challenge_before_dispatch() {
+    let f = Fixture::new();
+    let original_pin = configure(&f, "observed");
+    let unsigned = fs::read_to_string(f.dir.path().join("unsigned.toml")).unwrap();
+    f.sign_trust(&unsigned.replace("serial = 1", "serial = 2"));
+    let other_pin = f.pin(WORKFLOW, false);
+    assert_ne!(other_pin, original_pin);
+    let refused = f.json(
+        &[
+            "auth-challenge",
+            &other_pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+        ],
+        3,
+        None,
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("differs from the admitted Pin")
+    );
+    assert_eq!(dispatches(&f), "");
+}
+
+#[test]
+fn schema_refusal_and_interruption_reconcile_without_second_launch() {
+    for (mode, observed) in [
+        ("invalid", Some(18)),
+        ("overrun", Some(140)),
+        ("interrupted", None),
+    ] {
+        let f = Fixture::new();
+        let pin = configure(&f, mode);
+        let (run, _) = signed_start(&f, &pin, 3);
+        assert_eq!(dispatches(&f), "critic\n");
+        f.json(&["resume", &run], 3, None);
+        assert_eq!(dispatches(&f), "critic\n");
+        let store = State(f.dir.path().join("state/afl")).store(false).unwrap();
+        let effects = store.list_run_effects(&run).unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(
+            store
+                .provider_failure_usage(&effects[0].request.key)
+                .unwrap()
+                .map(|usage| usage.tokens),
+            observed
+        );
+    }
+}
+
+// Exercise the admitted subprocess and its complete usage on hosts where Store
+// admission or atomic filesystem operations also need separate qualification.
+#[test]
+fn admitted_transport_invokes_the_cli_and_validates_the_typed_turn() {
+    for (mode, dispatch_log) in [
+        ("observed", "critic\nverifier\n"),
+        ("unknown", "critic\nverifier\n"),
+        ("invalid", "critic\n"),
+        ("overrun", "critic\n"),
+        ("interrupted", "critic\n"),
+        ("api", ""),
+    ] {
+        let f = Fixture::new();
+        let pin = configure(&f, mode);
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lang::lifecycle::tests::codex_subscription_cases::transport_fixture_process",
+                "--nocapture",
+            ])
+            .current_dir(f.dir.path())
+            .env("XDG_STATE_HOME", f.dir.path().join("state"))
+            .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+            .env("AF_TEST_AFL_SUBSCRIPTION_PIN", &pin)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{mode}: {output:?}");
+        assert_eq!(dispatches(&f), dispatch_log, "{mode}");
+    }
+}
+
+#[test]
+fn transport_fixture_process() {
+    use afl_engine::{
+        reducer::execution::{Call, Host, Observation},
+        storage::{ConsumerBinding, EffectKey, EffectRequest, FrameKey},
+    };
+    use std::time::Duration;
+
+    let Ok(id) = std::env::var("AF_TEST_AFL_SUBSCRIPTION_PIN") else {
+        return;
+    };
+    let host = host::Host::load().unwrap();
+    let state = State::locate(false).unwrap();
+    let loaded = LoadedPin::reopen(&state, &id, &host, false).unwrap();
+    let input = Inputs::parse(read_text(Path::new("inputs.json")).unwrap()).unwrap();
+    let mut run = loaded.context(&id, &input, &host, Some(STARTER)).unwrap();
+    execution::BoundExecution::bind(&state, &mut run, &loaded, &host).unwrap();
+    let bound = execution::BoundExecution::open(&state, &run)
+        .unwrap()
+        .unwrap();
+    let runtime = bound.runtime(&state, &host, &loaded, &run, None).unwrap();
+    let pin = &bound.policy().providers["personal"];
+    let frame = FrameKey::new("fk1:critique").unwrap();
+    let operation = "@std/agent@1.run@1";
+    let arguments = json!({
+        "provider":"personal", "role":"critic",
+        "context":{"include":[input.values["excerpt"]], "mounts":{}, "max_tokens":2048}
+    });
+    let call = Call {
+        frame: &frame,
+        operation,
+        arguments: &arguments,
+        provider: Some("personal"),
+        pin,
+        timeout: Duration::from_secs(5),
+        tools: &[],
+        memory_bindings: vec![],
+        memory_snapshots: vec![],
+        read_only: true,
+        result_type: &json!({"kind":"schema","value":["@std/agent@1/ReviewReport"]}),
+        cancellation: runtime.cancellation(),
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+    };
+    assert!(runtime.authorize(&run, &call).is_ok());
+    let (adapter, live) = runtime.adapter(&call).unwrap();
+    assert_eq!(live, pin);
+    assert!(adapter.uses_token_only_budget());
+    let effect = |call: &Call<'_>| EffectRequest {
+        key: EffectKey {
+            authority_instance_id: pin.authority_instance_id.clone(),
+            effect_id: call.frame.as_str().into(),
+        },
+        run_id: run.run_id.clone(),
+        frame: call.frame.clone(),
+        idempotency_key: call.frame.as_str().into(),
+        consumer: ConsumerBinding {
+            op_id: operation.into(),
+            args_jcs: serde_json::to_vec(call.arguments).unwrap(),
+        },
+    };
+    let mode = fs::read_to_string("codex-home/mode").unwrap();
+    let critique = effect(&call);
+    let result = adapter.dispatch_with_usage(&call, &critique);
+    let observed = match mode.as_str() {
+        "invalid" => Some(18),
+        "overrun" => Some(140),
+        "api" | "interrupted" => None,
+        _ => {
+            let (criticism, usage) = result.unwrap();
+            let expected = (mode == "observed").then_some(18);
+            assert_eq!(usage.map(|usage| usage.tokens), expected);
+            let arguments = json!({
+                "provider":"personal", "role":"verifier", "input": criticism,
+                "context":call.arguments["context"]
+            });
+            let frame = FrameKey::new("fk1:verdict").unwrap();
+            let verify = Call {
+                arguments: &arguments,
+                frame: &frame,
+                ..call
+            };
+            runtime.authorize(&run, &verify).unwrap();
+            let (verdict, usage) = adapter
+                .dispatch_with_usage(&verify, &effect(&verify))
+                .unwrap();
+            assert_eq!(
+                verdict,
+                json!({"blockers":0,"summary":"Verified the critique"})
+            );
+            assert_eq!(usage.map(|usage| usage.tokens), expected);
+            return;
+        }
+    };
+    match result.unwrap_err() {
+        afl_engine::reducer::Error::ObservedProviderUsage { usage, .. } => {
+            assert_eq!(Some(usage.tokens), observed);
+        }
+        _ => assert_eq!(observed, None),
+    }
+    assert!(matches!(
+        adapter.reconcile(&call, &critique).unwrap(),
+        Observation::Unknown
+    ));
+}
+
+#[test]
+fn bounded_for_each_branch_critic_verifier_audit_and_bounds() {
+    let workflow = r#"afl 1
+
+agent template audit_reviewer {
+  provider: env.personal
+  read_only: true
+  timeout: 5s
+  retries: 0
+  result_schema: "@std/agent@1/EvalVerdict"
+}
+
+workflow bounded_subscription_audit {
+  inputs {
+    items: List<Text>
+  }
+
+  limits {
+    max_active_wall: 5m
+    max_wall: 5m
+    max_cost_usd: 1
+  }
+
+  agent critic from audit_reviewer {
+    role: "audit-critic"
+  }
+
+  agent verifier from audit_reviewer {
+    role: "audit-verifier"
+  }
+
+  step assessments = for_each item in in.items with (max_items: 12, parallel: 1) {
+    context step_ctx {
+      include: [item]
+      max_tokens: 1024
+      on_overflow: fail
+    }
+
+    step first = agent.run(
+      agent: critic
+      context: step_ctx
+    )
+
+    step second = branch first.accepted {
+      true => {
+        context verify_ctx {
+          include: [item, first.reason]
+          max_tokens: 1024
+          on_overflow: fail
+        }
+        step gate = agent.run(
+          agent: verifier
+          context: verify_ctx
+        )
+        emit gate
+      }
+      else => {
+        emit first
+      }
+    }
+
+    yield second
+  }
+
+  outputs {
+    coverage: assessments
+  }
+}
+"#;
+
+    let codex_audit = r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" login status "*)
+        printf 'Logged in using ChatGPT\n'
+        exit 0
+        ;;
+esac
+prompt=$(cat)
+case "$prompt" in
+    *'Reviewer role: audit-critic'*'keep-item'*)
+        printf 'critic-keep\n' >> "$CODEX_HOME/dispatches"
+        reply='{"accepted":true,"reason":"kept"}'
+        ;;
+    *'Reviewer role: audit-critic'*'drop-item'*)
+        printf 'critic-drop\n' >> "$CODEX_HOME/dispatches"
+        reply='{"accepted":false,"reason":"dropped"}'
+        ;;
+    *'Reviewer role: audit-verifier'*'keep-item'*)
+        printf 'verifier-keep\n' >> "$CODEX_HOME/dispatches"
+        reply='{"accepted":true,"reason":"verified-keep"}'
+        ;;
+    *) exit 49 ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}' '{"type":"turn.started"}'
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$(printf '%s' "$reply" | sed 's/"/\\"/g')"
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":7}}'
+"#;
+
+    let setup = |max_attempts: usize| -> (Fixture, String) {
+        let f = Fixture::new();
+        let mut trust: toml::Value =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+        let scope = toml::from_str(
+            r#"repositories = ["local/example"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+        )
+        .unwrap();
+        trust["workflows"]
+            .as_table_mut()
+            .unwrap()
+            .insert("bounded_subscription_audit".into(), scope);
+        for key in ["root_signatures", "policy_admin_signatures"] {
+            trust.as_table_mut().unwrap().remove(key);
+        }
+        f.sign_trust(&toml::to_string(&trust).unwrap());
+        f.write(
+            "env.toml",
+            include_str!("../../../../../../fixtures/afl-approval/codex-subscription.env.toml"),
+        );
+        f.write("inputs.json", r#"{"items":["keep-item","drop-item"]}"#);
+        f.write("codex-fixture", codex_audit);
+        let binary = f.dir.path().join("codex-fixture").canonicalize().unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = f.dir.path().join("codex-home");
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        let pin = f.pin(workflow, false);
+        let mut host: toml::Value =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        let execution = toml::Value::try_from(json!({
+            "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 0, "tokens": 52224},
+            "codex_subscriptions": {"personal": {
+                "pin_digest": pin, "repository":"local/example",
+                "authority_instance_id":"fixture-subscription",
+                "executable": binary, "executable_digest": digest(codex_audit.as_bytes()),
+                "codex_home": home.canonicalize().unwrap(), "credential_ref":"codex-profile:fixture",
+                "model":"gpt-6.2-sol", "effort":"low",
+                "max_attempts": max_attempts, "max_attempt_ms":5000,
+                "max_input_tokens":2048, "max_output_tokens":128,
+                "max_stream_bytes":8192, "max_result_bytes":1024,
+                "result_schema":{
+                    "type":"object", "additionalProperties":false,
+                    "required":["accepted","reason"],
+                    "properties":{"accepted":{"type":"boolean"},"reason":{"type":"string"}}
+                }
+            }}
+        }))
+        .unwrap();
+        host.as_table_mut()
+            .unwrap()
+            .insert("execution".into(), execution);
+        f.write("host.toml", &toml::to_string(&host).unwrap());
+        (f, pin)
+    };
+
+    // 12-item worst-case bound is 12 * (1 critic + max(1 verifier, 0)) = 24.
+    // max_attempts=23 must refuse before any dispatch.
+    let (f_refused, pin_refused) = setup(23);
+    let refused = f_refused.json(
+        &[
+            "auth-challenge",
+            &pin_refused,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+        ],
+        3,
+        None,
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("exceeds the admitted attempt count"),
+        "{refused}"
+    );
+    assert_eq!(dispatches(&f_refused), "");
+
+    // max_attempts=24 admits the 12-item bound; 2 input items run critic twice and verifier once.
+    let (f, pin) = setup(24);
+    let (run, status) = signed_start(&f, &pin, 0);
+    assert_eq!(
+        status["outputs"]["coverage"],
+        json!([
+            {"accepted": true, "reason": "verified-keep"},
+            {"accepted": false, "reason": "dropped"}
+        ])
+    );
+    assert_eq!(dispatches(&f), "critic-keep\nverifier-keep\ncritic-drop\n");
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let totals: (i64, i64, i64) = db
+        .query_row(
+            "SELECT count(*), sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (3, 0, 54));
+    f.json(&["resume", &run], 0, None);
+    assert_eq!(dispatches(&f), "critic-keep\nverifier-keep\ncritic-drop\n");
+}

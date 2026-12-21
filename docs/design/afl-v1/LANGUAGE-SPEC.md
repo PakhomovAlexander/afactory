@@ -3,7 +3,7 @@
 **Product Release:** AFL V1 (`1.0`) · **Language Header:** `afl 1` (`.afl`) · **Lockfile:** `afl.lock` (`afl-lock/1`) · **Trust Policy:** `afl-trust.toml` (`afl-trust/1`) · **Env Binding:** `afl.env.toml` (`afl-env/1`)  
 **Crates:** `crates/afl-lang` (~1.8k LOC frontend) · `crates/afl-ir` (`verify` + `optimize`) · `crates/afl-engine` · `crates/afl-sim` · `crates/af-connector`  
 **Schemas (independently versioned):** `afl/ir@4` · `afl/opt-report@1` · `afl/sourcemap@1` · `afl/diagnostics@1` · `afl/help@1` · `afl/decision@3` · `afl/signed-decision@3` (compat: `@2`) · `afl/auth-challenge@1` · `afl/status@1` · `afl/policy@9` · `afl-trust/1` · `afl-bundle/1` · `afl-lock/1` · `afl-ext/1` (manifest) · `afl-ext/rpc@1` (wire RPC) · `afl-harness@1` · `afl-env/1` · `afl/ext-test-report@1` · `afl/sim-suite@1`  
-**CLI:** `af lang <init|check|validate|compile|test|dev|explain|help|ext|pkg|trust-dev-init|auth-challenge|pin|start|resume|wait|restart|decide|status> [--json]`
+**CLI:** `af lang <init|check|validate|compile|test|dev|explain|help|ext|pkg|trust-dev-init|trust-preimage|auth-challenge|pin|start|resume|wait|restart|decide|status> [--json]`
 
 > **Design Status Notice (Pre-Implementation):** This specification defines the target **AFL V1 (`afl 1`)** language, type system, verifier, optimizer, and machine schemas. As of baseline `PakhomovAlexander/afactory` (`v0.15.3-rc.8` / `4c66a994d`), AFL crates (`crates/afl-*`) are **specified and planned, not yet implemented in Rust**. See [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) for the exact `Stages 0–3 -> AFL V1.0-rc.1` delivery path vs deferred `Stages 4–7` capabilities.
 
@@ -460,6 +460,7 @@ af lang help [<construct>] [--json]
 af lang ext <init|lint|test> <dir> [--json]
 af lang pkg <lock|add|export|mirror|import> <arg> [--json]
 af lang trust-dev-init --unsafe-local-dev --out <trust.toml> [--json]
+af lang trust-preimage <trust.toml>
 af lang auth-challenge <pin> --inputs <file.json> --on-behalf-of <principal> [--json]
 af lang pin <file.afl> --env <afl.env.toml> --trust <trust.toml> [--policy <policy.toml>] [--allow-unsafe-local-trust] [--json]
 af lang start <pin> --inputs <file.json> [--on-behalf-of <principal> --requester-nonce <n> --requester-signature <sig>] [--inputs-signature <sig>] [--allow-unsafe-local-trust] [--json]

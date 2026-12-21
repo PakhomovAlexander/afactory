@@ -327,6 +327,7 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             "af lang trust-dev-init",
             Some(json!([{"state": "files", "when": null}])),
         ),
+        ("af lang trust-preimage", Some(json!([]))),
         (
             "af lang auth-challenge",
             Some(json!([{"state": "store", "when": null}])),

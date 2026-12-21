@@ -11,6 +11,9 @@ use super::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod kimi_cli_cases;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod codex_subscription_cases;
+
 const STARTER: &str = "principal:starter";
 const APPROVER: &str = "principal:approver";
 const SIMPLE: &str = r#"afl 1
@@ -333,7 +336,13 @@ root = "{}"
         ["lang"]
             .into_iter()
             .chain(args.iter().copied())
-            .chain((!matches!(args.first(), Some(&("run-report" | "worker")))).then_some("--json"))
+            .chain(
+                (!matches!(
+                    args.first(),
+                    Some(&("run-report" | "worker" | "trust-preimage"))
+                ))
+                .then_some("--json"),
+            )
             .collect()
     }
 

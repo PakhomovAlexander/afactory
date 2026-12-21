@@ -279,6 +279,8 @@ pub struct Extension {
     pub target_override: Option<String>,
 }
 
+pub const CODEX_SUBSCRIPTION_BACKEND: &str = "codex-subscription";
+
 impl Environment {
     /// Parse and validate an `afl-env/1` TOML document.
     pub fn parse(text: &str) -> Result<Self, PoolError> {
@@ -295,8 +297,14 @@ impl Environment {
         }
         for (id, provider) in &self.providers {
             let cost = provider.max_attempt_cost_usd;
-            if !cost.is_finite()
-                || cost <= 0.0
+            let valid_budget = if provider.backend == CODEX_SUBSCRIPTION_BACKEND {
+                cost == 0.0
+                    && provider.endpoint == "codex-cli"
+                    && provider.budget_enforcement == BudgetEnforcement::SoftPerAttempt
+            } else {
+                cost.is_finite() && cost > 0.0
+            };
+            if !valid_budget
                 || [
                     &provider.backend,
                     &provider.endpoint,

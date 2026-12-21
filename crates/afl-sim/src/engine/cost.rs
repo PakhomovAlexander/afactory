@@ -14,6 +14,8 @@ const USD: u128 = 10_u128.pow(DECIMAL_PLACES);
 pub struct AttemptCost(u128);
 
 impl AttemptCost {
+    pub const ZERO: Self = Self(0);
+
     /// Parse the exact decimal token, including scientific notation. Reject
     /// values outside the representation instead of rounding the ceiling.
     pub fn from_decimal(token: &str) -> Option<Self> {
