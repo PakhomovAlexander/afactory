@@ -1115,7 +1115,7 @@ fn check_worst_case_budget(
     Ok(())
 }
 
-const MAX_BYTES_PER_INPUT_TOKEN: u64 = 4;
+pub(super) const MAX_BYTES_PER_INPUT_TOKEN: u64 = 4;
 
 // Pre-flight check on serialized UTF-8 bytes before sending. The provider-reported
 // usage.input_tokens / usage.prompt_tokens is still strictly enforced against

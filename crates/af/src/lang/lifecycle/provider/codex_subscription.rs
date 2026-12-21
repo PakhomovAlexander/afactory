@@ -251,10 +251,12 @@ impl Subscription<'_> {
     }
 
     fn request_limit(&self, input_limit: u64) -> reducer::Result<usize> {
-        let input_bytes = usize::try_from(input_limit).map_err(|_| Error::InvalidArguments)?;
+        let token_byte_bound =
+            usize::try_from(input_limit.saturating_mul(super::MAX_BYTES_PER_INPUT_TOKEN))
+                .map_err(|_| Error::InvalidArguments)?;
         Ok(match self.config.max_request_bytes {
-            Some(limit) => limit.min(input_bytes),
-            None => input_bytes,
+            Some(limit) => limit.min(token_byte_bound),
+            None => usize::try_from(input_limit).map_err(|_| Error::InvalidArguments)?,
         })
     }
 

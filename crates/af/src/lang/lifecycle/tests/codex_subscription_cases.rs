@@ -669,7 +669,7 @@ protected_paths = []
             "max_attempts": 1, "max_attempt_ms": 5000,
             "max_input_tokens": 1024, "max_output_tokens": 128,
             "max_stream_bytes": 8192, "max_result_bytes": 1024,
-            "max_request_bytes": 4096,
+            "max_request_bytes": 8192,
             "artifact_directory": artifacts.canonicalize().unwrap(),
             "result_schema": {
                 "type": "object", "additionalProperties": false,
@@ -698,9 +698,9 @@ protected_paths = []
         .unwrap();
     assert_eq!(totals, (0, 40));
 
-    // max_request_bytes above context.max_tokens must never bypass the conservative
-    // pre-dispatch input_tokens byte bound.
-    let oversized = vec![b'x'; 1200];
+    // max_request_bytes above context.max_tokens * MAX_BYTES_PER_INPUT_TOKEN must never bypass
+    // the pre-dispatch input_tokens byte bound (1024 * 4 = 4096 bytes < 4200 < max_request_bytes=8192).
+    let oversized = vec![b'x'; 4200];
     let oversized_digest = digest(&oversized);
     fs::write(
         artifacts.join(oversized_digest.strip_prefix("sha256:").unwrap()),
