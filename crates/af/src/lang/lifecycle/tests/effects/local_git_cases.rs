@@ -649,6 +649,11 @@ fn signed_codex_implementer_applies_checks_and_replays_the_model_patch() {
 }
 
 #[test]
+fn signed_codex_implementer_regenerates_a_diff_git_cannot_apply() {
+    signed_codex_issue_with(false, false, None, None, true);
+}
+
+#[test]
 fn frozen_issue_codex_reviewers_receive_the_sealed_candidate() {
     signed_codex_issue(true, false, None);
 }
@@ -681,19 +686,20 @@ fn frozen_issue_with_publisher_still_requires_protected_quorum() {
 #[test]
 fn restart_replays_publication_before_and_after_frame_checkpoint() {
     for stop_after_result in [true, false] {
-        signed_codex_issue_case(true, false, Some("open_pr"), Some(stop_after_result));
+        signed_codex_issue_with(true, false, Some("open_pr"), Some(stop_after_result), false);
     }
 }
 
 fn signed_codex_issue(review: bool, protected: bool, publication: Option<&str>) {
-    signed_codex_issue_case(review, protected, publication, None);
+    signed_codex_issue_with(review, protected, publication, None, false);
 }
 
-fn signed_codex_issue_case(
+fn signed_codex_issue_with(
     review: bool,
     protected: bool,
     publication: Option<&str>,
     restart: Option<bool>,
+    unappliable_first: bool,
 ) {
     let rejected = publication == Some("reject-evaluation");
     let confined = require_confinement();
@@ -755,7 +761,7 @@ fn signed_codex_issue_case(
         .as_object_mut()
         .unwrap()
         .remove("patch_directory");
-    execution["run_ceiling"] = json!({"cost_microusd": 2500000, "tokens": 200000});
+    execution["run_ceiling"] = json!({"cost_microusd": 2500000, "tokens": 260000});
     let mut route = execution["providers"]
         .as_object_mut()
         .unwrap()
@@ -881,9 +887,30 @@ fn signed_codex_issue_case(
                     .to_string()
                     .contains("Implementation input for round 0")
             );
+            if unappliable_first {
+                // Same file headers, but the removed line is absent from source_tree,
+                // so every git apply strategy, including -C0 recount, refuses it.
+                let header: String = patch
+                    .lines()
+                    .take_while(|line| !line.starts_with("@@"))
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                let unappliable =
+                    format!("{header}@@ -1 +1 @@\n-this line is not in source_tree\n+replacement\n");
+                return codex_completion_with(model, json!({"patch": unappliable}));
+            }
             codex_completion_with(model, json!({"patch": patch}))
         })
         .unwrap();
+        let corrective = unappliable_first.then(|| {
+            fixture_exchange(&socket, |request| {
+                let prompt = request["input"].to_string();
+                assert!(prompt.contains("git.apply_patch rejected the previous patch"));
+                assert!(prompt.contains("Implementation input for round 0"));
+                codex_completion_with(model, json!({"patch": patch}))
+            })
+            .unwrap()
+        });
         let second = fixture_exchange(&socket, |request| {
             let content = request["input"][0]["content"].as_str().unwrap();
             let (handles, _) = content
@@ -906,7 +933,10 @@ fn signed_codex_issue_case(
             codex_completion_with(model, json!({"patch_ref": expected_patch_ref}))
         })
         .unwrap();
-        for request in [first, second, third] {
+        for request in [Some(first), corrective, Some(second), Some(third)]
+            .into_iter()
+            .flatten()
+        {
             assert_eq!(request["model"], model);
             assert_eq!(request["reasoning"]["effort"], "high");
             assert_eq!(request["max_output_tokens"], 20);
@@ -998,6 +1028,8 @@ fn signed_codex_issue_case(
         // Pending publication runs the notification and defers the cleanup.
         let hook_verification = i64::from(restart.is_some());
         (11 + hook_verification, 888, 312, 11 + hook_verification)
+    } else if unappliable_first {
+        (6, 592, 208, 6)
     } else {
         (6, 444, 156, 6)
     };
