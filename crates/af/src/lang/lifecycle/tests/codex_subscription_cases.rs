@@ -697,4 +697,25 @@ protected_paths = []
         )
         .unwrap();
     assert_eq!(totals, (0, 40));
+
+    // max_request_bytes above context.max_tokens must never bypass the conservative
+    // pre-dispatch input_tokens byte bound.
+    let oversized = vec![b'x'; 1200];
+    let oversized_digest = digest(&oversized);
+    fs::write(
+        artifacts.join(oversized_digest.strip_prefix("sha256:").unwrap()),
+        &oversized,
+    )
+    .unwrap();
+    let oversized_ref = format!("artifact:{oversized_digest}@text/plain:{}", oversized.len());
+    f.write(
+        "inputs.json",
+        &json!({"requirements": oversized_ref}).to_string(),
+    );
+    let (_, failed) = signed_start(&f, &pin, 3);
+    assert!(
+        failed.to_string().contains("MountUnavailable")
+            || failed.to_string().contains("InvalidArguments"),
+        "{failed}"
+    );
 }

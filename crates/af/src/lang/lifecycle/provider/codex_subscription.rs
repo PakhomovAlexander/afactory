@@ -251,10 +251,11 @@ impl Subscription<'_> {
     }
 
     fn request_limit(&self, input_limit: u64) -> reducer::Result<usize> {
-        match self.config.max_request_bytes {
-            Some(limit) => Ok(limit),
-            None => usize::try_from(input_limit).map_err(|_| Error::InvalidArguments.into()),
-        }
+        let input_bytes = usize::try_from(input_limit).map_err(|_| Error::InvalidArguments)?;
+        Ok(match self.config.max_request_bytes {
+            Some(limit) => limit.min(input_bytes),
+            None => input_bytes,
+        })
     }
 
     fn run_cli_turn(
