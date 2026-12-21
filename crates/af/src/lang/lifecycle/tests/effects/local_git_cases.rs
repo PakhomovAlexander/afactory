@@ -895,8 +895,9 @@ fn signed_codex_issue_with(
                     .take_while(|line| !line.starts_with("@@"))
                     .map(|line| format!("{line}\n"))
                     .collect();
-                let unappliable =
-                    format!("{header}@@ -1 +1 @@\n-this line is not in source_tree\n+replacement\n");
+                let unappliable = format!(
+                    "{header}@@ -1 +1 @@\n-this line is not in source_tree\n+replacement\n"
+                );
                 return codex_completion_with(model, json!({"patch": unappliable}));
             }
             codex_completion_with(model, json!({"patch": patch}))
