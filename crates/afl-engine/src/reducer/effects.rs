@@ -1713,6 +1713,20 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
         ),
         "optional" if value.is_null() => Bindable::Optional(None),
         "optional" => Bindable::Optional(Some(Box::new(bindable(spec, &value["some"])?))),
+        "tuple" => {
+            let types = array(spec)?;
+            let values = array(value)?;
+            if types.len() != values.len() {
+                return Err(invalid);
+            }
+            Bindable::List(
+                types
+                    .iter()
+                    .zip(values)
+                    .map(|(ty, item)| bindable(ty, item))
+                    .collect::<Result<_>>()?,
+            )
+        }
         kind @ ("record" | "schema") => {
             let fields = if kind == "schema" { &spec[1] } else { spec };
             let fields = fields

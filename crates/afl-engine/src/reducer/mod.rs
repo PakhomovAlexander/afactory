@@ -597,6 +597,34 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
             .map(Value::Array),
         "optional" if value.is_null() => Ok(Value::Null),
         "optional" => Ok(json!({"some": decode_input(member, value)?})),
+        "tuple" => {
+            let types = array(member)?;
+            let values = array(value)?;
+            if types.len() != values.len() {
+                return Err(Error::Invalid("input type"));
+            }
+            types
+                .iter()
+                .zip(values)
+                .map(|(ty, value)| decode_input(ty, value))
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Array)
+        }
+        kind @ ("record" | "schema") => {
+            let fields = if kind == "schema" { &member[1] } else { member };
+            let fields = fields
+                .as_object()
+                .ok_or(Error::Invalid("compiled record"))?;
+            let obj = value.as_object().ok_or(Error::Invalid("input type"))?;
+            if obj.len() != fields.len() || !fields.keys().all(|key| obj.contains_key(key)) {
+                return Err(Error::Invalid("input type"));
+            }
+            fields
+                .iter()
+                .map(|(name, ty)| Ok((name.clone(), decode_input(ty, &obj[name])?)))
+                .collect::<Result<serde_json::Map<_, _>>>()
+                .map(Value::Object)
+        }
         _ => Err(Error::Invalid("unsupported input type")),
     }
 }
@@ -1868,5 +1896,84 @@ mod bench_lineage_tests {
             .as_deref(),
             Some("fk1:suite_b")
         );
+    }
+
+    #[test]
+    fn decode_input_accepts_list_of_tuples_and_records_and_rejects_mismatches() {
+        let text = json!({"kind": "scalar", "value": "Text"});
+        let int = json!({"kind": "scalar", "value": "Int"});
+        let step_tuple = json!({
+            "kind": "tuple",
+            "value": [text, text, text, text]
+        });
+        let steps_list = json!({"kind": "list", "value": step_tuple});
+
+        let valid_steps = json!([
+            ["s1", "a1", "r1", "o1"],
+            ["s2", "a2", "r2", "o2"],
+            ["s3", "a3", "r3", "o3"],
+            ["s4", "a4", "r4", "o4"]
+        ]);
+        assert_eq!(
+            decode_input(&steps_list, &valid_steps).unwrap(),
+            valid_steps
+        );
+
+        // Wrong tuple arity or element type must be rejected.
+        assert!(decode_input(&steps_list, &json!([["s1", "a1", "r1"]])).is_err());
+        assert!(decode_input(&steps_list, &json!([["s1", 42, "r1", "o1"]])).is_err());
+        assert!(decode_input(&step_tuple, &json!({"a": "b"})).is_err());
+
+        // Optional inside tuple decodes into {"some": ...} / null.
+        let opt_tuple = json!({
+            "kind": "tuple",
+            "value": [int, {"kind": "optional", "value": text}]
+        });
+        assert_eq!(
+            decode_input(&opt_tuple, &json!([7, "hi"])).unwrap(),
+            json!([7, {"some": "hi"}])
+        );
+        assert_eq!(
+            decode_input(&opt_tuple, &json!([7, null])).unwrap(),
+            json!([7, null])
+        );
+
+        // Record and schema inputs validate exact keys and recurse.
+        let record_ty = json!({
+            "kind": "record",
+            "value": {"id": text, "count": int}
+        });
+        assert_eq!(
+            decode_input(&record_ty, &json!({"id": "x", "count": 3})).unwrap(),
+            json!({"id": "x", "count": 3})
+        );
+        assert!(decode_input(&record_ty, &json!({"id": "x"})).is_err());
+        assert!(decode_input(&record_ty, &json!({"id": "x", "count": 3, "extra": true})).is_err());
+        assert!(decode_input(&record_ty, &json!({"id": "x", "count": "bad"})).is_err());
+
+        let schema_ty = json!({
+            "kind": "schema",
+            "value": ["Step", {"id": text, "step": step_tuple}]
+        });
+        assert_eq!(
+            decode_input(
+                &schema_ty,
+                &json!({"id": "s1", "step": ["a", "b", "c", "d"]})
+            )
+            .unwrap(),
+            json!({"id": "s1", "step": ["a", "b", "c", "d"]})
+        );
+
+        // Effect and decision encoders also accept tuple/record bindings and reject mismatches.
+        let bound_steps = effects::bindable(&steps_list, &valid_steps).unwrap();
+        assert!(bound_steps.signing_bytes().is_ok());
+        assert!(effects::bindable(&step_tuple, &json!(["only", "two"])).is_err());
+
+        let encoded_steps = decision::encode(&steps_list, &valid_steps).unwrap();
+        assert!(encoded_steps.signing_bytes().is_ok());
+        let encoded_record = decision::encode(&record_ty, &json!({"id": "x", "count": 3})).unwrap();
+        assert!(encoded_record.signing_bytes().is_ok());
+        assert!(decision::encode(&step_tuple, &json!(["only", "two"])).is_err());
+        assert!(decision::encode(&record_ty, &json!({"id": "x"})).is_err());
     }
 }

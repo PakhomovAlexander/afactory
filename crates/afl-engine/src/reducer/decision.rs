@@ -226,7 +226,7 @@ fn settle(
     Err(Error::Waiting(key))
 }
 
-fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
+pub(super) fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
     let member = &ty["value"];
     match string(&ty["kind"])? {
         "scalar" => Ok(match string(member)? {
@@ -253,6 +253,36 @@ fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
                 .map(|value| encode(member, value).map(Box::new))
                 .transpose()?,
         )),
+        "tuple" => {
+            let types = array(member)?;
+            let values = array(value)?;
+            if types.len() != values.len() {
+                return Err(Error::Invalid("decision tuple"));
+            }
+            Ok(Bindable::List(
+                types
+                    .iter()
+                    .zip(values)
+                    .map(|(ty, item)| encode(ty, item))
+                    .collect::<Result<_>>()?,
+            ))
+        }
+        kind @ ("record" | "schema") => {
+            let fields = if kind == "schema" { &member[1] } else { member };
+            let fields = fields
+                .as_object()
+                .ok_or(Error::Invalid("compiled record"))?;
+            let obj = value.as_object().ok_or(Error::Invalid("decision record"))?;
+            if obj.len() != fields.len() || !fields.keys().all(|key| obj.contains_key(key)) {
+                return Err(Error::Invalid("decision record"));
+            }
+            Ok(Bindable::Record(
+                fields
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), encode(ty, &obj[name])?)))
+                    .collect::<Result<_>>()?,
+            ))
+        }
         _ => Err(Error::Invalid("unsupported decision binding type")),
     }
 }
