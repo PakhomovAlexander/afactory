@@ -19,7 +19,7 @@ use super::{ProviderAdapter, digest, refused, with_observed_usage};
 use crate::lang::{
     config::{BudgetEnforcement, Provider},
     lifecycle::{
-        local_git::{APPLY, CHECK, SourceBinding},
+        local_git::{APPLY, CHECK, LocalGit, SourceBinding},
         open_regular,
     },
 };
@@ -73,6 +73,17 @@ impl Configuration {
         {
             return Err(refused("invalid AFL Codex implementer declaration"));
         }
+        self.admit_directory()
+    }
+
+    pub(super) fn admit_subscription(&self, id: &str, settings: &Provider) -> super::Result<()> {
+        if id != ALIAS || settings.model != MODEL {
+            return Err(refused("invalid AFL Codex implementer declaration"));
+        }
+        self.admit_directory()
+    }
+
+    fn admit_directory(&self) -> super::Result<()> {
         if !self.artifact_directory.is_absolute()
             || fs::canonicalize(&self.artifact_directory).map_err(refused)?
                 != self.artifact_directory
@@ -96,6 +107,18 @@ impl Configuration {
         run: &RunContext,
         call: &Call<'_>,
     ) -> reducer::Result<()> {
+        self.authorize_scope(adapter.local_git, trust, run, call)?;
+        self.output_tokens(adapter, call)?;
+        Ok(())
+    }
+
+    pub(super) fn authorize_scope(
+        &self,
+        local_git: Option<LocalGit<'_>>,
+        trust: &VerifiedTrust,
+        run: &RunContext,
+        call: &Call<'_>,
+    ) -> reducer::Result<()> {
         let (input, mounts) = bindings(call)?;
         if call.read_only
             || !call.memory_bindings.is_empty()
@@ -108,9 +131,7 @@ impl Configuration {
             || call.result_type["kind"] != "schema"
             || call.result_type["value"][0] != RESULT
             || input.base_tree_ref != mounts.source_tree
-            || !adapter
-                .local_git
-                .is_some_and(|git| git.admits_task_profile())
+            || !local_git.is_some_and(|git| git.admits_task_profile())
         {
             return Err(reducer::Error::Invalid(
                 "AFL Codex implementer invocation scope",
@@ -123,7 +144,6 @@ impl Configuration {
             trust.check_execution_operation(operation)?;
         }
         super::messages(call.arguments, false)?;
-        self.output_tokens(adapter, call)?;
         Ok(())
     }
 
@@ -167,8 +187,31 @@ impl Configuration {
         deadline: Instant,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let repository = adapter.local_git.ok_or(Error::InvalidDeclaration)?;
+        let output = self.output_tokens(adapter, call)?;
+        arguments["max_output_tokens"] = json!(output);
+        self.dispatch_turns(
+            repository,
+            call,
+            arguments,
+            deadline,
+            adapter.config.max_request_bytes,
+            |arguments, schema| adapter.turn(call, arguments, deadline, output, schema),
+        )
+    }
+
+    pub(super) fn dispatch_turns<F>(
+        &self,
+        repository: LocalGit<'_>,
+        call: &Call<'_>,
+        mut arguments: Value,
+        deadline: Instant,
+        limit: usize,
+        mut run_turn: F,
+    ) -> reducer::Result<(Value, Option<Allowance>)>
+    where
+        F: FnMut(Value, Option<&Value>) -> reducer::Result<(Value, Option<Allowance>)>,
+    {
         let (input, mounts) = bindings(call)?;
-        let limit = adapter.config.max_request_bytes;
         let requirements = self.requirements(mounts.requirements, limit)?;
         let source = repository.implementer_source(
             SourceBinding {
@@ -181,8 +224,6 @@ impl Configuration {
             deadline,
             call,
         )?;
-        let output = self.output_tokens(adapter, call)?;
-        arguments["max_output_tokens"] = json!(output);
         let include = arguments["context"]["include"]
             .as_array_mut()
             .ok_or(Error::InvalidDeclaration)?;
@@ -196,10 +237,7 @@ impl Configuration {
         let mut observed = None;
         let result = (|| {
             let mut turn = |arguments, schema: Option<&Value>| {
-                collect_turn_usage(
-                    &mut observed,
-                    adapter.turn(call, arguments, deadline, output, schema),
-                )
+                collect_turn_usage(&mut observed, run_turn(arguments, schema))
             };
             let proposal = turn(arguments.clone(), Some(&action_schema(&["patch"])))?;
             let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;

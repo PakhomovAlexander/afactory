@@ -2083,7 +2083,15 @@ impl BoundExecution {
                         .codex_subscriptions
                         .get(id)
                         .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
-                    providers.insert(id.into(), route.declaration(id, run, pin)?);
+                    providers.insert(
+                        id.into(),
+                        route.declaration(
+                            id,
+                            run,
+                            pin,
+                            config.local_repositories.get(&run.repository),
+                        )?,
+                    );
                 } else if let Some(provider) = config
                     .providers
                     .get(id)
@@ -2411,7 +2419,12 @@ impl BoundExecution {
                     .codex_subscriptions
                     .get(id)
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = route.declaration(id, run, pin)?;
+                let live = route.declaration(
+                    id,
+                    run,
+                    pin,
+                    config.local_repositories.get(&run.repository),
+                )?;
                 if &live != pinned {
                     return Err(refused(
                         "AFL subscription route differs from the signed run",
@@ -2765,7 +2778,7 @@ impl Host for Runtime<'_> {
         }
         if let Some(id) = call.provider {
             if let Some((adapter, _)) = self.subscriptions.get(id) {
-                return adapter.authorize(run, call);
+                return adapter.authorize(self.trust, run, call);
             }
             let (adapter, _) = self
                 .providers
