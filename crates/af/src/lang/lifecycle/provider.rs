@@ -799,7 +799,7 @@ impl ProviderAdapter<'_> {
         let schema = result_schema.unwrap_or(&self.config.harness.result_schema);
         let pi = self.config.pi.is_some();
         let turns = if self.config.codex_implementer.is_some() {
-            3u64
+            implementer::TURNS
         } else {
             1u64
         };

@@ -28,7 +28,9 @@ const ALIAS: &str = "codex_sol";
 const MODEL: &str = "gpt-6.2-sol";
 const ROLE: &str = "AF Rust implementer scoped to isolated issue worktree";
 const RESULT: &str = "@af/git@1/PatchCandidate";
-const TURNS: u64 = 3;
+// Proposal, at most one corrective proposal after a rejected diff, check, and reply.
+pub(super) const TURNS: u64 = 4;
+const APPLY_REJECTED: &str = "git.apply_patch rejected the previous patch: git apply could not place it on source_tree, even with recounted hunks and reduced context. Return a single complete incremental unified diff against the same source_tree. Every hunk must have exact, unmodified context lines copied from source_tree, correct @@ line counts, and --- a/<path> and +++ b/<path> headers for listed paths only.";
 const PROFILE: &str = "task";
 
 #[derive(Deserialize, Serialize)]
@@ -134,8 +136,9 @@ impl Configuration {
             .as_u64()
             .filter(|&input| input > 0 && input <= 64_000)
             .ok_or(storage::Error::Budget)?;
-        // The attempt reservation must cover all three signed requests at their
-        // declared input ceiling, even if an earlier one uses fewer tokens.
+        // The attempt reservation must cover every signed request, including the
+        // optional corrective proposal, at the declared input ceiling, even if an
+        // earlier one uses fewer tokens.
         let output = (call.pin.ceiling.tokens / TURNS)
             .checked_sub(input)
             .filter(|&output| output > 0)
@@ -200,12 +203,28 @@ impl Configuration {
             };
             let proposal = turn(arguments.clone(), Some(&action_schema(&["patch"])))?;
             let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;
-            let (tree_ref, patch_ref) = repository.implementer_patch(
-                input.base_tree_ref,
-                patch.as_bytes(),
-                deadline,
-                call,
-            )?;
+            let applied =
+                repository.implementer_patch(input.base_tree_ref, patch.as_bytes(), deadline, call);
+            let (tree_ref, patch_ref) = match applied {
+                // A model-authored diff that git cannot place is a recoverable model
+                // error. Ask once for a regenerated diff; any other refusal stays final.
+                Err(reducer::Error::Connector(Error::AgentFailed)) => {
+                    let mut corrective = arguments.clone();
+                    corrective["context"]["include"]
+                        .as_array_mut()
+                        .ok_or(Error::InvalidDeclaration)?
+                        .push(json!(APPLY_REJECTED));
+                    let proposal = turn(corrective, Some(&action_schema(&["patch"])))?;
+                    let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;
+                    repository.implementer_patch(
+                        input.base_tree_ref,
+                        patch.as_bytes(),
+                        deadline,
+                        call,
+                    )?
+                }
+                other => other?,
+            };
 
             let expected_check = json!({"tree_ref": tree_ref, "profile": PROFILE});
             arguments["context"]["include"] = json!([format!(
