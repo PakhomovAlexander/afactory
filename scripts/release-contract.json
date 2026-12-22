@@ -1,6 +1,6 @@
 {
-  "capabilities": "sha256:dc1470df6604768fadea298ab8454087e08b3f4c68a1cbbbda0f7161b844a78a",
+  "capabilities": "sha256:d139b5706ca7858a6b160f4dca082ca23c228e627eb861bf51c451bc0c8ba3c2",
   "schema": "af.dev-release-contract/2",
-  "source": "45f0e398d04b4e66d0b036a999848e39e8c0d907",
-  "version": "0.16.0-rc.9"
+  "source": "ec03eaf5a513b9ed1a60b1394e8f3878a2643bfb",
+  "version": "0.16.0-rc.10"
 }
