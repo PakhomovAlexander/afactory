@@ -280,6 +280,7 @@ pub struct Extension {
 }
 
 pub const CODEX_SUBSCRIPTION_BACKEND: &str = "codex-subscription";
+pub const ANTIGRAVITY_BACKEND: &str = "antigravity";
 
 impl Environment {
     /// Parse and validate an `afl-env/1` TOML document.
@@ -300,6 +301,10 @@ impl Environment {
             let valid_budget = if provider.backend == CODEX_SUBSCRIPTION_BACKEND {
                 cost == 0.0
                     && provider.endpoint == "codex-cli"
+                    && provider.budget_enforcement == BudgetEnforcement::SoftPerAttempt
+            } else if provider.backend == ANTIGRAVITY_BACKEND {
+                cost == 0.0
+                    && provider.endpoint == "agy-cli"
                     && provider.budget_enforcement == BudgetEnforcement::SoftPerAttempt
             } else {
                 cost.is_finite() && cost > 0.0

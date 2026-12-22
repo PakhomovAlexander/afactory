@@ -40,15 +40,44 @@
           "max_attempt_cost_usd",
           "budget_enforcement"
         ],
-        "if": {"properties": {"backend": {"const": "codex-subscription"}}},
-        "then": {
-          "properties": {
-            "endpoint": {"const": "codex-cli"},
-            "max_attempt_cost_usd": {"const": 0},
-            "budget_enforcement": {"const": "soft_per_attempt"}
+        "allOf": [
+          {
+            "if": {"properties": {"backend": {"const": "codex-subscription"}}},
+            "then": {
+              "properties": {
+                "endpoint": {"const": "codex-cli"},
+                "max_attempt_cost_usd": {"const": 0},
+                "budget_enforcement": {"const": "soft_per_attempt"}
+              }
+            }
+          },
+          {
+            "if": {"properties": {"backend": {"const": "antigravity"}}},
+            "then": {
+              "properties": {
+                "endpoint": {"const": "agy-cli"},
+                "max_attempt_cost_usd": {"const": 0},
+                "budget_enforcement": {"const": "soft_per_attempt"}
+              }
+            }
+          },
+          {
+            "if": {
+              "not": {
+                "properties": {
+                  "backend": {
+                    "enum": ["codex-subscription", "antigravity"]
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "max_attempt_cost_usd": {"exclusiveMinimum": 0}
+              }
+            }
           }
-        },
-        "else": {"properties": {"max_attempt_cost_usd": {"exclusiveMinimum": 0}}},
+        ],
         "properties": {
           "backend": {
             "type": "string",

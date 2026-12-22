@@ -83,6 +83,13 @@ impl Configuration {
         self.admit_directory()
     }
 
+    pub(super) fn admit_antigravity(&self, settings: &Provider) -> super::Result<()> {
+        if settings.model.is_empty() {
+            return Err(refused("invalid AFL Antigravity implementer declaration"));
+        }
+        self.admit_directory()
+    }
+
     fn admit_directory(&self) -> super::Result<()> {
         if !self.artifact_directory.is_absolute()
             || fs::canonicalize(&self.artifact_directory).map_err(refused)?
@@ -119,6 +126,17 @@ impl Configuration {
         run: &RunContext,
         call: &Call<'_>,
     ) -> reducer::Result<()> {
+        self.authorize_scope_for_model(local_git, trust, run, call, MODEL)
+    }
+
+    pub(super) fn authorize_scope_for_model(
+        &self,
+        local_git: Option<LocalGit<'_>>,
+        trust: &VerifiedTrust,
+        run: &RunContext,
+        call: &Call<'_>,
+        expected_model: &str,
+    ) -> reducer::Result<()> {
         let (input, mounts) = bindings(call)?;
         if call.read_only
             || !call.memory_bindings.is_empty()
@@ -127,15 +145,13 @@ impl Configuration {
                 .iter()
                 .all(|name| call.tools.iter().any(|tool| tool == *name))
             || call.arguments["role"] != ROLE
-            || call.arguments["model"] != MODEL
+            || call.arguments["model"] != expected_model
             || call.result_type["kind"] != "schema"
             || call.result_type["value"][0] != RESULT
             || input.base_tree_ref != mounts.source_tree
             || !local_git.is_some_and(|git| git.admits_task_profile())
         {
-            return Err(reducer::Error::Invalid(
-                "AFL Codex implementer invocation scope",
-            ));
+            return Err(reducer::Error::Invalid("AFL implementer invocation scope"));
         }
         for operation in [APPLY, CHECK] {
             if !trust.allows_workflow_operation(&run.workflow, &run.repository, operation)? {

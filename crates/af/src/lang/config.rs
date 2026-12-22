@@ -168,7 +168,9 @@ pub(super) fn simulation_costs(
         .into_iter()
         .map(|(id, provider)| {
             let token = &text[provider.max_attempt_cost_usd.span()];
-            if provider.backend == pool::CODEX_SUBSCRIPTION_BACKEND {
+            if provider.backend == pool::CODEX_SUBSCRIPTION_BACKEND
+                || provider.backend == pool::ANTIGRAVITY_BACKEND
+            {
                 return Ok((id, afl_sim::AttemptCost::ZERO));
             }
             let cost = afl_sim::AttemptCost::from_decimal(token).ok_or_else(|| {

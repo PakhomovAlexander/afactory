@@ -576,3 +576,50 @@ credential_ref = "fixture:profile"
         assert_eq!(Environment::parse(&text).is_ok(), accepted, "{text}");
     }
 }
+
+#[test]
+fn antigravity_uses_zero_metered_cost_without_relaxing_api_ceilings() {
+    let schema = env_schema();
+    for (backend, endpoint, cost, enforcement, accepted) in [
+        ("antigravity", "agy-cli", "0.0", "soft_per_attempt", true),
+        ("antigravity", "agy-cli", "0.0", "hard", false),
+        ("antigravity", "agy-cli", "0.1", "soft_per_attempt", false),
+        (
+            "antigravity",
+            "https://example.invalid",
+            "0.0",
+            "soft_per_attempt",
+            false,
+        ),
+        ("antigravity", "codex-cli", "0.0", "soft_per_attempt", false),
+        (
+            "afl-https-inference",
+            "https://example.invalid",
+            "0.1",
+            "hard",
+            true,
+        ),
+    ] {
+        let text = format!(
+            r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 100
+[providers.fixture]
+backend = "{backend}"
+endpoint = "{endpoint}"
+model = "gemini-4-neon-high"
+reasoning_effort = "high"
+max_attempt_cost_usd = {cost}
+budget_enforcement = "{enforcement}"
+credential_ref = "antigravity-profile:fixture"
+"#
+        );
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            schema.is_valid(&serde_json::to_value(value).unwrap()),
+            accepted,
+            "{text}"
+        );
+        assert_eq!(Environment::parse(&text).is_ok(), accepted, "{text}");
+    }
+}
