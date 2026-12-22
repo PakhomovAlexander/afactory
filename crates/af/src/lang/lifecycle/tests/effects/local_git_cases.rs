@@ -972,7 +972,7 @@ budget_enforcement = "soft_per_attempt"
         r#"#!/bin/sh
 set -eu
 agy_home="$HOME/.gemini/antigravity-cli"
-prompt=$(cat)
+prompt=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["message"]["content"])')
 turn_file="$agy_home/turn"
 turn=0
 [ -f "$turn_file" ] && turn=$(cat "$turn_file")

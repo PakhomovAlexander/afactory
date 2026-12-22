@@ -3,33 +3,22 @@ use std::os::unix::fs::PermissionsExt;
 
 const WORKFLOW: &str = r#"afl 1
 workflow antigravity_review {
-  inputs { excerpt: String }
-  limits { max_wall: 5m, max_active_wall: 5m }
-  agent critic {
+  inputs { excerpt: Text }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent reviewer {
     provider: env.agy_reviewer
-    model: "gemini-4-neon-high"
-    role: "critic"
-    read_only: true
-    tools: []
-    context: { max_tokens: 2048, include: [in.excerpt] }
     timeout: 5s
-    retries: 0
-    result: { blockers: Int, summary: String }
-  }
-  agent verifier {
-    provider: env.agy_reviewer
-    model: "gemini-4-neon-high"
-    role: "verifier"
     read_only: true
-    tools: []
-    context: { max_tokens: 2048, include: [in.excerpt, critic] }
-    timeout: 5s
-    retries: 0
-    result: { blockers: Int, summary: String }
+    result_schema: "@std/agent@1/ReviewReport"
   }
-  step critic = critic()
-  step verifier = verifier()
-  outputs { verdict: verifier }
+  context candidate {
+    include: [in.excerpt]
+    max_tokens: 2048
+    on_overflow: fail
+  }
+  step critique = agent.run(agent: reviewer, context: candidate, role: "critic")
+  step verdict = agent.run(agent: reviewer, context: candidate, role: "verifier", input: critique)
+  outputs { verdict: verdict }
 }
 "#;
 
