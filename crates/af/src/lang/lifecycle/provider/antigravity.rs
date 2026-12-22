@@ -377,12 +377,15 @@ impl Antigravity<'_> {
                 return Err(Error::InvalidResult.into());
             }
             let reply = transcript.reply.ok_or(Error::InvalidResult)?;
-            if reply.len() > config.max_result_bytes
-                || af_telemetry::redact::carries_auth_material(reply.as_bytes())
+            if reply.len() > config.max_result_bytes {
+                return Err(Error::InvalidResult.into());
+            }
+            let value: Value = serde_json::from_str(&reply).map_err(|_| Error::InvalidResult)?;
+            if af_telemetry::redact::carries_auth_material(reply.as_bytes())
+                || value_carries_auth_material(&value)
             {
                 return Err(Error::InvalidResult.into());
             }
-            let value = serde_json::from_str(&reply).map_err(|_| Error::InvalidResult)?;
             let valid = match schema_override {
                 Some(override_schema) => jsonschema::validator_for(override_schema)
                     .map_err(|_| Error::InvalidDeclaration)?
@@ -467,6 +470,18 @@ fn is_safe_conversation_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn value_carries_auth_material(value: &Value) -> bool {
+    match value {
+        Value::String(text) => af_telemetry::redact::carries_auth_material(text.as_bytes()),
+        Value::Array(items) => items.iter().any(value_carries_auth_material),
+        Value::Object(map) => map.iter().any(|(key, item)| {
+            af_telemetry::redact::carries_auth_material(key.as_bytes())
+                || value_carries_auth_material(item)
+        }),
+        _ => false,
+    }
 }
 
 fn remove_transcripts(antigravity_home: &Path, conversation_id: Option<&str>) {

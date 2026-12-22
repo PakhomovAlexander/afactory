@@ -70,6 +70,11 @@ case "$mode" in
     auth_leak)
         reply='{"blockers":0,"summary":"leaked sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}'
         ;;
+    escaped_fallback_auth_leak)
+        printf '%s\n' '{"event":"init","conversation_id":"conv-fixture","init":{"model":"gemini-4-neon-high"}}'
+        printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"{\"blockers\":0,\"summary\":\"\\u0073k-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
+        exit 0
+        ;;
     *)
         if [ "$role" = critic ]; then
             reply='{"blockers":0,"summary":"Critic reviewed the excerpt"}'
@@ -223,6 +228,7 @@ fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks
         "input_overrun",
         "invalid",
         "auth_leak",
+        "escaped_fallback_auth_leak",
     ] {
         let f = Fixture::new();
         let pin = configure(&f, mode);
