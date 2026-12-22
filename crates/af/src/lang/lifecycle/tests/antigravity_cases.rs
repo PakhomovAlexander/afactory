@@ -233,7 +233,7 @@ fn antigravity_interrupted_turn_reconciles_without_second_launch() {
     assert_eq!(dispatches(&f), "critic\n");
 
     // Resuming after an ambiguous turn must NOT relaunch the CLI a second time.
-    let resume = f.json(&["resume", &run, "--json"], 3, None);
+    let resume = f.json(&["resume", &run], 3, None);
     assert!(
         resume["error"]
             .as_str()
