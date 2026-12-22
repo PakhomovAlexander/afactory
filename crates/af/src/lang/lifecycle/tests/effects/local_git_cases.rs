@@ -879,6 +879,196 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tokens":12}}
     assert_eq!(totals, (0, 208));
 }
 
+#[test]
+fn signed_antigravity_implementer_regenerates_rejected_diff() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !require_confinement() {
+        return;
+    }
+    let f = Fixture::new();
+    let repo = Repository::new(&f);
+    let requirements = b"Make the tracked answer read pass.\n";
+    let requirements_digest = digest(requirements);
+    let requirements_ref = format!(
+        "artifact:{requirements_digest}@text/markdown:{}",
+        requirements.len()
+    );
+    write_fixture_host(&f, "antigravity-personal", Some(&requirements_ref));
+    sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
+    f.write(
+        "inputs.json",
+        r#"{"repo":"local/example","issue_number":1}"#,
+    );
+
+    let env = r#"schema = "afl-env/1"
+
+[runtime]
+max_slew_ppm = 100500
+
+[providers.agy_impl]
+backend = "antigravity"
+endpoint = "agy-cli"
+model = "gemini-4-neon-high"
+reasoning_effort = "high"
+credential_ref = "antigravity-profile:fixture"
+max_attempt_cost_usd = 0.0
+budget_enforcement = "soft_per_attempt"
+"#;
+    f.write("env.toml", env);
+    let artifacts = f.dir.path().join("requirements");
+    fs::create_dir(&artifacts).unwrap();
+    fs::write(
+        artifacts.join(requirements_digest.strip_prefix("sha256:").unwrap()),
+        requirements,
+    )
+    .unwrap();
+
+    let (prefix, _) = REFERENCE.split_once("    context rev_ctx").unwrap();
+    let workflow = format!(
+        r#"{prefix}
+    break {{
+      round: state.round + 1
+      gate_passed: checks.passed
+      best_sha: snap.commit_sha
+      best_tree_ref: snap.tree_ref
+      best_diff_ref: snap.diff_ref
+      diff_digest: snap.diff_digest
+      changed_paths: snap.changed_paths
+      checks_digest: checks.checks_digest
+      last_feedback: checks.summary
+    }}
+  }}
+  outputs {{ result: dev_loop }}
+}}
+"#
+    );
+    let workflow = workflow
+        .replace(
+            &REFERENCE[REFERENCE.find("  agent bugs_reviewer").unwrap()
+                ..REFERENCE.find("  step issue").unwrap()],
+            "",
+        )
+        .replace("provider: env.codex_sol", "provider: env.agy_impl")
+        .replace(r#"model: "gpt-6.2-sol""#, r#"model: "gemini-4-neon-high""#);
+
+    let patch = String::from_utf8(repo.pass_patch.clone()).unwrap();
+    let expected_patch_ref = format!(
+        "artifact:{}@text/x-patch:{}",
+        digest(patch.as_bytes()),
+        patch.len()
+    );
+    let header: String = patch
+        .lines()
+        .take_while(|line| !line.starts_with("@@"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let unappliable =
+        format!("{header}@@ -1 +1 @@\n-this line is not in source_tree\n+replacement\n");
+    let bad_json = json!({"patch": unappliable}).to_string();
+    let good_json = json!({"patch": patch}).to_string();
+    let reply_json = json!({"patch_ref": expected_patch_ref}).to_string();
+    let agy_script = format!(
+        r#"#!/bin/sh
+set -eu
+agy_home="$HOME/.gemini/antigravity-cli"
+prompt=$(cat)
+turn_file="$agy_home/turn"
+turn=0
+[ -f "$turn_file" ] && turn=$(cat "$turn_file")
+turn=$((turn + 1))
+printf '%s' "$turn" > "$turn_file"
+if [ "$turn" -eq 1 ]; then
+    reply={bad}
+elif [ "$turn" -eq 2 ]; then
+    case "$prompt" in
+        *'git.apply_patch rejected the previous patch'*) ;;
+        *) exit 71 ;;
+    esac
+    reply={good}
+elif [ "$turn" -eq 3 ]; then
+    tree_ref=$(printf '%s' "$prompt" | sed -n 's/.*"tree_ref":"\([^"]*\)".*/\1/p')
+    reply=$(printf '{{"tree_ref":"%s","profile":"task"}}' "$tree_ref")
+elif [ "$turn" -eq 4 ]; then
+    case "$prompt" in
+        *'"passed":true'*) ;;
+        *) exit 72 ;;
+    esac
+    reply={reply}
+else
+    exit 73
+fi
+echo '{{"event":"init","conversation_id":"conv-impl","init":{{"model":"gemini-4-neon-high"}}}}'
+printf '{{"event":"result","result":{{"status":"SUCCESS","structured_output":%s,"usage":{{"input_tokens":40,"output_tokens":12,"total_tokens":52}}}}}}\n' "$reply"
+"#,
+        bad = shell_quote(&bad_json),
+        good = shell_quote(&good_json),
+        reply = shell_quote(&reply_json),
+    );
+    f.write("agy-impl", &agy_script);
+    let agy_bin = f.dir.path().join("agy-impl").canonicalize().unwrap();
+    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let agy_home = f.dir.path().join("agy-home");
+    fs::create_dir(&agy_home).unwrap();
+    fs::set_permissions(&agy_home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let pin = f.pin(&workflow, true);
+    let mut host: Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = &mut host["execution"];
+    execution["local_repositories"] = repository_mapping(&repo);
+    execution["local_repositories"]["local/example"]
+        .as_object_mut()
+        .unwrap()
+        .remove("patch_directory");
+    execution["run_ceiling"] = json!({"cost_microusd": 0, "tokens": 270000});
+    execution.as_object_mut().unwrap().remove("providers");
+    execution["antigravity"] = json!({
+        "agy_impl": {
+            "pin_digest": pin,
+            "repository": "local/example",
+            "authority_instance_id": "fixture-agy-impl",
+            "executable": agy_bin,
+            "executable_digest": digest(agy_script.as_bytes()),
+            "antigravity_home": agy_home.canonicalize().unwrap(),
+            "credential_ref": "antigravity-profile:fixture",
+            "model": "gemini-4-neon-high",
+            "effort": "high",
+            "max_attempts": 3,
+            "max_attempt_ms": 1_500_000,
+            "max_input_tokens": 64_000,
+            "max_output_tokens": 1_024,
+            "max_stream_bytes": 65_536,
+            "max_result_bytes": 16_384,
+            "max_request_bytes": 65_536,
+            "implementer": {
+                "artifact_directory": artifacts.canonicalize().unwrap()
+            },
+            "result_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["patch_ref"],
+                "properties": {"patch_ref": {"type": "string"}}
+            }
+        }
+    });
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let (run, status) = signed_start(&f, &pin, 0);
+    assert_eq!(
+        status.as_ref().unwrap()["outputs"]["result"]["gate_passed"],
+        true
+    );
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let totals: (i64, i64) = db
+        .query_row(
+            "SELECT sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (0, 208));
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }

@@ -537,7 +537,7 @@ impl Transcript {
     }
 }
 
-fn bounded_subscription_attempts(
+pub(super) fn bounded_subscription_attempts(
     opcodes: &[afl_ir::Opcode],
     id: &str,
     max_attempt_ms: u64,

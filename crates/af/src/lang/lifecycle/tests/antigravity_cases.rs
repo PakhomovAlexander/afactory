@@ -1,0 +1,255 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+const WORKFLOW: &str = r#"afl 1
+workflow antigravity_review {
+  inputs { excerpt: String }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  agent critic {
+    provider: env.agy_reviewer
+    model: "gemini-4-neon-high"
+    role: "critic"
+    read_only: true
+    tools: []
+    context: { max_tokens: 2048, include: [in.excerpt] }
+    timeout: 5s
+    retries: 0
+    result: { blockers: Int, summary: String }
+  }
+  agent verifier {
+    provider: env.agy_reviewer
+    model: "gemini-4-neon-high"
+    role: "verifier"
+    read_only: true
+    tools: []
+    context: { max_tokens: 2048, include: [in.excerpt, critic] }
+    timeout: 5s
+    retries: 0
+    result: { blockers: Int, summary: String }
+  }
+  step critic = critic()
+  step verifier = verifier()
+  outputs { verdict: verifier }
+}
+"#;
+
+const ENV: &str = r#"schema = "afl-env/1"
+
+[runtime]
+max_slew_ppm = 100
+
+[providers.agy_reviewer]
+backend = "antigravity"
+endpoint = "agy-cli"
+model = "gemini-4-neon-high"
+reasoning_effort = "low"
+credential_ref = "antigravity-profile:fixture"
+max_attempt_cost_usd = 0.0
+budget_enforcement = "soft_per_attempt"
+"#;
+
+const AGY: &str = r#"#!/bin/sh
+set -eu
+for expected in '--input-format stream-json' '--output-format stream-json' '--disable-slash-commands' '--model gemini-4-neon-high' '--effort low' '--sandbox'; do
+    case " $* " in
+        *" $expected "*) ;;
+        *) exit 48 ;;
+    esac
+done
+agy_home="$HOME/.gemini/antigravity-cli"
+prompt=$(cat)
+case "$prompt" in
+    *'Reviewer role: critic'*) role=critic ;;
+    *'Reviewer role: verifier'*'Critic reviewed the excerpt'*) role=verifier ;;
+    *) exit 49 ;;
+esac
+printf '%s\n' "$role" >> "$agy_home/dispatches"
+mode=$(cat "$agy_home/mode")
+mkdir -p "$agy_home/conversations" "$agy_home/brain/conv-fixture"
+printf 'pb' > "$agy_home/conversations/conv-fixture.pb"
+printf 'brain' > "$agy_home/brain/conv-fixture/notes.md"
+case "$mode" in
+    interrupted) kill -TERM "$$"; exit 143 ;;
+    substituted)
+        printf '%s\n' '{"event":"init","conversation_id":"conv-fixture","init":{"model":"gemini-4-neon-low"}}'
+        printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"Critic reviewed the excerpt"},"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
+        exit 0
+        ;;
+    invalid)
+        reply='{"blockers":"none","summary":"wrong type"}'
+        ;;
+    auth_leak)
+        reply='{"blockers":0,"summary":"leaked sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}'
+        ;;
+    *)
+        if [ "$role" = critic ]; then
+            reply='{"blockers":0,"summary":"Critic reviewed the excerpt"}'
+        else
+            reply='{"blockers":0,"summary":"Verified the critique"}'
+        fi
+        ;;
+esac
+printf '%s\n' '{"event":"init","conversation_id":"conv-fixture","init":{"model":"gemini-4-neon-high"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step":1}}'
+case "$mode" in
+    unknown)
+        printf '{"event":"result","result":{"status":"SUCCESS","structured_output":%s}}\n' "$reply"
+        ;;
+    overrun)
+        printf '{"event":"result","result":{"status":"SUCCESS","structured_output":%s,"usage":{"input_tokens":11,"output_tokens":129,"total_tokens":140}}}\n' "$reply"
+        ;;
+    input_overrun)
+        printf '{"event":"result","result":{"status":"SUCCESS","structured_output":%s,"usage":{"input_tokens":2049,"output_tokens":7,"total_tokens":2056}}}\n' "$reply"
+        ;;
+    *)
+        printf '{"event":"result","result":{"status":"SUCCESS","structured_output":%s,"usage":{"input_tokens":11,"output_tokens":5,"thinking_tokens":2,"total_tokens":18}}}\n' "$reply"
+        ;;
+esac
+"#;
+
+fn configure(f: &Fixture, mode: &str) -> String {
+    let mut trust: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    let scope = toml::from_str(
+        r#"repositories = ["local/example"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+    )
+    .unwrap();
+    trust["workflows"]
+        .as_table_mut()
+        .unwrap()
+        .insert("antigravity_review".into(), scope);
+    for key in ["root_signatures", "policy_admin_signatures"] {
+        trust.as_table_mut().unwrap().remove(key);
+    }
+    let unsigned = toml::to_string(&trust).unwrap();
+    f.sign_trust(&unsigned);
+
+    f.write("env.toml", ENV);
+    f.write("inputs.json", r#"{"excerpt":"fn main() {}"}"#);
+    f.write("agy-fixture", AGY);
+    let binary = f.dir.path().join("agy-fixture").canonicalize().unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("agy-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("mode"), mode).unwrap();
+
+    let pin = f.pin(WORKFLOW, false);
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = toml::Value::try_from(json!({
+        "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+        "run_ceiling": {"cost_microusd": 0, "tokens": 4352},
+        "antigravity": {"agy_reviewer": {
+            "pin_digest": pin,
+            "repository": "local/example",
+            "authority_instance_id": "fixture-antigravity",
+            "executable": binary,
+            "executable_digest": digest(AGY.as_bytes()),
+            "antigravity_home": home.canonicalize().unwrap(),
+            "credential_ref": "antigravity-profile:fixture",
+            "model": "gemini-4-neon-high",
+            "effort": "low",
+            "max_attempts": 2,
+            "max_attempt_ms": 5000,
+            "max_input_tokens": 2048,
+            "max_output_tokens": 128,
+            "max_stream_bytes": 8192,
+            "max_result_bytes": 1024,
+            "result_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["blockers", "summary"],
+                "properties": {
+                    "blockers": {"type": "integer"},
+                    "summary": {"type": "string"}
+                }
+            }
+        }}
+    }))
+    .unwrap();
+    host.as_table_mut()
+        .unwrap()
+        .insert("execution".into(), execution);
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    pin
+}
+
+fn signed_start(f: &Fixture, pin: &str, exit: i32) -> (String, Value) {
+    let challenge = f.requester_challenge(pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let request: Value = serde_json::from_str(canonical).unwrap();
+    let run = request["run"]["run_id"].as_str().unwrap().to_owned();
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let result = f.json(&Fixture::signed_args(pin, &challenge, &proof), exit, None);
+    (run, result)
+}
+
+fn dispatches(f: &Fixture) -> String {
+    fs::read_to_string(f.dir.path().join("agy-home/dispatches")).unwrap_or_default()
+}
+
+#[test]
+fn antigravity_runs_critic_then_verifier_with_observed_usage_and_transcript_cleanup() {
+    let f = Fixture::new();
+    let pin = configure(&f, "observed");
+    let (run, status) = signed_start(&f, &pin, 0);
+    assert_eq!(
+        status["outputs"]["verdict"],
+        json!({"blockers": 0, "summary": "Verified the critique"})
+    );
+    assert_eq!(dispatches(&f), "critic\nverifier\n");
+    assert!(!f.dir.path().join("agy-home/conversations/conv-fixture.pb").exists());
+    assert!(!f.dir.path().join("agy-home/brain/conv-fixture").exists());
+
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let totals: (i64, i64) = db
+        .query_row(
+            "SELECT sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (0, 36));
+}
+
+#[test]
+fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks() {
+    for mode in ["substituted", "unknown", "overrun", "input_overrun", "invalid", "auth_leak"] {
+        let f = Fixture::new();
+        let pin = configure(&f, mode);
+        let (_, error) = signed_start(&f, &pin, 3);
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("InvalidResult")),
+            "mode={mode} error={error}"
+        );
+        assert_eq!(dispatches(&f), "critic\n", "mode={mode}");
+    }
+}
+
+#[test]
+fn antigravity_interrupted_turn_reconciles_without_second_launch() {
+    let f = Fixture::new();
+    let pin = configure(&f, "interrupted");
+    let (run, _) = signed_start(&f, &pin, 3);
+    assert_eq!(dispatches(&f), "critic\n");
+
+    // Resuming after an ambiguous turn must NOT relaunch the CLI a second time.
+    let resume = f.json(&["resume", &run, "--json"], 3, None);
+    assert!(
+        resume["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("no confirmed outcome") || msg.contains("ambiguous")),
+        "resume={resume}"
+    );
+    assert_eq!(dispatches(&f), "critic\n");
+}

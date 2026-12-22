@@ -14,6 +14,9 @@ mod kimi_cli_cases;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod codex_subscription_cases;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod antigravity_cases;
+
 const STARTER: &str = "principal:starter";
 const APPROVER: &str = "principal:approver";
 const SIMPLE: &str = r#"afl 1
