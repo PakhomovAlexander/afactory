@@ -237,7 +237,7 @@ fn antigravity_interrupted_turn_reconciles_without_second_launch() {
     assert!(
         resume["error"]
             .as_str()
-            .is_some_and(|msg| msg.contains("no confirmed outcome") || msg.contains("ambiguous")),
+            .is_some_and(|msg| msg.contains("unresolved")),
         "resume={resume}"
     );
     assert_eq!(dispatches(&f), "critic\n");
