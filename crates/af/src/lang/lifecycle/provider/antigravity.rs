@@ -580,13 +580,15 @@ impl Transcript {
                     {
                         turn.conversation_id = Some(id.to_owned());
                     }
-                    // Always parse trustworthy usage even on failed turns so spend is accounted.
-                    turn.usage = parse_usage(result.get("usage"));
                     let status_ok = result.get("status").and_then(Value::as_str) == Some("SUCCESS");
                     let has_error = result
                         .get("error")
                         .is_some_and(|err| !err.is_null() && err.as_str() != Some(""));
-                    if !status_ok || has_error {
+                    let is_success = status_ok && !has_error;
+                    // Parse trustworthy usage even on failed turns so spend is accounted, while
+                    // treating Antigravity's all-zero error placeholder counters as unknown.
+                    turn.usage = parse_usage(result.get("usage"), is_success);
+                    if !is_success {
                         turn.invalid = true;
                         continue;
                     }
@@ -628,7 +630,7 @@ impl Transcript {
     }
 }
 
-fn parse_usage(value: Option<&Value>) -> Option<(u64, u64)> {
+fn parse_usage(value: Option<&Value>, is_success: bool) -> Option<(u64, u64)> {
     let usage = value?.as_object()?;
     let input = usage.get("input_tokens")?.as_u64()?;
     let output = usage.get("output_tokens")?.as_u64()?;
@@ -636,10 +638,30 @@ fn parse_usage(value: Option<&Value>) -> Option<(u64, u64)> {
         None | Some(Value::Null) => 0,
         Some(v) => v.as_u64()?,
     };
+    let cache_read = match usage.get("cache_read_tokens") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64()?,
+    };
+    let cache_write = match usage.get("cache_write_tokens") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64()?,
+    };
     let total = match usage.get("total_tokens") {
         None | Some(Value::Null) => 0,
         Some(v) => v.as_u64()?,
     };
+    // On an error envelope before inference runs, `agy` emits all-zero placeholder counters.
+    // Treat that failed-turn envelope as unknown usage rather than fabricating a known zero.
+    if !is_success
+        && input == 0
+        && output == 0
+        && thinking == 0
+        && cache_read == 0
+        && cache_write == 0
+        && total == 0
+    {
+        return None;
+    }
     let base = input.checked_add(output)?;
     let extra_thinking = if total >= base.saturating_add(thinking) {
         thinking
@@ -724,5 +746,17 @@ mod tests {
         assert!(parsed_failed.invalid);
         assert!(!parsed_failed.usage_ambiguous);
         assert_eq!(parsed_failed.usage, Some((42, 8)));
+
+        // Failed result with Antigravity's all-zero placeholder counters must remain unknown.
+        let failed_zero_usage = concat!(
+            r#"{"event":"init","conversation_id":"conv-7","init":{"model":"gemini-4-neon-high"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"ERROR","error":"auth failed","usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0}}}"#,
+            "\n"
+        );
+        let parsed_zero = Transcript::parse(failed_zero_usage.as_bytes(), "gemini-4-neon-high");
+        assert!(parsed_zero.invalid);
+        assert!(!parsed_zero.usage_ambiguous);
+        assert_eq!(parsed_zero.usage, None);
     }
 }
