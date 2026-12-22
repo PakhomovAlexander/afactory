@@ -2450,9 +2450,11 @@ impl BoundExecution {
                     ));
                 }
                 subscriptions.insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
-            } else if pin.environment.provider(id).is_some_and(|provider| {
-                provider.backend == afl_engine::pool::ANTIGRAVITY_BACKEND
-            }) {
+            } else if pin
+                .environment
+                .provider(id)
+                .is_some_and(|provider| provider.backend == afl_engine::pool::ANTIGRAVITY_BACKEND)
+            {
                 let route = config
                     .antigravity
                     .get(id)
@@ -2464,9 +2466,7 @@ impl BoundExecution {
                     config.local_repositories.get(&run.repository),
                 )?;
                 if &live != pinned {
-                    return Err(refused(
-                        "AFL Antigravity route differs from the signed run",
-                    ));
+                    return Err(refused("AFL Antigravity route differs from the signed run"));
                 }
                 antigravity.insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
             } else {

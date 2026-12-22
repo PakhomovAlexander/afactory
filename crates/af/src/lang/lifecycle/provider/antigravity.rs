@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    AGENT, LoadedPin, LocalGit, Result, codex_subscription::bounded_subscription_attempts,
-    context, digest, implementer, messages, refused,
+    AGENT, LoadedPin, LocalGit, Result, codex_subscription::bounded_subscription_attempts, context,
+    digest, implementer, messages, refused,
 };
 use crate::lang::{
     config::Provider,
@@ -350,7 +350,10 @@ impl Antigravity<'_> {
             config.max_stream_bytes,
         );
         let transcript = Transcript::parse(&capture.stdout, &config.model);
-        remove_transcripts(&config.antigravity_home, transcript.conversation_id.as_deref());
+        remove_transcripts(
+            &config.antigravity_home,
+            transcript.conversation_id.as_deref(),
+        );
 
         let usage = transcript.usage.and_then(|(input, output)| {
             Some(Allowance {

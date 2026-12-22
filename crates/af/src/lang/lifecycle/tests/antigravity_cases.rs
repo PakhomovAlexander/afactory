@@ -195,7 +195,12 @@ fn antigravity_runs_critic_then_verifier_with_observed_usage_and_transcript_clea
         json!({"blockers": 0, "summary": "Verified the critique"})
     );
     assert_eq!(dispatches(&f), "critic\nverifier\n");
-    assert!(!f.dir.path().join("agy-home/conversations/conv-fixture.pb").exists());
+    assert!(
+        !f.dir
+            .path()
+            .join("agy-home/conversations/conv-fixture.pb")
+            .exists()
+    );
     assert!(!f.dir.path().join("agy-home/brain/conv-fixture").exists());
 
     let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
@@ -211,7 +216,14 @@ fn antigravity_runs_critic_then_verifier_with_observed_usage_and_transcript_clea
 
 #[test]
 fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks() {
-    for mode in ["substituted", "unknown", "overrun", "input_overrun", "invalid", "auth_leak"] {
+    for mode in [
+        "substituted",
+        "unknown",
+        "overrun",
+        "input_overrun",
+        "invalid",
+        "auth_leak",
+    ] {
         let f = Fixture::new();
         let pin = configure(&f, mode);
         let (_, error) = signed_start(&f, &pin, 3);

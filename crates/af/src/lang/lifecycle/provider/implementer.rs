@@ -151,9 +151,7 @@ impl Configuration {
             || input.base_tree_ref != mounts.source_tree
             || !local_git.is_some_and(|git| git.admits_task_profile())
         {
-            return Err(reducer::Error::Invalid(
-                "AFL implementer invocation scope",
-            ));
+            return Err(reducer::Error::Invalid("AFL implementer invocation scope"));
         }
         for operation in [APPLY, CHECK] {
             if !trust.allows_workflow_operation(&run.workflow, &run.repository, operation)? {
