@@ -296,12 +296,17 @@ fn antigravity_failed_result_retains_reported_token_usage() {
         "error={error}"
     );
     let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
-    let totals: (i64, i64) = db
+    let failure_usage: Option<String> = db
         .query_row(
-            "SELECT sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
             [&run],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(totals, (0, 18));
+    assert_eq!(
+        failure_usage
+            .as_deref()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap()),
+        Some(json!({"cost_microusd": 0, "tokens": 18}))
+    );
 }
