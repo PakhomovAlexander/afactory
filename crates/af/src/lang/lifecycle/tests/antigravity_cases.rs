@@ -45,6 +45,19 @@ for expected in '--input-format stream-json' '--output-format stream-json' '--di
         *) exit 48 ;;
     esac
 done
+settings_file=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--settings" ]; then
+        settings_file="$arg"
+        break
+    fi
+    prev="$arg"
+done
+[ -n "$settings_file" ] && [ -f "$settings_file" ] || exit 47
+for denied in '"read_file(*)"' '"view_file(*)"' '"grep_search(*)"' '"find_by_name(*)"' '"list_dir(*)"' '"command(*)"' '"write_file(*)"'; do
+    grep -Fq "$denied" "$settings_file" || exit 46
+done
 agy_home="$HOME/.gemini/antigravity-cli"
 prompt=$(cat)
 case "$prompt" in
@@ -74,6 +87,15 @@ case "$mode" in
         printf '%s\n' '{"event":"init","conversation_id":"conv-fixture","init":{"model":"gemini-4-neon-high"}}'
         printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"{\"blockers\":0,\"summary\":\"\\u0073k-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
         exit 0
+        ;;
+    missing_init)
+        printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"No init"},"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
+        exit 0
+        ;;
+    failed_with_usage)
+        printf '%s\n' '{"event":"init","conversation_id":"conv-fixture","init":{"model":"gemini-4-neon-high"}}'
+        printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"rate limited","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
+        exit 1
         ;;
     *)
         if [ "$role" = critic ]; then
@@ -229,6 +251,7 @@ fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks
         "invalid",
         "auth_leak",
         "escaped_fallback_auth_leak",
+        "missing_init",
     ] {
         let f = Fixture::new();
         let pin = configure(&f, mode);
@@ -259,4 +282,26 @@ fn antigravity_interrupted_turn_reconciles_without_second_launch() {
         "resume={resume}"
     );
     assert_eq!(dispatches(&f), "critic\n");
+}
+
+#[test]
+fn antigravity_failed_result_retains_reported_token_usage() {
+    let f = Fixture::new();
+    let pin = configure(&f, "failed_with_usage");
+    let (run, error) = signed_start(&f, &pin, 3);
+    assert!(
+        error["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("InvalidResult")),
+        "error={error}"
+    );
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let totals: (i64, i64) = db
+        .query_row(
+            "SELECT sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (0, 18));
 }

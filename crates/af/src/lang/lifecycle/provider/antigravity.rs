@@ -299,10 +299,20 @@ impl Antigravity<'_> {
                 "allow": [],
                 "deny": [
                     "command(*)",
+                    "read_file(*)",
                     "write_file(*)",
                     "mcp(*)",
                     "read_url(*)",
-                    "execute_url(*)"
+                    "execute_url(*)",
+                    "view_file(*)",
+                    "view_file_outline(*)",
+                    "view_code_item(*)",
+                    "find_by_name(*)",
+                    "grep_search(*)",
+                    "list_dir(*)",
+                    "list_resources(*)",
+                    "read_resource(*)",
+                    "search_web(*)"
                 ]
             }
         });
@@ -364,8 +374,12 @@ impl Antigravity<'_> {
         let clean_turn = capture.status.is_ok_and(|exit| exit.success())
             && !capture.truncation.is_truncated()
             && !transcript.invalid
+            && transcript.init_seen
+            && transcript.model_verified
             && transcript.completed;
-        let confirmed_usage = clean_turn.then_some(usage).flatten();
+        let confirmed_usage = (!capture.truncation.is_truncated() && !transcript.usage_ambiguous)
+            .then_some(usage)
+            .flatten();
         let result = (|| {
             if !clean_turn
                 || transcript.usage.is_some_and(|(input, output)| {
@@ -446,6 +460,7 @@ impl Adapter for Antigravity<'_> {
 }
 
 fn resolve_attempt_home(antigravity_home: &Path, scratch: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
     if antigravity_home.file_name().and_then(|n| n.to_str()) == Some("antigravity-cli")
         && let Some(gemini_dir) = antigravity_home.parent()
         && gemini_dir.file_name().and_then(|n| n.to_str()) == Some(".gemini")
@@ -503,8 +518,10 @@ fn remove_transcripts(antigravity_home: &Path, conversation_id: Option<&str>) {
 #[derive(Default)]
 struct Transcript {
     init_seen: bool,
+    model_verified: bool,
     completed: bool,
     invalid: bool,
+    usage_ambiguous: bool,
     conversation_id: Option<String>,
     usage: Option<(u64, u64)>,
     reply: Option<String>,
@@ -519,6 +536,7 @@ impl Transcript {
         {
             let Ok(event) = serde_json::from_slice::<Value>(line) else {
                 turn.invalid = true;
+                turn.usage_ambiguous = true;
                 continue;
             };
             if let Some(id) = event.get("conversation_id").and_then(Value::as_str)
@@ -529,21 +547,32 @@ impl Transcript {
             match event.get("event").and_then(Value::as_str) {
                 Some("init") if !turn.init_seen && !turn.completed => {
                     turn.init_seen = true;
-                    if let Some(model) = event
+                    match event
                         .get("init")
                         .and_then(|init| init.get("model"))
                         .and_then(Value::as_str)
-                        && !model.is_empty()
-                        && model != expected_model
+                    {
+                        Some(model) if !model.is_empty() && model == expected_model => {
+                            turn.model_verified = true;
+                        }
+                        _ => {
+                            turn.invalid = true;
+                        }
+                    }
+                }
+                Some("step_update") if !turn.completed => {
+                    if let Some(step) = event.get("step_update")
+                        && (step.get("tool_call").is_some_and(|v| !v.is_null())
+                            || step.get("tool_name").is_some_and(|v| !v.is_null()))
                     {
                         turn.invalid = true;
                     }
                 }
-                Some("step_update") if !turn.completed => {}
                 Some("result") if !turn.completed => {
                     turn.completed = true;
                     let Some(result) = event.get("result").filter(|v| v.is_object()) else {
                         turn.invalid = true;
+                        turn.usage_ambiguous = true;
                         continue;
                     };
                     if let Some(id) = result.get("conversation_id").and_then(Value::as_str)
@@ -551,6 +580,8 @@ impl Transcript {
                     {
                         turn.conversation_id = Some(id.to_owned());
                     }
+                    // Always parse trustworthy usage even on failed turns so spend is accounted.
+                    turn.usage = parse_usage(result.get("usage"));
                     let status_ok = result.get("status").and_then(Value::as_str) == Some("SUCCESS");
                     let has_error = result
                         .get("error")
@@ -576,16 +607,22 @@ impl Transcript {
                     } else {
                         turn.invalid = true;
                     }
-                    turn.usage = parse_usage(result.get("usage"));
                     if turn.usage.is_none() {
                         turn.invalid = true;
                     }
                 }
-                _ => {
+                Some("result") => {
                     turn.invalid = true;
+                    turn.usage_ambiguous = true;
                     turn.usage = None;
                 }
+                _ => {
+                    turn.invalid = true;
+                }
             }
+        }
+        if !turn.init_seen || !turn.model_verified {
+            turn.invalid = true;
         }
         turn
     }
@@ -645,11 +682,47 @@ mod tests {
         assert!(Transcript::parse(substituted.as_bytes(), "gemini-4-neon-high").invalid);
 
         let trailing = concat!(
+            r#"{"event":"init","conversation_id":"conv-3","init":{"model":"gemini-4-neon-high"}}"#,
+            "\n",
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
             "\n",
             r#"{"event":"step_update","step_update":{"step":2}}"#,
             "\n"
         );
-        assert!(Transcript::parse(trailing.as_bytes(), "gemini-4-neon-high").invalid);
+        let parsed_trailing = Transcript::parse(trailing.as_bytes(), "gemini-4-neon-high");
+        assert!(parsed_trailing.invalid);
+        assert_eq!(parsed_trailing.usage, Some((10, 5)));
+
+        // Missing init, missing model, and empty model must all be rejected.
+        let missing_init = r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        assert!(Transcript::parse(missing_init.as_bytes(), "gemini-4-neon-high").invalid);
+
+        let missing_model = concat!(
+            r#"{"event":"init","conversation_id":"conv-4","init":{}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+            "\n"
+        );
+        assert!(Transcript::parse(missing_model.as_bytes(), "gemini-4-neon-high").invalid);
+
+        let empty_model = concat!(
+            r#"{"event":"init","conversation_id":"conv-5","init":{"model":""}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+            "\n"
+        );
+        assert!(Transcript::parse(empty_model.as_bytes(), "gemini-4-neon-high").invalid);
+
+        // Failed result with valid nonzero usage must retain reported usage for accounting.
+        let failed_with_usage = concat!(
+            r#"{"event":"init","conversation_id":"conv-6","init":{"model":"gemini-4-neon-high"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"ERROR","error":"quota exceeded","usage":{"input_tokens":42,"output_tokens":8,"total_tokens":50}}}"#,
+            "\n"
+        );
+        let parsed_failed = Transcript::parse(failed_with_usage.as_bytes(), "gemini-4-neon-high");
+        assert!(parsed_failed.invalid);
+        assert!(!parsed_failed.usage_ambiguous);
+        assert_eq!(parsed_failed.usage, Some((42, 8)));
     }
 }
