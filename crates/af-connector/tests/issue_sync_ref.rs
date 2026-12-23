@@ -1,6 +1,32 @@
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+
+fn bin_exe(env_name: &str, compile_time_fallback: &str) -> OsString {
+    std::env::var_os(env_name).unwrap_or_else(|| OsString::from(compile_time_fallback))
+}
+
+fn issue_sync_ref_host_bin() -> OsString {
+    bin_exe(
+        "CARGO_BIN_EXE_issue-sync-ref-host",
+        env!("CARGO_BIN_EXE_issue-sync-ref-host"),
+    )
+}
+
+fn issue_sync_ref_bin() -> OsString {
+    bin_exe(
+        "CARGO_BIN_EXE_issue-sync-ref",
+        env!("CARGO_BIN_EXE_issue-sync-ref"),
+    )
+}
+
+fn issue_sync_ref_verify_bin() -> OsString {
+    bin_exe(
+        "CARGO_BIN_EXE_issue-sync-ref-verify",
+        env!("CARGO_BIN_EXE_issue-sync-ref-verify"),
+    )
+}
 
 use af_connector::domain_packs::{
     ISSUE_SYNC_MUTATION, ISSUE_SYNC_RECONCILE, ISSUE_SYNC_STATUS, IssueSyncState, find_operation,
@@ -49,7 +75,7 @@ fn host_refuses_unapproved_and_unkeyed_sync_before_confinement() {
     for (args, key) in [(&[][..], Some("effect")), (&["--approve-sync"][..], None)] {
         let scope = private_scope();
         let worker = scope.path().join("absent-issue-sync-worker");
-        let mut host = Command::new(env!("CARGO_BIN_EXE_issue-sync-ref-host"))
+        let mut host = Command::new(issue_sync_ref_host_bin())
             .arg(worker)
             .args(args)
             .arg("--state-dir")
@@ -79,7 +105,7 @@ fn host_refuses_unapproved_and_unkeyed_sync_before_confinement() {
 fn host_refuses_conflicting_keys_before_confinement() {
     let scope = private_scope();
     let worker = scope.path().join("absent-issue-sync-worker");
-    let mut host = Command::new(env!("CARGO_BIN_EXE_issue-sync-ref-host"))
+    let mut host = Command::new(issue_sync_ref_host_bin())
         .arg(worker)
         .arg("--approve-sync")
         .arg("--state-dir")
@@ -114,8 +140,8 @@ fn host_rejects_oversized_probe_input_before_launch() {
     use af_extension::protocol::MAX_FRAME_BYTES;
 
     for args in [&["--probe", "1"][..], &["--native-probe"][..]] {
-        let mut host = Command::new(env!("CARGO_BIN_EXE_issue-sync-ref-host"))
-            .arg(env!("CARGO_BIN_EXE_issue-sync-ref"))
+        let mut host = Command::new(issue_sync_ref_host_bin())
+            .arg(issue_sync_ref_bin())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -139,7 +165,7 @@ fn host_refuses_approved_state_that_cannot_be_fetched() {
     let scope = private_scope();
     let result = host_exchange(
         scope.path(),
-        env!("CARGO_BIN_EXE_issue-sync-ref"),
+        issue_sync_ref_bin().as_os_str(),
         &sync_request("effect", &"x".repeat(70_000)),
         true,
     );
@@ -153,7 +179,7 @@ fn host_leaves_first_scope_empty_when_worker_cannot_launch() {
     let worker = scope.path().join("absent-issue-sync-worker");
     let result = host_exchange(
         scope.path(),
-        worker.to_str().unwrap(),
+        worker.as_os_str(),
         &sync_request("effect", "open"),
         true,
     );
@@ -169,12 +195,12 @@ fn sync_request(key: &str, state: &str) -> Value {
     })
 }
 
-fn host_exchange(scope: &Path, worker: &str, request: &Value, approved: bool) -> Output {
+fn host_exchange(scope: &Path, worker: &OsStr, request: &Value, approved: bool) -> Output {
     host_exchange_batch(scope, worker, std::slice::from_ref(request), approved)
 }
 
-fn host_exchange_batch(scope: &Path, worker: &str, requests: &[Value], approved: bool) -> Output {
-    let mut host = Command::new(env!("CARGO_BIN_EXE_issue-sync-ref-host"))
+fn host_exchange_batch(scope: &Path, worker: &OsStr, requests: &[Value], approved: bool) -> Output {
+    let mut host = Command::new(issue_sync_ref_host_bin())
         .arg(worker)
         .args(approved.then_some("--approve-sync"))
         .arg("--state-dir")
@@ -216,7 +242,7 @@ fn assert_approved_sync_refuses_wal(scope: &Path, request: &Value) {
     set_journal_mode(&database, "wal");
     let before = std::fs::read(&database).unwrap();
     assert_eq!(scope.read_dir().unwrap().count(), 1);
-    let output = host_exchange(scope, env!("CARGO_BIN_EXE_issue-sync-ref"), request, true);
+    let output = host_exchange(scope, issue_sync_ref_bin().as_os_str(), request, true);
     assert_eq!(scope.read_dir().unwrap().count(), 1);
     assert!(
         std::fs::read(&database).unwrap() == before,
@@ -244,9 +270,10 @@ fn host_refuses_approved_sync_to_wal_before_confinement() {
 #[ignore = "requires native issue-sync worker confinement"]
 fn native_host_preserves_the_status_boundary_across_restarts() {
     let scope = private_scope();
-    let worker = env!("CARGO_BIN_EXE_issue-sync-ref");
-    let exchange =
-        |request: &Value, approved| host_exchange(scope.path(), worker, request, approved);
+    let worker = issue_sync_ref_bin();
+    let exchange = |request: &Value, approved| {
+        host_exchange(scope.path(), worker.as_os_str(), request, approved)
+    };
     let result = |request: &Value, approved| {
         let output = exchange(request, approved);
         assert!(
@@ -296,7 +323,7 @@ fn native_host_preserves_the_status_boundary_across_restarts() {
     second_status["id"] = json!(3);
     let batch = host_exchange_batch(
         scope.path(),
-        worker,
+        worker.as_os_str(),
         &[status.clone(), second_status],
         false,
     );
@@ -341,7 +368,7 @@ fn native_host_preserves_the_status_boundary_across_restarts() {
 #[test]
 fn executable_preserves_rpc_state_for_multiple_requests() {
     // This test exercises framing and state. Native CI exercises the host launcher.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_issue-sync-ref"))
+    let mut child = Command::new(issue_sync_ref_bin())
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -445,7 +472,7 @@ fn public_verifier_requires_a_nonempty_confinement_mode_and_socket_denial() {
         }
     });
     let verify = |case: &Value| {
-        let mut verifier = Command::new(env!("CARGO_BIN_EXE_issue-sync-ref-verify"))
+        let mut verifier = Command::new(issue_sync_ref_verify_bin())
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();

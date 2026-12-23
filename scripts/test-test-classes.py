@@ -2978,13 +2978,25 @@ class ArchiveSharding(unittest.TestCase):
     def test_verify_shards_enforces_exact_disjointness_multiplicity_and_union(self):
         plan = tc.resolve(['test:functional'], 'pr', self.sha)
         entries = tc.partition(self.sample_inventory())
-        fake_manifest = {'af_binary': {'path': 'bin/af', 'sha256': '1' * 64}}
-        shard_plan = tc.build_shard_plan(
-            plan, entries, 'Linux', fake_manifest, '2' * 64, '3' * 64,
-            shard_overrides={'functional': 3},
-        )
+        fake_manifest = {
+            'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
+            'platform': 'Linux',
+            'plan_sha256': tc.canonical_sha256(plan),
+            'rustc_version': 'rustc 1.88.0',
+            'archive': {'path': 'af-tests.tar.zst', 'sha256': '4' * 64},
+            'af_binary': {'path': 'bin/af', 'sha256': '1' * 64},
+            'inventory': {'path': 'nextest-list.json', 'sha256': '3' * 64},
+            'feature_archives': {},
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            manifest_path = root / 'archive/archive-manifest.json'
+            tc.write(manifest_path, fake_manifest)
+            tc.write(root / 'archive/inventory.json', entries)
+            shard_plan = tc.build_shard_plan(
+                plan, entries, 'Linux', fake_manifest, tc.sha256_file(manifest_path), '3' * 64,
+                shard_overrides={'functional': 3},
+            )
             sp_path = root / 'archive/shard-plan.json'
             tc.write(sp_path, shard_plan)
             sp_sha = tc.sha256_file(sp_path)
@@ -3004,6 +3016,7 @@ class ArchiveSharding(unittest.TestCase):
                         'manifest_sha256': shard['manifest_sha256'],
                         'executable_sha256': '1' * 64,
                         'observed_tests': shard['tests'],
+                        'feature_variants': {},
                         'status': 'success',
                     })
                     xml = '<testsuites><testsuite name="s">' + ''.join(
@@ -3020,7 +3033,13 @@ class ArchiveSharding(unittest.TestCase):
                 tc.verify_shards(plan, root, ['Linux'])
             write_good_shards()
 
-            # 2. Intra-shard duplicate in JUnit fails closed (multiplicity guard).
+            # 2. Missing rust.xml for non-empty shard fails closed.
+            (root / 'shard-0/rust.xml').unlink()
+            with self.assertRaisesRegex(ValueError, 'missing JUnit rust.xml'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 3. Intra-shard duplicate in JUnit fails closed (multiplicity guard).
             dup_pair = shard_plan['classes']['functional']['shards'][0]['tests'][0]
             (root / 'shard-0/rust.xml').write_text(
                 '<testsuites><testsuite name="s">'
@@ -3033,16 +3052,20 @@ class ArchiveSharding(unittest.TestCase):
                 tc.verify_shards(plan, root, ['Linux'])
             write_good_shards()
 
-            # 3. Missing test in shard receipt fails closed.
+            # 4. Missing test in shard receipt + JUnit fails closed.
             rec0 = tc.read(root / 'shard-0/shard-receipt.json')
             rec0['observed_tests'] = rec0['observed_tests'][1:]
             tc.write(root / 'shard-0/shard-receipt.json', rec0)
-            (root / 'shard-0/rust.xml').unlink()
+            (root / 'shard-0/rust.xml').write_text(
+                '<testsuites><testsuite name="s">' + ''.join(
+                    f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in rec0['observed_tests']
+                ) + '</testsuite></testsuites>'
+            )
             with self.assertRaisesRegex(ValueError, 'differ from assigned shard manifest'):
                 tc.verify_shards(plan, root, ['Linux'])
             write_good_shards()
 
-            # 4. Wrong executable_sha256 fails closed.
+            # 5. Wrong executable_sha256 fails closed.
             rec1 = tc.read(root / 'shard-1/shard-receipt.json')
             rec1['executable_sha256'] = '9' * 64
             tc.write(root / 'shard-1/shard-receipt.json', rec1)
@@ -3050,7 +3073,7 @@ class ArchiveSharding(unittest.TestCase):
                 tc.verify_shards(plan, root, ['Linux'])
             write_good_shards()
 
-            # 5. Cross-shard duplicate (even if shard-plan were tampered to overlap) fails closed.
+            # 6. Cross-shard duplicate (even if shard-plan were tampered to overlap) fails closed.
             bad_sp = copy.deepcopy(shard_plan)
             overlap_test = bad_sp['classes']['functional']['shards'][0]['tests'][0]
             bad_sp['classes']['functional']['shards'][1]['tests'].append(overlap_test)
@@ -3063,7 +3086,6 @@ class ArchiveSharding(unittest.TestCase):
             bad_sp_sha = tc.sha256_file(sp_path)
             for s in bad_sp['classes']['functional']['shards']:
                 sdir = root / f'shard-{s["shard_id"]}'
-                (sdir / 'rust.xml').unlink(missing_ok=True)
                 tc.write(sdir / 'shard-receipt.json', {
                     'schema': tc.SHARD_RECEIPT_SCHEMA,
                     'plan': plan,
@@ -3075,15 +3097,140 @@ class ArchiveSharding(unittest.TestCase):
                     'manifest_sha256': s['manifest_sha256'],
                     'executable_sha256': '1' * 64,
                     'observed_tests': s['tests'],
+                    'feature_variants': {},
                     'status': 'success',
                 })
+                (sdir / 'rust.xml').write_text(
+                    '<testsuites><testsuite name="s">' + ''.join(
+                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in s['tests']
+                    ) + '</testsuite></testsuites>'
+                )
             with self.assertRaisesRegex(ValueError, 'duplicate execution across shards'):
                 tc.verify_shards(plan, root, ['Linux'])
+
+            # 7. Tampered shard-plan dropping a test from archive inventory.json fails closed.
+            dropped_sp = copy.deepcopy(shard_plan)
+            dropped_sp['classes']['functional']['shards'][0]['tests'] = dropped_sp['classes']['functional']['shards'][0]['tests'][1:]
+            dropped_sp['classes']['functional']['expected_test_count'] -= 1
+            for s in dropped_sp['classes']['functional']['shards']:
+                s['manifest_sha256'] = tc.canonical_sha256({
+                    k: s[k] for k in ('class', 'shard_id', 'shard_count', 'tests',
+                                      'python_scripts', 'feature_variants')
+                })
+            tc.write(sp_path, dropped_sp)
+            dropped_sp_sha = tc.sha256_file(sp_path)
+            for s in dropped_sp['classes']['functional']['shards']:
+                sdir = root / f'shard-{s["shard_id"]}'
+                tc.write(sdir / 'shard-receipt.json', {
+                    'schema': tc.SHARD_RECEIPT_SCHEMA,
+                    'plan': plan,
+                    'platform': 'Linux',
+                    'class': 'functional',
+                    'shard_id': s['shard_id'],
+                    'shard_count': 3,
+                    'shard_plan_sha256': dropped_sp_sha,
+                    'manifest_sha256': s['manifest_sha256'],
+                    'executable_sha256': '1' * 64,
+                    'observed_tests': s['tests'],
+                    'feature_variants': {},
+                    'status': 'success',
+                })
+                (sdir / 'rust.xml').write_text(
+                    '<testsuites><testsuite name="s">' + ''.join(
+                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in s['tests']
+                    ) + '</testsuite></testsuites>'
+                )
+            with self.assertRaisesRegex(ValueError, 'disagrees with archive inventory'):
+                tc.verify_shards(plan, root, ['Linux'])
+
+    def test_verify_shards_checks_perf_feature_variants_and_python_fixtures_use_verified_override(self):
+        plan = tc.resolve(['test:perf'], 'pr', self.sha)
+        entries = tc.partition(self.sample_inventory())
+        fake_manifest = {
+            'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
+            'platform': 'Linux',
+            'plan_sha256': tc.canonical_sha256(plan),
+            'rustc_version': 'rustc 1.88.0',
+            'archive': {'path': 'af-tests.tar.zst', 'sha256': '4' * 64},
+            'af_binary': {'path': 'bin/af', 'sha256': '1' * 64},
+            'inventory': {'path': 'nextest-list.json', 'sha256': '3' * 64},
+            'feature_archives': {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = root / 'archive/archive-manifest.json'
+            tc.write(manifest_path, fake_manifest)
+            tc.write(root / 'archive/inventory.json', entries)
+            shard_plan = tc.build_shard_plan(
+                plan, entries, 'Linux', fake_manifest, tc.sha256_file(manifest_path), '3' * 64,
+                shard_overrides={'perf': 1},
+            )
+            sp_path = root / 'archive/shard-plan.json'
+            tc.write(sp_path, shard_plan)
+            sp_sha = tc.sha256_file(sp_path)
+            shard = shard_plan['classes']['perf']['shards'][0]
+            sdir = root / 'shard-0'
+            feat_map = {
+                'trace': [['af-contracts', 'perf_trace::trace_case']],
+                'calibration': [['af-runtime::perf_probe', 'calibration_build_one']],
+            }
+            tc.write(sdir / 'shard-receipt.json', {
+                'schema': tc.SHARD_RECEIPT_SCHEMA,
+                'plan': plan,
+                'platform': 'Linux',
+                'class': 'perf',
+                'shard_id': 0,
+                'shard_count': 1,
+                'shard_plan_sha256': sp_sha,
+                'manifest_sha256': shard['manifest_sha256'],
+                'executable_sha256': '1' * 64,
+                'observed_tests': shard['tests'],
+                'feature_variants': feat_map,
+                'status': 'success',
+            })
+            (sdir / 'rust.xml').write_text(
+                '<testsuites><testsuite name="s">' + ''.join(
+                    f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in shard['tests']
+                ) + '</testsuite></testsuites>'
+            )
+            for label, pairs in feat_map.items():
+                (sdir / f'feature-{label}.xml').write_text(
+                    '<testsuites><testsuite name="s">' + ''.join(
+                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in pairs
+                    ) + '</testsuite></testsuites>'
+                )
+            tc.verify_shards(plan, root, ['Linux'])
+            # Missing feature JUnit XML fails closed.
+            (sdir / 'feature-trace.xml').unlink()
+            with self.assertRaisesRegex(ValueError, 'missing JUnit feature-trace.xml'):
+                tc.verify_shards(plan, root, ['Linux'])
+
+            # Backlog triage Python fixture honors AF_TEST_BIN/AF_TEST_BIN_SHA256 and fails closed.
+            triage_spec = importlib.util.spec_from_file_location(
+                'triage_fixture_test', ROOT / 'scripts/test-backlog-check-triage.py')
+            triage_mod = importlib.util.module_from_spec(triage_spec)
+            triage_spec.loader.exec_module(triage_mod)
+            fake_bin = root / 'relocated-af'
+            fake_bin.write_text('#!/bin/sh\necho ok\n')
+            fake_bin.chmod(0o755)
+            fake_sha = tc.sha256_file(fake_bin)
+            with mock.patch.dict(os.environ, {'AF_TEST_BIN': str(fake_bin), 'AF_TEST_BIN_SHA256': fake_sha}):
+                self.assertEqual(triage_mod.candidate_af(), fake_bin.resolve())
+            with mock.patch.dict(os.environ, {'AF_TEST_BIN': str(fake_bin), 'AF_TEST_BIN_SHA256': '0' * 64}):
+                with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                    triage_mod.candidate_af()
+            with mock.patch.dict(os.environ, {'AF_TEST_BIN': str(fake_bin)}, clear=False):
+                os.environ.pop('AF_TEST_BIN_SHA256', None)
+                with self.assertRaisesRegex(ValueError, 'must both be set'):
+                    triage_mod.candidate_af()
 
     def test_validate_workflow_archive_mode_topology_and_aggregate_guards(self):
         workflow = (ROOT / '.github/workflows/validate.yml').read_text()
         self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'", workflow)
         self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", workflow)
+        # Archive payload is separated from aggregate validation-archive-meta so lint/check stay light.
+        self.assertIn('name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}', workflow)
+        self.assertIn('name: validation-archive-meta-${{ runner.os }}-${{ github.run_attempt }}', workflow)
         # base-lint-policy is strictly Linux-only.
         blp = workflow.split('\n  base-lint-policy:\n', 1)[1].split('\n  build-test-archive:\n', 1)[0]
         self.assertIn('runs-on: ubuntu-latest', blp)

@@ -793,12 +793,22 @@ jobs:
           mode: save
           primary-key: ${{ steps.cargo-cache.outputs.primary-key }}
           matched-key: ${{ steps.cargo-cache.outputs.matched-key }}
-      - name: Upload verified test archive, binary, and shard plan
+      - name: Upload verified test archive payload (consumed by base-smoke and shards only)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: validation-archive-${{ runner.os }}-${{ github.run_attempt }}
+          name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}
           path: |
             target/test-archive/
+            target/archive-build-metrics.jsonl
+          if-no-files-found: error
+      - name: Upload archive verification metadata for aggregate gates
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-archive-meta-${{ runner.os }}-${{ github.run_attempt }}
+          path: |
+            target/test-archive/archive-manifest.json
+            target/test-archive/shard-plan.json
+            target/test-archive/inventory.json
             target/archive-build-metrics.jsonl
           if-no-files-found: error
 
@@ -828,7 +838,7 @@ jobs:
           path: target/test-classes
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: validation-archive-${{ runner.os }}-${{ github.run_attempt }}
+          name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}
           path: target/test-archive
       - name: Verify prebuilt af binary digest and run release smoke
         env:
@@ -886,7 +896,7 @@ jobs:
           path: target/test-classes
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: validation-archive-${{ matrix.platform }}-${{ github.run_attempt }}
+          name: test-archive-payload-${{ matrix.platform }}-${{ github.run_attempt }}
           path: target/test-archive
       - name: Provide OpenSSH for authenticated Fleet acceptance
         if: matrix.class == 'e2e'
