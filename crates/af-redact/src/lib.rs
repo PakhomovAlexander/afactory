@@ -198,6 +198,19 @@ pub fn carries_auth_material(bytes: &[u8]) -> bool {
     AUTH_MARKERS.iter().any(|marker| text.contains(marker))
 }
 
+fn has_code_comparison_prefix(before: &str) -> bool {
+    if before.ends_with("&&") || before.ends_with("||") || before.ends_with('(') {
+        return true;
+    }
+    let word_start = before
+        .as_bytes()
+        .iter()
+        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .map_or(0, |pos| pos + 1);
+    let prev = &before[word_start..];
+    matches!(prev, "if" | "while" | "return" | "match")
+}
+
 fn is_safe_non_literal_comparison_rhs(rhs: &str) -> bool {
     if rhs.is_empty() || rhs.contains(['"', '\'', '`']) {
         return false;
@@ -291,6 +304,14 @@ fn has_token_param(raw: &str) -> bool {
                 .get(eq_raw + 2)
                 .is_some_and(u8::is_ascii_whitespace);
         if is_adjacent_eq && !is_url_query_param && has_both_eq_spaces {
+            let before_ident = raw[..ident_start].trim_end();
+            let before_ident = before_ident
+                .strip_suffix("&mut")
+                .or_else(|| before_ident.strip_suffix('&'))
+                .or_else(|| before_ident.strip_suffix('*'))
+                .unwrap_or(before_ident)
+                .trim_end();
+            let has_code_comparison_ctx = has_code_comparison_prefix(before_ident);
             let after_eq2 = &raw[eq_raw + 2..];
             let line = after_eq2.split(['\n', '\r']).next().unwrap_or("");
             let line = line.split("//").next().unwrap_or(line);
@@ -304,7 +325,7 @@ fn has_token_param(raw: &str) -> bool {
             } else {
                 rhs
             };
-            if is_safe_non_literal_comparison_rhs(rhs) {
+            if has_code_comparison_ctx && is_safe_non_literal_comparison_rhs(rhs) {
                 continue;
             }
         }
@@ -929,6 +950,8 @@ mod embedded_credential_tests {
         assert!(carries_auth_material(b"if token == `secret_value` {}"));
         assert!(carries_auth_material(b"if token == b\"secret_value\" {}"));
         assert!(carries_auth_material(b"if token == c2VjcmV0MTIzNDU2 {}"));
+        assert!(carries_auth_material(b"token == secret\n"));
+        assert!(carries_auth_material(b"token == abcdefghijklmnop\n"));
         assert!(carries_auth_material(
             b"if token == Some(\"c2VjcmV0MTIzNDU2\") {}"
         ));
