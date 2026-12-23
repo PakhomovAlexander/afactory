@@ -207,14 +207,15 @@ def is_stable_version(version):
 def quarantine_disallowed(plan):
     """Return True when channel policy forbids omitting active quarantined tests.
 
-    Stable tagged releases and full release-channel runs must not omit quarantined tests.
+    Stable releases (including Stable release PRs and tagged releases) and full
+    release-channel / merge-group runs must not omit quarantined tests.
     """
     context = plan['context']
-    if context in TAGGED_CONTEXT.values() and is_stable_version(plan.get('version')):
+    if context not in STRICT_FLAKE_CONTEXTS:
+        return False
+    if plan['profile'] == 'full':
         return True
-    if context in ('release', 'release_pr', 'merge_group') and plan['profile'] == 'full':
-        return True
-    return False
+    return is_stable_version(plan.get('version'))
 
 
 def check_channel_quarantine(plan, held=None, cat=None):
@@ -1020,6 +1021,8 @@ def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, re
     validate_plan(plan)
     cat = catalog()
     held = quarantine(cat)
+    if not replay:
+        check_channel_quarantine(plan, held=held, cat=cat)
     rows = {c: {'selected': c in plan['selected'], 'state': 'NO EVIDENCE' if c in plan['selected'] else 'NOT RUN', 'count': 0,
                 'executed': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'not_run': None,
                 'test_seconds': None, 'step_seconds': None} for c in CLASSES}

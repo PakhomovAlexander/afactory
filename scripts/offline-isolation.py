@@ -161,7 +161,8 @@ def probe_sandbox_exec(sandbox_bin):
 def resolve_isolation(command, *, platform=None, which=shutil.which, proc_net=Path('/proc/net'),
                       probe_unshare_fn=None, probe_sandbox_fn=None):
     """Resolve the OS-level offline isolation wrapper for `command`, failing closed if unavailable."""
-    if not command or not all(isinstance(arg, str) and arg for arg in command):
+    if (not command or not isinstance(command[0], str) or not command[0]
+            or not all(isinstance(arg, str) for arg in command)):
         raise OfflineIsolationError('offline-isolation requires a non-empty command')
     plat = platform or sys.platform
     env = {'AF_SELF_OFFLINE': '1', 'AF_OFFLINE_ISOLATION': '1'}
@@ -258,12 +259,27 @@ def main(argv=None):
             os.execvpe(command[0], command, env)
 
         if args.check:
-            probe_cmd = ['/usr/bin/true'] if Path('/usr/bin/true').is_file() else [sys.executable, '-c', 'pass']
-            plan = resolve_isolation(probe_cmd)
+            if command:
+                raise OfflineIsolationError('--check does not accept a command')
+            loopback_probe = [
+                sys.executable, '-c',
+                'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); '
+                's.bind(("127.0.0.1", 0)); s.close()',
+            ]
+            plan = resolve_isolation(loopback_probe)
             if plan['backend'] == 'linux-existing-loopback-netns':
                 lo_ok, lo_detail = check_loopback_bind()
                 if not lo_ok:
                     raise OfflineIsolationError(lo_detail)
+            else:
+                env = dict(os.environ)
+                env.update(plan['env'])
+                probe_res = subprocess.run(plan['argv'], env=env, capture_output=True, text=True,
+                                           timeout=10)
+                if probe_res.returncode != 0:
+                    detail = (probe_res.stderr.strip() or probe_res.stdout.strip()
+                              or f'exit {probe_res.returncode}')
+                    raise OfflineIsolationError(f'loopback probe failed under {plan["backend"]}: {detail}')
             print(json.dumps({
                 'ok': True,
                 'backend': plan['backend'],

@@ -229,7 +229,10 @@ class Table(unittest.TestCase):
         self.assertEqual(cmd[3:6], ['cargo', 'nextest', 'run'])
         if hasattr(os, 'sched_getaffinity'):
             avail = len(os.sched_getaffinity(0))
-            self.assertEqual(len(stress.cpu_affinity_set(1)), 1)
+            pinned = stress.cpu_affinity_set(1)
+            self.assertEqual(len(pinned), 1)
+            with stress.Load(1, 0, affinity=pinned) as load:
+                self.assertEqual(os.sched_getaffinity(load.workers[0].pid), pinned)
             with self.assertRaises(ValueError):
                 stress.cpu_affinity_set(0)
             with self.assertRaises(ValueError):

@@ -166,10 +166,14 @@ def check_rerun_bounds():
     assert gate.without_selection(['--locked', '--test-threads', '4', '-E', 'all()',
                                    '--profile=ci', '-j=2']) == ['--locked', '--profile=ci']
     opts, rest = gate.parse_gate_options(['--strict-flakes', '--offline', '--diagnostics-dir',
-                                          '/tmp/diag', '--profile', 'ci'])
+                                          '/tmp/diag', '--profile', 'ci', '--', '--offline'])
     assert opts == {'repeat': None, 'strict_flakes': True, 'diagnostics_dir': Path('/tmp/diag'),
                     'offline': True}, opts
-    assert rest == ['--profile', 'ci'], rest
+    assert rest == ['--profile', 'ci', '--', '--offline'], rest
+    opts2, rest2 = gate.parse_gate_options(['--profile', 'ci', '--', '--strict-flakes', '--offline'])
+    assert opts2 == {'repeat': None, 'strict_flakes': False, 'diagnostics_dir': None,
+                     'offline': False}, opts2
+    assert rest2 == ['--profile', 'ci', '--', '--strict-flakes', '--offline'], rest2
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / 'out'
         run_dir = Path(tmp) / 'run'

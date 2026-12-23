@@ -207,6 +207,9 @@ def parse_gate_options(arguments):
     rest, index = [], 0
     while index < len(arguments):
         argument = arguments[index]
+        if argument == '--':
+            rest.extend(arguments[index:])
+            break
         if argument == '--repeat':
             if index + 1 == len(arguments):
                 raise SystemExit('nextest-gate.py: --repeat needs a whole number of runs')

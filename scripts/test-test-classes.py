@@ -2751,7 +2751,6 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
                     if label == 'class-build':
                         tc.write(out / 'nextest-list.json', fixture)
                     elif label == 'rust-uix':
-                        shared = ROOT / 'target/nextest/ci/junit.xml'
                         shared = Path(tmp) / 'shared-junit.xml'
                         shared.write_text(
                             '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -2789,6 +2788,8 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
         disallowed_plans = [
             tc.resolve([], 'tagged_release', self.sha, '1.2.3'),
             tc.resolve([], 'tagged_release_pr', self.sha, '1.2.3'),
+            tc.resolve([], 'release_pr', self.sha, '1.2.3'),
+            tc.resolve(['release:fast'], 'release', self.sha, '1.2.3'),
             tc.resolve(['release:full'], 'release', self.sha),
             tc.resolve(['release:full'], 'release_pr', self.sha),
             tc.resolve(['release:full'], 'merge_group', self.sha),
@@ -2798,6 +2799,8 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             tc.resolve(['release:full'], 'pr', self.sha),
             tc.resolve([], 'tagged_release_pr', self.sha, '1.2.3-rc.1'),
             tc.resolve(['release:fast'], 'release_pr', self.sha),
+            tc.resolve([], 'release_pr', self.sha, '1.2.3-rc.1'),
+            tc.resolve([], 'merge_group', self.sha),
         ]
         with mock.patch.object(tc, 'QUARANTINE', qpath), \
                 mock.patch.dict(os.environ, {'AF_TEST_QUARANTINE_TODAY': '2026-10-29'}):
@@ -2808,6 +2811,8 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
                         tc.partition(fixture, plan=plan)
                     with self.assertRaisesRegex(ValueError, 'disallowed.*fix:'):
                         tc.aggregate(plan, {})
+                    with self.assertRaisesRegex(ValueError, 'disallowed.*fix:'):
+                        tc.report(plan, [])
                     with mock.patch.object(tc, 'audit_source'), \
                             self.assertRaisesRegex(ValueError, 'disallowed.*fix:'):
                         tc.run_class(plan, plan['selected'][0], Path(tmp.name) / 'out', 4)
@@ -2838,6 +2843,14 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             self.assertIn('--offline', command)
             self.assertIn('--diagnostics-dir', command)
             self.assertIn('-E', command)
+        # Expired quarantine entries fail closed before partition and aggregation even on RC/fast.
+        with mock.patch.object(tc, 'QUARANTINE', qpath), \
+                mock.patch.dict(os.environ, {'AF_TEST_QUARANTINE_TODAY': '2026-11-04'}):
+            rc_plan = tc.resolve([], 'tagged_release_pr', self.sha, '1.2.3-rc.1')
+            with self.assertRaisesRegex(ValueError, 'expired on 2026-11-03'):
+                tc.partition(fixture, plan=rc_plan)
+            with self.assertRaisesRegex(ValueError, 'expired on 2026-11-03'):
+                tc.aggregate(rc_plan, {})
 
     def test_nextest_gate_first_failure_diagnostics_isolated_from_junit_discovery_and_strict_exits_100(self):
         gate = self.load_script('nextest_gate_b3', 'nextest-gate.py')
@@ -2993,9 +3006,18 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             self.assertIn('(allow network-outbound (remote ip "localhost:*"))', iso.MACOS_SBPL_PROFILE)
             self.assertEqual(mac_plan['argv'][3:], ['--', 'cargo', 'nextest', 'run'])
 
-            # 5. Unsupported OS fails closed.
+            # 5. Unsupported OS fails closed; empty-string non-executable args are preserved;
+            # --check rejects extra command arguments.
             with self.assertRaisesRegex(iso.OfflineIsolationError, 'unsupported'):
                 iso.resolve_isolation(['cargo', 'nextest', 'run'], platform='win32')
+            empty_arg_plan = iso.resolve_isolation(
+                ['python3', '-c', 'pass', ''],
+                platform='linux',
+                which=lambda _tool: None,
+                proc_net=proc_net,
+            )
+            self.assertEqual(empty_arg_plan['argv'], ['python3', '-c', 'pass', ''])
+            self.assertEqual(iso.main(['--check', '--', '/usr/bin/true']), 2)
 
         # 6. End-to-end execution check on the current host when isolation is available:
         # loopback bind must succeed, outbound TCP connect to a non-loopback IP must fail.

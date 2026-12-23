@@ -87,9 +87,10 @@ class Load:
     alone, by pid. A worker that ended on its own is a load the runs no longer had: `ended()`
     names it, with its exit status and the end of its stderr, kept below `logs`."""
 
-    def __init__(self, cpu, spawn=0, logs=None, programs=None):
+    def __init__(self, cpu, spawn=0, logs=None, programs=None, affinity=None):
         self.programs = programs or [CPU_WORKER] * cpu + [SPAWN_WORKER] * spawn
         self.logs = Path(logs) if logs is not None else None
+        self.affinity = set(affinity) if affinity is not None else None
         self.workers = []
         self.stderr = []
 
@@ -99,10 +100,16 @@ class Load:
             if self.logs is not None:
                 stderr = open(self.logs / f'load-worker-{index}.stderr', 'w+b')
                 self.stderr.append(stderr)
-            self.workers.append(subprocess.Popen(
+            worker = subprocess.Popen(
                 [sys.executable, '-I', '-c', program, str(os.getpid())],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
-                start_new_session=True))
+                start_new_session=True)
+            if self.affinity is not None:
+                try:
+                    os.sched_setaffinity(worker.pid, self.affinity)
+                except ProcessLookupError:
+                    pass
+            self.workers.append(worker)
         return self
 
     def ended(self):
@@ -217,8 +224,14 @@ def run_supervised(command, cwd, *, cpu_limit=None):
     """Run `command` in a process group of its own; when this process is interrupted, end that
     group (SIGTERM, then SIGKILL after the grace) before the leader is reaped."""
     affinity = cpu_affinity_set(cpu_limit)
-    preexec = (lambda: os.sched_setaffinity(0, affinity)) if affinity is not None else None
-    process = subprocess.Popen(command, cwd=cwd, start_new_session=True, preexec_fn=preexec)
+    taskset = shutil.which('taskset') if affinity is not None else None
+    if affinity is not None and taskset:
+        launch = [taskset, '-c', ','.join(str(cpu) for cpu in sorted(affinity)), *command]
+        preexec = None
+    else:
+        launch = command
+        preexec = (lambda: os.sched_setaffinity(0, affinity)) if affinity is not None else None
+    process = subprocess.Popen(launch, cwd=cwd, start_new_session=True, preexec_fn=preexec)
     try:
         return process.wait()
     except BaseException:
@@ -356,9 +369,10 @@ def main(arguments):
             or options.spawn_workers < 0):
         parser.error('--runs and --test-threads take a whole number above 0, --load-workers '
                      'and --spawn-workers one of 0 or more')
+    affinity = None
     if options.cpu_limit is not None:
         try:
-            cpu_affinity_set(options.cpu_limit)
+            affinity = cpu_affinity_set(options.cpu_limit)
         except ValueError as error:
             parser.error(str(error))
     if options.binary != BINARY and not options.tests:
@@ -400,7 +414,7 @@ def main(arguments):
     started = time.monotonic()
     interrupted = None
     lost = []
-    load = Load(options.load_workers, options.spawn_workers, logs=keep)
+    load = Load(options.load_workers, options.spawn_workers, logs=keep, affinity=affinity)
     with Sampler() as sampler, load:
         try:
             for index in range(1, options.runs + 1):
