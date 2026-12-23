@@ -1,0 +1,14 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-23-explicit-filesystem-dataflow",
+  "title": "Explicit filesystem and Git repository dataflow in AFL",
+  "kind": "language",
+  "status": "draft",
+  "steward": "Antigravity (draft author)",
+  "next_action": "Run formal AFLIP design review on control-01 (independent Terra + Kimi challenges and Astra final evaluation via the active design Pipeline), incorporate all blockers and important findings into proposal.md, re-verify exact subject_sha256, then implement Phases 1-4 on control-01 with security-sensitive host changes and final merge gated on owner approval.",
+  "requires": [],
+  "supersedes": [],
+  "review": null,
+  "decision": null,
+  "availability": []
+}
