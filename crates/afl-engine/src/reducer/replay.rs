@@ -260,7 +260,10 @@ import "@std/notify@1" as notify
 workflow fold_replay {
   inputs {
     items: List<Text>
-    owner: Principal
+    owner: Principal within policy.allowed_recipients
+  }
+  policy {
+    allowed_recipients: List<Principal>
   }
   limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
   step total = for item in in.items acc count: Int = 0 with (max_items: 4) {
@@ -278,6 +281,7 @@ workflow fold_replay {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::create(dir.path().join("fold_replay.sqlite")).unwrap();
         let inputs = json!({"items": ["a", "b"], "owner": "principal:owner@example.com"});
+        let policy_val = json!({"allowed_recipients": ["principal:owner@example.com"]});
         let empty = json!({});
         let operation = "@std/notify@1.send@1";
         let adapter_digest = hash(b"notify-adapter");
@@ -378,14 +382,14 @@ workflow fold_replay {
             binding: AdmittedExecution {
                 run: &run,
                 inputs: &inputs,
-                policy: &empty,
+                policy: &policy_val,
                 env: &empty,
                 execution: &policy,
             },
             owners: &owners,
             inputs_bytes: None,
         };
-        let mut state = Program::bind_ir(&ir, &inputs, &empty, &empty).unwrap();
+        let mut state = Program::bind_ir(&ir, &inputs, &policy_val, &empty).unwrap();
         state.bind_actor(&run, &owners).unwrap();
         let ops = ir.opcodes.iter().map(Step::from).collect::<Vec<_>>();
         let reducer = Reducer {
