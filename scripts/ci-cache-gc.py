@@ -45,16 +45,22 @@ GLOBAL_EVICTION_ORDER: tuple[str, ...] = (
 _TRUSTED_RELEASE_RE = re.compile(r"^sccache-v3-[^-]+-[^-]+-trusted-release-")
 _PR_SHARED_RE = re.compile(r"^sccache-v3-[^-]+-[^-]+-(?:pr-shared|untrusted-pr)-")
 _LEGACY_SCCACHE_RE = re.compile(r"^sccache-v[12]-")
-_CARGO_MIRROR_RE = re.compile(r"^(?:cargo-mirror-|cargo-registry-)")
+_CARGO_MIRROR_RE = re.compile(r"^cargo-mirror-")
+_CARGO_REGISTRY_FALLBACK_RE = re.compile(r"^cargo-registry-")
 
 
 def classify_cache_key(key: str) -> str:
-    """Classify a GitHub Actions cache key into its B5 lifecycle namespace."""
+    """Classify a GitHub Actions cache key into its B5 lifecycle namespace.
+
+    Signed offline mirrors (`cargo-mirror-*`) own the dedicated 2.0 GB
+    `cargo-mirror` budget; fallback `cargo-registry-*` caches are accounted
+    under `pr-shared` so fallback churn can never evict signed offline mirrors.
+    """
     if _TRUSTED_RELEASE_RE.match(key):
         return "trusted-release"
     if _CARGO_MIRROR_RE.match(key):
         return "cargo-mirror"
-    if _PR_SHARED_RE.match(key) or _LEGACY_SCCACHE_RE.match(key):
+    if _PR_SHARED_RE.match(key) or _LEGACY_SCCACHE_RE.match(key) or _CARGO_REGISTRY_FALLBACK_RE.match(key):
         return "pr-shared"
     return "other"
 

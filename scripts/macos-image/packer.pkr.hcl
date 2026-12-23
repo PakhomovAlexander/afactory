@@ -1,6 +1,7 @@
 # Pre-baked macOS `macos-release` VM base image definition (Blocker B5).
 # Compatible with Tart (Apple Virtualization.framework) and Orka OCI workflows.
-# Every baked tool version is pinned explicitly; never reference floating tags.
+# Every baked tool version and binary archive is pinned explicitly by version
+# and SHA-256 digest; never reference floating tags or unpinned brew installs.
 
 packer {
   required_version = ">= 1.10.0"
@@ -43,6 +44,10 @@ variable "nextest_sha256" {
   type        = string
   default     = "6ce5c844ae3cdac3f6f42fd86bf71a8bf99aecd76bab9f6743c808223d31fad1"
   description = "Exact SHA-256 of cargo-nextest universal-apple-darwin archive matching scripts/install-nextest.sh"
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.nextest_sha256))
+    error_message = "nextest_sha256 must be a 64-character lowercase hex SHA-256 digest."
+  }
 }
 
 variable "sccache_version" {
@@ -53,8 +58,38 @@ variable "sccache_version" {
 
 variable "python_version" {
   type        = string
-  default     = "3.13"
-  description = "Minor Python 3 version pre-installed for AF policy and gate scripts"
+  description = "Exact pinned Python 3.13.x patch version for the official python.org macOS universal2 installer (e.g. 3.13.3)"
+  validation {
+    condition     = can(regex("^3\\.13\\.[0-9]+$", var.python_version))
+    error_message = "python_version must pin an exact 3.13.x patch release."
+  }
+}
+
+variable "python_pkg_sha256" {
+  type        = string
+  description = "Exact SHA-256 of python-<python_version>-macos11.pkg from python.org"
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.python_pkg_sha256))
+    error_message = "python_pkg_sha256 must be a 64-character lowercase hex SHA-256 digest."
+  }
+}
+
+variable "minisign_version" {
+  type        = string
+  description = "Exact pinned minisign release version (e.g. 0.12)"
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+(\\.[0-9]+)?$", var.minisign_version))
+    error_message = "minisign_version must pin an exact release version."
+  }
+}
+
+variable "minisign_sha256" {
+  type        = string
+  description = "Exact SHA-256 of minisign-<minisign_version>-macos.zip from jedisct1/minisign releases"
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.minisign_sha256))
+    error_message = "minisign_sha256 must be a 64-character lowercase hex SHA-256 digest."
+  }
 }
 
 variable "vm_cpu" {
@@ -98,6 +133,9 @@ build {
       "NEXTEST_SHA256=${var.nextest_sha256}",
       "SCCACHE_VERSION=${var.sccache_version}",
       "PYTHON_VERSION=${var.python_version}",
+      "PYTHON_PKG_SHA256=${var.python_pkg_sha256}",
+      "MINISIGN_VERSION=${var.minisign_version}",
+      "MINISIGN_SHA256=${var.minisign_sha256}",
     ]
     script = "${path.root}/provision.sh"
   }
@@ -106,11 +144,15 @@ build {
     output     = "macos-release-manifest.json"
     strip_path = true
     custom_data = {
-      rust_toolchain  = var.rust_toolchain
-      nextest_version = var.nextest_version
-      sccache_version = var.sccache_version
-      python_version  = var.python_version
-      base_image      = var.base_image
+      rust_toolchain    = var.rust_toolchain
+      nextest_version   = var.nextest_version
+      nextest_sha256    = var.nextest_sha256
+      sccache_version   = var.sccache_version
+      python_version    = var.python_version
+      python_pkg_sha256 = var.python_pkg_sha256
+      minisign_version  = var.minisign_version
+      minisign_sha256   = var.minisign_sha256
+      base_image        = var.base_image
     }
   }
 }

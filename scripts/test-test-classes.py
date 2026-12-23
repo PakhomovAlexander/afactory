@@ -868,7 +868,8 @@ if mode == 'malformed':
             'aflip-registry': ['python3', '-I', '-B', 'docs/aflip/aflip.py', 'check', '--json'],
             'aflip-registry-tests': ['python3', '-I', '-B', 'docs/aflip/test_aflip.py', '-v'],
         }
-        preflight = [*aflip_steps, 'ci-disk', 'adr-catalog', 'task-preflight', 'prereqs',
+        preflight = [*aflip_steps, 'ci-disk', 'ci-rustc-wrapper', 'cargo-mirror', 'ci-cache-gc',
+                     'adr-catalog', 'task-preflight', 'prereqs',
                      'gate-owner', 'nextest-gate', 'stress-proof',
                      'test-time-report', 'provider-auth-host', 'pi-host', 'task-wake-probes', 'pr-report', 'pr-lines',
                      'test-classes', 'test-catalog', 'workspace-fixtures', 'performance-schemas',
@@ -891,7 +892,9 @@ if mode == 'malformed':
             for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'ci-step.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
             # All command paths required by the full Make entry must exist in the fixture.
-            payloads = ['contract-inventory.py', 'test-contract-inventory.py', 'test-ci-disk.py', 'test-adr.py', 'test-task-preflight.py', 'test-prereqs.py', 'test-gate-owner.py',
+            payloads = ['contract-inventory.py', 'test-contract-inventory.py', 'test-ci-disk.py',
+                        'test-ci-rustc-wrapper.py', 'test-cargo-mirror.py', 'test-ci-cache-gc.py',
+                        'test-adr.py', 'test-task-preflight.py', 'test-prereqs.py', 'test-gate-owner.py',
                         'test-nextest-gate.py', 'test-stress-proof.py',
                         'test-test-time-report.py',
                         'test-provider-auth-host.py', 'test-scenario-github-adapter.py', 'test-scenario-git-workspace.py',

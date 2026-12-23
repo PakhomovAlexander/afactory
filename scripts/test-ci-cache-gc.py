@@ -58,12 +58,39 @@ class CacheGcPlanTest(unittest.TestCase):
         )
         self.assertEqual(
             self.gc.classify_cache_key("cargo-registry-v3-Linux-X64-default-abc"),
-            "cargo-mirror",
+            "pr-shared",
         )
         self.assertEqual(
             self.gc.classify_cache_key("unknown-misc-cache-key"),
             "other",
         )
+
+    def test_cargo_registry_fallback_churn_never_evicts_signed_cargo_mirror(self) -> None:
+        gb = self.gc.GB
+        caches = [
+            {
+                "id": 20,
+                "key": "cargo-mirror-v1-Linux-X64-signed",
+                "size_in_bytes": int(1.8 * gb),
+                "last_accessed_at": "2026-12-01T00:00:00Z",
+            },
+            {
+                "id": 21,
+                "key": "cargo-registry-v3-Linux-X64-default-old",
+                "size_in_bytes": int(1.5 * gb),
+                "last_accessed_at": "2026-12-10T00:00:00Z",
+            },
+            {
+                "id": 22,
+                "key": "cargo-registry-v3-Linux-X64-default-new",
+                "size_in_bytes": int(1.0 * gb),
+                "last_accessed_at": "2026-12-20T00:00:00Z",
+            },
+        ]
+        plan = self.gc.plan_evictions(caches)
+        self.assertEqual([e["id"] for e in plan["evictions"]], [21])
+        self.assertEqual(plan["evictions"][0]["reason"], "namespace_budget:pr-shared")
+        self.assertEqual(plan["bytes_after_by_namespace"]["cargo-mirror"], int(1.8 * gb))
 
     def test_per_namespace_lru_evicts_oldest_accessed_first(self) -> None:
         gb = self.gc.GB
@@ -222,6 +249,10 @@ class CacheWorkflowAndSccacheActionContractTest(unittest.TestCase):
         self.assertIn("schedule", on_block)
         self.assertIn("workflow_run", on_block)
         self.assertIn("workflow_dispatch", on_block)
+        wf_runs = on_block["workflow_run"]["workflows"]
+        self.assertIn("Release", wf_runs)
+        self.assertIn("Cargo offline mirror warm", wf_runs)
+        self.assertNotIn("CI", wf_runs, "CI runs only on PRs and never has head_branch == main")
         self.assertEqual(doc["jobs"]["gc"]["permissions"]["actions"], "write")
         self.assertIn("head_repository.full_name == github.repository", doc["jobs"]["gc"]["if"])
         for line in text.splitlines():
@@ -229,6 +260,18 @@ class CacheWorkflowAndSccacheActionContractTest(unittest.TestCase):
             if m and not m.group(1).startswith("./"):
                 self.assertRegex(m.group(1), PIN_RE)
         self.assertIn("persist-credentials: false", text)
+
+    def test_validate_and_release_workflows_wire_independent_rollback_switches(self) -> None:
+        validate_text = (ROOT / ".github" / "workflows" / "validate.yml").read_text(encoding="utf-8")
+        release_text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        for name, text in (("validate.yml", validate_text), ("release.yml", release_text)):
+            with self.subTest(workflow=name):
+                self.assertIn("AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}", text)
+                self.assertIn("AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}", text)
+                self.assertIn("./.github/actions/sccache-cache", text)
+                self.assertIn("./.github/actions/cargo-cache", text)
+                self.assertIn("if: env.AF_ENABLE_SCCACHE != 'false'", text)
+        self.assertIn('if [ "${AF_ENABLE_SCCACHE:-true}" = "false" ]; then', validate_text)
 
     def test_sccache_action_has_trust_scoped_rolling_keys_and_save_on_failure(self) -> None:
         text = SCCACHE_ACTION.read_text(encoding="utf-8")

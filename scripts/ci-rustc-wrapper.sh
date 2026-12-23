@@ -5,18 +5,24 @@
 # - When AF_ENABLE_SCCACHE=false (or 0/no/off), bypasses sccache immediately.
 # - When the circuit marker ($RUNNER_TEMP/sccache-circuit-open) exists, execs
 #   the compiler directly with zero sccache overhead.
-# - Bounds every sccache invocation with AF_SCCACHE_TIMEOUT_SECS (default 120s).
+# - Does NOT impose a wall-clock kill on compiles by default
+#   (AF_SCCACHE_TIMEOUT_SECS defaults to 0 / disabled) so legitimate long crate
+#   compiles are never aborted mid-flight or raced against a second compiler.
+#   If an operator explicitly opts into AF_SCCACHE_TIMEOUT_SECS > 0 and it
+#   fires, the wrapper stops the sccache server before falling back so the
+#   server-side rustc cannot race on target/ outputs.
 # - On sccache exit 0: replays compiler warnings on stderr and resets the
 #   consecutive infrastructure-failure counter to 0.
 # - On genuine rustc/clippy errors (including diagnostics whose text mentions
 #   HTTP 503 / connection errors): replays stderr verbatim and exits with the
 #   exact compiler exit status without incrementing the counter or retrying.
 # - On positively classified sccache infrastructure errors (daemon crash,
-#   connect/socket/IO failure, HTTP 502/503/504, timeout, missing binary):
-#   atomically increments the consecutive failure counter; at K=3 (configurable
-#   via AF_SCCACHE_CIRCUIT_THRESHOLD), opens the circuit and records
+#   connect/socket/IO failure, HTTP 502/503/504, sccache-reported timeout,
+#   missing binary, or opt-in timeout): atomically updates the consecutive
+#   failure counter under a kernel fcntl.flock lock; at K=3 (configurable via
+#   AF_SCCACHE_CIRCUIT_THRESHOLD), opens the circuit and records
 #   sccache_circuit_open=true in cache-metrics.json; and falls back ONCE to
-#   direct compilation (`exec "$@"`) on EVERY infra failure so failures #1 and
+#   direct compilation (`exec "$@"`) on every infra failure so failures #1 and
 #   #2 do not abort Cargo and real compiler exit statuses are preserved.
 set -uo pipefail
 
@@ -37,17 +43,18 @@ mkdir -p "$state_dir" 2>/dev/null || true
 
 circuit_file="$state_dir/sccache-circuit-open"
 counter_file="$state_dir/sccache-infra-failures"
-lock_dir="$state_dir/sccache-infra-failures.lock"
+lock_file="$state_dir/sccache-infra-failures.lock"
+lock_dir="$state_dir/sccache-infra-failures.lockdir"
 metrics_file="${AF_SCCACHE_METRICS_FILE:-$state_dir/cache-metrics.json}"
 threshold="${AF_SCCACHE_CIRCUIT_THRESHOLD:-3}"
-timeout_secs="${AF_SCCACHE_TIMEOUT_SECS:-120}"
+timeout_secs="${AF_SCCACHE_TIMEOUT_SECS:-0}"
 sccache_bin="${AF_SCCACHE_BIN:-sccache}"
 
 case "$threshold" in
   ''|*[!0-9]*|0) threshold=3 ;;
 esac
 case "$timeout_secs" in
-  ''|*[!0-9]*) timeout_secs=120 ;;
+  ''|*[!0-9]*) timeout_secs=0 ;;
 esac
 
 # Fast path: once the circuit is open, skip sccache completely.
@@ -55,62 +62,108 @@ if [ -f "$circuit_file" ]; then
   exec "$@"
 fi
 
-acquire_lock() {
+# Fallback PID-verified directory lock used only if python3 is unavailable.
+# Never steals a lock whose recorded owner PID is still alive.
+acquire_fallback_lock() {
   local attempts=0
   while ! mkdir "$lock_dir" 2>/dev/null; do
     attempts=$((attempts + 1))
-    if [ "$attempts" -ge 200 ]; then
-      # Recover from a potentially orphaned lock after ~2s of contention.
-      rmdir "$lock_dir" 2>/dev/null || true
-      mkdir "$lock_dir" 2>/dev/null && return 0
+    if [ "$attempts" -ge 50 ] && [ -f "$lock_dir/pid" ]; then
+      local owner_pid
+      owner_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+      case "$owner_pid" in
+        ''|*[!0-9]*) ;;
+        *)
+          if ! kill -0 "$owner_pid" 2>/dev/null; then
+            # Dead owner: atomically move the stale lock aside before removing it.
+            local stale="$lock_dir.stale.$$"
+            if mv "$lock_dir" "$stale" 2>/dev/null; then
+              rm -rf "$stale" 2>/dev/null || true
+            fi
+          fi
+          ;;
+      esac
+    fi
+    if [ "$attempts" -ge 500 ]; then
       return 1
     fi
     sleep 0.01
   done
+  printf '%s\n' "$$" > "$lock_dir/pid" 2>/dev/null || true
   return 0
 }
 
-release_lock() {
-  rmdir "$lock_dir" 2>/dev/null || true
-}
-
-write_circuit_metrics() {
-  local count="$1"
-  local reason="$2"
-  local tmp_metrics="$metrics_file.tmp.$$"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -I - "$metrics_file" "$tmp_metrics" "$count" "$threshold" "$reason" <<'PY' 2>/dev/null && mv -f "$tmp_metrics" "$metrics_file" && return 0
-import json, pathlib, sys
-src, dst, count, threshold, reason = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
-data = {}
-p = pathlib.Path(src)
-if p.is_file():
-    try:
-        loaded = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            data = loaded
-    except Exception:
-        data = {}
-data.setdefault("schema", "af.ci-cache/1")
-data["sccache_circuit_open"] = True
-data["sccache_consecutive_infra_failures"] = count
-data["sccache_circuit_threshold"] = threshold
-data["sccache_circuit_reason"] = reason
-pathlib.Path(dst).write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
-PY
-    rm -f "$tmp_metrics" 2>/dev/null || true
-  fi
-  printf '{"schema":"af.ci-cache/1","sccache_circuit_open":true,"sccache_consecutive_infra_failures":%s,"sccache_circuit_threshold":%s,"sccache_circuit_reason":"%s"}\n' \
-    "$count" "$threshold" "$reason" > "$tmp_metrics"
-  mv -f "$tmp_metrics" "$metrics_file"
+release_fallback_lock() {
+  rm -rf "$lock_dir" 2>/dev/null || true
 }
 
 record_infra_failure() {
   local reason="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    local opened_count=""
+    opened_count="$(python3 -I - "$lock_file" "$counter_file" "$circuit_file" "$metrics_file" "$threshold" "$reason" <<'PY'
+import fcntl, json, os, pathlib, sys
+
+lock_path, counter_path, circuit_path, metrics_path, threshold, reason = (
+    pathlib.Path(sys.argv[1]),
+    pathlib.Path(sys.argv[2]),
+    pathlib.Path(sys.argv[3]),
+    pathlib.Path(sys.argv[4]),
+    int(sys.argv[5]),
+    sys.argv[6],
+)
+
+def atomic_write(dst: pathlib.Path, content: str) -> None:
+    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, dst)
+
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        count = 0
+        if counter_path.is_file():
+            raw = counter_path.read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                count = int(raw)
+        new_count = count + 1
+        atomic_write(counter_path, f"{new_count}\n")
+        if new_count >= threshold and not circuit_path.is_file():
+            atomic_write(
+                circuit_path,
+                f"failures={new_count}\nthreshold={threshold}\nreason={reason}\n",
+            )
+            data = {}
+            if metrics_path.is_file():
+                try:
+                    loaded = json.loads(metrics_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            data.setdefault("schema", "af.ci-cache/1")
+            data["sccache_circuit_open"] = True
+            data["sccache_consecutive_infra_failures"] = new_count
+            data["sccache_circuit_threshold"] = threshold
+            data["sccache_circuit_reason"] = reason
+            atomic_write(metrics_path, json.dumps(data, sort_keys=True) + "\n")
+            print(new_count)
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+PY
+)" && {
+      if [ -n "$opened_count" ]; then
+        echo "[ci-rustc-wrapper] sccache circuit breaker opened after $opened_count consecutive infrastructure failures (reason: $reason); falling back to direct compiler" >&2
+      fi
+      return 0
+    }
+  fi
+
   local count=0
   local new_count=1
   local locked=0
-  if acquire_lock; then
+  if acquire_fallback_lock; then
     locked=1
   fi
   if [ -f "$counter_file" ]; then
@@ -125,16 +178,18 @@ record_infra_failure() {
   if [ "$new_count" -ge "$threshold" ] && [ ! -f "$circuit_file" ]; then
     printf 'failures=%s\nthreshold=%s\nreason=%s\n' "$new_count" "$threshold" "$reason" > "$circuit_file.tmp.$$"
     mv -f "$circuit_file.tmp.$$" "$circuit_file"
-    write_circuit_metrics "$new_count" "$reason"
+    printf '{"schema":"af.ci-cache/1","sccache_circuit_open":true,"sccache_consecutive_infra_failures":%s,"sccache_circuit_threshold":%s,"sccache_circuit_reason":"%s"}\n' \
+      "$new_count" "$threshold" "$reason" > "$metrics_file.tmp.$$"
+    mv -f "$metrics_file.tmp.$$" "$metrics_file"
     echo "[ci-rustc-wrapper] sccache circuit breaker opened after $new_count consecutive infrastructure failures (reason: $reason); falling back to direct compiler" >&2
   fi
   if [ "$locked" -eq 1 ]; then
-    release_lock
+    release_fallback_lock
   fi
 }
 
 reset_infra_failures() {
-  # Avoid lock contention on the hot path when no failures are recorded.
+  # Avoid lock contention and Python startup on the hot path when no failures are recorded.
   if [ ! -f "$counter_file" ]; then
     return 0
   fi
@@ -143,14 +198,30 @@ reset_infra_failures() {
   if [ "$current" = "0" ]; then
     return 0
   fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I - "$lock_file" "$counter_file" <<'PY' 2>/dev/null && return 0
+import fcntl, os, pathlib, sys
+
+lock_path, counter_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        tmp = counter_path.with_name(f"{counter_path.name}.tmp.{os.getpid()}")
+        tmp.write_text("0\n", encoding="utf-8")
+        os.replace(tmp, counter_path)
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+PY
+  fi
   local locked=0
-  if acquire_lock; then
+  if acquire_fallback_lock; then
     locked=1
   fi
   printf '0\n' > "$counter_file.tmp.$$"
   mv -f "$counter_file.tmp.$$" "$counter_file"
   if [ "$locked" -eq 1 ]; then
-    release_lock
+    release_fallback_lock
   fi
 }
 
@@ -171,7 +242,7 @@ classify_infra_failure() {
   local file="$2"
   local timed_out="$3"
 
-  if [ "$timed_out" -eq 1 ] || [ "$rc" -eq 124 ]; then
+  if [ "$timed_out" -eq 1 ]; then
     printf '%s' "timeout"
     return 0
   fi
@@ -216,11 +287,8 @@ if [ "$timeout_secs" -gt 0 ]; then
   if command -v timeout >/dev/null 2>&1; then
     timeout -k 2 "$timeout_secs" "$sccache_bin" "$@" 2>"$stderr_file"
     rc=$?
-    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-      # Distinguish GNU timeout's 124 (or 137 if -k escalated) from normal exit.
-      if [ "$rc" -eq 124 ]; then
-        timed_out=1
-      fi
+    if [ "$rc" -eq 124 ]; then
+      timed_out=1
     fi
   elif command -v gtimeout >/dev/null 2>&1; then
     gtimeout -k 2 "$timeout_secs" "$sccache_bin" "$@" 2>"$stderr_file"
@@ -267,6 +335,11 @@ if [ "$rc" -eq 0 ]; then
 fi
 
 if reason="$(classify_infra_failure "$rc" "$stderr_file" "$timed_out")"; then
+  if [ "$timed_out" -eq 1 ]; then
+    # Stop the sccache server before direct fallback so a server-side rustc
+    # cannot continue writing to the same target/ outputs in parallel.
+    "$sccache_bin" --stop-server >/dev/null 2>&1 || true
+  fi
   record_infra_failure "$reason"
   cleanup_tmp
   trap - EXIT

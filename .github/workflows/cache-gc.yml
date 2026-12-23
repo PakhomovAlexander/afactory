@@ -8,7 +8,7 @@ on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_run:
-    workflows: ['Release', 'CI']
+    workflows: ['Release', 'Cargo offline mirror warm']
     types: [completed]
   workflow_dispatch:
     inputs:

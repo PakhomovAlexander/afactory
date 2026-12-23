@@ -35,12 +35,14 @@ class CiRustcWrapperTest(unittest.TestCase):
         self.bin_dir.mkdir()
         self.sccache_log = self.tmp / "sccache.log"
         self.rustc_log = self.tmp / "rustc.log"
+        self.event_log = self.tmp / "events.log"
         self.metrics_file = self.state_dir / "cache-metrics.json"
 
         self.fake_rustc = _write_exe(
             self.bin_dir / "fake-rustc",
             f"""#!/usr/bin/env bash
 printf 'rustc %s\\n' "$*" >> "{self.rustc_log}"
+printf 'rustc\\n' >> "{self.event_log}"
 if [ -n "${{FAKE_RUSTC_STDERR:-}}" ]; then
   printf '%s\\n' "$FAKE_RUSTC_STDERR" >&2
 fi
@@ -54,7 +56,12 @@ exit "${{FAKE_RUSTC_EXIT:-0}}"
         self.fake_sccache = _write_exe(
             self.bin_dir / "fake-sccache",
             f"""#!/usr/bin/env bash
+if [ "${{1:-}}" = "--stop-server" ]; then
+  printf 'stop-server\\n' >> "{self.event_log}"
+  exit 0
+fi
 printf 'sccache %s\\n' "$*" >> "{self.sccache_log}"
+printf 'sccache\\n' >> "{self.event_log}"
 mode="${{FAKE_SCCACHE_MODE:-ok}}"
 case "$mode" in
   ok)
@@ -64,8 +71,16 @@ case "$mode" in
     echo "warning: unused variable: x" >&2
     exec "$@"
     ;;
+  slow_ok)
+    sleep "${{FAKE_SLOW_SECS:-2}}"
+    exec "$@"
+    ;;
   infra_503)
     echo "sccache: error: HTTP status server error (503 Service Unavailable)" >&2
+    exit 2
+    ;;
+  infra_timeout)
+    echo "sccache: error: Failed to execute compile: request timed out" >&2
     exit 2
     ;;
   infra_connect)
@@ -126,18 +141,26 @@ esac
 """,
         )
 
-    def _run_wrapper(self, *extra_args: str, env_overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run_wrapper(
+        self,
+        *extra_args: str,
+        env_overrides: dict[str, str | None] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             **os.environ,
             "AF_SCCACHE_STATE_DIR": str(self.state_dir),
             "AF_SCCACHE_METRICS_FILE": str(self.metrics_file),
             "AF_SCCACHE_BIN": str(self.fake_sccache),
             "AF_SCCACHE_CIRCUIT_THRESHOLD": "3",
-            "AF_SCCACHE_TIMEOUT_SECS": "5",
             "AF_ENABLE_SCCACHE": "true",
         }
+        env.pop("AF_SCCACHE_TIMEOUT_SECS", None)
         if env_overrides:
-            env.update(env_overrides)
+            for k, v in env_overrides.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
         return subprocess.run(
             [str(WRAPPER), str(self.fake_rustc), "--crate-name", "demo", *extra_args],
             env=env,
@@ -233,7 +256,40 @@ esac
         self.assertEqual((self.state_dir / "sccache-infra-failures").read_text().strip(), "1")
         self.assertFalse((self.state_dir / "sccache-circuit-open").exists())
 
-    def test_timeout_classifies_as_infra_failure_and_falls_back(self) -> None:
+    def test_slow_legitimate_compile_completes_under_default_no_wall_clock_timeout(self) -> None:
+        # By default AF_SCCACHE_TIMEOUT_SECS is 0 (disabled): legitimate slow crate compiles
+        # must finish through sccache without being killed or double-compiled.
+        proc = self._run_wrapper(
+            env_overrides={
+                "FAKE_SCCACHE_MODE": "slow_ok",
+                "FAKE_SLOW_SECS": "2",
+                "AF_SCCACHE_TIMEOUT_SECS": None,
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._count_lines(self.sccache_log), 1)
+        # fake-sccache exec'd fake-rustc once; wrapper must NOT have fallen back a second time.
+        self.assertEqual(self._count_lines(self.rustc_log), 1)
+        self.assertEqual(self.event_log.read_text(encoding="utf-8").splitlines(), ["sccache", "rustc"])
+        self.assertFalse((self.state_dir / "sccache-infra-failures").exists())
+        self.assertFalse((self.state_dir / "sccache-circuit-open").exists())
+
+    def test_sccache_reported_timeout_classifies_as_infra_failure_without_wall_clock_limit(self) -> None:
+        proc = self._run_wrapper(
+            env_overrides={
+                "FAKE_SCCACHE_MODE": "infra_timeout",
+                "AF_SCCACHE_TIMEOUT_SECS": "0",
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.state_dir / "sccache-infra-failures").read_text().strip(), "1")
+        self.assertEqual(self._count_lines(self.sccache_log), 1)
+        self.assertEqual(self._count_lines(self.rustc_log), 1)
+
+    def test_opt_in_wall_clock_timeout_stops_server_before_fallback(self) -> None:
+        # When an operator explicitly opts into AF_SCCACHE_TIMEOUT_SECS > 0, the wrapper
+        # must stop the sccache server before running the direct compiler fallback so two
+        # rustc processes never race on the same target/ outputs.
         proc = self._run_wrapper(
             env_overrides={
                 "FAKE_SCCACHE_MODE": "hang",
@@ -243,6 +299,10 @@ esac
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((self.state_dir / "sccache-infra-failures").read_text().strip(), "1")
         self.assertEqual(self._count_lines(self.rustc_log), 1)
+        self.assertEqual(
+            self.event_log.read_text(encoding="utf-8").splitlines(),
+            ["sccache", "stop-server", "rustc"],
+        )
 
     def test_signal_death_and_missing_binary_fall_back(self) -> None:
         r1 = self._run_wrapper(env_overrides={"FAKE_SCCACHE_MODE": "infra_signal"})

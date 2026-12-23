@@ -580,6 +580,78 @@ fi
             if m and not m.group(1).startswith("./"):
                 self.assertRegex(m.group(1), PIN_RE)
 
+        # Verify provisioning gate runs before toolchain/minisign install and skips cleanly when unprovisioned.
+        steps = doc["jobs"]["warm"]["steps"]
+        step_ids = [s.get("id") for s in steps]
+        step_names = [s.get("name", "") for s in steps]
+        key_idx = step_ids.index("mirror-key")
+        rust_idx = next(i for i, n in enumerate(step_names) if "Install pinned Rust toolchain" in n)
+        self.assertLess(key_idx, rust_idx, "provisioning gate must run before installing Rust toolchains")
+        for downstream in steps[key_idx + 1 :]:
+            self.assertIn(
+                "steps.mirror-key.outputs.provisioned == 'true'",
+                downstream.get("if", ""),
+                f"step {downstream.get('name')} must be gated on provisioned == 'true'",
+            )
+
+        gate_script = steps[key_idx]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            fake_repo = p / "repo"
+            (fake_repo / "scripts" / "vendor" / "devrec").mkdir(parents=True)
+            (fake_repo / "crates" / "af" / "keys").mkdir(parents=True)
+            shutil.copy2(MIRROR_SCRIPT, fake_repo / "scripts" / "cargo-mirror.py")
+            (fake_repo / "Cargo.lock").write_text("# root\n", encoding="utf-8")
+            (fake_repo / "scripts" / "vendor" / "devrec" / "Cargo.lock").write_text("# devrec\n", encoding="utf-8")
+            (fake_repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.88.0"\n', encoding="utf-8")
+            gh_out = p / "gh_out"
+            gh_summary = p / "gh_summary"
+
+            def run_gate(event: str, secret: str) -> tuple[subprocess.CompletedProcess[str], str]:
+                gh_out.write_text("", encoding="utf-8")
+                gh_summary.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-c", gate_script],
+                    cwd=fake_repo,
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "GITHUB_STEP_SUMMARY": str(gh_summary),
+                        "CI_MIRROR_MINISIGN_SECRET_KEY": secret,
+                        "EVENT_NAME": event,
+                        "RUNNER_OS_VAL": "Linux",
+                        "RUNNER_ARCH_VAL": "X64",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                return proc, gh_out.read_text(encoding="utf-8")
+
+            # 1. Unprovisioned on schedule/push -> exits 0 with provisioned=false.
+            for evt in ("schedule", "push"):
+                proc, out = run_gate(evt, "")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("provisioned=false", out)
+
+            # 2. Unprovisioned on workflow_dispatch -> fails loudly.
+            proc, _ = run_gate("workflow_dispatch", "")
+            self.assertNotEqual(proc.returncode, 0)
+
+            # 3. Pubkey checked in without secret -> fails closed.
+            (fake_repo / "crates" / "af" / "keys" / "ci-mirror.pub").write_text(
+                "untrusted comment: test\nRWQtestkey\n", encoding="utf-8"
+            )
+            proc, _ = run_gate("schedule", "")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("CI_MIRROR_MINISIGN_SECRET_KEY", proc.stderr)
+
+            # 4. Both pubkey and secret present -> provisioned=true with canonical key.
+            proc, out = run_gate("schedule", "fake-secret-material")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("provisioned=true", out)
+            self.assertIn("cache_key=cargo-mirror-v1-Linux-X64-", out)
+
     def test_prebaked_linux_and_macos_image_definitions_pin_exact_toolchain_versions(self) -> None:
         toolchain = re.search(
             r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
@@ -623,10 +695,19 @@ fi
         self.assertIn(f'default     = "{nextest_ver}"', hcl)
         self.assertIn(macos_nextest_sha, hcl)
         self.assertIn('default     = "0.19.0"', hcl)
-        self.assertIn('default     = "3.13"', hcl)
+        self.assertIn('variable "python_version"', hcl)
+        self.assertIn('variable "python_pkg_sha256"', hcl)
+        self.assertIn('variable "minisign_version"', hcl)
+        self.assertIn('variable "minisign_sha256"', hcl)
         self.assertIn("xcode-select -p", prov)
         self.assertIn("minisign -v", prov)
         self.assertIn(macos_nextest_sha, prov)
+        self.assertIn("PYTHON_PKG_SHA256", prov)
+        self.assertIn("MINISIGN_SHA256", prov)
+        self.assertIsNone(
+            re.search(r"^\s*brew\s+install\b", prov, re.M),
+            "macOS provisioner must not use unpinned brew install",
+        )
 
         # Verify provision.sh syntax with bash -n.
         proc = subprocess.run(["bash", "-n", str(MACOS_PROVISION)], capture_output=True, text=True, timeout=10)
