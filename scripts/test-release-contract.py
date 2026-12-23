@@ -758,7 +758,10 @@ else:
             self.assertEqual(res_present.returncode, 0, res_present.stderr)
             self.assertEqual(log.read_text().splitlines(), [])
 
-        # Confirm release.yml cargo-cache kind input is declared and used by cargo-cache/action.yml.
+        # Confirm release.yml cargo-cache kind input is declared and used by cargo-cache/action.yml,
+        # and repository rollback switches are wired from vars.* in release.yml.
+        self.assertIn("AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}", workflow)
+        self.assertIn("AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}", workflow)
         build_text = '\n'.join(jobs['build'])
         self.assertIn("kind: release-${{ matrix.target }}-${{ hashFiles('scripts/release-toolchain.txt') }}", build_text)
         cargo_cache = (ROOT / '.github/actions/cargo-cache/action.yml').read_text()

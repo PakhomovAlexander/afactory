@@ -223,31 +223,28 @@ class CacheWorkflowAndSccacheActionContractTest(unittest.TestCase):
         self.assertIn("workflow_run", on_block)
         self.assertIn("workflow_dispatch", on_block)
         self.assertEqual(doc["jobs"]["gc"]["permissions"]["actions"], "write")
+        self.assertIn("head_repository.full_name == github.repository", doc["jobs"]["gc"]["if"])
         for line in text.splitlines():
             m = re.match(r"^\s*(?:- )?uses:\s*(\S+)", line)
             if m and not m.group(1).startswith("./"):
                 self.assertRegex(m.group(1), PIN_RE)
         self.assertIn("persist-credentials: false", text)
 
-    def test_sccache_action_has_trust_scoped_rolling_keys_and_no_cross_scope_restore(self) -> None:
+    def test_sccache_action_has_trust_scoped_rolling_keys_and_save_on_failure(self) -> None:
         text = SCCACHE_ACTION.read_text(encoding="utf-8")
         doc = yaml.safe_load(text)
         steps = doc["runs"]["steps"]
+        scope_step = next(s for s in steps if s.get("id") == "scope")
         restore = next(s for s in steps if s.get("id") == "restore")
-        key = restore["with"]["key"]
-        restore_keys = restore["with"]["restore-keys"].strip().splitlines()
 
-        # Primary key uses v3 trust-scoped rolling epoch, never github.sha / run_id / run_attempt.
-        self.assertTrue(key.startswith("sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-"))
+        # Scope resolution must also run when mode == save after a failed test step.
+        self.assertIn("always() && !cancelled() && inputs.mode == 'save'", scope_step.get("if", ""))
+
+        # Restore step consumes the validated rolling keys computed by scope (no per-SHA/run_id churn).
+        self.assertEqual(restore["with"]["key"], "${{ steps.scope.outputs.primary_key }}")
+        self.assertEqual(restore["with"]["restore-keys"], "${{ steps.scope.outputs.restore_keys }}")
         for forbidden in ("github.sha", "github.run_id", "github.run_attempt"):
-            self.assertNotIn(forbidden, key)
-        self.assertIn("${{ steps.scope.outputs.epoch }}", key)
-
-        # Every single restore-key prefix MUST bind trust_scope (no broad OS/arch cross-scope fallback).
-        self.assertTrue(restore_keys)
-        for prefix in restore_keys:
-            self.assertIn("${{ steps.scope.outputs.trust_scope }}", prefix)
-            self.assertTrue(prefix.startswith("sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-"))
+            self.assertNotIn(forbidden, text)
 
         # All external actions remain SHA-pinned.
         for line in text.splitlines():
@@ -261,6 +258,26 @@ class CacheWorkflowAndSccacheActionContractTest(unittest.TestCase):
         scope_script = next(s for s in steps if s.get("id") == "scope")["run"]
         save_script = next(s for s in steps if s.get("id") == "prepare-save")["run"]
 
+        def parse_github_output(raw: str) -> dict[str, str]:
+            parsed: dict[str, str] = {}
+            lines = raw.splitlines()
+            i = 0
+            while i < len(lines):
+                line = lines[i]
+                if "<<" in line:
+                    key, delim = line.split("<<", 1)
+                    buf = []
+                    i += 1
+                    while i < len(lines) and lines[i] != delim:
+                        buf.append(lines[i])
+                        i += 1
+                    parsed[key] = "\n".join(buf)
+                elif "=" in line:
+                    k, v = line.split("=", 1)
+                    parsed[k] = v
+                i += 1
+            return parsed
+
         def run_scope(extra_env: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
             with tempfile.TemporaryDirectory() as tmp:
                 gh_out = Path(tmp) / "gh_output"
@@ -269,50 +286,66 @@ class CacheWorkflowAndSccacheActionContractTest(unittest.TestCase):
                     **os.environ,
                     "GITHUB_OUTPUT": str(gh_out),
                     "INPUT_TRUST_SCOPE": "",
+                    "INPUT_ENABLE_SCCACHE": "",
+                    "INPUT_PROFILE": "dev",
+                    "INPUT_SCOPE": "base",
                     "INPUT_RUSTC_VERSION": "1.88.0",
                     "INPUT_FLAGS_HASH": "default",
                     "INPUT_EPOCH": "2026-w52",
                     "INPUT_ALLOW_SAVE": "",
                     "EVENT_NAME": "pull_request",
                     "GITHUB_REF_NAME_VAL": "refs/pull/123/merge",
+                    "RUNNER_OS_VAL": "Linux",
+                    "RUNNER_ARCH_VAL": "X64",
+                    "LOCK_HASH": "lockhash123",
                     "AF_ENABLE_SCCACHE_VAL": "true",
                     **extra_env,
                 }
                 proc = subprocess.run(["bash", "-c", scope_script], cwd=ROOT, env=env, capture_output=True, text=True, timeout=15)
-                parsed = {}
-                for line in gh_out.read_text(encoding="utf-8").splitlines():
-                    if "=" in line:
-                        k, v = line.split("=", 1)
-                        parsed[k] = v
-                return proc, parsed
+                return proc, parse_github_output(gh_out.read_text(encoding="utf-8"))
 
-        # 1. PR defaults to pr-shared and read-only (can_save=false).
-        proc, out = run_scope({})
+        # 1. Trusted main push defaults to trusted-release with can_save=true and
+        # strictly isolates restore_keys to trusted-release (never reads PR caches).
+        proc, main_out = run_scope({"EVENT_NAME": "push", "GITHUB_REF_NAME_VAL": "refs/heads/main"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(out["trust_scope"], "pr-shared")
-        self.assertEqual(out["can_save"], "false")
+        self.assertEqual(main_out["trust_scope"], "trusted-release")
+        self.assertEqual(main_out["can_save"], "true")
+        self.assertEqual(
+            main_out["primary_key"],
+            "sccache-v3-Linux-X64-trusted-release-dev-1.88.0-default-base-lockhash123-2026-w52",
+        )
+        main_restore_keys = main_out["restore_keys"].splitlines()
+        self.assertTrue(main_restore_keys)
+        for prefix in main_restore_keys:
+            self.assertTrue(prefix.startswith("sccache-v3-Linux-X64-trusted-release-"))
+            self.assertNotIn("untrusted-pr", prefix)
+            self.assertNotIn("pr-shared", prefix)
 
-        # 2. PR requesting trusted-release MUST fail closed.
+        # 2. PR defaults to untrusted-pr, read-only (can_save=false), and restores
+        # main's warm trusted-release cache read-only via restore_keys!
+        proc, pr_out = run_scope({})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(pr_out["trust_scope"], "untrusted-pr")
+        self.assertEqual(pr_out["can_save"], "false")
+        self.assertTrue(pr_out["primary_key"].startswith("sccache-v3-Linux-X64-untrusted-pr-"))
+        pr_restore_keys = pr_out["restore_keys"].splitlines()
+        self.assertIn(
+            main_out["primary_key"],
+            pr_restore_keys,
+            "PR restore_keys must include main's exact warm trusted-release key for read-only cache hits",
+        )
+
+        # 3. PR requesting trusted-release MUST fail closed.
         proc, _ = run_scope({"INPUT_TRUST_SCOPE": "trusted-release"})
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Refusing trusted-release", proc.stderr)
 
-        # 3. Trusted main push defaults to trusted-release with can_save=true.
-        proc, out = run_scope({"EVENT_NAME": "push", "GITHUB_REF_NAME_VAL": "refs/heads/main"})
+        # 4. PR opting into branch-local save writes only to untrusted-pr, never trusted-release.
+        proc, pr_save_out = run_scope({"INPUT_ALLOW_SAVE": "true"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(out["trust_scope"], "trusted-release")
-        self.assertEqual(out["can_save"], "true")
-
-        # 4. Trusted main warmer can explicitly populate pr-shared.
-        proc, out = run_scope({
-            "EVENT_NAME": "schedule",
-            "GITHUB_REF_NAME_VAL": "refs/heads/main",
-            "INPUT_TRUST_SCOPE": "pr-shared",
-            "INPUT_ALLOW_SAVE": "true",
-        })
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(out["trust_scope"], "pr-shared")
-        self.assertEqual(out["can_save"], "true")
+        self.assertEqual(pr_save_out["trust_scope"], "untrusted-pr")
+        self.assertEqual(pr_save_out["can_save"], "true")
+        self.assertTrue(pr_save_out["primary_key"].startswith("sccache-v3-Linux-X64-untrusted-pr-"))
 
         # 5. Rollback switch AF_ENABLE_SCCACHE=false disables cache & saving.
         proc, out = run_scope({
@@ -337,7 +370,7 @@ class CacheWorkflowAndSccacheActionContractTest(unittest.TestCase):
                 "MATCHED_KEY": "",
                 "SCCACHE_ENABLED": "true",
                 "CAN_SAVE": "true",
-                "TRUST_SCOPE": "pr-shared",
+                "TRUST_SCOPE": "untrusted-pr",
                 "RUNNER_OS_VAL": "Linux",
                 "RUNNER_ARCH_VAL": "X64",
             }

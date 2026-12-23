@@ -114,6 +114,10 @@ EOF
     echo "error: expected `;`, found `}}`" >&2
     exit 1
     ;;
+  rustc_json_error_infra_text)
+    printf '%s\\n' '{{"$message_type":"diagnostic","message":"sccache: error: HTTP 503 Service Unavailable","code":null,"level":"error","rendered":"error: sccache: error: HTTP 503 Service Unavailable"}}' >&2
+    exit 1
+    ;;
   *)
     echo "unknown mode $mode" >&2
     exit 99
@@ -152,6 +156,7 @@ esac
             ("rustc_type_error", 1),
             ("rustc_compile_error_infra_text", 101),
             ("rustc_plain_error", 1),
+            ("rustc_json_error_infra_text", 1),
         ):
             with self.subTest(mode=mode):
                 proc = self._run_wrapper(env_overrides={"FAKE_SCCACHE_MODE": mode})

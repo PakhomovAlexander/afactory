@@ -29,8 +29,9 @@ jobs:
     name: enforce 8.5 GB repo cache LRU ceiling
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.name == 'Release' ||
-      github.event.workflow_run.head_branch == 'main'
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.name == 'Release' ||
+        github.event.workflow_run.head_branch == 'main'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

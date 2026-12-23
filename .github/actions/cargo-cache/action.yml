@@ -14,6 +14,9 @@ inputs:
   mirror-public-key:
     description: Path to checked-in minisign public key for offline mirror verification
     default: crates/af/keys/ci-mirror.pub
+  enable-offline-mirror:
+    description: Optional override for AF_ENABLE_OFFLINE_MIRROR rollback switch ('true' or 'false')
+    default: ''
   require-offline-mirror:
     description: Fail closed if an exact signed offline mirror bundle is not found
     default: 'false'
@@ -44,14 +47,18 @@ runs:
       if: inputs.mode == 'restore'
       shell: bash
       env:
+        INPUT_ENABLE_MIRROR: ${{ inputs.enable-offline-mirror }}
         AF_ENABLE_OFFLINE_MIRROR_VAL: ${{ env.AF_ENABLE_OFFLINE_MIRROR }}
         AF_REQUIRE_OFFLINE_MIRROR_VAL: ${{ env.AF_REQUIRE_OFFLINE_MIRROR }}
         INPUT_REQUIRE_MIRROR: ${{ inputs.require-offline-mirror }}
         MIRROR_PUBKEY: ${{ inputs.mirror-public-key }}
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
       run: |
         set -euo pipefail
+        raw_enabled="${INPUT_ENABLE_MIRROR:-${AF_ENABLE_OFFLINE_MIRROR_VAL:-true}}"
         enabled="true"
-        case "$(printf '%s' "${AF_ENABLE_OFFLINE_MIRROR_VAL:-true}" | tr '[:upper:]' '[:lower:]')" in
+        case "$(printf '%s' "$raw_enabled" | tr '[:upper:]' '[:lower:]')" in
           false|0|no|off) enabled="false" ;;
         esac
         require="false"
@@ -59,22 +66,33 @@ runs:
           require="true"
         fi
         pubkey_present="false"
+        mirror_key=""
         if [ -f "$MIRROR_PUBKEY" ]; then
           pubkey_present="true"
+          if [ "$enabled" = "true" ]; then
+            # Compute the exact same single-SHA256 cache key that cargo-mirror-warm.yml saves.
+            # (Do NOT use hashFiles(), which computes double-SHA256 and never matches cargo-mirror.py.)
+            mirror_key="$(python3 -I scripts/cargo-mirror.py key \
+              --root "$PWD" \
+              --os "$RUNNER_OS_VAL" \
+              --arch "$RUNNER_ARCH_VAL" \
+              --pubkey "$MIRROR_PUBKEY")"
+          fi
         fi
         {
           echo "mirror_enabled=$enabled"
           echo "require_mirror=$require"
           echo "pubkey_present=$pubkey_present"
+          echo "mirror_key=$mirror_key"
         } >> "$GITHUB_OUTPUT"
 
     - name: Restore exact signed offline Cargo mirror
       id: mirror-restore
-      if: inputs.mode == 'restore' && steps.config.outputs.mirror_enabled == 'true' && steps.config.outputs.pubkey_present == 'true'
+      if: inputs.mode == 'restore' && steps.config.outputs.mirror_enabled == 'true' && steps.config.outputs.pubkey_present == 'true' && steps.config.outputs.mirror_key != ''
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ runner.temp }}/af-cargo-mirror
-        key: cargo-mirror-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('scripts/vendor/devrec/Cargo.lock') }}
+        key: ${{ steps.config.outputs.mirror_key }}
 
     - name: Verify signed offline Cargo mirror (fail-closed on tamper)
       id: mirror-verify
@@ -105,6 +123,22 @@ runs:
           exit 0
         fi
         if [ "$MIRROR_HIT" = "true" ]; then
+          # Pre-baked images already provide minisign; hosted runners install it on demand.
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            case "$RUNNER_OS_VAL" in
+              Linux)
+                sudo apt-get update
+                sudo apt-get install -y --no-install-recommends minisign
+                ;;
+              macOS)
+                brew install minisign
+                ;;
+              *)
+                echo "::error::minisign is required to verify offline Cargo mirror on unsupported OS '$RUNNER_OS_VAL'." >&2
+                exit 1
+                ;;
+            esac
+          fi
           # Signature or checksum failure is fatal (fail-closed).
           python3 -I scripts/cargo-mirror.py verify \
             --bundle-dir "$RUNNER_TEMP/af-cargo-mirror" \

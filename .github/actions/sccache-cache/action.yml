@@ -12,9 +12,13 @@ inputs:
     default: shared
   trust_scope:
     description: >-
-      Cache trust namespace (trusted-release, pr-shared, or untrusted-pr).
-      Defaults to trusted-release on trusted main/v* tag pushes and pr-shared
-      on pull requests. Untrusted events are forbidden from using trusted-release.
+      Cache trust namespace (trusted-release, untrusted-pr, or pr-shared).
+      Defaults to trusted-release on trusted main/v* tag pushes and untrusted-pr
+      on pull requests. Untrusted events are forbidden from using or writing to
+      trusted-release, and restore trusted-release caches read-only.
+    default: ''
+  enable_sccache:
+    description: Optional override for AF_ENABLE_SCCACHE rollback switch ('true' or 'false')
     default: ''
   profile:
     description: Cargo build profile (for example dev, ci, or release)
@@ -57,21 +61,29 @@ runs:
   steps:
     - name: Resolve trust scope, rolling epoch, and rollback state
       id: scope
+      if: inputs.mode == 'restore' || (always() && !cancelled() && inputs.mode == 'save')
       shell: bash
       env:
         INPUT_TRUST_SCOPE: ${{ inputs.trust_scope }}
+        INPUT_ENABLE_SCCACHE: ${{ inputs.enable_sccache }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_SCOPE: ${{ inputs.scope }}
         INPUT_RUSTC_VERSION: ${{ inputs.rustc_version }}
         INPUT_FLAGS_HASH: ${{ inputs.flags_hash }}
         INPUT_EPOCH: ${{ inputs.epoch }}
         INPUT_ALLOW_SAVE: ${{ inputs.allow_save }}
         EVENT_NAME: ${{ github.event_name }}
         GITHUB_REF_NAME_VAL: ${{ github.ref }}
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
+        LOCK_HASH: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
         AF_ENABLE_SCCACHE_VAL: ${{ env.AF_ENABLE_SCCACHE }}
       run: |
         set -euo pipefail
 
+        raw_enabled="${INPUT_ENABLE_SCCACHE:-${AF_ENABLE_SCCACHE_VAL:-true}}"
         enabled="true"
-        case "$(printf '%s' "${AF_ENABLE_SCCACHE_VAL:-true}" | tr '[:upper:]' '[:lower:]')" in
+        case "$(printf '%s' "$raw_enabled" | tr '[:upper:]' '[:lower:]')" in
           false|0|no|off) enabled="false" ;;
         esac
 
@@ -89,14 +101,14 @@ runs:
           if [ "$trusted_event" = "true" ]; then
             trust_scope="trusted-release"
           else
-            trust_scope="pr-shared"
+            trust_scope="untrusted-pr"
           fi
         fi
 
         case "$trust_scope" in
           trusted-release|pr-shared|untrusted-pr) ;;
           *)
-            echo "::error::Invalid sccache trust_scope '$trust_scope' (expected trusted-release, pr-shared, or untrusted-pr)." >&2
+            echo "::error::Invalid sccache trust_scope '$trust_scope' (expected trusted-release, untrusted-pr, or pr-shared)." >&2
             exit 1
             ;;
         esac
@@ -116,7 +128,7 @@ runs:
             fi
           else
             # Pull requests restore read-only by default; never allow writing to trusted-release.
-            if [ "$INPUT_ALLOW_SAVE" = "true" ] && [ "$trust_scope" = "untrusted-pr" ]; then
+            if [ "$INPUT_ALLOW_SAVE" = "true" ] && [ "$trust_scope" != "trusted-release" ]; then
               can_save="true"
             else
               can_save="false"
@@ -154,6 +166,29 @@ runs:
           epoch="$(date -u +%G-w%V)"
         fi
 
+        own_prefix="sccache-v3-${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}-${trust_scope}"
+        primary_key="${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-${epoch}"
+        scope_prefix="${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-"
+
+        if [ "$trust_scope" = "trusted-release" ]; then
+          # Trusted builds strictly isolate restore-keys to trusted-release (never read PR caches).
+          restore_keys="$(printf '%s\n%s\n%s' \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-" \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-" \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-")"
+        else
+          # Untrusted PR builds check their own namespace first, then fall back read-only
+          # to main's warm trusted-release cache (while can_save remains false by default
+          # and prepare-save strictly forbids writing any trusted-release key).
+          trusted_prefix="sccache-v3-${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}-trusted-release"
+          restore_keys="$(printf '%s\n%s\n%s\n%s\n%s' \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-${epoch}" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-")"
+        fi
+
         {
           echo "enabled=$enabled"
           echo "trust_scope=$trust_scope"
@@ -161,6 +196,11 @@ runs:
           echo "rustc_version=$rustc_version"
           echo "flags_hash=$flags_hash"
           echo "epoch=$epoch"
+          echo "primary_key=$primary_key"
+          echo "scope_prefix=$scope_prefix"
+          echo "restore_keys<<EOF_SCCACHE_RESTORE_KEYS"
+          printf '%s\n' "$restore_keys"
+          echo "EOF_SCCACHE_RESTORE_KEYS"
         } >> "$GITHUB_OUTPUT"
 
     - name: Configure local sccache directory and bounded circuit wrapper
@@ -195,17 +235,14 @@ runs:
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.cache/sccache
-        key: sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-${{ inputs.profile }}-${{ steps.scope.outputs.rustc_version }}-${{ steps.scope.outputs.flags_hash }}-${{ inputs.scope }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ steps.scope.outputs.epoch }}
-        restore-keys: |
-          sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-${{ inputs.profile }}-${{ steps.scope.outputs.rustc_version }}-${{ steps.scope.outputs.flags_hash }}-${{ inputs.scope }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
-          sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-${{ inputs.profile }}-${{ steps.scope.outputs.rustc_version }}-${{ steps.scope.outputs.flags_hash }}-${{ inputs.scope }}-
-          sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-${{ inputs.profile }}-${{ steps.scope.outputs.rustc_version }}-
+        key: ${{ steps.scope.outputs.primary_key }}
+        restore-keys: ${{ steps.scope.outputs.restore_keys }}
 
     - name: Record sccache restore snapshot
       if: inputs.mode == 'restore' && steps.scope.outputs.enabled == 'true'
       shell: bash
       env:
-        SCOPE_PREFIX: sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-${{ inputs.profile }}-${{ steps.scope.outputs.rustc_version }}-${{ steps.scope.outputs.flags_hash }}-${{ inputs.scope }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+        SCOPE_PREFIX: ${{ steps.scope.outputs.scope_prefix }}
         TRUST_PREFIX: sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-
       run: |
         set -euo pipefail

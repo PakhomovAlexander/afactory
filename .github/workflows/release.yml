@@ -26,6 +26,8 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: 1.88.0
+  AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}
+  AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}
 
 jobs:
   resolve:

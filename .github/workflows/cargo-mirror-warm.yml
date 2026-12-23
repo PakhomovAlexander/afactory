@@ -14,6 +14,7 @@ on:
       - 'Cargo.lock'
       - 'scripts/vendor/devrec/Cargo.lock'
       - 'rust-toolchain.toml'
+      - 'crates/af/keys/ci-mirror.pub'
       - 'scripts/cargo-mirror.py'
       - '.github/workflows/cargo-mirror-warm.yml'
   workflow_dispatch:
@@ -85,15 +86,46 @@ jobs:
             *) echo "Unsupported runner OS: $RUNNER_OS" >&2; exit 1 ;;
           esac
           minisign -v
-      - name: Check mirror signing key material
+      - name: Check mirror signing key material and compute canonical cache key
+        id: mirror-key
         env:
           CI_MIRROR_MINISIGN_SECRET_KEY: ${{ secrets.CI_MIRROR_MINISIGN_SECRET_KEY }}
+          RUNNER_OS_VAL: ${{ runner.os }}
+          RUNNER_ARCH_VAL: ${{ runner.arch }}
         shell: bash
         run: |
           set -euo pipefail
           [[ -f crates/af/keys/ci-mirror.pub ]] || { echo "crates/af/keys/ci-mirror.pub is missing; see crates/af/keys/README.md" >&2; exit 1; }
           [[ -n "$CI_MIRROR_MINISIGN_SECRET_KEY" ]] || { echo "CI_MIRROR_MINISIGN_SECRET_KEY secret is not set; see crates/af/keys/README.md" >&2; exit 1; }
+          cache_key="$(python3 -I scripts/cargo-mirror.py key \
+            --root "$PWD" \
+            --os "$RUNNER_OS_VAL" \
+            --arch "$RUNNER_ARCH_VAL" \
+            --pubkey crates/af/keys/ci-mirror.pub)"
+          echo "cache_key=$cache_key" >> "$GITHUB_OUTPUT"
+      - name: Check for existing verified offline mirror entry
+        id: existing-mirror
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/af-cargo-mirror
+          key: ${{ steps.mirror-key.outputs.cache_key }}
+      - name: Verify existing offline mirror bundle on cache hit
+        if: steps.existing-mirror.outputs.cache-hit == 'true'
+        env:
+          RUNNER_OS_VAL: ${{ runner.os }}
+          RUNNER_ARCH_VAL: ${{ runner.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/cargo-mirror.py verify \
+            --bundle-dir "$RUNNER_TEMP/af-cargo-mirror" \
+            --pubkey crates/af/keys/ci-mirror.pub \
+            --root "$PWD" \
+            --os "$RUNNER_OS_VAL" \
+            --arch "$RUNNER_ARCH_VAL"
+          echo "Existing signed offline Cargo mirror verified; skipping redundant rebuild."
       - name: Populate isolated Cargo home for both lockfiles
+        if: steps.existing-mirror.outputs.cache-hit != 'true'
         env:
           TARGETS: ${{ matrix.targets }}
         shell: bash
@@ -111,6 +143,7 @@ jobs:
             cargo fetch --manifest-path scripts/vendor/devrec/Cargo.toml --locked --target "$t"
           done
       - name: Prove complete offline checks for both workspace and devrec manifests
+        if: steps.existing-mirror.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -119,6 +152,7 @@ jobs:
           cargo check --workspace --all-targets --locked --offline
           cargo check --manifest-path scripts/vendor/devrec/Cargo.toml --locked --offline
       - name: Build, sign, and self-verify offline mirror bundle
+        if: steps.existing-mirror.outputs.cache-hit != 'true'
         id: bundle
         env:
           CI_MIRROR_MINISIGN_SECRET_KEY: ${{ secrets.CI_MIRROR_MINISIGN_SECRET_KEY }}
@@ -146,9 +180,10 @@ jobs:
             --secret-key "$key_file" \
             --pubkey crates/af/keys/ci-mirror.pub
           rm -f "$key_file"
-          # Verify clean restore into an independent Cargo home before publishing cache.
+          # Verify clean restore into an independent Cargo home and prove offline check without registry/src.
           verify_home="$RUNNER_TEMP/verify-cargo-home"
-          rm -rf "$verify_home"
+          verify_target="$RUNNER_TEMP/verify-devrec-target"
+          rm -rf "$verify_home" "$verify_target"
           python3 -I scripts/cargo-mirror.py verify \
             --bundle-dir "$bundle_dir" \
             --pubkey crates/af/keys/ci-mirror.pub \
@@ -156,11 +191,12 @@ jobs:
             --os "$RUNNER_OS_VAL" \
             --arch "$RUNNER_ARCH_VAL" \
             --install-into "$verify_home"
-          rm -rf "$verify_home"
-          cache_key="$(python3 -I scripts/cargo-mirror.py key --root "$PWD" --os "$RUNNER_OS_VAL" --arch "$RUNNER_ARCH_VAL")"
-          echo "cache_key=$cache_key" >> "$GITHUB_OUTPUT"
+          CARGO_HOME="$verify_home" CARGO_NET_OFFLINE=true \
+            cargo check --manifest-path scripts/vendor/devrec/Cargo.toml --locked --offline --target-dir "$verify_target"
+          rm -rf "$verify_home" "$verify_target"
       - name: Save signed offline Cargo mirror to Actions cache
+        if: steps.existing-mirror.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/af-cargo-mirror
-          key: ${{ steps.bundle.outputs.cache_key }}
+          key: ${{ steps.mirror-key.outputs.cache_key }}

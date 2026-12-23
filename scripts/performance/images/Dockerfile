@@ -47,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chmod 0755 /usr/local/bin/cargo-nextest \
     && rm -f /tmp/cargo-nextest.tar.gz \
     && cargo install --locked sccache --version 0.19.0 \
-    && ln -sf "$(command -v sccache)" /usr/local/bin/sccache \
+    && install -m 0755 "$(command -v sccache)" /usr/local/bin/sccache \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git \
     && rustc --version | grep '^rustc 1.88.0 ' \
     && cargo-nextest --version | grep '0.9.132' \

@@ -67,17 +67,30 @@ class CargoMirrorCliTest(unittest.TestCase):
             '[toolchain]\nchannel = "1.88.0"\n', encoding="utf-8"
         )
 
-        # Fake populated Cargo home.
+        # Fake populated Cargo home (including sparse index hidden .cache directory).
         self.cargo_home = self.tmp / "cargo-home"
-        (self.cargo_home / "registry" / "index" / "crates.io").mkdir(parents=True)
-        (self.cargo_home / "registry" / "cache" / "crates.io").mkdir(parents=True)
+        (self.cargo_home / "registry" / "index" / "index.crates.io-6f17d22bba15001f" / ".cache" / "se" / "rd").mkdir(
+            parents=True
+        )
+        (self.cargo_home / "registry" / "cache" / "index.crates.io-6f17d22bba15001f").mkdir(parents=True)
         (self.cargo_home / "git" / "db" / "demo").mkdir(parents=True)
-        (self.cargo_home / "registry" / "index" / "crates.io" / "config.json").write_text(
-            '{"dl":"https://static.crates.io/crates"}\n', encoding="utf-8"
-        )
-        (self.cargo_home / "registry" / "cache" / "crates.io" / "serde-1.0.0.crate").write_bytes(
-            b"fake-crate-bytes-root"
-        )
+        (
+            self.cargo_home
+            / "registry"
+            / "index"
+            / "index.crates.io-6f17d22bba15001f"
+            / ".cache"
+            / "se"
+            / "rd"
+            / "serde"
+        ).write_text('{"name":"serde","vers":"1.0.0"}\n', encoding="utf-8")
+        (
+            self.cargo_home
+            / "registry"
+            / "cache"
+            / "index.crates.io-6f17d22bba15001f"
+            / "serde-1.0.0.crate"
+        ).write_bytes(b"fake-crate-bytes-root")
         (self.cargo_home / "git" / "db" / "demo" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
 
         self.keys_dir = self.tmp / "keys"
@@ -118,6 +131,9 @@ class CargoMirrorCliTest(unittest.TestCase):
         stale = target_home / "registry" / "cache" / "stale.crate"
         stale.parent.mkdir(parents=True)
         stale.write_bytes(b"stale-must-be-removed")
+        stale_src = target_home / "registry" / "src" / "unverified" / "lib.rs"
+        stale_src.parent.mkdir(parents=True)
+        stale_src.write_text("// stale unpacked crate\n", encoding="utf-8")
 
         res = self._run_mirror(
             "verify",
@@ -130,11 +146,44 @@ class CargoMirrorCliTest(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(stale.exists(), "clean restore must purge stale registry files")
+        self.assertFalse(stale_src.exists(), "clean restore must purge stale unpacked registry/src")
         self.assertEqual(
-            (target_home / "registry" / "cache" / "crates.io" / "serde-1.0.0.crate").read_bytes(),
+            (
+                target_home
+                / "registry"
+                / "cache"
+                / "index.crates.io-6f17d22bba15001f"
+                / "serde-1.0.0.crate"
+            ).read_bytes(),
             b"fake-crate-bytes-root",
         )
+        self.assertTrue(
+            (
+                target_home
+                / "registry"
+                / "index"
+                / "index.crates.io-6f17d22bba15001f"
+                / ".cache"
+                / "se"
+                / "rd"
+                / "serde"
+            ).is_file()
+        )
         self.assertTrue((target_home / "git" / "db" / "demo" / "HEAD").is_file())
+
+    def test_key_binds_pubkey_for_atomic_key_rotation(self) -> None:
+        other_pub, _ = _generate_minisign_pair(self.keys_dir, "rotated")
+        k1 = self._run_mirror(
+            "key", "--root", str(self.repo), "--os", "Linux", "--arch", "X64", "--pubkey", str(self.pub)
+        )
+        k2 = self._run_mirror(
+            "key", "--root", str(self.repo), "--os", "Linux", "--arch", "X64", "--pubkey", str(other_pub)
+        )
+        self.assertEqual(k1.returncode, 0, k1.stderr)
+        self.assertEqual(k2.returncode, 0, k2.stderr)
+        self.assertNotEqual(k1.stdout.strip(), k2.stdout.strip())
+        self.assertTrue(k1.stdout.strip().startswith("cargo-mirror-v1-Linux-X64-"))
+        self.assertLessEqual(len(k1.stdout.strip()), 512)
 
     def test_tampered_crate_signature_wrong_key_extra_file_and_lock_mismatch_fail_closed(self) -> None:
         self._build_and_sign()
@@ -148,7 +197,7 @@ class CargoMirrorCliTest(unittest.TestCase):
         self.assertIn("signature verification failed", r.stderr)
 
         # 2. Tampered crate bytes -> fatal.
-        crate = self.bundle / "cargo" / "registry" / "cache" / "crates.io" / "serde-1.0.0.crate"
+        crate = self.bundle / "cargo" / "registry" / "cache" / "index.crates.io-6f17d22bba15001f" / "serde-1.0.0.crate"
         original = crate.read_bytes()
         crate.write_bytes(original + b"evil")
         r = self._run_mirror(
@@ -159,7 +208,7 @@ class CargoMirrorCliTest(unittest.TestCase):
         crate.write_bytes(original)
 
         # 3. Extra unlisted file planted in bundle -> fatal.
-        stray = self.bundle / "cargo" / "registry" / "cache" / "crates.io" / "injected.crate"
+        stray = self.bundle / "cargo" / "registry" / "cache" / "index.crates.io-6f17d22bba15001f" / "injected.crate"
         stray.write_bytes(b"injected")
         r = self._run_mirror(
             "verify", "--bundle-dir", str(self.bundle), "--pubkey", str(self.pub), "--root", str(self.repo)
@@ -169,7 +218,7 @@ class CargoMirrorCliTest(unittest.TestCase):
         stray.unlink()
 
         # 4. Symlink planted in bundle -> fatal.
-        link = self.bundle / "cargo" / "registry" / "cache" / "crates.io" / "link.crate"
+        link = self.bundle / "cargo" / "registry" / "cache" / "index.crates.io-6f17d22bba15001f" / "link.crate"
         link.symlink_to(crate)
         r = self._run_mirror(
             "verify", "--bundle-dir", str(self.bundle), "--pubkey", str(self.pub), "--root", str(self.repo)
@@ -213,18 +262,18 @@ class CargoMirrorCliTest(unittest.TestCase):
 
 
 class CargoActionWorkflowAndImageContractTest(unittest.TestCase):
-    def test_cargo_cache_action_declares_kind_and_enforces_mirror_modes(self) -> None:
+    def test_cargo_cache_action_declares_kind_matches_warmer_key_and_enforces_mirror_modes(self) -> None:
         text = CARGO_CACHE_ACTION.read_text(encoding="utf-8")
         doc = yaml.safe_load(text)
         self.assertIn("kind", doc["inputs"])
 
         steps = doc["runs"]["steps"]
+        config_script = next(s for s in steps if s.get("id") == "config")["run"]
         mirror_restore = next(s for s in steps if s.get("id") == "mirror-restore")
         self.assertNotIn("restore-keys", mirror_restore["with"], "signed mirror lookup must be exact-key only")
-        mirror_key = mirror_restore["with"]["key"]
-        self.assertIn("hashFiles('Cargo.lock')", mirror_key)
-        self.assertIn("hashFiles('scripts/vendor/devrec/Cargo.lock')", mirror_key)
-        self.assertIn("hashFiles('rust-toolchain.toml')", mirror_key)
+        # Mirror lookup MUST use the exact canonical key from cargo-mirror.py (NOT hashFiles() double-SHA256).
+        self.assertEqual(mirror_restore["with"]["key"], "${{ steps.config.outputs.mirror_key }}")
+        self.assertNotIn("hashFiles", mirror_restore["with"]["key"])
 
         reg_restore = next(s for s in steps if s.get("id") == "restore")
         self.assertIn("${{ inputs.kind }}", reg_restore["with"]["key"])
@@ -233,7 +282,12 @@ class CargoActionWorkflowAndImageContractTest(unittest.TestCase):
         self.assertEqual(len(reg_restore_keys), 1)
         self.assertIn("${{ inputs.kind }}", reg_restore_keys[0])
 
-        # Exercise mirror-verify and save-guard shell steps directly.
+        # Exercise config, mirror-verify, and save-guard shell steps directly, proving
+        # byte-for-byte cache key parity with cargo-mirror-warm.yml!
+        warm_doc = yaml.safe_load(MIRROR_WORKFLOW.read_text(encoding="utf-8"))
+        warm_key_script = next(
+            s for s in warm_doc["jobs"]["warm"]["steps"] if s.get("id") == "mirror-key"
+        )["run"]
         verify_script = next(s for s in steps if s.get("id") == "mirror-verify")["run"]
         save_guard_script = next(s for s in steps if s.get("id") == "save-guard")["run"]
 
@@ -241,6 +295,217 @@ class CargoActionWorkflowAndImageContractTest(unittest.TestCase):
             p = Path(tmp)
             gh_out = p / "out"
             gh_env = p / "env"
+
+            # Prove byte-for-byte cache key parity between warmer and cargo-cache/action.yml,
+            # AND full end-to-end mirror-verify activation (CARGO_NET_OFFLINE=true) on hit!
+            if shutil.which("minisign"):
+                fake_repo = p / "fake-repo"
+                (fake_repo / "scripts" / "vendor" / "devrec").mkdir(parents=True)
+                (fake_repo / "crates" / "af" / "keys").mkdir(parents=True)
+                shutil.copyfile(MIRROR_SCRIPT, fake_repo / "scripts" / "cargo-mirror.py")
+                (fake_repo / "Cargo.lock").write_text("# root\nversion = 3\n", encoding="utf-8")
+                (fake_repo / "scripts" / "vendor" / "devrec" / "Cargo.lock").write_text(
+                    "# devrec\nversion = 3\n", encoding="utf-8"
+                )
+                (fake_repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.88.0"\n', encoding="utf-8")
+                pub, sec = _generate_minisign_pair(fake_repo / "crates" / "af" / "keys", "ci-mirror")
+
+                warm_out = p / "warm-out"
+                warm_out.write_text("", encoding="utf-8")
+                w_proc = subprocess.run(
+                    ["bash", "-c", warm_key_script],
+                    cwd=fake_repo,
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(warm_out),
+                        "CI_MIRROR_MINISIGN_SECRET_KEY": "dummy-secret",
+                        "RUNNER_OS_VAL": "Linux",
+                        "RUNNER_ARCH_VAL": "X64",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(w_proc.returncode, 0, w_proc.stderr)
+                warm_key = dict(
+                    line.split("=", 1) for line in warm_out.read_text().splitlines() if "=" in line
+                )["cache_key"]
+
+                cfg_out = p / "cfg-out"
+                cfg_out.write_text("", encoding="utf-8")
+                c_proc = subprocess.run(
+                    ["bash", "-c", config_script],
+                    cwd=fake_repo,
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(cfg_out),
+                        "INPUT_ENABLE_MIRROR": "",
+                        "AF_ENABLE_OFFLINE_MIRROR_VAL": "true",
+                        "AF_REQUIRE_OFFLINE_MIRROR_VAL": "false",
+                        "INPUT_REQUIRE_MIRROR": "false",
+                        "MIRROR_PUBKEY": "crates/af/keys/ci-mirror.pub",
+                        "RUNNER_OS_VAL": "Linux",
+                        "RUNNER_ARCH_VAL": "X64",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+                cfg_kv = dict(
+                    line.split("=", 1) for line in cfg_out.read_text().splitlines() if "=" in line
+                )
+                self.assertEqual(
+                    cfg_kv["mirror_key"],
+                    warm_key,
+                    "cargo-cache/action.yml and cargo-mirror-warm.yml MUST compute identical cache keys",
+                )
+
+                # Build and sign a real mirror bundle under $RUNNER_TEMP/af-cargo-mirror and
+                # prove mirror-verify activates CARGO_NET_OFFLINE=true on hit!
+                src_cargo = p / "src-cargo"
+                (src_cargo / "registry" / "cache" / "idx").mkdir(parents=True)
+                (src_cargo / "registry" / "cache" / "idx" / "demo-0.1.0.crate").write_bytes(b"crate-bytes")
+                bundle_dir = p / "af-cargo-mirror"
+                subprocess.run(
+                    [
+                        sys.executable, "-I", str(fake_repo / "scripts" / "cargo-mirror.py"),
+                        "build-manifest",
+                        "--cargo-home", str(src_cargo),
+                        "--bundle-dir", str(bundle_dir),
+                        "--root", str(fake_repo),
+                        "--os", "Linux",
+                        "--arch", "X64",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    [
+                        sys.executable, "-I", str(fake_repo / "scripts" / "cargo-mirror.py"),
+                        "sign",
+                        "--bundle-dir", str(bundle_dir),
+                        "--secret-key", str(sec),
+                        "--pubkey", str(pub),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                dst_cargo = p / "dst-cargo"
+                gh_out.write_text("", encoding="utf-8")
+                gh_env.write_text("", encoding="utf-8")
+                hit_proc = subprocess.run(
+                    ["bash", "-c", verify_script],
+                    cwd=fake_repo,
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "GITHUB_ENV": str(gh_env),
+                        "RUNNER_TEMP": str(p),
+                        "CARGO_HOME": str(dst_cargo),
+                        "MIRROR_ENABLED": "true",
+                        "REQUIRE_MIRROR": "false",
+                        "PUBKEY_PRESENT": "true",
+                        "MIRROR_HIT": "true",
+                        "MIRROR_PUBKEY": "crates/af/keys/ci-mirror.pub",
+                        "RUNNER_OS_VAL": "Linux",
+                        "RUNNER_ARCH_VAL": "X64",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(hit_proc.returncode, 0, hit_proc.stderr)
+                self.assertIn("mirror_mode=offline-verified", gh_out.read_text(encoding="utf-8"))
+                self.assertIn("CARGO_NET_OFFLINE=true", gh_env.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    (dst_cargo / "registry" / "cache" / "idx" / "demo-0.1.0.crate").read_bytes(),
+                    b"crate-bytes",
+                )
+
+                # Tamper bundle and verify mirror-verify fails closed without setting CARGO_NET_OFFLINE=true.
+                (bundle_dir / "cargo" / "registry" / "cache" / "idx" / "demo-0.1.0.crate").write_bytes(b"tampered")
+                gh_out.write_text("", encoding="utf-8")
+                gh_env.write_text("", encoding="utf-8")
+                tamper_proc = subprocess.run(
+                    ["bash", "-c", verify_script],
+                    cwd=fake_repo,
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "GITHUB_ENV": str(gh_env),
+                        "RUNNER_TEMP": str(p),
+                        "CARGO_HOME": str(dst_cargo),
+                        "MIRROR_ENABLED": "true",
+                        "REQUIRE_MIRROR": "false",
+                        "PUBKEY_PRESENT": "true",
+                        "MIRROR_HIT": "true",
+                        "MIRROR_PUBKEY": "crates/af/keys/ci-mirror.pub",
+                        "RUNNER_OS_VAL": "Linux",
+                        "RUNNER_ARCH_VAL": "X64",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertNotEqual(tamper_proc.returncode, 0)
+                self.assertNotIn("CARGO_NET_OFFLINE=true", gh_env.read_text(encoding="utf-8"))
+
+                # Restore clean bundle and prove absent-minisign fallback installs minisign on hosted runners.
+                (bundle_dir / "cargo" / "registry" / "cache" / "idx" / "demo-0.1.0.crate").write_bytes(b"crate-bytes")
+                stub_bin = p / "stub-bin"
+                stub_bin.mkdir()
+                install_log = p / "install.log"
+                real_minisign = shutil.which("minisign")
+                assert real_minisign is not None
+                sudo_stub = stub_bin / "sudo"
+                sudo_stub.write_text(
+                    f"""#!/bin/bash
+printf '%s\\n' "sudo $*" >> "{install_log}"
+if [ "$1" = "apt-get" ] && [ "$2" = "install" ]; then
+  ln -sf "{real_minisign}" "{stub_bin}/minisign"
+fi
+""",
+                    encoding="utf-8",
+                )
+                sudo_stub.chmod(0o755)
+                # Put python3 and standard POSIX utils in stub_bin via symlinks, omitting minisign initially.
+                for tool in ("python3", "bash", "tr", "printf", "rm", "mkdir", "ln"):
+                    resolved = shutil.which(tool)
+                    if resolved:
+                        (stub_bin / tool).symlink_to(resolved)
+                gh_out.write_text("", encoding="utf-8")
+                gh_env.write_text("", encoding="utf-8")
+                install_proc = subprocess.run(
+                    [shutil.which("bash"), "-c", verify_script],
+                    cwd=fake_repo,
+                    env={
+                        "PATH": str(stub_bin),
+                        "HOME": str(p),
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "GITHUB_ENV": str(gh_env),
+                        "RUNNER_TEMP": str(p),
+                        "CARGO_HOME": str(p / "dst-cargo-hosted"),
+                        "MIRROR_ENABLED": "true",
+                        "REQUIRE_MIRROR": "false",
+                        "PUBKEY_PRESENT": "true",
+                        "MIRROR_HIT": "true",
+                        "MIRROR_PUBKEY": "crates/af/keys/ci-mirror.pub",
+                        "RUNNER_OS_VAL": "Linux",
+                        "RUNNER_ARCH_VAL": "X64",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(install_proc.returncode, 0, install_proc.stderr)
+                self.assertEqual(
+                    install_log.read_text(encoding="utf-8").splitlines(),
+                    ["sudo apt-get update", "sudo apt-get install -y --no-install-recommends minisign"],
+                )
+                self.assertIn("CARGO_NET_OFFLINE=true", gh_env.read_text(encoding="utf-8"))
 
             def run_verify(extra: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], str, str]:
                 gh_out.write_text("", encoding="utf-8")
@@ -304,9 +569,11 @@ class CargoActionWorkflowAndImageContractTest(unittest.TestCase):
         self.assertIn("push", on_block)
         self.assertIn("Cargo.lock", on_block["push"]["paths"])
         self.assertIn("scripts/vendor/devrec/Cargo.lock", on_block["push"]["paths"])
+        self.assertIn("crates/af/keys/ci-mirror.pub", on_block["push"]["paths"])
         self.assertEqual(doc["jobs"]["warm"]["if"], "github.ref == 'refs/heads/main'")
         self.assertIn("cargo check --workspace --all-targets --locked --offline", text)
         self.assertIn("cargo check --manifest-path scripts/vendor/devrec/Cargo.toml --locked --offline", text)
+        self.assertIn("existing-mirror", text)
         self.assertIn("persist-credentials: false", text)
         for line in text.splitlines():
             m = re.match(r"^\s*(?:- )?uses:\s*(\S+)", line)

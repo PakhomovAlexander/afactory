@@ -76,7 +76,6 @@ variable "vm_disk_gb" {
 }
 
 source "tart-cli" "macos_release" {
-  from_ipsw    = ""
   vm_base_name = var.base_image
   vm_name      = var.image_name
   cpu_count    = var.vm_cpu

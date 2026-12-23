@@ -62,14 +62,25 @@ def _lock_digests(root: Path) -> dict[str, str]:
     return out
 
 
-def compute_cache_key(root: Path, *, os_name: str, arch: str) -> str:
+def compute_cache_key(
+    root: Path,
+    *,
+    os_name: str,
+    arch: str,
+    pubkey: Path | None = None,
+) -> str:
     digests = _lock_digests(root)
-    return (
-        f"cargo-mirror-v1-{os_name}-{arch}-"
-        f"{digests['rust_toolchain_sha256']}-"
-        f"{digests['root_cargo_lock_sha256']}-"
-        f"{digests['devrec_cargo_lock_sha256']}"
-    )
+    parts = ["cargo-mirror-v1", os_name, arch]
+    if pubkey is not None:
+        if not pubkey.is_file():
+            raise MirrorError(f"missing mirror verification public key: {pubkey}")
+        parts.append(sha256_file(pubkey)[:16])
+    parts.extend([
+        digests["rust_toolchain_sha256"],
+        digests["root_cargo_lock_sha256"],
+        digests["devrec_cargo_lock_sha256"],
+    ])
+    return "-".join(parts)
 
 
 def _validate_relpath(rel: str) -> Path:
@@ -332,7 +343,7 @@ def verify_bundle(
     # 5. Optional clean restoration into target CARGO_HOME.
     if install_into is not None:
         install_into.mkdir(parents=True, exist_ok=True)
-        for subdir in CARGO_SUBDIRS:
+        for subdir in (*CARGO_SUBDIRS, "registry/src", "git/checkouts"):
             dst_sub = install_into / subdir
             if dst_sub.exists():
                 shutil.rmtree(dst_sub)
@@ -364,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     p_key.add_argument("--root", default=".", help="Repository root")
     p_key.add_argument("--os", required=True)
     p_key.add_argument("--arch", required=True)
+    p_key.add_argument("--pubkey", default=None, help="Optional minisign public key to bind key rotation")
 
     p_build = sub.add_parser("build-manifest", help="Assemble clean mirror bundle + SHA256SUMS")
     p_build.add_argument("--cargo-home", required=True)
@@ -390,7 +402,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.cmd == "key":
-            print(compute_cache_key(Path(args.root), os_name=args.os, arch=args.arch))
+            print(
+                compute_cache_key(
+                    Path(args.root),
+                    os_name=args.os,
+                    arch=args.arch,
+                    pubkey=Path(args.pubkey) if args.pubkey else None,
+                )
+            )
         elif args.cmd == "build-manifest":
             result = build_manifest(
                 cargo_home=Path(args.cargo_home),

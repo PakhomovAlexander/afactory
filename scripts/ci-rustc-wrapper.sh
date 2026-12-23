@@ -156,10 +156,11 @@ reset_infra_failures() {
 
 is_compiler_diagnostic() {
   local file="$1"
-  # Recognize structured rustc / clippy diagnostic markers so source-level
-  # compile errors containing infra-like strings (e.g., "HTTP 503" or
-  # "Connection refused") are never misclassified as sccache infra failures.
-  if grep -Eq '(^error\[E[0-9]+\]:|^[[:space:]]+--> [^:]+:[0-9]+:[0-9]+|^error: aborting due to |^error: could not compile |^For more information about this error, try `rustc --explain)' "$file" 2>/dev/null; then
+  # Recognize structured rustc / clippy diagnostic markers (both human and
+  # Cargo --error-format=json lines) so source-level compile errors containing
+  # infra-like strings (e.g., "HTTP 503" or "Connection refused") are never
+  # misclassified as sccache infra failures.
+  if grep -Eq '(^error\[E[0-9]+\]:|^[[:space:]]+--> [^:]+:[0-9]+:[0-9]+|^error: aborting due to |^error: could not compile |^For more information about this error, try `rustc --explain|^\{"\$message_type":"diagnostic")' "$file" 2>/dev/null; then
     return 0
   fi
   return 1
