@@ -18,6 +18,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+import urllib.parse
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -49,10 +51,14 @@ ARCHIVE_MANIFEST_SCHEMA = 'af.test-archive-manifest/1'
 
 CANONICAL_CHECK_NAME = 'ci / gate-verdict'
 DEFAULT_REQUIRED_WORKFLOWS = ('CI', 'PR report')
+PR_REPORT_CHECK_NAMES = frozenset({'af task report', 'AFL run report'})
 DEFAULT_HEARTBEAT_TTL_SECONDS = 7200
 MAX_PLAN_ZIP_BYTES = 1024 * 1024
 MAX_PLAN_JSON_BYTES = 256 * 1024
+MAX_RECEIPT_ZIP_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_ZIP_BYTES = 2 * 1024 * 1024 * 1024
+
+RUN_URL_RE = re.compile(r'/actions/runs/([0-9]+)(?:/|$)')
 
 GENERATION_MARKER_PREFIX = '<!-- af-candidate-generation:v1 '
 GENERATION_MARKER_SUFFIX = ' -->'
@@ -809,6 +815,17 @@ def verify_attempt_ledger(
                 )
 
         art_name = receipt_artifact_name(platform, kind, shard_id, run_id, latest_attempt)
+        observed_art_name = selected.get('artifact_name')
+        if observed_art_name is None and selected.get('path'):
+            for part in Path(selected['path']).parts:
+                if part.startswith('validation-receipt-'):
+                    observed_art_name = part
+                    break
+        if observed_art_name is not None and observed_art_name != art_name:
+            raise LedgerError(
+                f'receipt artifact directory {observed_art_name!r} disagrees with expected {art_name!r} '
+                f'for cell {cell} attempt {latest_attempt}'
+            )
         artifact_id = selected.get('artifact_id')
         api_digest = selected.get('artifact_digest')
 
@@ -862,6 +879,112 @@ def verify_attempt_ledger(
         'harness_digest': harness_digest,
         'cells': verified_cells,
     }
+
+
+def verify_nobuild_ledger(*, run_id, current_attempt, jobs_by_attempt, candidate_sha, pr):
+    """Fail-closed verification for a CI run that exercised the nobuild PR exemption.
+
+    Permitted ONLY when:
+    - Live PR metadata explicitly carries the `nobuild` label.
+    - Across attempts 1..=current_attempt, `resolve` is skipped at its latest attempt,
+      every `lint` and `check` job succeeded at its latest attempt, and zero jobs failed,
+      were cancelled, timed out, or remain active at their latest attempt.
+    """
+    _require_pos_int(run_id, 'run_id')
+    attempts = _require_complete_attempts(jobs_by_attempt, current_attempt)
+    if not isinstance(candidate_sha, str) or not SHA_RE.fullmatch(candidate_sha):
+        raise LedgerError(f'invalid candidate_sha: {candidate_sha!r}')
+    if not isinstance(pr, dict):
+        raise LedgerError('nobuild exemption requires live PR metadata')
+    labels = {
+        (item['name'] if isinstance(item, dict) else str(item))
+        for item in pr.get('labels', [])
+    }
+    if 'nobuild' not in labels:
+        raise LedgerError('nobuild exemption refused: PR does not carry nobuild label')
+
+    latest_by_leaf = {}
+    for attempt in range(1, current_attempt + 1):
+        for job in attempts[attempt]:
+            name = job.get('name', '')
+            if not isinstance(name, str) or not name.strip():
+                continue
+            leaf = _strip_reusable_prefix(name)
+            prev = latest_by_leaf.get(leaf)
+            if prev is None or attempt > prev[0]:
+                latest_by_leaf[leaf] = (attempt, [job])
+            elif attempt == prev[0]:
+                prev[1].append(job)
+
+    if 'resolve' not in latest_by_leaf:
+        raise LedgerError('nobuild exemption refused: missing resolve job in attempt ledger')
+    resolve_attempt, resolve_jobs = latest_by_leaf['resolve']
+    if len(resolve_jobs) != 1 or resolve_jobs[0].get('status') != 'completed' or resolve_jobs[0].get('conclusion') != 'skipped':
+        raise LedgerError(
+            f'nobuild exemption refused: resolve job at attempt {resolve_attempt} must be completed/skipped'
+        )
+
+    saw_lint = False
+    saw_check = False
+    verified_cells = {}
+    for leaf, (attempt, jobs) in sorted(latest_by_leaf.items()):
+        if len(jobs) != 1:
+            raise LedgerError(f'nobuild exemption refused: ambiguous duplicate job {leaf!r} in attempt {attempt}')
+        job = jobs[0]
+        status = job.get('status')
+        concl = job.get('conclusion')
+        if status != 'completed' or concl not in ('success', 'skipped'):
+            raise LedgerError(
+                f'nobuild exemption refused: job {leaf!r} at attempt {attempt} ended {status}/{concl}'
+            )
+        if leaf == 'lint':
+            if concl != 'success':
+                raise LedgerError('nobuild exemption refused: lint job did not succeed')
+            saw_lint = True
+            verified_cells['Linux:lint:0'] = {
+                'platform': 'Linux', 'kind': 'lint', 'shard_id': '0',
+                'latest_attempt': attempt, 'job_id': job.get('id'),
+                'job_name': job.get('name'), 'conclusion': concl, 'status': 'verified',
+            }
+        elif leaf == 'check' or re.fullmatch(r'check \([^()]+\)', leaf):
+            if concl != 'success':
+                raise LedgerError(f'nobuild exemption refused: {leaf!r} did not succeed')
+            saw_check = True
+            verified_cells[f'Linux:{leaf}:0'] = {
+                'platform': 'Linux', 'kind': leaf, 'shard_id': '0',
+                'latest_attempt': attempt, 'job_id': job.get('id'),
+                'job_name': job.get('name'), 'conclusion': concl, 'status': 'verified',
+            }
+
+    if not saw_lint or not saw_check:
+        raise LedgerError('nobuild exemption refused: both lint and check jobs must succeed')
+
+    return {
+        'schema': LEDGER_VERDICT_SCHEMA,
+        'status': 'verified',
+        'mode': 'nobuild_exemption',
+        'run_id': run_id,
+        'current_attempt': current_attempt,
+        'candidate_sha': candidate_sha,
+        'plan_sha256': None,
+        'cells': verified_cells,
+    }
+
+
+def discover_run_ids_from_check_runs(check_runs, check_names=PR_REPORT_CHECK_NAMES):
+    """Extract workflow run IDs attached to head_sha via check-runs (for pull_request_target)."""
+    run_ids = set()
+    for check in check_runs or ():
+        if not isinstance(check, dict) or check.get('name') not in check_names:
+            continue
+        for field in ('details_url', 'html_url'):
+            url = check.get(field)
+            if isinstance(url, str):
+                match = RUN_URL_RE.search(url)
+                if match:
+                    run_ids.add(int(match.group(1)))
+                    break
+    return sorted(run_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -1074,6 +1197,7 @@ def reconcile_candidate(
     *,
     trigger_event=None,
     ledger_verdict=None,
+    ledger_error=None,
     now=None,
     heartbeat_ttl_seconds=DEFAULT_HEARTBEAT_TTL_SECONDS,
 ):
@@ -1328,7 +1452,10 @@ def reconcile_candidate(
             verdict_status = 'completed'
             verdict_conclusion = 'failure'
             reason = 'attempt_ledger_unverified'
-            diagnostics.append('attempt ledger verification missing or failed for latest CI attempt')
+            detail = f': {ledger_error}' if ledger_error else ''
+            diagnostics.append(
+                f'attempt ledger verification missing or failed for latest CI attempt{detail}'
+            )
         else:
             verdict_status = 'completed'
             verdict_conclusion = 'success'
@@ -1555,11 +1682,14 @@ class GhApiClient:
     def list_workflow_runs(self, workflow_id_or_file, head_sha):
         return self._pages(f'actions/workflows/{workflow_id_or_file}/runs?head_sha={head_sha}', 'workflow_runs')
 
+    def get_workflow_run(self, run_id):
+        return self._gh_json(f'actions/runs/{run_id}')
+
     def list_run_jobs(self, run_id):
         return self._pages(f'actions/runs/{run_id}/jobs', 'jobs')
 
     def list_check_runs(self, head_sha, check_name=None):
-        query = f'?check_name={check_name}' if check_name else ''
+        query = f'?check_name={urllib.parse.quote(check_name, safe="")}' if check_name else ''
         return self._pages(f'commits/{head_sha}/check-runs{query}', 'check_runs')
 
     def list_pull_requests_for_commit(self, head_sha):
@@ -1598,7 +1728,24 @@ class GhApiClient:
         ]
         if existing:
             latest = max(existing, key=lambda c: int(c.get('id', 0)))
-            return self._gh_json(f'check-runs/{latest["id"]}', method='PATCH', payload=payload)
+            if latest.get('status') != 'completed':
+                return self._gh_json(f'check-runs/{latest["id"]}', method='PATCH', payload=payload)
+            # GitHub Checks API rejects PATCHing a completed check run back to in_progress.
+            # Skip redundant writes if the completed check already records this exact state;
+            # otherwise POST a fresh check run so GitHub evaluates the newer generation.
+            try:
+                recorded = decode_generation_marker((latest.get('output') or {}).get('summary') or '')
+            except LedgerError:
+                recorded = None
+            if (
+                recorded is not None
+                and recorded.get('candidate_generation') == state['candidate_generation']
+                and recorded.get('generation_digest') == state['generation_digest']
+                and recorded.get('verdict_status') == state['verdict_status']
+                and recorded.get('verdict_conclusion') == state['verdict_conclusion']
+                and recorded.get('reason') == state['reason']
+            ):
+                return latest
         return self._gh_json('check-runs', method='POST', payload=payload)
 
 
@@ -1647,6 +1794,19 @@ def _resolve_workflow_map(client, required_workflows):
     return resolved
 
 
+def _select_live_pr(prs):
+    if not isinstance(prs, list) or not prs:
+        return None
+    open_prs = [p for p in prs if isinstance(p, dict) and p.get('state') == 'open']
+    if len(open_prs) == 1:
+        return open_prs[0]
+    if len(open_prs) > 1:
+        return None
+    if len(prs) == 1 and isinstance(prs[0], dict):
+        return prs[0]
+    return None
+
+
 def _reconcile_live_sha(client, head_sha, *, trigger_event=None, heartbeat_ttl_seconds=DEFAULT_HEARTBEAT_TTL_SECONDS, dry_run=False):
     workflow_ids = _resolve_workflow_map(client, DEFAULT_REQUIRED_WORKFLOWS)
 
@@ -1661,31 +1821,47 @@ def _reconcile_live_sha(client, head_sha, *, trigger_event=None, heartbeat_ttl_s
         summary = (latest.get('output') or {}).get('summary') or ''
         return decode_generation_marker(summary)
 
-    def fetch_live_snapshot():
+    def fetch_live_context():
+        check_runs = client.list_check_runs(head_sha)
         runs_by_name = {}
         jobs_by_run = {}
         for wf_name, wf_id in workflow_ids.items():
-            runs = client.list_workflow_runs(wf_id, head_sha)
+            runs = list(client.list_workflow_runs(wf_id, head_sha))
+            # PR report runs on pull_request_target whose workflow_run.head_sha is the base branch,
+            # while its check runs attach directly to the candidate PR head_sha.
+            if wf_name == 'PR report':
+                seen_ids = {int(r['id']) for r in runs if 'id' in r}
+                for rid in discover_run_ids_from_check_runs(check_runs, PR_REPORT_CHECK_NAMES):
+                    if rid in seen_ids:
+                        continue
+                    run_obj = client.get_workflow_run(rid)
+                    if run_obj.get('workflow_id') == wf_id or run_obj.get('name') == wf_name:
+                        # Bind to head_sha so build_candidate_snapshot tracks this PR's run.
+                        runs.append({**run_obj, 'head_sha': head_sha})
+                        seen_ids.add(rid)
             runs_by_name[wf_name] = runs
             if runs:
                 latest_run = max(runs, key=lambda r: int(r.get('id', 0)))
                 jobs_by_run[int(latest_run['id'])] = client.list_run_jobs(int(latest_run['id']))
         prs = client.list_pull_requests_for_commit(head_sha)
-        pr = prs[0] if isinstance(prs, list) and len(prs) == 1 else None
-        required = DEFAULT_REQUIRED_WORKFLOWS if pr is not None else ('CI',)
-        return build_candidate_snapshot(
+        pr = _select_live_pr(prs)
+        has_pr = isinstance(prs, list) and len(prs) > 0
+        required = DEFAULT_REQUIRED_WORKFLOWS if has_pr else ('CI',)
+        snapshot = build_candidate_snapshot(
             head_sha,
             runs_by_name,
             jobs_by_run=jobs_by_run,
             pr=pr,
             required_workflows=required,
         )
+        return snapshot, pr
 
     current_state = fetch_current_state()
-    live_snapshot = fetch_live_snapshot()
+    live_snapshot, live_pr = fetch_live_context()
     # Note: In live sweep/event reconciliation, ledger_verdict is only supplied when CI's
     # verified ledger artifact or inline verification succeeds.
     ledger_verdict = None
+    ledger_error = None
     ci_info = (live_snapshot.get('workflows') or {}).get('CI')
     if (
         ci_info is not None
@@ -1693,13 +1869,16 @@ def _reconcile_live_sha(client, head_sha, *, trigger_event=None, heartbeat_ttl_s
         and ci_info.get('conclusion') == 'success'
         and not ci_info.get('overlapping_active_runs')
     ):
-        ledger_verdict = _verify_ci_run_remotely(client, head_sha, ci_info['run_id'], ci_info['run_attempt'])
+        ledger_verdict, ledger_error = _verify_ci_run_remotely(
+            client, head_sha, ci_info['run_id'], ci_info['run_attempt'], pr=live_pr,
+        )
 
     proposed = reconcile_candidate(
         current_state,
         live_snapshot,
         trigger_event=trigger_event,
         ledger_verdict=ledger_verdict,
+        ledger_error=ledger_error,
         heartbeat_ttl_seconds=heartbeat_ttl_seconds,
     )
 
@@ -1710,17 +1889,36 @@ def _reconcile_live_sha(client, head_sha, *, trigger_event=None, heartbeat_ttl_s
     return publish_verdict_with_recheck(
         proposed,
         fetch_current_state=fetch_current_state,
-        fetch_live_snapshot=fetch_live_snapshot,
+        fetch_live_snapshot=lambda: fetch_live_context()[0],
         publish_fn=publish_fn,
         heartbeat_ttl_seconds=heartbeat_ttl_seconds,
     )
 
 
-def _verify_ci_run_remotely(client, head_sha, run_id, current_attempt):
-    """Best-effort fail-closed verification of a completed CI run from the Jobs + Artifacts API."""
+def _verify_ci_run_remotely(client, head_sha, run_id, current_attempt, *, pr=None):
+    """Fail-closed remote verification of a completed CI run from the Jobs + Artifacts API.
+
+    Returns (verdict, None) on success or (None, diagnostic_reason) on any refusal.
+    """
     try:
-        validate_plan_fn, catalog_fn = _load_validate_plan_fn()
         jobs_by_attempt = client.list_all_attempt_jobs(run_id, current_attempt)
+        pr_labels = {
+            (item['name'] if isinstance(item, dict) else str(item))
+            for item in (pr or {}).get('labels', [])
+        }
+        if 'nobuild' in pr_labels:
+            return (
+                verify_nobuild_ledger(
+                    run_id=run_id,
+                    current_attempt=current_attempt,
+                    jobs_by_attempt=jobs_by_attempt,
+                    candidate_sha=head_sha,
+                    pr=pr,
+                ),
+                None,
+            )
+
+        validate_plan_fn, catalog_fn = _load_validate_plan_fn()
         artifacts = client.list_run_artifacts(run_id)
         plan_prov = resolve_producer_attempt(
             jobs_by_attempt,
@@ -1731,10 +1929,21 @@ def _verify_ci_run_remotely(client, head_sha, run_id, current_attempt):
             expected_candidate_sha=head_sha,
         )
         plan_zip = client.download_artifact_zip(plan_prov['artifact_id'])
-        with zipfile.ZipFile(io.BytesIO(plan_zip)) as bundle:
-            plan = json.loads(bundle.read('plan.json').decode('utf-8'))
-        validate_plan_fn(plan)
-        platforms = ['Linux', 'macOS'] if plan.get('context') in ('release_pr', 'release', 'tagged_release', 'tagged_release_pr') else ['Linux']
+        with tempfile.TemporaryDirectory(prefix='af-ledger-plan-') as tmp:
+            extract_verified_producer_zip(
+                plan_zip,
+                plan_prov,
+                tmp,
+                validate_plan_fn=validate_plan_fn,
+            )
+            plan = json.loads((Path(tmp) / 'plan.json').read_text(encoding='utf-8'))
+
+        pr_head_ref = ((pr or {}).get('head') or {}).get('ref', '')
+        is_release_matrix = (
+            plan.get('context') in ('release_pr', 'release', 'tagged_release', 'tagged_release_pr')
+            or (isinstance(pr_head_ref, str) and pr_head_ref.startswith('release/'))
+        )
+        platforms = ['Linux', 'macOS'] if is_release_matrix else ['Linux']
         expected_cells = expected_cells_for_plan(
             plan,
             platforms,
@@ -1751,12 +1960,20 @@ def _verify_ci_run_remotely(client, head_sha, run_id, current_attempt):
             if origin.get('id') != run_id or origin.get('head_sha') != head_sha:
                 continue
             zip_bytes = client.download_artifact_zip(art['id'])
+            if len(zip_bytes) > MAX_RECEIPT_ZIP_BYTES:
+                raise LedgerError(f'receipt artifact {name!r} exceeds size budget')
             if bytes_sha256(zip_bytes) != art.get('digest'):
                 raise LedgerError(f'receipt artifact digest mismatch for {name!r}')
             with zipfile.ZipFile(io.BytesIO(zip_bytes)) as bundle:
-                receipt_members = [n for n in bundle.namelist() if n == 'receipt.json' or n.endswith('/receipt.json')]
-                if len(receipt_members) != 1:
+                infos = _safe_zip_members(bundle, MAX_RECEIPT_ZIP_BYTES)
+                receipt_members = [
+                    info.filename for info in infos
+                    if not info.is_dir() and (info.filename == 'receipt.json' or info.filename.endswith('/receipt.json'))
+                ]
+                if len(receipt_members) == 0:
                     continue
+                if len(receipt_members) > 1:
+                    raise LedgerError(f'ambiguous multiple receipt.json entries in {name!r}: {receipt_members}')
                 payload = json.loads(bundle.read(receipt_members[0]).decode('utf-8'))
             receipt_records.append({
                 'path': f'{name}/{receipt_members[0]}',
@@ -1765,18 +1982,21 @@ def _verify_ci_run_remotely(client, head_sha, run_id, current_attempt):
                 'artifact_name': name,
                 'artifact_digest': art['digest'],
             })
-        return verify_attempt_ledger(
-            run_id=run_id,
-            current_attempt=current_attempt,
-            plan=plan,
-            expected_cells=expected_cells,
-            jobs_by_attempt=jobs_by_attempt,
-            receipt_records=receipt_records,
-            candidate_sha=head_sha,
-            artifacts=artifacts,
+        return (
+            verify_attempt_ledger(
+                run_id=run_id,
+                current_attempt=current_attempt,
+                plan=plan,
+                expected_cells=expected_cells,
+                jobs_by_attempt=jobs_by_attempt,
+                receipt_records=receipt_records,
+                candidate_sha=head_sha,
+                artifacts=artifacts,
+            ),
+            None,
         )
-    except (LedgerError, ValueError, KeyError, OSError, zipfile.BadZipFile):
-        return None
+    except (LedgerError, ValueError, KeyError, OSError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+        return None, str(error)
 
 
 def _read_optional_int_env(name):
@@ -1903,6 +2123,54 @@ def cmd_verify_ledger(args):
     return 0
 
 
+def extract_event_candidate_shas(event_name, payload):
+    """Extract candidate head SHAs and structured trigger metadata from a GitHub event payload."""
+    shas = []
+    trigger_event = None
+    if event_name == 'workflow_run' and isinstance(payload.get('workflow_run'), dict):
+        wr = payload['workflow_run']
+        if wr.get('event') == 'pull_request_target':
+            # For pull_request_target, workflow_run.head_sha is the base branch, not the PR head.
+            for item in wr.get('pull_requests') or ():
+                pr_sha = (item.get('head') or {}).get('sha') if isinstance(item, dict) else None
+                if pr_sha and pr_sha not in shas:
+                    shas.append(pr_sha)
+        elif wr.get('head_sha'):
+            shas.append(wr['head_sha'])
+        trigger_event = {
+            'source': 'workflow_run',
+            'action': payload.get('action'),
+            'workflow': wr.get('name'),
+            'run_id': wr.get('id'),
+            'run_attempt': wr.get('run_attempt'),
+        }
+    elif event_name == 'check_run' and isinstance(payload.get('check_run'), dict):
+        cr = payload['check_run']
+        if cr.get('name') == CANONICAL_CHECK_NAME:
+            return [], {'source': 'check_run', 'ignored_self': True}
+        if cr.get('head_sha'):
+            shas.append(cr['head_sha'])
+        trigger_event = {
+            'source': 'check_run',
+            'action': payload.get('action'),
+            'check_name': cr.get('name'),
+        }
+    elif event_name == 'repository_dispatch':
+        cp = payload.get('client_payload') or {}
+        if cp.get('head_sha'):
+            shas.append(cp['head_sha'])
+        trigger_event = {
+            'source': 'workflow_job',
+            'action': payload.get('action'),
+            'workflow': cp.get('workflow'),
+            'run_id': cp.get('run_id'),
+            'run_attempt': cp.get('run_attempt'),
+            'job_id': cp.get('job_id'),
+            'candidate_generation': cp.get('candidate_generation'),
+        }
+    return shas, trigger_event
+
+
 def cmd_reconcile(args):
     if not args.repo:
         raise LedgerError('--repo is required')
@@ -1911,43 +2179,10 @@ def cmd_reconcile(args):
     shas = []
     if args.event_path:
         payload = json.loads(Path(args.event_path).read_text(encoding='utf-8'))
-        event_name = args.event_name or ''
-        if event_name == 'workflow_run' and isinstance(payload.get('workflow_run'), dict):
-            wr = payload['workflow_run']
-            if wr.get('head_sha'):
-                shas.append(wr['head_sha'])
-            trigger_event = {
-                'source': 'workflow_run',
-                'action': payload.get('action'),
-                'workflow': wr.get('name'),
-                'run_id': wr.get('id'),
-                'run_attempt': wr.get('run_attempt'),
-            }
-        elif event_name == 'check_run' and isinstance(payload.get('check_run'), dict):
-            cr = payload['check_run']
-            if cr.get('name') == CANONICAL_CHECK_NAME:
-                print(json.dumps({'action': 'noop', 'reason': 'ignored_self_check_run'}))
-                return 0
-            if cr.get('head_sha'):
-                shas.append(cr['head_sha'])
-            trigger_event = {
-                'source': 'check_run',
-                'action': payload.get('action'),
-                'check_name': cr.get('name'),
-            }
-        elif event_name == 'repository_dispatch':
-            cp = payload.get('client_payload') or {}
-            if cp.get('head_sha'):
-                shas.append(cp['head_sha'])
-            trigger_event = {
-                'source': 'workflow_job',
-                'action': payload.get('action'),
-                'workflow': cp.get('workflow'),
-                'run_id': cp.get('run_id'),
-                'run_attempt': cp.get('run_attempt'),
-                'job_id': cp.get('job_id'),
-                'candidate_generation': cp.get('candidate_generation'),
-            }
+        shas, trigger_event = extract_event_candidate_shas(args.event_name or '', payload)
+        if trigger_event and trigger_event.get('ignored_self'):
+            print(json.dumps({'action': 'noop', 'reason': 'ignored_self_check_run'}))
+            return 0
     if args.head_sha:
         shas = [args.head_sha]
     if not shas and args.sweep:

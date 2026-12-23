@@ -3176,14 +3176,340 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
             self.assertIn(event_type, reconcile)
         self.assertIn("cron: '*/5 * * * *'", reconcile)
         self.assertIn('cancel-in-progress: false', reconcile)
+        self.assertIn('github.event.workflow_run.pull_requests[0].head.sha', reconcile)
         self.assertIn("github.event.check_run.name != 'ci / gate-verdict'", reconcile)
         self.assertIn('persist-credentials: false', reconcile)
+        self.assertIn('rustup toolchain install 1.88.0', reconcile)
         self.assertIn('scripts/attempt-ledger.py reconcile', reconcile)
+        # validate.yml telemetry-runtime-smoke must clear RUSTC_WRAPPER and install Rust for DevRec,
+        # and lint/check must forward GITHUB_WORKFLOW_SHA to aggregate.
+        self.assertIn('--workflow-ref-sha "$GITHUB_WORKFLOW_SHA"', validate)
+        telemetry_rt = validate.split('\n  telemetry-runtime-smoke:\n', 1)[1]
+        self.assertIn('RUSTC_WRAPPER: ""', telemetry_rt)
+        self.assertIn('rustup toolchain install 1.88.0', telemetry_rt)
         # Every external action in reconcile-checks.yml must be pinned to a 40-hex commit SHA.
         actions = tc.re.findall(r'uses: ([^\s]+)', reconcile)
         self.assertTrue(actions)
         for action in actions:
             self.assertRegex(action, r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$')
+
+    def test_multi_shard_partial_rerun_artifact_dir_binding_and_base_junit_dedup(self):
+        al = self.al
+        plan = tc.resolve(['test:functional'], 'pr', self.SOURCE_SHA)
+        expected_cells = al.expected_cells_for_plan(
+            plan, ['Linux'], include_base=True, include_hosted=False,
+            shards_by_cell={('Linux', 'functional'): ('0', '1')},
+        )
+        # Attempt 1: base & shard 0 passed; shard 1 failed.
+        # Attempt 2: ONLY shard 1 reran and passed.
+        jobs_by_attempt = {
+            1: [
+                {'id': 10, 'name': 'validation / resolve', 'status': 'completed', 'conclusion': 'success'},
+                {'id': 11, 'name': 'validation / base (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                {'id': 12, 'name': 'validation / class functional (ubuntu-latest, shard 0)',
+                 'status': 'completed', 'conclusion': 'success'},
+                {'id': 13, 'name': 'validation / class functional (ubuntu-latest, shard 1)',
+                 'status': 'completed', 'conclusion': 'failure'},
+            ],
+            2: [
+                {'id': 23, 'name': 'validation / class functional (ubuntu-latest, shard 1)',
+                 'status': 'completed', 'conclusion': 'success'},
+            ],
+        }
+        specs = [
+            ('Linux', 'base', '0', 1, 11),
+            ('Linux', 'functional', '0', 1, 12),
+            ('Linux', 'functional', '1', 2, 23),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipts_dir = root / 'receipts'
+            artifacts = []
+            for idx, (platform, kind, shard, attempt, job_id) in enumerate(specs, start=1):
+                art_name = al.receipt_artifact_name(platform, kind, shard, 501, attempt)
+                artifacts.append(self._api_artifact(art_name, artifact_id=9000 + idx))
+                receipt = self._hosted_receipt(
+                    plan, platform=platform, kind=kind, shard_id=shard,
+                    run_id=501, run_attempt=attempt, job_id=job_id,
+                )
+                tc.write(receipts_dir / art_name / 'receipt.json', receipt)
+
+            verdict = al.verify_attempt_ledger(
+                run_id=501, current_attempt=2, plan=plan, expected_cells=expected_cells,
+                jobs_by_attempt=jobs_by_attempt,
+                receipt_records=al.discover_receipts(receipts_dir),
+                candidate_sha=self.CANDIDATE_SHA,
+                artifacts=artifacts,
+            )
+            self.assertEqual(verdict['cells']['Linux:functional:0']['latest_attempt'], 1)
+            self.assertEqual(verdict['cells']['Linux:functional:1']['latest_attempt'], 2)
+
+            # Spoofed receipt placed in the wrong validation-receipt-* artifact directory fails closed.
+            spoof_dir = root / 'spoof'
+            for platform, kind, shard, attempt, job_id in specs:
+                art_name = al.receipt_artifact_name(platform, kind, shard, 501, attempt)
+                wrong_dir = (
+                    al.receipt_artifact_name('Linux', 'functional', '0', 501, 1)
+                    if (kind, shard) == ('functional', '1') else art_name
+                )
+                receipt = self._hosted_receipt(
+                    plan, platform=platform, kind=kind, shard_id=shard,
+                    run_id=501, run_attempt=attempt, job_id=job_id,
+                )
+                sub = 'spoofed/receipt.json' if (kind, shard) == ('functional', '1') else 'receipt.json'
+                tc.write(spoof_dir / wrong_dir / sub, receipt)
+            with self.assertRaisesRegex(al.LedgerError, 'receipt artifact directory .* disagrees'):
+                al.verify_attempt_ledger(
+                    run_id=501, current_attempt=2, plan=plan, expected_cells=expected_cells,
+                    jobs_by_attempt=jobs_by_attempt,
+                    receipt_records=al.discover_receipts(spoof_dir),
+                    candidate_sha=self.CANDIDATE_SHA,
+                    artifacts=artifacts,
+                )
+
+            # Multi-attempt base-evidence/*.xml and base-metrics.jsonl deduplication keeps only attempt 2.
+            metrics_root = root / 'metrics'
+            xml_a1 = (
+                '<testsuites><testsuite name="test-test-classes.py">'
+                '<testcase classname="test-test-classes.py" name="a" time="0.1"/></testsuite></testsuites>'
+            )
+            xml_a2 = (
+                '<testsuites><testsuite name="test-test-classes.py">'
+                '<testcase classname="test-test-classes.py" name="a" time="0.1"/>'
+                '<testcase classname="test-test-classes.py" name="b" time="0.2"/></testsuite></testsuites>'
+            )
+            for att, xml, secs in ((1, xml_a1, 10), (2, xml_a2, 7)):
+                base_dir = metrics_root / f'validation-base-Linux-501-{att}'
+                p = base_dir / 'base-evidence/test-test-classes.py.xml'
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(xml, encoding='utf-8')
+                (base_dir / 'base-metrics.jsonl').write_text(json.dumps({
+                    'schema': 'af.ci-step/1', 'stage': 'release', 'label': 'base',
+                    'started_at': '2026-12-23T00:00:00+00:00', 'elapsed_seconds': secs, 'exit_code': 0,
+                }) + '\n')
+            deduped = tc._latest_attempt_paths(
+                list(metrics_root.glob('validation-base-Linux-*/base-evidence/*.xml')),
+                metrics_root,
+            )
+            self.assertEqual(len(deduped), 1)
+            self.assertIn('validation-base-Linux-501-2', str(deduped[0]))
+            # Exercise aggregate_metrics end-to-end with multi-attempt base metrics + JUnit.
+            single_dir = root / 'single-class'
+            art = single_dir / al.receipt_artifact_name('Linux', 'functional', '0', 501, 1)
+            tc.write(art / 'class-evidence/receipt.json', self._hosted_receipt(
+                plan, platform='Linux', kind='functional', shard_id='0', run_id=501, run_attempt=1, job_id=12,
+            ))
+            tc.write(art / 'class-evidence/report.json', {'plan': plan, 'classes': {'functional': {'passed': 1}}})
+            (art / 'class-metrics.jsonl').write_text(json.dumps({
+                'schema': 'af.ci-step/1', 'stage': 'tests', 'label': 'class-functional',
+                'started_at': '2026-12-23T00:00:00+00:00', 'elapsed_seconds': 5, 'exit_code': 0,
+            }) + '\n')
+            agg = tc.aggregate_metrics(plan, single_dir, ['Linux'], metrics_dir=metrics_root)
+            self.assertEqual(agg['platforms']['Linux']['base_command_seconds'], 7)
+            self.assertEqual(agg['platforms']['Linux']['always_on_functional_test_counts']['executed'], 2)
+
+    def test_remote_reconciliation_pr_target_nobuild_pin_and_check_run_lifecycle(self):
+        al = self.al
+        sha = self.CANDIDATE_SHA
+        base_sha = '9' * 40
+        t0 = '2026-12-23T08:00:00+00:00'
+
+        # 1. pull_request_target event extracts PR head SHA, never base branch head_sha.
+        shas, trig = al.extract_event_candidate_shas('workflow_run', {
+            'action': 'completed',
+            'workflow_run': {
+                'id': 200, 'name': 'PR report', 'event': 'pull_request_target',
+                'head_sha': base_sha, 'run_attempt': 1,
+                'pull_requests': [{'number': 7, 'head': {'sha': sha}}],
+            },
+        })
+        self.assertEqual(shas, [sha])
+        self.assertEqual(trig['workflow'], 'PR report')
+
+        # 2. publish_check_run PATCHes in_progress, skips identical completed, and POSTs fresh on invalidation.
+        calls = []
+        existing_checks = []
+
+        class StubPublishClient(al.GhApiClient):
+            def __init__(self):
+                super().__init__('o/r')
+
+            def list_check_runs(self, head_sha, check_name=None):
+                return list(existing_checks)
+
+            def _gh_json(self, endpoint, *, method='GET', payload=None):
+                calls.append((method, endpoint, payload))
+                return {'id': 900 + len(calls)}
+
+        client = StubPublishClient()
+        st_in_prog = {
+            'schema': al.CANDIDATE_GENERATION_SCHEMA, 'head_sha': sha,
+            'candidate_generation': 1, 'generation_digest': '1' * 64,
+            'workflows': {}, 'pr_state': None, 'awaiting_workflows': {},
+            'verdict_status': 'in_progress', 'verdict_conclusion': None,
+            'reason': 'generation_in_progress', 'heartbeat_at': t0,
+        }
+        st_done = {**st_in_prog, 'verdict_status': 'completed', 'verdict_conclusion': 'success', 'reason': 'verified'}
+        st_gen2 = {**st_in_prog, 'candidate_generation': 2, 'generation_digest': '2' * 64}
+
+        existing_checks.append({'id': 50, 'name': al.CANONICAL_CHECK_NAME, 'status': 'in_progress', 'output': {'summary': ''}})
+        client.publish_check_run(sha, st_done, [])
+        self.assertEqual(calls[-1][0], 'PATCH')
+        self.assertEqual(calls[-1][1], 'check-runs/50')
+
+        # Completed check with identical state -> idempotent no-op (no extra POST/PATCH).
+        existing_checks[:] = [{
+            'id': 50, 'name': al.CANONICAL_CHECK_NAME, 'status': 'completed',
+            'output': {'summary': al.encode_generation_marker(st_done)},
+        }]
+        before = len(calls)
+        client.publish_check_run(sha, st_done, [])
+        self.assertEqual(len(calls), before)
+
+        # Invalidating a completed check back to in_progress MUST POST a fresh check run (never PATCH 422).
+        client.publish_check_run(sha, st_gen2, ['rerun started'])
+        self.assertEqual(calls[-1][0], 'POST')
+        self.assertEqual(calls[-1][1], 'check-runs')
+
+        # 3. _reconcile_live_sha finds PR report via check-runs (pull_request_target) and verifies nobuild PRs.
+        nobuild_pr = {
+            'number': 77, 'state': 'open', 'body': 'pin', 'draft': False,
+            'head': {'ref': 'release/pin-v0.16.0-rc.10', 'sha': sha},
+            'base': {'sha': base_sha},
+            'labels': [{'name': 'nobuild'}],
+        }
+        published = []
+
+        class LiveStubClient:
+            def list_workflows(self):
+                return [{'id': 1, 'name': 'CI'}, {'id': 2, 'name': 'PR report'}]
+
+            def list_check_runs(self, head_sha, check_name=None):
+                return [{
+                    'id': 700, 'name': 'af task report', 'status': 'completed',
+                    'conclusion': 'success',
+                    'details_url': 'https://github.com/o/r/actions/runs/200/job/700',
+                }]
+
+            def list_workflow_runs(self, wf_id, head_sha):
+                if wf_id == 1:
+                    return [{'id': 100, 'workflow_id': 1, 'name': 'CI', 'run_attempt': 1,
+                             'head_sha': sha, 'status': 'completed', 'conclusion': 'success', 'updated_at': t0}]
+                # pull_request_target returns [] when filtered by PR head_sha!
+                return []
+
+            def get_workflow_run(self, run_id):
+                assert run_id == 200
+                return {'id': 200, 'workflow_id': 2, 'name': 'PR report', 'run_attempt': 1,
+                        'head_sha': base_sha, 'status': 'completed', 'conclusion': 'success', 'updated_at': t0}
+
+            def list_run_jobs(self, run_id):
+                return []
+
+            def list_pull_requests_for_commit(self, head_sha):
+                return [nobuild_pr]
+
+            def list_all_attempt_jobs(self, run_id, current_attempt):
+                return {1: [
+                    {'id': 1, 'name': 'validation / resolve', 'status': 'completed', 'conclusion': 'skipped'},
+                    {'id': 2, 'name': 'validation / lint', 'status': 'completed', 'conclusion': 'success'},
+                    {'id': 3, 'name': 'validation / check (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                ]}
+
+            def publish_check_run(self, head_sha, state, diagnostics):
+                published.append((head_sha, state, diagnostics))
+
+        res_nobuild = al._reconcile_live_sha(LiveStubClient(), sha)
+        self.assertEqual(res_nobuild['state']['verdict_conclusion'], 'success')
+        self.assertEqual(res_nobuild['state']['workflows']['PR report']['run_id'], 200)
+        self.assertEqual(len(published), 1)
+
+        # Without nobuild label, skipped resolve must fail closed!
+        non_nobuild_pr = {**nobuild_pr, 'labels': []}
+        with self.assertRaisesRegex(al.LedgerError, 'does not carry nobuild label'):
+            al.verify_nobuild_ledger(
+                run_id=100, current_attempt=1,
+                jobs_by_attempt=LiveStubClient().list_all_attempt_jobs(100, 1),
+                candidate_sha=sha, pr=non_nobuild_pr,
+            )
+
+        # 4. _verify_ci_run_remotely rejects tampered plan ZIP and enforces macOS on release/pin-* PRs.
+        plan = tc.resolve(['test:functional'], 'pr', self.SOURCE_SHA)
+        plan_zip = self._zip_bytes({'plan.json': json.dumps(plan)})
+        plan_digest = al.bytes_sha256(plan_zip)
+        base_r = self._hosted_receipt(plan, platform='Linux', kind='base', run_id=100, run_attempt=1, job_id=11)
+        func_r = self._hosted_receipt(plan, platform='Linux', kind='functional', run_id=100, run_attempt=1, job_id=12)
+        base_zip = self._zip_bytes({'receipt.json': json.dumps(base_r)})
+        func_zip = self._zip_bytes({'class-evidence/receipt.json': json.dumps(func_r)})
+
+        class RemoteCheckClient:
+            def __init__(self, *, tamper_plan=False, extra_receipt=False):
+                self.tamper_plan = tamper_plan
+                self.extra_receipt = extra_receipt
+                self._dup_zip_cache = None
+
+            def list_all_attempt_jobs(self, run_id, current_attempt):
+                return {1: [
+                    {'id': 10, 'name': 'validation / resolve', 'status': 'completed', 'conclusion': 'success'},
+                    {'id': 11, 'name': 'validation / base (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                    {'id': 12, 'name': 'validation / class functional (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                ]}
+
+            def list_run_artifacts(self, run_id):
+                fzip = (
+                    self._dup_zip() if self.extra_receipt else func_zip
+                )
+                return [
+                    {'id': 1, 'name': al.plan_artifact_name(100, 1), 'expired': False, 'digest': plan_digest,
+                     'workflow_run': {'id': 100, 'head_sha': sha}},
+                    {'id': 2, 'name': al.receipt_artifact_name('Linux', 'base', '0', 100, 1), 'expired': False,
+                     'digest': al.bytes_sha256(base_zip), 'workflow_run': {'id': 100, 'head_sha': sha}},
+                    {'id': 3, 'name': al.receipt_artifact_name('Linux', 'functional', '0', 100, 1), 'expired': False,
+                     'digest': al.bytes_sha256(fzip), 'workflow_run': {'id': 100, 'head_sha': sha}},
+                ]
+
+            def _dup_zip(self):
+                if self._dup_zip_cache is None:
+                    self._dup_zip_cache = self._parent._zip_bytes({
+                        'a/receipt.json': json.dumps(func_r),
+                        'b/receipt.json': json.dumps(func_r),
+                    })
+                return self._dup_zip_cache
+
+            def download_artifact_zip(self, artifact_id):
+                if artifact_id == 1:
+                    return b'tampered' if self.tamper_plan else plan_zip
+                if artifact_id == 2:
+                    return base_zip
+                return self._dup_zip() if self.extra_receipt else func_zip
+
+        # Clean Linux PR succeeds.
+        ok_client = RemoteCheckClient()
+        ok_client._parent = self
+        verdict, err = al._verify_ci_run_remotely(ok_client, sha, 100, 1, pr={'head': {'ref': 'feat/x'}, 'labels': []})
+        self.assertIsNone(err)
+        self.assertEqual(verdict['status'], 'verified')
+
+        # Tampered plan ZIP fails closed with diagnostic message.
+        bad_plan_client = RemoteCheckClient(tamper_plan=True)
+        bad_plan_client._parent = self
+        verdict, err = al._verify_ci_run_remotely(bad_plan_client, sha, 100, 1, pr={'head': {'ref': 'feat/x'}, 'labels': []})
+        self.assertIsNone(verdict)
+        self.assertIn('digest mismatch', err)
+
+        # Multiple receipt.json entries in one ZIP fails closed.
+        dup_client = RemoteCheckClient(extra_receipt=True)
+        dup_client._parent = self
+        verdict, err = al._verify_ci_run_remotely(dup_client, sha, 100, 1, pr={'head': {'ref': 'feat/x'}, 'labels': []})
+        self.assertIsNone(verdict)
+        self.assertIn('ambiguous multiple receipt.json', err)
+
+        # release/pin-* PR with only Linux receipts fails closed because ci.yml requires Linux + macOS.
+        verdict, err = al._verify_ci_run_remotely(
+            ok_client, sha, 100, 1, pr={'head': {'ref': 'release/pin-v0.16.0-rc.10'}, 'labels': []},
+        )
+        self.assertIsNone(verdict)
+        self.assertIn("missing job for required cell ('macOS'", err)
 
 
 if __name__ == '__main__':

@@ -528,6 +528,7 @@ jobs:
             --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
             --candidate-sha "$CANDIDATE_SHA" \
+            ${GITHUB_WORKFLOW_SHA:+--workflow-ref-sha "$GITHUB_WORKFLOW_SHA"} \
             --ledger-output target/test-classes/attempt-ledger-verdict.json --platforms "$@"
 
       - name: Retain aggregate metrics
@@ -610,6 +611,7 @@ jobs:
             --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
             --candidate-sha "$CANDIDATE_SHA" \
+            ${GITHUB_WORKFLOW_SHA:+--workflow-ref-sha "$GITHUB_WORKFLOW_SHA"} \
             --ledger-output target/test-classes/attempt-ledger-verdict.json --platforms "$@"
 
       - name: Retain aggregate metrics
@@ -705,6 +707,7 @@ jobs:
   telemetry-runtime-smoke:
     env:
       AF_CI_METRICS: target/telemetry-runtime-smoke-metrics.jsonl
+      RUSTC_WRAPPER: ""
     needs: resolve
     if: needs.resolve.outputs.perf == 'true'
     runs-on: ubuntu-latest
@@ -717,6 +720,8 @@ jobs:
         with:
           python-version: '3.x'
           check-latest: true
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
       - name: Pull the pinned GNU image for real AF setup coverage
         timeout-minutes: 4
         run: docker pull --quiet ghcr.io/pakhomovalexander/afactory-perf-gnu@sha256:26b0c708b9cdffdeb4731da33161f148b419af3c9e656ae9dc51d318215ae8b2

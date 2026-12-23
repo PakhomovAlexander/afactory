@@ -42,7 +42,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: reconcile-checks-${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.client_payload.head_sha || inputs.head_sha || 'sweep' }}
+  group: reconcile-checks-${{ github.event.workflow_run.pull_requests[0].head.sha || github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.client_payload.head_sha || inputs.head_sha || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
@@ -63,6 +63,8 @@ jobs:
         with:
           python-version: '3.x'
           check-latest: true
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
       - name: Reconcile candidate generation, attempt ledger and orphaned checks
         env:
           GH_TOKEN: ${{ github.token }}
