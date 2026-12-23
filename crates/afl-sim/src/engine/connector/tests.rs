@@ -669,7 +669,7 @@ workflow permissive_kv_parity {
   outputs {
     plain_matches: read_plain.value == some("x")
     nested_matches: read_nested.value == some(some("y"))
-    nested_some_none: read_nested.value == some(none())
+    nested_some_none: read_nested.value == some(none)
   }
 }
 "#;
