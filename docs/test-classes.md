@@ -409,12 +409,22 @@ workflow uses the same immutable annotation. Validation plan, archive and receip
 both `run_id` and `run_attempt` (`validation-plan-RUN_ID-ATTEMPT`,
 `validation-archive-PLATFORM-RUN_ID-ATTEMPT`, `validation-receipt-PLATFORM-KIND-SHARD-RUN_ID-ATTEMPT`).
 Partial reruns ("Re-run failed jobs") resolve first-class producer artifacts across attempts via
-`scripts/attempt-ledger.py` and verify every required cell against the authoritative attempt-scoped
-Jobs API ledger (`A_latest(C)`): an untouched attempt-1 pass is preserved when another cell reruns,
-while any failure, cancellation or missing receipt at `A_latest(C)` permanently invalidates earlier
-attempts. `.github/workflows/reconcile-checks.yml` maintains unified monotonic `candidate_generation`
-fencing across `CI` and `PR report` and closes orphaned checks. Disposable Git remotes and offline
-API fixtures exercise these paths; tests strip runner identity/credentials and always install a fake `gh`.
+`scripts/attempt-ledger.py` using each job's own `run_attempt` (deduplicating carried-over jobs by
+`job['id']`) and verify every required cell against the authoritative attempt-scoped Jobs API ledger
+(`A_latest(C)`): an untouched attempt-1 pass is preserved when another cell reruns, while any
+failure, cancellation, or missing/tampered receipt at `A_latest(C)` permanently invalidates earlier
+attempts. Every hosted `af.test-class-receipt/4` binds `job_id`, `job_name`, `workflow_ref_sha`,
+`harness_digest`, and a recomputed `artifact_digest` over sibling evidence files.
+`.github/workflows/reconcile-checks.yml` recomputes required cells independently from trusted `main`
+policy and live PR metadata, maintains unified monotonic `candidate_generation` fencing across `CI`
+and `PR report` (supporting dedicated reconciler App identity and HMAC-authenticated state markers),
+defers on transient API errors without emitting false terminal failures, enforces
+`check_merge_admission()` before publishing `success`, and closes orphaned checks after a 210-minute
+heartbeat lease (above the 180-minute class timeout). All current `validate.yml` producers (`base`,
+`classes`, `container-probes`, `telemetry-build-smoke`, `telemetry-runtime-smoke`) emit v4 receipts;
+`validation-archive-*`, `base-lint-policy`, `base-smoke`, and `afl-native-reference` receipt
+producers are wired in Phase 2 (`B2`/`B7`). Disposable Git remotes and offline API fixtures
+exercise these paths; tests strip runner identity/credentials and always install a fake `gh`.
 
 The retained `release-test-selection` plan, check summary and release notes record the selection
 and its reasons. Release notes also name the exact version/SHA and link to workflow evidence.

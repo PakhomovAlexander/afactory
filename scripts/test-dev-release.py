@@ -1554,7 +1554,8 @@ def _release_cli_template(root):
            'GIT_CONFIG_COUNT': '2',
            'GIT_CONFIG_KEY_0': 'maintenance.autoDetach', 'GIT_CONFIG_VALUE_0': 'false',
            'GIT_CONFIG_KEY_1': 'gc.autoDetach', 'GIT_CONFIG_VALUE_1': 'false'}
-    for name in ('dev', 'scripts/dev-release.py', 'scripts/release-contract.py',
+    for name in ('dev', 'scripts/dev-release.py', 'scripts/attempt-ledger.py',
+                 'scripts/release-contract.py',
                  'scripts/release-contract.json', 'scripts/release-observation.py',
                  'scripts/release_policy.py', 'scripts/devrec_records.py', 'scripts/af-pin.py',
                  '.github/workflows/release.yml', 'scripts/changelog-notes.py',

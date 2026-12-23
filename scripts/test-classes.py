@@ -1553,7 +1553,7 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         candidate_sha = (os.getenv('AF_CANDIDATE_SHA') or os.getenv('GITHUB_SHA')
                          or (plan['sha'] if isinstance(plan.get('sha'), str)
                              and re.fullmatch(r'[a-f0-9]{40,64}', plan['sha']) else None))
-        workflow_ref_sha = os.getenv('GITHUB_WORKFLOW_SHA')
+        workflow_ref_sha = os.getenv('GITHUB_WORKFLOW_SHA') or os.getenv('GITHUB_SHA')
         if workflow_ref_sha and not re.fullmatch(r'[a-f0-9]{40,64}', workflow_ref_sha):
             workflow_ref_sha = None
         harness_digest = os.getenv('AF_HARNESS_DIGEST')

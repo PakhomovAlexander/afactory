@@ -845,19 +845,49 @@ class Controller:
             raise Refusal('validation_policy: enable the declared CI workflow')
         return workflow
 
+    def _attempt_ledger(self):
+        spec = importlib.util.spec_from_file_location('release_attempt_ledger', ROOT / 'scripts/attempt-ledger.py')
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        return ledger
+
     def validation_plan_artifact(self, selected):
         artifacts = self.pages('actions/runs/%s/artifacts' % selected['id'], 'artifacts')
-        name = 'validation-plan-%s-%s' % (selected['id'], selected['run_attempt'])
-        matches = [a for a in artifacts if a.get('name') == name]
-        if not matches:
-            return None
-        if len(matches) != 1 or matches[0].get('expired'):
-            raise Refusal('checks_rejected: ambiguous or expired validation plan')
-        artifact = matches[0]
-        origin = artifact.get('workflow_run', {})
-        if origin.get('id') != selected['id'] or origin.get('head_sha') != selected['head_sha']:
-            raise Refusal('checks_rejected: foreign validation plan origin')
-        return artifact
+        attempt = selected['run_attempt']
+        if attempt == 1:
+            name = 'validation-plan-%s-%s' % (selected['id'], attempt)
+            matches = [a for a in artifacts if a.get('name') == name]
+            if not matches:
+                return None
+            if len(matches) != 1 or matches[0].get('expired'):
+                raise Refusal('checks_rejected: ambiguous or expired validation plan')
+            artifact = matches[0]
+            origin = artifact.get('workflow_run', {})
+            if origin.get('id') != selected['id'] or origin.get('head_sha') != selected['head_sha']:
+                raise Refusal('checks_rejected: foreign validation plan origin')
+            return artifact
+        ledger = self._attempt_ledger()
+        jobs_by_attempt = {
+            a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
+            for a in range(1, attempt + 1)
+        }
+        try:
+            prov = ledger.resolve_producer_attempt(
+                jobs_by_attempt,
+                artifacts,
+                run_id=selected['id'],
+                current_attempt=attempt,
+                producer_kind='plan',
+                expected_candidate_sha=selected['head_sha'],
+            )
+        except ledger.LedgerError as error:
+            if 'missing producer artifact' in str(error):
+                return None
+            raise Refusal('checks_rejected: ' + str(error)) from error
+        for artifact in artifacts:
+            if artifact.get('id') == prov['artifact_id']:
+                return artifact
+        return None
 
     def validation_plan(self, selected):
         """Read the digest-verified resolver output of this exact run attempt."""
@@ -940,23 +970,54 @@ class Controller:
             raise Refusal('checks_rejected: release CI ' + str(selected.get('conclusion')))
         if evidence is None:
             return None
-        jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
         required = {'validation / resolve', 'validation / lint'}
         for os_name in ('ubuntu-latest', 'macos-latest'):
             required.update('validation / %s (%s)' % (job, os_name)
                             for job in ('base', 'check', *('class ' + c for c in plan['selected'])))
         hosted = resolver.catalog()['hosted_checks']
         required.update('validation / ' + job for job in hosted)
-        names = [j['name'] for j in jobs]
-        if len(names) != len(set(names)) or required != set(names):
-            raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+        if attempt == 1:
+            jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
+            names = [j['name'] for j in jobs]
+            if len(names) != len(set(names)) or required != set(names):
+                raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+            latest_jobs = [(attempt, job) for job in jobs]
+        else:
+            ledger = self._attempt_ledger()
+            jobs_by_attempt = {
+                a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
+                for a in range(1, attempt + 1)
+            }
+            for listing_attempt, raw_jobs in jobs_by_attempt.items():
+                for job in raw_jobs:
+                    raw_att = job.get('run_attempt', listing_attempt)
+                    if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                            or type(raw_att) is not int or raw_att < 1 or raw_att > listing_attempt):
+                        raise Refusal('checks_rejected: foreign CI job identity/attempt')
+            try:
+                normalized = ledger._collect_normalized_jobs(jobs_by_attempt, attempt)
+            except ledger.LedgerError as error:
+                raise Refusal('checks_rejected: ' + str(error)) from error
+            by_name = {}
+            for job_att, job in normalized:
+                prev = by_name.get(job['name'])
+                if prev is None or job_att > prev[0]:
+                    by_name[job['name']] = (job_att, [job])
+                elif job_att == prev[0]:
+                    prev[1].append(job)
+            if set(by_name) != required or any(len(items) != 1 for _, items in by_name.values()):
+                raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+            latest_jobs = [(job_att, items[0]) for _, (job_att, items) in sorted(by_name.items())]
+            jobs = [job for _, job in latest_jobs]
         needs = {job: {'result': 'success'} for job in ('resolve', 'base', 'classes')}
         needs['resolve']['outputs'] = {'plan': json.dumps(plan)}
-        for job in jobs:
+        for job_att, job in latest_jobs:
             # The attempt-specific endpoint is authoritative. GitHub's documented
             # job shape omits run_attempt; check it as well when supplied.
             if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
-                    or job.get('run_attempt', attempt) != attempt):
+                    or (attempt == 1 and job.get('run_attempt', attempt) != attempt)
+                    or (attempt > 1 and (type(job.get('run_attempt', job_att)) is not int
+                                         or not (1 <= job.get('run_attempt', job_att) <= attempt)))):
                 raise Refusal('checks_rejected: foreign CI job identity/attempt')
             local_name = job['name'].removeprefix('validation / ')
             expected = ('skipped' if local_name in hosted and hosted[local_name] not in plan['selected']
