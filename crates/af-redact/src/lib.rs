@@ -928,9 +928,7 @@ mod embedded_credential_tests {
         assert!(carries_auth_material(b"if token == 'secret_value' {}"));
         assert!(carries_auth_material(b"if token == `secret_value` {}"));
         assert!(carries_auth_material(b"if token == b\"secret_value\" {}"));
-        assert!(carries_auth_material(
-            b"if token == c2VjcmV0MTIzNDU2 {}"
-        ));
+        assert!(carries_auth_material(b"if token == c2VjcmV0MTIzNDU2 {}"));
         assert!(carries_auth_material(
             b"if token == Some(\"c2VjcmV0MTIzNDU2\") {}"
         ));
