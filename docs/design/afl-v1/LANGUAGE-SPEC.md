@@ -518,7 +518,7 @@ If the source lacks that execution binding, cutover refuses the completed
 call. Its prefix checkpoint must match the typed transition derived from the
 durable result before the target run is published. When recovery has written a
 missing checkpoint, cutover applies the same check to that record. Every
-copied structural checkpoint must decode as `afl/structural-checkpoint@5`.
+copied structural checkpoint must decode as `afl/structural-checkpoint@6`.
 
 For a completed decision hook, restart verifies the registered body and its
 triggering decision in the committed prefix. It checks the original execution

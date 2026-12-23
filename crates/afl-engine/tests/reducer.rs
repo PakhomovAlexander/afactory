@@ -64,7 +64,7 @@ fn checkpoints_each_iteration_and_resumes_exact_bindings_in_another_process() {
             .unwrap()
             .unwrap_or_else(|| panic!("missing frame {path}"));
         validate(
-            include_str!("../../../schemas/afl-structural-checkpoint-v5.json"),
+            include_str!("../../../schemas/afl-structural-checkpoint-v6.json"),
             &checkpoint,
         );
     }
@@ -229,11 +229,11 @@ workflow parallel_mem {
         .unwrap()
         .expect("arm a checkpoint");
     validate(
-        include_str!("../../../schemas/afl-structural-checkpoint-v5.json"),
+        include_str!("../../../schemas/afl-structural-checkpoint-v6.json"),
         &arm_a,
     );
     let arm_a_json: serde_json::Value = serde_json::from_slice(&arm_a).unwrap();
-    assert_eq!(arm_a_json["schema"], "afl/structural-checkpoint@5");
+    assert_eq!(arm_a_json["schema"], "afl/structural-checkpoint@6");
     assert_eq!(
         arm_a_json["deferred_writes"]["kv_puts"]
             .as_array()
@@ -247,11 +247,11 @@ workflow parallel_mem {
         .unwrap()
         .expect("arm b checkpoint");
     validate(
-        include_str!("../../../schemas/afl-structural-checkpoint-v5.json"),
+        include_str!("../../../schemas/afl-structural-checkpoint-v6.json"),
         &arm_b,
     );
     let arm_b_json: serde_json::Value = serde_json::from_slice(&arm_b).unwrap();
-    assert_eq!(arm_b_json["schema"], "afl/structural-checkpoint@5");
+    assert_eq!(arm_b_json["schema"], "afl/structural-checkpoint@6");
     assert_eq!(
         arm_b_json["deferred_writes"]["event_appends"]
             .as_array()
@@ -271,11 +271,11 @@ workflow parallel_mem {
     let frame = FrameKey::new("fk1:kv").unwrap();
     let current = store.checkpoint("run-v2", &frame).unwrap().unwrap();
     let schema = serde_json::from_str(include_str!(
-        "../../../schemas/afl-structural-checkpoint-v5.json"
+        "../../../schemas/afl-structural-checkpoint-v6.json"
     ))
     .unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
-    for version in [2, 3, 4] {
+    for version in [2, 3, 4, 5] {
         let run_id = format!("old-checkpoint-{version}");
         store.record_run(&run_id, &header).unwrap();
         let mut legacy: serde_json::Value = serde_json::from_slice(&current).unwrap();
@@ -315,12 +315,12 @@ workflow checkpoint_shape {
             br#" { "control": {"value":["replayed"],"transition":"bind"},
                    "deferred_writes":{"event_appends":[],"kv_puts":[]},
                    "obligations":[],"drain_hooks":[],
-                   "schema":"afl/structural-checkpoint@5" } "#
+                   "schema":"afl/structural-checkpoint@6" } "#
                 .as_slice(),
         ),
         (
             "positional",
-            br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#,
+            br#"["afl/structural-checkpoint@6",{"transition":"bind","value":"replayed"}]"#,
         ),
     ] {
         store.record_run(run, &header).unwrap();

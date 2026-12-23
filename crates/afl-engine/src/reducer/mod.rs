@@ -743,7 +743,7 @@ struct Checkpoint {
     exit_bench_roots: BTreeMap<String, String>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@5";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
 
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -1839,19 +1839,19 @@ mod checkpoint_tests {
         for (case, bytes) in [
             (
                 "positional",
-                br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#.as_slice(),
+                br#"["afl/structural-checkpoint@6",{"transition":"bind","value":"replayed"}]"#.as_slice(),
             ),
             (
                 "positional-control",
-                br#"{"schema":"afl/structural-checkpoint@5","control":["bind",["replayed"]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","control":["bind",["replayed"]]}"#,
             ),
             (
                 "positional-outbox",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
             ),
             (
                 "positional-write",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
                      "deferred_writes":{"event_appends":[],"kv_puts":[
                        ["run","idem","sha256:0000000000000000000000000000000000000000000000000000000000000000",
                         "kv","fk1:result",0,[1],[2]]
@@ -1859,16 +1859,16 @@ mod checkpoint_tests {
             ),
             (
                 "positional-hook-state",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
                      "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{}]}]}"#,
             ),
             (
                 "duplicate-field",
-                br#"{"schema":"afl/structural-checkpoint@5","schema":"afl/structural-checkpoint@5","control":{"transition":"next"}}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","schema":"afl/structural-checkpoint@6","control":{"transition":"next"}}"#,
             ),
             (
                 "unknown-field",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"other":true}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"other":true}"#,
             ),
         ] {
             let result = Checkpoint::decode(bytes);
@@ -1889,11 +1889,25 @@ mod checkpoint_tests {
                                 "path":"hook","epochs":[["loop",0]],"hook_trigger":null,
                                 "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{}
                               }}],
-                              "schema":"afl/structural-checkpoint@5"} "#;
+                              "exit_bench_roots":{"":"fk1:suite"},
+                              "schema":"afl/structural-checkpoint@6"} "#;
         let checkpoint = Checkpoint::decode(canonical).unwrap();
         assert!(matches!(checkpoint.control, Control::Bind(value) if value == json!(["replayed"])));
         assert!(checkpoint.deferred_writes.is_some());
         assert_eq!(checkpoint.drain_hooks.len(), 1);
+        assert_eq!(
+            checkpoint.exit_bench_roots.get("").map(String::as_str),
+            Some("fk1:suite")
+        );
+
+        let obsolete_v5 =
+            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#;
+        assert!(matches!(
+            Checkpoint::decode(obsolete_v5),
+            Err(Error::Invalid("checkpoint schema"))
+        ));
+        let bad_roots = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"exit_bench_roots":[]}"#;
+        assert!(Checkpoint::decode(bad_roots).is_err());
     }
 }
 
@@ -2104,5 +2118,147 @@ workflow fold_demo {
             .expect("over bindings valid");
         let over = Reducer::default().block(&ops, "", &mut over_state, &mut None);
         assert!(over.is_err(), "exceeding max_items must fail");
+    }
+
+    #[test]
+    fn binding_replay_restores_checkpointed_exit_bench_roots() {
+        use super::execution::{AdmittedExecution, ExecutionPolicy};
+        use super::replay::{BindingReplay, SourceExecution};
+        use crate::approval::RunContext;
+        use crate::storage::{
+            Allowance, ClockEvidence, ConsumerBinding, EffectKey, EffectRequest, FrameKey,
+            RunHeader, Store,
+        };
+        use std::cell::RefCell;
+
+        let source = r#"afl 1
+workflow for_bench {
+  inputs {
+    items: List<Text>
+  }
+  limits { max_active_wall: 10m, max_wall: 10m }
+  step picked = for item in in.items acc selected: Text = "" with (max_items: 4) {
+    emit selected + item
+  }
+  outputs {
+    picked: picked
+  }
+}
+"#;
+        let compiled = afl_ir::compile("for_bench.afl", source).expect("workflow compiles");
+        let program = Program {
+            ir: compiled.ir,
+            closure_digest: String::new(),
+        };
+        let ops: Vec<_> = program.ir.opcodes.iter().map(Step::from).collect();
+        let branch_step = ops
+            .iter()
+            .copied()
+            .find(|s| s.opcode == "for")
+            .expect("for opcode");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::create(dir.path().join("store")).expect("temp store");
+        let pin_digest =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        let header = RunHeader {
+            pin_digest: pin_digest.clone(),
+            bytes: br#"{"schema":"afl/run-header@1"}"#.to_vec(),
+        };
+        store.record_run("run-replay-bench", &header).unwrap();
+
+        let frame = FrameKey::new("fk1:picked").unwrap();
+        let checkpoint = Checkpoint {
+            schema: CHECKPOINT_SCHEMA.into(),
+            control: Control::Bind(json!("suite-val")),
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+            exit_bench_roots: BTreeMap::from([(String::new(), "fk1:suite".into())]),
+        };
+        store
+            .record_checkpoint(
+                "run-replay-bench",
+                &frame,
+                &serde_json::to_vec(&checkpoint).unwrap(),
+            )
+            .unwrap();
+
+        let run_ctx = RunContext {
+            pin_digest,
+            trust_digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+                .into(),
+            trust_serial: 1,
+            workflow: "for_bench".into(),
+            run_id: "run-replay-bench".into(),
+            repository: "PakhomovAlexander/afactory".into(),
+            inputs_digest:
+                "sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
+            on_behalf_of: "principal:test@afactory.example".into(),
+            started_by: "principal:test@afactory.example".into(),
+        };
+        let execution_policy = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "boot-1".into(),
+                boot_ms: 0,
+                utc_upper_ms: 1_700_000_000_000,
+                utc_lower_ms: 1_700_000_000_000,
+            },
+            max_slew_ppm: 100,
+            run_ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+            operations: BTreeMap::new(),
+            providers: BTreeMap::new(),
+        };
+        let inputs = json!({"items": ["a"]});
+        let policy = json!({});
+        let env = json!({});
+        let owners = afl_ir::OwnerGroups::default();
+        let source_exec = SourceExecution {
+            binding: AdmittedExecution {
+                run: &run_ctx,
+                inputs: &inputs,
+                policy: &policy,
+                env: &env,
+                execution: &execution_policy,
+            },
+            owners: &owners,
+            inputs_bytes: None,
+        };
+        let target = EffectRequest {
+            run_id: "run-replay-bench".into(),
+            frame: FrameKey::new("fk1:later_patch").unwrap(),
+            key: EffectKey {
+                authority_instance_id: "bench".into(),
+                effect_id: "eff-1".into(),
+            },
+            idempotency_key: "k1".into(),
+            consumer: ConsumerBinding {
+                op_id: "@af/bench@1.run_patch@1".into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let replay = BindingReplay {
+            source: &source_exec,
+            store: &store,
+            effects: &[],
+            target: &target,
+            cleanups: RefCell::new(Vec::new()),
+            hooks: RefCell::new(Vec::new()),
+        };
+
+        let mut state = program
+            .bind_with_env(&inputs, &policy, &env)
+            .expect("bindings valid");
+        let control = Reducer::default()
+            .replay_frame(&replay, &ops, branch_step, &mut state, &frame)
+            .expect("replay_frame succeeds");
+        assert!(matches!(control, Some(Control::Bind(v)) if v == json!("suite-val")));
+        assert_eq!(
+            state.exit_bench_roots.get("").map(String::as_str),
+            Some("fk1:suite")
+        );
     }
 }

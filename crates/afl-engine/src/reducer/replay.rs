@@ -27,10 +27,10 @@ pub struct SourceExecution<'a> {
 }
 
 pub(super) struct BindingReplay<'a> {
-    source: &'a SourceExecution<'a>,
-    store: &'a Store,
-    effects: &'a [RunEffectRecord],
-    target: &'a EffectRequest,
+    pub(super) source: &'a SourceExecution<'a>,
+    pub(super) store: &'a Store,
+    pub(super) effects: &'a [RunEffectRecord],
+    pub(super) target: &'a EffectRequest,
     pub(super) cleanups: RefCell<Vec<(String, State)>>,
     pub(super) hooks: RefCell<Vec<(String, State)>>,
 }
@@ -108,7 +108,7 @@ impl Reducer<'_> {
         replay: &BindingReplay<'_>,
         ops: &[Step<'_>],
         step: Step<'_>,
-        state: &State,
+        state: &mut State,
         frame: &FrameKey,
     ) -> Result<Option<Control>> {
         let target = replay.target.frame.as_str();
@@ -162,6 +162,7 @@ impl Reducer<'_> {
             .checkpoint(&replay.source.binding.run.run_id, frame)?
         {
             let checkpoint = Checkpoint::decode(&bytes)?;
+            state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(Some(checkpoint.control));
         }
 

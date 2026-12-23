@@ -6033,7 +6033,7 @@ workflow unavailable {
                 .unwrap();
             (
                 run,
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"blockers":7,"summary":"Codex fixture"}}}"#.to_vec(),
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":{"blockers":7,"summary":"Codex fixture"}}}"#.to_vec(),
             )
         };
         let store = state.store(false).ok().unwrap();
