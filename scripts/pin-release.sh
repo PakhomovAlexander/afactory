@@ -126,10 +126,22 @@ fi
 
 # Require a credential whose pushes and PR events start CI. Never fall back to GITHUB_TOKEN,
 # checkout's persisted credentials, an SSH bypass key, or the operator's credential helper.
-[[ "${RELEASE_PIN_TOKEN:-}" == github_pat_* ]] || {
-  echo "pin-release: --pr requires RELEASE_PIN_TOKEN, a fine-grained PAT with Contents and Pull requests write on this repository; GITHUB_TOKEN cannot trigger PR CI" >&2
-  exit 1
-}
+if [[ "${RELEASE_PIN_AUTH:-pat}" == "github-app" ]]; then
+  [[ "${AF_RELEASE_APP_TOKEN:-}" == ghs_* ]] || {
+    echo "pin-release: --pr with RELEASE_PIN_AUTH=github-app requires AF_RELEASE_APP_TOKEN minted by the least-privilege release GitHub App; GITHUB_TOKEN cannot trigger PR CI" >&2
+    exit 1
+  }
+  if [[ -n "${GITHUB_TOKEN:-}" && "$AF_RELEASE_APP_TOKEN" == "$GITHUB_TOKEN" ]]; then
+    echo "pin-release: AF_RELEASE_APP_TOKEN must not be GITHUB_TOKEN" >&2
+    exit 1
+  fi
+  export RELEASE_PIN_TOKEN="$AF_RELEASE_APP_TOKEN"
+else
+  [[ "${RELEASE_PIN_TOKEN:-}" == github_pat_* ]] || {
+    echo "pin-release: --pr requires RELEASE_PIN_TOKEN, a fine-grained PAT with Contents and Pull requests write on this repository; GITHUB_TOKEN cannot trigger PR CI" >&2
+    exit 1
+  }
+fi
 export GH_TOKEN="$RELEASE_PIN_TOKEN"
 export GH_HOST=github.com
 repo="${GH_REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}"

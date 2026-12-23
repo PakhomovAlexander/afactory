@@ -35,8 +35,18 @@ QUARANTINE_DAYS = 14
 SCHEMA = 'af.test-plan/3'
 BINDING = 'af.release-tests/3'
 RECEIPT = 'af.test-class-receipt/3'
+QUALIFICATION_IDENTITY_SCHEMA = 'af.release-qualification-identity/1'
+COMMIT_IDENTITY_FIELDS = (
+    'pr_head_sha',
+    'synthetic_merge_sha',
+    'merge_group_sha',
+    'landed_sha',
+    'peeled_tag_sha',
+)
+CANDIDATE_QUALIFICATION_CONTEXTS = ('release_pr', 'merge_group')
+REQUIRED_RELEASE_PLATFORMS = ('Linux', 'macOS')
 TAGGED_CONTEXT = {'release': 'tagged_release', 'release_pr': 'tagged_release_pr'}
-CONTEXTS = ('pr', 'gate', 'release_pr', 'local', 'release', *TAGGED_CONTEXT.values())
+CONTEXTS = ('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release', *TAGGED_CONTEXT.values())
 PERF_VARIANTS = (
     ('trace', 'af-contracts/perf-trace,af-contracts/perf-calibration',
      'binary_id(=af-contracts) & test(perf_)'),
@@ -303,7 +313,7 @@ def resolve(labels=(), context='local', sha=None, version=None):
         raise ValueError('contradictory release profiles')
     if full and (negative or (positive and positive != set(CLASSES))):
         raise ValueError('release:full refuses exclusions or a partial allowlist')
-    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'tagged_release_pr') else list(CLASSES)
+    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'merge_group', 'tagged_release_pr') else list(CLASSES)
     if fast:
         defaults = FAST
     selection = set(CLASSES) if full else (positive or set(defaults)) - negative
@@ -345,10 +355,16 @@ def validate_plan(plan):
 
 
 def event_labels(event):
-    return [item['name'] for item in event['pull_request']['labels']]
+    if 'pull_request' in event:
+        return [item['name'] for item in event['pull_request']['labels']]
+    if 'merge_group' in event:
+        return []
+    raise KeyError('pull_request')
 
 
 def event_context(event):
+    if 'pull_request' not in event and 'merge_group' in event:
+        return 'merge_group'
     pr = event['pull_request']
     if pr.get('base', {}).get('ref', '').startswith('af-gate/'):
         return 'gate'
@@ -356,6 +372,8 @@ def event_context(event):
 
 
 def check_release_pr(event):
+    if 'pull_request' not in event:
+        return
     branch = event['pull_request'].get('head', {}).get('ref', '')
     if not branch.startswith('release/v'):
         return
@@ -400,6 +418,362 @@ def validate_source_pr(source, sha, version):
             or source['head'] != 'release/v' + version
             or not isinstance(source['merged_at'], str) or not source['merged_at']):
         raise ValueError('release PR provenance does not match SHA/version/main')
+
+
+def _is_git_sha(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'[0-9a-f]{40}', value))
+
+
+def _is_digest(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}', value))
+
+
+def _selection_labels(labels):
+    return sorted({label for label in labels if label.startswith(('release:', 'test:', 'no-'))})
+
+
+def release_channel(version):
+    match = re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?', version or '')
+    if not match:
+        raise ValueError(f'invalid release version: {version!r}')
+    return 'rc' if match[1] else 'stable'
+
+
+def build_qualification_identity(*, repository, version, commit_sha, tree_sha,
+                                 commit_identities, candidate_context, labels,
+                                 pr_numbers, merge_group_members=(),
+                                 harness_digest, devrec_digest, verified_matrix,
+                                 required_targets, catalog_sha256=None):
+    """Build a canonical af.release-qualification-identity/1 object."""
+    channel = release_channel(version)
+    normalized_labels = sorted(set(labels))
+    candidate_plan = resolve(normalized_labels, candidate_context, commit_sha, version)
+    identities = {field: commit_identities.get(field) for field in COMMIT_IDENTITY_FIELDS}
+    normalized_matrix = {
+        platform: sorted(set(classes))
+        for platform, classes in sorted(verified_matrix.items())
+    }
+    normalized_members = []
+    for member in merge_group_members:
+        normalized_members.append({
+            'number': member['number'],
+            'head_sha': member['head_sha'],
+            'head_ref': member['head_ref'],
+            'base_ref': member['base_ref'],
+            'labels': sorted(set(member.get('labels', ()))),
+        })
+    normalized_members.sort(key=lambda item: item['number'])
+    identity = {
+        'schema': QUALIFICATION_IDENTITY_SCHEMA,
+        'repository': repository,
+        'version': version,
+        'channel': channel,
+        'commit_sha': commit_sha,
+        'tree_sha': tree_sha,
+        'commit_identities': identities,
+        'candidate_context': candidate_context,
+        'release_profile': candidate_plan['profile'],
+        'labels': normalized_labels,
+        'pr_numbers': sorted(set(pr_numbers)),
+        'merge_group_members': normalized_members,
+        'catalog_sha256': catalog_sha256 or candidate_plan['catalog_sha256'],
+        'harness_digest': harness_digest,
+        'devrec_digest': devrec_digest,
+        'verified_matrix': normalized_matrix,
+        'required_targets': sorted(set(required_targets)),
+    }
+    return validate_qualification_identity(identity)
+
+
+def validate_qualification_identity(identity):
+    """Validate an af.release-qualification-identity/1 document; fail closed on drift."""
+    required = {
+        'schema', 'repository', 'version', 'channel', 'commit_sha', 'tree_sha',
+        'commit_identities', 'candidate_context', 'release_profile', 'labels',
+        'pr_numbers', 'merge_group_members', 'catalog_sha256', 'harness_digest',
+        'devrec_digest', 'verified_matrix', 'required_targets',
+    }
+    if not isinstance(identity, dict) or set(identity) != required:
+        raise ValueError('invalid af.release-qualification-identity/1 shape')
+    if identity['schema'] != QUALIFICATION_IDENTITY_SCHEMA:
+        raise ValueError('unsupported qualification identity schema')
+    if (not isinstance(identity['repository'], str)
+            or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', identity['repository'])):
+        raise ValueError('invalid qualification repository')
+    expected_channel = release_channel(identity['version'])
+    if identity['channel'] != expected_channel:
+        raise ValueError('qualification channel disagrees with version')
+    if not _is_git_sha(identity['commit_sha']) or not _is_git_sha(identity['tree_sha']):
+        raise ValueError('qualification commit_sha and tree_sha must be 40-hex SHAs')
+    identities = identity['commit_identities']
+    if not isinstance(identities, dict) or set(identities) != set(COMMIT_IDENTITY_FIELDS):
+        raise ValueError('invalid qualification commit_identities')
+    for field, value in identities.items():
+        if value is not None and not _is_git_sha(value):
+            raise ValueError(f'invalid commit identity {field}')
+    if (identities['synthetic_merge_sha'] is not None
+            and identities['synthetic_merge_sha'] == identity['commit_sha']):
+        raise ValueError('synthetic_merge_sha can never be promoted as candidate commit_sha')
+    if identity['candidate_context'] not in CANDIDATE_QUALIFICATION_CONTEXTS:
+        raise ValueError('qualification candidate_context must be release_pr or merge_group')
+    if identity['release_profile'] not in ('fast', 'full', 'custom'):
+        raise ValueError('invalid qualification release_profile')
+    labels = identity['labels']
+    if (not isinstance(labels, list) or not all(isinstance(x, str) for x in labels)
+            or labels != sorted(set(labels))):
+        raise ValueError('qualification labels must be a sorted unique string list')
+    pr_numbers = identity['pr_numbers']
+    if (not isinstance(pr_numbers, list) or not pr_numbers
+            or not all(type(n) is int and n >= 1 for n in pr_numbers)
+            or pr_numbers != sorted(set(pr_numbers))):
+        raise ValueError('qualification pr_numbers must be a non-empty sorted unique positive integer list')
+    members = identity['merge_group_members']
+    if not isinstance(members, list):
+        raise ValueError('qualification merge_group_members must be a list')
+    member_fields = {'number', 'head_sha', 'head_ref', 'base_ref', 'labels'}
+    seen_members = []
+    for member in members:
+        if not isinstance(member, dict) or set(member) != member_fields:
+            raise ValueError('invalid merge_group_members entry')
+        if (type(member['number']) is not int or member['number'] < 1
+                or not _is_git_sha(member['head_sha'])
+                or not isinstance(member['head_ref'], str) or not member['head_ref']
+                or not isinstance(member['base_ref'], str) or not member['base_ref']
+                or not isinstance(member['labels'], list)
+                or not all(isinstance(x, str) for x in member['labels'])
+                or member['labels'] != sorted(set(member['labels']))):
+            raise ValueError('invalid merge_group_members field values')
+        seen_members.append(member['number'])
+    if seen_members != sorted(set(seen_members)):
+        raise ValueError('merge_group_members must be sorted and unique by PR number')
+    if not isinstance(identity['catalog_sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', identity['catalog_sha256']):
+        raise ValueError('invalid qualification catalog_sha256')
+    if not _is_digest(identity['harness_digest']) or not _is_digest(identity['devrec_digest']):
+        raise ValueError('invalid qualification harness_digest or devrec_digest')
+    matrix = identity['verified_matrix']
+    if not isinstance(matrix, dict) or not matrix:
+        raise ValueError('qualification verified_matrix must be a non-empty mapping')
+    for platform, classes in matrix.items():
+        if (not isinstance(platform, str) or not platform
+                or not isinstance(classes, list) or not classes
+                or classes != sorted(set(classes))
+                or any(c not in CLASSES for c in classes)):
+            raise ValueError(f'invalid verified_matrix entry for platform {platform!r}')
+    targets = identity['required_targets']
+    if (not isinstance(targets, list) or not targets
+            or not all(isinstance(t, str) and t for t in targets)
+            or targets != sorted(set(targets))):
+        raise ValueError('qualification required_targets must be a non-empty sorted unique list')
+    return identity
+
+
+def qualification_identity_digest(identity):
+    validated = validate_qualification_identity(identity)
+    canonical = json.dumps(validated, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return 'sha256:' + hashlib.sha256(canonical).hexdigest()
+
+
+def verify_candidate_to_tag_transition(candidate_attestation, remote_tag_binding,
+                                       final_tagged_plan, *,
+                                       expected_tree_sha=None,
+                                       expected_harness_digest=None,
+                                       expected_devrec_digest=None,
+                                       expected_targets=None,
+                                       required_platforms=REQUIRED_RELEASE_PLATFORMS):
+    """Verify that pre-merge candidate qualification evidence safely covers an exact remote tag.
+
+    Returns a structured verdict dict with `reuse_attested` (bool), `reasons` (list[str]),
+    and `checks` (dict). Never silently equates differing contexts; fails closed on any gap.
+    """
+    reasons = []
+    checks = {}
+
+    def fail(code, detail):
+        reasons.append(f'{code}: {detail}')
+        return {
+            'schema': 'af.release-transition-verdict/1',
+            'reuse_attested': False,
+            'reasons': reasons,
+            'checks': checks,
+            'qualification_digest': None,
+        }
+
+    # 1. Validate authoritative final_tagged_plan
+    try:
+        validate_plan(final_tagged_plan)
+    except (ValueError, KeyError, TypeError) as error:
+        return fail('invalid_final_tagged_plan', str(error))
+    if final_tagged_plan['context'] not in TAGGED_CONTEXT.values():
+        return fail('non_tagged_final_plan', f"expected tagged context, got {final_tagged_plan['context']!r}")
+    checks['final_tagged_plan_valid'] = True
+
+    # 2. Extract and validate candidate qualification identity
+    if not isinstance(candidate_attestation, dict):
+        return fail('invalid_candidate_attestation', 'candidate attestation must be a JSON object')
+    if candidate_attestation.get('schema') == QUALIFICATION_IDENTITY_SCHEMA:
+        qid = candidate_attestation
+    else:
+        qid = candidate_attestation.get('qualification_identity')
+    try:
+        qid = validate_qualification_identity(qid)
+    except (ValueError, KeyError, TypeError) as error:
+        return fail('invalid_qualification_identity', str(error))
+    # Cross-check top-level attestation envelope fields if present
+    if candidate_attestation is not qid:
+        for field in ('repository', 'commit_sha', 'tree_sha', 'harness_digest', 'devrec_digest'):
+            if field in candidate_attestation and candidate_attestation[field] != qid[field]:
+                return fail('attestation_envelope_mismatch', f'envelope {field} differs from qualification_identity')
+        if ('qualification_digest' in candidate_attestation
+                and candidate_attestation['qualification_digest'] != qualification_identity_digest(qid)):
+            return fail('qualification_digest_mismatch', 'envelope qualification_digest does not match canonical identity')
+    checks['qualification_identity_valid'] = True
+
+    # 3. Validate remote_tag_binding structure and 5 commit identities
+    if not isinstance(remote_tag_binding, dict):
+        return fail('invalid_remote_tag_binding', 'remote_tag_binding must be an object')
+    tag = remote_tag_binding.get('tag')
+    version = remote_tag_binding.get('version')
+    peeled_tag_sha = remote_tag_binding.get('peeled_tag_sha')
+    landed_sha = remote_tag_binding.get('landed_sha')
+    binding_tree_sha = remote_tag_binding.get('tree_sha')
+    binding_harness = remote_tag_binding.get('harness_digest')
+    binding_devrec = remote_tag_binding.get('devrec_digest')
+    binding_targets = remote_tag_binding.get('required_targets')
+    source_pr = remote_tag_binding.get('source_pr')
+    binding_labels = remote_tag_binding.get('labels')
+
+    if not version or tag != 'v' + version:
+        return fail('tag_version_mismatch', f'tag {tag!r} does not match version {version!r}')
+    if not (_is_git_sha(peeled_tag_sha) and _is_git_sha(landed_sha) and _is_git_sha(binding_tree_sha)):
+        return fail('invalid_tag_commit_identities', 'peeled_tag_sha, landed_sha, and tree_sha must be 40-hex SHAs')
+
+    # Never promote a synthetic PR merge commit
+    if (qid['commit_identities']['synthetic_merge_sha'] is not None
+            and qid['commit_identities']['synthetic_merge_sha'] in (peeled_tag_sha, landed_sha, qid['commit_sha'])):
+        return fail('synthetic_merge_forbidden', 'synthetic PR merge SHA cannot be promoted')
+
+    # Exact SHA preservation: peeled_tag_sha == landed_sha == candidate commit_sha == final plan sha
+    if not (peeled_tag_sha == landed_sha == qid['commit_sha'] == final_tagged_plan['sha']):
+        return fail(
+            'commit_sha_mismatch',
+            f"exact SHA mismatch: peeled={peeled_tag_sha}, landed={landed_sha}, "
+            f"attested={qid['commit_sha']}, plan={final_tagged_plan['sha']}",
+        )
+    checks['exact_sha_match'] = True
+
+    # Exact tree, version, channel, catalog, harness, devrec, and target policy
+    if binding_tree_sha != qid['tree_sha'] or (expected_tree_sha is not None and binding_tree_sha != expected_tree_sha):
+        return fail('tree_sha_mismatch', 'tree_sha differs between candidate attestation and remote tag')
+    if version != qid['version'] or version != final_tagged_plan['version']:
+        return fail('version_mismatch', 'version differs across attestation, tag binding, and plan')
+    if release_channel(version) != qid['channel']:
+        return fail('channel_mismatch', 'channel differs between tag version and candidate attestation')
+    if qid['catalog_sha256'] != final_tagged_plan['catalog_sha256']:
+        return fail('catalog_digest_mismatch', 'test catalog digest changed since candidate validation')
+    if not _is_digest(binding_harness) or binding_harness != qid['harness_digest']:
+        return fail('harness_digest_mismatch', 'harness_digest differs between candidate and tag')
+    if expected_harness_digest is not None and binding_harness != expected_harness_digest:
+        return fail('harness_digest_mismatch', 'harness_digest differs from expected trusted harness')
+    if not _is_digest(binding_devrec) or binding_devrec != qid['devrec_digest']:
+        return fail('devrec_digest_mismatch', 'devrec_digest differs between candidate and tag')
+    if expected_devrec_digest is not None and binding_devrec != expected_devrec_digest:
+        return fail('devrec_digest_mismatch', 'devrec_digest differs from expected trusted DevRec policy')
+    if (not isinstance(binding_targets, list)
+            or sorted(set(binding_targets)) != qid['required_targets']
+            or (expected_targets is not None and sorted(set(expected_targets)) != qid['required_targets'])):
+        return fail('required_targets_mismatch', 'required release targets differ between candidate and tag')
+    checks['policy_and_digests_match'] = True
+
+    # 4. Unambiguous PR / merge-group provenance and unchanged labels
+    if source_pr is None:
+        return fail('missing_source_pr_provenance', 'manual/unbound tag without merged release PR cannot reuse candidate attestation')
+    try:
+        validate_source_pr(source_pr, landed_sha, version)
+    except ValueError as error:
+        return fail('invalid_source_pr', str(error))
+    if source_pr['repository'] != qid['repository']:
+        return fail('repository_mismatch', 'source_pr repository differs from candidate attestation')
+
+    if qid['candidate_context'] == 'release_pr':
+        if qid['commit_identities']['pr_head_sha'] != landed_sha:
+            return fail('pr_head_sha_mismatch', 'release_pr promotion requires landed_sha == pr_head_sha')
+        if qid['pr_numbers'] != [source_pr['number']]:
+            return fail('ambiguous_pr_membership', 'release_pr attestation must match exactly the merged release PR')
+    elif qid['candidate_context'] == 'merge_group':
+        if qid['commit_identities']['merge_group_sha'] != landed_sha:
+            return fail('merge_group_sha_mismatch', 'merge_group promotion requires landed_sha == merge_group_sha')
+        members = qid['merge_group_members']
+        if len(members) != 1:
+            return fail('ambiguous_merge_group_membership', 'merge_group release promotion requires exactly one unambiguous release PR')
+        member = members[0]
+        if (member['number'] != source_pr['number']
+                or member['base_ref'] != 'main'
+                or member['head_ref'] != 'release/v' + version
+                or qid['pr_numbers'] != [source_pr['number']]):
+            return fail('ambiguous_merge_group_membership', 'merge_group member does not unambiguously match merged release PR')
+        if member['labels'] != qid['labels']:
+            return fail('release_labels_changed', 'merge_group member labels differ from candidate qualification labels')
+    else:
+        return fail('unsupported_candidate_context', f"unsupported candidate context {qid['candidate_context']!r}")
+    checks['unambiguous_pr_provenance'] = True
+
+    if not isinstance(binding_labels, list) or not all(isinstance(x, str) for x in binding_labels):
+        return fail('invalid_binding_labels', 'remote_tag_binding.labels must be a list of strings')
+    norm_binding_labels = sorted(set(binding_labels))
+    if (norm_binding_labels != qid['labels']
+            or _selection_labels(norm_binding_labels) != _selection_labels(qid['labels'])
+            or final_tagged_plan['labels'] != norm_binding_labels):
+        return fail(
+            'release_labels_changed',
+            f"labels changed between candidate ({qid['labels']}) and merged tag binding ({norm_binding_labels})",
+        )
+    expected_candidate_plan = resolve(qid['labels'], qid['candidate_context'], qid['commit_sha'], version)
+    if qid['release_profile'] != expected_candidate_plan['profile']:
+        return fail('candidate_profile_drift', 'candidate release_profile differs from resolved candidate plan')
+    expected_final = resolve(norm_binding_labels, TAGGED_CONTEXT['release_pr'], landed_sha, version)
+    if final_tagged_plan != expected_final:
+        return fail('tagged_plan_transition_mismatch', 'final_tagged_plan differs from authoritative tagged_release_pr resolution')
+    checks['labels_and_profile_consistent'] = True
+
+    # 5. Complete (platform, class) superset coverage proof
+    if not required_platforms:
+        return fail('invalid_required_platforms', 'required_platforms must be non-empty')
+    required_pairs = {
+        (platform, cls)
+        for platform in required_platforms
+        for cls in final_tagged_plan['selected']
+    }
+    verified_pairs = {
+        (platform, cls)
+        for platform, classes in qid['verified_matrix'].items()
+        for cls in classes
+    }
+    missing_pairs = sorted(required_pairs - verified_pairs)
+    if missing_pairs:
+        return fail('incomplete_platform_class_coverage', f'missing verified coverage: {missing_pairs}')
+    if qid['channel'] == 'stable':
+        if 'e2e' not in final_tagged_plan['selected']:
+            return fail('stable_missing_e2e', 'stable release tag must require e2e')
+        missing_stable_e2e = [p for p in required_platforms if (p, 'e2e') not in verified_pairs]
+        if missing_stable_e2e:
+            return fail('stable_missing_e2e_coverage', f'missing stable e2e coverage on {missing_stable_e2e}')
+    if 'release:full' in norm_binding_labels:
+        full_pairs = {(platform, cls) for platform in required_platforms for cls in CLASSES}
+        if qid['release_profile'] != 'full' or not full_pairs <= verified_pairs:
+            return fail('full_profile_coverage_incomplete', 'release:full requires all classes verified on all required platforms')
+    checks['complete_superset_coverage'] = True
+
+    return {
+        'schema': 'af.release-transition-verdict/1',
+        'reuse_attested': True,
+        'reasons': [],
+        'checks': checks,
+        'qualification_digest': qualification_identity_digest(qid),
+        'candidate_context': qid['candidate_context'],
+        'final_context': final_tagged_plan['context'],
+        'required_pairs_count': len(required_pairs),
+        'verified_pairs_count': len(verified_pairs),
+    }
 
 
 def classify(binary, name, cat=None, held=None):
@@ -1350,7 +1724,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     plan = sub.add_parser('plan')
-    plan.add_argument('--context', choices=('pr', 'gate', 'release_pr', 'local', 'release'), default='local')
+    plan.add_argument('--context', choices=('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release'), default='local')
     plan.add_argument('--label', action='append', default=[])
     plan.add_argument('--event')
     plan.add_argument('--bound')

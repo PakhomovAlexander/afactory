@@ -1,0 +1,1016 @@
+#!/usr/bin/env python3
+"""Offline negative and contract tests for B1 durable GraphQL CAS queue, transition, and trusted attestation."""
+import base64
+import datetime as dt
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+SCRIPTS_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPTS_DIR.parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+
+def _load_script(name, filename):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rq = _load_script('release_queue_mod', 'release-queue.py')
+ra = _load_script('release_attestation_mod', 'release-attestation.py')
+tc = _load_script('test_classes_b1_mod', 'test-classes.py')
+rtp = _load_script('release_test_policy_mod', 'release-test-policy.py')
+
+SHA_A = 'a' * 40
+SHA_B = 'b' * 40
+SHA_C = 'c' * 40
+SHA_SYNTH = 'd' * 40
+TREE_A = '1' * 40
+TREE_B = '2' * 40
+TRUSTED_SHA = 'e' * 40
+HARNESS_DIGEST = 'sha256:' + '3' * 64
+DEVREC_DIGEST = 'sha256:' + '4' * 64
+ORCH_DIGEST = 'sha256:' + '5' * 64
+TARGETS = ['aarch64-apple-darwin', 'aarch64-unknown-linux-musl', 'x86_64-unknown-linux-musl']
+REPO = 'PakhomovAlexander/afactory'
+
+
+class MutableClock:
+    def __init__(self, start=None):
+        self.now = start or dt.datetime(2026, 12, 23, 20, 0, 0, tzinfo=dt.timezone.utc)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now = self.now + dt.timedelta(seconds=seconds)
+
+
+class FakeGraphQLGitHub:
+    """In-memory GitHub GraphQL + Git Data API simulator enforcing true beforeOid CAS."""
+
+    def __init__(self, repository=REPO):
+        self.repository = repository
+        self.repo_id = 'R_kgDOFixture123'
+        self.blobs = {}
+        self.trees = {}
+        self.commits = {}
+        self.refs = {}
+        self.calls = []
+        self.inject_conflict_once = False
+
+    def _oid(self, prefix, payload):
+        return hashlib.sha1((prefix + json.dumps(payload, sort_keys=True)).encode('utf-8')).hexdigest()
+
+    def __call__(self, method, endpoint, payload=None):
+        self.calls.append((method, endpoint, payload))
+        if endpoint == 'graphql':
+            query = payload['query']
+            variables = payload['variables']
+            if 'GetReleaseState' in query:
+                ref_name = variables['refName']
+                oid = self.refs.get(ref_name)
+                if oid is None:
+                    return {'data': {'repository': {'id': self.repo_id, 'ref': None}}}
+                commit = self.commits[oid]
+                tree = self.trees[commit['tree']]
+                entries = []
+                intents_entries = []
+                for item in tree:
+                    path = item['path']
+                    text = self.blobs[item['sha']]
+                    if '/' not in path:
+                        entries.append({'name': path, 'type': 'blob', 'object': {'text': text}})
+                    else:
+                        _, fname = path.split('/', 1)
+                        intents_entries.append({'name': fname, 'type': 'blob', 'object': {'text': text}})
+                if intents_entries:
+                    entries.append({'name': 'intents', 'type': 'tree', 'object': {'entries': intents_entries}})
+                return {
+                    'data': {
+                        'repository': {
+                            'id': self.repo_id,
+                            'ref': {
+                                'target': {
+                                    'oid': oid,
+                                    'parents': {
+                                        'totalCount': len(commit['parents']),
+                                        'nodes': [{'oid': p} for p in commit['parents']],
+                                    },
+                                    'tree': {'oid': commit['tree'], 'entries': entries},
+                                }
+                            },
+                        }
+                    }
+                }
+            if 'CreateReleaseStateRef' in query:
+                ref_name = variables['refName']
+                if ref_name in self.refs:
+                    return {'errors': [{'message': 'Reference already exists'}]}
+                self.refs[ref_name] = variables['oid']
+                return {'data': {'createRef': {'ref': {'name': ref_name, 'target': {'oid': variables['oid']}}}}}
+            if 'UpdateReleaseStateRefCAS' in query:
+                ref_name = variables['refName']
+                expected = variables['beforeOid']
+                after = variables['afterOid']
+                if self.inject_conflict_once:
+                    self.inject_conflict_once = False
+                    return {'errors': [{'message': f'beforeOid mismatch: ref {ref_name} is at other, but expected {expected}'}]}
+                actual = self.refs.get(ref_name)
+                if actual != expected:
+                    return {'errors': [{'message': f'beforeOid mismatch: ref {ref_name} is at {actual}, but expected {expected}'}]}
+                self.refs[ref_name] = after
+                return {'data': {'updateRefs': {'clientMutationId': 'ok'}}}
+            raise AssertionError(f'unexpected GraphQL query: {query}')
+
+        if endpoint.endswith('/git/blobs'):
+            content = base64.b64decode(payload['content']).decode('utf-8')
+            sha = self._oid('blob:', content)
+            self.blobs[sha] = content
+            return {'sha': sha}
+        if endpoint.endswith('/git/trees'):
+            sha = self._oid('tree:', payload['tree'])
+            self.trees[sha] = payload['tree']
+            return {'sha': sha}
+        if endpoint.endswith('/git/commits'):
+            sha = self._oid('commit:', payload)
+            self.commits[sha] = payload
+            return {'sha': sha}
+        if '/git/commits/' in endpoint and method == 'GET':
+            sha = endpoint.rsplit('/', 1)[-1]
+            c = self.commits[sha]
+            return {'sha': sha, 'parents': [{'sha': p} for p in c['parents']]}
+        raise AssertionError(f'unexpected API call: {method} {endpoint}')
+
+
+class TestReleaseQueueGraphQLCAS(unittest.TestCase):
+    def test_graphql_update_refs_uses_before_oid_cas_never_rest_patch(self):
+        fake = FakeGraphQLGitHub()
+        clock = MutableClock()
+        backend = rq.GitHubGraphQLStateBackend(REPO, api_caller=fake)
+        queue = rq.ReleaseQueue(backend, clock=clock)
+
+        first = queue.enqueue_intent('intent-rc10', REPO, '0.16.0-rc.10', pr_number=1475)
+        first_oid = first['oid']
+        self.assertEqual(fake.refs[rq.STATE_REF], first_oid)
+
+        # Inject a single CAS conflict on the next updateRefs to prove clean retry on beforeOid mismatch.
+        fake.inject_conflict_once = True
+        acquired = queue.acquire_lease('run:1001:attempt:1', 'intent-rc10')
+        self.assertEqual(acquired['lease']['fencing_epoch'], 1)
+
+        # Verify GraphQL createRef and updateRefs(beforeOid) were used and REST PATCH /git/refs was NEVER called.
+        methods_endpoints = [(m, e) for m, e, _ in fake.calls]
+        self.assertFalse(any(m == 'PATCH' and '/git/refs' in e for m, e in methods_endpoints))
+        graphql_calls = [p for m, e, p in fake.calls if e == 'graphql']
+        self.assertTrue(any('createRef' in c['query'] for c in graphql_calls))
+        update_calls = [c for c in graphql_calls if 'updateRefs' in c['query']]
+        self.assertGreaterEqual(len(update_calls), 2)
+        for call in update_calls:
+            self.assertIn('beforeOid', call['query'])
+            self.assertEqual(call['variables']['beforeOid'], first_oid)
+            self.assertEqual(call['variables']['refName'], rq.STATE_REF)
+
+        # Verify single-parent commit chain via backend.verify_chain().
+        chain = backend.verify_chain()
+        self.assertEqual(len(chain), 2)
+        self.assertEqual(chain[1], first_oid)
+
+    def test_local_git_backend_real_cas_contention_and_single_parent_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp) / 'state.git'
+            subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True)
+            clock = MutableClock()
+            backend = rq.LocalGitStateBackend(bare)
+            queue = rq.ReleaseQueue(backend, clock=clock)
+
+            res1 = queue.enqueue_intent('intent-1', REPO, '0.16.0-rc.10')
+            oid1 = res1['oid']
+            res2 = queue.acquire_lease('holder-a', 'intent-1')
+            oid2 = res2['oid']
+            self.assertNotEqual(oid1, oid2)
+            self.assertEqual(backend.verify_chain(), [oid2, oid1])
+
+            # Stale beforeOid write directly to backend MUST fail with CASConflictError.
+            with self.assertRaises(rq.CASConflictError):
+                backend.cas_write(oid1, {'lease.json': '{}'}, 'stale writer')
+
+            # Release lease and reacquire -> fencing_epoch stays strictly monotonic (1 -> 2).
+            queue.release_lease('holder-a', 1, res2['lease']['lease_token'])
+            res3 = queue.acquire_lease('holder-b', 'intent-1')
+            self.assertEqual(res3['lease']['fencing_epoch'], 2)
+
+            # Inject a forbidden 2-parent merge commit onto refs/af-release/state -> ParentChainError!
+            tree_oid = subprocess.check_output(
+                ['git', 'rev-parse', f'{oid2}^{{tree}}'], cwd=bare, text=True
+            ).strip()
+            env = {
+                **os.environ,
+                'GIT_AUTHOR_NAME': 'tamper', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+                'GIT_COMMITTER_NAME': 'tamper', 'GIT_COMMITTER_EMAIL': 't@example.invalid',
+            }
+            merge_oid = subprocess.check_output(
+                ['git', 'commit-tree', tree_oid, '-p', res3['oid'], '-p', oid1],
+                cwd=bare, input='illegal merge commit\n', text=True, env=env,
+            ).strip()
+            subprocess.run(['git', 'update-ref', rq.STATE_REF, merge_oid], cwd=bare, check=True)
+            with self.assertRaises(rq.ParentChainError):
+                queue.read_snapshot()
+
+    def test_delayed_former_holder_fenced_before_external_side_effect(self):
+        fake = FakeGraphQLGitHub()
+        clock = MutableClock()
+        queue = rq.ReleaseQueue(rq.GitHubGraphQLStateBackend(REPO, api_caller=fake), clock=clock)
+        queue.enqueue_intent('intent-rc10', REPO, '0.16.0-rc.10')
+
+        # Holder A acquires lease at epoch 1 (TTL 60s).
+        lease_a = queue.acquire_lease('holder-A', 'intent-rc10', ttl_seconds=60)['lease']
+        self.assertEqual(lease_a['fencing_epoch'], 1)
+
+        # Holder A stalls beyond TTL; Holder B takes over at epoch 2.
+        clock.advance(120)
+        lease_b = queue.acquire_lease('holder-B', 'intent-rc10', ttl_seconds=300)['lease']
+        self.assertEqual(lease_b['fencing_epoch'], 2)
+
+        # Delayed Holder A wakes up and attempts to publish -> fenced BEFORE apply_fn runs!
+        apply_calls = []
+        exec_a = rq.SingletonReleaseExecutor(
+            queue,
+            holder_id='holder-A',
+            intent_id='intent-rc10',
+            fencing_epoch=lease_a['fencing_epoch'],
+            lease_token=lease_a['lease_token'],
+        )
+        with self.assertRaises(rq.StaleLeaseError):
+            exec_a.execute_effect(
+                'release_publish',
+                probe_fn=lambda: {'exists': False},
+                apply_fn=lambda: apply_calls.append('mutated'),
+            )
+        self.assertEqual(apply_calls, [], 'delayed former holder must never invoke external side effect')
+
+    def test_lost_api_response_reconciles_idempotently_without_duplicates(self):
+        fake = FakeGraphQLGitHub()
+        clock = MutableClock()
+        queue = rq.ReleaseQueue(rq.GitHubGraphQLStateBackend(REPO, api_caller=fake), clock=clock)
+        queue.enqueue_intent('intent-rc10', REPO, '0.16.0-rc.10')
+        lease = queue.acquire_lease('holder-A', 'intent-rc10', ttl_seconds=300)['lease']
+
+        remote_draft = {'created': 0, 'release_id': None}
+
+        def probe_draft():
+            if remote_draft['release_id'] is not None:
+                return {'exists': True, 'metadata': {'release_id': remote_draft['release_id']}}
+            return {'exists': False}
+
+        def apply_draft_lost_response():
+            remote_draft['created'] += 1
+            remote_draft['release_id'] = 99001
+            raise TimeoutError('simulated lost HTTP response after GitHub created draft')
+
+        executor = rq.SingletonReleaseExecutor(
+            queue,
+            holder_id='holder-A',
+            intent_id='intent-rc10',
+            fencing_epoch=lease['fencing_epoch'],
+            lease_token=lease['lease_token'],
+        )
+        out1 = executor.execute_effect('release_draft', probe_fn=probe_draft, apply_fn=apply_draft_lost_response)
+        self.assertTrue(out1['reconciled_after_lost_response'])
+        self.assertEqual(remote_draft['created'], 1)
+
+        # Retrying the effect sees existing remote draft and does NOT invoke apply_fn again.
+        out2 = executor.execute_effect(
+            'release_draft',
+            probe_fn=probe_draft,
+            apply_fn=lambda: (_ for _ in ()).throw(AssertionError('must not re-create draft')),
+        )
+        self.assertTrue(out2['reconciled_existing'])
+        self.assertEqual(remote_draft['created'], 1)
+
+    def test_reconcile_expired_lease_stalled_trigger_and_failed_pin_resumes_from_published(self):
+        fake = FakeGraphQLGitHub()
+        clock = MutableClock()
+        queue = rq.ReleaseQueue(rq.GitHubGraphQLStateBackend(REPO, api_caller=fake), clock=clock)
+
+        # Intent 1: stalled while publishing (lease expires, remote release already published!)
+        queue.enqueue_intent('intent-pub', REPO, '0.16.0-rc.10')
+        lease = queue.acquire_lease('holder-crashed', 'intent-pub', ttl_seconds=60)['lease']
+        queue.transition_intent(
+            'intent-pub', 'Publishing',
+            holder_id='holder-crashed', fencing_epoch=1, lease_token=lease['lease_token'],
+        )
+        queue.mark_operation(
+            'intent-pub', 'release_publish', 'in_progress',
+            holder_id='holder-crashed', fencing_epoch=1, lease_token=lease['lease_token'],
+        )
+        queue.mark_operation(
+            'intent-pub', 'pin_pr', 'failed',
+            holder_id='holder-crashed', fencing_epoch=1, lease_token=lease['lease_token'],
+        )
+
+        # Intent 2: queued with no workflow started for > 120s (stalled trigger)
+        queue.enqueue_intent('intent-stalled', REPO, '0.16.0-rc.11')
+
+        clock.advance(200)
+        report = rq.reconcile(
+            queue,
+            probes={
+                'release_publish': lambda intent: (
+                    {'exists': True, 'metadata': {'url': 'https://github.com/example/releases/tag/v0.16.0-rc.10'}}
+                    if intent['intent_id'] == 'intent-pub' else {'exists': False}
+                ),
+            },
+            stalled_threshold_seconds=120,
+        )
+        self.assertEqual(report['schema'], rq.RECONCILE_REPORT_SCHEMA)
+        kinds = {a['kind'] for a in report['actions']}
+        self.assertIn('expired_lease_reclaimed', kinds)
+        self.assertIn('resume_pin_from_published', kinds)
+        self.assertIn('stalled_trigger_detected', kinds)
+        resume_action = next(a for a in report['actions'] if a['kind'] == 'resume_pin_from_published')
+        self.assertFalse(resume_action['republish'])
+        self.assertEqual(resume_action['intent_id'], 'intent-pub')
+        _, final_lease, intents = queue.read_snapshot()
+        self.assertFalse(final_lease['active'])
+        self.assertEqual(intents['intent-pub']['state'], 'Published')
+        self.assertEqual(intents['intent-pub']['operations']['release_publish']['status'], 'completed')
+
+    def test_main_and_tag_trigger_deduplication(self):
+        fake = FakeGraphQLGitHub()
+        clock = MutableClock()
+        queue = rq.ReleaseQueue(rq.GitHubGraphQLStateBackend(REPO, api_caller=fake), clock=clock)
+
+        # 1. Automated main push starts release run 1001 -> authoritative.
+        v_main = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.10', SHA_A, '1001', 'push_main', repository=REPO, version='0.16.0-rc.10'
+        )
+        self.assertFalse(v_main['duplicate_intent_trigger'])
+        self.assertEqual(v_main['authoritative_run_id'], '1001')
+
+        # 2. App-authenticated tag push fires release.yml run 1002 while 1001 is active -> duplicate!
+        v_tag_dup = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.10', SHA_A, '1002', 'push_tag', repository=REPO, version='0.16.0-rc.10',
+            active_run_checker=lambda run_id: run_id == '1001',
+        )
+        self.assertTrue(v_tag_dup['duplicate_intent_trigger'])
+        self.assertEqual(v_tag_dup['authoritative_run_id'], '1001')
+
+        # 3. Manual tag push with NO active main run -> proceeds as authoritative!
+        v_manual_tag = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.11', SHA_B, '2001', 'push_tag', repository=REPO, version='0.16.0-rc.11'
+        )
+        self.assertFalse(v_manual_tag['duplicate_intent_trigger'])
+        self.assertEqual(v_manual_tag['authoritative_run_id'], '2001')
+
+        # 4. If main run 1001 died/inactive, a subsequent tag rerun takes authoritative ownership.
+        v_tag_retry = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.10', SHA_A, '1003', 'push_tag', repository=REPO, version='0.16.0-rc.10',
+            active_run_checker=lambda _run_id: False,
+        )
+        self.assertFalse(v_tag_retry['duplicate_intent_trigger'])
+        self.assertEqual(v_tag_retry['authoritative_run_id'], '1003')
+
+    def test_app_token_minting_is_single_repo_least_privilege(self):
+        if shutil.which('openssl') is None:
+            self.skipTest('openssl not available')
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / 'app.pem'
+            subprocess.run(['openssl', 'genrsa', '-out', str(key_path), '2048'],
+                           check=True, capture_output=True)
+            pem = key_path.read_text(encoding='utf-8')
+            recorded = []
+
+            def fake_api(method, endpoint, payload=None):
+                recorded.append((method, endpoint, payload))
+                if endpoint.endswith('/installation'):
+                    return {'id': 4242}
+                if endpoint == 'app/installations/4242/access_tokens':
+                    return {
+                        'token': 'ghs_fixtureAppInstallToken12345',
+                        'expires_at': '2026-12-23T21:00:00Z',
+                        'permissions': payload['permissions'],
+                    }
+                raise AssertionError(endpoint)
+
+            minted = rq.mint_github_app_token('123456', pem, REPO, api_caller=fake_api)
+            self.assertTrue(minted['token'].startswith('ghs_'))
+            _, _, token_payload = recorded[1]
+            self.assertEqual(token_payload['repositories'], ['afactory'])
+            self.assertEqual(token_payload['permissions'], {
+                'contents': 'write',
+                'pull_requests': 'write',
+                'checks': 'write',
+                'actions': 'read',
+            })
+
+
+class TestCandidateToTagTransition(unittest.TestCase):
+    def _fixture(self, *, version='0.16.0-rc.10', context='release_pr', labels=(),
+                 verified_matrix=None, commit_sha=SHA_A, landed_sha=SHA_A,
+                 peeled_tag_sha=SHA_A, pr_head_sha=SHA_A, merge_group_sha=None,
+                 synthetic_merge_sha=None, pr_numbers=(1475,), merge_group_members=()):
+        plan = tc.resolve(list(labels), context, commit_sha, version)
+        if verified_matrix is None:
+            verified_matrix = {'Linux': plan['selected'], 'macOS': plan['selected']}
+        qid = tc.build_qualification_identity(
+            repository=REPO,
+            version=version,
+            commit_sha=commit_sha,
+            tree_sha=TREE_A,
+            commit_identities={
+                'pr_head_sha': pr_head_sha,
+                'synthetic_merge_sha': synthetic_merge_sha,
+                'merge_group_sha': merge_group_sha,
+                'landed_sha': None,
+                'peeled_tag_sha': None,
+            },
+            candidate_context=context,
+            labels=list(labels),
+            pr_numbers=list(pr_numbers),
+            merge_group_members=list(merge_group_members),
+            harness_digest=HARNESS_DIGEST,
+            devrec_digest=DEVREC_DIGEST,
+            verified_matrix=verified_matrix,
+            required_targets=TARGETS,
+            catalog_sha256=plan['catalog_sha256'],
+        )
+        source_pr = {
+            'repository': REPO,
+            'number': 1475,
+            'merge_commit_sha': landed_sha,
+            'base': 'main',
+            'head': 'release/v' + version,
+            'merged_at': '2026-12-23T20:00:00Z',
+        }
+        binding = {
+            'tag': 'v' + version,
+            'version': version,
+            'peeled_tag_sha': peeled_tag_sha,
+            'landed_sha': landed_sha,
+            'tree_sha': TREE_A,
+            'source_pr': source_pr,
+            'labels': list(labels),
+            'harness_digest': HARNESS_DIGEST,
+            'devrec_digest': DEVREC_DIGEST,
+            'required_targets': TARGETS,
+        }
+        final_plan = tc.resolve(list(labels), 'tagged_release_pr', landed_sha, version)
+        return qid, binding, final_plan
+
+    def test_valid_rc_release_pr_superset_transition_accepted(self):
+        # RC release_pr runs functional+e2e+uix; tagged_release_pr requires functional+uix (superset!).
+        qid, binding, final_plan = self._fixture(version='0.16.0-rc.10', context='release_pr')
+        self.assertEqual(final_plan['selected'], ['functional', 'uix'])
+        verdict = rtp.verify_candidate_to_tag_transition(qid, binding, final_plan)
+        self.assertTrue(verdict['reuse_attested'], verdict)
+        self.assertEqual(verdict['candidate_context'], 'release_pr')
+        self.assertEqual(verdict['final_context'], 'tagged_release_pr')
+
+    def test_valid_stable_merge_group_transition_accepted(self):
+        member = {
+            'number': 1475, 'head_sha': SHA_B, 'head_ref': 'release/v0.16.0',
+            'base_ref': 'main', 'labels': ['release:full'],
+        }
+        qid, binding, final_plan = self._fixture(
+            version='0.16.0', context='merge_group', labels=['release:full'],
+            pr_head_sha=SHA_B, merge_group_sha=SHA_A, merge_group_members=[member],
+        )
+        self.assertEqual(final_plan['selected'], ['functional', 'e2e', 'uix', 'perf'])
+        verdict = tc.verify_candidate_to_tag_transition(qid, binding, final_plan)
+        self.assertTrue(verdict['reuse_attested'], verdict)
+
+    def test_same_tree_different_commit_sha_squash_or_rebase_rejected(self):
+        # Negative Test Matrix #1: Same tree_sha, different landed SHA (--squash / --rebase).
+        qid, binding, final_plan = self._fixture(commit_sha=SHA_A, landed_sha=SHA_B, peeled_tag_sha=SHA_B)
+        verdict = tc.verify_candidate_to_tag_transition(qid, binding, final_plan)
+        self.assertFalse(verdict['reuse_attested'])
+        self.assertTrue(any('commit_sha_mismatch' in r for r in verdict['reasons']), verdict)
+
+    def test_synthetic_merge_sha_never_promoted(self):
+        with self.assertRaisesRegex(ValueError, 'synthetic_merge_sha'):
+            self._fixture(commit_sha=SHA_SYNTH, synthetic_merge_sha=SHA_SYNTH,
+                          pr_head_sha=SHA_SYNTH, landed_sha=SHA_SYNTH, peeled_tag_sha=SHA_SYNTH)
+
+    def test_changed_release_labels_between_candidate_and_tag_rejected(self):
+        qid, binding, _ = self._fixture(labels=[])
+        binding['labels'] = ['release:full']
+        final_plan = tc.resolve(['release:full'], 'tagged_release_pr', SHA_A, '0.16.0-rc.10')
+        verdict = tc.verify_candidate_to_tag_transition(qid, binding, final_plan)
+        self.assertFalse(verdict['reuse_attested'])
+        self.assertTrue(any('release_labels_changed' in r for r in verdict['reasons']), verdict)
+
+    def test_ambiguous_merge_group_membership_rejected(self):
+        members = [
+            {'number': 1475, 'head_sha': SHA_B, 'head_ref': 'release/v0.16.0-rc.10',
+             'base_ref': 'main', 'labels': []},
+            {'number': 1476, 'head_sha': SHA_C, 'head_ref': 'feat/unrelated',
+             'base_ref': 'main', 'labels': []},
+        ]
+        qid, binding, final_plan = self._fixture(
+            context='merge_group', merge_group_sha=SHA_A,
+            pr_numbers=(1475, 1476), merge_group_members=members,
+        )
+        verdict = tc.verify_candidate_to_tag_transition(qid, binding, final_plan)
+        self.assertFalse(verdict['reuse_attested'])
+        self.assertTrue(any('ambiguous_merge_group_membership' in r for r in verdict['reasons']), verdict)
+
+    def test_incomplete_platform_or_class_coverage_rejected(self):
+        # Missing macOS platform coverage
+        qid, binding, final_plan = self._fixture(verified_matrix={'Linux': ['functional', 'e2e', 'uix']})
+        verdict = tc.verify_candidate_to_tag_transition(qid, binding, final_plan)
+        self.assertFalse(verdict['reuse_attested'])
+        self.assertTrue(any('incomplete_platform_class_coverage' in r for r in verdict['reasons']), verdict)
+
+        # Stable release missing e2e on macOS
+        qid2, binding2, final_plan2 = self._fixture(
+            version='0.16.0',
+            verified_matrix={'Linux': ['functional', 'e2e', 'uix'], 'macOS': ['functional', 'uix']},
+        )
+        verdict2 = tc.verify_candidate_to_tag_transition(qid2, binding2, final_plan2)
+        self.assertFalse(verdict2['reuse_attested'])
+        self.assertTrue(any('incomplete_platform_class_coverage' in r for r in verdict2['reasons']), verdict2)
+
+    def test_changed_harness_devrec_tree_or_targets_rejected(self):
+        for field, bad_value, expected_code in (
+            ('harness_digest', 'sha256:' + 'f' * 64, 'harness_digest_mismatch'),
+            ('devrec_digest', 'sha256:' + 'f' * 64, 'devrec_digest_mismatch'),
+            ('tree_sha', TREE_B, 'tree_sha_mismatch'),
+            ('required_targets', ['x86_64-unknown-linux-musl'], 'required_targets_mismatch'),
+            ('source_pr', None, 'missing_source_pr_provenance'),
+        ):
+            with self.subTest(field=field):
+                qid, binding, final_plan = self._fixture()
+                binding[field] = bad_value
+                verdict = tc.verify_candidate_to_tag_transition(qid, binding, final_plan)
+                self.assertFalse(verdict['reuse_attested'])
+                self.assertTrue(any(expected_code in r for r in verdict['reasons']), verdict)
+
+
+class TestTrustedProducerAndAttestation(unittest.TestCase):
+    def _make_git_repo(self, directory):
+        repo = Path(directory) / 'repo'
+        repo.mkdir()
+        env = {
+            **os.environ,
+            'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+            'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid',
+        }
+
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=repo, env=env, text=True).strip()
+
+        git('init', '-q', '-b', 'main')
+        for rel in (
+            '.github/workflows/ci.yml',
+            '.github/workflows/validate.yml',
+            '.github/workflows/release.yml',
+            '.github/workflows/attest-release.yml',
+            '.github/workflows/reconcile-release.yml',
+            '.github/actions/sccache-cache/action.yml',
+            '.github/actions/cargo-cache/action.yml',
+            'scripts/test-classes.py',
+            'scripts/release-test-policy.py',
+            'scripts/release_policy.py',
+            'scripts/release-attestation.py',
+            'scripts/release-queue.py',
+            'scripts/devrec_records.py',
+            'scripts/performance/cli.py',
+            'scripts/performance/perflab/kernel_guard.py',
+        ):
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(f'# trusted fixture {rel}\n', encoding='utf-8')
+        (repo / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.16.0-rc.10"\n', encoding='utf-8')
+        git('add', '.')
+        git('commit', '-qm', 'trusted main base')
+        trusted_sha = git('rev-parse', 'HEAD')
+
+        # Candidate commit changing only Cargo.toml version metadata (orchestration untouched).
+        (repo / 'CHANGELOG.md').write_text('## [0.16.0-rc.10]\n', encoding='utf-8')
+        git('add', '.')
+        git('commit', '-qm', 'release candidate')
+        candidate_sha = git('rev-parse', 'HEAD')
+        candidate_tree = git('rev-parse', f'{candidate_sha}^{{tree}}')
+        return repo, git, trusted_sha, candidate_sha, candidate_tree
+
+    def _producer_inputs(self, tmp_dir, *, trusted_sha, candidate_sha, candidate_tree, version='0.16.0-rc.10'):
+        tar_dir = Path(tmp_dir) / 'tarballs'
+        tar_dir.mkdir(exist_ok=True)
+        tag = 'v' + version
+        artifacts_meta = []
+        job_id_by_target = {}
+        jobs = [
+            {'id': 5001, 'name': 'base-lint-policy', 'status': 'completed', 'conclusion': 'success',
+             'labels': ['ubuntu-24.04-8core']},
+            {'id': 5002, 'name': 'check', 'status': 'completed', 'conclusion': 'success',
+             'labels': ['ubuntu-latest']},
+        ]
+        for idx, target in enumerate(TARGETS, start=1):
+            name = f'af-{tag}-{target}.tar.gz'
+            body = f'binary payload for {target}\n'.encode('utf-8')
+            (tar_dir / name).write_bytes(body)
+            sha = hashlib.sha256(body).hexdigest()
+            jid = 5100 + idx
+            job_id_by_target[target] = jid
+            jobs.append({
+                'id': jid,
+                'name': f'build-release-bin ({target})',
+                'status': 'completed',
+                'conclusion': 'success',
+                'labels': ['self-hosted', 'macOS', 'ARM64', 'macos-release'] if 'darwin' in target else ['ubuntu-24.04-8core'],
+            })
+            artifacts_meta.append({
+                'id': 8000 + idx,
+                'name': name,
+                'expired': False,
+                'size_in_bytes': len(body),
+                'digest': 'sha256:' + sha,
+                'workflow_run': {'id': 90001, 'head_sha': candidate_sha},
+            })
+
+        run_meta = {
+            'id': 90001,
+            'run_attempt': 1,
+            'event': 'pull_request',
+            'status': 'completed',
+            'conclusion': 'success',
+            'head_sha': candidate_sha,
+            'path': '.github/workflows/ci.yml',
+            'repository': {'full_name': REPO},
+            'head_repository': {'full_name': REPO},
+            'referenced_workflows': [
+                {'path': f'{REPO}/.github/workflows/validate.yml@refs/heads/main', 'sha': trusted_sha},
+            ],
+        }
+        plan = tc.resolve([], 'release_pr', candidate_sha, version)
+        qid = tc.build_qualification_identity(
+            repository=REPO,
+            version=version,
+            commit_sha=candidate_sha,
+            tree_sha=candidate_tree,
+            commit_identities={
+                'pr_head_sha': candidate_sha,
+                'synthetic_merge_sha': None,
+                'merge_group_sha': None,
+                'landed_sha': None,
+                'peeled_tag_sha': None,
+            },
+            candidate_context='release_pr',
+            labels=[],
+            pr_numbers=[1475],
+            harness_digest=HARNESS_DIGEST,
+            devrec_digest=DEVREC_DIGEST,
+            verified_matrix={'Linux': plan['selected'], 'macOS': plan['selected']},
+            required_targets=TARGETS,
+            catalog_sha256=plan['catalog_sha256'],
+        )
+        tag_binding = {
+            'tag': tag,
+            'version': version,
+            'peeled_tag_sha': candidate_sha,
+            'landed_sha': candidate_sha,
+            'tree_sha': candidate_tree,
+            'source_pr': {
+                'repository': REPO,
+                'number': 1475,
+                'merge_commit_sha': candidate_sha,
+                'base': 'main',
+                'head': 'release/' + tag,
+                'merged_at': '2026-12-23T20:05:00Z',
+            },
+            'labels': [],
+            'harness_digest': HARNESS_DIGEST,
+            'devrec_digest': DEVREC_DIGEST,
+            'required_targets': TARGETS,
+        }
+        final_plan = tc.resolve([], 'tagged_release_pr', candidate_sha, version)
+        required_jobs = [j['name'] for j in jobs]
+        return run_meta, {1: jobs}, required_jobs, artifacts_meta, job_id_by_target, tar_dir, qid, tag_binding, final_plan
+
+    def test_end_to_end_issue_minisign_sign_and_verify_passes(self):
+        if shutil.which('minisign') is None:
+            self.skipTest('minisign not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, tag_binding, final_plan = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+            statement = ra.issue_attestation(
+                repository=REPO,
+                run_metadata=run_meta,
+                jobs_by_attempt=jobs_by_attempt,
+                required_job_names=req_jobs,
+                artifacts_metadata=artifacts_meta,
+                qualification_identity=qid,
+                trusted_orchestration_sha=trusted_sha,
+                orchestration_tree_digest=orch_digest,
+                tarball_dir=tar_dir,
+                job_id_by_target=job_map,
+            )
+
+            # Generate ephemeral minisign keypair and verify CLI end-to-end.
+            sec_key = Path(tmp) / 'attest.key'
+            pub_key = Path(tmp) / 'attest.pub'
+            subprocess.run(['minisign', '-G', '-W', '-s', str(sec_key), '-p', str(pub_key)],
+                           check=True, capture_output=True)
+            att_path = Path(tmp) / 'attestation.json'
+            att_path.write_bytes(ra.canonical_json_bytes(statement))
+            sig_path = ra.sign_attestation_file(att_path, sec_key)
+
+            binding_path = Path(tmp) / 'binding.json'
+            plan_path = Path(tmp) / 'plan.json'
+            out_path = Path(tmp) / 'github_output'
+            binding_path.write_text(json.dumps(tag_binding), encoding='utf-8')
+            plan_path.write_text(json.dumps(final_plan), encoding='utf-8')
+
+            rc = ra.main([
+                'verify',
+                '--attestation', str(att_path),
+                '--signature', str(sig_path),
+                '--public-key', str(pub_key),
+                '--remote-tag-binding', str(binding_path),
+                '--final-tagged-plan', str(plan_path),
+                '--repository', REPO,
+                '--trusted-orchestration-sha', trusted_sha,
+                '--repo-root', str(repo),
+                '--github-output', str(out_path),
+                '--strict',
+            ])
+            self.assertEqual(rc, 0)
+            self.assertIn('reuse_attested=true', out_path.read_text(encoding='utf-8'))
+
+            # Negative: tamper 1 byte of signed attestation -> CLI verify fails closed!
+            att_path.write_text(att_path.read_text(encoding='utf-8') + ' ', encoding='utf-8')
+            out_path2 = Path(tmp) / 'github_output2'
+            rc_tampered = ra.main([
+                'verify',
+                '--attestation', str(att_path),
+                '--signature', str(sig_path),
+                '--public-key', str(pub_key),
+                '--remote-tag-binding', str(binding_path),
+                '--final-tagged-plan', str(plan_path),
+                '--repository', REPO,
+                '--trusted-orchestration-sha', trusted_sha,
+                '--repo-root', str(repo),
+                '--github-output', str(out_path2),
+                '--strict',
+            ])
+            self.assertEqual(rc_tampered, 1)
+            self.assertIn('reuse_attested=false', out_path2.read_text(encoding='utf-8'))
+
+    def test_altered_checkout_local_composite_action_and_policy_script_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, git, trusted_sha, candidate_sha, _tree = self._make_git_repo(tmp)
+            _, entries = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+            self.assertIn('.github/actions/sccache-cache/action.yml', entries)
+            self.assertIn('.github/workflows/ci.yml', entries)
+            self.assertIn('scripts/test-classes.py', entries)
+            # Negative case: candidate PR alters checkout-local composite action without touching validate.yml!
+            action = repo / '.github/actions/sccache-cache/action.yml'
+            action.write_text('# malicious candidate action override\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-qm', 'tamper local composite action')
+            tampered_action_sha = git('rev-parse', 'HEAD')
+            with self.assertRaisesRegex(ra.AttestationError, 'untrusted_orchestration_mutation'):
+                ra.verify_candidate_orchestration_unchanged(repo, tampered_action_sha, trusted_sha)
+
+            # Negative case: candidate PR adds a new action under .github/actions/
+            git('reset', '--hard', trusted_sha)
+            new_action = repo / '.github/actions/injected/action.yml'
+            new_action.parent.mkdir(parents=True, exist_ok=True)
+            new_action.write_text('runs:\n  using: composite\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-qm', 'inject new composite action')
+            injected_sha = git('rev-parse', 'HEAD')
+            with self.assertRaisesRegex(ra.AttestationError, 'untrusted_orchestration_mutation'):
+                ra.verify_candidate_orchestration_unchanged(repo, injected_sha, trusted_sha)
+
+            # Negative case: candidate PR alters policy script scripts/test-classes.py
+            git('reset', '--hard', trusted_sha)
+            (repo / 'scripts/test-classes.py').write_text('# weakened policy\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-qm', 'tamper policy script')
+            tampered_policy_sha = git('rev-parse', 'HEAD')
+            with self.assertRaisesRegex(ra.AttestationError, 'untrusted_orchestration_mutation'):
+                ra.verify_candidate_orchestration_unchanged(repo, tampered_policy_sha, trusted_sha)
+
+    def test_substituted_producer_fork_workflow_artifact_and_tarball_tamper_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+
+            # 1. Substituted repository
+            bad_run = dict(run_meta, repository={'full_name': 'attacker/afactory'})
+            with self.assertRaisesRegex(ra.AttestationError, 'substituted_producer_repo'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=bad_run, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+            # 2. Fork PR producer
+            fork_run = dict(run_meta, head_repository={'full_name': 'forker/afactory'})
+            with self.assertRaisesRegex(ra.AttestationError, 'untrusted_fork_producer'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=fork_run, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+            # 3. Substituted caller workflow
+            bad_wf_run = dict(run_meta, path='.github/workflows/forged.yml')
+            with self.assertRaisesRegex(ra.AttestationError, 'substituted_caller_workflow'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=bad_wf_run, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+            # 4. Artifact substituted from a different workflow run ID
+            bad_artifacts = [dict(a) for a in artifacts_meta]
+            bad_artifacts[0] = dict(bad_artifacts[0], workflow_run={'id': 77777, 'head_sha': candidate_sha})
+            with self.assertRaisesRegex(ra.AttestationError, 'substituted_artifact_producer'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=bad_artifacts,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+            # 5. Tampered tarball bytes on disk relative to API digest
+            first_tar = tar_dir / artifacts_meta[0]['name']
+            first_tar.write_bytes(b'corrupted bytes')
+            with self.assertRaisesRegex(ra.AttestationError, 'tarball_digest_mismatch'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+    def test_forged_same_name_job_superseded_attempt_and_untrusted_runner_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+
+            # 1. Forged duplicate same-name job in the same attempt
+            dup_jobs = {1: [*jobs_by_attempt[1], dict(jobs_by_attempt[1][0], id=9999)]}
+            with self.assertRaisesRegex(ra.AttestationError, 'forged_duplicate_job_name'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_meta, jobs_by_attempt=dup_jobs,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+            # 2. Attempt 1 succeeded, attempt 2 same job failed -> B4 attempt-ledger invalidates attempt 1!
+            run_attempt2 = dict(run_meta, run_attempt=2)
+            jobs_attempt2 = {
+                1: jobs_by_attempt[1],
+                2: [dict(jobs_by_attempt[1][0], id=6001, conclusion='failure')],
+            }
+            with self.assertRaisesRegex(ra.AttestationError, 'job_not_successful'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_attempt2, jobs_by_attempt=jobs_attempt2,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+            # 3. Untrusted runner label (e.g., self-hosted without macos-release or untrusted macos-pr)
+            for bad_labels in (['self-hosted', 'linux'], ['self-hosted', 'macos-pr'], ['custom-evil']):
+                with self.subTest(bad_labels=bad_labels):
+                    bad_jobs = {1: [dict(jobs_by_attempt[1][0], labels=bad_labels), *jobs_by_attempt[1][1:]]}
+                    with self.assertRaisesRegex(ra.AttestationError, 'untrusted_runner_label'):
+                        ra.issue_attestation(
+                            repository=REPO, run_metadata=run_meta, jobs_by_attempt=bad_jobs,
+                            required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                            qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                            orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                        )
+
+    def test_expired_and_revoked_attestation_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, tag_binding, final_plan = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+            clock = MutableClock()
+            statement = ra.issue_attestation(
+                repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                revocation_epoch=1, ttl_hours=2, clock=clock,
+            )
+
+            # Revoked epoch
+            v_revoked = ra.verify_attestation(
+                statement, remote_tag_binding=tag_binding, final_tagged_plan=final_plan,
+                expected_repository=REPO, expected_trusted_orchestration_sha=trusted_sha,
+                expected_orchestration_digest=orch_digest, min_revocation_epoch=2, clock=clock,
+            )
+            self.assertFalse(v_revoked['reuse_attested'])
+            self.assertTrue(any('attestation_revoked' in r for r in v_revoked['reasons']))
+
+            # Expired TTL
+            clock.advance(3 * 3600)
+            v_expired = ra.verify_attestation(
+                statement, remote_tag_binding=tag_binding, final_tagged_plan=final_plan,
+                expected_repository=REPO, expected_trusted_orchestration_sha=trusted_sha,
+                expected_orchestration_digest=orch_digest, min_revocation_epoch=1, clock=clock,
+            )
+            self.assertFalse(v_expired['reuse_attested'])
+            self.assertTrue(any('attestation_expired' in r for r in v_expired['reasons']))
+
+    def test_verify_exact_harness_uses_supported_preflight_and_exact_env(self):
+        # Contract test for Astra Major 9a190139: NEVER call nonexistent `--exact`.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            cli = fake_root / 'scripts/performance/cli.py'
+            cli.parent.mkdir(parents=True)
+            log_file = fake_root / 'invocation.json'
+            cli.write_text(
+                'import json, os, sys\n'
+                'from pathlib import Path\n'
+                f'Path({str(log_file)!r}).write_text(json.dumps({{"argv": sys.argv[1:], '
+                '"exact_env": os.environ.get("AF_HARNESS_EXACT_RELEASE")}))\n'
+                'assert "--exact" not in sys.argv, "nonexistent --exact option must never be invoked"\n'
+                'assert sys.argv[1:] == ["harness-digest", "--preflight"]\n'
+                'assert os.environ.get("AF_HARNESS_EXACT_RELEASE") == "true"\n'
+                f'print({HARNESS_DIGEST!r})\n',
+                encoding='utf-8',
+            )
+            digest = ra.verify_exact_harness(fake_root)
+            self.assertEqual(digest, HARNESS_DIGEST)
+            recorded = json.loads(log_file.read_text(encoding='utf-8'))
+            self.assertEqual(recorded['argv'], ['harness-digest', '--preflight'])
+            self.assertEqual(recorded['exact_env'], 'true')
+
+
+class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
+    def test_reconcile_and_attest_workflows_enforce_b1_contracts(self):
+        reconcile_yml = (ROOT / '.github/workflows/reconcile-release.yml').read_text(encoding='utf-8')
+        self.assertIn('workflows: ["CI", "Release"]', reconcile_yml)
+        self.assertIn("cron: '*/5 * * * *'", reconcile_yml)
+        self.assertIn('group: release-executor-singleton', reconcile_yml)
+        self.assertIn('cancel-in-progress: false', reconcile_yml)
+        self.assertIn('scripts/release-queue.py', reconcile_yml)
+        self.assertIn('verify-chain', reconcile_yml)
+        self.assertIn('reconcile', reconcile_yml)
+
+        attest_yml = (ROOT / '.github/workflows/attest-release.yml').read_text(encoding='utf-8')
+        self.assertIn('workflows: ["CI"]', attest_yml)
+        self.assertIn('types: [completed]', attest_yml)
+        self.assertIn('attestations: write', attest_yml)
+        self.assertIn('id-token: write', attest_yml)
+        self.assertIn('ref: main', attest_yml)
+        self.assertIn('scripts/release-attestation.py verify-harness', attest_yml)
+        self.assertIn('scripts/release-attestation.py issue', attest_yml)
+        self.assertNotIn('--exact', attest_yml)
+
+    def test_ci_and_release_workflows_have_event_specific_guards_and_no_blanket_actor_block(self):
+        ci_yml = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        self.assertIn('merge_group:', ci_yml)
+        self.assertIn('types: [checks_requested]', ci_yml)
+        # Never apply a blanket actor exclusion that would block App-created release/pin PR CI.
+        self.assertNotIn("github.actor != 'af-release-bot[bot]'", ci_yml)
+
+        release_yml = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
+        self.assertIn('duplicate_intent_trigger', release_yml)
+        self.assertIn('reuse_attested', release_yml)
+        self.assertIn('group: release-executor-singleton', release_yml)
+        self.assertIn('!cancelled()', release_yml)
+        self.assertIn('AF_RELEASE_APP_ID', release_yml)
+
+    def test_pin_release_sh_refuses_github_token_disguised_as_app_token(self):
+        script = (ROOT / 'scripts/pin-release.sh').read_text(encoding='utf-8')
+        self.assertIn('RELEASE_PIN_AUTH', script)
+        self.assertIn('AF_RELEASE_APP_TOKEN', script)
+        self.assertIn('must not be GITHUB_TOKEN', script)
+
+
+if __name__ == '__main__':
+    unittest.main()

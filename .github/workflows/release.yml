@@ -39,6 +39,8 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       test_plan: ${{ steps.resolve.outputs.test_plan }}
+      duplicate_intent_trigger: ${{ steps.resolve.outputs.duplicate_intent_trigger }}
+      reuse_attested: ${{ steps.resolve.outputs.reuse_attested }}
       build_matrix: ${{ steps.platforms.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,11 +54,26 @@ jobs:
         run: |
           matrix="$(python3 -I scripts/release_policy.py --matrix)"
           printf 'build_matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - name: Mint least-privilege release App token (when configured)
+        id: app-token
+        if: vars.AF_RELEASE_APP_ID != ''
+        env:
+          AF_RELEASE_APP_ID: ${{ vars.AF_RELEASE_APP_ID }}
+          AF_RELEASE_APP_PRIVATE_KEY: ${{ secrets.AF_RELEASE_APP_PRIVATE_KEY }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$AF_RELEASE_APP_PRIVATE_KEY" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+              --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+          fi
       - name: Decide whether this commit is a release, and tag it
         id: resolve
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           GH_REPO: ${{ github.repository }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          AF_ENABLE_EXACT_SHA_REUSE: ${{ vars.AF_ENABLE_EXACT_SHA_REUSE || 'false' }}
         run: bash scripts/resolve-release.sh
       - name: Retain immutable release test selection
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -69,6 +86,7 @@ jobs:
   # github.sha is the exact commit just tagged by resolve (or the pushed tag commit).
   check:
     needs: resolve
+    if: needs.resolve.outputs.duplicate_intent_trigger != 'true' && needs.resolve.outputs.reuse_attested != 'true'
     uses: ./.github/workflows/validate.yml
     with:
       release: ${{ needs.resolve.outputs.tag != '' }}
@@ -78,7 +96,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: resolve
-    if: needs.resolve.outputs.tag != ''
+    if: needs.resolve.outputs.tag != '' && needs.resolve.outputs.duplicate_intent_trigger != 'true' && needs.resolve.outputs.reuse_attested != 'true'
     strategy:
       fail-fast: true
       matrix: ${{ fromJSON(needs.resolve.outputs.build_matrix) }}
@@ -185,6 +203,16 @@ jobs:
   publish:
     name: sign and publish
     needs: [resolve, check, build]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' && (
+        (needs.check.result == 'success' && needs.build.result == 'success') ||
+        (needs.check.result == 'skipped' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true')
+      )
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -299,16 +327,44 @@ jobs:
     # Stable display identity used by the performance handoff; success means PR preparation.
     name: pin the release in .af/af.lock
     needs: [resolve, publish]
-    if: needs.resolve.outputs.tag != ''
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.publish.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true'
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
-      contents: read # branch push and PR use the scoped PAT, never GITHUB_TOKEN
+      contents: read # branch push and PR use least-privilege App token or scoped PAT, never GITHUB_TOKEN
     steps:
+      - name: Mint least-privilege release App token (when configured)
+        id: app-token
+        if: vars.AF_RELEASE_APP_ID != ''
+        env:
+          AF_RELEASE_APP_ID: ${{ vars.AF_RELEASE_APP_ID }}
+          AF_RELEASE_APP_PRIVATE_KEY: ${{ secrets.AF_RELEASE_APP_PRIVATE_KEY }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$AF_RELEASE_APP_PRIVATE_KEY" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+              --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+          fi
       - name: Require CI-triggering pin credentials
         env:
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
         run: |
-          [[ "$RELEASE_PIN_TOKEN" == github_pat_* ]] || { echo "RELEASE_PIN_TOKEN must be a fine-grained PAT for this repository with Contents: write and Pull requests: write; GITHUB_TOKEN cannot trigger PR CI" >&2; exit 1; }
+          if [[ -n "$AF_RELEASE_APP_TOKEN" && "$AF_RELEASE_APP_TOKEN" == ghs_* ]]; then
+            echo "pin: using least-privilege GitHub App installation token"
+          elif [[ "$RELEASE_PIN_TOKEN" == github_pat_* ]]; then
+            echo "pin: using fine-grained RELEASE_PIN_TOKEN"
+          else
+            echo "RELEASE_PIN_TOKEN must be a fine-grained PAT (or AF_RELEASE_APP_ID/AF_RELEASE_APP_PRIVATE_KEY GitHub App) for this repository with Contents: write and Pull requests: write; GITHUB_TOKEN cannot trigger PR CI" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
@@ -324,6 +380,8 @@ jobs:
       - name: Open the pin-only PR for CI and human merge
         shell: bash
         env:
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_PIN_AUTH: ${{ steps.app-token.outputs.token != '' && 'github-app' || 'pat' }}
           RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |

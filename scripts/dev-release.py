@@ -1373,8 +1373,17 @@ class Controller:
             self.unchanged_main()
             self.select_version(p['source'], p['version'])
             self.merge_prerequisite()
-            self.receipt('merge', 'intent', number=pr['number'])
-            self.gh('pr', 'merge', str(pr['number']), '--squash', '--match-head-commit', self.state['candidate'])
+            merge_method = getattr(self.args, 'merge_method', 'squash') or 'squash'
+            self.receipt('merge', 'intent', number=pr['number'], merge_method=merge_method)
+            if merge_method == 'merge-queue':
+                # SHA-preserving merge queue: enqueue with merge-commit method (never squash/rebase).
+                self.gh('pr', 'merge', str(pr['number']), '--auto', '--merge',
+                        '--match-head-commit', self.state['candidate'])
+            elif merge_method == 'ff-only':
+                # SHA-preserving fast-forward promotion while main == source.
+                self.git('push', 'origin', self.state['candidate'] + ':refs/heads/main')
+            else:
+                self.gh('pr', 'merge', str(pr['number']), '--squash', '--match-head-commit', self.state['candidate'])
             pr = self.find_pr()
             if not pr or pr['state'] != 'MERGED':
                 self.receipt('merge', 'waiting', commit=self.state['candidate'],
@@ -1388,7 +1397,15 @@ class Controller:
                 or self.git('show', '-s', '--format=%P', merged).split()[:1] != [p['source']]):
             raise Refusal('merge_source_conflict: merged bytes/lineage differ; evidence cannot be reused')
         self.state['merged'] = merged
-        self.receipt('merge', 'complete', commit=merged, url=pr['url'])
+        self.state['commit_identities'] = {
+            'pr_head_sha': self.state.get('candidate'),
+            'synthetic_merge_sha': None,
+            'merge_group_sha': merged if (getattr(self.args, 'merge_method', 'squash') == 'merge-queue') else None,
+            'landed_sha': merged,
+            'peeled_tag_sha': None,
+        }
+        self.receipt('merge', 'complete', commit=merged, url=pr['url'],
+                     sha_preserved=(merged == self.state.get('candidate')))
         self.artifacts()
 
     def publication_runs(self):
@@ -1534,6 +1551,8 @@ def main():
     parser.add_argument('--remote', help='credential-free Git URL; defaults to GitHub HTTPS')
     parser.add_argument('--state', type=Path, help='owned private directory outside source')
     parser.add_argument('--profile', choices=('fast', 'full'), help='hosted CI validation profile (default fast)')
+    parser.add_argument('--merge-method', choices=('squash', 'merge-queue', 'ff-only'), default='squash',
+                        help='release PR promotion method (default squash; merge-queue/ff-only preserve exact SHA)')
     parser.add_argument('--source', help='optional required exact fetched main SHA')
     parser.add_argument('--version', help='exact RC version or explicit stable promotion')
     parser.add_argument('--format', choices=('json', 'markdown'), default='markdown')

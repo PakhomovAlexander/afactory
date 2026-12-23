@@ -92,10 +92,45 @@ fi
 if [[ -n "$tag" ]]; then check_release_source; fi
 prerelease=false
 [[ "$version" == *-* ]] && prerelease=true
+duplicate_intent_trigger=false
+reuse_attested=false
+if [[ -n "$tag" && "${AF_ENABLE_DURABLE_RELEASE_QUEUE:-false}" == "true" ]]; then
+  queue_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-queue.py"
+  trigger_event="push_main"
+  [[ "$GITHUB_REF_TYPE" == tag ]] && trigger_event="push_tag"
+  dedup_out="$(mktemp)"
+  python3 -I "$queue_script" --repo "${GH_REPO:-${GITHUB_REPOSITORY:-}}" dedup-trigger \
+    --tag "$tag" --sha "$head" --run-id "${GITHUB_RUN_ID:-0}" \
+    --event "$trigger_event" --version "$version" --github-output "$dedup_out" >/dev/null
+  duplicate_intent_trigger="$(sed -n 's/^duplicate_intent_trigger=//p' "$dedup_out" | tail -1)"
+  rm -f "$dedup_out"
+  [[ "$duplicate_intent_trigger" == "true" ]] || duplicate_intent_trigger=false
+fi
+mkdir -p target/release-tests
+python3 "$policy" resolve "$head" "$version" "$tag" target/release-tests/plan.json
+if [[ -n "$tag" && "${AF_ENABLE_EXACT_SHA_REUSE:-false}" == "true" &&
+      -n "${AF_RELEASE_ATTESTATION_FILE:-}" && -n "${AF_RELEASE_ATTESTATION_SIG:-}" &&
+      -n "${AF_RELEASE_TAG_BINDING_FILE:-}" ]]; then
+  attest_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-attestation.py"
+  attest_out="$(mktemp)"
+  python3 -I "$attest_script" verify \
+    --attestation "$AF_RELEASE_ATTESTATION_FILE" \
+    --signature "$AF_RELEASE_ATTESTATION_SIG" \
+    --public-key "${AF_RELEASE_ATTESTATION_PUBKEY:-crates/af/keys/release.pub}" \
+    --remote-tag-binding "$AF_RELEASE_TAG_BINDING_FILE" \
+    --final-tagged-plan target/release-tests/plan.json \
+    --repository "${GH_REPO:-${GITHUB_REPOSITORY:-}}" \
+    --trusted-orchestration-sha "${AF_TRUSTED_ORCHESTRATION_SHA:-$head}" \
+    --min-revocation-epoch "${AF_ATTESTATION_REVOCATION_EPOCH:-1}" \
+    --github-output "$attest_out" >/dev/null || true
+  reuse_attested="$(sed -n 's/^reuse_attested=//p' "$attest_out" | tail -1)"
+  rm -f "$attest_out"
+  [[ "$reuse_attested" == "true" ]] || reuse_attested=false
+fi
 {
   echo "tag=$tag"
   echo "version=$version"
   echo "prerelease=$prerelease"
+  echo "duplicate_intent_trigger=$duplicate_intent_trigger"
+  echo "reuse_attested=$reuse_attested"
 } >> "$GITHUB_OUTPUT"
-mkdir -p target/release-tests
-python3 "$policy" resolve "$head" "$version" "$tag" target/release-tests/plan.json
