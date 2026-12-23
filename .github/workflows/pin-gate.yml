@@ -6,6 +6,7 @@
 # published GitHub Release asset reconciliation regardless of `AF_ENABLE_PIN_FAST_PATH`,
 # which controls only whether extra workspace build steps are skipped for proven pin-only diffs.
 name: Pin Gate
+run-name: "Pin Gate #${{ github.event_name == 'merge_group' && format('mg:{0}', github.event.merge_group.head_sha) || format('pr:{0}:{1}', github.event.pull_request.number, github.event.pull_request.head.sha) }}"
 
 on:
   pull_request_target:
@@ -79,6 +80,6 @@ jobs:
         if: always() && !cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pin-gate-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pin-gate-receipt-${{ github.event_name == 'merge_group' && format('mg-{0}-{1}', github.run_id, github.run_attempt) || format('pr-{0}-{1}-{2}', github.event.pull_request.number, github.run_id, github.run_attempt) }}
           path: ${{ runner.temp }}/pin-gate-receipt.json
           if-no-files-found: error

@@ -145,8 +145,12 @@ jobs:
           AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           AF_HARNESS_EXACT_RELEASE: ${{ inputs.exact_release }}
           AF_PIN_PUBLISHED_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "$EVENT_NAME" = merge_group ] && [ -n "$AF_HARNESS_PR_BASE" ]; then
+            git cat-file -e "$AF_HARNESS_PR_BASE^{commit}" || git fetch --no-tags origin "$AF_HARNESS_PR_BASE"
+          fi
           make fmt lint base-check
           python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
           python3 scripts/ci-step.py --stage release release-smoke bash scripts/release-smoke.sh target/debug/af

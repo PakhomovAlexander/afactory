@@ -12,7 +12,10 @@ failure-recovery procedures for AFactory's B7 release and CI gate architecture:
   taking the pin fast path, full CI (mixed pin + code), or after rollback.
 - **Canonical `ci / gate-verdict` check-run publisher** (`.github/workflows/gate-verdict.yml`,
   `scripts/publish-gate-verdict.py`) supporting both `pull_request` and `merge_group` with single
-  monotonic candidate generation fencing across `Pin Gate`, `CI`, and `PR report`.
+  monotonic candidate generation fencing (persisted and re-checked via `ci / gate-verdict`
+  check-run metadata), cross-attempt CI job resolution, multi-PR isolation on `pull_request_target`,
+  and post-refresh `af.pr-report-receipt/1` bindings emitted by `.github/workflows/pr-report.yml`'s
+  read-only `report-receipt` job.
 - **Release controller job-name compatibility** in `scripts/dev-release.py` across shadow and
   cutover topologies (Linux-only `check (ubuntu-latest)` aggregation and separated `sign-bundle` /
   `qualify-exact-payload` / `qualify-aggregate` / `publish` jobs with independent Pin policy).

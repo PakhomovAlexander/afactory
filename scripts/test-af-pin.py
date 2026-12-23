@@ -1580,10 +1580,11 @@ class TrustedPinClassifierAndReconciliation(unittest.TestCase):
         finally:
             self.env.pop('PROVENANCE', None)
 
-        # Missing published repo fails closed under --pin-fast-path and --reconcile-published.
+        # Missing published repo fails closed under --pin-fast-path, --reconcile-published,
+        # object-level --head check, and full CI (GITHUB_ACTIONS=true).
         self.git('checkout', '-q', 'pin-for-mismatch')
         no_repo_env = {k: v for k, v in self.env.items()
-                       if k not in ('GH_REPO', 'AF_PIN_PUBLISHED_REPO', 'GITHUB_REPOSITORY')}
+                       if k not in ('GH_REPO', 'AF_PIN_PUBLISHED_REPO', 'GITHUB_REPOSITORY', 'GITHUB_ACTIONS')}
         no_repo_env['AF_PIN_TARGET_BASE'] = self.base_sha
         for flag in ('--pin-fast-path', '--reconcile-published'):
             res_nr = subprocess.run(
@@ -1592,7 +1593,19 @@ class TrustedPinClassifierAndReconciliation(unittest.TestCase):
             )
             self.assertEqual(res_nr.returncode, 1, flag)
             self.assertIn('valid GitHub OWNER/REPO', res_nr.stderr)
+        res_gha = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check'],
+            cwd=self.repo, env={**no_repo_env, 'GITHUB_ACTIONS': 'true'}, capture_output=True, text=True,
+        )
+        self.assertEqual(res_gha.returncode, 1)
+        self.assertIn('valid GitHub OWNER/REPO', res_gha.stderr)
         self.git('checkout', '-q', 'main')
+        res_rev = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check', '--base', self.base_sha, '--head', head_sha],
+            cwd=self.repo, env=no_repo_env, capture_output=True, text=True,
+        )
+        self.assertEqual(res_rev.returncode, 1)
+        self.assertIn('valid GitHub OWNER/REPO', res_rev.stderr)
 
     def test_pin_gate_workflow_enforces_trusted_base_and_object_only_fetch(self):
         wf = (SCRIPTS.parent / '.github/workflows/pin-gate.yml').read_text()

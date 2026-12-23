@@ -4490,13 +4490,14 @@ class B7JobNameConsumerTests(unittest.TestCase):
             {'name': 'pin the release in .af/af.lock', 'conclusion': 'failure'},
         ]))
 
-        # Separated B7 Stable with skipped qualify-aggregate MUST REFUSE!
-        with self.assertRaisesRegex(self.mod.Refusal, 'stable release cannot skip exact-payload qualification'):
-            run_pub('0.16.0', [
-                {'name': 'sign release bundle', 'conclusion': 'success'},
-                {'name': 'aggregate exact-payload qualification', 'conclusion': 'skipped'},
-                {'name': 'publish', 'conclusion': 'success'},
-            ])
+        # Separated B7 Stable with skipped qualify-aggregate or qualify-exact-payload MUST REFUSE!
+        for skipped_name in ('aggregate exact-payload qualification', 'qualify-exact-payload (linux)'):
+            with self.assertRaisesRegex(self.mod.Refusal, 'stable release cannot skip exact-payload qualification'):
+                run_pub('0.16.0', [
+                    {'name': 'sign release bundle', 'conclusion': 'success'},
+                    {'name': skipped_name, 'conclusion': 'skipped'},
+                    {'name': 'publish', 'conclusion': 'success'},
+                ])
 
         # Separated B7 Stable with failed qualify job MUST REFUSE!
         with self.assertRaisesRegex(self.mod.Refusal, 'release_workflow_failed'):

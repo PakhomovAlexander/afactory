@@ -910,6 +910,7 @@ def check(
             or reconcile_published
             or effective_repo
             or env_flag("AF_PIN_REQUIRE_PUBLISHED", default=False)
+            or env_flag("GITHUB_ACTIONS", default=False)
         )
     )
     if not problems:
@@ -1021,7 +1022,7 @@ def main(argv):
                 base_sha,
                 head_rev,
                 published_repo=published_repo,
-                reconcile_published=True if (reconcile_published or pin_fast_path or published_repo) else False,
+                reconcile_published=True,
                 pin_fast_path=pin_fast_path,
                 fast_path_enabled=env_flag("AF_ENABLE_PIN_FAST_PATH", default=False),
             )

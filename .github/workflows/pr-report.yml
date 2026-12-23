@@ -20,6 +20,7 @@
 # refused write fails the check as before, with the block to paste. GitHub starts no run for an
 # edit made with the job's token; a run that did would find the block equal and write nothing.
 name: PR report
+run-name: "PR report #pr:${{ github.event.pull_request.number }}:${{ github.event.pull_request.head.sha }}"
 
 on:
   pull_request_target:
@@ -154,3 +155,83 @@ jobs:
           python3 -I scripts/check-afl-pr-report.py --event "$GITHUB_EVENT_PATH" \
             --live "$RUNNER_TEMP/afl-pr.json" --repository "$REPO" --af target/debug/af \
             --verdict "$GITHUB_OUTPUT"
+
+  report-receipt:
+    name: PR report receipt
+    needs: [report, afl-report]
+    if: ${{ !cancelled() && needs.report.result == 'success' && needs.afl-report.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch pull request commits as Git objects only
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "refs/pull/$NUMBER/head"
+          git cat-file -e "$HEAD_SHA^{commit}" || git fetch --no-tags origin "$HEAD_SHA"
+      - name: Revalidate post-refresh PR body and emit trusted report receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AFL_VERDICT: ${{ needs.afl-report.outputs.verdict }}
+        run: |
+          set -euo pipefail
+          case "$AFL_VERDICT" in
+            verified|not-required) ;;
+            *)
+              echo "PR report receipt: invalid AFL verdict '$AFL_VERDICT'" >&2
+              exit 1
+              ;;
+          esac
+          gh api "repos/$REPO/pulls/$NUMBER" > "$RUNNER_TEMP/live-pr.json"
+          python3 -I - "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/live-pr.json" "$RUNNER_TEMP/live-event.json" "$RUNNER_TEMP/live-body.md" "$RUNNER_TEMP/receipt-meta.env" <<'PY'
+          import importlib.util, json, pathlib, sys
+          event = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+          live = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
+          ev_pr = event['pull_request']
+          if live['number'] != ev_pr['number']:
+              raise SystemExit('PR number differs from event payload')
+          if live['base']['sha'] != ev_pr['base']['sha'] or live['head']['sha'] != ev_pr['head']['sha']:
+              raise SystemExit('PR base or head SHA changed before receipt emission')
+          live_event = {'pull_request': live, 'repository': event.get('repository', {})}
+          pathlib.Path(sys.argv[3]).write_text(json.dumps(live_event), encoding='utf-8')
+          pathlib.Path(sys.argv[4]).write_text(live.get('body') or '', encoding='utf-8', newline='')
+          spec = importlib.util.spec_from_file_location('check_pr_report', 'scripts/check-pr-report.py')
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          exempt = mod.exemption(live_event) is not None
+          pathlib.Path(sys.argv[5]).write_text(f"EXEMPT={'true' if exempt else 'false'}\n", encoding='utf-8')
+          PY
+          source "$RUNNER_TEMP/receipt-meta.env"
+          python3 -I scripts/check-pr-report.py --event "$RUNNER_TEMP/live-event.json"
+          python3 -I scripts/publish-gate-verdict.py pr-report-receipt \
+            --repo "$REPO" \
+            --pr-number "$NUMBER" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --body-file "$RUNNER_TEMP/live-body.md" \
+            --exempt "$EXEMPT" \
+            --afl-verdict "$AFL_VERDICT" \
+            --native-verdict pass \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/pr-report-receipt.json"
+      - name: Retain immutable PR report receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-report-receipt-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-report-receipt.json
+          if-no-files-found: error

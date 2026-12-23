@@ -432,9 +432,20 @@ class GateVerdictTests(unittest.TestCase):
         self.assertIn("pull_request_target:", gv)
         self.assertIn("merge_group:", gv)
         self.assertIn("cancel-in-progress: false", gv)
+        self.assertIn("github.event.workflow_job.workflow_name", gv)
         self.assertIn("AF_ENABLE_CANONICAL_VERDICT", gv)
         self.assertIn("AF_ENABLE_PIN_FAST_PATH", gv)
         self.assertIn("scripts/publish-gate-verdict.py", gv)
+
+        pr_rep = (ROOT / ".github/workflows/pr-report.yml").read_text()
+        self.assertIn("run-name:", pr_rep)
+        self.assertIn("report-receipt:", pr_rep)
+        self.assertIn("scripts/publish-gate-verdict.py pr-report-receipt", pr_rep)
+        self.assertIn("pr-report-receipt-${{ github.event.pull_request.number }}-", pr_rep)
+
+        pg = (ROOT / ".github/workflows/pin-gate.yml").read_text()
+        self.assertIn("run-name:", pg)
+        self.assertIn("pin-gate-receipt-", pg)
 
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("merge_group:", ci)
@@ -442,12 +453,227 @@ class GateVerdictTests(unittest.TestCase):
         val = (ROOT / ".github/workflows/validate.yml").read_text()
         self.assertIn('elif [ "$EVENT_NAME" = merge_group ]; then', val)
         self.assertIn("AF_PIN_PUBLISHED_REPO:", val)
+        self.assertIn('if [ "$EVENT_NAME" = merge_group ]', val)
 
         runbook = (ROOT / "docs/release-runbook.md").read_text()
         self.assertIn("AF_ENABLE_PIN_FAST_PATH", runbook)
         self.assertIn("AF_ENABLE_CANONICAL_VERDICT", runbook)
         self.assertIn("ci / gate-verdict", runbook)
         self.assertIn("AF_HARNESS_EXACT_RELEASE=true", runbook)
+
+    def test_live_collection_isolates_concurrent_prs_on_same_base_sha(self):
+        pr42_body = "## What\nPR 42.\n\n## Why\nReason 42.\n"
+        pr43_body = "## What\nPR 43.\n\n## Why\nReason 43.\n"
+        pin42 = make_pin_receipt(base_sha=BASE_SHA, head_sha=HEAD_SHA)
+        pin43 = make_pin_receipt(base_sha=BASE_SHA, head_sha=PR2_HEAD_SHA)
+        pin43["pr_number"] = 43
+        rep42 = make_pr_report(pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, body=pr42_body)["receipt"]
+        rep43 = make_pr_report(pr_number=43, base_sha=BASE_SHA, head_sha=PR2_HEAD_SHA, body=pr43_body)["receipt"]
+
+        api_responses = {
+            "repos/fixture/repo/pulls/42": {
+                "number": 42,
+                "base": {"sha": BASE_SHA},
+                "head": {"sha": HEAD_SHA, "ref": "feat/42"},
+                "body": pr42_body,
+                "draft": False,
+                "labels": [],
+            },
+            f"repos/fixture/repo/actions/workflows/ci.yml/runs?head_sha={HEAD_SHA}&per_page=50&event=pull_request": {
+                "workflow_runs": [{
+                    "id": 100, "run_attempt": 1, "event": "pull_request",
+                    "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success",
+                }],
+            },
+            "repos/fixture/repo/actions/runs/100/attempts/1/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "validation / lint", "status": "completed", "conclusion": "success"},
+                    {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+                ],
+            },
+            # PR #43 ran MORE RECENTLY (higher run ID) on the SAME base_sha!
+            "repos/fixture/repo/actions/workflows/pin-gate.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [
+                    {
+                        "id": 302, "run_attempt": 1, "event": "pull_request_target",
+                        "head_sha": BASE_SHA, "status": "completed", "conclusion": "failure",
+                        "display_title": f"Pin Gate #pr:43:{PR2_HEAD_SHA}",
+                    },
+                    {
+                        "id": 301, "run_attempt": 1, "event": "pull_request_target",
+                        "head_sha": BASE_SHA, "status": "completed", "conclusion": "success",
+                        "display_title": f"Pin Gate #pr:42:{HEAD_SHA}",
+                    },
+                ],
+            },
+            "repos/fixture/repo/actions/workflows/pr-report.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [
+                    {
+                        "id": 202, "run_attempt": 1, "event": "pull_request_target",
+                        "head_sha": BASE_SHA, "status": "completed", "conclusion": "failure",
+                        "display_title": f"PR report #pr:43:{PR2_HEAD_SHA}",
+                    },
+                    {
+                        "id": 201, "run_attempt": 1, "event": "pull_request_target",
+                        "head_sha": BASE_SHA, "status": "completed", "conclusion": "success",
+                        "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                    },
+                ],
+            },
+        }
+        artifacts = {
+            (301, "pin-gate-receipt-pr-42-"): pin42,
+            (302, "pin-gate-receipt-pr-43-"): pin43,
+            (201, "pr-report-receipt-42-"): rep42,
+            (202, "pr-report-receipt-43-"): rep43,
+        }
+
+        def fake_api(endpoint, *, method="GET", body=None):
+            self.assertEqual(method, "GET")
+            if endpoint not in api_responses:
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+            return api_responses[endpoint]
+
+        def fake_art(repo, run_id, prefix, filename):
+            return artifacts.get((run_id, prefix))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "event.json"
+            # Trigger via workflow_run from PR report (head_sha=BASE_SHA, empty pull_requests list!)
+            ev_path.write_text(json.dumps({
+                "workflow_run": {
+                    "id": 201,
+                    "event": "pull_request_target",
+                    "head_sha": BASE_SHA,
+                    "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                    "pull_requests": [],
+                }
+            }))
+            snap = pgv.collect_live_snapshot(
+                "fixture/repo", ev_path, event_name="workflow_run", mode="enforcing",
+                api_caller=fake_api, artifact_loader=fake_art,
+            )
+            self.assertEqual(snap["pr"]["number"], 42)
+            self.assertEqual(snap["pin_gate"]["run_id"], 301)
+            self.assertEqual(snap["pr_report"]["run_id"], 201)
+            verdict, _ = pgv.evaluate_gate_verdict(snap)
+            self.assertEqual(verdict["conclusion"], "success")
+
+    def test_live_workflow_job_trigger_and_cross_attempt_ci_jobs(self):
+        pr_body = "## What\nChange.\n\n## Why\nReason.\n"
+        pin42 = make_pin_receipt(base_sha=BASE_SHA, head_sha=HEAD_SHA)
+        rep42 = make_pr_report(pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, body=pr_body)["receipt"]
+
+        api_responses = {
+            "repos/fixture/repo/actions/runs/100": {
+                "id": 100, "run_attempt": 2, "event": "pull_request",
+                "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success",
+                "pull_requests": [{"number": 42}],
+            },
+            "repos/fixture/repo/pulls/42": {
+                "number": 42, "base": {"sha": BASE_SHA},
+                "head": {"sha": HEAD_SHA, "ref": "feat/42"},
+                "body": pr_body, "draft": False, "labels": [],
+            },
+            f"repos/fixture/repo/actions/workflows/ci.yml/runs?head_sha={HEAD_SHA}&per_page=50&event=pull_request": {
+                "workflow_runs": [{
+                    "id": 100, "run_attempt": 2, "event": "pull_request",
+                    "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success",
+                }],
+            },
+            # Attempt 1: lint passed, check failed. Attempt 2: only check reran and passed.
+            "repos/fixture/repo/actions/runs/100/attempts/1/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "validation / lint", "status": "completed", "conclusion": "success"},
+                    {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "failure"},
+                ],
+            },
+            "repos/fixture/repo/actions/runs/100/attempts/2/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+                ],
+            },
+            "repos/fixture/repo/actions/workflows/pin-gate.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 301, "run_attempt": 1, "event": "pull_request_target",
+                    "head_sha": BASE_SHA, "status": "completed", "conclusion": "success",
+                    "display_title": f"Pin Gate #pr:42:{HEAD_SHA}",
+                }],
+            },
+            "repos/fixture/repo/actions/workflows/pr-report.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 201, "run_attempt": 1, "event": "pull_request_target",
+                    "head_sha": BASE_SHA, "status": "completed", "conclusion": "success",
+                    "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                }],
+            },
+        }
+        artifacts = {
+            (301, "pin-gate-receipt-pr-42-"): pin42,
+            (201, "pr-report-receipt-42-"): rep42,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "job-event.json"
+            ev_path.write_text(json.dumps({
+                "workflow_job": {"run_id": 100, "status": "completed", "workflow_name": "CI"}
+            }))
+            snap = pgv.collect_live_snapshot(
+                "fixture/repo", ev_path, event_name="workflow_job", mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, pref, fn: artifacts.get((rid, pref)),
+            )
+            verdict, _ = pgv.evaluate_gate_verdict(snap)
+            self.assertEqual(verdict["conclusion"], "success")
+
+            # Now simulate attempt 2 failure invalidating attempt 1 pass!
+            api_responses["repos/fixture/repo/actions/runs/100/attempts/1/jobs?per_page=100"]["jobs"][1]["conclusion"] = "success"
+            api_responses["repos/fixture/repo/actions/runs/100/attempts/2/jobs?per_page=100"]["jobs"][0]["conclusion"] = "failure"
+            snap_bad = pgv.collect_live_snapshot(
+                "fixture/repo", ev_path, event_name="workflow_job", mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, pref, fn: artifacts.get((rid, pref)),
+            )
+            verdict_bad, _ = pgv.evaluate_gate_verdict(snap_bad)
+            self.assertEqual(verdict_bad["conclusion"], "failure")
+
+    def test_check_run_generation_state_roundtrip_and_pre_publish_recheck(self):
+        snap = make_pr_snapshot()
+        verdict, state = pgv.evaluate_gate_verdict(snap)
+        published_runs = []
+
+        def fake_api(endpoint, *, method="GET", body=None):
+            if method == "POST" and endpoint == "repos/fixture/repo/check-runs":
+                published_runs.append(body)
+                return {"id": 900 + len(published_runs)}
+            if method == "GET" and "/check-runs?" in endpoint:
+                return {"check_runs": published_runs}
+            raise AssertionError(f"unexpected call: {method} {endpoint}")
+
+        res1 = pgv.publish_check_run(
+            "fixture/repo", verdict, gen_state=state, recheck_live_generation=True, api_caller=fake_api
+        )
+        self.assertTrue(res1["published"])
+        self.assertEqual(res1["payload"]["external_id"], "af-gate-verdict:gen:1")
+
+        loaded = pgv.load_check_run_state("fixture/repo", HEAD_SHA, api_caller=fake_api)
+        self.assertEqual(loaded["generation"], 1)
+        self.assertEqual(loaded["last_published_conclusion"], "success")
+
+        # Simulate concurrent newer generation (gen=2) written to check-runs before gen=1 finishes publishing!
+        state2 = dict(state, generation=2, last_published_status="in_progress", last_published_conclusion=None)
+        published_runs.append({
+            "name": pgv.CHECK_RUN_NAME,
+            "head_sha": HEAD_SHA,
+            "status": "in_progress",
+            "output": {"title": "gen 2", "summary": "gen 2", "text": pgv.encode_generation_state_marker(state2)},
+        })
+        res_stale = pgv.publish_check_run(
+            "fixture/repo", verdict, gen_state=state, recheck_live_generation=True, api_caller=fake_api
+        )
+        self.assertFalse(res_stale["published"])
+        self.assertTrue(res_stale["stale_generation_rejected"])
+        self.assertEqual(res_stale["live_generation"], 2)
 
 
 if __name__ == "__main__":

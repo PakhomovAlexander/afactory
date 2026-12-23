@@ -39,6 +39,10 @@ GENERATION_STATE_SCHEMA = "af.gate-verdict-generation/1"
 SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
+_PR_TITLE_RE = re.compile(r"#pr:([1-9][0-9]*):([0-9a-f]{40}(?:[0-9a-f]{24})?)\b")
+_MG_TITLE_RE = re.compile(r"#mg:([0-9a-f]{40}(?:[0-9a-f]{24})?)\b")
+STATE_MARKER_PREFIX = "<!-- af-gate-verdict-state:v1 "
+STATE_MARKER_SUFFIX = " -->"
 
 FAILURE_CONCLUSIONS = frozenset({
     "failure",
@@ -728,8 +732,65 @@ def _gh_api_json(endpoint, *, method="GET", body=None):
     return json.loads(result.stdout.decode("utf-8")) if result.stdout.strip() else {}
 
 
-def _download_json_artifact(repo, run_id, prefix, filename):
-    listing = _gh_api_json(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
+def parse_trusted_run_title(title):
+    """Parse trusted run-name identity (`#pr:<num>:<head_sha>` or `#mg:<head_sha>`)."""
+    if not isinstance(title, str):
+        return None, None, None
+    m_pr = _PR_TITLE_RE.search(title)
+    if m_pr:
+        return "pr", int(m_pr.group(1)), m_pr.group(2)
+    m_mg = _MG_TITLE_RE.search(title)
+    if m_mg:
+        return "mg", None, m_mg.group(1)
+    return None, None, None
+
+
+def encode_generation_state_marker(gen_state):
+    raw = json.dumps(gen_state, sort_keys=True, separators=(",", ":"))
+    return f"{STATE_MARKER_PREFIX}{raw}{STATE_MARKER_SUFFIX}"
+
+
+def decode_generation_state_marker(text):
+    if not isinstance(text, str):
+        return None
+    start = text.find(STATE_MARKER_PREFIX)
+    if start == -1:
+        return None
+    body_start = start + len(STATE_MARKER_PREFIX)
+    end = text.find(STATE_MARKER_SUFFIX, body_start)
+    if end == -1:
+        return None
+    try:
+        parsed = json.loads(text[body_start:end])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("schema") != GENERATION_STATE_SCHEMA:
+        return None
+    if type(parsed.get("generation")) is not int or parsed["generation"] < 1:
+        return None
+    return parsed
+
+
+def load_check_run_state(repo, head_sha, *, api_caller=None):
+    """Read the highest persisted generation state from existing `ci / gate-verdict` check-runs."""
+    caller = api_caller or _gh_api_json
+    encoded_name = CHECK_RUN_NAME.replace(" ", "%20").replace("/", "%2F")
+    data = caller(f"repos/{repo}/commits/{head_sha}/check-runs?check_name={encoded_name}&per_page=50")
+    best = None
+    for cr in data.get("check_runs", []):
+        if not isinstance(cr, dict) or cr.get("name") != CHECK_RUN_NAME:
+            continue
+        state = decode_generation_state_marker((cr.get("output") or {}).get("text"))
+        if state is None or state.get("head_sha") != head_sha:
+            continue
+        if best is None or int(state["generation"]) > int(best["generation"]):
+            best = state
+    return best
+
+
+def _download_json_artifact(repo, run_id, prefix, filename, *, api_caller=None):
+    caller = api_caller or _gh_api_json
+    listing = caller(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100")
     matches = [
         art for art in listing.get("artifacts", [])
         if isinstance(art.get("name"), str) and art["name"].startswith(prefix) and not art.get("expired")
@@ -751,123 +812,176 @@ def _download_json_artifact(repo, run_id, prefix, filename):
         return json.loads(bundle.read(filename).decode("utf-8"))
 
 
-def _latest_workflow_run(repo, workflow_file, head_sha, event=None):
+def _latest_workflow_run(repo, workflow_file, head_sha, event=None, *, api_caller=None):
+    caller = api_caller or _gh_api_json
     query = f"head_sha={head_sha}&per_page=50"
     if event:
         query += f"&event={event}"
-    data = _gh_api_json(f"repos/{repo}/actions/workflows/{workflow_file}/runs?{query}")
+    data = caller(f"repos/{repo}/actions/workflows/{workflow_file}/runs?{query}")
     runs = [r for r in data.get("workflow_runs", []) if r.get("head_sha") == head_sha]
     if not runs:
         return None
     return max(runs, key=lambda r: (int(r["id"]), int(r.get("run_attempt", 1))))
 
 
-def collect_live_snapshot(repo, event_path, *, event_name="", fast_path_enabled=False, mode="shadow"):
-    payload = json.loads(Path(event_path).read_bytes().decode("utf-8"))
-    if "merge_group" in payload and (event_name == "merge_group" or "pull_request" not in payload):
-        mg = payload["merge_group"]
-        base_sha = mg["base_sha"]
-        head_sha = mg["head_sha"]
-        compare = _gh_api_json(f"repos/{repo}/compare/{base_sha}...{head_sha}")
-        pr_map = {}
-        unmapped = []
-        for commit in compare.get("commits", []):
-            sha = commit["sha"]
-            parents = commit.get("parents") or []
-            pulls = _gh_api_json(f"repos/{repo}/commits/{sha}/pulls")
-            if not pulls:
-                if len(parents) <= 1:
-                    unmapped.append(sha)
+def _collect_ci_attempt_jobs(repo, run_id, current_attempt, *, api_caller=None):
+    """Collect authoritative CI jobs across attempts 1..=current_attempt (B4 attempt ledger).
+
+    Preserves untouched passing attempt-1 jobs on partial reruns while ensuring that any
+    later attempt (failed, cancelled, in-progress) strictly supersedes earlier attempts.
+    Duplicates within the same attempt are preserved so `_evaluate_ci_run` fails closed.
+    """
+    caller = api_caller or _gh_api_json
+    latest_by_name = {}
+    duplicates = []
+    for attempt in range(1, int(current_attempt) + 1):
+        resp = caller(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+        seen_in_attempt = set()
+        for job in resp.get("jobs", []):
+            if not isinstance(job, dict) or not isinstance(job.get("name"), str):
+                duplicates.append(job)
                 continue
-            for item in pulls:
-                pr_map[item["number"]] = item
-        included_prs = []
-        for pr_num in sorted(pr_map):
-            live_pr = _gh_api_json(f"repos/{repo}/pulls/{pr_num}")
-            pr_head = live_pr["head"]["sha"]
-            pr_base = live_pr["base"]["sha"]
-            pr_body_dig = body_sha256(live_pr.get("body") or "")
-            pr_rep_run = _latest_workflow_run(repo, "pr-report.yml", pr_base, event="pull_request_target")
-            pr_report_info = None
-            if pr_rep_run is not None:
-                receipt = _download_json_artifact(
-                    repo, pr_rep_run["id"], f"pr-report-receipt-{pr_num}-", "pr-report-receipt.json"
-                )
-                pr_report_info = {
-                    "run_id": pr_rep_run["id"],
-                    "run_attempt": pr_rep_run.get("run_attempt", 1),
-                    "status": pr_rep_run.get("status"),
-                    "conclusion": pr_rep_run.get("conclusion"),
+            name = job["name"]
+            entry = dict(job)
+            entry.setdefault("run_attempt", attempt)
+            if name in seen_in_attempt:
+                duplicates.append(entry)
+                continue
+            seen_in_attempt.add(name)
+            latest_by_name[name] = entry
+    return list(latest_by_name.values()) + duplicates
+
+
+def _latest_pr_target_run(
+    repo,
+    workflow_file,
+    *,
+    pr_number,
+    pr_head_sha,
+    pr_base_sha,
+    artifact_prefix,
+    artifact_file,
+    api_caller=None,
+    artifact_loader=None,
+):
+    """Find the newest `pull_request_target` run belonging specifically to `(pr_number, pr_head_sha)`.
+
+    Under `pull_request_target`, every PR targeting the same `main` commit shares `head_sha == pr_base_sha`.
+    We therefore match by trusted `display_title` (`#pr:<num>:<head_sha>`) and fallback artifact/PR
+    metadata, never attributing PR B's run to PR A.
+    """
+    caller = api_caller or _gh_api_json
+    loader = artifact_loader or (lambda r, rid, pref, fn: _download_json_artifact(r, rid, pref, fn, api_caller=caller))
+    data = caller(f"repos/{repo}/actions/workflows/{workflow_file}/runs?event=pull_request_target&per_page=100")
+    candidates = sorted(
+        data.get("workflow_runs", []),
+        key=lambda r: (int(r["id"]), int(r.get("run_attempt", 1))),
+        reverse=True,
+    )
+    for run in candidates:
+        kind, title_pr, title_head = parse_trusted_run_title(run.get("display_title", ""))
+        if kind == "pr":
+            if title_pr != pr_number or title_head != pr_head_sha:
+                continue
+            if pr_base_sha and run.get("head_sha") and run.get("head_sha") != pr_base_sha:
+                continue
+            receipt = loader(repo, run["id"], artifact_prefix, artifact_file)
+            return {
+                "run_id": run["id"],
+                "run_attempt": int(run.get("run_attempt", 1)),
+                "status": run.get("status"),
+                "conclusion": run.get("conclusion"),
+                "receipt": receipt,
+            }
+        if kind == "mg":
+            continue
+        # Legacy fallback (before trusted run-name): require base SHA match AND explicit PR binding.
+        if pr_base_sha and run.get("head_sha") != pr_base_sha:
+            continue
+        pr_nums = {
+            item.get("number")
+            for item in (run.get("pull_requests") or [])
+            if isinstance(item, dict)
+        }
+        receipt = loader(repo, run["id"], artifact_prefix, artifact_file)
+        if isinstance(receipt, dict):
+            if receipt.get("pr_number") == pr_number and receipt.get("head_sha") == pr_head_sha:
+                return {
+                    "run_id": run["id"],
+                    "run_attempt": int(run.get("run_attempt", 1)),
+                    "status": run.get("status"),
+                    "conclusion": run.get("conclusion"),
                     "receipt": receipt,
                 }
-            included_prs.append({
-                "number": pr_num,
-                "base_sha": pr_base,
-                "head_sha": pr_head,
-                "body_sha256": pr_body_dig,
-                "state": live_pr.get("state", "open"),
-                "pr_report": pr_report_info,
-            })
-        ci_run_raw = _latest_workflow_run(repo, "ci.yml", head_sha, event="merge_group")
-        pin_run_raw = _latest_workflow_run(repo, "pin-gate.yml", head_sha, event="merge_group")
-        ci_run = None
-        if ci_run_raw is not None:
-            att = ci_run_raw.get("run_attempt", 1)
-            jobs = _gh_api_json(f"repos/{repo}/actions/runs/{ci_run_raw['id']}/attempts/{att}/jobs?per_page=100").get("jobs", [])
-            ci_run = {
-                "run_id": ci_run_raw["id"],
-                "run_attempt": att,
-                "event": ci_run_raw.get("event"),
-                "head_sha": ci_run_raw.get("head_sha"),
-                "status": ci_run_raw.get("status"),
-                "conclusion": ci_run_raw.get("conclusion"),
-                "jobs": jobs,
+            continue
+        if pr_number in pr_nums:
+            return {
+                "run_id": run["id"],
+                "run_attempt": int(run.get("run_attempt", 1)),
+                "status": run.get("status"),
+                "conclusion": run.get("conclusion"),
+                "receipt": None,
             }
-        pin_gate = None
-        if pin_run_raw is not None:
-            pin_gate = {
-                "run_id": pin_run_raw["id"],
-                "run_attempt": pin_run_raw.get("run_attempt", 1),
-                "status": pin_run_raw.get("status"),
-                "conclusion": pin_run_raw.get("conclusion"),
-                "receipt": _download_json_artifact(repo, pin_run_raw["id"], "pin-gate-receipt-", "pin-gate-receipt.json"),
-            }
-        return {
-            "repository": repo,
-            "event_kind": "merge_group",
-            "base_sha": base_sha,
-            "head_sha": head_sha,
-            "mode": mode,
-            "fast_path_enabled": fast_path_enabled,
-            "pin_gate": pin_gate,
-            "ci_run": ci_run,
-            "merge_group": {
-                "base_sha": base_sha,
-                "head_sha": head_sha,
-                "head_ref": mg.get("head_ref", ""),
-                "included_prs": included_prs,
-                "unmapped_commits": unmapped,
-            },
-        }
+    return None
 
-    pr_payload = payload.get("pull_request")
-    if pr_payload is None and isinstance(payload.get("workflow_run"), dict):
-        prs = payload["workflow_run"].get("pull_requests") or []
-        if prs:
-            pr_payload = _gh_api_json(f"repos/{repo}/pulls/{prs[0]['number']}")
-    if not isinstance(pr_payload, dict):
-        raise ValueError("cannot determine pull_request or merge_group from event payload")
-    live_pr = _gh_api_json(f"repos/{repo}/pulls/{pr_payload['number']}")
-    base_sha = live_pr["base"]["sha"]
-    head_sha = live_pr["head"]["sha"]
-    labels = [item["name"] for item in (live_pr.get("labels") or []) if isinstance(item, dict)]
-    ci_run_raw = _latest_workflow_run(repo, "ci.yml", head_sha, event="pull_request")
-    pin_run_raw = _latest_workflow_run(repo, "pin-gate.yml", base_sha, event="pull_request_target")
-    pr_rep_raw = _latest_workflow_run(repo, "pr-report.yml", base_sha, event="pull_request_target")
+
+def _collect_merge_group_snapshot(
+    repo,
+    base_sha,
+    head_sha,
+    head_ref,
+    *,
+    fast_path_enabled=False,
+    mode="shadow",
+    api_caller=None,
+    artifact_loader=None,
+):
+    caller = api_caller or _gh_api_json
+    loader = artifact_loader or (lambda r, rid, pref, fn: _download_json_artifact(r, rid, pref, fn, api_caller=caller))
+    compare = caller(f"repos/{repo}/compare/{base_sha}...{head_sha}")
+    pr_map = {}
+    unmapped = []
+    for commit in compare.get("commits", []):
+        sha = commit["sha"]
+        parents = commit.get("parents") or []
+        pulls = caller(f"repos/{repo}/commits/{sha}/pulls")
+        if not pulls:
+            if len(parents) <= 1:
+                unmapped.append(sha)
+            continue
+        for item in pulls:
+            pr_map[item["number"]] = item
+    included_prs = []
+    for pr_num in sorted(pr_map):
+        live_pr = caller(f"repos/{repo}/pulls/{pr_num}")
+        pr_head = live_pr["head"]["sha"]
+        pr_base = live_pr["base"]["sha"]
+        pr_body_dig = body_sha256(live_pr.get("body") or "")
+        pr_report_info = _latest_pr_target_run(
+            repo,
+            "pr-report.yml",
+            pr_number=pr_num,
+            pr_head_sha=pr_head,
+            pr_base_sha=pr_base,
+            artifact_prefix=f"pr-report-receipt-{pr_num}-",
+            artifact_file="pr-report-receipt.json",
+            api_caller=caller,
+            artifact_loader=loader,
+        )
+        included_prs.append({
+            "number": pr_num,
+            "base_sha": pr_base,
+            "head_sha": pr_head,
+            "body_sha256": pr_body_dig,
+            "state": live_pr.get("state", "open"),
+            "pr_report": pr_report_info,
+        })
+    ci_run_raw = _latest_workflow_run(repo, "ci.yml", head_sha, event="merge_group", api_caller=caller)
+    pin_run_raw = _latest_workflow_run(repo, "pin-gate.yml", head_sha, event="merge_group", api_caller=caller)
     ci_run = None
     if ci_run_raw is not None:
-        att = ci_run_raw.get("run_attempt", 1)
-        jobs = _gh_api_json(f"repos/{repo}/actions/runs/{ci_run_raw['id']}/attempts/{att}/jobs?per_page=100").get("jobs", [])
+        att = int(ci_run_raw.get("run_attempt", 1))
+        jobs = _collect_ci_attempt_jobs(repo, ci_run_raw["id"], att, api_caller=caller)
         ci_run = {
             "run_id": ci_run_raw["id"],
             "run_attempt": att,
@@ -879,24 +993,86 @@ def collect_live_snapshot(repo, event_path, *, event_name="", fast_path_enabled=
         }
     pin_gate = None
     if pin_run_raw is not None:
+        receipt = loader(repo, pin_run_raw["id"], "pin-gate-receipt-mg-", "pin-gate-receipt.json")
+        if receipt is None:
+            receipt = loader(repo, pin_run_raw["id"], "pin-gate-receipt-", "pin-gate-receipt.json")
         pin_gate = {
             "run_id": pin_run_raw["id"],
-            "run_attempt": pin_run_raw.get("run_attempt", 1),
+            "run_attempt": int(pin_run_raw.get("run_attempt", 1)),
             "status": pin_run_raw.get("status"),
             "conclusion": pin_run_raw.get("conclusion"),
-            "receipt": _download_json_artifact(repo, pin_run_raw["id"], "pin-gate-receipt-", "pin-gate-receipt.json"),
+            "receipt": receipt,
         }
-    pr_report = None
-    if pr_rep_raw is not None:
-        pr_report = {
-            "run_id": pr_rep_raw["id"],
-            "run_attempt": pr_rep_raw.get("run_attempt", 1),
-            "status": pr_rep_raw.get("status"),
-            "conclusion": pr_rep_raw.get("conclusion"),
-            "receipt": _download_json_artifact(
-                repo, pr_rep_raw["id"], f"pr-report-receipt-{live_pr['number']}-", "pr-report-receipt.json"
-            ),
+    return {
+        "repository": repo,
+        "event_kind": "merge_group",
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "mode": mode,
+        "fast_path_enabled": fast_path_enabled,
+        "pin_gate": pin_gate,
+        "ci_run": ci_run,
+        "merge_group": {
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "head_ref": head_ref,
+            "included_prs": included_prs,
+            "unmapped_commits": unmapped,
+        },
+    }
+
+
+def _collect_pull_request_snapshot(
+    repo,
+    pr_number,
+    *,
+    fast_path_enabled=False,
+    mode="shadow",
+    api_caller=None,
+    artifact_loader=None,
+):
+    caller = api_caller or _gh_api_json
+    loader = artifact_loader or (lambda r, rid, pref, fn: _download_json_artifact(r, rid, pref, fn, api_caller=caller))
+    live_pr = caller(f"repos/{repo}/pulls/{pr_number}")
+    base_sha = live_pr["base"]["sha"]
+    head_sha = live_pr["head"]["sha"]
+    labels = [item["name"] for item in (live_pr.get("labels") or []) if isinstance(item, dict)]
+    ci_run_raw = _latest_workflow_run(repo, "ci.yml", head_sha, event="pull_request", api_caller=caller)
+    ci_run = None
+    if ci_run_raw is not None:
+        att = int(ci_run_raw.get("run_attempt", 1))
+        jobs = _collect_ci_attempt_jobs(repo, ci_run_raw["id"], att, api_caller=caller)
+        ci_run = {
+            "run_id": ci_run_raw["id"],
+            "run_attempt": att,
+            "event": ci_run_raw.get("event"),
+            "head_sha": ci_run_raw.get("head_sha"),
+            "status": ci_run_raw.get("status"),
+            "conclusion": ci_run_raw.get("conclusion"),
+            "jobs": jobs,
         }
+    pin_gate = _latest_pr_target_run(
+        repo,
+        "pin-gate.yml",
+        pr_number=live_pr["number"],
+        pr_head_sha=head_sha,
+        pr_base_sha=base_sha,
+        artifact_prefix=f"pin-gate-receipt-pr-{live_pr['number']}-",
+        artifact_file="pin-gate-receipt.json",
+        api_caller=caller,
+        artifact_loader=loader,
+    )
+    pr_report = _latest_pr_target_run(
+        repo,
+        "pr-report.yml",
+        pr_number=live_pr["number"],
+        pr_head_sha=head_sha,
+        pr_base_sha=base_sha,
+        artifact_prefix=f"pr-report-receipt-{live_pr['number']}-",
+        artifact_file="pr-report-receipt.json",
+        api_caller=caller,
+        artifact_loader=loader,
+    )
     return {
         "repository": repo,
         "event_kind": "pull_request",
@@ -920,24 +1096,158 @@ def collect_live_snapshot(repo, event_path, *, event_name="", fast_path_enabled=
     }
 
 
-def publish_check_run(repo, verdict, *, dry_run=False, api_caller=None):
+def collect_live_snapshot(
+    repo,
+    event_path,
+    *,
+    event_name="",
+    fast_path_enabled=False,
+    mode="shadow",
+    api_caller=None,
+    artifact_loader=None,
+):
+    caller = api_caller or _gh_api_json
+    loader = artifact_loader or (lambda r, rid, pref, fn: _download_json_artifact(r, rid, pref, fn, api_caller=caller))
+    payload = json.loads(Path(event_path).read_bytes().decode("utf-8"))
+
+    if "merge_group" in payload and (event_name == "merge_group" or "pull_request" not in payload):
+        mg = payload["merge_group"]
+        return _collect_merge_group_snapshot(
+            repo,
+            mg["base_sha"],
+            mg["head_sha"],
+            mg.get("head_ref", ""),
+            fast_path_enabled=fast_path_enabled,
+            mode=mode,
+            api_caller=caller,
+            artifact_loader=loader,
+        )
+
+    wf_run = payload.get("workflow_run")
+    if wf_run is None and isinstance(payload.get("workflow_job"), dict):
+        run_id = payload["workflow_job"].get("run_id")
+        if run_id is not None:
+            wf_run = caller(f"repos/{repo}/actions/runs/{run_id}")
+
+    if isinstance(wf_run, dict):
+        run_event = wf_run.get("event", "")
+        kind, title_pr, title_head = parse_trusted_run_title(wf_run.get("display_title", ""))
+        if run_event == "merge_group" or kind == "mg":
+            mg_head = title_head or wf_run.get("head_sha")
+            head_ref = wf_run.get("head_branch", "")
+            # Resolve merge_group base_sha from Pin Gate receipt first, else first parent of commit.
+            base_sha = None
+            pin_run = _latest_workflow_run(repo, "pin-gate.yml", mg_head, event="merge_group", api_caller=caller)
+            if pin_run is not None:
+                rec = loader(repo, pin_run["id"], "pin-gate-receipt-mg-", "pin-gate-receipt.json")
+                if rec is None:
+                    rec = loader(repo, pin_run["id"], "pin-gate-receipt-", "pin-gate-receipt.json")
+                if isinstance(rec, dict) and SHA_RE.fullmatch(rec.get("base_sha") or ""):
+                    base_sha = rec["base_sha"]
+            if not base_sha:
+                commit_obj = caller(f"repos/{repo}/commits/{mg_head}")
+                parents = commit_obj.get("parents") or []
+                if parents and SHA_RE.fullmatch(parents[0].get("sha") or ""):
+                    base_sha = parents[0]["sha"]
+            if not base_sha:
+                raise ValueError("cannot determine merge_group base_sha from workflow run")
+            return _collect_merge_group_snapshot(
+                repo,
+                base_sha,
+                mg_head,
+                head_ref,
+                fast_path_enabled=fast_path_enabled,
+                mode=mode,
+                api_caller=caller,
+                artifact_loader=loader,
+            )
+        if kind == "pr" and title_pr is not None:
+            return _collect_pull_request_snapshot(
+                repo,
+                title_pr,
+                fast_path_enabled=fast_path_enabled,
+                mode=mode,
+                api_caller=caller,
+                artifact_loader=loader,
+            )
+        prs = wf_run.get("pull_requests") or []
+        if prs and isinstance(prs[0], dict) and prs[0].get("number") is not None:
+            return _collect_pull_request_snapshot(
+                repo,
+                int(prs[0]["number"]),
+                fast_path_enabled=fast_path_enabled,
+                mode=mode,
+                api_caller=caller,
+                artifact_loader=loader,
+            )
+        if run_event == "pull_request" and SHA_RE.fullmatch(wf_run.get("head_sha") or ""):
+            pulls = caller(f"repos/{repo}/commits/{wf_run['head_sha']}/pulls")
+            if pulls and isinstance(pulls[0], dict) and pulls[0].get("number") is not None:
+                return _collect_pull_request_snapshot(
+                    repo,
+                    int(pulls[0]["number"]),
+                    fast_path_enabled=fast_path_enabled,
+                    mode=mode,
+                    api_caller=caller,
+                    artifact_loader=loader,
+                )
+
+    pr_payload = payload.get("pull_request")
+    if isinstance(pr_payload, dict) and pr_payload.get("number") is not None:
+        return _collect_pull_request_snapshot(
+            repo,
+            int(pr_payload["number"]),
+            fast_path_enabled=fast_path_enabled,
+            mode=mode,
+            api_caller=caller,
+            artifact_loader=loader,
+        )
+    raise ValueError("cannot determine pull_request or merge_group from event payload")
+
+
+def publish_check_run(
+    repo,
+    verdict,
+    *,
+    gen_state=None,
+    dry_run=False,
+    recheck_live_generation=False,
+    api_caller=None,
+):
     """Publish `ci / gate-verdict` via GitHub Checks API (no-op if disabled or stale)."""
     if not verdict.get("enabled") or not verdict.get("publish_allowed"):
         return {"published": False, "reason": "disabled_or_fenced"}
+    caller = api_caller or _gh_api_json
+    gen = verdict.get("generation")
+    if not dry_run and recheck_live_generation and verdict.get("conclusion") == "success" and gen is not None:
+        live_state = load_check_run_state(repo, verdict["head_sha"], api_caller=caller)
+        if live_state is not None and int(live_state["generation"]) > int(gen):
+            return {
+                "published": False,
+                "reason": "stale_generation_on_recheck",
+                "stale_generation_rejected": True,
+                "live_generation": int(live_state["generation"]),
+                "event_generation": int(gen),
+            }
+    summary_text = verdict["summary"] + ("\n\n- " + "\n- ".join(verdict["reasons"]) if verdict["reasons"] else "")
+    output = {
+        "title": verdict["summary"][:255],
+        "summary": summary_text,
+    }
+    if isinstance(gen_state, dict):
+        output["text"] = encode_generation_state_marker(gen_state)
     payload = {
         "name": CHECK_RUN_NAME,
         "head_sha": verdict["head_sha"],
         "status": verdict["status"],
-        "output": {
-            "title": verdict["summary"][:255],
-            "summary": verdict["summary"] + ("\n\n- " + "\n- ".join(verdict["reasons"]) if verdict["reasons"] else ""),
-        },
+        "output": output,
     }
+    if gen is not None:
+        payload["external_id"] = f"af-gate-verdict:gen:{gen}"
     if verdict["status"] == "completed" and verdict.get("conclusion") is not None:
         payload["conclusion"] = verdict["conclusion"]
     if dry_run:
         return {"published": False, "dry_run": True, "payload": payload}
-    caller = api_caller or _gh_api_json
     response = caller(f"repos/{repo}/check-runs", method="POST", body=payload)
     return {"published": True, "check_run_id": response.get("id"), "payload": payload}
 
@@ -1023,8 +1333,17 @@ def main(argv=None):
 
     previous_state = None
     state_path = Path(args.state_file) if args.state_file else None
+    target_repo = args.repo or snapshot.get("repository", "")
     if state_path and state_path.exists():
         previous_state = json.loads(state_path.read_text(encoding="utf-8"))
+    elif (
+        args.command == "publish"
+        and not args.dry_run
+        and args.event
+        and target_repo
+        and mode != "disabled"
+    ):
+        previous_state = load_check_run_state(target_repo, snapshot["head_sha"])
 
     verdict, new_state = evaluate_gate_verdict(
         snapshot,
@@ -1038,8 +1357,13 @@ def main(argv=None):
 
     publish_result = None
     if args.command == "publish":
-        target_repo = args.repo or snapshot.get("repository", "")
-        publish_result = publish_check_run(target_repo, verdict, dry_run=args.dry_run)
+        publish_result = publish_check_run(
+            target_repo,
+            verdict,
+            gen_state=new_state,
+            dry_run=args.dry_run,
+            recheck_live_generation=bool(args.event and not args.dry_run),
+        )
         verdict["publish_result"] = publish_result
 
     rendered = json.dumps(verdict, indent=2, sort_keys=True) + "\n"

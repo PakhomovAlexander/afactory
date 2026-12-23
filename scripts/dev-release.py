@@ -132,13 +132,17 @@ def _required_verdict_mode(checks):
     return 'legacy'
 
 
+def _is_qualify_job_name(name):
+    text = str(name or '')
+    return text in QUALIFY_AGGREGATE_JOB_NAMES or text.startswith(('qualify ', 'qualify-'))
+
+
 def _publication_topology_passed(release_jobs, *, is_prerelease):
     """Accept legacy single-job publication or separated sign-bundle/qualify/publish topology."""
     separated = any(
         j.get('name') in SIGN_BUNDLE_JOB_NAMES
-        or j.get('name') in QUALIFY_AGGREGATE_JOB_NAMES
+        or _is_qualify_job_name(j.get('name'))
         or j.get('name') == 'publish'
-        or str(j.get('name', '')).startswith('qualify ')
         for j in release_jobs
     )
     if not separated:
@@ -151,8 +155,7 @@ def _publication_topology_passed(release_jobs, *, is_prerelease):
     if not is_prerelease:
         skipped_qualify = [
             j.get('name') for j in release_jobs
-            if (j.get('name') in QUALIFY_AGGREGATE_JOB_NAMES or str(j.get('name', '')).startswith('qualify '))
-            and j.get('conclusion') == 'skipped'
+            if _is_qualify_job_name(j.get('name')) and j.get('conclusion') == 'skipped'
         ]
         if skipped_qualify:
             raise Refusal('release_workflow_failed: stable release cannot skip exact-payload qualification: '

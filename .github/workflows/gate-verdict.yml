@@ -20,13 +20,15 @@ on:
 permissions: {}
 
 concurrency:
-  group: gate-verdict-${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha || github.event.workflow_job.head_sha || github.event.pull_request.head.sha || github.sha }}
+  group: gate-verdict-${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.event.workflow_run.display_title || github.event.workflow_job.head_sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
   publish-gate-verdict:
     name: publish ci / gate-verdict
-    if: ${{ (vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow') != 'false' }}
+    if: >-
+      (vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow') != 'false' &&
+      (github.event_name != 'workflow_job' || contains(fromJSON('["CI","PR report","Pin Gate"]'), github.event.workflow_job.workflow_name))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
