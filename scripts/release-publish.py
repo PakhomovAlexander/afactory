@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Reconcile one protected runner's draft/assets before publication; never clobber."""
 import argparse
-import importlib.util
 import hashlib
+import importlib.util
 import json
 import os
-import re
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,8 +17,16 @@ _observation_spec = importlib.util.spec_from_file_location(
     'release_observation', Path(__file__).resolve().with_name('release-observation.py'))
 observation = importlib.util.module_from_spec(_observation_spec)
 _observation_spec.loader.exec_module(observation)
+
+_bundle_spec = importlib.util.spec_from_file_location(
+    'release_bundle', Path(__file__).resolve().with_name('release-bundle.py'))
+release_bundle = importlib.util.module_from_spec(_bundle_spec)
+_bundle_spec.loader.exec_module(release_bundle)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_policy  # noqa: E402
+
+AGGREGATE_SCHEMA = 'af.release-qualify-aggregate/1'
 
 
 def gh(*args):
@@ -35,7 +43,59 @@ def find_release(tag):
     return next((row for row in rows if row['tag_name'] == tag), None)
 
 
-def publish(tag, source, files, notes):
+def canonical_aggregate_digest(document):
+    body = {k: v for k, v in document.items() if k != 'aggregate_digest'}
+    encoded = (json.dumps(body, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+    return 'sha256:' + hashlib.sha256(encoded).hexdigest()
+
+
+def verify_qualify_aggregate(path, tag, source, sums, bundle_digest, targets,
+                             expected_aggregate_digest=None):
+    """Fail-closed verification of the Stable exact-payload qualification aggregate receipt."""
+    aggregate_path = Path(path)
+    if not aggregate_path.is_file() or aggregate_path.is_symlink():
+        raise ValueError('missing Stable qualification aggregate receipt: ' + str(aggregate_path))
+    doc = json.loads(aggregate_path.read_text(encoding='utf-8'))
+    expected_keys = {
+        'schema', 'tag', 'sha', 'run_id', 'run_attempt',
+        'bundle_run_id', 'bundle_artifact_id', 'bundle_digest',
+        'sha256sums_digest', 'cells', 'aggregate_digest',
+    }
+    if not isinstance(doc, dict) or set(doc) != expected_keys:
+        raise ValueError('malformed Stable qualification aggregate receipt')
+    if doc['schema'] != AGGREGATE_SCHEMA:
+        raise ValueError('unsupported Stable qualification aggregate schema: ' + str(doc['schema']))
+    computed = canonical_aggregate_digest(doc)
+    if doc['aggregate_digest'] != computed:
+        raise ValueError('Stable qualification aggregate digest mismatch')
+    if expected_aggregate_digest and doc['aggregate_digest'] != expected_aggregate_digest:
+        raise ValueError('Stable qualification aggregate digest differs from workflow output')
+    sums_digest = 'sha256:' + release_bundle.sha256_file(Path('SHA256SUMS'))
+    if (doc['tag'] != tag or doc['sha'] != source
+            or doc['bundle_digest'] != bundle_digest
+            or doc['sha256sums_digest'] != sums_digest):
+        raise ValueError('Stable qualification aggregate identity differs from signed bundle')
+    cells = doc['cells']
+    if not isinstance(cells, list) or not cells:
+        raise ValueError('Stable qualification aggregate contains no cells')
+    seen_targets = set()
+    for cell in cells:
+        if not isinstance(cell, dict) or cell.get('status') != 'passed':
+            raise ValueError('Stable qualification cell did not pass')
+        target = cell.get('target')
+        expected_archive = f'af-{tag}-{target}.tar.gz'
+        if (target not in targets
+                or cell.get('archive_name') != expected_archive
+                or cell.get('archive_sha256') != sums.get(expected_archive)
+                or not re.fullmatch(r'[0-9a-f]{64}', str(cell.get('executable_sha256', '')))):
+            raise ValueError('Stable qualification cell archive/target mismatch: ' + str(target))
+        seen_targets.add(target)
+    if seen_targets != set(targets):
+        raise ValueError('Stable qualification aggregate does not cover every release target')
+    return doc
+
+
+def publish(tag, source, files, notes, *, qualify_aggregate=None, expected_aggregate_digest=None):
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?', tag) or not re.fullmatch('[0-9a-f]{40}', source):
         raise ValueError('expected exact release tag and source SHA')
     provenance = json.loads(Path('dist/release-provenance.json').read_text())
@@ -52,17 +112,30 @@ def publish(tag, source, files, notes):
     subprocess.run(['minisign', '-V', '-q', '-m', 'SHA256SUMS',
                     '-x', 'SHA256SUMS.minisig',
                     '-p', 'crates/af/keys/release.pub'], check=True)
-    sums = dict((name, checksum) for checksum, name in
-                (line.split() for line in Path('SHA256SUMS').read_text().splitlines()))
-    if set(sums) != expected_archives | {'release-provenance.json'}:
-        raise ValueError('signed checksum inventory differs from reviewed policy')
+    sums = release_bundle.verify_sha256sums(
+        Path('SHA256SUMS'), Path('dist'), expected_archives | {'release-provenance.json'})
     for path in files:
         if path.name in expected_archives | {'release-provenance.json'}:
             if hashlib.sha256(path.read_bytes()).hexdigest() != sums.get(path.name):
                 raise ValueError('local signed digest differs: ' + path.name)
+    is_prerelease = '-rc.' in tag
+    if not is_prerelease:
+        if qualify_aggregate is None:
+            raise ValueError('Stable release publication requires verified --qualify-aggregate receipt')
+        bundle_digest = release_bundle.compute_bundle_digest(Path.cwd(), strict_inventory=False)
+        verify_qualify_aggregate(
+            qualify_aggregate, tag, source, sums, bundle_digest, targets,
+            expected_aggregate_digest=expected_aggregate_digest,
+        )
+    elif qualify_aggregate is not None:
+        bundle_digest = release_bundle.compute_bundle_digest(Path.cwd(), strict_inventory=False)
+        verify_qualify_aggregate(
+            qualify_aggregate, tag, source, sums, bundle_digest, targets,
+            expected_aggregate_digest=expected_aggregate_digest,
+        )
     release = find_release(tag)
     if release is None:
-        flags = ['--prerelease'] if '-rc.' in tag else []
+        flags = ['--prerelease'] if is_prerelease else []
         gh('release', 'create', tag, '--verify-tag', '--target', source,
            '--title', tag, '--notes-file', notes, '--draft', *flags)
         # A lost reply returns failure; next invocation reads the durable draft.
@@ -99,11 +172,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tag')
     parser.add_argument('source')
+    parser.add_argument('--qualify-aggregate', type=Path, default=None,
+                        help='Verified Stable exact-payload qualification aggregate receipt')
+    parser.add_argument('--expected-aggregate-digest', default='',
+                        help='Expected aggregate_digest from qualify-aggregate job output')
     args = parser.parse_args()
     try:
         publish(args.tag, args.source,
                 [*sorted(Path('dist').glob('*.tar.gz')), Path('dist/release-provenance.json'), Path('SHA256SUMS'),
-                 Path('SHA256SUMS.minisig'), Path('install.sh')], Path('notes.md'))
+                 Path('SHA256SUMS.minisig'), Path('install.sh')], Path('notes.md'),
+                qualify_aggregate=args.qualify_aggregate,
+                expected_aggregate_digest=args.expected_aggregate_digest or None)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print('release-publish: ' + str(error), file=sys.stderr)
         return 1

@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Fail-closed scope classifier for `.github/workflows/afl-native-reference.yml`."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+SHA_PATTERN = re.compile(r'^[0-9a-f]{40}$')
+AFL_PATH_PREFIXES = (
+    'crates/af-connector/',
+    'crates/af-extension/',
+    'crates/afl-',
+    'docs/design/afl-v1/',
+)
+AFL_EXACT_PATHS = frozenset({
+    'scripts/issue-sync-ref.py',
+    'scripts/test-issue-sync-ref.py',
+    'scripts/afl-reference-scope.py',
+    '.github/workflows/afl-native-reference.yml',
+    'rust-toolchain.toml',
+})
+PIN_ONLY_EXACT = frozenset({'.af/af.lock'})
+PIN_ONLY_PREFIX = '.af/release-checksums/'
+
+
+def is_afl_path(path):
+    return path in AFL_EXACT_PATHS or any(path.startswith(prefix) for prefix in AFL_PATH_PREFIXES)
+
+
+def _is_pin_path(path):
+    return path in PIN_ONLY_EXACT or path.startswith(PIN_ONLY_PREFIX)
+
+
+def diff_entries(repo_root, base_sha, head_sha):
+    """Return [(new_mode, path), ...] from `git diff --raw --no-renames -z`."""
+    if not SHA_PATTERN.fullmatch(base_sha or '') or not SHA_PATTERN.fullmatch(head_sha or ''):
+        raise ValueError('missing or invalid base/head commit SHA')
+    result = subprocess.run(
+        ['git', 'diff', '--raw', '--no-renames', '-z', base_sha, head_sha],
+        cwd=repo_root, capture_output=True, check=True, timeout=30,
+        env={**os.environ, 'GIT_NO_REPLACE_OBJECTS': '1',
+             'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': ''},
+    )
+    tokens = result.stdout.split(b'\0')
+    entries = []
+    index = 0
+    while index < len(tokens) and tokens[index]:
+        header = tokens[index].decode('utf-8')
+        if not header.startswith(':') or index + 1 >= len(tokens):
+            raise ValueError('malformed raw git diff header')
+        parts = header[1:].split()
+        if len(parts) < 5:
+            raise ValueError('incomplete raw git diff header')
+        old_mode, new_mode = parts[0], parts[1]
+        status = parts[4]
+        path = tokens[index + 1].decode('utf-8')
+        entries.append((old_mode, new_mode, status, path))
+        index += 2
+    return entries
+
+
+def classify_scope(*, event_name, head_ref='', base_sha='', head_sha='',
+                   repo_root=None, entries=None):
+    """Decide whether `afl-native-reference.yml` must run; fails closed on diff error."""
+    if event_name == 'merge_group':
+        return {'run': True, 'reason': 'merge_group', 'matched_paths': []}
+
+    if entries is None:
+        root = Path(repo_root) if repo_root is not None else Path.cwd()
+        try:
+            entries = diff_entries(root, base_sha, head_sha)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return {'run': True, 'reason': 'diff_unavailable_fail_closed', 'matched_paths': []}
+
+    paths = [path for _, _, _, path in entries]
+    matched = sorted({path for path in paths if is_afl_path(path)})
+    if matched:
+        return {'run': True, 'reason': 'afl_paths_changed', 'matched_paths': matched}
+
+    if head_ref.startswith('release/pin-'):
+        pin_only = bool(entries) and all(
+            _is_pin_path(path) and new_mode in ('100644', '000000') and old_mode in ('100644', '000000')
+            for old_mode, new_mode, _, path in entries
+        )
+        if pin_only:
+            return {'run': False, 'reason': 'pin_only_pr', 'matched_paths': []}
+        return {'run': True, 'reason': 'mixed_release_pin_pr', 'matched_paths': []}
+
+    if head_ref.startswith('release/'):
+        return {'run': True, 'reason': 'release_pr', 'matched_paths': []}
+
+    return {'run': False, 'reason': 'no_afl_paths_changed', 'matched_paths': []}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--event-name', default='')
+    parser.add_argument('--head-ref', default='')
+    parser.add_argument('--base-sha', default='')
+    parser.add_argument('--head-sha', default='')
+    parser.add_argument('--repo', type=Path, default=Path('.'))
+    parser.add_argument('--github-output', type=Path, default=None)
+    args = parser.parse_args()
+
+    decision = classify_scope(
+        event_name=args.event_name,
+        head_ref=args.head_ref,
+        base_sha=args.base_sha,
+        head_sha=args.head_sha,
+        repo_root=args.repo,
+    )
+    if args.github_output is not None:
+        with args.github_output.open('a', encoding='utf-8') as out:
+            out.write('run=' + ('true' if decision['run'] else 'false') + '\n')
+            out.write('reason=' + decision['reason'] + '\n')
+    else:
+        print(json.dumps(decision, sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()

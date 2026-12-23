@@ -96,6 +96,9 @@ prerelease=false
   echo "tag=$tag"
   echo "version=$version"
   echo "prerelease=$prerelease"
+  echo "reuse_attested=false"
+  echo "duplicate_intent_trigger=false"
+  echo "attested_artifact_run_id="
 } >> "$GITHUB_OUTPUT"
 mkdir -p target/release-tests
 python3 "$policy" resolve "$head" "$version" "$tag" target/release-tests/plan.json
