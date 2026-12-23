@@ -876,7 +876,7 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             &publication,
             &mut service,
             false,
-            60_000,
+            120_000,
         );
         let key = prepared.key().unwrap();
         let observed = Rc::new(Cell::new(NOW + 10));
@@ -893,8 +893,8 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
                         bound.set(NOW + 21);
                     }
                     (BeforePushDelay, 2) | (BeforePrDelay, 4) => {
-                        observed.set(NOW + 6_010);
-                        bound.set(NOW + 6_020);
+                        observed.set(NOW + 91_010);
+                        bound.set(NOW + 91_020);
                     }
                     _ => {}
                 }
@@ -916,8 +916,8 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             sign: &|bytes| {
                 sign_attempts.set(sign_attempts.get() + 1);
                 if matches!(interruption, SigningDelay) {
-                    observed.set(NOW + 6_010);
-                    bound.set(NOW + 6_020);
+                    observed.set(NOW + 91_010);
+                    bound.set(NOW + 91_020);
                 }
                 Ok(proof(ADMIN, &setup.fixture.admin, bytes).signature)
             },
