@@ -244,7 +244,10 @@ class CiDisk(unittest.TestCase):
                 self.assertIn("if: runner.os == 'Linux' && runner.environment == 'github-hosted'", body)
                 self.assertLess(body.index('scripts/ci-disk.py'), body.index('rustup toolchain install'))
                 self.assertLess(body.index('scripts/ci-disk.py'), body.index('./.github/actions/cargo-cache'))
-        self.assertEqual(prepared, {'base', 'classes', 'container-probes'})
+        self.assertEqual(prepared, {
+            'base', 'classes', 'container-probes',
+            'base-lint-policy', 'build-test-archive', 'classes-sharded', 'build-release-bin',
+        })
         self.assertNotIn('ci-disk.py', (ROOT / 'scripts/verify.sh').read_text())
 
 

@@ -28,6 +28,8 @@
 
 #![allow(dead_code)]
 
+use std::ffi::OsStr;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,6 +37,13 @@ use std::process::Command;
 /// Where every test process of every crate keeps the lock and the snapshots, beside the
 /// profile's `examples`.
 pub const DIRECTORY: &str = "af-test-executables";
+
+/// Explicit runtime executable path override for relocated test archives and exact-payload
+/// qualification. Must always be paired with [`TEST_BIN_SHA256_ENV`].
+pub const TEST_BIN_ENV: &str = "AF_TEST_BIN";
+
+/// Expected lowercase hex SHA-256 digest (optional `sha256:` prefix) for [`TEST_BIN_ENV`].
+pub const TEST_BIN_SHA256_ENV: &str = "AF_TEST_BIN_SHA256";
 
 /// The profile directory this test binary was built into: `<target>[/<triple>]/<profile>`.
 pub fn profile() -> PathBuf {
@@ -164,6 +173,349 @@ pub fn held_in(owned: &Path, path: &Path) -> PathBuf {
     assert!(path.is_file(), "{} was not built", path.display());
     prune_links(owned);
     link(path, owned)
+}
+
+/// Resolve [`TEST_BIN_ENV`] + [`TEST_BIN_SHA256_ENV`] when set, failing closed on any partial,
+/// relative, or malformed override; otherwise fall back to [`held`] on `fallback`.
+pub fn held_or_verified_override(fallback: &Path) -> PathBuf {
+    let bin_var = std::env::var_os(TEST_BIN_ENV);
+    let sha_var = std::env::var_os(TEST_BIN_SHA256_ENV);
+    held_or_verified_override_in(
+        &directory(&profile()),
+        fallback,
+        bin_var.as_deref(),
+        sha_var.as_deref(),
+    )
+}
+
+/// [`held_or_verified_override`] in an explicit coordination directory `owned` with explicit
+/// environment values (for deterministic relocation and decoy tests).
+pub fn held_or_verified_override_in(
+    owned: &Path,
+    fallback: &Path,
+    bin_var: Option<&OsStr>,
+    sha_var: Option<&OsStr>,
+) -> PathBuf {
+    match verified_runtime_override(bin_var, sha_var) {
+        Some((override_path, expected_sha256)) => {
+            held_verified(owned, &override_path, &expected_sha256)
+        }
+        None => held_in(owned, fallback),
+    }
+}
+
+/// Parse and validate an explicit runtime executable override (`AF_TEST_BIN` +
+/// `AF_TEST_BIN_SHA256`). Returns `None` only when both variables are unset.
+pub fn verified_runtime_override(
+    bin_var: Option<&OsStr>,
+    sha_var: Option<&OsStr>,
+) -> Option<(PathBuf, String)> {
+    match (bin_var, sha_var) {
+        (None, None) => None,
+        (Some(bin), Some(sha)) => {
+            assert!(
+                !bin.is_empty(),
+                "{TEST_BIN_ENV} must not be empty when {TEST_BIN_SHA256_ENV} is set"
+            );
+            let path = PathBuf::from(bin);
+            assert!(
+                path.is_absolute(),
+                "{TEST_BIN_ENV} must be an absolute path, got {}",
+                path.display()
+            );
+            let sha_str = sha.to_str().unwrap_or_else(|| {
+                panic!("{TEST_BIN_SHA256_ENV} must be valid UTF-8");
+            });
+            let expected = normalize_sha256_hex(sha_str)
+                .unwrap_or_else(|error| panic!("invalid {TEST_BIN_SHA256_ENV}: {error}"));
+            Some((path, expected))
+        }
+        (Some(_), None) => {
+            panic!("{TEST_BIN_ENV} is set without required {TEST_BIN_SHA256_ENV}");
+        }
+        (None, Some(_)) => {
+            panic!("{TEST_BIN_SHA256_ENV} is set without required {TEST_BIN_ENV}");
+        }
+    }
+}
+
+/// Normalize a lowercase 64-character hex SHA-256 string (with optional `sha256:` prefix).
+pub fn normalize_sha256_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.strip_prefix("sha256:").unwrap_or(raw);
+    if trimmed.len() != 64
+        || !trimmed
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "expected 64 lowercase hex characters (optional sha256: prefix), got {raw:?}"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Acquire this process's own held link (or cross-device verified snapshot) for `path` inside
+/// `owned` under the shared coordination lock, then verify that the held inode's bytes match
+/// `expected_sha256` before returning it. Any mismatch removes the held link and panics.
+pub fn held_verified(owned: &Path, path: &Path, expected_sha256: &str) -> PathBuf {
+    let expected = normalize_sha256_hex(expected_sha256)
+        .unwrap_or_else(|error| panic!("invalid expected SHA-256: {error}"));
+    let _lock = shared(&owned.join("lock"));
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|error| {
+        panic!(
+            "verified executable {} cannot be resolved: {error}",
+            path.display()
+        )
+    });
+    assert!(
+        resolved.is_file(),
+        "verified executable {} is not a regular file",
+        resolved.display()
+    );
+    prune_links(owned);
+    let held_path = link(&resolved, owned);
+    let actual = sha256_file_hex(&held_path);
+    if actual != expected {
+        let _ = std::fs::remove_file(&held_path);
+        panic!(
+            "verified executable {} digest mismatch: expected {expected}, actual {actual}",
+            path.display()
+        );
+    }
+    held_path
+}
+
+/// Stream-hash a file with FIPS 180-4 SHA-256 and return lowercase hex.
+pub fn sha256_file_hex(path: &Path) -> String {
+    let mut file = std::fs::File::open(path).unwrap_or_else(|error| {
+        panic!(
+            "opening {} for SHA-256 verification: {error}",
+            path.display()
+        )
+    });
+    let mut state = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).unwrap_or_else(|error| {
+            panic!(
+                "reading {} for SHA-256 verification: {error}",
+                path.display()
+            )
+        });
+        if count == 0 {
+            break;
+        }
+        state.update(&buffer[..count]);
+    }
+    encode_hex(&state.finalize())
+}
+
+/// Hash in-memory bytes with FIPS 180-4 SHA-256 and return lowercase hex.
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut state = Sha256::new();
+    state.update(bytes);
+    encode_hex(&state.finalize())
+}
+
+fn encode_hex(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buffer: [0; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(input.len() as u64);
+        if self.buffer_len > 0 {
+            let take = input.len().min(64 - self.buffer_len);
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
+            self.buffer_len += take;
+            input = &input[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let mut block = [0_u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buffer[..input.len()].copy_from_slice(input);
+            self.buffer_len = input.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buffer[self.buffer_len] = 0x80;
+        self.buffer_len += 1;
+        if self.buffer_len > 56 {
+            self.buffer[self.buffer_len..64].fill(0);
+            let block = self.buffer;
+            self.compress(&block);
+            self.buffer_len = 0;
+        }
+        self.buffer[self.buffer_len..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+
+        let mut out = [0_u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0_u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&k, &word) in Self::K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
 }
 
 /// An exclusive advisory lock on `path`, held until the returned value is dropped.

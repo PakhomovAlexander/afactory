@@ -24,14 +24,21 @@ mod executables;
 #[path = "../../../../af-process/tests/support/recorded.rs"]
 pub mod recorded;
 
-/// The binary under test as this test process starts it: its own link to the `af` cargo built
-/// for these tests, taken under the boundary every test builder and launcher of a workspace
-/// output shares (ADR-0174). `af-runtime`'s tests build `af` again, and every cargo build
-/// replaces `CARGO_BIN_EXE_af` (on macOS it removes and copies the file), so starting that path
-/// itself could meet a missing file; the link is the same inode, whatever replaces the path.
+/// The binary under test as this test process starts it: its own link to either the verified
+/// runtime override (`AF_TEST_BIN` + `AF_TEST_BIN_SHA256`) for relocated test archives and
+/// exact-payload qualification, or the `af` cargo built for these tests (`CARGO_BIN_EXE_af`),
+/// taken under the boundary every test builder and launcher of a workspace output shares
+/// (ADR-0174). `af-runtime`'s tests build `af` again, and every cargo build replaces
+/// `CARGO_BIN_EXE_af` (on macOS it removes and copies the file), so starting that path itself
+/// could meet a missing file; the link is the same inode, whatever replaces the path.
 pub fn af_binary() -> &'static Path {
     static HELD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HELD.get_or_init(|| executables::held(Path::new(env!("CARGO_BIN_EXE_af"))))
+    HELD.get_or_init(|| executables::held_or_verified_override(Path::new(env!("CARGO_BIN_EXE_af"))))
+}
+
+/// Verified lowercase hex SHA-256 digest of the active [`af_binary`] executable.
+pub fn af_binary_sha256() -> String {
+    executables::sha256_file_hex(af_binary())
 }
 
 /// Install a real native executable within an already-private fixture directory.
@@ -1688,5 +1695,32 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{}", err(&output));
         assert_eq!(out(&output).trim(), format!("af {VERSION}"));
+    }
+
+    #[test]
+    fn verified_runtime_override_ignores_decoy_at_compile_time_fallback() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let owned = dir.path().join(executables::DIRECTORY);
+        std::fs::create_dir_all(&owned).unwrap();
+        let decoy = dir.path().join("old-build/debug/af");
+        let relocated = dir.path().join("relocated/bin/af");
+        write(&decoy, "#!/bin/sh\necho DECOY\nexit 99\n");
+        write(&relocated, "#!/bin/sh\necho VERIFIED\n");
+        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&relocated, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let expected_sha = sha256_hex(&std::fs::read(&relocated).unwrap());
+        let held = executables::held_or_verified_override_in(
+            &owned,
+            &decoy,
+            Some(relocated.as_os_str()),
+            Some(OsStr::new(&expected_sha)),
+        );
+        assert_eq!(executables::sha256_file_hex(&held), expected_sha);
+        let output = Command::new(&held).output().unwrap();
+        assert!(output.status.success(), "{}", err(&output));
+        assert_eq!(out(&output), "VERIFIED\n");
     }
 }

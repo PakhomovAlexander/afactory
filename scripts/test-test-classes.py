@@ -2684,5 +2684,447 @@ class TaskGateConfig(unittest.TestCase):
             self.assertNotIn('test-adr.py', tc.RUST_BINARY_DEPENDENT_SCRIPTS)
 
 
+class ArchiveSharding(unittest.TestCase):
+    sha = 'a' * 40
+
+    def sample_inventory(self):
+        return {
+            'rust-suites': {
+                'af-contracts': {
+                    'testcases': {
+                        'alpha': {'ignored': False},
+                        'beta': {'ignored': False},
+                        'gamma': {'ignored': False},
+                        'delta': {'ignored': False},
+                        'epsilon': {'ignored': False},
+                        'zeta': {'ignored': False},
+                        'perf_trace::trace_case': {'ignored': False},
+                    }
+                },
+                'af-process': {
+                    'testcases': {
+                        'e2e_one': {'ignored': False},
+                        'e2e_two': {'ignored': False},
+                        'e2e_three': {'ignored': False},
+                        'e2e_four': {'ignored': False},
+                    }
+                },
+                'af::it': {
+                    'testcases': {
+                        'cli_surface::ui_one': {'ignored': False},
+                        'cli_surface::ui_two': {'ignored': False},
+                    }
+                },
+                'af-runtime::perf_probe': {
+                    'testcases': {
+                        'calibration_build_one': {'ignored': False},
+                        'calibration_build_two': {'ignored': False},
+                    }
+                },
+            }
+        }
+
+    def test_six_contexts_retain_e2e_on_release_pr_and_merge_group_and_include_perf_on_full(self):
+        self.assertEqual(tc.resolve(context='pr')['selected'], ['functional', 'e2e', 'uix'])
+        self.assertEqual(tc.resolve(context='release_pr')['selected'], ['functional', 'e2e', 'uix'])
+        self.assertEqual(tc.resolve(context='merge_group')['selected'], ['functional', 'e2e', 'uix'])
+        self.assertEqual(
+            tc.resolve(['release:fast'], 'tagged_release_pr', self.sha, '1.2.3-rc.1')['selected'],
+            ['functional', 'uix'],
+        )
+        self.assertEqual(
+            tc.resolve(['release:fast'], 'tagged_release_pr', self.sha, '1.2.3')['selected'],
+            ['functional', 'e2e', 'uix'],
+        )
+        self.assertEqual(
+            tc.resolve([], 'tagged_release', self.sha, '1.2.3')['selected'],
+            ['functional', 'e2e', 'uix', 'perf'],
+        )
+        self.assertEqual(
+            tc.resolve([], 'release', self.sha, '1.2.3')['selected'],
+            ['functional', 'e2e', 'uix', 'perf'],
+        )
+        full_plan = tc.resolve([], 'tagged_release', self.sha, '1.2.3')
+        matrix = tc.default_shard_matrix(full_plan, ['Linux', 'macOS'])['include']
+        by_key = {}
+        for row in matrix:
+            by_key.setdefault((row['platform'], row['class']), []).append(row['shard_id'])
+        self.assertEqual(by_key[('Linux', 'functional')], [0, 1, 2])
+        self.assertEqual(by_key[('Linux', 'e2e')], [0, 1, 2, 3])
+        self.assertEqual(by_key[('Linux', 'uix')], [0])
+        self.assertEqual(by_key[('Linux', 'perf')], [0, 1])
+        self.assertEqual(by_key[('macOS', 'e2e')], [0, 1])
+        self.assertEqual(by_key[('macOS', 'perf')], [0])
+
+        rel_pr_plan = tc.resolve([], 'release_pr', self.sha, '1.2.3-rc.1')
+        rel_matrix = tc.default_shard_matrix(rel_pr_plan, ['Linux', 'macOS'])['include']
+        self.assertIn(('Linux', 'e2e'), {(r['platform'], r['class']) for r in rel_matrix})
+
+    def test_lpt_duration_rebalancing_is_deterministic_and_balances_heavy_tests(self):
+        identities = [
+            ('af-contracts', 't40'),
+            ('af-contracts', 't30'),
+            ('af-contracts', 't20'),
+            ('af-contracts', 't15'),
+            ('af-contracts', 't10'),
+            ('af-contracts', 't05'),
+        ]
+        durations = {
+            'schema': tc.DURATIONS_SCHEMA,
+            'default_seconds': 1.0,
+            'durations': {
+                'af-contracts t40': 40.0,
+                'af-contracts t30': 30.0,
+                'af-contracts t20': 20.0,
+                'af-contracts t15': 15.0,
+                'af-contracts t10': 10.0,
+                'af-contracts t05': 5.0,
+            },
+        }
+        shards = tc.lpt_assign(identities, 3, durations)
+        self.assertEqual([load for _, load in shards], [40.0, 40.0, 40.0])
+        # Exact same assignment regardless of input ordering.
+        self.assertEqual(shards, tc.lpt_assign(list(reversed(identities)), 3, durations))
+        flat = [item for bucket, _ in shards for item in bucket]
+        self.assertEqual(sorted(flat), sorted(identities))
+        self.assertEqual(len(flat), len(set(flat)))
+        with self.assertRaisesRegex(ValueError, 'duplicate test identity'):
+            tc.lpt_assign([identities[0], identities[0]], 2, durations)
+        with self.assertRaisesRegex(ValueError, 'positive integer'):
+            tc.lpt_assign(identities, 0, durations)
+
+        # JUnit refresh_durations updates duration table cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            junit = Path(tmp) / 'junit.xml'
+            junit.write_text(
+                '<testsuites><testsuite name="af-contracts">'
+                '<testcase classname="af-contracts" name="alpha" time="3.25"/>'
+                '<testcase classname="af-contracts" name="beta" time="1.5"/>'
+                '<testcase classname="af-contracts" name="skip_me" time="99"><skipped/></testcase>'
+                '</testsuite></testsuites>'
+            )
+            out = Path(tmp) / 'durations.json'
+            updated = tc.refresh_durations([junit], output_path=out)
+            self.assertEqual(updated['durations'], {'af-contracts alpha': 3.25, 'af-contracts beta': 1.5})
+            self.assertEqual(tc.read(out), updated)
+
+    def test_post_archive_shard_plan_assigns_python_scripts_and_feature_variants_once(self):
+        plan = tc.resolve(['release:full'], 'release', self.sha, '1.2.3')
+        entries = tc.partition(self.sample_inventory())
+        fake_manifest = {'af_binary': {'path': 'bin/af', 'sha256': '1' * 64}}
+        shard_plan = tc.build_shard_plan(
+            plan, entries, 'Linux', fake_manifest, '2' * 64, '3' * 64,
+            shard_overrides={'functional': 3, 'e2e': 2, 'uix': 1, 'perf': 2},
+        )
+        self.assertEqual(shard_plan['schema'], tc.SHARD_PLAN_SCHEMA)
+        self.assertEqual(shard_plan['archive_manifest_sha256'], '2' * 64)
+        self.assertEqual(shard_plan['inventory_sha256'], '3' * 64)
+        self.assertEqual(shard_plan['af_binary_sha256'], '1' * 64)
+
+        # Python scripts appear ONLY on shard 0, never duplicated on shards 1..N-1.
+        func_shards = shard_plan['classes']['functional']['shards']
+        self.assertEqual(len(func_shards), 3)
+        self.assertTrue(func_shards[0]['python_scripts'])
+        self.assertEqual(func_shards[1]['python_scripts'], [])
+        self.assertEqual(func_shards[2]['python_scripts'], [])
+
+        # Feature variants appear ONLY on perf shard 0.
+        perf_shards = shard_plan['classes']['perf']['shards']
+        self.assertEqual(len(perf_shards), 2)
+        self.assertEqual(perf_shards[0]['feature_variants'], ['trace', 'calibration'])
+        self.assertEqual(perf_shards[1]['feature_variants'], [])
+
+        # Filtersets per shard are strictly disjoint.
+        filters = [
+            tc.filterset_for_identities(entries, {(b, t) for b, t in s['tests']})
+            for s in func_shards
+        ]
+        for i in range(len(func_shards)):
+            for j in range(i + 1, len(func_shards)):
+                set_i = {(b, t) for b, t in func_shards[i]['tests']}
+                set_j = {(b, t) for b, t in func_shards[j]['tests']}
+                self.assertEqual(set_i & set_j, set())
+                for _, name in set_i:
+                    self.assertNotIn(name + '$', filters[j])
+
+    def test_cross_root_relocation_with_absent_build_root_and_decoy_executes_verified_binary(self):
+        plan = tc.resolve(['test:functional'], 'pr', self.sha)
+        inventory = self.sample_inventory()
+        entries = tc.partition(inventory)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            build_root = root / 'build-origin'
+            run_root = root / 'relocated-runner'
+            work_root = root / 'checkout'
+            archive_dir = run_root / 'archive'
+            evidence_root = run_root / 'evidence'
+            (build_root / 'target/debug').mkdir(parents=True)
+            archive_dir.mkdir(parents=True)
+            (archive_dir / 'bin').mkdir()
+
+            # Stage minimal fake checkout scripts so run_shard exercises real call path.
+            scripts = work_root / 'scripts'
+            scripts.mkdir(parents=True)
+            shutil.copy2(ROOT / 'scripts/ci-step.py', scripts / 'ci-step.py')
+            (scripts / 'test-class-python.py').write_text(
+                'import os, pathlib, subprocess, sys\n'
+                'out = subprocess.check_output([os.environ["AF_TEST_BIN"]], text=True).strip()\n'
+                'assert out == "VERIFIED-RELOCATED", out\n'
+                'pathlib.Path(sys.argv[2]).write_text("<testsuites/>")\n'
+            )
+            (scripts / 'nextest-gate.py').write_text(
+                'import hashlib, os, pathlib, re, subprocess, sys, xml.etree.ElementTree as ET\n'
+                'args = sys.argv[1:]\n'
+                'assert "--archive-file" in args and "--workspace-remap" in args, args\n'
+                'bin_path = pathlib.Path(os.environ["AF_TEST_BIN"])\n'
+                'expected_sha = os.environ["AF_TEST_BIN_SHA256"]\n'
+                'actual_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()\n'
+                'assert actual_sha == expected_sha, (actual_sha, expected_sha)\n'
+                'out = subprocess.check_output([str(bin_path)], text=True).strip()\n'
+                'assert out == "VERIFIED-RELOCATED", out\n'
+                'expr = pathlib.Path(args[args.index("--filterset-file") + 1]).read_text()\n'
+                'cases = []\n'
+                'for binary, names in re.findall(r"binary_id\\(=([^)]+)\\) & test\\(/\\^\\(([^)]+)\\)/\\)", expr):\n'
+                '    for name in names.split("|"):\n'
+                '        cases.append((binary, name.rstrip("$").replace("\\\\", "")))\n'
+                'root_el = ET.Element("testsuites")\n'
+                'suite_el = ET.SubElement(root_el, "testsuite", name="shard")\n'
+                'for binary, name in cases:\n'
+                '    ET.SubElement(suite_el, "testcase", classname=binary, name=name, time="0.01")\n'
+                'dest = pathlib.Path("target/nextest/ci/junit.xml")\n'
+                'dest.parent.mkdir(parents=True, exist_ok=True)\n'
+                'ET.ElementTree(root_el).write(dest, encoding="unicode")\n'
+            )
+            (work_root / '.config').mkdir()
+            shutil.copy2(ROOT / '.config/nextest.toml', work_root / '.config/nextest.toml')
+            shutil.copy2(ROOT / 'scripts/test-time-report.py', scripts / 'test-time-report.py')
+
+            # Build original binary in build_root, copy into relocated archive_dir.
+            old_compile_path = build_root / 'target/debug/af'
+            old_compile_path.write_text('#!/bin/sh\necho ORIGINAL-BUILD\n')
+            old_compile_path.chmod(0o755)
+            relocated_bin = archive_dir / 'bin/af'
+            relocated_bin.write_text('#!/bin/sh\necho VERIFIED-RELOCATED\n')
+            relocated_bin.chmod(0o755)
+            relocated_sha = tc.sha256_file(relocated_bin)
+
+            # Create relocated archive and list files + archive-manifest.json + shard-plan.json.
+            fake_archive = archive_dir / 'af-tests.tar.zst'
+            fake_archive.write_bytes(b'fake-zstd-archive-payload')
+            list_file = archive_dir / 'nextest-list.json'
+            tc.write(list_file, inventory)
+            manifest = {
+                'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
+                'platform': 'Linux',
+                'plan_sha256': tc.canonical_sha256(plan),
+                'rustc_version': 'rustc 1.88.0',
+                'archive': {'path': 'af-tests.tar.zst', 'sha256': tc.sha256_file(fake_archive)},
+                'af_binary': {'path': 'bin/af', 'sha256': relocated_sha},
+                'inventory': {'path': 'nextest-list.json', 'sha256': tc.sha256_file(list_file)},
+                'feature_archives': {},
+            }
+            manifest_path = archive_dir / 'archive-manifest.json'
+            tc.write(manifest_path, manifest)
+            shard_plan = tc.build_shard_plan(
+                plan, entries, 'Linux', manifest, tc.sha256_file(manifest_path),
+                manifest['inventory']['sha256'], shard_overrides={'functional': 3},
+            )
+            tc.write(archive_dir / 'shard-plan.json', shard_plan)
+            # Copy shard-plan into evidence root so verify_shards discovers it.
+            tc.write(evidence_root / 'archive-Linux/shard-plan.json', shard_plan)
+
+            # DELETE original build tree, then plant a DECOY executable at the old compile-time path!
+            shutil.rmtree(build_root)
+            self.assertFalse(old_compile_path.exists())
+            decoy_sentinel = run_root / 'decoy-executed'
+            old_compile_path.parent.mkdir(parents=True)
+            old_compile_path.write_text(f'#!/bin/sh\n: > "{decoy_sentinel}"\necho DECOY\nexit 99\n')
+            old_compile_path.chmod(0o755)
+
+            with mock.patch.object(tc, 'ROOT', work_root), \
+                    mock.patch.object(tc, 'audit_source'), \
+                    mock.patch.dict(os.environ, {'AF_GATE_NEXTEST_RUN': ''}):
+                for shard_id in range(3):
+                    shard_out = evidence_root / f'shard-Linux-functional-{shard_id}'
+                    rec = tc.run_shard(
+                        plan, 'functional', shard_id, shard_out, 2,
+                        archive_dir=archive_dir, workspace_remap=work_root,
+                    )
+                    self.assertEqual(rec['executable_sha256'], relocated_sha)
+                    self.assertEqual(rec['status'], 'success')
+            self.assertFalse(decoy_sentinel.exists(), 'decoy executable at old build path must never run')
+            # Aggregator verifies exact per-shard membership, disjointness, and union completeness.
+            tc.verify_shards(plan, evidence_root, ['Linux'])
+
+            # Tampering with relocated binary fails closed BEFORE running tests.
+            relocated_bin.write_text('#!/bin/sh\necho TAMPERED\n')
+            with mock.patch.object(tc, 'ROOT', work_root), mock.patch.object(tc, 'audit_source'):
+                with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                    tc.run_shard(
+                        plan, 'functional', 0, evidence_root / 'tampered', 2,
+                        archive_dir=archive_dir, workspace_remap=work_root,
+                    )
+
+            # verified_test_binary fails closed on partial, relative, and mismatched env vars.
+            for bad_env in (
+                {'AF_TEST_BIN': str(relocated_bin)},
+                {'AF_TEST_BIN_SHA256': relocated_sha},
+                {'AF_TEST_BIN': 'relative/af', 'AF_TEST_BIN_SHA256': relocated_sha},
+                {'AF_TEST_BIN': str(relocated_bin), 'AF_TEST_BIN_SHA256': '0' * 64},
+            ):
+                with self.subTest(bad_env=bad_env), self.assertRaises(ValueError):
+                    tc.verified_test_binary(env=bad_env)
+
+    def test_verify_shards_enforces_exact_disjointness_multiplicity_and_union(self):
+        plan = tc.resolve(['test:functional'], 'pr', self.sha)
+        entries = tc.partition(self.sample_inventory())
+        fake_manifest = {'af_binary': {'path': 'bin/af', 'sha256': '1' * 64}}
+        shard_plan = tc.build_shard_plan(
+            plan, entries, 'Linux', fake_manifest, '2' * 64, '3' * 64,
+            shard_overrides={'functional': 3},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp_path = root / 'archive/shard-plan.json'
+            tc.write(sp_path, shard_plan)
+            sp_sha = tc.sha256_file(sp_path)
+
+            def write_good_shards():
+                for shard in shard_plan['classes']['functional']['shards']:
+                    sid = shard['shard_id']
+                    sdir = root / f'shard-{sid}'
+                    tc.write(sdir / 'shard-receipt.json', {
+                        'schema': tc.SHARD_RECEIPT_SCHEMA,
+                        'plan': plan,
+                        'platform': 'Linux',
+                        'class': 'functional',
+                        'shard_id': sid,
+                        'shard_count': 3,
+                        'shard_plan_sha256': sp_sha,
+                        'manifest_sha256': shard['manifest_sha256'],
+                        'executable_sha256': '1' * 64,
+                        'observed_tests': shard['tests'],
+                        'status': 'success',
+                    })
+                    xml = '<testsuites><testsuite name="s">' + ''.join(
+                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in shard['tests']
+                    ) + '</testsuite></testsuites>'
+                    (sdir / 'rust.xml').write_text(xml)
+
+            write_good_shards()
+            tc.verify_shards(plan, root, ['Linux'])
+
+            # 1. Missing shard receipt fails closed.
+            (root / 'shard-2/shard-receipt.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'missing shard receipt'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 2. Intra-shard duplicate in JUnit fails closed (multiplicity guard).
+            dup_pair = shard_plan['classes']['functional']['shards'][0]['tests'][0]
+            (root / 'shard-0/rust.xml').write_text(
+                '<testsuites><testsuite name="s">'
+                + f'<testcase classname="{dup_pair[0]}" name="{dup_pair[1]}" time="0.1"/>' * 2
+                + ''.join(f'<testcase classname="{b}" name="{t}" time="0.1"/>'
+                          for b, t in shard_plan['classes']['functional']['shards'][0]['tests'][1:])
+                + '</testsuite></testsuites>'
+            )
+            with self.assertRaisesRegex(ValueError, 'duplicate test execution in JUnit'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 3. Missing test in shard receipt fails closed.
+            rec0 = tc.read(root / 'shard-0/shard-receipt.json')
+            rec0['observed_tests'] = rec0['observed_tests'][1:]
+            tc.write(root / 'shard-0/shard-receipt.json', rec0)
+            (root / 'shard-0/rust.xml').unlink()
+            with self.assertRaisesRegex(ValueError, 'differ from assigned shard manifest'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 4. Wrong executable_sha256 fails closed.
+            rec1 = tc.read(root / 'shard-1/shard-receipt.json')
+            rec1['executable_sha256'] = '9' * 64
+            tc.write(root / 'shard-1/shard-receipt.json', rec1)
+            with self.assertRaisesRegex(ValueError, 'executable_sha256 mismatch'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 5. Cross-shard duplicate (even if shard-plan were tampered to overlap) fails closed.
+            bad_sp = copy.deepcopy(shard_plan)
+            overlap_test = bad_sp['classes']['functional']['shards'][0]['tests'][0]
+            bad_sp['classes']['functional']['shards'][1]['tests'].append(overlap_test)
+            for s in bad_sp['classes']['functional']['shards']:
+                s['manifest_sha256'] = tc.canonical_sha256({
+                    k: s[k] for k in ('class', 'shard_id', 'shard_count', 'tests',
+                                      'python_scripts', 'feature_variants')
+                })
+            tc.write(sp_path, bad_sp)
+            bad_sp_sha = tc.sha256_file(sp_path)
+            for s in bad_sp['classes']['functional']['shards']:
+                sdir = root / f'shard-{s["shard_id"]}'
+                (sdir / 'rust.xml').unlink(missing_ok=True)
+                tc.write(sdir / 'shard-receipt.json', {
+                    'schema': tc.SHARD_RECEIPT_SCHEMA,
+                    'plan': plan,
+                    'platform': 'Linux',
+                    'class': 'functional',
+                    'shard_id': s['shard_id'],
+                    'shard_count': 3,
+                    'shard_plan_sha256': bad_sp_sha,
+                    'manifest_sha256': s['manifest_sha256'],
+                    'executable_sha256': '1' * 64,
+                    'observed_tests': s['tests'],
+                    'status': 'success',
+                })
+            with self.assertRaisesRegex(ValueError, 'duplicate execution across shards'):
+                tc.verify_shards(plan, root, ['Linux'])
+
+    def test_validate_workflow_archive_mode_topology_and_aggregate_guards(self):
+        workflow = (ROOT / '.github/workflows/validate.yml').read_text()
+        self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'", workflow)
+        self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", workflow)
+        # base-lint-policy is strictly Linux-only.
+        blp = workflow.split('\n  base-lint-policy:\n', 1)[1].split('\n  build-test-archive:\n', 1)[0]
+        self.assertIn('runs-on: ubuntu-latest', blp)
+        self.assertNotIn('macos-latest', blp)
+        # check is Linux-only in archive mode.
+        chk = workflow.split('\n  check:\n', 1)[1].split('\n  telemetry-build-smoke:\n', 1)[0]
+        self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", chk)
+        # Parallel Track B build-release-bin is unprivileged and gated by release + archive flag.
+        brb = workflow.split('\n  build-release-bin:\n', 1)[1]
+        self.assertIn('needs: resolve', brb)
+        self.assertIn("if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release", brb)
+        self.assertNotIn('MINISIGN_SECRET_KEY', brb)
+        self.assertNotIn('id-token: write', brb)
+
+        # aggregate() archive-mode guards fail closed.
+        plan = tc.resolve(['release:full'], 'release', self.sha, '1.2.3')
+        good_archive_needs = {
+            'resolve': {'result': 'success', 'outputs': {'plan': json.dumps(plan, separators=(',', ':'))}},
+            'base': {'result': 'skipped'},
+            'classes': {'result': 'skipped'},
+            'base-lint-policy': {'result': 'success'},
+            'build-test-archive': {'result': 'success'},
+            'base-smoke': {'result': 'success'},
+            'classes-sharded': {'result': 'success'},
+            'build-release-bin': {'result': 'success'},
+            'container-probes': {'result': 'success'},
+            'telemetry-build-smoke': {'result': 'success'},
+            'telemetry-runtime-smoke': {'result': 'success'},
+        }
+        tc.aggregate(plan, good_archive_needs, archive_mode=True, release_build=True)
+        for req in ('base-lint-policy', 'build-test-archive', 'base-smoke', 'classes-sharded', 'build-release-bin'):
+            bad = copy.deepcopy(good_archive_needs)
+            bad[req]['result'] = 'skipped'
+            with self.subTest(missing=req), self.assertRaises(ValueError):
+                tc.aggregate(plan, bad, archive_mode=True, release_build=True)
+        # Legacy job running in archive mode fails closed.
+        bad_legacy = copy.deepcopy(good_archive_needs)
+        bad_legacy['base']['result'] = 'success'
+        with self.assertRaisesRegex(ValueError, 'must be skipped in archive mode'):
+            tc.aggregate(plan, bad_legacy, archive_mode=True, release_build=True)
+
+
 if __name__ == '__main__':
     unittest.main()

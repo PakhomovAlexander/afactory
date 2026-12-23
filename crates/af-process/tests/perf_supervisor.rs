@@ -284,6 +284,199 @@ fn a_profile_outside_the_recorded_triple_is_refused() {
     let _ = layout(Path::new("/w/target/debug"), "x86_64-unknown-linux-musl");
 }
 
+#[test]
+fn sha256_matches_nist_vectors_and_streaming_file_reads() {
+    assert_eq!(
+        executables::sha256_bytes_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        executables::sha256_bytes_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        executables::sha256_bytes_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    let dir = scratch_path("sha256-stream");
+    std::fs::create_dir(&dir).unwrap();
+    let payload = vec![0x5a_u8; 150_000];
+    let file = dir.join("payload.bin");
+    std::fs::write(&file, &payload).unwrap();
+    assert_eq!(
+        executables::sha256_file_hex(&file),
+        executables::sha256_bytes_hex(&payload)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn verified_runtime_override_executes_relocated_binary_even_with_absent_build_root_and_decoy() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    let build_root = scratch_path("relocate-build");
+    let run_root = scratch_path("relocate-run");
+    std::fs::create_dir_all(&build_root).unwrap();
+    std::fs::create_dir_all(&run_root).unwrap();
+
+    let owned = run_root.join(DIRECTORY);
+    std::fs::create_dir_all(&owned).unwrap();
+
+    // 1. Original compile-time fallback path in build_root, then build_root is removed.
+    let fallback = build_root.join("debug/af");
+    std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+    std::fs::write(&fallback, b"#!/bin/sh\necho ORIGINAL\n").unwrap();
+    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Relocated verified executable in separate run_root.
+    let relocated = run_root.join("bin/af");
+    std::fs::create_dir_all(relocated.parent().unwrap()).unwrap();
+    let relocated_bytes = b"#!/bin/sh\necho VERIFIED-RELOCATED\n";
+    std::fs::write(&relocated, relocated_bytes).unwrap();
+    std::fs::set_permissions(&relocated, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let expected_sha = executables::sha256_bytes_hex(relocated_bytes);
+
+    // Delete original build tree completely.
+    std::fs::remove_dir_all(&build_root).unwrap();
+    assert!(!fallback.exists());
+
+    // Override succeeds with absent build tree (accepts both raw hex and sha256: prefix).
+    let prefixed = format!("sha256:{expected_sha}");
+    let held = executables::held_or_verified_override_in(
+        &owned,
+        &fallback,
+        Some(relocated.as_os_str()),
+        Some(OsStr::new(&prefixed)),
+    );
+    assert_eq!(executables::sha256_file_hex(&held), expected_sha);
+    assert_eq!(identity(&held), identity(&relocated));
+    let output = Command::new(&held).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"VERIFIED-RELOCATED\n");
+
+    // 2. Plant a decoy executable at the old compile-time fallback path; override MUST ignore it.
+    let decoy_sentinel = run_root.join("decoy-ran");
+    std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+    std::fs::write(
+        &fallback,
+        format!(
+            "#!/bin/sh\n: > '{}'\necho DECOY\nexit 99\n",
+            decoy_sentinel.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let held_with_decoy = executables::held_or_verified_override_in(
+        &owned,
+        &fallback,
+        Some(relocated.as_os_str()),
+        Some(OsStr::new(&expected_sha)),
+    );
+    assert_eq!(executables::sha256_file_hex(&held_with_decoy), expected_sha);
+    let output = Command::new(&held_with_decoy).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"VERIFIED-RELOCATED\n");
+    assert!(!decoy_sentinel.exists(), "decoy executable must never run");
+
+    // 3. Removing the source path after holding still preserves the held inode.
+    std::fs::remove_file(&relocated).unwrap();
+    let output = Command::new(&held_with_decoy).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"VERIFIED-RELOCATED\n");
+
+    // 4. Unset override falls back to fallback path normally.
+    let fallback_real = run_root.join("fallback-ok");
+    std::fs::write(&fallback_real, b"#!/bin/sh\necho FALLBACK\n").unwrap();
+    std::fs::set_permissions(&fallback_real, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let held_fallback =
+        executables::held_or_verified_override_in(&owned, &fallback_real, None, None);
+    let output = Command::new(&held_fallback).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"FALLBACK\n");
+
+    let _ = std::fs::remove_dir_all(&build_root);
+    std::fs::remove_dir_all(&run_root).unwrap();
+}
+
+#[test]
+fn verified_runtime_override_fails_closed_on_tampered_partial_or_relative_inputs() {
+    use std::ffi::OsStr;
+
+    let dir = scratch_path("override-refuse");
+    let owned = dir.join(DIRECTORY);
+    std::fs::create_dir_all(&owned).unwrap();
+    let target = dir.join("af");
+    std::fs::write(&target, b"#!/bin/sh\necho ok\n").unwrap();
+    let wrong_sha = "0".repeat(64);
+    let good_sha = executables::sha256_file_hex(&target);
+
+    // Mismatched SHA-256 panics and removes held link.
+    let mismatch = std::panic::catch_unwind(|| {
+        executables::held_or_verified_override_in(
+            &owned,
+            &dir.join("absent"),
+            Some(target.as_os_str()),
+            Some(OsStr::new(&wrong_sha)),
+        )
+    });
+    assert!(mismatch.is_err(), "tampered SHA-256 must fail closed");
+
+    // Partial env: bin without sha.
+    let bin_only = std::panic::catch_unwind(|| {
+        executables::held_or_verified_override_in(
+            &owned,
+            &dir.join("absent"),
+            Some(target.as_os_str()),
+            None,
+        )
+    });
+    assert!(
+        bin_only.is_err(),
+        "AF_TEST_BIN without SHA must fail closed"
+    );
+
+    // Partial env: sha without bin.
+    let sha_only = std::panic::catch_unwind(|| {
+        executables::held_or_verified_override_in(
+            &owned,
+            &dir.join("absent"),
+            None,
+            Some(OsStr::new(&good_sha)),
+        )
+    });
+    assert!(
+        sha_only.is_err(),
+        "AF_TEST_BIN_SHA256 without bin must fail closed"
+    );
+
+    // Relative path refused.
+    let relative = std::panic::catch_unwind(|| {
+        executables::held_or_verified_override_in(
+            &owned,
+            &dir.join("absent"),
+            Some(OsStr::new("relative/af")),
+            Some(OsStr::new(&good_sha)),
+        )
+    });
+    assert!(relative.is_err(), "relative AF_TEST_BIN must fail closed");
+
+    // Malformed SHA refused.
+    let bad_sha = std::panic::catch_unwind(|| {
+        executables::held_or_verified_override_in(
+            &owned,
+            &dir.join("absent"),
+            Some(target.as_os_str()),
+            Some(OsStr::new("not-a-sha256")),
+        )
+    });
+    assert!(bad_sha.is_err(), "malformed SHA-256 must fail closed");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A fresh path below the temporary directory, unique to this process and call.
 fn scratch_path(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
