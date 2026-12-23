@@ -657,6 +657,65 @@ workflow optional_parity {
         );
     }
 
+    // Permissive mode must normalize bare kv.get values (including nested Optional<Text>)
+    // into the runtime Optional representation so `== some(...)` matches the live reducer.
+    let nested_source = r#"afl 1
+workflow permissive_kv_parity {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory kv: KeyValue<Text, Text> { scope: run, min_trust: TaskOutput }
+  memory nested_kv: KeyValue<Text, Optional<Text>> { scope: run, min_trust: TaskOutput }
+  step read_plain = call kv.get(key: "k")
+  step read_nested = call nested_kv.get(key: "nk")
+  outputs {
+    plain_matches: read_plain.value == some("x")
+    nested_matches: read_nested.value == some(some("y"))
+    nested_some_none: read_nested.value == some(none())
+  }
+}
+"#;
+    let nested_compiled = afl_ir::compile("permissive_kv_parity.afl", nested_source).unwrap();
+    let permissive_suite = Suite::parse(
+        &json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "permissive_kv_parity",
+            "mocks_mode": "permissive",
+            "policy": {},
+            "trust": {"owners": {}},
+            "cases": [
+                {
+                    "name": "bare_plain_and_nested_values_normalize_to_some",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "read_plain": {"found": true, "value": "x", "version": 1},
+                        "read_nested": {"found": true, "value": "y", "version": 2}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": true, "nested_some_none": false}}
+                },
+                {
+                    "name": "outer_wrapped_inner_null_normalizes_to_some_none",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "read_plain": {"found": true, "value": {"some": "x"}, "version": 1},
+                        "read_nested": {"found": true, "value": {"some": null}, "version": 3}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": false, "nested_some_none": true}}
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for report in permissive_suite.run(&nested_compiled.ir, 1, false) {
+        assert!(
+            report.passed,
+            "permissive case {}: {}",
+            report.name,
+            report.failure_summary()
+        );
+    }
+
     // External Optional<Text> input must reject runtime-wrapped {"some": "x"} just like afl-engine.
     let bad_suite = Suite::parse(
         &json!({

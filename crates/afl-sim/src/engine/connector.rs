@@ -899,6 +899,23 @@ fn output(
                 format!("{frame}: missing, unknown or invalid mock output field"),
             ));
         }
+        if operation == "@std/memory@1.kv.get@1" && !strict {
+            if let Some(val) = fields.remove("value") {
+                let normalized = if val.is_null() {
+                    Value::Null
+                } else {
+                    let inner = values::unwrap_some(&val).cloned().unwrap_or(val);
+                    let normalized_inner = match memory_value_type {
+                        Some(vt) => values::normalize_permissive(inner, vt),
+                        None => inner,
+                    };
+                    json!({ "some": normalized_inner })
+                };
+                fields.insert("value".into(), normalized);
+            } else {
+                fields.insert("value".into(), Value::Null);
+            }
+        }
         return Ok(json!(fields));
     }
     let output = json!(fields);

@@ -28,6 +28,83 @@ pub(crate) fn unwrap_some(value: &Value) -> Option<&Value> {
         .and_then(|obj| obj.get("some"))
 }
 
+/// Normalizes a value already validated in permissive mode into the runtime
+/// `Optional` representation (`{"some": inner}` / `null`), recursively handling
+/// nested optionals, lists, tuples, records, schemas, and unions.
+pub(crate) fn normalize_permissive(value: Value, ty: &Value) -> Value {
+    let spec = &ty["value"];
+    match ty["kind"].as_str().unwrap_or("") {
+        "optional" => {
+            if value.is_null() {
+                Value::Null
+            } else if let Some(inner) = unwrap_some(&value).cloned() {
+                json!({ "some": normalize_permissive(inner, spec) })
+            } else {
+                json!({ "some": normalize_permissive(value, spec) })
+            }
+        }
+        "list" => match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| normalize_permissive(item, spec))
+                    .collect(),
+            ),
+            other => other,
+        },
+        "tuple" => match (value, spec.as_array()) {
+            (Value::Array(items), Some(types)) if items.len() == types.len() => Value::Array(
+                items
+                    .into_iter()
+                    .zip(types)
+                    .map(|(item, t)| normalize_permissive(item, t))
+                    .collect(),
+            ),
+            (other, _) => other,
+        },
+        "record" | "schema" => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            match (value, fields.as_object()) {
+                (Value::Object(mut obj), Some(field_types)) => {
+                    for (key, field_ty) in field_types {
+                        if let Some(field_val) = obj.remove(key) {
+                            obj.insert(key.clone(), normalize_permissive(field_val, field_ty));
+                        }
+                    }
+                    Value::Object(obj)
+                }
+                (other, _) => other,
+            }
+        }
+        "union" => {
+            if let Some(variants) = spec.as_array() {
+                if let Value::Object(ref obj) = value
+                    && obj.len() == 2
+                    && let (Some(tag), Some(inner)) = (obj.get("type"), obj.get("value"))
+                    && let Some(arm) = variants.iter().find(|arm| *arm == tag)
+                {
+                    return json!({
+                        "type": arm,
+                        "value": normalize_permissive(inner.clone(), arm)
+                    });
+                }
+                let mut matching = variants.iter().filter(|arm| typed(&value, arm, false));
+                if let Some(first) = matching.next()
+                    && matching.next().is_none()
+                {
+                    return normalize_permissive(value, first);
+                }
+            }
+            value
+        }
+        _ => value,
+    }
+}
+
 /// Validates and decodes an external workflow or policy input into the internal runtime
 /// representation, matching `afl-engine::reducer::decode_input`: external `Optional<T>`
 /// inputs supply a bare `T` (wrapped into `{"some": inner}`) or `null`.

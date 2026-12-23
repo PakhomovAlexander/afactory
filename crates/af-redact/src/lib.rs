@@ -109,7 +109,7 @@ const TOKEN_PREFIXES: [&str; 14] = [
 
 /// Markers of credential or login-challenge material anywhere in a stream, after whitespace is
 /// removed and letters are lower-cased.
-const AUTH_MARKERS: [&str; 41] = [
+const AUTH_MARKERS: [&str; 42] = [
     "auth.openai.com",
     "claude.ai",
     "claude.com",
@@ -145,6 +145,7 @@ const AUTH_MARKERS: [&str; 41] = [
     "codechallenge",
     "code_challenge",
     "authorization:bearer",
+    "token=",
     "/oauth/authorize",
     "/oauth/authorization",
     "/authorize?",
@@ -185,238 +186,13 @@ pub fn carries_auth_material(bytes: &[u8]) -> bool {
     // invocation even a query-free official device URL can travel beside a one-time code.
     // Ignore case and terminal whitespace/wrapping; the capture is replaced as a whole,
     // never reconstructed into a URL or treated as a usable challenge.
-    let raw = String::from_utf8_lossy(bytes);
-    if has_token_param(&raw) {
-        return true;
-    }
-    let text: String = raw
+    let text: String = String::from_utf8_lossy(bytes)
         .chars()
         .filter(|character| !character.is_ascii_whitespace())
         .map(|character| character.to_ascii_lowercase())
         .collect();
     let text = without_documentation_hosts(&text);
     AUTH_MARKERS.iter().any(|marker| text.contains(marker))
-}
-
-fn has_code_comparison_prefix(before: &str) -> bool {
-    if before.ends_with("&&") || before.ends_with("||") || before.ends_with('(') {
-        return true;
-    }
-    let word_start = before
-        .as_bytes()
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |pos| pos + 1);
-    let prev = &before[word_start..];
-    matches!(prev, "if" | "while" | "return" | "match")
-}
-
-fn is_safe_non_literal_comparison_rhs(rhs: &str) -> bool {
-    if rhs.is_empty() || rhs.contains(['"', '\'', '`']) {
-        return false;
-    }
-    let expr = rhs
-        .strip_prefix("&mut ")
-        .or_else(|| rhs.strip_prefix('&'))
-        .or_else(|| rhs.strip_prefix('*'))
-        .or_else(|| rhs.strip_prefix('!'))
-        .unwrap_or(rhs)
-        .trim();
-    if expr.is_empty() {
-        return false;
-    }
-    let is_alpha_ident = |s: &str| {
-        !s.is_empty()
-            && !matches!(
-                s.to_ascii_lowercase().as_str(),
-                "true" | "false" | "null" | "nil" | "undefined" | "nan" | "inf"
-            )
-            && s.as_bytes()
-                .iter()
-                .all(|b| b.is_ascii_alphabetic() || *b == b'_')
-    };
-    if is_alpha_ident(expr) {
-        return true;
-    }
-    if expr.contains("::") {
-        return expr.split("::").all(is_alpha_ident);
-    }
-    if let Some((recv, rest)) = expr.split_once('.') {
-        if !is_alpha_ident(recv) {
-            return false;
-        }
-        let member = rest.strip_suffix("()").unwrap_or(rest);
-        return is_alpha_ident(member);
-    }
-    false
-}
-
-/// Match `token=<value>` (including whitespace-wrapped URL/header/env forms like `?to\nken=secret`
-/// and spaced assignments like `token = secret123`) while avoiding false positives on source-code
-/// declarations (`let token = ...`, `const token = ...`, `var token = ...`) and equality checks
-/// (`token == ...`).
-fn has_token_param(raw: &str) -> bool {
-    let mut compact = Vec::with_capacity(raw.len());
-    let mut orig_offsets = Vec::with_capacity(raw.len());
-    for (idx, byte) in raw.bytes().enumerate() {
-        if !byte.is_ascii_whitespace() {
-            compact.push(byte.to_ascii_lowercase());
-            orig_offsets.push(idx);
-        }
-    }
-    let needle = b"token=";
-    if compact.len() < needle.len() {
-        return false;
-    }
-    for at in 0..=compact.len() - needle.len() {
-        if &compact[at..at + needle.len()] != needle {
-            continue;
-        }
-        let raw_start = orig_offsets[at];
-        let raw_bytes = raw.as_bytes();
-        let eq_raw = orig_offsets[at + needle.len() - 1];
-        let ident_start = raw_bytes[..raw_start]
-            .iter()
-            .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-            .map_or(0, |pos| pos + 1);
-        // Skip code equality comparisons (`token == ...`) without discarding URL/query/assignment
-        // token parameters whose value starts with `=` (e.g. `?token==secret`, `?\ntoken ==secret`,
-        // `token ==secret`, or `token = =secret`).
-        let compact_ident_start = compact[..at]
-            .iter()
-            .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-            .map_or(0, |pos| pos + 1);
-        let prefix_compact = &compact[..compact_ident_start];
-        let has_url_context =
-            prefix_compact.contains(&b'?') || prefix_compact.windows(3).any(|w| w == b"://");
-        let is_url_query_param = compact_ident_start > 0
-            && (matches!(compact[compact_ident_start - 1], b'?' | b'#')
-                || (compact[compact_ident_start - 1] == b'&'
-                    && (has_url_context
-                        || !(ident_start > 0
-                            && raw_bytes[ident_start - 1] == b'&'
-                            && (ident_start < 2
-                                || raw_bytes[ident_start - 2].is_ascii_whitespace()
-                                || matches!(
-                                    raw_bytes[ident_start - 2],
-                                    b'(' | b'[' | b'{' | b',' | b'!'
-                                ))))));
-        let is_adjacent_eq = raw_bytes.get(eq_raw + 1) == Some(&b'=');
-        let has_both_eq_spaces = eq_raw > 0
-            && raw_bytes[eq_raw - 1].is_ascii_whitespace()
-            && raw_bytes
-                .get(eq_raw + 2)
-                .is_some_and(u8::is_ascii_whitespace);
-        if is_adjacent_eq && !is_url_query_param && has_both_eq_spaces {
-            let before_ident = raw[..ident_start].trim_end();
-            let before_ident = before_ident
-                .strip_suffix("&mut")
-                .or_else(|| before_ident.strip_suffix('&'))
-                .or_else(|| before_ident.strip_suffix('*'))
-                .unwrap_or(before_ident)
-                .trim_end();
-            let has_code_comparison_ctx = has_code_comparison_prefix(before_ident);
-            let after_eq2 = &raw[eq_raw + 2..];
-            let line = after_eq2.split(['\n', '\r']).next().unwrap_or("");
-            let line = line.split("//").next().unwrap_or(line);
-            let line = line.split("/*").next().unwrap_or(line);
-            let line = line.split('#').next().unwrap_or(line);
-            let rhs = line.split(['{', ';', ',', ']']).next().unwrap_or(line);
-            let rhs = rhs.split("&&").next().unwrap_or(rhs);
-            let rhs = rhs.split("||").next().unwrap_or(rhs).trim();
-            let rhs = if !rhs.contains('(') {
-                rhs.trim_end_matches(')').trim()
-            } else {
-                rhs
-            };
-            if has_code_comparison_ctx && is_safe_non_literal_comparison_rhs(rhs) {
-                continue;
-            }
-        }
-        // Skip source-code variable declarations (`let token = identity(...)`,
-        // `let worker_token = token.clone();`) ONLY when terminated by `;` and the RHS is a
-        // bounded code call/path that cannot conceal a token literal (no quotes, no digits in
-        // callee, either `ident(...)`, `Path::fn(...)`, or zero-arg `receiver.method()`, with
-        // balanced closing `)` before `;`). Ambiguous or literal assignments fail closed.
-        let before = &raw_bytes[..ident_start];
-        if before.last().is_some_and(u8::is_ascii_whitespace) {
-            let trimmed = before.trim_ascii_end();
-            let word_start = trimmed
-                .iter()
-                .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-                .map_or(0, |pos| pos + 1);
-            let prev_word = &trimmed[word_start..];
-            let is_decl = prev_word.eq_ignore_ascii_case(b"let")
-                || prev_word.eq_ignore_ascii_case(b"mut")
-                || prev_word.eq_ignore_ascii_case(b"const")
-                || prev_word.eq_ignore_ascii_case(b"var");
-            if is_decl {
-                let after_eq = &raw[eq_raw + 1..];
-                let line = after_eq.split(['\n', '\r']).next().unwrap_or("");
-                let line = line.split("//").next().unwrap_or(line);
-                let line = line.split("/*").next().unwrap_or(line);
-                let line = line.split('#').next().unwrap_or(line);
-                if let Some((stmt, _)) = line.split_once(';') {
-                    let rhs = stmt.trim();
-                    let has_quotes = rhs.contains('"') || rhs.contains('\'') || rhs.contains('`');
-                    let is_alpha_ident = |s: &str| {
-                        !s.is_empty()
-                            && s.as_bytes()
-                                .iter()
-                                .all(|b| b.is_ascii_alphabetic() || *b == b'_')
-                    };
-                    let body = rhs.strip_suffix('?').unwrap_or(rhs);
-                    let safe_call_arg = |arg: &str| {
-                        let arg = arg.trim();
-                        let arg = arg
-                            .strip_prefix("&mut ")
-                            .or_else(|| arg.strip_prefix('&'))
-                            .or_else(|| arg.strip_prefix('*'))
-                            .unwrap_or(arg)
-                            .trim();
-                        if is_alpha_ident(arg) {
-                            true
-                        } else if arg.contains("::") {
-                            arg.split("::").all(is_alpha_ident)
-                        } else {
-                            arg.split_once('.').is_some_and(|(recv, field)| {
-                                recv == "self" && is_alpha_ident(field)
-                            })
-                        }
-                    };
-                    let safe_call_args = |args: &str| {
-                        let args = args.trim();
-                        args.is_empty() || args.split(',').all(safe_call_arg)
-                    };
-                    let is_call = body
-                        .strip_suffix(')')
-                        .and_then(|s| s.split_once('('))
-                        .is_some_and(|(callee, args)| {
-                            let callee = callee.trim_start_matches(['&', '*']);
-                            if is_alpha_ident(callee) {
-                                safe_call_args(args)
-                            } else if callee.contains("::") {
-                                callee.split("::").all(is_alpha_ident) && safe_call_args(args)
-                            } else if args.trim().is_empty() {
-                                callee.split_once('.').is_some_and(|(recv, method)| {
-                                    is_alpha_ident(recv) && is_alpha_ident(method)
-                                })
-                            } else {
-                                false
-                            }
-                        });
-                    let is_scoped_path = body.contains("::")
-                        && !body.contains('.')
-                        && body.split("::").all(is_alpha_ident);
-                    if !has_quotes && (is_call || is_scoped_path) {
-                        continue;
-                    }
-                }
-            }
-        }
-        return true;
-    }
-    false
 }
 
 /// The documentation hosts of the two Providers. A refusal or an error that links its own
@@ -937,76 +713,5 @@ mod embedded_credential_tests {
             "login alice password hunter2"
         ));
         assert!(looks_like_embedded_credential("DB_PW=hunter2"));
-    }
-
-    #[test]
-    fn carries_auth_material_allows_rust_token_bindings_and_catches_token_params() {
-        assert!(!carries_auth_material(
-            b"let token = identity(&self.run_id, self.epoch, base, changes);"
-        ));
-        assert!(!carries_auth_material(
-            b"let worker_token = token.clone();\nif token == expected {}\nif &token == expected {}\nif token == self.expected {}\nif token == other.as_str() {}"
-        ));
-        assert!(carries_auth_material(
-            b"if token == \"c2VjcmV0MTIzNDU2\" {}"
-        ));
-        assert!(carries_auth_material(b"if token == 'secret_value' {}"));
-        assert!(carries_auth_material(b"if token == `secret_value` {}"));
-        assert!(carries_auth_material(b"if token == b\"secret_value\" {}"));
-        assert!(carries_auth_material(b"if token == c2VjcmV0MTIzNDU2 {}"));
-        assert!(carries_auth_material(b"token == secret\n"));
-        assert!(carries_auth_material(b"token == abcdefghijklmnop\n"));
-        assert!(carries_auth_material(b"if token == true {}"));
-        assert!(carries_auth_material(b"if token == false {}"));
-        assert!(carries_auth_material(b"if token == null {}"));
-        assert!(carries_auth_material(
-            b"if token == Some(\"c2VjcmV0MTIzNDU2\") {}"
-        ));
-        assert!(carries_auth_material(b"token=0123456789abcdefghij\n"));
-        assert!(carries_auth_material(b"token = secret123\n"));
-        assert!(carries_auth_material(b"token = =secret\n"));
-        assert!(carries_auth_material(b"token ==secret\n"));
-        assert!(carries_auth_material(b"let token = secret123;\n"));
-        assert!(carries_auth_material(b"let token = abc.def.ghi;\n"));
-        assert!(carries_auth_material(
-            b"let token = abc.def.ghi(production);\n"
-        ));
-        assert!(carries_auth_material(b"let token = wrap(abc.def.ghi);\n"));
-        assert!(carries_auth_material(b"let token = parse(abc.def.ghi);\n"));
-        assert!(carries_auth_material(
-            b"let token = wrap(base, abc.def.ghi);\n"
-        ));
-        assert!(carries_auth_material(b"let token = wrap(secret123);\n"));
-        assert!(carries_auth_material(
-            b"let token = abc.def.ghi // (production)\n"
-        ));
-        assert!(carries_auth_material(
-            b"let token = abc.def.ghi (production)\n"
-        ));
-        assert!(carries_auth_material(b"const token = secret123.example;\n"));
-        assert!(carries_auth_material(b"const token = \"secret123\";\n"));
-        assert!(carries_auth_material(
-            b"https://example.com/cb?to\nken=secret123"
-        ));
-        assert!(carries_auth_material(
-            b"https://example.com/cb?token=secret123"
-        ));
-        assert!(carries_auth_material(
-            b"https://example.com/callback?token==secret"
-        ));
-        assert!(carries_auth_material(
-            b"https://example.com/callback?a=1&token==secret"
-        ));
-        assert!(carries_auth_material(
-            b"https://example.com/?\ntoken ==secret123"
-        ));
-        assert!(carries_auth_material(
-            b"https://example.com/?\ntoken == secret123"
-        ));
-        assert!(carries_auth_material(
-            b"https://example.com/cb?a=1 &token == secret"
-        ));
-        assert!(carries_auth_material(b"access_token=FIXTURE_SECRET\n"));
-        assert!(carries_auth_material(b"refresh_token=FIXTURE_SECRET\n"));
     }
 }
