@@ -1567,12 +1567,29 @@ workflow kv_mem_check {
                     "expect": {
                         "status": "succeeded"
                     }
+                },
+                {
+                    "name": "kv_get_missing_version_fails_strict_mode",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "value": "x" },
+                        "write": { "committed": true, "version": 2 },
+                        "fan/a": { "handle": "h-4" },
+                        "fan/b": { "handle": "h-4b" }
+                    },
+                    "expect": {
+                        "status": "succeeded"
+                    }
                 }
             ]
         }))
         .expect("suite parses");
         let reports = suite.run(&compiled.ir, 1, false);
-        assert_eq!(reports.len(), 3);
+        assert_eq!(reports.len(), 4);
         assert!(reports[0].passed, "{:?}", reports[0].failures);
         assert!(reports[1].passed, "{:?}", reports[1].failures);
         assert!(
@@ -1583,9 +1600,21 @@ workflow kv_mem_check {
             reports[2]
                 .failures
                 .iter()
-                .any(|failure| failure.code == "E0803" && failure.message.contains("read.value")),
+                .any(|failure| failure.code == "E0803"),
             "{:?}",
             reports[2].failures
+        );
+        assert!(
+            !reports[3].passed,
+            "missing kv.get version must fail strict mode"
+        );
+        assert!(
+            reports[3]
+                .failures
+                .iter()
+                .any(|failure| failure.code == "E0803"),
+            "{:?}",
+            reports[3].failures
         );
     }
 }

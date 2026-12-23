@@ -109,7 +109,7 @@ const TOKEN_PREFIXES: [&str; 14] = [
 
 /// Markers of credential or login-challenge material anywhere in a stream, after whitespace is
 /// removed and letters are lower-cased.
-const AUTH_MARKERS: [&str; 42] = [
+const AUTH_MARKERS: [&str; 41] = [
     "auth.openai.com",
     "claude.ai",
     "claude.com",
@@ -145,7 +145,6 @@ const AUTH_MARKERS: [&str; 42] = [
     "codechallenge",
     "code_challenge",
     "authorization:bearer",
-    "token=",
     "/oauth/authorize",
     "/oauth/authorization",
     "/authorize?",
@@ -186,13 +185,33 @@ pub fn carries_auth_material(bytes: &[u8]) -> bool {
     // invocation even a query-free official device URL can travel beside a one-time code.
     // Ignore case and terminal whitespace/wrapping; the capture is replaced as a whole,
     // never reconstructed into a URL or treated as a usable challenge.
-    let text: String = String::from_utf8_lossy(bytes)
+    let raw = String::from_utf8_lossy(bytes);
+    if has_token_param(&raw) {
+        return true;
+    }
+    let text: String = raw
         .chars()
         .filter(|character| !character.is_ascii_whitespace())
         .map(|character| character.to_ascii_lowercase())
         .collect();
     let text = without_documentation_hosts(&text);
     AUTH_MARKERS.iter().any(|marker| text.contains(marker))
+}
+
+/// Match `token=<value>` (URL query/fragment/header/env parameter) without false-positiving on
+/// spaced source-code assignments like `let token = identity(...)` or comparisons `token == x`.
+fn has_token_param(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for (at, _) in lower.match_indices("token=") {
+        let preceded_by_ident =
+            at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let is_equality = bytes.get(at + 6) == Some(&b'=');
+        if !preceded_by_ident && !is_equality {
+            return true;
+        }
+    }
+    false
 }
 
 /// The documentation hosts of the two Providers. A refusal or an error that links its own
@@ -713,5 +732,21 @@ mod embedded_credential_tests {
             "login alice password hunter2"
         ));
         assert!(looks_like_embedded_credential("DB_PW=hunter2"));
+    }
+
+    #[test]
+    fn carries_auth_material_allows_rust_token_bindings_and_catches_token_params() {
+        assert!(!carries_auth_material(
+            b"let token = identity(&self.run_id, self.epoch, base, changes);"
+        ));
+        assert!(!carries_auth_material(
+            b"let worker_token = token.clone();\nif token == expected {}"
+        ));
+        assert!(carries_auth_material(b"token=0123456789abcdefghij\n"));
+        assert!(carries_auth_material(
+            b"https://example.com/cb?token=secret123"
+        ));
+        assert!(carries_auth_material(b"access_token=FIXTURE_SECRET\n"));
+        assert!(carries_auth_material(b"refresh_token=FIXTURE_SECRET\n"));
     }
 }

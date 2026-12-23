@@ -1341,6 +1341,7 @@ impl Reducer<'_> {
                     Err(exit) => return Ok(exit),
                 }
             }
+            "for" => self.for_fold(ops, path, args, state, journal)?,
             "for_each" => self.for_each(ops, path, args, state, journal)?,
             "revise" => self.revise(ops, path, args, state, journal)?,
             "call"
@@ -1479,6 +1480,70 @@ impl Reducer<'_> {
             }
             action => failure_exit(action, "revise iteration bound exhausted"),
         }
+    }
+
+    fn for_fold(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        args: &Value,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let items_val = self.eval(&args["source"]["expression"], state)?;
+        let items = items_val.as_array().ok_or(Error::Invalid("for source"))?;
+        let max_items = self.eval(&args["max_items"]["expression"], state)?;
+        let max_items = max_items
+            .as_u64()
+            .filter(|count| {
+                args["upper_bound"]
+                    .as_u64()
+                    .is_some_and(|max| *count <= max)
+            })
+            .ok_or(Error::Invalid("for max_items bound"))?;
+        if (items.len() as u64) > max_items {
+            return Err(Error::Invalid("for source exceeds max_items"));
+        }
+        let acc_init = &args["accumulator"][2]["expression"];
+        let mut acc = self.eval(acc_init, state)?;
+        let mut acc_roots = BTreeMap::new();
+        record_expr_bench_roots("$acc", acc_init, &state.bench_roots, &mut acc_roots);
+        for (index, item) in items.iter().enumerate() {
+            let epoch = u64::try_from(index).map_err(|_| Error::Invalid("for epoch"))?;
+            let mut nested = state.clone();
+            nested.epochs.push((path.into(), epoch));
+            nested.values.insert(format!("{path}/$item"), item.clone());
+            nested.values.insert(format!("{path}/$acc"), acc);
+            rekey_bench_roots(
+                &acc_roots,
+                "$acc",
+                &format!("{path}/$acc"),
+                &mut nested.bench_roots,
+            );
+            match self.block(ops, path, &mut nested, journal)? {
+                Control::Emit(next) | Control::Continue(next) => {
+                    acc = next;
+                    if !nested.exit_bench_roots.is_empty() {
+                        acc_roots.clear();
+                        rekey_bench_roots(
+                            &nested.exit_bench_roots,
+                            "$exit",
+                            "$acc",
+                            &mut acc_roots,
+                        );
+                    }
+                }
+                Control::Break(done) => {
+                    state.exit_bench_roots = nested.exit_bench_roots;
+                    return Ok(Control::Bind(done));
+                }
+                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
+                _ => return Err(Error::Invalid("for exit")),
+            }
+        }
+        state.exit_bench_roots.clear();
+        rekey_bench_roots(&acc_roots, "$acc", "$exit", &mut state.exit_bench_roots);
+        Ok(Control::Bind(acc))
     }
 
     fn for_each(
@@ -1969,11 +2034,63 @@ mod bench_lineage_tests {
         assert!(bound_steps.signing_bytes().is_ok());
         assert!(effects::bindable(&step_tuple, &json!(["only", "two"])).is_err());
 
-        let encoded_steps = decision::encode(&steps_list, &valid_steps).unwrap();
-        assert!(encoded_steps.signing_bytes().is_ok());
         let encoded_record = decision::encode(&record_ty, &json!({"id": "x", "count": 3})).unwrap();
         assert!(encoded_record.signing_bytes().is_ok());
+        let encoded_steps = decision::encode(&steps_list, &valid_steps).unwrap();
+        assert!(encoded_steps.signing_bytes().is_ok());
         assert!(decision::encode(&step_tuple, &json!(["only", "two"])).is_err());
         assert!(decision::encode(&record_ty, &json!({"id": "x"})).is_err());
+    }
+
+    #[test]
+    fn for_accumulator_folds_items_and_enforces_max_items() {
+        let source = r#"afl 1
+workflow fold_demo {
+  inputs {
+    items: List<Text>
+  }
+  limits { max_active_wall: 10m, max_wall: 10m }
+  step joined = for item in in.items acc selected: Text = "" with (max_items: 4) {
+    emit selected + item + ";"
+  }
+  outputs {
+    joined: joined
+  }
+}
+"#;
+        let compiled = afl_ir::compile("fold_demo.afl", source).expect("workflow compiles");
+        let program = Program {
+            ir: compiled.ir,
+            closure_digest: String::new(),
+        };
+        let ops: Vec<_> = program.ir.opcodes.iter().map(Step::from).collect();
+
+        let mut state = program
+            .bind_with_env(&json!({"items": ["a", "b", "c"]}), &json!({}), &json!({}))
+            .expect("bindings valid");
+        let control = Reducer::default()
+            .block(&ops, "", &mut state, &mut None)
+            .expect("for fold succeeds");
+        assert!(matches!(control, Control::Next));
+        assert_eq!(state.values.get("joined"), Some(&json!("a;b;c;")));
+
+        let mut empty_state = program
+            .bind_with_env(&json!({"items": []}), &json!({}), &json!({}))
+            .expect("empty bindings valid");
+        let empty = Reducer::default()
+            .block(&ops, "", &mut empty_state, &mut None)
+            .expect("empty for fold succeeds");
+        assert!(matches!(empty, Control::Next));
+        assert_eq!(empty_state.values.get("joined"), Some(&json!("")));
+
+        let mut over_state = program
+            .bind_with_env(
+                &json!({"items": ["1", "2", "3", "4", "5"]}),
+                &json!({}),
+                &json!({}),
+            )
+            .expect("over bindings valid");
+        let over = Reducer::default().block(&ops, "", &mut over_state, &mut None);
+        assert!(over.is_err(), "exceeding max_items must fail");
     }
 }

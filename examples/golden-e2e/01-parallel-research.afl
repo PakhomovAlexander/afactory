@@ -1,0 +1,140 @@
+afl 1
+
+import "@af/git@1" as git
+import "@af/review@1" as rev
+
+defaults @af/git@1 {
+  timeout: 3m
+  retries: 1
+}
+
+defaults @af/review@1 {
+  timeout: 5m
+  retries: 0
+}
+
+agent template codebase_researcher {
+  read_only: true
+  timeout: 10m
+  result_schema: "@std/agent@1/ReviewReport"
+}
+
+// Golden E2E Scenario 1: Live Parallel Research over a specified slice of the AFactory codebase.
+// Accepts either a GitHub issue number or a free-form codebase question (e.g. performance).
+// Exercises: parallel fan-out, optional(grace), multi-provider execution (Codex + Antigravity),
+// content-addressed source bundle mounts, deterministic aggregation, synthesis, and cleanup.
+workflow golden_parallel_research {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos = "PakhomovAlexander/afactory"
+    base_branch: git.Branch = "main"
+    focus_issue: Int<1..999999> = 1439
+    question: Text<1..2000>
+    scope_paths: Text<1..2000>
+    code_bundle: ArtifactRef
+  }
+
+  limits {
+    max_active_wall: 1h
+    max_wall: 2h
+    max_cost_usd: 4
+    on_budget_threshold: { percent: 85, action: notify }
+  }
+
+  agent hot_path_researcher from codebase_researcher {
+    provider: env.codex_fast
+    model: "gpt-6.1-terra"
+    role: "Research the mounted codebase slice to answer the user's question from the angle of algorithmic complexity, hot-path CPU work, repeated scans, and unnecessary cloning. Cite exact file paths, function names, and concrete optimization ideas in summary. Set blockers=0 unless a correctness or severe regression bug is found."
+  }
+
+  agent memory_serialization_researcher from codebase_researcher {
+    provider: env.antigravity_reviewer
+    model: "gemini-4-neon-low"
+    role: "Research the mounted codebase slice to answer the user's question from the angle of heap allocations, JSON/JCS serialization/deserialization overhead, hashing, and data-structure layout. Cite exact file paths, function names, and concrete optimization ideas in summary. Set blockers=0 unless a correctness or severe regression bug is found."
+  }
+
+  agent io_concurrency_researcher from codebase_researcher {
+    provider: env.codex_fast
+    model: "gpt-6.1-terra"
+    role: "Research the mounted codebase slice to answer the user's question from the angle of storage/SQLite transactions, WAL/fsync frequency, query indexing, and concurrency/lock contention. Cite exact file paths, function names, and concrete optimization ideas in summary. Set blockers=0 unless a correctness or severe regression bug is found."
+  }
+
+  agent synthesizer {
+    read_only: true
+    provider: env.antigravity_eval
+    model: "gemini-4-neon-low"
+    timeout: 10m
+    role: "Synthesize the three parallel codebase research reports into a single ranked research brief answering the user's question. Return accepted=true only if the findings are grounded in concrete file paths and symbols from the mounted slice. In reason, provide: (1) top 3-5 ranked improvements ordered by impact vs. effort, (2) exact files/functions affected, (3) expected measurable win and how to benchmark it."
+    result_schema: "@std/agent@1/EvalVerdict"
+  }
+
+  step worktree = call git.checkout_worktree@1(
+    repo: in.repo
+    branch: in.base_branch
+    issue_number: in.focus_issue
+  )
+
+  cleanup(on: always) {
+    step rm_wt = call git.release_worktree@1(worktree_ref: worktree.worktree_ref, timeout: 2m)
+  }
+
+  context research_ctx {
+    include: [
+      "Commit: " + worktree.base_sha,
+      "Question: " + in.question,
+      "Scope paths: " + in.scope_paths
+    ]
+    mounts: {
+      code_slice: in.code_bundle
+    }
+    max_tokens: 36000
+    on_overflow: truncate_tail
+  }
+
+  step panel = parallel(max_concurrency: 3, fail_fast: false) {
+    hot_path: agent.run(agent: hot_path_researcher, context: research_ctx, input: { angle: "hot_path_cpu", issue: in.focus_issue })
+    memory_ser: agent.run(agent: memory_serialization_researcher, context: research_ctx, input: { angle: "memory_serialization", issue: in.focus_issue })
+    io_conc: optional(grace: 120s) agent.run(
+      agent: io_concurrency_researcher
+      context: research_ctx
+      input: { angle: "io_concurrency", issue: in.focus_issue }
+    )
+  }
+
+  step aggregated = call rev.summarize_reviews@1(
+    findings: [panel.hot_path, panel.memory_ser]
+    optional_findings: panel.io_conc
+    diff_digest: worktree.empty_diff_digest
+  )
+
+  context synth_ctx {
+    include: [
+      "Commit: " + worktree.base_sha,
+      "Question: " + in.question,
+      "Scope paths: " + in.scope_paths,
+      "=== Track 1: Hot-Path CPU & Complexity ===\n" + panel.hot_path.summary,
+      "=== Track 2: Memory & Serialization ===\n" + panel.memory_ser.summary
+    ]
+    max_tokens: 24000
+    on_overflow: truncate_tail
+  }
+
+  step synthesis = agent.run(
+    agent: synthesizer
+    context: synth_ctx
+    input: {
+      blocker_count: aggregated.blocker_count
+      optional_io_concurrency: panel.io_conc
+    }
+  )
+
+  outputs {
+    base_sha: worktree.base_sha
+    scope_paths: in.scope_paths
+    blocker_count: aggregated.blocker_count
+    hot_path_findings: panel.hot_path.summary
+    memory_serialization_findings: panel.memory_ser.summary
+    io_concurrency_report: panel.io_conc
+    research_grounded: synthesis.accepted
+    executive_summary: synthesis.reason
+  }
+}
