@@ -393,22 +393,28 @@ Labels are captured at first tag creation, not historically at the merge instant
 between merge and first creation affects that initial capture. Once the annotation exists, later
 label changes and even API outages cannot change its selection or block retries.
 
-Plans use `af.test-plan/3`, receipts use `af.test-class-receipt/3`, and tag bindings use
+Plans use `af.test-plan/3`, receipts use `af.test-class-receipt/4`, and tag bindings use
 `af.release-tests/3`. The `release_pr` context requires exact merged PR provenance in the binding.
 The `release` context without provenance requires the full unlabeled plan. The effective plans use
 `tagged_release_pr` or `tagged_release`, respectively, and record the version rule in the e2e row.
-The generated schemas and parity checks cover these contexts. Earlier contract versions fail closed
-under ADR-0145.
+The generated schemas and parity checks cover these contexts. Earlier contract versions (`af.test-class-receipt/3`
+and older) fail closed under ADR-0145.
 
 A direct lightweight tag or manually annotated tag without this binding starts with all classes,
 regardless of associated PR labels or stale metadata files, and applies the same version rule.
 Ordinary main commits run full. A tag creation race
 that leaves this version on another commit remains ordinary main validation, as before. There is no
 new manual publishing path; an operator pushing a tag uses the existing tag workflow. Rerunning that
-workflow uses the same immutable annotation. Validation artifacts are scoped to the current run
-attempt. Rerun all jobs: a failed-jobs-only retry lacking current-attempt resolver/base/class
-evidence fails rather than consuming stale artifacts. Disposable Git remotes and offline API fixtures
-exercise these paths; tests strip runner identity/credentials and always install a fake `gh`.
+workflow uses the same immutable annotation. Validation plan, archive and receipt artifacts carry
+both `run_id` and `run_attempt` (`validation-plan-RUN_ID-ATTEMPT`,
+`validation-archive-PLATFORM-RUN_ID-ATTEMPT`, `validation-receipt-PLATFORM-KIND-SHARD-RUN_ID-ATTEMPT`).
+Partial reruns ("Re-run failed jobs") resolve first-class producer artifacts across attempts via
+`scripts/attempt-ledger.py` and verify every required cell against the authoritative attempt-scoped
+Jobs API ledger (`A_latest(C)`): an untouched attempt-1 pass is preserved when another cell reruns,
+while any failure, cancellation or missing receipt at `A_latest(C)` permanently invalidates earlier
+attempts. `.github/workflows/reconcile-checks.yml` maintains unified monotonic `candidate_generation`
+fencing across `CI` and `PR report` and closes orphaned checks. Disposable Git remotes and offline
+API fixtures exercise these paths; tests strip runner identity/credentials and always install a fake `gh`.
 
 The retained `release-test-selection` plan, check summary and release notes record the selection
 and its reasons. Release notes also name the exact version/SHA and link to workflow evidence.
@@ -653,12 +659,12 @@ Their timing is explicitly a **local binding simulation executed in CI**, not re
 publication. Scratch repositories are removed after each fixture.
 
 Require the proof result and reusable validation to succeed. Inspect the usual
-`validation-plan-ATTEMPT`, `validation-base-OS-ATTEMPT`, `validation-class-OS-CLASS-ATTEMPT`,
-container and aggregate summary artifacts for each selected platform/class; selected-class
-JUnit and step timings remain separate from base/build and companion costs. A skipped,
-failed or missing selected result is not a proof pass. Compare fast/full observations only
-for matching SHA/version/catalog and equivalent runner conditions. Omitted perf work is
-NOT RUN; this workflow provides no release publication timing or verified savings claim.
+`validation-plan-RUN_ID-ATTEMPT`, `validation-base-OS-RUN_ID-ATTEMPT`,
+`validation-receipt-OS-KIND-SHARD-RUN_ID-ATTEMPT`, container and aggregate summary artifacts for each
+selected platform/class; selected-class JUnit and step timings remain separate from base/build and
+companion costs. A skipped, failed or missing selected result is not a proof pass. Compare fast/full
+observations only for matching SHA/version/catalog and equivalent runner conditions. Omitted perf work
+is NOT RUN; this workflow provides no release publication timing or verified savings claim.
 
 ## Live Provider smoke
 

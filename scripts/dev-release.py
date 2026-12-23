@@ -847,7 +847,7 @@ class Controller:
 
     def validation_plan_artifact(self, selected):
         artifacts = self.pages('actions/runs/%s/artifacts' % selected['id'], 'artifacts')
-        name = 'validation-plan-' + str(selected['run_attempt'])
+        name = 'validation-plan-%s-%s' % (selected['id'], selected['run_attempt'])
         matches = [a for a in artifacts if a.get('name') == name]
         if not matches:
             return None

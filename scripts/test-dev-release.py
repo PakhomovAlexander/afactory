@@ -361,7 +361,7 @@ if a[0]=='api':
    record(plan, 'plan');sys.stdout.buffer.write(archive);sys.exit(0)
   if '/artifacts?' in endpoint:
    missing=d.get('ci_plan_missing') and not (observed_run_id==10 and d.get('ci_superseded'))
-   rows=[] if missing else [{'id':observed_run_id*1000+d.get('artifact_attempt',attempt),'name':'validation-plan-'+str(d.get('artifact_attempt',attempt)),'expired':False,'digest':(d.get('plan_digest') or 'sha256:'+hashlib.sha256(archive).hexdigest()),'workflow_run':{'id':observed_run_id,'head_sha':head}}]
+   rows=[] if missing else [{'id':observed_run_id*1000+d.get('artifact_attempt',attempt),'name':'validation-plan-'+str(observed_run_id)+'-'+str(d.get('artifact_attempt',attempt)),'expired':False,'digest':(d.get('plan_digest') or 'sha256:'+hashlib.sha256(archive).hexdigest()),'workflow_run':{'id':observed_run_id,'head_sha':head}}]
    d.setdefault('ci_plan_reads',[]).append({'run_id':observed_run_id,'profile':plan['profile'],'missing':not rows});save()
    out({'total_count':len(rows)+(1 if d.get('ci_artifacts_partial_page') else 0),'artifacts':rows}, 'artifacts')
   state='pass' if observed_run_id==10 and d.get('ci_superseded') else d.get('checks','pass')

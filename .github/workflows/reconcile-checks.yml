@@ -1,0 +1,84 @@
+# Independent check reconciliation and orphan recovery (B4).
+#
+# Runs strictly from the trusted default branch (never candidate code).
+# GitHub does not emit `workflow_run: requested` on reruns, and GitHub Actions does
+# not support `workflow_job` directly under `on:`. This controller therefore subscribes
+# to:
+#   - `workflow_run` (`requested`, `in_progress`, `completed`) for CI + PR report
+#   - `check_run` (`created`, `rerequested`, `completed`) for rerun/job lifecycle events
+#   - `repository_dispatch` (`workflow_job_queued`, `workflow_job_in_progress`,
+#     `workflow_job_completed`) for trusted GitHub App-forwarded `workflow_job` webhooks
+#   - `schedule` (`*/5 * * * *`) 5-minute sweep for missed events and expired heartbeats
+#
+# All updates for a candidate SHA are serialized (`cancel-in-progress: false`) and
+# fenced by a single monotonic `candidate_generation` covering both CI and PR report.
+name: Reconcile Checks
+
+on:
+  workflow_run:
+    workflows: ["CI", "PR report"]
+    types: [requested, in_progress, completed]
+  check_run:
+    types: [created, rerequested, completed]
+  repository_dispatch:
+    types:
+      - workflow_job_queued
+      - workflow_job_in_progress
+      - workflow_job_completed
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: Optional commit SHA to reconcile (leave empty to sweep open PRs)
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+  checks: write
+  pull-requests: read
+
+concurrency:
+  group: reconcile-checks-${{ github.event.workflow_run.head_sha || github.event.check_run.head_sha || github.event.client_payload.head_sha || inputs.head_sha || 'sweep' }}
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    name: reconcile ci / gate-verdict
+    # Never trigger on our own canonical verdict check-run mutations.
+    if: >-
+      github.event_name != 'check_run' ||
+      github.event.check_run.name != 'ci / gate-verdict'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Reconcile candidate generation, attempt ledger and orphaned checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -eu
+          args=(
+            python3 -I scripts/attempt-ledger.py reconcile
+            --repo "$GITHUB_REPOSITORY"
+            --event-name "$EVENT_NAME"
+            --event-path "$GITHUB_EVENT_PATH"
+          )
+          if [ -n "$INPUT_HEAD_SHA" ]; then
+            args+=(--head-sha "$INPUT_HEAD_SHA")
+          elif [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ]; then
+            args+=(--sweep)
+          fi
+          "${args[@]}"
