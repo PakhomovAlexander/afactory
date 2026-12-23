@@ -1,0 +1,1376 @@
+#!/usr/bin/env python3
+"""#723 Build-refactoring & linker benchmark analyzer (Phase 3).
+
+Supports four deterministic subcommands:
+  - graph:       Analyze workspace crate fan-in / rebuild blast radius via `cargo metadata`
+                 and emit prioritized #723 crate-split / feature-gating recommendations.
+  - timings:     Run `cargo build --locked --timings` and/or `cargo test --locked --no-run
+                 --timings` (or parse an existing Cargo timings HTML/JSON artifact with
+                 `--parse-only`) to extract critical-path crates and rebuild edges.
+  - linker:      Benchmark `rust-lld` vs `mold` across thread counts (default `2,4`) on
+                 representative Linux `debug-test` and `release-lto` profiles, measuring:
+                   1. wall time (median/min/max)
+                   2. peak RSS (`maxrss_kib`)
+                   3. binary size (`binary_bytes`)
+                   4. debuginfo / line-table fidelity (`.debug_line`, `.debug_info`, etc.)
+                   5. build reproducibility (repeated clean-link SHA-256 parity)
+                 Evaluates an explicit production-switch gate against the B6 2.5 GiB
+                 per-link RAM ceiling and fidelity/reproducibility invariants.
+  - report:      Render combined JSON (`af.bench-build-linker/1`) and Markdown report.
+  - schema-check: Validate an `af.bench-build-linker/1` JSON report fail-closed.
+
+Safety invariants:
+  - Never uses `/tmp`, `$TMPDIR`, or `~/.cache` for `CARGO_TARGET_DIR` (AGENTS.md).
+  - Never fabricates or silently substitutes missing linkers (`mold` absent -> `unavailable`).
+  - Zero network calls, zero repository mutations.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+SCHEMA = 'af.bench-build-linker/1'
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TARGET_DIR = REPO_ROOT / 'target' / 'bench-build-linker'
+
+# B6 per-link RAM ceiling from IMPLEMENTATION-PLAN.md (2.5 GiB).
+LINK_MAX_RSS_CEILING_KIB = int(2.5 * 1024 * 1024)
+
+UNIT_DATA_RE = re.compile(r'const\s+UNIT_DATA\s*=\s*(\[.*?\]);', re.DOTALL)
+CONCURRENCY_DATA_RE = re.compile(r'const\s+CONCURRENCY_DATA\s*=\s*(\[.*?\]);', re.DOTALL)
+
+SUPPORTED_LINKERS = ('rust-lld', 'mold')
+SUPPORTED_PROFILES = ('debug-test', 'release-lto')
+
+
+class BenchmarkContractError(Exception):
+    """Raised when safety, schema, or invocation invariants fail closed."""
+
+
+def _now_utc() -> str:
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def _canonical_json(data: Any) -> str:
+    return json.dumps(data, indent=2, sort_keys=True) + '\n'
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def validate_cargo_target_dir(
+    target_dir: Path,
+    *,
+    allow_external: bool = False,
+    home_dir: Path | None = None,
+    tmpdir: str | None = None,
+) -> Path:
+    """Enforce AGENTS.md: never place CARGO_TARGET_DIR under /tmp, $TMPDIR, or ~/.cache."""
+    resolved = target_dir.expanduser().resolve()
+    if allow_external:
+        return resolved
+
+    forbidden_roots: list[tuple[str, Path]] = [
+        ('/tmp', Path('/tmp').resolve()),
+    ]
+    raw_tmp = tmpdir if tmpdir is not None else os.environ.get('TMPDIR')
+    if raw_tmp:
+        forbidden_roots.append(('$TMPDIR', Path(raw_tmp).expanduser().resolve()))
+    home = home_dir if home_dir is not None else Path.home()
+    forbidden_roots.append(('~/.cache', (home / '.cache').resolve()))
+
+    for label, root in forbidden_roots:
+        if resolved == root or _is_relative_to(resolved, root):
+            raise BenchmarkContractError(
+                f'refusing CARGO_TARGET_DIR under {label} ({resolved}); '
+                'build inside the checkout target/ directory instead'
+            )
+    return resolved
+
+
+def _run_with_maxrss(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> tuple[int, str, str, float, int]:
+    """Run a subprocess and capture exact wall seconds and child ru_maxrss in KiB."""
+    start = time.monotonic()
+    with (
+        tempfile.TemporaryFile(mode='w+b') as out_f,
+        tempfile.TemporaryFile(mode='w+b') as err_f,
+    ):
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=out_f,
+            stderr=err_f,
+        )
+        _, status, rusage = os.wait4(proc.pid, 0)
+        wall_seconds = time.monotonic() - start
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read().decode('utf-8', errors='replace')
+        stderr = err_f.read().decode('utf-8', errors='replace')
+
+    if os.WIFEXITED(status):
+        returncode = os.WEXITSTATUS(status)
+    elif os.WIFSIGNALED(status):
+        returncode = -os.WTERMSIG(status)
+    else:
+        returncode = 1
+
+    # Linux wait4 reports ru_maxrss in KiB; macOS reports bytes.
+    raw_maxrss = int(rusage.ru_maxrss)
+    maxrss_kib = raw_maxrss // 1024 if sys.platform == 'darwin' else raw_maxrss
+    return returncode, stdout, stderr, wall_seconds, maxrss_kib
+
+
+# ---------------------------------------------------------------------------
+# 1. Workspace crate graph & #723 rebuild blast-radius analysis
+# ---------------------------------------------------------------------------
+
+
+def analyze_workspace_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Compute direct/transitive rebuild blast radius and depth for workspace crates."""
+    packages = metadata.get('packages')
+    if not isinstance(packages, list) or not packages:
+        raise BenchmarkContractError('cargo metadata contains no workspace packages')
+
+    workspace_names = {p['name'] for p in packages if isinstance(p, dict) and 'name' in p}
+    fwd: dict[str, set[str]] = {name: set() for name in workspace_names}
+    rev: dict[str, set[str]] = {name: set() for name in workspace_names}
+    kinds: dict[str, list[str]] = {}
+    manifest_paths: dict[str, str] = {}
+
+    for pkg in packages:
+        name = pkg['name']
+        manifest_paths[name] = str(pkg.get('manifest_path', ''))
+        pkg_kinds: set[str] = set()
+        for tgt in pkg.get('targets', []):
+            for k in tgt.get('kind', []):
+                pkg_kinds.add(str(k))
+        kinds[name] = sorted(pkg_kinds)
+        for dep in pkg.get('dependencies', []):
+            dep_name = dep.get('name')
+            # Only workspace path dependencies (normal/build, excluding dev-only cycles for rebuild fan-in)
+            dep_kind = dep.get('kind')
+            if dep_name in workspace_names and dep_name != name and dep_kind != 'dev':
+                fwd[name].add(dep_name)
+                rev[dep_name].add(name)
+
+    def _transitive(start: str, adj: dict[str, set[str]]) -> set[str]:
+        seen: set[str] = set()
+        stack = list(adj[start])
+        while stack:
+            cur = stack.pop()
+            if cur not in seen:
+                seen.add(cur)
+                stack.extend(adj[cur])
+        return seen
+
+    depth_memo: dict[str, int] = {}
+
+    def _depth(node: str, visiting: set[str]) -> int:
+        if node in depth_memo:
+            return depth_memo[node]
+        if node in visiting:
+            return 0
+        visiting.add(node)
+        best = 0
+        for dep in fwd[node]:
+            best = max(best, 1 + _depth(dep, visiting))
+        visiting.remove(node)
+        depth_memo[node] = best
+        return best
+
+    crates: list[dict[str, Any]] = []
+    total = len(workspace_names)
+    for name in sorted(workspace_names):
+        direct_deps = sorted(fwd[name])
+        direct_dependents = sorted(rev[name])
+        trans_dependents = sorted(_transitive(name, rev))
+        blast_ratio = round(len(trans_dependents) / total, 4) if total else 0.0
+        crates.append(
+            {
+                'name': name,
+                'kinds': kinds[name],
+                'is_proc_macro': 'proc-macro' in kinds[name],
+                'direct_deps': len(direct_deps),
+                'direct_dependents': len(direct_dependents),
+                'transitive_dependents': len(trans_dependents),
+                'blast_radius_ratio': blast_ratio,
+                'dag_depth': _depth(name, set()),
+                'direct_dep_names': direct_deps,
+                'direct_dependent_names': direct_dependents,
+            }
+        )
+
+    crates_by_blast = sorted(
+        crates,
+        key=lambda c: (-c['transitive_dependents'], -c['direct_dependents'], c['name']),
+    )
+
+    recommendations: list[dict[str, Any]] = []
+    for entry in crates_by_blast:
+        if entry['blast_radius_ratio'] >= 0.40 or entry['is_proc_macro']:
+            if entry['is_proc_macro']:
+                strategy = 'isolate-proc-macro'
+                rationale = (
+                    f"{entry['name']} is a proc-macro crate affecting "
+                    f"{entry['transitive_dependents']}/{total} crates; keep minimal dependencies "
+                    'and avoid workspace-version churn.'
+                )
+            elif entry['direct_dependents'] >= 10:
+                strategy = 'split-narrow-traits-and-types'
+                rationale = (
+                    f"{entry['name']} has high direct fan-in ({entry['direct_dependents']} direct, "
+                    f"{entry['transitive_dependents']}/{total} transitive); splitting rarely-changing "
+                    'schema/ID types from fast-changing helpers cuts incremental rebuild edges.'
+                )
+            else:
+                strategy = 'feature-gate-or-decouple-leaves'
+                rationale = (
+                    f"{entry['name']} sits on {entry['transitive_dependents']}/{total} transitive "
+                    'rebuild paths; audit non-essential features and keep public API surface stable.'
+                )
+            recommendations.append(
+                {
+                    'crate': entry['name'],
+                    'strategy': strategy,
+                    'direct_dependents': entry['direct_dependents'],
+                    'transitive_dependents': entry['transitive_dependents'],
+                    'blast_radius_ratio': entry['blast_radius_ratio'],
+                    'rationale': rationale,
+                }
+            )
+
+    max_depth = max((c['dag_depth'] for c in crates), default=0)
+    return {
+        'workspace_crate_count': total,
+        'max_dag_depth': max_depth,
+        'top_blast_radius': crates_by_blast[:15],
+        'crates': crates,
+        'recommendations': recommendations,
+    }
+
+
+def collect_workspace_graph(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    cargo = shutil.which('cargo')
+    if not cargo:
+        raise BenchmarkContractError('cargo not found on PATH')
+    proc = subprocess.run(
+        [cargo, 'metadata', '--no-deps', '--format-version', '1'],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BenchmarkContractError(f'cargo metadata failed: {proc.stderr.strip()}')
+    return analyze_workspace_metadata(json.loads(proc.stdout))
+
+
+# ---------------------------------------------------------------------------
+# 2. Cargo --timings parser (HTML UNIT_DATA and JSON lines) & critical-path DAG
+# ---------------------------------------------------------------------------
+
+
+def parse_cargo_timings(path: Path) -> dict[str, Any]:
+    """Parse Cargo timing output from stable HTML (`const UNIT_DATA = [...]`) or JSON/NDJSON."""
+    text = path.read_text(encoding='utf-8')
+    units: list[dict[str, Any]] = []
+    concurrency: list[dict[str, Any]] = []
+    source_format = 'unknown'
+
+    html_match = UNIT_DATA_RE.search(text)
+    if html_match:
+        source_format = 'cargo-html'
+        raw_units = json.loads(html_match.group(1))
+        if not isinstance(raw_units, list):
+            raise BenchmarkContractError('invalid UNIT_DATA payload in cargo timings HTML')
+        for idx, item in enumerate(raw_units):
+            if not isinstance(item, dict):
+                continue
+            units.append(_normalize_timing_unit(item, fallback_idx=idx))
+        conc_match = CONCURRENCY_DATA_RE.search(text)
+        if conc_match:
+            raw_conc = json.loads(conc_match.group(1))
+            if isinstance(raw_conc, list):
+                concurrency = [c for c in raw_conc if isinstance(c, dict)]
+    else:
+        stripped = text.strip()
+        if not stripped:
+            raise BenchmarkContractError(f'empty timings file: {path}')
+        if stripped.startswith('[') or stripped.startswith('{'):
+            try:
+                parsed = json.loads(stripped)
+                source_format = 'cargo-json'
+                raw_list = parsed if isinstance(parsed, list) else parsed.get('units', [])
+                for idx, item in enumerate(raw_list):
+                    if isinstance(item, dict):
+                        units.append(_normalize_timing_unit(item, fallback_idx=idx))
+            except json.JSONDecodeError:
+                # Cargo --timings=json emits NDJSON records.
+                source_format = 'cargo-ndjson'
+                idx = 0
+                for line in stripped.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if isinstance(rec, dict) and (
+                        rec.get('reason') in (None, 'timing-info', 'unit')
+                        or 'duration' in rec
+                    ):
+                        units.append(_normalize_timing_unit(rec, fallback_idx=idx))
+                        idx += 1
+        else:
+            raise BenchmarkContractError(f'unrecognized cargo timings format in {path}')
+
+    if not units:
+        raise BenchmarkContractError(f'no timing units parsed from {path}')
+
+    return summarize_timings(units, source_format=source_format, concurrency=concurrency)
+
+
+def _normalize_timing_unit(item: dict[str, Any], *, fallback_idx: int) -> dict[str, Any]:
+    idx = int(item.get('i', fallback_idx))
+    name = str(item.get('name') or item.get('package_name') or f'unit-{idx}')
+    version = str(item.get('version', ''))
+    target = str(item.get('target', ''))
+    mode = str(item.get('mode', 'todo'))
+    start = float(item.get('start', 0.0))
+    duration = float(item.get('duration', 0.0))
+    rmeta_time = item.get('rmeta_time')
+    rmeta_val = float(rmeta_time) if rmeta_time is not None else None
+    codegen_val = max(0.0, duration - rmeta_val) if rmeta_val is not None else None
+
+    unlocked: list[int] = []
+    for key in ('unlocked_units', 'unlocked_rmeta_units'):
+        vals = item.get(key) or []
+        if isinstance(vals, list):
+            for u in vals:
+                if isinstance(u, int) and u not in unlocked:
+                    unlocked.append(u)
+
+    features = item.get('features') or []
+    return {
+        'i': idx,
+        'name': name,
+        'version': version,
+        'target': target,
+        'mode': mode,
+        'start': round(start, 4),
+        'end': round(start + duration, 4),
+        'duration': round(duration, 4),
+        'rmeta_time': round(rmeta_val, 4) if rmeta_val is not None else None,
+        'codegen_time': round(codegen_val, 4) if codegen_val is not None else None,
+        'unlocked_units': sorted(unlocked),
+        'features': [str(f) for f in features] if isinstance(features, list) else [],
+    }
+
+
+def summarize_timings(
+    units: list[dict[str, Any]],
+    *,
+    source_format: str,
+    concurrency: list[dict[str, Any]] | None = None,
+    graph: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute top slow crates, exact critical path, and concurrency metrics."""
+    by_id: dict[int, dict[str, Any]] = {u['i']: u for u in units}
+    total_wall = max((u['end'] for u in units), default=0.0)
+    total_cpu_time = sum(u['duration'] for u in units)
+
+    # Reconstruct critical path through unlocked_units DAG using start/end timestamps.
+    predecessors: dict[int, list[int]] = {u['i']: [] for u in units}
+    for u in units:
+        for child_id in u['unlocked_units']:
+            if child_id in predecessors:
+                predecessors[child_id].append(u['i'])
+
+    # Dynamic programming for longest duration path along DAG edges.
+    dp_cost: dict[int, float] = {}
+    dp_prev: dict[int, int | None] = {}
+    ordered = sorted(units, key=lambda u: (u['start'], u['end'], u['i']))
+    for u in ordered:
+        uid = u['i']
+        best_prev: int | None = None
+        best_pred_cost = 0.0
+        for pid in predecessors[uid]:
+            if pid in dp_cost and dp_cost[pid] > best_pred_cost:
+                best_pred_cost = dp_cost[pid]
+                best_prev = pid
+        dp_cost[uid] = best_pred_cost + u['duration']
+        dp_prev[uid] = best_prev
+
+    end_node = max(dp_cost, key=lambda uid: (dp_cost[uid], by_id[uid]['end']))
+    crit_chain: list[dict[str, Any]] = []
+    cur: int | None = end_node
+    seen_guard: set[int] = set()
+    while cur is not None and cur not in seen_guard:
+        seen_guard.add(cur)
+        u = by_id[cur]
+        crit_chain.append(
+            {
+                'i': u['i'],
+                'name': u['name'],
+                'target': u['target'],
+                'start': u['start'],
+                'duration': u['duration'],
+                'rmeta_time': u['rmeta_time'],
+                'codegen_time': u['codegen_time'],
+            }
+        )
+        cur = dp_prev.get(cur)
+    crit_chain.reverse()
+    crit_duration = round(sum(c['duration'] for c in crit_chain), 4)
+
+    # Aggregate per crate name across targets/units.
+    crate_agg: dict[str, dict[str, Any]] = {}
+    for u in units:
+        entry = crate_agg.setdefault(
+            u['name'],
+            {
+                'name': u['name'],
+                'units': 0,
+                'total_duration_s': 0.0,
+                'max_unit_duration_s': 0.0,
+                'total_rmeta_s': 0.0,
+                'total_codegen_s': 0.0,
+                'unlocked_count': 0,
+            },
+        )
+        entry['units'] += 1
+        entry['total_duration_s'] += u['duration']
+        entry['max_unit_duration_s'] = max(entry['max_unit_duration_s'], u['duration'])
+        if u['rmeta_time'] is not None:
+            entry['total_rmeta_s'] += u['rmeta_time']
+        if u['codegen_time'] is not None:
+            entry['total_codegen_s'] += u['codegen_time']
+        entry['unlocked_count'] += len(u['unlocked_units'])
+
+    top_crates = sorted(
+        (
+            {
+                **v,
+                'total_duration_s': round(v['total_duration_s'], 4),
+                'max_unit_duration_s': round(v['max_unit_duration_s'], 4),
+                'total_rmeta_s': round(v['total_rmeta_s'], 4),
+                'total_codegen_s': round(v['total_codegen_s'], 4),
+            }
+            for v in crate_agg.values()
+        ),
+        key=lambda c: (-c['total_duration_s'], c['name']),
+    )
+
+    blast_by_crate: dict[str, int] = {}
+    if graph:
+        for c in graph.get('crates', []):
+            blast_by_crate[c['name']] = int(c.get('transitive_dependents', 0))
+
+    refactor_priorities: list[dict[str, Any]] = []
+    for c in top_crates:
+        blast = blast_by_crate.get(c['name'], 0)
+        if blast > 0:
+            # Impact score = unit build cost * (1 + transitive dependents)
+            score = round(c['total_duration_s'] * (1 + blast), 3)
+            refactor_priorities.append(
+                {
+                    'crate': c['name'],
+                    'total_duration_s': c['total_duration_s'],
+                    'transitive_dependents': blast,
+                    'rebuild_impact_score': score,
+                }
+            )
+    refactor_priorities.sort(key=lambda r: (-r['rebuild_impact_score'], r['crate']))
+
+    avg_parallelism = round(total_cpu_time / total_wall, 3) if total_wall > 0 else 0.0
+    peak_active = max((int(c.get('active', 0)) for c in (concurrency or [])), default=0)
+
+    return {
+        'source_format': source_format,
+        'unit_count': len(units),
+        'total_wall_s': round(total_wall, 4),
+        'total_cpu_s': round(total_cpu_time, 4),
+        'avg_parallelism': avg_parallelism,
+        'peak_active_units': peak_active,
+        'critical_path_duration_s': crit_duration,
+        'critical_path': crit_chain,
+        'top_slow_crates': top_crates[:15],
+        'refactor_priorities': refactor_priorities[:10],
+    }
+
+
+def run_cargo_timings(
+    *,
+    mode: str,
+    target_dir: Path,
+    repo_root: Path = REPO_ROOT,
+    package: str | None = None,
+    jobs: int | None = None,
+    clean_first: bool = False,
+    allow_external_target_dir: bool = False,
+) -> tuple[dict[str, Any], Path]:
+    """Execute `cargo build --timings` or `cargo test --no-run --timings` and parse output."""
+    validated_target = validate_cargo_target_dir(
+        target_dir, allow_external=allow_external_target_dir
+    )
+    cargo = shutil.which('cargo')
+    if not cargo:
+        raise BenchmarkContractError('cargo not found on PATH')
+
+    if clean_first and validated_target.exists():
+        shutil.rmtree(validated_target)
+    validated_target.mkdir(parents=True, exist_ok=True)
+
+    cmd = [cargo]
+    if mode == 'build':
+        cmd.extend(['build', '--locked', '--timings'])
+    elif mode == 'test-no-run':
+        cmd.extend(['test', '--locked', '--no-run', '--timings'])
+    else:
+        raise BenchmarkContractError(f'unsupported timings mode: {mode}')
+
+    if package:
+        cmd.extend(['-p', package])
+    else:
+        cmd.append('--workspace')
+    if jobs is not None:
+        cmd.extend(['-j', str(jobs)])
+
+    env = os.environ.copy()
+    env['CARGO_TARGET_DIR'] = str(validated_target)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+
+    rc, _stdout, stderr, wall_s, maxrss_kib = _run_with_maxrss(cmd, cwd=repo_root, env=env)
+    if rc != 0:
+        raise BenchmarkContractError(f'cargo {mode} --timings failed (rc={rc}): {stderr[-1000:]}')
+
+    timings_dir = validated_target / 'cargo-timings'
+    html_files = sorted(timings_dir.glob('cargo-timing*.html'), key=lambda p: p.stat().st_mtime)
+    if not html_files:
+        raise BenchmarkContractError(f'no cargo-timing*.html generated in {timings_dir}')
+    latest = html_files[-1]
+    summary = parse_cargo_timings(latest)
+    summary['mode'] = mode
+    summary['package'] = package or 'workspace'
+    summary['command_wall_s'] = round(wall_s, 4)
+    summary['command_maxrss_kib'] = maxrss_kib
+    summary['timings_file'] = str(latest)
+    return summary, latest
+
+
+# ---------------------------------------------------------------------------
+# 3. Linker benchmark (`rust-lld` vs `mold` with `-Wl,--threads=2,4`)
+# ---------------------------------------------------------------------------
+
+
+def discover_linker(linker: str, *, rustc: str | None = None) -> dict[str, Any]:
+    """Locate `rust-lld` (from pinned rustup sysroot or PATH) or `mold` (from PATH)."""
+    if linker not in SUPPORTED_LINKERS:
+        raise BenchmarkContractError(f'unsupported linker: {linker}')
+
+    if linker == 'rust-lld':
+        rustc_bin = rustc or shutil.which('rustc')
+        if rustc_bin:
+            proc = subprocess.run(
+                [rustc_bin, '--print', 'sysroot'],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                sysroot = Path(proc.stdout.strip())
+                host_proc = subprocess.run(
+                    [rustc_bin, '-vV'], capture_output=True, text=True, check=False
+                )
+                host = 'x86_64-unknown-linux-gnu'
+                for line in host_proc.stdout.splitlines():
+                    if line.startswith('host:'):
+                        host = line.split(':', 1)[1].strip()
+                        break
+                candidates = [
+                    sysroot / 'lib' / 'rustlib' / host / 'bin' / 'gcc-ld' / 'ld.lld',
+                    sysroot / 'lib' / 'rustlib' / host / 'bin' / 'rust-lld',
+                ]
+                for cand in candidates:
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        return {
+                            'linker': linker,
+                            'available': True,
+                            'path': str(cand),
+                            'fuse_ld_arg': 'lld',
+                            'source': 'rustup-sysroot',
+                        }
+        for name in ('ld.lld', 'rust-lld'):
+            found = shutil.which(name)
+            if found:
+                return {
+                    'linker': linker,
+                    'available': True,
+                    'path': found,
+                    'fuse_ld_arg': 'lld',
+                    'source': 'path',
+                }
+        return {
+            'linker': linker,
+            'available': False,
+            'path': None,
+            'fuse_ld_arg': 'lld',
+            'reason': 'rust-lld / ld.lld not found in rustup sysroot or PATH',
+        }
+
+    # mold
+    mold_path = shutil.which('mold')
+    if mold_path:
+        ver_proc = subprocess.run([mold_path, '--version'], capture_output=True, text=True, check=False)
+        return {
+            'linker': 'mold',
+            'available': True,
+            'path': mold_path,
+            'fuse_ld_arg': 'mold',
+            'version': ver_proc.stdout.strip() if ver_proc.returncode == 0 else '',
+            'source': 'path',
+        }
+    return {
+        'linker': 'mold',
+        'available': False,
+        'path': None,
+        'fuse_ld_arg': 'mold',
+        'reason': 'mold executable not found on PATH',
+    }
+
+
+def inspect_debuginfo_fidelity(binary_path: Path, *, expected_debug: bool = True) -> dict[str, Any]:
+    """Inspect ELF/Mach-O sections to verify line-table / DWARF debuginfo fidelity."""
+    if not binary_path.is_file():
+        return {
+            'binary_exists': False,
+            'has_debug_line': False,
+            'has_debug_info': False,
+            'debug_sections': [],
+            'tool': None,
+            'fidelity_ok': False,
+            'detail': f'binary missing: {binary_path}',
+        }
+
+    readelf = shutil.which('readelf')
+    objdump = shutil.which('objdump')
+    sections: list[str] = []
+    tool_used: str | None = None
+
+    if readelf:
+        tool_used = 'readelf'
+        proc = subprocess.run(
+            [readelf, '-W', '-S', str(binary_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                m = re.search(r'\s(\.[A-Za-z0-9_.\-]+)\s', line)
+                if m and m.group(1).startswith(('.debug', '.zdebug', '__debug')):
+                    sections.append(m.group(1))
+    elif objdump:
+        tool_used = 'objdump'
+        proc = subprocess.run(
+            [objdump, '-h', str(binary_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                m = re.search(r'\s(\.[A-Za-z0-9_.\-]+)\s', line)
+                if m and m.group(1).startswith(('.debug', '.zdebug', '__debug')):
+                    sections.append(m.group(1))
+    else:
+        # Pure-Python ELF section name fallback when readelf/objdump are absent.
+        tool_used = 'elf-bytes-scan'
+        data = binary_path.read_bytes()
+        for sec in (b'.debug_line', b'.debug_info', b'.debug_abbrev', b'.debug_str'):
+            if sec in data:
+                sections.append(sec.decode('ascii'))
+
+    sections = sorted(set(sections))
+    has_debug_line = any(s in sections for s in ('.debug_line', '.zdebug_line', '__debug_line'))
+    has_debug_info = any(s in sections for s in ('.debug_info', '.zdebug_info', '__debug_info'))
+    fidelity_ok = (has_debug_line or has_debug_info) if expected_debug else True
+
+    return {
+        'binary_exists': True,
+        'has_debug_line': has_debug_line,
+        'has_debug_info': has_debug_info,
+        'debug_sections': sections,
+        'tool': tool_used,
+        'fidelity_ok': fidelity_ok,
+        'detail': 'ok' if fidelity_ok else 'missing .debug_line / .debug_info sections',
+    }
+
+
+def build_linker_rustflags(
+    *,
+    linker_info: dict[str, Any],
+    threads: int,
+    profile: str,
+    repo_root: Path = REPO_ROOT,
+) -> list[str]:
+    """Build deterministic RUSTFLAGS for a linker benchmark cell."""
+    if threads < 1:
+        raise BenchmarkContractError(f'linker threads must be >= 1, got {threads}')
+    if profile not in SUPPORTED_PROFILES:
+        raise BenchmarkContractError(f'unsupported profile: {profile}')
+
+    fuse_ld = linker_info['fuse_ld_arg']
+    flags = [
+        f'-C link-arg=-fuse-ld={fuse_ld}',
+        f'-C link-arg=-Wl,--threads={threads}',
+        f'--remap-path-prefix={repo_root}=/af-src',
+    ]
+    if profile == 'release-lto':
+        flags.extend(['-C lto=thin', '-C codegen-units=1'])
+    return flags
+
+
+def evaluate_production_switch_gate(
+    results: list[dict[str, Any]],
+    *,
+    max_rss_ceiling_kib: int = LINK_MAX_RSS_CEILING_KIB,
+) -> dict[str, Any]:
+    """Evaluate whether switching default Linux linker from rust-lld to mold is justified."""
+    lld_cells = [r for r in results if r.get('linker') == 'rust-lld' and r.get('status') == 'measured']
+    mold_cells = [r for r in results if r.get('linker') == 'mold' and r.get('status') == 'measured']
+
+    if not lld_cells:
+        return {
+            'switch_recommended': False,
+            'target_linker': 'rust-lld',
+            'reasons': ['missing baseline rust-lld measurements'],
+        }
+    if not mold_cells:
+        return {
+            'switch_recommended': False,
+            'target_linker': 'rust-lld',
+            'reasons': ['mold unavailable or unmeasured; retaining pinned rust-lld'],
+        }
+
+    blockers: list[str] = []
+    comparisons: list[dict[str, Any]] = []
+    by_key_lld = {(r['profile'], r['threads']): r for r in lld_cells}
+
+    for mc in mold_cells:
+        key = (mc['profile'], mc['threads'])
+        if not mc.get('reproducible', False):
+            blockers.append(f"mold ({mc['profile']}, threads={mc['threads']}) failed reproducibility check")
+        if not mc.get('debuginfo', {}).get('fidelity_ok', False):
+            blockers.append(f"mold ({mc['profile']}, threads={mc['threads']}) failed debuginfo/line-table fidelity")
+        if int(mc.get('peak_maxrss_kib', 0)) > max_rss_ceiling_kib:
+            blockers.append(
+                f"mold ({mc['profile']}, threads={mc['threads']}) exceeded B6 RSS ceiling "
+                f"({mc['peak_maxrss_kib']} > {max_rss_ceiling_kib} KiB)"
+            )
+        lc = by_key_lld.get(key)
+        if lc and lc.get('median_wall_s', 0) > 0:
+            speedup = round(lc['median_wall_s'] / mc['median_wall_s'], 3) if mc['median_wall_s'] > 0 else 0.0
+            comparisons.append(
+                {
+                    'profile': mc['profile'],
+                    'threads': mc['threads'],
+                    'lld_median_wall_s': lc['median_wall_s'],
+                    'mold_median_wall_s': mc['median_wall_s'],
+                    'speedup_ratio': speedup,
+                    'lld_maxrss_kib': lc['peak_maxrss_kib'],
+                    'mold_maxrss_kib': mc['peak_maxrss_kib'],
+                    'lld_binary_bytes': lc['binary_bytes'],
+                    'mold_binary_bytes': mc['binary_bytes'],
+                }
+            )
+
+    if blockers:
+        return {
+            'switch_recommended': False,
+            'target_linker': 'rust-lld',
+            'reasons': blockers,
+            'comparisons': comparisons,
+        }
+
+    if not comparisons:
+        return {
+            'switch_recommended': False,
+            'target_linker': 'rust-lld',
+            'reasons': ['no matched (profile, threads) rust-lld vs mold pairs'],
+            'comparisons': [],
+        }
+
+    faster_all = all(c['speedup_ratio'] >= 1.15 for c in comparisons)
+    if faster_all:
+        return {
+            'switch_recommended': True,
+            'target_linker': 'mold',
+            'reasons': [
+                'mold achieved >=1.15x wall-time speedup across all matched cells while satisfying '
+                'B6 RSS ceiling, debuginfo fidelity, and deterministic reproducibility'
+            ],
+            'comparisons': comparisons,
+        }
+    return {
+        'switch_recommended': False,
+        'target_linker': 'rust-lld',
+        'reasons': [
+            'mold wall-time improvement below 1.15x switch threshold on at least one profile; '
+            'retain pinned rust-lld to avoid extra toolchain surface'
+        ],
+        'comparisons': comparisons,
+    }
+
+
+def _find_produced_binary(
+    target_dir: Path,
+    *,
+    profile: str,
+    bin_name: str,
+) -> Path | None:
+    sub = 'release' if profile == 'release-lto' else 'debug'
+    direct = target_dir / sub / bin_name
+    if direct.is_file():
+        return direct
+    if profile == 'debug-test':
+        deps_dir = target_dir / 'debug' / 'deps'
+        if deps_dir.is_dir():
+            prefix = bin_name.replace('-', '_') + '-'
+            cands = sorted(
+                (p for p in deps_dir.iterdir() if p.name.startswith(prefix) and p.is_file() and os.access(p, os.X_OK) and '.' not in p.name),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if cands:
+                return cands[0]
+    return None
+
+
+def run_linker_benchmarks(
+    *,
+    linkers: list[str],
+    threads_list: list[int],
+    profiles: list[str],
+    target_dir: Path,
+    package: str = 'af',
+    bin_name: str = 'af',
+    iterations: int = 2,
+    repo_root: Path = REPO_ROOT,
+    allow_external_target_dir: bool = False,
+) -> dict[str, Any]:
+    """Run controlled rust-lld vs mold link benchmarks across profiles and thread counts."""
+    validated_target = validate_cargo_target_dir(
+        target_dir, allow_external=allow_external_target_dir
+    )
+    cargo = shutil.which('cargo')
+    if not cargo:
+        raise BenchmarkContractError('cargo not found on PATH')
+    if iterations < 2:
+        raise BenchmarkContractError('iterations must be >= 2 to prove link reproducibility')
+
+    discovered = {lk: discover_linker(lk) for lk in linkers}
+    results: list[dict[str, Any]] = []
+
+    for lk in linkers:
+        info = discovered[lk]
+        for profile in profiles:
+            for threads in threads_list:
+                if not info['available']:
+                    results.append(
+                        {
+                            'linker': lk,
+                            'profile': profile,
+                            'threads': threads,
+                            'status': 'unavailable',
+                            'reason': info.get('reason', 'linker not available'),
+                        }
+                    )
+                    continue
+
+                cell_target = validated_target / f'linker-{lk}-{profile}-t{threads}'
+                cell_target.mkdir(parents=True, exist_ok=True)
+
+                # Prepare isolated PATH shim so `-fuse-ld=lld` resolves to pinned rust-lld.
+                shim_dir = cell_target / '.linker-shim'
+                shim_dir.mkdir(parents=True, exist_ok=True)
+                if lk == 'rust-lld' and info['path']:
+                    shim_lld = shim_dir / 'ld.lld'
+                    if shim_lld.exists() or shim_lld.is_symlink():
+                        shim_lld.unlink()
+                    shim_lld.symlink_to(info['path'])
+
+                rustflags = ' '.join(
+                    build_linker_rustflags(
+                        linker_info=info,
+                        threads=threads,
+                        profile=profile,
+                        repo_root=repo_root,
+                    )
+                )
+                env = os.environ.copy()
+                env['CARGO_TARGET_DIR'] = str(cell_target)
+                env['RUSTFLAGS'] = rustflags
+                env['PATH'] = f"{shim_dir}:{env.get('PATH', '')}"
+                env['PYTHONDONTWRITEBYTECODE'] = '1'
+
+                if profile == 'debug-test':
+                    cmd = [cargo, 'test', '--locked', '--no-run', '-p', package]
+                else:
+                    cmd = [cargo, 'build', '--locked', '--release', '-p', package, '--bin', bin_name]
+
+                # Warm compile dependencies once, then measure clean-relink iterations.
+                warm_rc, _, warm_err, _, _ = _run_with_maxrss(cmd, cwd=repo_root, env=env)
+                if warm_rc != 0:
+                    results.append(
+                        {
+                            'linker': lk,
+                            'profile': profile,
+                            'threads': threads,
+                            'status': 'failed',
+                            'reason': f'warmup build failed (rc={warm_rc}): {warm_err[-500:]}',
+                        }
+                    )
+                    continue
+
+                wall_samples: list[float] = []
+                maxrss_samples: list[int] = []
+                digests: list[str] = []
+                binary_bytes = 0
+                debuginfo: dict[str, Any] = {}
+
+                failed_reason: str | None = None
+                for _it in range(iterations):
+                    # Remove final binary so each iteration performs a real fresh link.
+                    existing = _find_produced_binary(cell_target, profile=profile, bin_name=bin_name)
+                    if existing and existing.is_file():
+                        existing.unlink()
+
+                    rc, _, stderr, wall_s, maxrss_kib = _run_with_maxrss(cmd, cwd=repo_root, env=env)
+                    if rc != 0:
+                        failed_reason = f'link iteration failed (rc={rc}): {stderr[-500:]}'
+                        break
+                    produced = _find_produced_binary(cell_target, profile=profile, bin_name=bin_name)
+                    if not produced:
+                        failed_reason = f'produced binary {bin_name} not found in {cell_target}'
+                        break
+                    wall_samples.append(round(wall_s, 4))
+                    maxrss_samples.append(maxrss_kib)
+                    binary_bytes = produced.stat().st_size
+                    digests.append(_sha256_file(produced))
+                    debuginfo = inspect_debuginfo_fidelity(
+                        produced,
+                        expected_debug=(profile == 'debug-test'),
+                    )
+
+                if failed_reason:
+                    results.append(
+                        {
+                            'linker': lk,
+                            'profile': profile,
+                            'threads': threads,
+                            'status': 'failed',
+                            'reason': failed_reason,
+                        }
+                    )
+                    continue
+
+                results.append(
+                    {
+                        'linker': lk,
+                        'profile': profile,
+                        'threads': threads,
+                        'status': 'measured',
+                        'iterations': iterations,
+                        'wall_samples_s': wall_samples,
+                        'median_wall_s': round(statistics.median(wall_samples), 4),
+                        'min_wall_s': min(wall_samples),
+                        'max_wall_s': max(wall_samples),
+                        'peak_maxrss_kib': max(maxrss_samples),
+                        'binary_bytes': binary_bytes,
+                        'debuginfo': debuginfo,
+                        'sha256_digests': digests,
+                        'reproducible': len(set(digests)) == 1 and len(digests) == iterations,
+                    }
+                )
+
+    gate = evaluate_production_switch_gate(results)
+    return {
+        'package': package,
+        'bin_name': bin_name,
+        'discovered_linkers': discovered,
+        'results': results,
+        'production_switch_gate': gate,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Schema validation & Markdown rendering
+# ---------------------------------------------------------------------------
+
+
+def _attach_refactor_priorities(
+    timings: dict[str, Any],
+    graph: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not graph:
+        return timings
+    blast_by_crate = {c['name']: int(c.get('transitive_dependents', 0)) for c in graph.get('crates', [])}
+    priorities: list[dict[str, Any]] = []
+    for c in timings.get('top_slow_crates', []):
+        blast = blast_by_crate.get(c['name'], 0)
+        if blast > 0:
+            priorities.append(
+                {
+                    'crate': c['name'],
+                    'total_duration_s': c['total_duration_s'],
+                    'transitive_dependents': blast,
+                    'rebuild_impact_score': round(c['total_duration_s'] * (1 + blast), 3),
+                }
+            )
+    priorities.sort(key=lambda r: (-r['rebuild_impact_score'], r['crate']))
+    timings['refactor_priorities'] = priorities[:10]
+    return timings
+
+
+def validate_report(report: dict[str, Any]) -> None:
+    """Fail-closed schema validation for `af.bench-build-linker/1` reports."""
+    if not isinstance(report, dict):
+        raise BenchmarkContractError('report must be a JSON object')
+    if report.get('schema') != SCHEMA:
+        raise BenchmarkContractError(f"invalid schema: expected {SCHEMA!r}, got {report.get('schema')!r}")
+    if not isinstance(report.get('generated_at'), str) or not report['generated_at']:
+        raise BenchmarkContractError('missing generated_at timestamp')
+
+    sections_present = [k for k in ('graph', 'timings', 'linker') if report.get(k) is not None]
+    if not sections_present:
+        raise BenchmarkContractError('report must contain at least one of graph, timings, or linker')
+
+    if report.get('graph') is not None:
+        g = report['graph']
+        if not isinstance(g.get('workspace_crate_count'), int) or g['workspace_crate_count'] < 1:
+            raise BenchmarkContractError('graph.workspace_crate_count must be >= 1')
+        if not isinstance(g.get('top_blast_radius'), list):
+            raise BenchmarkContractError('graph.top_blast_radius must be a list')
+        if not isinstance(g.get('recommendations'), list):
+            raise BenchmarkContractError('graph.recommendations must be a list')
+
+    if report.get('timings') is not None:
+        t = report['timings']
+        if not isinstance(t.get('unit_count'), int) or t['unit_count'] < 1:
+            raise BenchmarkContractError('timings.unit_count must be >= 1')
+        if not isinstance(t.get('critical_path'), list) or not t['critical_path']:
+            raise BenchmarkContractError('timings.critical_path must be non-empty')
+        if float(t.get('total_wall_s', -1)) < 0:
+            raise BenchmarkContractError('timings.total_wall_s must be >= 0')
+
+    if report.get('linker') is not None:
+        lk = report['linker']
+        if not isinstance(lk.get('results'), list) or not lk['results']:
+            raise BenchmarkContractError('linker.results must be non-empty')
+        gate = lk.get('production_switch_gate')
+        if not isinstance(gate, dict) or not isinstance(gate.get('switch_recommended'), bool):
+            raise BenchmarkContractError('linker.production_switch_gate.switch_recommended must be bool')
+        for cell in lk['results']:
+            if cell.get('status') not in ('measured', 'probed', 'unavailable', 'failed'):
+                raise BenchmarkContractError(f"invalid linker cell status: {cell.get('status')!r}")
+            if cell['status'] == 'measured':
+                for req in ('median_wall_s', 'peak_maxrss_kib', 'binary_bytes', 'debuginfo', 'reproducible'):
+                    if req not in cell:
+                        raise BenchmarkContractError(f'measured linker cell missing required field {req!r}')
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    validate_report(report)
+    lines: list[str] = [
+        '# #723 Build-Refactoring & Linker Benchmark Report',
+        '',
+        f"- **Schema:** `{report['schema']}`",
+        f"- **Generated (UTC):** `{report['generated_at']}`",
+        '',
+    ]
+
+    if report.get('graph'):
+        g = report['graph']
+        lines.extend(
+            [
+                '## 1. Workspace Crate Graph & Rebuild Blast Radius',
+                '',
+                f"- **Workspace crates:** `{g['workspace_crate_count']}`",
+                f"- **Max DAG depth:** `{g['max_dag_depth']}`",
+                '',
+                '| Crate | Direct Deps | Direct Dependents | Transitive Dependents | Blast Ratio | DAG Depth |',
+                '|---|---:|---:|---:|---:|---:|',
+            ]
+        )
+        for c in g['top_blast_radius'][:10]:
+            lines.append(
+                f"| `{c['name']}` | {c['direct_deps']} | {c['direct_dependents']} | "
+                f"{c['transitive_dependents']} | {c['blast_radius_ratio']:.1%} | {c['dag_depth']} |"
+            )
+        lines.append('')
+        if g['recommendations']:
+            lines.append('### #723 Refactoring Candidates')
+            lines.append('')
+            for rec in g['recommendations'][:10]:
+                lines.append(f"- **`{rec['crate']}`** (`{rec['strategy']}`): {rec['rationale']}")
+            lines.append('')
+
+    if report.get('timings'):
+        t = report['timings']
+        lines.extend(
+            [
+                '## 2. Cargo `--timings` Critical Path',
+                '',
+                f"- **Units:** `{t['unit_count']}` (`{t['source_format']}`)",
+                f"- **Total wall:** `{t['total_wall_s']:.2f}s` | **Total CPU:** `{t['total_cpu_s']:.2f}s` | **Avg parallelism:** `{t['avg_parallelism']:.2f}x`",
+                f"- **Critical-path sum:** `{t['critical_path_duration_s']:.2f}s` ({len(t['critical_path'])} units)",
+                '',
+                '| Crate | Units | Total Duration (s) | Max Unit (s) | Unlocked Edges |',
+                '|---|---:|---:|---:|---:|',
+            ]
+        )
+        for c in t['top_slow_crates'][:10]:
+            lines.append(
+                f"| `{c['name']}` | {c['units']} | {c['total_duration_s']:.2f} | "
+                f"{c['max_unit_duration_s']:.2f} | {c['unlocked_count']} |"
+            )
+        lines.append('')
+
+    if report.get('linker'):
+        lk = report['linker']
+        gate = lk['production_switch_gate']
+        lines.extend(
+            [
+                '## 3. Linker Benchmark (`rust-lld` vs `mold`)',
+                '',
+                f"- **Target package/bin:** `{lk.get('package')}` / `{lk.get('bin_name')}`",
+                f"- **Production switch recommended:** `{gate['switch_recommended']}` -> `{gate['target_linker']}`",
+                f"- **Gate reasons:** {'; '.join(gate.get('reasons', []))}",
+                '',
+                '| Linker | Profile | Threads | Status | Median Wall (s) | Peak RSS (KiB) | Binary (Bytes) | Debuginfo OK | Reproducible |',
+                '|---|---|---:|---|---:|---:|---:|---|---|',
+            ]
+        )
+        for r in lk['results']:
+            if r['status'] == 'measured':
+                lines.append(
+                    f"| `{r['linker']}` | `{r['profile']}` | {r['threads']} | `measured` | "
+                    f"{r['median_wall_s']:.3f} | {r['peak_maxrss_kib']} | {r['binary_bytes']} | "
+                    f"{r['debuginfo'].get('fidelity_ok')} | {r['reproducible']} |"
+                )
+            else:
+                lines.append(
+                    f"| `{r['linker']}` | `{r['profile']}` | {r['threads']} | `{r['status']}` | "
+                    f"— | — | — | — | — ({r.get('reason', '')}) |"
+                )
+        lines.append('')
+
+    return '\n'.join(lines)
+
+
+def _write_outputs(report: dict[str, Any], output: Path | None, markdown: Path | None) -> None:
+    validate_report(report)
+    rendered_json = _canonical_json(report)
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered_json, encoding='utf-8')
+    else:
+        sys.stdout.write(rendered_json)
+    if markdown:
+        markdown.parent.mkdir(parents=True, exist_ok=True)
+        markdown.write_text(render_markdown(report), encoding='utf-8')
+
+
+def _parse_csv_ints(raw: str) -> list[int]:
+    vals = [int(x.strip()) for x in raw.split(',') if x.strip()]
+    if not vals or any(v < 1 for v in vals):
+        raise BenchmarkContractError(f'invalid thread list: {raw!r}')
+    return vals
+
+
+def _parse_csv_strs(raw: str, allowed: tuple[str, ...]) -> list[str]:
+    vals = [x.strip() for x in raw.split(',') if x.strip()]
+    if not vals:
+        raise BenchmarkContractError('empty selection list')
+    bad = [v for v in vals if v not in allowed]
+    if bad:
+        raise BenchmarkContractError(f'unsupported values {bad!r}; allowed: {allowed}')
+    return vals
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='#723 build-refactoring & linker benchmark analyzer')
+    sub = parser.add_subparsers(dest='cmd', required=True)
+
+    p_graph = sub.add_parser('graph', help='Analyze workspace crate dependency fan-in and rebuild blast radius')
+    p_graph.add_argument('--repo-root', type=Path, default=REPO_ROOT)
+    p_graph.add_argument('--output', type=Path)
+    p_graph.add_argument('--markdown', type=Path)
+
+    p_timings = sub.add_parser('timings', help='Run or parse cargo --timings')
+    p_timings.add_argument('--mode', choices=('build', 'test-no-run'), default='build')
+    p_timings.add_argument('--parse-only', type=Path, help='Parse existing cargo-timing*.html or JSON without compiling')
+    p_timings.add_argument('--with-graph', action='store_true', help='Join timings with workspace blast-radius graph')
+    p_timings.add_argument('--target-dir', type=Path, default=DEFAULT_TARGET_DIR)
+    p_timings.add_argument('--repo-root', type=Path, default=REPO_ROOT)
+    p_timings.add_argument('--package', default=None)
+    p_timings.add_argument('--jobs', type=int, default=None)
+    p_timings.add_argument('--clean', action='store_true')
+    p_timings.add_argument('--output', type=Path)
+    p_timings.add_argument('--markdown', type=Path)
+
+    p_linker = sub.add_parser('linker', help='Benchmark rust-lld vs mold across profiles and thread counts')
+    p_linker.add_argument('--linkers', default='rust-lld,mold')
+    p_linker.add_argument('--threads', default='2,4')
+    p_linker.add_argument('--profiles', default='debug-test,release-lto')
+    p_linker.add_argument('--package', default='af')
+    p_linker.add_argument('--bin-name', default='af')
+    p_linker.add_argument('--iterations', type=int, default=2)
+    p_linker.add_argument('--target-dir', type=Path, default=DEFAULT_TARGET_DIR)
+    p_linker.add_argument('--repo-root', type=Path, default=REPO_ROOT)
+    p_linker.add_argument('--probe-only', action='store_true', help='Only probe linker availability without building')
+    p_linker.add_argument('--output', type=Path)
+    p_linker.add_argument('--markdown', type=Path)
+
+    p_report = sub.add_parser('report', help='Render Markdown from an existing af.bench-build-linker/1 JSON report')
+    p_report.add_argument('--input', type=Path, required=True)
+    p_report.add_argument('--markdown', type=Path)
+
+    p_check = sub.add_parser('schema-check', help='Validate an af.bench-build-linker/1 JSON report fail-closed')
+    p_check.add_argument('--input', type=Path, required=True)
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.cmd == 'graph':
+            graph = collect_workspace_graph(args.repo_root)
+            report = {'schema': SCHEMA, 'generated_at': _now_utc(), 'graph': graph}
+            _write_outputs(report, args.output, args.markdown)
+            return 0
+
+        if args.cmd == 'timings':
+            graph = collect_workspace_graph(args.repo_root) if args.with_graph else None
+            if args.parse_only:
+                timings = parse_cargo_timings(args.parse_only)
+            else:
+                timings, _ = run_cargo_timings(
+                    mode=args.mode,
+                    target_dir=args.target_dir,
+                    repo_root=args.repo_root,
+                    package=args.package,
+                    jobs=args.jobs,
+                    clean_first=args.clean,
+                )
+            _attach_refactor_priorities(timings, graph)
+            report: dict[str, Any] = {'schema': SCHEMA, 'generated_at': _now_utc(), 'timings': timings}
+            if graph:
+                report['graph'] = graph
+            _write_outputs(report, args.output, args.markdown)
+            return 0
+
+        if args.cmd == 'linker':
+            linkers = _parse_csv_strs(args.linkers, SUPPORTED_LINKERS)
+            threads_list = _parse_csv_ints(args.threads)
+            profiles = _parse_csv_strs(args.profiles, SUPPORTED_PROFILES)
+            if args.probe_only:
+                discovered = {lk: discover_linker(lk) for lk in linkers}
+                probe_results = [
+                    {
+                        'linker': lk,
+                        'profile': prof,
+                        'threads': th,
+                        'status': 'probed' if discovered[lk]['available'] else 'unavailable',
+                        'reason': (
+                            'probe-only mode (linker available; build skipped)'
+                            if discovered[lk]['available']
+                            else discovered[lk].get('reason', 'linker unavailable')
+                        ),
+                    }
+                    for lk in linkers
+                    for prof in profiles
+                    for th in threads_list
+                ]
+                linker_data = {
+                    'package': args.package,
+                    'bin_name': args.bin_name,
+                    'discovered_linkers': discovered,
+                    'results': probe_results,
+                    'production_switch_gate': evaluate_production_switch_gate(probe_results),
+                }
+            else:
+                linker_data = run_linker_benchmarks(
+                    linkers=linkers,
+                    threads_list=threads_list,
+                    profiles=profiles,
+                    target_dir=args.target_dir,
+                    package=args.package,
+                    bin_name=args.bin_name,
+                    iterations=args.iterations,
+                    repo_root=args.repo_root,
+                )
+            report = {'schema': SCHEMA, 'generated_at': _now_utc(), 'linker': linker_data}
+            _write_outputs(report, args.output, args.markdown)
+            return 0
+
+        if args.cmd == 'report':
+            report = json.loads(args.input.read_text(encoding='utf-8'))
+            md = render_markdown(report)
+            if args.markdown:
+                args.markdown.parent.mkdir(parents=True, exist_ok=True)
+                args.markdown.write_text(md, encoding='utf-8')
+            else:
+                sys.stdout.write(md)
+            return 0
+
+        if args.cmd == 'schema-check':
+            report = json.loads(args.input.read_text(encoding='utf-8'))
+            validate_report(report)
+            sys.stdout.write(f'schema-check OK: {SCHEMA}\n')
+            return 0
+
+    except (BenchmarkContractError, OSError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f'bench-build-linker: {exc}\n')
+        return 2
+
+    return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
