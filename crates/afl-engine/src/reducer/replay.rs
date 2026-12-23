@@ -312,13 +312,25 @@ workflow fold_replay {
         };
         store.record_run(&run.run_id, &header).unwrap();
 
-        let fold_cp =
-            Checkpoint::encode(&Control::Bind(json!(2)), None, Vec::new(), Vec::new()).unwrap();
+        let fold_cp = serde_json::to_vec(&Checkpoint {
+            schema: super::CHECKPOINT_SCHEMA.into(),
+            control: Control::Bind(json!(2)),
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+        })
+        .unwrap();
         store
             .record_checkpoint(&run.run_id, &FrameKey::new("fk1:total").unwrap(), &fold_cp)
             .unwrap();
-        let iter0_cp =
-            Checkpoint::encode(&Control::Bind(json!({})), None, Vec::new(), Vec::new()).unwrap();
+        let iter0_cp = serde_json::to_vec(&Checkpoint {
+            schema: super::CHECKPOINT_SCHEMA.into(),
+            control: Control::Bind(json!({})),
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+        })
+        .unwrap();
         store
             .record_checkpoint(
                 &run.run_id,
