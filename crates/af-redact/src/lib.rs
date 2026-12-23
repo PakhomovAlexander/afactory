@@ -198,6 +198,42 @@ pub fn carries_auth_material(bytes: &[u8]) -> bool {
     AUTH_MARKERS.iter().any(|marker| text.contains(marker))
 }
 
+fn is_safe_non_literal_comparison_rhs(rhs: &str) -> bool {
+    if rhs.is_empty() || rhs.contains(['"', '\'', '`']) {
+        return false;
+    }
+    let expr = rhs
+        .strip_prefix("&mut ")
+        .or_else(|| rhs.strip_prefix('&'))
+        .or_else(|| rhs.strip_prefix('*'))
+        .or_else(|| rhs.strip_prefix('!'))
+        .unwrap_or(rhs)
+        .trim();
+    if expr.is_empty() {
+        return false;
+    }
+    let is_alpha_ident = |s: &str| {
+        !s.is_empty()
+            && s.as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_alphabetic() || *b == b'_')
+    };
+    if is_alpha_ident(expr) {
+        return true;
+    }
+    if expr.contains("::") {
+        return expr.split("::").all(is_alpha_ident);
+    }
+    if let Some((recv, rest)) = expr.split_once('.') {
+        if !is_alpha_ident(recv) {
+            return false;
+        }
+        let member = rest.strip_suffix("()").unwrap_or(rest);
+        return is_alpha_ident(member);
+    }
+    false
+}
+
 /// Match `token=<value>` (including whitespace-wrapped URL/header/env forms like `?to\nken=secret`
 /// and spaced assignments like `token = secret123`) while avoiding false positives on source-code
 /// declarations (`let token = ...`, `const token = ...`, `var token = ...`) and equality checks
@@ -255,7 +291,22 @@ fn has_token_param(raw: &str) -> bool {
                 .get(eq_raw + 2)
                 .is_some_and(u8::is_ascii_whitespace);
         if is_adjacent_eq && !is_url_query_param && has_both_eq_spaces {
-            continue;
+            let after_eq2 = &raw[eq_raw + 2..];
+            let line = after_eq2.split(['\n', '\r']).next().unwrap_or("");
+            let line = line.split("//").next().unwrap_or(line);
+            let line = line.split("/*").next().unwrap_or(line);
+            let line = line.split('#').next().unwrap_or(line);
+            let rhs = line.split(['{', ';', ',', ']']).next().unwrap_or(line);
+            let rhs = rhs.split("&&").next().unwrap_or(rhs);
+            let rhs = rhs.split("||").next().unwrap_or(rhs).trim();
+            let rhs = if !rhs.contains('(') {
+                rhs.trim_end_matches(')').trim()
+            } else {
+                rhs
+            };
+            if is_safe_non_literal_comparison_rhs(rhs) {
+                continue;
+            }
         }
         // Skip source-code variable declarations (`let token = identity(...)`,
         // `let worker_token = token.clone();`) ONLY when terminated by `;` and the RHS is a
@@ -869,7 +920,19 @@ mod embedded_credential_tests {
             b"let token = identity(&self.run_id, self.epoch, base, changes);"
         ));
         assert!(!carries_auth_material(
-            b"let worker_token = token.clone();\nif token == expected {}\nif &token == expected {}"
+            b"let worker_token = token.clone();\nif token == expected {}\nif &token == expected {}\nif token == self.expected {}\nif token == other.as_str() {}"
+        ));
+        assert!(carries_auth_material(
+            b"if token == \"c2VjcmV0MTIzNDU2\" {}"
+        ));
+        assert!(carries_auth_material(b"if token == 'secret_value' {}"));
+        assert!(carries_auth_material(b"if token == `secret_value` {}"));
+        assert!(carries_auth_material(b"if token == b\"secret_value\" {}"));
+        assert!(carries_auth_material(
+            b"if token == c2VjcmV0MTIzNDU2 {}"
+        ));
+        assert!(carries_auth_material(
+            b"if token == Some(\"c2VjcmV0MTIzNDU2\") {}"
         ));
         assert!(carries_auth_material(b"token=0123456789abcdefghij\n"));
         assert!(carries_auth_material(b"token = secret123\n"));
