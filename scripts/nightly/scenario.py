@@ -22,22 +22,35 @@ LIMIT = 65536
 OPS, CONDITIONS = wire.OPERATIONS, wire.CONDITIONS
 REVERSE = {v: k for k, v in CONDITIONS.items()}
 RELEASE_PREEMPTION_LOCK_ENV = 'AF_RELEASE_TRAIN_LOCK'
+DEFAULT_RELEASE_PREEMPTION_LOCK = os.path.join(os.path.realpath('/tmp'), 'af-release-train.lock')
+
+
+def preemption_lock_path(preemption_lock=None):
+    """Resolve the active release-train preemption lock path: explicit argument, then
+    `AF_RELEASE_TRAIN_LOCK`, then the shared machine-wide `/tmp/af-release-train.lock`."""
+    if preemption_lock is not None:
+        return str(preemption_lock).strip()
+    env_value = os.environ.get(RELEASE_PREEMPTION_LOCK_ENV, '').strip()
+    return env_value or DEFAULT_RELEASE_PREEMPTION_LOCK
 
 
 def release_train_active(preemption_lock=None):
     """Return True when an active release train holds an exclusive flock on the
     preemption lock file (so nightly work yields and never starves release capacity).
     A crashed release process has its flock released by the kernel, so nightly resumes."""
-    target = preemption_lock if preemption_lock is not None else os.environ.get(RELEASE_PREEMPTION_LOCK_ENV, '').strip()
+    target = preemption_lock_path(preemption_lock)
     if not target:
         return False
     path = Path(target)
-    if not path.exists():
+    if not os.path.lexists(path):
         return False
     if path.is_symlink() or not path.is_file():
         raise ContractError('unsafe release preemption lock path')
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ContractError('unsafe release preemption lock path')
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -46,6 +59,32 @@ def release_train_active(preemption_lock=None):
         return False
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def hold_release_train_lock(preemption_lock=None):
+    """Acquire an exclusive flock on the release-train preemption lock so concurrent nightly
+    workers yield cleanly while a release train is active; released automatically on exit or crash."""
+    target = preemption_lock_path(preemption_lock)
+    require(bool(target), 'missing release preemption lock path')
+    path = Path(target)
+    if path.is_symlink():
+        raise ContractError('unsafe release preemption lock path')
+    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ContractError('unsafe release preemption lock path')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise executor.JournalBusy('release train lock already held') from error
+        yield path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def now_ms():
@@ -292,12 +331,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('adapter', 'worker'))
     parser.add_argument('--service', required=True)
+    parser.add_argument('--preemption-lock', default=None)
     args = parser.parse_args()
     os.umask(0o077)
     try:
         service = Service(args.service)
         if args.command == 'worker':
-            print(service.worker())
+            print(service.worker(preemption_lock=args.preemption_lock))
         else:
             request = loads_strict(sys.stdin.buffer.read(LIMIT + 1), 'nightly request', LIMIT)
             try:

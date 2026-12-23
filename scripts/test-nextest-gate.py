@@ -254,6 +254,18 @@ def check_nested_fixture_and_diagnostics_isolation():
         assert outer_shared.read_text() == '<testsuites><testsuite name="outer"/></testsuites>'
         assert outer_run_junit.read_text() == '<testsuites><testsuite name="outer-run"/></testsuites>'
 
+        # 1b. Passing nested synthetic fixture run cleans up its private run directory under
+        # out/nested-fixtures/ so passing runs do not accumulate across a long suite.
+        before_pass_runs = set(nested.iterdir())
+        nested_pass_env = dict(nested_env, FIXTURE_MODE='flaky')
+        res_pass = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/nextest-gate.py'), '--profile', 'ci'],
+            cwd=work, env=nested_pass_env, capture_output=True, text=True, timeout=20,
+        )
+        assert res_pass.returncode == 0, res_pass.stdout + res_pass.stderr
+        assert set(nested.iterdir()) == before_pass_runs, (before_pass_runs, set(nested.iterdir()))
+        assert outer_shared.read_text() == '<testsuites><testsuite name="outer"/></testsuites>'
+
         # 2. Outer run with a flaky test preserves first-failure diagnostics under out/diagnostics/first-failure/
         outer_env = dict(
             base_env,

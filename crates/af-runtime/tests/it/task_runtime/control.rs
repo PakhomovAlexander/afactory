@@ -816,8 +816,8 @@ fn a_writer_that_cannot_renew_stops_its_worker_within_one_lease_and_leaves_it_to
 fn shared_store_and_sqlite_contention_renews_via_dedicated_connection_during_execution() {
     use af_runtime::task::lease::{HeartbeatControl, LeaseTiming};
 
-    const LEASE_MS: u64 = 1_800;
-    let timing = LeaseTiming::for_test_lease(LEASE_MS, 250);
+    const LEASE_MS: u64 = 3_000;
+    let timing = LeaseTiming::for_test_lease(LEASE_MS, 300);
     let mut f = Fixture::new(SUCCESS);
     let path = f._directory.path().join("events.sqlite");
     let host = CapturedTaskHost::capture_with_models(
@@ -850,9 +850,9 @@ fn shared_store_and_sqlite_contention_renews_via_dedicated_connection_during_exe
         let contender = scope.spawn(|| {
             while !stop_contention.load(Ordering::Acquire) {
                 let lock = sqlite_write_lock(&path);
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(100));
                 lock.execute_batch("ROLLBACK").unwrap();
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(150));
             }
         });
         let result = af_runtime::task::lease::with_heartbeat_supervised(

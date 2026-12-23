@@ -505,12 +505,19 @@ def main():
         # Nested synthetic fixture invocation inside an outer gate/class run: keep every
         # JUnit artifact strictly inside `out/nested-fixtures/` and never touch the outer
         # workspace's shared `target/nextest/<profile>/junit.xml` or inherited gate target.
+        # Remove passing nested run directories immediately so they do not accumulate; retain
+        # failing nested runs for inspection until the next `run_class` cleans `out/nested-fixtures/`.
         if repeat:
-            code, _, _ = repeat_runs(repeat, command, nested_dir, None, junit, False)
+            code, run, _ = repeat_runs(repeat, command, nested_dir, None, junit, False)
+            if code == 0:
+                shutil.rmtree(run, ignore_errors=True)
             return code
         code, run, junit = run_nextest(command, nested_dir, None, junit, announce=False)
-        return settle_failures(code, arguments, run, junit,
+        code = settle_failures(code, arguments, run, junit,
                                diagnostics_dir=run / 'diagnostics' / 'first-failure')
+        if code == 0:
+            shutil.rmtree(run, ignore_errors=True)
+        return code
     if not target:
         # The default paths are workspace-relative; make runs from the workspace root. The run
         # reports its own JUnit from a private store, then publishes it to nextest's default

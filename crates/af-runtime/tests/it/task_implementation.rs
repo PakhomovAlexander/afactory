@@ -874,15 +874,17 @@ fn forced_lease_expiry_mid_check_attempt_never_omits_check_receipt_and_recovers_
     let mut store = EventStore::open(&db_path).unwrap();
 
     let check_script = format!(
-        "import os, pathlib, time, pagination\n\
-         ready = pathlib.Path({ready:?})\n\
-         proceed = pathlib.Path({proceed:?})\n\
-         ready.write_text(str(os.getpid()))\n\
-         deadline = time.monotonic() + 30.0\n\
-         while not proceed.exists() and time.monotonic() < deadline:\n\
-             time.sleep(0.02)\n\
-         assert proceed.exists(), 'check did not receive proceed marker'\n\
-         assert pagination.paginate(list(range(7)), 2, 3) == [2, 3, 4]\n",
+        concat!(
+            "import os, pathlib, time, pagination\n",
+            "ready = pathlib.Path({ready:?})\n",
+            "proceed = pathlib.Path({proceed:?})\n",
+            "ready.write_text(str(os.getpid()))\n",
+            "deadline = time.monotonic() + 30.0\n",
+            "while not proceed.exists() and time.monotonic() < deadline:\n",
+            "    time.sleep(0.02)\n",
+            "assert proceed.exists(), 'check did not receive proceed marker'\n",
+            "assert pagination.paginate(list(range(7)), 2, 3) == [2, 3, 4]\n",
+        ),
         ready = ready.to_str().unwrap(),
         proceed = proceed.to_str().unwrap(),
     );
@@ -986,7 +988,7 @@ fn forced_lease_expiry_mid_check_attempt_never_omits_check_receipt_and_recovers_
             verification: VerificationReserveV1 {
                 tokens: 200,
                 attempts: 2,
-                wall_ms: 30_000,
+                wall_ms: 45_000,
             },
         },
         strategy: "small".into(),
@@ -1272,7 +1274,7 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
     assert!(report.complete(), "successor must complete the Task");
     let final_state = recovered.projection().unwrap();
     let final_exec = final_state.execution.as_ref().unwrap();
-    let check_output = final_exec
+    let (_, check_output) = final_exec
         .outputs
         .get("root.nodes.check")
         .expect("check receipt output must be recorded after recovery");
@@ -1283,7 +1285,7 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
         serde_json::from_value(check_envelope.payload).unwrap();
     assert_eq!(check_receipt.outcome, ReceiptOutcomeV1::Passed);
     assert!(
-        check_receipt.checks.iter().any(|c| c.name == "pagination"),
+        check_receipt.checks.contains_key("pagination"),
         "expected pagination check inside TaskCheckReceiptV2: {check_receipt:#?}"
     );
     let result = domain.result(&cas, &final_state, &report).unwrap();

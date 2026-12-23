@@ -1171,10 +1171,8 @@ fn forced_lease_expiry_mid_attempt_fences_shared_writer_and_recovers_on_successo
     use std::time::{Duration, Instant};
 
     let mut f = Fixture::new(false).with_execution_graph();
-    let lease = f
-        .store
-        .open_task(&f.cas, &f.revision_id, "writer-1", 400)
-        .unwrap();
+    // Open with a generous 60 s lease so setup never races wall-clock scheduling under load.
+    let lease = f.open();
     f.propose(&lease);
     f.store
         .admit_task_plan(&f.cas, &lease, &f.authority)
@@ -1191,11 +1189,24 @@ fn forced_lease_expiry_mid_attempt_fences_shared_writer_and_recovers_on_successo
     f.store
         .start_task_attempt(&f.cas, &lease, &prepared, &f.authority)
         .unwrap();
-    let expiry = f.store.task_lease_state(&lease).unwrap();
     let run = task_run_id("task-1").unwrap();
 
-    // Force `lease_expired` mid-attempt by holding a SQLite write lock past expiry while the
-    // dedicated connection tries to renew.
+    // Deterministically arm a tight expiry AFTER the attempt has started, then reopen fresh
+    // Store handles so neither connection relies on a stale cached projection.
+    let expiry = now().unwrap() + 150;
+    {
+        let conn = rusqlite::Connection::open(&f.path).unwrap();
+        conn.execute(
+            "UPDATE events SET payload=json_set(payload,'$.change.lease_until_unix_ms',?2) \
+             WHERE run_id=?1 AND sequence=0",
+            rusqlite::params![&run, i64::try_from(expiry).unwrap()],
+        )
+        .unwrap();
+    }
+    f.store = EventStore::open(&f.path).unwrap();
+
+    // Force `lease_expired` mid-attempt by holding a SQLite write lock past the armed expiry
+    // while the dedicated connection tries to renew.
     let mut dedicated = f.store.reopen(Duration::from_secs(5)).unwrap();
     let remaining = expiry.saturating_sub(now().unwrap());
     let release = release_after(
