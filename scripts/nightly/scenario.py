@@ -21,6 +21,31 @@ from perflab.values import ContractError, canonical_digest, document_bytes, load
 LIMIT = 65536
 OPS, CONDITIONS = wire.OPERATIONS, wire.CONDITIONS
 REVERSE = {v: k for k, v in CONDITIONS.items()}
+RELEASE_PREEMPTION_LOCK_ENV = 'AF_RELEASE_TRAIN_LOCK'
+
+
+def release_train_active(preemption_lock=None):
+    """Return True when an active release train holds an exclusive flock on the
+    preemption lock file (so nightly work yields and never starves release capacity).
+    A crashed release process has its flock released by the kernel, so nightly resumes."""
+    target = preemption_lock if preemption_lock is not None else os.environ.get(RELEASE_PREEMPTION_LOCK_ENV, '').strip()
+    if not target:
+        return False
+    path = Path(target)
+    if not path.exists():
+        return False
+    if path.is_symlink() or not path.is_file():
+        raise ContractError('unsafe release preemption lock path')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def now_ms():
@@ -207,9 +232,20 @@ class Service:
         job['phases'][op].update(state='done', evidence=canonical_digest(completion), detail=detail)
         self.save(job)
 
-    def worker(self, backend=None):
+    def worker(self, backend=None, preemption_lock=None):
         # Bounded cycle; systemd invokes again. Never spawn a detached child from an adapter.
         with lock(self.root / 'worker.lock'):
+            if release_train_active(preemption_lock):
+                for path in sorted((self.root / 'jobs').glob('nightly-????.??.??.json')):
+                    job = self.job(path.stem)
+                    for op in OPS:
+                        phase = job['phases'].get(op)
+                        if phase is None or phase['state'] in ('done', 'failed', 'uncertain'):
+                            continue
+                        phase['detail'] = 'preempted by active release train; phase retained'
+                        self.save(job)
+                        return 'preempted'
+                return 'preempted'
             backend = backend or Native(self)
             for path in sorted((self.root / 'jobs').glob('nightly-????.??.??.json')):
                 job = self.job(path.stem)

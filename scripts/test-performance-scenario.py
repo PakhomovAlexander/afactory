@@ -895,6 +895,219 @@ class Evidence(unittest.TestCase):
             self.assertFalse((root / "no-worthwhile").exists())
 
 
+class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
+    """B9 host-lock dead-PID reclamation, worker-slot lock safety, and nightly preemption."""
+
+    def _spawn_lock_holder(self, code, *args):
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", code, *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        def cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        self.addCleanup(cleanup_proc)
+        ready = proc.stdout.readline().strip()
+        if not ready.startswith("HELD"):
+            proc.kill()
+            _, err = proc.communicate(timeout=5)
+            self.fail(f"lock holder failed to acquire lock: ready={ready!r}, stderr={err!r}")
+        return proc, ready
+
+    def test_host_lock_reclaims_dead_pid_without_replacing_inode_and_retains_crash_fence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            locks = os.path.realpath(tmp)
+            holder_code = (
+                "import os, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from perflab import host_lock\n"
+                "lock = host_lock.MachineLock(sys.argv[2])\n"
+                "if sys.argv[3] == 'guard':\n"
+                "    lock.guard()\n"
+                "print('HELD ' + str(os.getpid()) + ' ' + str(os.lstat(lock.path).st_ino), flush=True)\n"
+                "sys.stdin.readline()\n"
+            )
+            # 1. Unguarded holder dies via SIGKILL -> kernel releases flock; successor reclaims same inode.
+            holder, line = self._spawn_lock_holder(holder_code, str(ROOT / "scripts/performance"), locks, "noguard")
+            _, pid_str, inode_str = line.split()
+            with self.assertRaises(host_lock.Refused) as caught:
+                host_lock.MachineLock(locks)
+            self.assertEqual(caught.exception.reason, "concurrent_shard")
+            os.kill(int(pid_str), signal.SIGKILL)
+            holder.wait(timeout=10)
+            with host_lock.MachineLock(locks) as reclaimed:
+                self.assertEqual(str(os.lstat(reclaimed.path).st_ino), inode_str)
+
+            # 2. Guarded holder dies via SIGKILL -> flock releases, but durable .fence refuses until operator cleanup.
+            guarded_holder, line2 = self._spawn_lock_holder(holder_code, str(ROOT / "scripts/performance"), locks, "guard")
+            _, pid2_str, _ = line2.split()
+            os.kill(int(pid2_str), signal.SIGKILL)
+            guarded_holder.wait(timeout=10)
+            with self.assertRaises(host_lock.Refused) as fenced:
+                host_lock.MachineLock(locks)
+            self.assertEqual(fenced.exception.reason, "coordination_unavailable")
+            self.assertIn("unfinished experiment fence", str(fenced.exception))
+            fence_path = os.path.join(locks, host_lock.MACHINE_LOCK_NAME + ".fence")
+            self.assertTrue(os.path.isdir(fence_path))
+            os.rmdir(fence_path)
+            with host_lock.MachineLock(locks) as after_cleanup:
+                self.assertEqual(str(os.lstat(after_cleanup.path).st_ino), inode_str)
+
+    def test_worker_slot_stale_dead_pid_lock_reclaimed_while_live_slot_stays_protected(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            slots_root = pathlib.Path(tmp).resolve() / "af-worker-slots"
+            slot0 = slots_root / "slot-0"
+            slot1 = slots_root / "slot-1"
+            slot0.mkdir(parents=True)
+            slot1.mkdir(parents=True)
+            lock0 = slot0 / ".af-slot.lock"
+            lock1 = slot1 / ".af-slot.lock"
+            holder_code = (
+                "import fcntl, json, os, pathlib, sys; "
+                "p = pathlib.Path(sys.argv[1]); "
+                "f = open(p, 'a+'); "
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                "f.seek(0); f.truncate(); "
+                "f.write(json.dumps({'pid': os.getpid(), 'slot': p.parent.name})); f.flush(); "
+                "print('HELD ' + str(os.getpid()), flush=True); "
+                "sys.stdin.readline()"
+            )
+            dead_holder, line0 = self._spawn_lock_holder(holder_code, str(lock0))
+            live_holder, _ = self._spawn_lock_holder(holder_code, str(lock1))
+            dead_pid = int(line0.split()[1])
+
+            # Both slots are busy while holders are alive.
+            for candidate in (lock0, lock1):
+                with open(candidate, "rb") as stream:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            # Simulate crash of slot-0 holder: kernel releases its flock immediately, while slot-1 remains locked.
+            os.kill(dead_pid, signal.SIGKILL)
+            dead_holder.wait(timeout=10)
+            with open(lock0, "r+b") as stream0:
+                fcntl.flock(stream0.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(stream0.fileno(), fcntl.LOCK_UN)
+            with open(lock1, "rb") as stream1:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(stream1.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            live_holder.stdin.write("\n")
+            live_holder.stdin.flush()
+            live_holder.wait(timeout=10)
+
+    def test_nightly_worker_stale_lock_reclamation_and_release_train_preemption(self):
+        import contextlib
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("nightly_scenario_b9", ROOT / "scripts/nightly/scenario.py")
+        nightly = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nightly)
+
+        @contextlib.contextmanager
+        def trusted_mounts():
+            original = pathlib.Path.lstat
+            def lstat(path, *args, **kwargs):
+                info = original(path, *args, **kwargs)
+                if str(path) in ("/", "/tmp"):
+                    fields = list(info)
+                    fields[4] = 0
+                    return os.stat_result(fields)
+                return info
+            with mock.patch.object(pathlib.Path, "lstat", lstat):
+                yield
+
+        with tempfile.TemporaryDirectory() as tmp, trusted_mounts():
+            root = pathlib.Path(tmp).resolve()
+            root.chmod(0o700)
+            (root / "jobs").mkdir(mode=0o700)
+            for name in ("queue.lock", "worker.lock", "nightly.toml", "executor.toml"):
+                p = root / name
+                p.write_bytes(b"")
+                p.chmod(0o600)
+            cfg = dict(
+                schema="af/nightly-service@1",
+                root=str(root),
+                repository="owner/af",
+                nightly_config=str(root / "nightly.toml"),
+                nightly_config_digest=sha256_bytes(b""),
+                executor_config=str(root / "executor.toml"),
+                executor_config_digest=sha256_bytes(b""),
+                max_jobs=2,
+                max_job_wall_ms=72000000,
+                max_bytes=1 << 30,
+            )
+            service_file = root / "service.json"
+            service_file.write_bytes(document_bytes(cfg))
+            service_file.chmod(0o600)
+            service = nightly.Service(service_file)
+
+            tag = "nightly-2026.12.23"
+            request = dict(
+                schema="af/scenario-adapter-request@8",
+                method="execute",
+                intent_id=D,
+                input_digest=D,
+                operation=nightly.OPS[0],
+                destination="github:owner/af",
+                inputs=dict(
+                    subject=datum(tag),
+                    revision=datum(service.digest),
+                    nightly_tag=dict(type="nightly_tag", value=tag),
+                ),
+            )
+            self.assertEqual(service.request(request)["outcome"], "done")
+
+            # 1. Dead-PID stale worker.lock reclamation: busy while held, reclaimed immediately after SIGKILL.
+            flock_holder = (
+                "import fcntl, os, sys; "
+                "f = open(sys.argv[1], 'rb'); "
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                "print('HELD ' + str(os.getpid()), flush=True); "
+                "sys.stdin.readline()"
+            )
+            worker_holder, wline = self._spawn_lock_holder(flock_holder, str(root / "worker.lock"))
+            with self.assertRaises(executor.JournalBusy):
+                service.worker(backend=mock.Mock())
+            os.kill(int(wline.split()[1]), signal.SIGKILL)
+            worker_holder.wait(timeout=10)
+
+            # 2. Release-train preemption: while an active release train holds the preemption lock,
+            # nightly yields ('preempted') without invoking heavy backend work and retains the job.
+            release_lock = root / "release-train.lock"
+            release_lock.write_bytes(b"")
+            release_lock.chmod(0o600)
+            release_holder, rline = self._spawn_lock_holder(flock_holder, str(release_lock))
+            backend = mock.Mock()
+            backend.run.side_effect = AssertionError("nightly must yield while release train is active")
+            self.assertEqual(service.worker(backend=backend, preemption_lock=str(release_lock)), "preempted")
+            self.assertIn("preempted by active release train", service.job(tag)["phases"][nightly.OPS[0]]["detail"])
+            self.assertEqual(service.job(tag)["phases"][nightly.OPS[0]]["state"], "queued")
+
+            # 3. Once the release train exits (or crashes via SIGKILL), nightly resumes cleanly and finishes.
+            os.kill(int(rline.split()[1]), signal.SIGKILL)
+            release_holder.wait(timeout=10)
+            ran = []
+            class ResumeBackend:
+                def run(self, job, op, resumed):
+                    ran.append((job["nightly_tag"], op, resumed))
+                    return {"build": D}, "built after release preemption cleared"
+            self.assertEqual(service.worker(backend=ResumeBackend(), preemption_lock=str(release_lock)), "done")
+            self.assertEqual(ran, [(tag, nightly.OPS[0], False)])
+
+            # 4. Nightly workloads stay isolated off macos-release runners.
+            perf_workflow = (ROOT / ".github/workflows/performance.yml").read_text(encoding="utf-8")
+            self.assertNotIn("macos-release", perf_workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

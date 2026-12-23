@@ -169,6 +169,118 @@ def check_rerun_bounds():
           'test it did not show flaky; --repeat is an argument only')
 
 
+def check_nested_fixture_and_diagnostics_isolation():
+    """Nested synthetic fixture JUnit XML isolates into out/nested-fixtures/ without touching
+    outer shared JUnit or out/*.xml, and first-failure diagnostics land in
+    out/diagnostics/first-failure/."""
+    gate = gate_module()
+    assert gate.nested_fixture_reports_dir({}) is None
+    assert gate.nested_fixture_reports_dir({gate.NESTED_FIXTURES_DIR_ENV: '/tmp/nested'}) is None
+    assert gate.nested_fixture_reports_dir({gate.OUTER_GATE_ACTIVE_ENV: '1'}) is None
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        out = root / 'out'
+        nested = out / 'nested-fixtures'
+        diag = out / 'diagnostics' / 'first-failure'
+        out.mkdir(parents=True)
+        assert gate.nested_fixture_reports_dir({
+            gate.OUTER_GATE_ACTIVE_ENV: '1',
+            gate.NESTED_FIXTURES_DIR_ENV: str(nested),
+        }) == nested
+        parsed, rest = gate.extract_diagnostics_dir(['--diagnostics-dir', str(diag), '--profile', 'ci'], env={})
+        assert parsed == diag and rest == ['--profile', 'ci']
+        parsed2, rest2 = gate.extract_diagnostics_dir([f'--diagnostics-dir={diag}', '--profile', 'ci'], env={})
+        assert parsed2 == diag and rest2 == ['--profile', 'ci']
+
+        # Fake cargo shim that writes a JUnit file with a deliberate failure on parallel runs
+        # and passes when invoked with --test-threads 1 (isolated rerun).
+        tools = root / 'tools'
+        tools.mkdir()
+        cargo = tools / 'cargo'
+        cargo.write_text(NL.join([
+            f'#!{sys.executable}',
+            'import os, pathlib, sys, xml.etree.ElementTree as ET',
+            'args = sys.argv[1:]',
+            'config = pathlib.Path(args[-1].removeprefix("af-gate:"))',
+            'junit = config.parent / "store/ci/junit.xml"',
+            'junit.parent.mkdir(parents=True, exist_ok=True)',
+            'isolated = "--test-threads" in args and args[args.index("--test-threads") + 1] == "1"',
+            'mode = os.environ.get("FIXTURE_MODE", "nested_fail")',
+            'root_el = ET.Element("testsuites", tests="1")',
+            'suite = ET.SubElement(root_el, "testsuite", name="af::it")',
+            'case = ET.SubElement(suite, "testcase", classname="af::it", name="synthetic::case", time="0.01")',
+            'if mode == "nested_fail" or (mode == "flaky" and not isolated):',
+            '    ET.SubElement(case, "failure", message="deliberate synthetic failure")',
+            '    ET.ElementTree(root_el).write(junit, encoding="unicode")',
+            '    sys.exit(100)',
+            'ET.ElementTree(root_el).write(junit, encoding="unicode")',
+            'sys.exit(0)',
+            '',
+        ]))
+        cargo.chmod(0o755)
+        work = root / 'workspace'
+        (work / 'target/nextest/ci').mkdir(parents=True)
+        outer_shared = work / 'target/nextest/ci/junit.xml'
+        outer_shared.write_text('<testsuites><testsuite name="outer"/></testsuites>')
+        outer_run = root / 'outer-run'
+        (outer_run / 'store/ci').mkdir(parents=True)
+        outer_run_junit = outer_run / 'store/ci/junit.xml'
+        outer_run_junit.write_text('<testsuites><testsuite name="outer-run"/></testsuites>')
+
+        base_env = {
+            'PATH': str(tools) + os.pathsep + os.environ['PATH'],
+            'LC_ALL': 'C',
+            'TZ': 'UTC',
+            'HOME': str(root),
+            'TMPDIR': str(root),
+        }
+        # 1. Nested synthetic fixture run (even when outer AF_GATE_NEXTEST_TARGET / RUN are in env)
+        nested_env = dict(
+            base_env,
+            AF_GATE_OUTER_ACTIVE='1',
+            AF_NESTED_FIXTURE_JUNIT_DIR=str(nested),
+            AF_GATE_NEXTEST_TARGET=str(root / 'outer-target'),
+            AF_GATE_NEXTEST_RUN=str(outer_run),
+            FIXTURE_MODE='nested_fail',
+        )
+        res = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/nextest-gate.py'), '--profile', 'ci'],
+            cwd=work, env=nested_env, capture_output=True, text=True, timeout=20,
+        )
+        assert res.returncode == 100, res.stderr
+        assert list(out.glob('*.xml')) == [], list(out.glob('*.xml'))
+        nested_xmls = list(nested.rglob('junit.xml'))
+        assert nested_xmls, 'nested synthetic fixture JUnit must be isolated under out/nested-fixtures/'
+        assert outer_shared.read_text() == '<testsuites><testsuite name="outer"/></testsuites>'
+        assert outer_run_junit.read_text() == '<testsuites><testsuite name="outer-run"/></testsuites>'
+
+        # 2. Outer run with a flaky test preserves first-failure diagnostics under out/diagnostics/first-failure/
+        outer_env = dict(
+            base_env,
+            AF_GATE_DIAGNOSTICS_DIR=str(diag),
+            AF_NESTED_FIXTURE_JUNIT_DIR=str(nested),
+            FIXTURE_MODE='flaky',
+        )
+        res2 = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/nextest-gate.py'), '--profile', 'ci'],
+            cwd=work, env=outer_env, capture_output=True, text=True, timeout=20,
+        )
+        assert res2.returncode == 0, res2.stdout + res2.stderr
+        assert list(out.glob('*.xml')) == [], list(out.glob('*.xml'))
+        assert (diag / 'junit.xml').is_file()
+        diag_cases = list(ET.parse(diag / 'junit.xml').getroot().iter('testcase'))
+        assert len(diag_cases) == 1 and diag_cases[0].find('failure') is not None
+        evidence = json.loads((diag / 'flake-evidence.json').read_text(encoding='utf-8'))
+        assert evidence['schema'] == gate.FLAKE_EVIDENCE_SCHEMA
+        assert evidence['rerun'] == 'isolated'
+        assert evidence['failed_initial'] == ['af::it synthetic::case']
+        assert evidence['flaky'] == ['af::it synthetic::case']
+        assert evidence['failed_again'] == []
+        assert evidence['junit_preserved'] is True
+    print('PASS: nested synthetic fixture JUnit isolates under out/nested-fixtures/ and '
+          'first-failure diagnostics preserve under out/diagnostics/first-failure/')
+
+
 def report_lines(path):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
@@ -320,6 +432,7 @@ def check_chunked_evidence(repo, base, env):
 
 def main():
     check_rerun_bounds()
+    check_nested_fixture_and_diagnostics_isolation()
     with tempfile.TemporaryDirectory(prefix='af gate space " ') as tmp:
         base = Path(tmp)
         repo = base / 'source'

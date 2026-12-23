@@ -383,6 +383,81 @@ class WatchdogTests(unittest.TestCase):
         for name, value in W.schema_documents().items():
             self.assertEqual(json.loads((ROOT / 'schemas' / name).read_text()), value)
 
+    def test_stalled_nightly_job_detection_outbox_recovery_and_clearance(self):
+        """B9: watchdog detects a stalled nightly job past its pinned max_wall_ms, retains an
+        idempotent durable alert across restarts/lost notifier responses, and stops alerting once
+        the recovered nightly Run completes its report step."""
+        value = world()
+        run = admitted(value, status='running', reported=False)
+        wall = run['limits']['max_wall_ms']
+        cfg = config()
+        ant = value['ants'][cfg['ant_id']]
+        # While day-0's nightly run is active, day-1 and day-2 overlap receipts record skipped_busy.
+        ant['occurrences'].append(occurrence(day=1, kind='skipped_busy'))
+        ant['occurrences'].append(occurrence(day=2, kind='skipped_busy'))
+        # Before the pinned per-run wall expires, a running nightly job is not yet stalled.
+        self.assertEqual(W.findings(cfg, value, DUE + wall - 1), [])
+        # At/past the pinned wall, watchdog emits exactly one deterministic `run_stalled` alert.
+        stalled = W.findings(cfg, value, DUE + wall)
+        self.assertEqual([a['kind'] for a in stalled], ['run_stalled'])
+        self.assertEqual(stalled[0]['run_id'], run['id'])
+        self.assertEqual(W.findings(cfg, value, DUE + wall + 60_000)[0]['alert_id'],
+                         stalled[0]['alert_id'])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            root.chmod(0o700)
+            executable = root / 'notifier'
+            executable.write_bytes(
+                (ROOT / 'fixtures/scenarios/maintenance-ci-health/watchdog-notifier.py').read_bytes()
+            )
+            executable.chmod(0o700)
+            notify_cfg = copy.deepcopy(cfg)
+            notify_cfg['notifier'] = {
+                'executable': str(executable),
+                'digest': 'sha256:' + hashlib.sha256(executable.read_bytes()).hexdigest(),
+                'max_wall_ms': 10000,
+                'max_output_bytes': 4096,
+            }
+            state_path = root / 'watchdog.sqlite'
+            outbox = W.Outbox(state_path)
+            try:
+                outbox.stage(stalled)
+                # Simulate lost notifier response -> alert remains pending, then reconciles on restart
+                # with exactly one external notification effect.
+                (root / 'lose-response').touch()
+                with self.assertRaisesRegex(ValueError, 'uncertain'):
+                    W.deliver(outbox, notify_cfg)
+                self.assertEqual(len(outbox.pending()), 1)
+            finally:
+                outbox.close()
+
+            restarted = W.Outbox(state_path)
+            try:
+                W.deliver(restarted, notify_cfg)
+                self.assertEqual(restarted.pending(), [])
+                self.assertEqual(len((root / 'effects').read_text().splitlines()), 1)
+            finally:
+                restarted.close()
+
+        # Once the nightly job recovers and reaches succeeded with its report step done, no new
+        # stalled alert is produced for that occurrence.
+        run['status'] = 'succeeded'
+        run['updated_unix_ms'] = DUE + wall + 10_000
+        run['frames']['root']['steps'] = [{
+            'step': 'report-outcome',
+            'status': 'succeeded',
+            'skipped': None,
+            'intents': [{'id': C.digest('nightly recovery report'), 'phase': 'done'}],
+            'outputs': {'result': {'type': 'action', 'value': {
+                'evidence': 'recovered nightly report notification',
+                'operation': 'notify',
+                'destination': 'fixture:owner',
+                'intent_id': C.digest('nightly recovery report'),
+            }}},
+        }]
+        self.assertEqual(W.findings(cfg, value, DUE + wall + 60_000), [])
+
 
 if __name__ == '__main__':
     unittest.main()

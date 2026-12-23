@@ -2684,5 +2684,141 @@ class TaskGateConfig(unittest.TestCase):
             self.assertNotIn('test-adr.py', tc.RUST_BINARY_DEPENDENT_SCRIPTS)
 
 
+class JUnitIsolation(unittest.TestCase):
+    def _sample_inventory(self):
+        return [
+            {'binary': 'af::it', 'test': 'cli_surface::alpha', 'class': 'uix',
+             'ignored': False, 'ignored_policy': None},
+            {'binary': 'af::it', 'test': 'cli_surface::beta', 'class': 'uix',
+             'ignored': False, 'ignored_policy': None},
+            {'binary': 'af::it', 'test': 'cli_surface::ignored_one', 'class': 'uix',
+             'ignored': True, 'ignored_policy': 'manual-measurement'},
+            {'binary': 'af::it', 'test': 'project::other', 'class': 'e2e',
+             'ignored': False, 'ignored_policy': None},
+        ]
+
+    def _write_junit(self, path, cases, skipped=()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = []
+        for binary, name, failed in cases:
+            if failed:
+                body.append(f'<testcase classname="{binary}" name="{name}" time="0.1"><failure/></testcase>')
+            else:
+                body.append(f'<testcase classname="{binary}" name="{name}" time="0.1"/>')
+        for binary, name in skipped:
+            body.append(f'<testcase classname="{binary}" name="{name}" time="0.0"><skipped/></testcase>')
+        total = len(cases) + len(skipped)
+        failures = sum(1 for _, _, failed in cases if failed)
+        path.write_text(
+            f'<testsuites tests="{total}" failures="{failures}" skipped="{len(skipped)}" time="0.2">'
+            f'<testsuite name="af::it">{"".join(body)}</testsuite></testsuites>\n',
+            encoding='utf-8',
+        )
+
+    def test_authoritative_junit_excludes_nested_fixtures_and_first_failure_diagnostics(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='a' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'out'
+            rust_xml = out / 'rust.xml'
+            nested_xml = out / 'nested-fixtures' / 'run-1' / 'store' / 'ci' / 'junit.xml'
+            nested_top = out / 'nested-fixtures' / 'deliberate-failure.xml'
+            diag_xml = out / 'diagnostics' / 'first-failure' / 'junit.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ], skipped=[('af::it', 'cli_surface::ignored_one')])
+            self._write_junit(nested_xml, [('af::it', 'synthetic::nested_fail', True)])
+            self._write_junit(nested_top, [('af::it', 'synthetic::nested_top_fail', True)])
+            self._write_junit(diag_xml, [('af::it', 'cli_surface::alpha', True)])
+
+            authoritative = tc.authoritative_junit_paths(out)
+            self.assertEqual(authoritative, [rust_xml])
+            result = tc.report(plan, authoritative, inventory=inventory)
+            self.assertEqual(result['classes']['uix']['passed'], 2)
+            self.assertEqual(result['classes']['uix']['failed'], 0)
+            self.assertEqual(result['missing_data'], [])
+
+            for isolated in (nested_xml, nested_top, diag_xml):
+                with self.subTest(isolated=str(isolated)):
+                    self.assertTrue(tc.is_isolated_junit_path(isolated, out))
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, [rust_xml, isolated], inventory=inventory)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_inventory_parity([rust_xml, isolated], inventory, 'uix', out=out)
+
+    def test_junit_sidecar_manifest_and_exact_inventory_parity(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='b' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'out'
+            rust_xml = out / 'rust.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            sidecar = tc.write_junit_sidecar(
+                out, plan, 'uix', [rust_xml],
+                run_id='424242', run_attempt='2', shard_id='1',
+            )
+            self.assertEqual(sidecar['schema'], tc.JUNIT_SIDECAR_SCHEMA)
+            self.assertEqual(sidecar['run_id'], '424242')
+            self.assertEqual(sidecar['run_attempt'], '2')
+            self.assertEqual(sidecar['shard_id'], '1')
+            self.assertEqual(sidecar['plan_sha256'], tc.canonical_plan_sha256(plan))
+            self.assertEqual(sidecar['isolated_dirs'], ['nested-fixtures', 'diagnostics/first-failure'])
+            self.assertTrue((out / tc.JUNIT_SIDECAR_FILENAME).is_file())
+
+            observed = tc.verify_junit_inventory_parity(
+                [rust_xml], inventory, 'uix', out=out, sidecar=out / tc.JUNIT_SIDECAR_FILENAME,
+                expected_plan=plan, expected_run_id='424242', expected_run_attempt='2',
+                expected_shard_id='1',
+            )
+            self.assertEqual(observed, {('af::it', 'cli_surface::alpha'), ('af::it', 'cli_surface::beta')})
+
+            # Mismatched provenance fails closed.
+            other_plan = tc.resolve(['test:uix'], context='pr', sha='c' * 40)
+            with self.assertRaisesRegex(ValueError, 'plan_sha256'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_plan=other_plan)
+            with self.assertRaisesRegex(ValueError, 'run_id'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_run_id='999')
+            with self.assertRaisesRegex(ValueError, 'run_attempt'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_run_attempt='3')
+            with self.assertRaisesRegex(ValueError, 'shard_id'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_shard_id='2')
+
+            # Tampered JUnit bytes fail digest verification against the sidecar.
+            rust_xml.write_text(rust_xml.read_text(encoding='utf-8') + '<!-- tampered -->\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out, sidecar=sidecar)
+
+            # Missing testcase fails exact inventory parity.
+            self._write_junit(rust_xml, [('af::it', 'cli_surface::alpha', False)])
+            with self.assertRaisesRegex(ValueError, 'missing='):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out)
+
+            # Extra testcase fails exact inventory parity.
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+                ('af::it', 'cli_surface::unexpected', False),
+            ])
+            with self.assertRaisesRegex(ValueError, 'extra='):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out)
+
+            # Duplicate testcase in the same JUnit fails multiplicity check.
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            with self.assertRaisesRegex(ValueError, 'duplicates='):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1102,3 +1102,171 @@ fn start_attempt_waiting_past_host_deadline_for_write_lock_commits_nothing() {
         "expired start must not commit Started or consume an Attempt"
     );
 }
+
+#[test]
+fn shared_store_lock_contention_allows_dedicated_connection_lease_renewal() {
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, Instant};
+
+    let mut f = Fixture::new(false).with_execution_graph();
+    let lease = f.open();
+    f.propose(&lease);
+    f.store
+        .admit_task_plan(&f.cas, &lease, &f.authority)
+        .unwrap();
+    let original_until = f.store.task_lease_state(&lease).unwrap();
+    let mut dedicated = f.store.reopen(Duration::from_secs(5)).unwrap();
+    let path = f.path.clone();
+    let shared = crate::SharedEventStore::new(&mut f.store);
+    let both_locked = Arc::new(Barrier::new(2));
+
+    let renewed_until = std::thread::scope(|scope| {
+        let holder_barrier = Arc::clone(&both_locked);
+        let shared_holder = shared.clone();
+        let holder = scope.spawn(move || {
+            // Stall the shared Store handle AND hold a real SQLite write lock simultaneously.
+            let _guard = shared_holder.lock().unwrap();
+            let sqlite_lock = write_lock(&path);
+            holder_barrier.wait();
+            std::thread::sleep(Duration::from_millis(250));
+            sqlite_lock.execute_batch("ROLLBACK").unwrap();
+            // Keep the shared Rust mutex held while the dedicated connection commits renewal.
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        both_locked.wait();
+        // WAL observation on the dedicated connection succeeds immediately without blocking on
+        // either the shared mutex or the SQLite write lock.
+        let observed = dedicated.task_lease_state(&lease).unwrap();
+        assert_eq!(observed, original_until);
+        let started = Instant::now();
+        dedicated
+            .renew_task_lease(&f.cas, &lease, 2_000_000)
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "dedicated renewal waited out the SQLite write lock"
+        );
+        let renewed = dedicated.task_lease_state(&lease).unwrap();
+        holder.join().unwrap();
+        renewed
+    });
+
+    assert!(
+        renewed_until > original_until,
+        "dedicated connection renewed lease while shared connection stayed stalled"
+    );
+    // Once unblocked, the shared handle observes the dedicated renewal and continues mutating
+    // without false fencing.
+    let mut store = shared.lock().unwrap();
+    assert_eq!(store.task_lease_state(&lease).unwrap(), renewed_until);
+    store.renew_task_lease(&f.cas, &lease, 2_500_000).unwrap();
+    assert!(store.task_lease_state(&lease).unwrap() >= renewed_until);
+}
+
+#[test]
+fn forced_lease_expiry_mid_attempt_fences_shared_writer_and_recovers_on_successor() {
+    use crate::store::task::execution::TaskAbandonCause;
+    use af_contracts::task::execution::{TaskAttemptResultV1, TaskExecutionRecordV1};
+    use std::time::{Duration, Instant};
+
+    let mut f = Fixture::new(false).with_execution_graph();
+    let lease = f
+        .store
+        .open_task(&f.cas, &f.revision_id, "writer-1", 400)
+        .unwrap();
+    f.propose(&lease);
+    f.store
+        .admit_task_plan(&f.cas, &lease, &f.authority)
+        .unwrap();
+    f.record_execution_inputs(&lease);
+    let context_id = f
+        .cas
+        .put_json(&serde_json::json!({ "context": "mid-attempt-expiry" }))
+        .unwrap();
+    let prepared = f
+        .store
+        .reserve_and_bind_task_attempt(&f.cas, &lease, "root.nodes.write", &context_id, &f.authority)
+        .unwrap();
+    f.store
+        .start_task_attempt(&f.cas, &lease, &prepared, &f.authority)
+        .unwrap();
+    let expiry = f.store.task_lease_state(&lease).unwrap();
+    let run = task_run_id("task-1").unwrap();
+
+    // Force `lease_expired` mid-attempt by holding a SQLite write lock past expiry while the
+    // dedicated connection tries to renew.
+    let mut dedicated = f.store.reopen(Duration::from_secs(5)).unwrap();
+    let remaining = expiry.saturating_sub(now().unwrap());
+    let release = release_after(
+        write_lock(&f.path),
+        Instant::now() + Duration::from_millis(remaining + 200),
+    );
+    assert!(
+        dedicated.renew_task_lease(&f.cas, &lease, 30_000).is_err(),
+        "dedicated renewal after forced expiry must fail closed"
+    );
+    release.join().unwrap();
+
+    // The expired writer cannot renew or settle on the shared handle, and the pending attempt
+    // is never silently dropped.
+    let prefix = f.store.len(&run).unwrap();
+    let shared = crate::SharedEventStore::new(&mut f.store);
+    {
+        let mut store = shared.lock().unwrap();
+        assert!(store.task_lease_state(&lease).is_err());
+        assert!(store.renew_task_lease(&f.cas, &lease, 30_000).is_err());
+        let output_id = f
+            .cas
+            .put_json(&serde_json::json!({ "output": "late-untrusted" }))
+            .unwrap();
+        let late_settlement = TaskExecutionRecordV1::Settled {
+            attempt_id: prepared.id().to_string(),
+            charged_tokens: 0,
+            usage_id: None,
+            raw_artifact_ids: vec![],
+            unknown_usage: None,
+            result: TaskAttemptResultV1::Succeeded { output_id },
+        };
+        assert!(
+            store
+                .settle_task_attempt_with_feedback(
+                    &f.cas,
+                    &lease,
+                    late_settlement,
+                    &f.authority,
+                    || Ok(None),
+                )
+                .is_err(),
+            "expired writer must be fenced from settling its in-flight attempt"
+        );
+        assert_eq!(store.len(&run).unwrap(), prefix);
+        let state = store.task_projection(&f.cas, "task-1").unwrap().unwrap();
+        assert_eq!(
+            state.execution.unwrap().pending_attempts(),
+            vec![prepared.id().to_string()],
+            "interrupted attempt must remain pending for successor recovery"
+        );
+    }
+
+    // Successor acquires the expired lease and settles the interrupted attempt as WriterLost.
+    let successor = f
+        .store
+        .take_task_lease(&f.cas, "task-1", "writer-2", 60_000)
+        .unwrap();
+    f.store.recover_task_attempts(&f.cas, &successor).unwrap();
+    let execution = f.state().execution.unwrap();
+    assert!(execution.pending_attempts().is_empty());
+    let row = execution
+        .attempt_accounting()
+        .into_iter()
+        .find(|row| row.attempt_id == prepared.id())
+        .unwrap();
+    assert_eq!(row.abandoned, Some(TaskAbandonCause::WriterLost));
+    let Some(TaskAttemptResultV1::Abandoned { diagnostic_id }) = &row.result else {
+        panic!("expected abandoned diagnostic, got {row:#?}");
+    };
+    let diagnostic = f.cas.get_json(diagnostic_id).unwrap();
+    assert_eq!(diagnostic["cause"], "writer_lost");
+    assert_eq!(diagnostic["lease_expiry_unix_ms"].as_u64(), Some(expiry));
+}
