@@ -260,11 +260,12 @@ import "@std/notify@1" as notify
 workflow fold_replay {
   inputs {
     items: List<Text>
+    owner: Principal
   }
   limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
   step total = for item in in.items acc count: Int = 0 with (max_items: 4) {
     step ping = call notify.send@1(
-      recipient: ["principal:owner@example.com"]
+      recipient: in.owner
       message: item
     )
     emit count + 1
@@ -276,7 +277,7 @@ workflow fold_replay {
         let ir = compiled.ir;
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::create(dir.path().join("fold_replay.sqlite")).unwrap();
-        let inputs = json!({"items": ["a", "b"]});
+        let inputs = json!({"items": ["a", "b"], "owner": "principal:owner@example.com"});
         let empty = json!({});
         let operation = "@std/notify@1.send@1";
         let adapter_digest = hash(b"notify-adapter");
@@ -351,7 +352,7 @@ workflow fold_replay {
             "adapter_digest": adapter_digest,
             "business_args": {
                 "message": "b",
-                "recipient": [{"$principal": "principal:owner@example.com"}],
+                "recipient": {"$principal": "principal:owner@example.com"},
             },
             "consumer_frame": target_frame.as_str(),
             "decision_frame": null,
