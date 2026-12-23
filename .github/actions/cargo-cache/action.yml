@@ -1,9 +1,25 @@
 name: Cargo registry cache
-description: The crate registry index and downloaded archives, keyed by Cargo.lock; compiled output is cached per rustc invocation by sccache, never here.
+description: >-
+  Restore a minisign-verified offline Cargo mirror covering both root Cargo.lock
+  and scripts/vendor/devrec/Cargo.lock (setting CARGO_NET_OFFLINE=true on exact
+  verified hit), with classified online fallback on verified miss and kind-scoped
+  registry caching.
 inputs:
   mode:
     description: Restore before compilation or save even after a failed test
     default: restore
+  kind:
+    description: Cache partition kind (for example default or release-target-toolchain)
+    default: default
+  mirror-public-key:
+    description: Path to checked-in minisign public key for offline mirror verification
+    default: crates/af/keys/ci-mirror.pub
+  require-offline-mirror:
+    description: Fail closed if an exact signed offline mirror bundle is not found
+    default: 'false'
+  allow-save:
+    description: Explicitly permit or suppress saving the fallback registry cache ('true' or 'false')
+    default: ''
   primary-key:
     description: Exact key returned by restore
     default: ''
@@ -13,41 +29,191 @@ inputs:
 outputs:
   primary-key:
     value: ${{ steps.restore.outputs.cache-primary-key }}
-    description: Exact key for this Cargo.lock
+    description: Exact registry cache key for this kind and lockfile pair
   matched-key:
     value: ${{ steps.restore.outputs.cache-matched-key }}
-    description: Restored key
+    description: Restored registry cache key
+  mirror-mode:
+    value: ${{ steps.mirror-verify.outputs.mirror_mode }}
+    description: Effective mirror mode (offline-verified, verified-cache-miss-online-fallback, unprovisioned-online-fallback, or disabled)
 runs:
   using: composite
   steps:
-    - name: Restore the crate registry
-      id: restore
+    - name: Resolve offline mirror configuration
+      id: config
       if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        AF_ENABLE_OFFLINE_MIRROR_VAL: ${{ env.AF_ENABLE_OFFLINE_MIRROR }}
+        AF_REQUIRE_OFFLINE_MIRROR_VAL: ${{ env.AF_REQUIRE_OFFLINE_MIRROR }}
+        INPUT_REQUIRE_MIRROR: ${{ inputs.require-offline-mirror }}
+        MIRROR_PUBKEY: ${{ inputs.mirror-public-key }}
+      run: |
+        set -euo pipefail
+        enabled="true"
+        case "$(printf '%s' "${AF_ENABLE_OFFLINE_MIRROR_VAL:-true}" | tr '[:upper:]' '[:lower:]')" in
+          false|0|no|off) enabled="false" ;;
+        esac
+        require="false"
+        if [ "$INPUT_REQUIRE_MIRROR" = "true" ] || [ "${AF_REQUIRE_OFFLINE_MIRROR_VAL:-false}" = "true" ]; then
+          require="true"
+        fi
+        pubkey_present="false"
+        if [ -f "$MIRROR_PUBKEY" ]; then
+          pubkey_present="true"
+        fi
+        {
+          echo "mirror_enabled=$enabled"
+          echo "require_mirror=$require"
+          echo "pubkey_present=$pubkey_present"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore exact signed offline Cargo mirror
+      id: mirror-restore
+      if: inputs.mode == 'restore' && steps.config.outputs.mirror_enabled == 'true' && steps.config.outputs.pubkey_present == 'true'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: ${{ runner.temp }}/af-cargo-mirror
+        key: cargo-mirror-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('scripts/vendor/devrec/Cargo.lock') }}
+
+    - name: Verify signed offline Cargo mirror (fail-closed on tamper)
+      id: mirror-verify
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        MIRROR_ENABLED: ${{ steps.config.outputs.mirror_enabled }}
+        REQUIRE_MIRROR: ${{ steps.config.outputs.require_mirror }}
+        PUBKEY_PRESENT: ${{ steps.config.outputs.pubkey_present }}
+        MIRROR_HIT: ${{ steps.mirror-restore.outputs.cache-hit }}
+        MIRROR_PUBKEY: ${{ inputs.mirror-public-key }}
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        if [ "$MIRROR_ENABLED" != "true" ]; then
+          echo "mirror_mode=disabled" >> "$GITHUB_OUTPUT"
+          echo "AF_CARGO_MIRROR_MODE=disabled" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        if [ "$PUBKEY_PRESENT" != "true" ]; then
+          if [ "$REQUIRE_MIRROR" = "true" ]; then
+            echo "::error::Offline mirror required but public key '$MIRROR_PUBKEY' is missing." >&2
+            exit 1
+          fi
+          echo "mirror_mode=unprovisioned-online-fallback" >> "$GITHUB_OUTPUT"
+          echo "AF_CARGO_MIRROR_MODE=unprovisioned-online-fallback" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        if [ "$MIRROR_HIT" = "true" ]; then
+          # Signature or checksum failure is fatal (fail-closed).
+          python3 -I scripts/cargo-mirror.py verify \
+            --bundle-dir "$RUNNER_TEMP/af-cargo-mirror" \
+            --pubkey "$MIRROR_PUBKEY" \
+            --root "$PWD" \
+            --os "$RUNNER_OS_VAL" \
+            --arch "$RUNNER_ARCH_VAL" \
+            --install-into "${CARGO_HOME:-$HOME/.cargo}"
+          echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+          echo "AF_CARGO_MIRROR_MODE=offline-verified" >> "$GITHUB_ENV"
+          echo "mirror_mode=offline-verified" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$REQUIRE_MIRROR" = "true" ]; then
+          echo "::error::Offline mirror required but no exact signed bundle exists for current Cargo.lock + devrec/Cargo.lock." >&2
+          exit 1
+        fi
+        echo "mirror_mode=verified-cache-miss-online-fallback" >> "$GITHUB_OUTPUT"
+        echo "AF_CARGO_MIRROR_MODE=verified-cache-miss-online-fallback" >> "$GITHUB_ENV"
+
+    - name: Restore kind-scoped crate registry cache (online fallback)
+      id: restore
+      if: inputs.mode == 'restore' && steps.mirror-verify.outputs.mirror_mode != 'offline-verified'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
-        key: cargo-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        key: cargo-registry-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.kind }}-${{ hashFiles('Cargo.lock', 'scripts/vendor/devrec/Cargo.lock') }}
         restore-keys: |
-          cargo-registry-v2-${{ runner.os }}-${{ runner.arch }}-
+          cargo-registry-v3-${{ runner.os }}-${{ runner.arch }}-${{ inputs.kind }}-
+
     - name: Record cache outcome
       if: inputs.mode == 'restore'
       shell: bash
       env:
+        KIND: ${{ inputs.kind }}
+        MIRROR_MODE: ${{ steps.mirror-verify.outputs.mirror_mode }}
         PRIMARY_KEY: ${{ steps.restore.outputs.cache-primary-key }}
         MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        METRICS_PATH: ${{ runner.temp }}/cache-metrics.json
       run: |
-        if [[ -z "$MATCHED_KEY" ]]; then outcome=miss
-        elif [[ "$PRIMARY_KEY" == "$MATCHED_KEY" ]]; then outcome=exact
-        else outcome=compatible
+        set -euo pipefail
+        if [[ "$MIRROR_MODE" == "offline-verified" ]]; then
+          outcome=mirror-offline-verified
+        elif [[ -z "$MATCHED_KEY" ]]; then
+          outcome=miss
+        elif [[ "$PRIMARY_KEY" == "$MATCHED_KEY" ]]; then
+          outcome=exact
+        else
+          outcome=compatible
         fi
-        echo "Cargo registry cache: $outcome" >> "$GITHUB_STEP_SUMMARY"
-        printf '{"schema":"af.ci-cache/1","outcome":"%s","primary_key":"%s","matched_key":"%s"}\n' \
-          "$outcome" "$PRIMARY_KEY" "$MATCHED_KEY" > "$RUNNER_TEMP/cache-metrics.json"
-    - name: Save the crate registry
-      if: always() && !cancelled() && inputs.mode == 'save' && inputs.primary-key != '' && inputs.primary-key != inputs.matched-key
+        echo "Cargo registry cache ($KIND): $outcome (mirror_mode=$MIRROR_MODE)" >> "$GITHUB_STEP_SUMMARY"
+        python3 -I - "$METRICS_PATH" "$outcome" "$KIND" "$MIRROR_MODE" "$PRIMARY_KEY" "$MATCHED_KEY" <<'PY'
+        import json, pathlib, sys
+        path, outcome, kind, mirror_mode, primary, matched = sys.argv[1:7]
+        p = pathlib.Path(path)
+        data = {}
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data.setdefault("schema", "af.ci-cache/1")
+        data.update({
+            "outcome": outcome,
+            "kind": kind,
+            "mirror_mode": mirror_mode,
+            "primary_key": primary,
+            "matched_key": matched,
+        })
+        p.write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+        PY
+
+    - name: Decide whether to save kind-scoped crate registry
+      id: save-guard
+      if: always() && !cancelled() && inputs.mode == 'save'
+      shell: bash
+      env:
+        PRIMARY_KEY: ${{ inputs.primary-key }}
+        MATCHED_KEY: ${{ inputs.matched-key }}
+        ALLOW_SAVE: ${{ inputs.allow-save }}
+        MIRROR_MODE: ${{ env.AF_CARGO_MIRROR_MODE }}
+      run: |
+        set -euo pipefail
+        if [ "$MIRROR_MODE" = "offline-verified" ]; then
+          echo "should_save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$ALLOW_SAVE" = "false" ] || [ -z "$PRIMARY_KEY" ] || [ "$PRIMARY_KEY" = "$MATCHED_KEY" ]; then
+          echo "should_save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        case "$PRIMARY_KEY" in
+          cargo-registry-v3-*)
+            echo "should_save=true" >> "$GITHUB_OUTPUT"
+            ;;
+          *)
+            echo "::error::Refusing to save non-registry key '$PRIMARY_KEY' from cargo-cache action." >&2
+            echo "should_save=false" >> "$GITHUB_OUTPUT"
+            exit 1
+            ;;
+        esac
+
+    - name: Save kind-scoped crate registry cache
+      if: always() && !cancelled() && inputs.mode == 'save' && steps.save-guard.outputs.should_save == 'true'
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |

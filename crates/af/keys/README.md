@@ -35,3 +35,21 @@ file refuses `af self channel nightly` and every nightly install with one senten
 carries no nightly key`); `AF_NIGHTLY_KEY=<file>` points a build at a key instead. `install.sh`
 embeds the same key as `NIGHTLY_PUB`, empty until the file exists, and refuses `--nightly` while
 it is (`AF_INSTALL_NIGHTLY_KEY=<file>` overrides it).
+
+## The CI offline Cargo mirror key
+
+`ci-mirror.pub` is the public half of a dedicated minisign key used by
+`.github/workflows/cargo-mirror-warm.yml` to sign `cargo-bundle.sha256` for the offline Cargo
+dependency mirror (covering both root `Cargo.lock` and `scripts/vendor/devrec/Cargo.lock`).
+`.github/actions/cargo-cache/action.yml` verifies `cargo-bundle.sha256.minisig` against
+`ci-mirror.pub` (via `scripts/cargo-mirror.py verify`) before enabling `CARGO_NET_OFFLINE=true`,
+and fails closed on any signature or checksum mismatch.
+
+Provision the pair once on a maintainer machine (never commit the secret key):
+
+```sh
+minisign -G -W -p crates/af/keys/ci-mirror.pub -s ci-mirror.key
+gh secret set CI_MIRROR_MINISIGN_SECRET_KEY --repo PakhomovAlexander/afactory < ci-mirror.key
+git add crates/af/keys/ci-mirror.pub
+shred -u ci-mirror.key 2>/dev/null || rm -P ci-mirror.key
+```
