@@ -233,17 +233,21 @@ fn has_token_param(raw: &str) -> bool {
             .iter()
             .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
             .map_or(0, |pos| pos + 1);
+        let prefix_compact = &compact[..compact_ident_start];
+        let has_url_context =
+            prefix_compact.contains(&b'?') || prefix_compact.windows(3).any(|w| w == b"://");
         let is_url_query_param = compact_ident_start > 0
             && (matches!(compact[compact_ident_start - 1], b'?' | b'#')
                 || (compact[compact_ident_start - 1] == b'&'
-                    && !(ident_start > 0
-                        && raw_bytes[ident_start - 1] == b'&'
-                        && (ident_start < 2
-                            || raw_bytes[ident_start - 2].is_ascii_whitespace()
-                            || matches!(
-                                raw_bytes[ident_start - 2],
-                                b'(' | b'[' | b'{' | b',' | b'!'
-                            )))));
+                    && (has_url_context
+                        || !(ident_start > 0
+                            && raw_bytes[ident_start - 1] == b'&'
+                            && (ident_start < 2
+                                || raw_bytes[ident_start - 2].is_ascii_whitespace()
+                                || matches!(
+                                    raw_bytes[ident_start - 2],
+                                    b'(' | b'[' | b'{' | b',' | b'!'
+                                ))))));
         let is_adjacent_eq = raw_bytes.get(eq_raw + 1) == Some(&b'=');
         let has_both_eq_spaces = eq_raw > 0
             && raw_bytes[eq_raw - 1].is_ascii_whitespace()
@@ -907,6 +911,9 @@ mod embedded_credential_tests {
         ));
         assert!(carries_auth_material(
             b"https://example.com/?\ntoken == secret123"
+        ));
+        assert!(carries_auth_material(
+            b"https://example.com/cb?a=1 &token == secret"
         ));
         assert!(carries_auth_material(b"access_token=FIXTURE_SECRET\n"));
         assert!(carries_auth_material(b"refresh_token=FIXTURE_SECRET\n"));

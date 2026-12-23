@@ -363,6 +363,7 @@ impl Reducer<'_> {
                 deferred_writes: None,
                 obligations: Vec::new(),
                 drain_hooks: Vec::new(),
+                exit_bench_roots: BTreeMap::new(),
             };
             store.issue_grant(
                 &record,

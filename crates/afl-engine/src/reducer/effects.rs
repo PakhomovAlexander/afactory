@@ -485,6 +485,7 @@ fn effect_checkpoint(step: Step<'_>, value: Value) -> Result<Vec<u8>> {
         deferred_writes: None,
         drain_hooks: Vec::new(),
         obligations: Vec::new(),
+        exit_bench_roots: std::collections::BTreeMap::new(),
     })?)
 }
 

@@ -49,6 +49,15 @@
           "blocker_count": 0
         },
         "synthesis": {
+          "expect_input": {
+            "blocker_count": 0,
+            "optional_io_concurrency": {
+              "some": {
+                "blockers": 0,
+                "summary": "storage/wal.rs: batch checkpoint writes to reduce fsync frequency under parallel fan-out."
+              }
+            }
+          },
           "accepted": true,
           "reason": "1. Batch WAL checkpoints (storage/wal.rs). 2. Avoid payload clones in replay_events (storage/journal.rs). 3. Reuse JCS buffers (storage/memory.rs)."
         },
@@ -61,6 +70,12 @@
         "outputs": {
           "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
           "blocker_count": 0,
+          "io_concurrency_report": {
+            "some": {
+              "blockers": 0,
+              "summary": "storage/wal.rs: batch checkpoint writes to reduce fsync frequency under parallel fan-out."
+            }
+          },
           "research_grounded": true
         }
       }

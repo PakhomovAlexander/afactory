@@ -60,7 +60,7 @@ fn parallel_arms_keep_success_and_apply_optional_connector_rules() {
         ));
         assert_eq!(
             results.finish().ok(),
-            Some(json!({"ready": 7, "expired": null}))
+            Some(json!({"ready": {"some": 7}, "expired": null}))
         );
 
         for optional in [false, true] {

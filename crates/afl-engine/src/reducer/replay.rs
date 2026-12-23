@@ -325,6 +325,7 @@ workflow fold_replay {
             deferred_writes: None,
             obligations: Vec::new(),
             drain_hooks: Vec::new(),
+            exit_bench_roots: std::collections::BTreeMap::new(),
         })
         .unwrap();
         store
@@ -336,6 +337,7 @@ workflow fold_replay {
             deferred_writes: None,
             obligations: Vec::new(),
             drain_hooks: Vec::new(),
+            exit_bench_roots: std::collections::BTreeMap::new(),
         })
         .unwrap();
         store

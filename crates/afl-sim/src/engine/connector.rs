@@ -609,7 +609,13 @@ impl ParallelResults {
         fail_fast: bool,
     ) -> bool {
         let value = match outcome {
-            Ok(value) => value,
+            Ok(value) => {
+                if optional {
+                    json!({ "some": value })
+                } else {
+                    value
+                }
+            }
             Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => Value::Null,
             Err(Stop::Terminal {
                 code: Some(FailureCode::Connector(_)),

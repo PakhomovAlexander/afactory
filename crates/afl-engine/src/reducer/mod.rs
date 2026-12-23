@@ -739,6 +739,8 @@ struct Checkpoint {
     obligations: Vec<Obligation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     drain_hooks: Vec<DrainHook>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exit_bench_roots: BTreeMap<String, String>,
 }
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@5";
@@ -761,6 +763,9 @@ impl Checkpoint {
             || !wire["control"].is_object()
             || wire
                 .get("deferred_writes")
+                .is_some_and(|value| !value.is_object())
+            || wire
+                .get("exit_bench_roots")
                 .is_some_and(|value| !value.is_object())
             || writes
                 .into_iter()
@@ -1074,9 +1079,14 @@ impl Reducer<'_> {
                                     &mut state.bench_roots,
                                 );
                             } else {
+                                let initial_expr = if step.opcode == "for" {
+                                    &step.operands["accumulator"][2]["expression"]
+                                } else {
+                                    &step.operands["initial"]["expression"]
+                                };
                                 record_expr_bench_roots(
                                     step.path,
-                                    &step.operands["initial"]["expression"],
+                                    initial_expr,
                                     &parent_roots,
                                     &mut state.bench_roots,
                                 );
@@ -1140,6 +1150,7 @@ impl Reducer<'_> {
             }
             journal.obligations.extend(checkpoint.obligations);
             journal.drain_hooks.extend(checkpoint.drain_hooks);
+            state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);
         }
         if let Some(entry) = journal.as_mut()
@@ -1182,6 +1193,7 @@ impl Reducer<'_> {
                 deferred_writes,
                 obligations: journal.obligations[obligation_start..].to_vec(),
                 drain_hooks: journal.drain_hooks[drain_hook_start..].to_vec(),
+                exit_bench_roots: state.exit_bench_roots.clone(),
             };
             let bytes = serde_json::to_vec(&checkpoint)?;
             if let Some(outbox) = journal.pending_barrier_commit.take() {
