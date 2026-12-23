@@ -796,9 +796,7 @@ fn output(
                     .and_then(Value::as_i64)
                     .is_some_and(|v| v >= 0);
                 let found_ok = match fields.get("found") {
-                    Some(Value::Bool(true)) => {
-                        fields.get("value").is_some_and(|v| !v.is_null())
-                    }
+                    Some(Value::Bool(true)) => fields.get("value").is_some_and(|v| !v.is_null()),
                     Some(Value::Bool(false)) => {
                         if mode == Mode::Strict {
                             fields.get("value").is_some_and(Value::is_null)
