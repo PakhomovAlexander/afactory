@@ -140,7 +140,7 @@ impl Execution<'_> {
             None
         };
         let mock = self.mock(frame)?;
-        validate_call(mock, frame, &args, grace.is_some())?;
+        validate_call(mock, frame, &args, grace.is_some(), operation)?;
         let agent = operands["harness"] == "afl-harness@1";
         let mutable = afl_ir::is_remote_mutation(operation);
         let timing = &operands["timing"];
@@ -162,7 +162,19 @@ impl Execution<'_> {
         let retries = timing["retries"].as_u64().unwrap_or(0);
 
         // Keep the raw fixture response until the caller actually observes it.
-        let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
+        let response = (!missing).then(|| {
+            if operation == "@std/memory@1.kv.get@1" && grace.is_none() {
+                let mut fields = mock.fields.clone();
+                if let Some(value) = &mock.value {
+                    fields.insert("value".into(), value.clone());
+                } else if !fields.contains_key("value") {
+                    fields.insert("value".into(), Value::Null);
+                }
+                json!(fields)
+            } else {
+                mock.value.clone().unwrap_or_else(|| json!(mock.fields))
+            }
+        });
         self.check_call_start(agent, latency.min(capped))?;
         let endorsed = &operands["endorse_with"];
         let verified_paths = if let Some(trust) = self.trust
@@ -629,20 +641,29 @@ fn is_diagnostic_code(code: &str) -> bool {
         .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {
+fn validate_call(
+    mock: &Mock,
+    frame: &str,
+    args: &Object,
+    optional: bool,
+    operation: &str,
+) -> Result<()> {
     let allowed_error_fields = mock.error.as_deref() == Some("IncomparableWorkerFingerprint")
         && mock.fields.len() == 1
         && mock
             .fields
             .get("worker_fingerprint")
             .is_some_and(Value::is_string);
+    // `@std/memory@1.kv.get@1` returns a record with a field literally named `value`,
+    // which serde captures into `Mock.value` (normally reserved for optional-call wrappers).
+    let kv_get_value = !optional && operation == "@std/memory@1.kv.get@1" && mock.present.is_none();
     if mock.decision.is_some()
         || mock.signers.is_some()
         || mock.bound_payload_digest.is_some()
         || mock.decision_proof.is_some()
-        || !optional && (mock.present.is_some() || mock.value.is_some())
+        || !optional && (mock.present.is_some() || (!kv_get_value && mock.value.is_some()))
         || mock.present == Some(false) && (mock.value.is_some() || !mock.fields.is_empty())
-        || mock.value.is_some() && !mock.fields.is_empty()
+        || !kv_get_value && mock.value.is_some() && !mock.fields.is_empty()
         || mock.error.is_some()
             && (mock.value.is_some() || (!mock.fields.is_empty() && !allowed_error_fields))
     {

@@ -1305,19 +1305,53 @@ pub(super) fn scaffold(ir: &Ir) -> Object {
                 json!({"decision": null, "signers": []})
             } else {
                 let ty = &op.operands["result_type"];
-                let record = if ty["kind"] == "schema" {
-                    &ty["value"][1]
+                let operation = op.operands["operation"].as_str().unwrap_or("");
+                if ty.is_null() && operation.starts_with("@std/memory@1.") {
+                    let deferred = op.operands["deferred"].as_bool().unwrap_or(false);
+                    match operation {
+                        "@std/memory@1.event_log.recent@1" => {
+                            json!({"entries": [], "summary": null})
+                        }
+                        "@std/memory@1.event_log.append_entry@1" => {
+                            if deferred {
+                                json!({"deferred": null})
+                            } else {
+                                json!({"seq": null})
+                            }
+                        }
+                        "@std/memory@1.kv.get@1" => json!({"value": null, "version": null}),
+                        "@std/memory@1.kv.put@1" => {
+                            if deferred {
+                                json!({"deferred": null})
+                            } else {
+                                json!({"version": null})
+                            }
+                        }
+                        "@std/memory@1.kv.cas_put@1" => json!({"committed": null, "version": null}),
+                        "@std/memory@1.kv.delete@1" => {
+                            if deferred {
+                                json!({"deferred": null})
+                            } else {
+                                json!({"deleted": null})
+                            }
+                        }
+                        _ => json!({}),
+                    }
                 } else {
-                    &ty["value"]
-                };
-                json!(
-                    record
-                        .as_object()
-                        .expect("compiled result record")
-                        .keys()
-                        .map(|key| (key, Value::Null))
-                        .collect::<BTreeMap<_, _>>()
-                )
+                    let record = if ty["kind"] == "schema" {
+                        &ty["value"][1]
+                    } else {
+                        &ty["value"]
+                    };
+                    json!(
+                        record
+                            .as_object()
+                            .expect("compiled result record")
+                            .keys()
+                            .map(|key| (key, Value::Null))
+                            .collect::<BTreeMap<_, _>>()
+                    )
+                }
             };
             (selectors::template(&plan, op).replace("#*", ""), fields)
         })
@@ -1406,5 +1440,68 @@ mod tests {
             ),
             Err(Stop::AmbiguousEffect(frame)) if frame == "primary frame"
         ));
+    }
+
+    #[test]
+    fn scaffold_and_kv_get_non_null_value_mocks_succeed() {
+        let source = r#"afl 1
+workflow kv_mem_check {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory state_kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step read = call state_kv.get(key: "phase", timeout: 1m)
+  step write = call state_kv.cas_put(
+    idempotency_key: frame_key()
+    key: "phase"
+    expected_version: read.version
+    value: "next"
+    timeout: 1m
+  )
+  outputs {
+    prior_value: read.value
+    prior_version: read.version
+    committed: write.committed
+    new_version: write.version
+  }
+}
+"#;
+        let compiled = afl_ir::compile("kv_mem_check.afl", source).expect("workflow compiles");
+        let mocks = super::scaffold(&compiled.ir);
+        assert_eq!(mocks["read"], json!({"value": null, "version": null}));
+        assert_eq!(mocks["write"], json!({"committed": null, "version": null}));
+
+        let suite: crate::Suite = serde_json::from_value(json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "kv_mem_check.afl",
+            "mocks_mode": "strict",
+            "policy": {},
+            "trust": { "owners": {} },
+            "cases": [{
+                "name": "kv_get_with_non_null_value",
+                "run_meta": {
+                    "started_by": "principal:tester@afactory.example",
+                    "start_time": "2026-12-22T18:00:00Z"
+                },
+                "inputs": {},
+                "mocks": {
+                    "read": { "value": "Round 0 runtime", "version": 1 },
+                    "write": { "committed": true, "version": 2 }
+                },
+                "expect": {
+                    "status": "succeeded",
+                    "outputs": {
+                        "prior_value": "Round 0 runtime",
+                        "prior_version": 1,
+                        "committed": true,
+                        "new_version": 2
+                    }
+                }
+            }]
+        }))
+        .expect("suite parses");
+        let reports = suite.run(&compiled.ir, 1, false);
+        assert!(reports[0].passed, "{:?}", reports[0].failures);
     }
 }
