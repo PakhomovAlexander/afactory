@@ -355,13 +355,11 @@ workflow fold_replay {
         )
         .unwrap();
         let binding = json!({
-            "adapter_digest": adapter_digest,
             "business_args": {
                 "message": "b",
                 "recipient": {"$principal": "principal:owner@example.com"},
             },
             "consumer_frame": target_frame.as_str(),
-            "decision_frame": null,
             "git": null,
             "repository": "local/example",
             "workflow": "fold_replay",
