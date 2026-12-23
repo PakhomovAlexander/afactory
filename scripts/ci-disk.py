@@ -143,13 +143,19 @@ def reclaim_unlocked_worker_slots(slots_root=None, *, uninitialized_grace_second
         if not stat.S_ISDIR(info.st_mode):
             continue
         if name.startswith('.reclaim-'):
+            if now - info.st_mtime < uninitialized_grace_seconds:
+                continue
             try:
                 shutil.rmtree(entry)
                 report['reclaimed'].append(str(entry))
+            except FileNotFoundError:
+                continue
             except OSError as error:
                 report['errors'].append(f'{entry}: {error}')
             continue
         if not name.startswith('slot-'):
+            continue
+        if os.geteuid() != 0 and info.st_uid != os.geteuid():
             continue
 
         lock_path = entry / SLOT_LOCK_NAME

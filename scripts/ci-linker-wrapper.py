@@ -78,18 +78,40 @@ def detect_host_ram_bytes() -> int:
     raise LinkerAdmissionError('ram_detection_failed', 'unable to determine host physical memory')
 
 
+def _cgroup_v2_dirs() -> list[Path]:
+    root = Path('/sys/fs/cgroup')
+    dirs: list[Path] = []
+    proc_cg = _read_text_if_exists(Path('/proc/self/cgroup'))
+    if proc_cg:
+        for line in proc_cg.splitlines():
+            parts = line.split(':', 2)
+            if len(parts) == 3 and parts[0] == '0' and parts[1] == '':
+                rel = parts[2].lstrip('/')
+                cur = root / rel if rel else root
+                while True:
+                    if cur not in dirs:
+                        dirs.append(cur)
+                    if cur == root or cur.parent == cur:
+                        break
+                    cur = cur.parent
+    if root not in dirs:
+        dirs.append(root)
+    return dirs
+
+
 def detect_cgroup_ram_bytes(host_ram_bytes: int | None = None) -> int | None:
     if sys.platform != 'linux':
         return None
     candidates = []
-    raw_v2 = _read_text_if_exists(Path('/sys/fs/cgroup/memory.max'))
-    if raw_v2 and raw_v2 != 'max':
-        try:
-            val = int(raw_v2)
-            if 0 < val < (1 << 60):
-                candidates.append(val)
-        except ValueError:
-            pass
+    for cg_dir in _cgroup_v2_dirs():
+        raw_v2 = _read_text_if_exists(cg_dir / 'memory.max')
+        if raw_v2 and raw_v2 != 'max':
+            try:
+                val = int(raw_v2)
+                if 0 < val < (1 << 60):
+                    candidates.append(val)
+            except ValueError:
+                pass
     raw_v1 = _read_text_if_exists(Path('/sys/fs/cgroup/memory/memory.limit_in_bytes'))
     if raw_v1:
         try:
@@ -106,21 +128,27 @@ def detect_cgroup_ram_bytes(host_ram_bytes: int | None = None) -> int | None:
     return limit
 
 
+def detect_host_usable_ram_gib() -> float:
+    host = detect_host_ram_bytes()
+    cgroup = detect_cgroup_ram_bytes(host)
+    usable = min(host, cgroup) if cgroup is not None else host
+    return usable / GIB
+
+
 def detect_usable_ram_gib(env: dict | None = None) -> float:
+    """Return usable RAM in GiB; env hint may tighten but never raise above real host/cgroup RAM."""
+    real_ram = detect_host_usable_ram_gib()
     mapping = env if env is not None else os.environ
     override = mapping.get('AF_WORKER_USABLE_RAM_GIB', '').strip()
     if override:
         try:
             val = float(override)
             if math.isfinite(val) and val > 0:
-                return val
+                return min(real_ram, val)
         except ValueError:
             pass
         raise LinkerAdmissionError('invalid_ram_value', f'invalid AF_WORKER_USABLE_RAM_GIB={override!r}')
-    host = detect_host_ram_bytes()
-    cgroup = detect_cgroup_ram_bytes(host)
-    usable = min(host, cgroup) if cgroup is not None else host
-    return usable / GIB
+    return real_ram
 
 
 def compute_max_link_slots(usable_ram_gib: float, requested_max: int | None = None) -> int:
@@ -167,9 +195,6 @@ def _verify_dir_safety(directory: Path, *, require_root: bool) -> None:
 
 
 def _ensure_safe_dir_chain(target: Path, *, require_root_base: bool = False) -> Path:
-    if any(p.is_symlink() for p in (target, *target.parents) if p != Path('/tmp') and str(p) != '/var'):
-        # Allow standard OS symlinks like /tmp -> /private/tmp, refuse user symlinks on target itself.
-        pass
     if target.is_symlink():
         raise LinkerAdmissionError('coordination_unavailable', f'linker slot dir cannot be a symlink: {target}')
     # Walk up to deepest existing ancestor, verify it, then create children with mode 0o700.
@@ -212,6 +237,12 @@ def resolve_linker_slot_dir(env: dict | None = None) -> Path:
         except FileExistsError:
             pass
         _verify_dir_safety(slots_root, require_root=False)
+        root_info = os.lstat(slots_root)
+        if root_info.st_uid not in (0, os.geteuid()):
+            raise LinkerAdmissionError(
+                'coordination_unavailable',
+                f'slots root {slots_root} owned by unexpected uid {root_info.st_uid}',
+            )
         slot_dir = slots_root / 'linker-slots'
         try:
             os.mkdir(slot_dir, 0o700)
@@ -252,6 +283,11 @@ def acquire_linker_slot(
                 held = os.fstat(fd)
                 if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
                     raise LinkerAdmissionError('coordination_unavailable', f'unsafe linker lock {lock_path}')
+                if held.st_uid != os.geteuid():
+                    raise LinkerAdmissionError(
+                        'coordination_unavailable',
+                        f'linker lock {lock_path} owned by unexpected uid {held.st_uid}',
+                    )
                 if stat.S_IMODE(held.st_mode) & 0o022:
                     os.fchmod(fd, 0o600)
                 try:
@@ -262,16 +298,27 @@ def acquire_linker_slot(
                         fd = None
                         continue
                     raise LinkerAdmissionError('coordination_unavailable', f'cannot flock {lock_path}: {error}') from error
-                named = os.lstat(lock_path)
+                try:
+                    named = os.lstat(lock_path)
+                except FileNotFoundError:
+                    os.close(fd)
+                    fd = None
+                    continue
                 if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
                     os.close(fd)
                     fd = None
                     continue
                 waited = time.monotonic() - start
-                payload = json.dumps({'pid': os.getpid(), 'slot_id': slot_id, 'max_slots': max_slots}) + '\n'
+                payload = (json.dumps({'pid': os.getpid(), 'slot_id': slot_id, 'max_slots': max_slots}) + '\n').encode('utf-8')
                 os.lseek(fd, 0, os.SEEK_SET)
                 os.ftruncate(fd, 0)
-                os.write(fd, payload.encode('utf-8'))
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError('short write while updating linker slot metadata')
+                    written += n
                 return slot_id, fd, lock_path, waited
             except Exception:
                 if fd is not None:

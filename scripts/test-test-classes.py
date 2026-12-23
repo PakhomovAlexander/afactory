@@ -74,6 +74,80 @@ def copy_aflip_sources(root):
     shutil.copytree(ROOT / 'docs/aflip', root / 'docs/aflip')
 
 
+FIXTURE_WORKER_ADMISSION = """#!/usr/bin/env python3
+\"\"\"Lightweight fixture stand-in for worker-admission.py in disposable unit-test trees.\"\"\"
+import os
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+
+
+def detect_vcpus():
+    return max(1, os.cpu_count() or 1)
+
+
+def detect_usable_ram_gib():
+    return 16.0
+
+
+def compute_cargo_build_jobs(vcpus, usable_ram_gib):
+    return min(max(1, int(vcpus)), max(1, int(usable_ram_gib // 2)))
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args or args[0] != 'supervise' or '--' not in args:
+        print('usage: worker-admission.py supervise [options] -- COMMAND [ARGS...]', file=sys.stderr)
+        return 2
+    sep = args.index('--')
+    opts = args[1:sep]
+    cmd = args[sep + 1:]
+    if not cmd:
+        print('usage: worker-admission.py supervise [options] -- COMMAND [ARGS...]', file=sys.stderr)
+        return 2
+    gate_owner = None
+    use_gate_owner = True
+    i = 0
+    while i < len(opts):
+        opt = opts[i]
+        if opt == '--gate-owner' and i + 1 < len(opts):
+            gate_owner = Path(opts[i + 1])
+            i += 2
+        elif opt == '--no-gate-owner':
+            use_gate_owner = False
+            i += 1
+        elif opt in ('--no-configure-linker', '--archive-mode'):
+            i += 1
+        elif opt.startswith('--') and i + 1 < len(opts):
+            i += 2
+        else:
+            i += 1
+    cur = os.umask(0o022)
+    os.umask(cur | 0o022)
+    os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+    os.environ.setdefault('CARGO_BUILD_JOBS', str(compute_cargo_build_jobs(detect_vcpus(), detect_usable_ram_gib())))
+    if use_gate_owner and sys.platform == 'linux':
+        if gate_owner is None:
+            candidate = Path(__file__).resolve().with_name('gate-owner.py')
+            if candidate.is_file():
+                gate_owner = candidate
+        if gate_owner is not None and gate_owner.is_file() and not any(Path(a).name == 'gate-owner.py' for a in cmd[:2]):
+            os.execvp(sys.executable, [sys.executable, str(gate_owner), *cmd])
+    os.execvp(cmd[0], cmd)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+"""
+
+
+def write_fixture_worker_admission(scripts_dir):
+    path = scripts_dir / 'worker-admission.py'
+    path.write_text(FIXTURE_WORKER_ADMISSION, encoding='utf-8')
+    path.chmod(0o755)
+
+
 def setUpModule():
     # Every test reads a test-local, empty quarantine file unless it is about quarantine, so
     # the suite passes whatever entries the shipped file holds. The `test-classes.py`
@@ -645,10 +719,11 @@ class SealedEvidence(unittest.TestCase):
             root = Path(tmp)
             scripts = root / 'scripts'
             scripts.mkdir()
-            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'worker-admission.py',
+            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py',
                          'ci-linker-wrapper.py', 'ci-linker-wrapper.sh', 'ci-step.py',
                          'nextest-gate.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+            write_fixture_worker_admission(scripts)
             plan = root / 'plan.json'
             tc.write(plan, tc.resolve(['release:fast'], context='gate'))
             (root / 'Makefile').write_text(
@@ -722,9 +797,10 @@ if mode == 'malformed':
             root = Path(tmp)
             scripts = root / 'scripts'
             scripts.mkdir()
-            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'worker-admission.py',
+            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py',
                          'ci-linker-wrapper.py', 'ci-linker-wrapper.sh', 'ci-step.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+            write_fixture_worker_admission(scripts)
             shutil.copy2(ROOT / 'scripts/test-classes.py', scripts / 'test-classes.py')
             for source in (ROOT / 'scripts').glob('test-*.py'):
                 if source.name != 'test-classes.py':
@@ -890,9 +966,10 @@ if mode == 'malformed':
             scripts.mkdir()
             shutil.copy2(ROOT / 'Makefile', root / 'Makefile')
             copy_aflip_sources(root)
-            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'worker-admission.py',
+            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py',
                          'ci-linker-wrapper.py', 'ci-linker-wrapper.sh', 'ci-step.py'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+            write_fixture_worker_admission(scripts)
             # All command paths required by the full Make entry must exist in the fixture.
             payloads = ['contract-inventory.py', 'test-contract-inventory.py', 'test-ci-disk.py', 'test-adr.py', 'test-task-preflight.py', 'test-prereqs.py', 'test-gate-owner.py',
                         'test-worker-admission.py', 'test-nextest-gate.py', 'test-stress-proof.py',
@@ -1039,6 +1116,7 @@ if mode == 'malformed':
             # The fixture inventory holds none of the shipped file's identities.
             tc.write(root / '.config/test-quarantine.json', EMPTY_QUARANTINE)
             scripts = root / 'scripts'
+            write_fixture_worker_admission(scripts)
             for name in ('test-class-python.py', 'changelog-notes.py', 'af-pin.py',
                          'release-contract.py', 'performance/schemas.py', 'performance/cli.py', 'test-performance.py', 'contract-inventory.py'):
                 (scripts / name).write_text('pass\n')
@@ -1222,9 +1300,10 @@ ET.ElementTree(root).write(path, encoding='unicode')
             root = Path(tmp)
             scripts = root / 'scripts'
             scripts.mkdir()
-            for name in ('ci-step.py', 'worker-admission.py', 'gate-owner.py',
+            for name in ('ci-step.py', 'gate-owner.py',
                          'ci-linker-wrapper.py', 'ci-linker-wrapper.sh'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+            write_fixture_worker_admission(scripts)
             # Keep the real workflow shell and timing wrapper; replace only the class payload.
             # Its child creates a real temp file, like the subprocess sandboxes in class tests.
             child = ('import json, os, pathlib, tempfile\n'
@@ -1284,9 +1363,10 @@ ET.ElementTree(root).write(path, encoding='unicode')
             scripts.mkdir(parents=True)
             shutil.copyfile(ROOT / 'Makefile', source / 'Makefile')
             copy_aflip_sources(source)
-            for name in ('ci-step.py', 'test-class-python.py', 'worker-admission.py',
+            for name in ('ci-step.py', 'test-class-python.py',
                          'gate-owner.py', 'ci-linker-wrapper.py', 'ci-linker-wrapper.sh'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+            write_fixture_worker_admission(scripts)
             # Keep the real workflow/Make/timing entrypoints; stand in for the expensive payloads.
             sample = ('import unittest\nclass Case(unittest.TestCase):\n'
                       '    def test_recorded(self): self.assertTrue(True)\nunittest.main()\n')
@@ -2300,12 +2380,13 @@ class TaskGateConfig(unittest.TestCase):
             scripts.mkdir()
             shutil.copyfile(ROOT / 'Makefile', root / 'Makefile')
             copy_aflip_sources(root)
-            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py', 'worker-admission.py',
+            for name in ('verify.sh', 'verify-body.sh', 'gate-owner.py',
                          'ci-linker-wrapper.py', 'ci-linker-wrapper.sh', 'ci-step.py',
                          'test-class-python.py', 'gate_test_evidence.py'):
                 shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
             for shell_name in ('verify.sh', 'verify-body.sh', 'ci-linker-wrapper.sh'):
                 (scripts / shell_name).chmod(0o755)
+            write_fixture_worker_admission(scripts)
             shutil.copyfile(ROOT / 'scripts/test-classes.py', scripts / 'real-test-classes.py')
             (root / '.config').mkdir()
             copy_catalog_sources(root)
@@ -2576,9 +2657,10 @@ class TaskGateConfig(unittest.TestCase):
             scripts.mkdir()
             shutil.copyfile(ROOT / 'Makefile', root / 'Makefile')
             copy_aflip_sources(root)
-            for name in ('ci-step.py', 'test-class-python.py', 'worker-admission.py',
+            for name in ('ci-step.py', 'test-class-python.py',
                          'gate-owner.py', 'ci-linker-wrapper.py', 'ci-linker-wrapper.sh'):
                 shutil.copy2(ROOT / 'scripts' / name, scripts / name)
+            write_fixture_worker_admission(scripts)
             sample = ('import unittest\nclass Case(unittest.TestCase):\n'
                       '    def test_recorded(self): self.assertTrue(True)\nunittest.main()\n')
             for name in ('test-release-resolve.py', 'test-af-pin.py',

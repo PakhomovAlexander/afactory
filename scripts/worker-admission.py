@@ -114,19 +114,42 @@ def detect_host_ram_bytes() -> int:
     raise AdmissionError('ram_detection_failed', 'unable to determine host physical memory')
 
 
+def _cgroup_v2_dirs() -> list[Path]:
+    """Return process cgroup v2 directory and its ancestors up to /sys/fs/cgroup."""
+    root = Path('/sys/fs/cgroup')
+    dirs: list[Path] = []
+    proc_cg = _read_text_if_exists(Path('/proc/self/cgroup'))
+    if proc_cg:
+        for line in proc_cg.splitlines():
+            parts = line.split(':', 2)
+            if len(parts) == 3 and parts[0] == '0' and parts[1] == '':
+                rel = parts[2].lstrip('/')
+                cur = root / rel if rel else root
+                while True:
+                    if cur not in dirs:
+                        dirs.append(cur)
+                    if cur == root or cur.parent == cur:
+                        break
+                    cur = cur.parent
+    if root not in dirs:
+        dirs.append(root)
+    return dirs
+
+
 def detect_cgroup_ram_bytes(host_ram_bytes: int | None = None) -> int | None:
     if sys.platform != 'linux':
         return None
     candidates = []
-    # cgroup v2
-    raw_v2 = _read_text_if_exists(Path('/sys/fs/cgroup/memory.max'))
-    if raw_v2 and raw_v2 != 'max':
-        try:
-            value = int(raw_v2)
-            if 0 < value < (1 << 60):
-                candidates.append(value)
-        except ValueError:
-            pass
+    # cgroup v2: inspect process cgroup path and every ancestor up to /sys/fs/cgroup.
+    for cg_dir in _cgroup_v2_dirs():
+        raw_v2 = _read_text_if_exists(cg_dir / 'memory.max')
+        if raw_v2 and raw_v2 != 'max':
+            try:
+                value = int(raw_v2)
+                if 0 < value < (1 << 60):
+                    candidates.append(value)
+            except ValueError:
+                pass
     # cgroup v1
     raw_v1 = _read_text_if_exists(Path('/sys/fs/cgroup/memory/memory.limit_in_bytes'))
     if raw_v1:
@@ -160,30 +183,31 @@ def detect_vcpus() -> int:
                 host_cpus = min(host_cpus, affinity)
         except (OSError, AttributeError):
             pass
-        cgroup_cpus = None
-        # cgroup v2 cpu.max: "<quota> <period>"
-        raw_v2 = _read_text_if_exists(Path('/sys/fs/cgroup/cpu.max'))
-        if raw_v2:
-            parts = raw_v2.split()
-            if len(parts) == 2 and parts[0] != 'max':
-                try:
-                    quota, period = int(parts[0]), int(parts[1])
-                    if quota > 0 and period > 0:
-                        cgroup_cpus = max(1, math.floor(quota / period))
-                except ValueError:
-                    pass
-        if cgroup_cpus is None:
+        cgroup_limits: list[int] = []
+        # cgroup v2 cpu.max: "<quota> <period>" along the process cgroup hierarchy.
+        for cg_dir in _cgroup_v2_dirs():
+            raw_v2 = _read_text_if_exists(cg_dir / 'cpu.max')
+            if raw_v2:
+                parts = raw_v2.split()
+                if len(parts) == 2 and parts[0] != 'max':
+                    try:
+                        quota, period = int(parts[0]), int(parts[1])
+                        if quota > 0 and period > 0:
+                            cgroup_limits.append(max(1, math.floor(quota / period)))
+                    except ValueError:
+                        pass
+        if not cgroup_limits:
             raw_q = _read_text_if_exists(Path('/sys/fs/cgroup/cpu/cpu.cfs_quota_us'))
             raw_p = _read_text_if_exists(Path('/sys/fs/cgroup/cpu/cpu.cfs_period_us'))
             if raw_q and raw_p:
                 try:
                     quota, period = int(raw_q), int(raw_p)
                     if quota > 0 and period > 0:
-                        cgroup_cpus = max(1, math.floor(quota / period))
+                        cgroup_limits.append(max(1, math.floor(quota / period)))
                 except ValueError:
                     pass
-        if cgroup_cpus is not None:
-            return max(1, min(host_cpus, cgroup_cpus))
+        if cgroup_limits:
+            return max(1, min(host_cpus, min(cgroup_limits)))
     return max(1, host_cpus)
 
 
@@ -608,7 +632,13 @@ class SlotLease:
         payload = (json.dumps(self.metadata, sort_keys=True) + '\n').encode('utf-8')
         os.lseek(self.fd, 0, os.SEEK_SET)
         os.ftruncate(self.fd, 0)
-        os.write(self.fd, payload)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(self.fd, view[written:])
+            if n <= 0:
+                raise OSError('short write while updating slot lease metadata')
+            written += n
         os.fsync(self.fd)
 
     def update(self, *, child_pid: int | None = None) -> None:
@@ -683,13 +713,19 @@ def reclaim_stale_slots(
         if not stat.S_ISDIR(info.st_mode):
             continue
         if name.startswith('.reclaim-'):
+            if now - info.st_mtime < uninitialized_grace_seconds:
+                continue
             try:
                 shutil.rmtree(entry)
                 result['reclaimed'].append(str(entry))
+            except FileNotFoundError:
+                continue
             except OSError as error:
                 result['errors'].append(f'{entry}: {error}')
             continue
         if not name.startswith('slot-'):
+            continue
+        if os.geteuid() != 0 and info.st_uid != os.geteuid():
             continue
 
         lock_path = entry / SLOT_LOCK_NAME
@@ -750,8 +786,19 @@ def reclaim_stale_slots(
     return result
 
 
+def _same_device(left: Path, right: Path) -> bool:
+    try:
+        return os.stat(_deepest_existing_path(left)).st_dev == os.stat(_deepest_existing_path(right)).st_dev
+    except OSError:
+        return False
+
+
 def resolve_gate_disk_paths(env: dict, extra_paths: list[Path] | None = None) -> list[Path]:
-    """Compute disk roots preserving AF_GATE_TARGET_DIR > CARGO_TARGET_DIR > XDG_CACHE_HOME."""
+    """Compute disk roots preserving AF_GATE_TARGET_DIR > CARGO_TARGET_DIR > XDG_CACHE_HOME.
+
+    TMPDIR / RUNNER_TEMP are added to the 40 GiB disk check only when they reside on a
+    different filesystem than `/tmp`, because `/tmp` tmpfs has its own explicit 4 GiB check.
+    """
     paths: list[Path] = []
     if env.get('AF_GATE_TARGET_DIR'):
         paths.append(Path(env['AF_GATE_TARGET_DIR']))
@@ -761,8 +808,13 @@ def resolve_gate_disk_paths(env: dict, extra_paths: list[Path] | None = None) ->
         cache_home = env.get('XDG_CACHE_HOME') or str(Path(env.get('HOME') or '/tmp') / '.cache')
         paths.append(Path(cache_home) / 'af' / 'gate-target')
     paths.append(Path.cwd())
-    if env.get('TMPDIR'):
-        paths.append(Path(env['TMPDIR']))
+    real_tmp = Path(os.path.realpath('/tmp'))
+    for var_name in ('TMPDIR', 'RUNNER_TEMP'):
+        val = env.get(var_name, '').strip()
+        if val:
+            candidate = Path(val)
+            if not _same_device(candidate, real_tmp):
+                paths.append(candidate)
     if extra_paths:
         paths.extend(extra_paths)
     return paths
@@ -895,6 +947,7 @@ def supervise_command(
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
     preexec = None
+    popen_kwargs: dict = {}
     if sys.platform == 'linux':
         libc = ctypes.CDLL(None, use_errno=True)
         if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -909,9 +962,13 @@ def supervise_command(
                 os.kill(os.getpid(), signal.SIGTERM)
 
         preexec = _bind_pdeathsig
+    else:
+        # On macOS/BSD without PR_SET_CHILD_SUBREAPER, isolate child in its own process group
+        # so cancellation reaps child toolchains (cargo/rustc/nextest) cleanly.
+        popen_kwargs['process_group'] = 0
 
     try:
-        leader = subprocess.Popen(exec_argv, env=child_env, preexec_fn=preexec)
+        leader = subprocess.Popen(exec_argv, env=child_env, preexec_fn=preexec, **popen_kwargs)
     except OSError as error:
         return _launch_failure(error)
 
@@ -921,6 +978,18 @@ def supervise_command(
     if sys.platform != 'linux':
         stopping = None
         kill_at = None
+
+        def _signal_group(sig: int) -> None:
+            try:
+                os.killpg(leader.pid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                try:
+                    leader.send_signal(sig)
+                except ProcessLookupError:
+                    pass
+
         try:
             while True:
                 code = leader.poll()
@@ -929,23 +998,14 @@ def supervise_command(
                 now = time.monotonic()
                 if cancelled and stopping is None:
                     stopping = cancelled[0]
-                    try:
-                        leader.send_signal(stopping)
-                    except ProcessLookupError:
-                        pass
+                    _signal_group(stopping)
                     kill_at = now + TERM_SECONDS
                 if kill_at is not None and now >= kill_at:
-                    try:
-                        leader.kill()
-                    except ProcessLookupError:
-                        pass
+                    _signal_group(signal.SIGKILL)
                 time.sleep(POLL_SECONDS)
         finally:
             if leader.poll() is None:
-                try:
-                    leader.kill()
-                except ProcessLookupError:
-                    pass
+                _signal_group(signal.SIGKILL)
                 leader.wait()
 
     drain_until = None

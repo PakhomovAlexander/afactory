@@ -122,6 +122,32 @@ def _spawn_patched_supervisor(
     )
 
 
+def _spawn_patched_linker(
+    args: list[str],
+    *,
+    host_ram_gib: float = 8.4,
+    env: dict | None = None,
+) -> subprocess.Popen:
+    """Spawn ci-linker-wrapper.py with a controlled host RAM ceiling."""
+    driver = (
+        'import importlib.util, sys\n'
+        'from unittest.mock import patch\n'
+        'spec = importlib.util.spec_from_file_location("lw", sys.argv[1])\n'
+        'mod = importlib.util.module_from_spec(spec)\n'
+        'spec.loader.exec_module(mod)\n'
+        'with patch.object(mod, "detect_host_usable_ram_gib", return_value=float(sys.argv[2])):\n'
+        '    sys.exit(mod.main(sys.argv[3:]))\n'
+    )
+    run_env = dict(os.environ if env is None else env)
+    return subprocess.Popen(
+        [sys.executable, '-I', '-B', '-c', driver, str(LINKER_PY_PATH), str(host_ram_gib), *args],
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
 class AdmissionFormulasAndThresholds(unittest.TestCase):
     def test_memory_ceiling_rejects_below_4_5_gib_without_forcing_one(self):
         for low_ram in (0.5, 2.0, 3.8, 4.0, 4.49, 4.499):
@@ -235,6 +261,37 @@ class AdmissionFormulasAndThresholds(unittest.TestCase):
             self.assertEqual(ctx.exception.reason, 'missing_capability')
             self.assertIn('git', ctx.exception.detail)
             self.assertIn('minisign', ctx.exception.detail)
+
+    def test_nested_cgroup_v2_limits_are_discovered_from_proc_self_cgroup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cg_root = Path(tmp) / 'cgroup'
+            leaf = cg_root / 'system.slice' / 'worker.service'
+            leaf.mkdir(parents=True)
+            (cg_root / 'system.slice' / 'memory.max').write_text(str(8 * wa.GIB) + '\n')
+            (leaf / 'memory.max').write_text(str(6 * wa.GIB) + '\n')
+            (cg_root / 'system.slice' / 'cpu.max').write_text('400000 100000\n')
+            (leaf / 'cpu.max').write_text('200000 100000\n')
+
+            dirs = [leaf, cg_root / 'system.slice', cg_root]
+            with patch.object(wa.sys, 'platform', 'linux'), \
+                 patch.object(wa, '_cgroup_v2_dirs', return_value=dirs), \
+                 patch.object(lw.sys, 'platform', 'linux'), \
+                 patch.object(lw, '_cgroup_v2_dirs', return_value=dirs), \
+                 patch.object(wa.os, 'cpu_count', return_value=16), \
+                 patch.object(wa.os, 'sched_getaffinity', return_value=set(range(16)), create=True):
+                self.assertEqual(wa.detect_cgroup_ram_bytes(32 * wa.GIB), 6 * wa.GIB)
+                self.assertEqual(lw.detect_cgroup_ram_bytes(32 * wa.GIB), 6 * wa.GIB)
+                self.assertEqual(wa.detect_vcpus(), 2)
+
+    def test_tmpdir_on_tmp_tmpfs_uses_tmpfs_threshold_not_40_gib_disk_floor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env = {'AF_GATE_TARGET_DIR': str(root / 'target'), 'TMPDIR': '/tmp', 'RUNNER_TEMP': str(root / 'rtemp')}
+            with patch.object(wa, '_same_device', side_effect=lambda l, r: str(l) == '/tmp'):
+                paths = wa.resolve_gate_disk_paths(env)
+            self.assertNotIn(Path('/tmp'), paths)
+            self.assertIn(Path(env['AF_GATE_TARGET_DIR']), paths)
+            self.assertIn(Path(env['RUNNER_TEMP']), paths)
 
 
 class LongLivedSupervisorAndUnifiedLock(unittest.TestCase):
@@ -432,12 +489,28 @@ class PortableLinkerSemaphore(unittest.TestCase):
         fake_cc = self.root / 'fake-cc'
         fake_cc.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 0\n')
         fake_cc.chmod(0o755)
+        # 1. Explicit tightening below 4.5 GiB via AF_WORKER_USABLE_RAM_GIB is refused even on a 16 GiB host.
         env = dict(
             os.environ,
             AF_WORKER_USABLE_RAM_GIB='4.4',
             AF_LINKER_SLOT_DIR=str(self.slot_dir),
             AF_REAL_LINKER=str(fake_cc),
         )
+        proc = _spawn_patched_linker(['-o', 'out'], host_ram_gib=16.0, env=env)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 75, out + err)
+        self.assertIn('insufficient_ram', err)
+        self.assertFalse(marker.exists())
+
+        # 2. AF_WORKER_USABLE_RAM_GIB can NEVER raise the ceiling above real host RAM (<4.5 GiB stays refused).
+        env_inflated = dict(env, AF_WORKER_USABLE_RAM_GIB='64.0')
+        proc2 = _spawn_patched_linker(['-o', 'out'], host_ram_gib=3.8, env=env_inflated)
+        out2, err2 = proc2.communicate(timeout=10)
+        self.assertEqual(proc2.returncode, 75, out2 + err2)
+        self.assertIn('insufficient_ram', err2)
+        self.assertFalse(marker.exists())
+
+        # 3. Direct POSIX shim invocation with AF_WORKER_USABLE_RAM_GIB=4.4 refuses without running linker.
         res = subprocess.run([str(LINKER_SH_PATH), '-o', 'out'], env=env, capture_output=True, text=True)
         self.assertEqual(res.returncode, 75)
         self.assertIn('insufficient_ram', res.stderr)
@@ -483,11 +556,10 @@ class PortableLinkerSemaphore(unittest.TestCase):
                     AF_REAL_LINKER=str(worker),
                 )
                 if mode == 'linker':
-                    cmd = [str(LINKER_SH_PATH), str(active_file)]
+                    args = [str(active_file)]
                 else:
-                    cmd = [str(LINKER_SH_PATH), '--exec', '--', str(worker), str(active_file)]
-                procs = [subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                         for _ in range(3)]
+                    args = ['--exec', '--', str(worker), str(active_file)]
+                procs = [_spawn_patched_linker(args, host_ram_gib=8.4, env=env) for _ in range(3)]
                 try:
                     for p in procs:
                         out, err = p.communicate(timeout=15)
@@ -517,8 +589,9 @@ class PortableLinkerSemaphore(unittest.TestCase):
             AF_LINKER_SLOT_DIR=str(self.slot_dir),
             AF_REAL_LINKER=str(fake_cc),
         )
-        res = subprocess.run([str(LINKER_SH_PATH), '-o', 'out'], env=env, capture_output=True, text=True)
-        self.assertEqual(res.returncode, 17)
+        proc = _spawn_patched_linker(['-o', 'out'], host_ram_gib=8.0, env=env)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 17, out + err)
 
 
 class UmaskAndVerifyIntegration(unittest.TestCase):

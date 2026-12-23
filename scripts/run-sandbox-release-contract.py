@@ -74,39 +74,92 @@ def verify_gate_umask_matrix(tree: Path, base_env: dict, *, af_bin: Path | None 
                 )
                 return 1
 
-            # 2. Verify verify-body.sh applies `umask go-w` preserving 0077 and clamping 0002 -> 0022.
-            if 'umask go-w' not in verify_body.read_text(encoding='utf-8'):
-                print('verify-body.sh must enforce `umask go-w`', file=sys.stderr)
-                return 1
-            sh_res = subprocess.run(
+            # 2. Actually execute verify-body.sh with a minimal fake `make` across 0077/0022/0002
+            #    and verify clamped umask, PYTHONDONTWRITEBYTECODE=1, CARGO_BUILD_JOBS, and file modes.
+            fake_bin = work / 'bin'
+            fake_bin.mkdir(mode=0o700)
+            verify_out = work / 'verify-obs.json'
+            gate_target = work / 'gate-target'
+            fake_make = fake_bin / 'make'
+            fake_make.write_text(
+                f'#!{sys.executable}\n'
+                'import json, os, pathlib\n'
+                'cur = os.umask(0o022); os.umask(cur)\n'
+                'out = pathlib.Path(os.environ["VERIFY_OBS"])\n'
+                'out.write_text(json.dumps({\n'
+                '  "umask": cur,\n'
+                '  "py_nobc": os.environ.get("PYTHONDONTWRITEBYTECODE"),\n'
+                '  "cargo_jobs": os.environ.get("CARGO_BUILD_JOBS"),\n'
+                '  "target": os.environ.get("CARGO_TARGET_DIR"),\n'
+                '}))\n',
+                encoding='utf-8',
+            )
+            fake_make.chmod(0o755)
+            vb_env = dict(
+                base_env,
+                PATH=f'{fake_bin}{os.pathsep}{base_env.get("PATH", "")}',
+                AF_GATE_TARGET_DIR=str(gate_target),
+                VERIFY_OBS=str(verify_out),
+            )
+            vb_env.pop('CARGO_BUILD_JOBS', None)
+            vb_res = subprocess.run(
                 [
                     'bash', '-c',
-                    'umask "$1"; umask go-w; umask',
-                    'verify-umask', f'{mask:04o}',
+                    'umask "$1" && shift && exec bash "$1"',
+                    'verify-umask', f'{mask:04o}', str(verify_body),
                 ],
-                cwd=tree, env=base_env, capture_output=True, text=True, check=False,
+                cwd=tree, env=vb_env, capture_output=True, text=True, check=False,
             )
-            if sh_res.returncode != 0 or int(sh_res.stdout.strip(), 8) != expected_mask:
+            if vb_res.returncode != 0 or not verify_out.is_file():
                 print(
-                    f'umask {mask:04o}: bash `umask go-w` produced {sh_res.stdout.strip()!r}, '
+                    f'umask {mask:04o}: verify-body.sh failed: {vb_res.stdout}{vb_res.stderr}',
+                    file=sys.stderr,
+                )
+                return vb_res.returncode or 1
+            obs = json.loads(verify_out.read_text(encoding='utf-8'))
+            if obs['umask'] != expected_mask:
+                print(
+                    f"umask {mask:04o}: verify-body.sh produced umask {obs['umask']:04o}, "
                     f'expected {expected_mask:04o}',
                     file=sys.stderr,
                 )
                 return 1
+            if obs['py_nobc'] != '1' or not obs['cargo_jobs'] or int(obs['cargo_jobs']) < 1:
+                print(f'umask {mask:04o}: verify-body.sh missing expected env: {obs}', file=sys.stderr)
+                return 1
+            for created in (gate_target, *gate_target.rglob('*')):
+                cmode = stat.S_IMODE(os.lstat(created).st_mode)
+                if cmode & 0o022:
+                    print(
+                        f'umask {mask:04o}: verify-body.sh output {created} is group/world writable ({cmode:04o})',
+                        file=sys.stderr,
+                    )
+                    return 1
 
-            # 3. Verify ci-linker-wrapper.sh creates non-group/world-writable lock files across all 3 masks.
+            # 3. Verify ci-linker-wrapper creates non-group/world-writable lock files across all 3 masks.
+            #    Use patched host RAM so this umask check stays deterministic even on <4.5 GiB dev hosts.
             linker_slots = work / 'linker-slots'
             linker_env = dict(
                 base_env,
-                AF_WORKER_USABLE_RAM_GIB='8.0',
                 AF_LINKER_SLOT_DIR=str(linker_slots),
+            )
+            linker_driver = (
+                'import importlib.util, sys\n'
+                'from unittest.mock import patch\n'
+                'spec = importlib.util.spec_from_file_location("lw", sys.argv[1])\n'
+                'mod = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(mod)\n'
+                'with patch.object(mod, "detect_host_usable_ram_gib", return_value=8.0):\n'
+                '    sys.exit(mod.main(sys.argv[2:]))\n'
             )
             link_res = subprocess.run(
                 [
                     'bash', '-c',
                     'umask "$1" && shift && exec "$@"',
                     'linker-umask', f'{mask:04o}',
-                    str(linker_shim), '--exec', '--',
+                    sys.executable, '-I', '-B', '-c', linker_driver,
+                    str(tree / 'scripts' / 'ci-linker-wrapper.py'),
+                    '--exec', '--',
                     sys.executable, '-I', '-B', '-c',
                     'import os, sys; m = os.umask(0o022); os.umask(m); '
                     'assert (m & 0o022) == 0o022, oct(m)',
@@ -151,6 +204,20 @@ def verify_gate_umask_matrix(tree: Path, base_env: dict, *, af_bin: Path | None 
                 if ver.returncode != 0:
                     print(f'umask {mask:04o}: af --version failed: {ver.stderr}', file=sys.stderr)
                     return ver.returncode or 1
+                onboard = subprocess.run(
+                    ['bash', '-c', 'umask "$1" && umask go-w && shift && exec "$@"',
+                     'af-onboard-umask', f'{mask:04o}', str(af_bin), 'onboard', '--repo', str(af_repo)],
+                    cwd=af_repo, env=af_env, capture_output=True, text=True, check=False,
+                )
+                if onboard.returncode == 0 and (af_repo / '.af').exists():
+                    for created in (af_repo / '.af', *(af_repo / '.af').rglob('*')):
+                        cmode = stat.S_IMODE(os.lstat(created).st_mode)
+                        if cmode & 0o022:
+                            print(
+                                f'umask {mask:04o}: af onboard output {created} is group/world writable ({cmode:04o})',
+                                file=sys.stderr,
+                            )
+                            return 1
     return 0
 
 
