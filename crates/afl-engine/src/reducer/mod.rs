@@ -1069,30 +1069,7 @@ impl Reducer<'_> {
                                 }
                             }
                         }
-                        "revise" | "for" => {
-                            if !state.exit_bench_roots.is_empty() {
-                                let exit = std::mem::take(&mut state.exit_bench_roots);
-                                rekey_bench_roots(
-                                    &exit,
-                                    "$exit",
-                                    step.path,
-                                    &mut state.bench_roots,
-                                );
-                            } else {
-                                let initial_expr = if step.opcode == "for" {
-                                    &step.operands["accumulator"][2]["expression"]
-                                } else {
-                                    &step.operands["initial"]["expression"]
-                                };
-                                record_expr_bench_roots(
-                                    step.path,
-                                    initial_expr,
-                                    &parent_roots,
-                                    &mut state.bench_roots,
-                                );
-                            }
-                        }
-                        "branch" | "match" | "subflow" | "parallel" => {
+                        "revise" | "for" | "branch" | "match" | "subflow" | "parallel" => {
                             if !state.exit_bench_roots.is_empty() {
                                 let exit = std::mem::take(&mut state.exit_bench_roots);
                                 rekey_bench_roots(
@@ -1456,8 +1433,8 @@ impl Reducer<'_> {
             match self.block(ops, path, &mut nested, journal)? {
                 Control::Continue(next) => {
                     value = next;
+                    state_roots.clear();
                     if !nested.exit_bench_roots.is_empty() {
-                        state_roots.clear();
                         rekey_bench_roots(
                             &nested.exit_bench_roots,
                             "$exit",
@@ -1525,6 +1502,12 @@ impl Reducer<'_> {
             let mut nested = state.clone();
             nested.epochs.push((path.into(), epoch));
             nested.values.insert(format!("{path}/$item"), item.clone());
+            record_expr_bench_roots(
+                &format!("{path}/$item"),
+                &args["source"]["expression"],
+                &state.bench_roots,
+                &mut nested.bench_roots,
+            );
             nested.values.insert(format!("{path}/$acc"), acc);
             rekey_bench_roots(
                 &acc_roots,
@@ -2259,6 +2242,196 @@ workflow for_bench {
         assert_eq!(
             state.exit_bench_roots.get("").map(String::as_str),
             Some("fk1:suite")
+        );
+    }
+
+    #[test]
+    fn for_fold_replacement_clears_initial_bench_root_and_propagates_item_root() {
+        let source = r#"afl 1
+workflow fold_roots {
+  inputs {
+    items: List<Text>
+    initial: Text
+    replacement: Text
+  }
+  limits { max_active_wall: 10m, max_wall: 10m }
+  step replaced = for item in in.items acc cur: Text = in.initial with (max_items: 4) {
+    emit in.replacement
+  }
+  step from_item = for item in in.items acc cur: Text = in.initial with (max_items: 4) {
+    emit item
+  }
+  outputs {
+    replaced: replaced
+    from_item: from_item
+  }
+}
+"#;
+        let compiled = afl_ir::compile("fold_roots.afl", source).expect("workflow compiles");
+        let program = Program {
+            ir: compiled.ir,
+            closure_digest: String::new(),
+        };
+        let ops: Vec<_> = program.ir.opcodes.iter().map(Step::from).collect();
+        let replaced_step = ops
+            .iter()
+            .copied()
+            .find(|s| s.path == "replaced")
+            .expect("replaced step");
+        let from_item_step = ops
+            .iter()
+            .copied()
+            .find(|s| s.path == "from_item")
+            .expect("from_item step");
+
+        // 1. Nonempty fold: initial has root fk1:suite_a, items has root fk1:suite_b,
+        //    replacement has NO benchmark root.
+        let inputs = json!({
+            "items": ["digest-same"],
+            "initial": "digest-same",
+            "replacement": "unrelated-digest"
+        });
+        let empty = json!({});
+        let mut state = program
+            .bind_with_env(&inputs, &empty, &empty)
+            .expect("bindings valid");
+        state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        state
+            .bench_roots
+            .insert("in.items".into(), "fk1:suite_b".into());
+
+        // Execute `replaced` step through block() so the step-completion root
+        // transfer (lines handling `for`) is exercised directly.
+        let mut no_journal = None;
+        let replaced_ops: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|s| s.path == "replaced" || s.path.starts_with("replaced/"))
+            .collect();
+        Reducer::default()
+            .block(&replaced_ops, "", &mut state, &mut no_journal)
+            .expect("replaced fold runs");
+        assert_eq!(
+            state.values.get("replaced"),
+            Some(&json!("unrelated-digest"))
+        );
+        assert!(
+            !state.bench_roots.contains_key("replaced"),
+            "nonempty fold replacing benchmark-derived acc with unrelated value must not inherit initial root, got {:?}",
+            state.bench_roots.get("replaced")
+        );
+
+        // Execute `from_item` step: $item must inherit fk1:suite_b from in.items
+        // (distinct from fk1:suite_a on in.initial even with equal digests).
+        let from_item_ops: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|s| s.path == "from_item" || s.path.starts_with("from_item/"))
+            .collect();
+        Reducer::default()
+            .block(&from_item_ops, "", &mut state, &mut no_journal)
+            .expect("from_item fold runs");
+        assert_eq!(state.values.get("from_item"), Some(&json!("digest-same")));
+        assert_eq!(
+            state.bench_roots.get("from_item").map(String::as_str),
+            Some("fk1:suite_b"),
+            "fold $item must carry source expression benchmark root"
+        );
+
+        // 2. Empty fold: initial accumulator survives and keeps fk1:suite_a.
+        let empty_inputs = json!({
+            "items": [],
+            "initial": "digest-same",
+            "replacement": "unrelated-digest"
+        });
+        let mut empty_state = program
+            .bind_with_env(&empty_inputs, &empty, &empty)
+            .expect("bindings valid");
+        empty_state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        Reducer::default()
+            .block(&replaced_ops, "", &mut empty_state, &mut no_journal)
+            .expect("empty fold runs");
+        assert_eq!(
+            empty_state.values.get("replaced"),
+            Some(&json!("digest-same"))
+        );
+        assert_eq!(
+            empty_state.bench_roots.get("replaced").map(String::as_str),
+            Some("fk1:suite_a"),
+            "empty fold must preserve initial accumulator benchmark root"
+        );
+
+        // 3. Real Store checkpoint replay of the nonempty replacement fold must NOT
+        //    fall back to the initial accumulator's benchmark root.
+        assert_eq!(replaced_step.opcode, "for");
+        assert_eq!(from_item_step.opcode, "for");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = crate::storage::Store::create(dir.path().join("store")).expect("store");
+        let header = crate::storage::RunHeader {
+            pin_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            bytes: br#"{"schema":"afl/run-header@1"}"#.to_vec(),
+        };
+        store.record_run("run-fold-replace", &header).unwrap();
+        let mut first_state = program
+            .bind_with_env(&inputs, &empty, &empty)
+            .expect("bindings valid");
+        first_state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        let mut first_journal = Some(Journal {
+            store: &mut store,
+            run_id: "run-fold-replace",
+            execution: None,
+            admission: None,
+            cleanups: Vec::new(),
+            obligations: Vec::new(),
+            decision_hooks: Vec::new(),
+            event_hooks: Vec::new(),
+            drain_hooks: Vec::new(),
+            barriers: Vec::new(),
+            pending_barrier_commit: None,
+        });
+        Reducer::default()
+            .block(&replaced_ops, "", &mut first_state, &mut first_journal)
+            .expect("initial journaled fold runs");
+        drop(first_journal);
+        assert!(!first_state.bench_roots.contains_key("replaced"));
+
+        let mut replay_state = program
+            .bind_with_env(&inputs, &empty, &empty)
+            .expect("bindings valid");
+        replay_state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        let mut replay_journal = Some(Journal {
+            store: &mut store,
+            run_id: "run-fold-replace",
+            execution: None,
+            admission: None,
+            cleanups: Vec::new(),
+            obligations: Vec::new(),
+            decision_hooks: Vec::new(),
+            event_hooks: Vec::new(),
+            drain_hooks: Vec::new(),
+            barriers: Vec::new(),
+            pending_barrier_commit: None,
+        });
+        Reducer::default()
+            .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)
+            .expect("checkpoint-replayed fold runs");
+        assert_eq!(
+            replay_state.values.get("replaced"),
+            Some(&json!("unrelated-digest"))
+        );
+        assert!(
+            !replay_state.bench_roots.contains_key("replaced"),
+            "checkpoint replay of replacement fold must not inherit initial root, got {:?}",
+            replay_state.bench_roots.get("replaced")
         );
     }
 }
