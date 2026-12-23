@@ -227,6 +227,10 @@ fn is_safe_non_literal_comparison_rhs(rhs: &str) -> bool {
     }
     let is_alpha_ident = |s: &str| {
         !s.is_empty()
+            && !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "nil" | "undefined" | "nan" | "inf"
+            )
             && s.as_bytes()
                 .iter()
                 .all(|b| b.is_ascii_alphabetic() || *b == b'_')
@@ -952,6 +956,9 @@ mod embedded_credential_tests {
         assert!(carries_auth_material(b"if token == c2VjcmV0MTIzNDU2 {}"));
         assert!(carries_auth_material(b"token == secret\n"));
         assert!(carries_auth_material(b"token == abcdefghijklmnop\n"));
+        assert!(carries_auth_material(b"if token == true {}"));
+        assert!(carries_auth_material(b"if token == false {}"));
+        assert!(carries_auth_material(b"if token == null {}"));
         assert!(carries_auth_material(
             b"if token == Some(\"c2VjcmV0MTIzNDU2\") {}"
         ));
