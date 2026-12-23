@@ -1231,18 +1231,18 @@ fn fields(
     }
     for decl in decls {
         let name = text(&decl["name"]);
-        if !values.contains_key(name) && !decl["default"].is_null() {
-            values.insert(
-                name.into(),
-                eval(&decl["default"]["expression"], scope, "")?,
-            );
-        }
-        let value = values
-            .get(name)
-            .ok_or_else(|| fail("E0803", format!("missing input {name}")))?;
-        if !typed(value, &decl["type"], true) {
-            return Err(fail("E0803", format!("invalid value for {name}")).into());
-        }
+        let value = if let Some(raw) = values.remove(name) {
+            values::decode_input(&raw, &decl["type"])
+                .map_err(|_| fail("E0803", format!("invalid value for {name}")))?
+        } else if !decl["default"].is_null() {
+            let default = eval(&decl["default"]["expression"], scope, "")?;
+            if !typed(&default, &decl["type"], true) {
+                return Err(fail("E0803", format!("invalid value for {name}")).into());
+            }
+            default
+        } else {
+            return Err(fail("E0803", format!("missing input {name}")).into());
+        };
         if let Some(range) = decl["range"].as_array()
             && !value.as_i64().is_some_and(|n| {
                 range[0].as_i64().expect("compiled lower bound") <= n
@@ -1251,11 +1251,7 @@ fn fields(
         {
             return Err(denied("E0701", format!("{name}: range exceeded")));
         }
-        let normalized = values::normalize(
-            values.remove(name).expect("checked input"),
-            &decl["type"],
-            &Value::Null,
-        )?;
+        let normalized = values::normalize(value, &decl["type"], &Value::Null)?;
         if let Some(allowlist) = decl["within"].as_str() {
             let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
             let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;

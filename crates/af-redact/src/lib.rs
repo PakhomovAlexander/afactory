@@ -286,15 +286,37 @@ fn has_token_param(raw: &str) -> bool {
                                 .all(|b| b.is_ascii_alphabetic() || *b == b'_')
                     };
                     let body = rhs.strip_suffix('?').unwrap_or(rhs);
+                    let safe_call_arg = |arg: &str| {
+                        let arg = arg.trim();
+                        let arg = arg
+                            .strip_prefix("&mut ")
+                            .or_else(|| arg.strip_prefix('&'))
+                            .or_else(|| arg.strip_prefix('*'))
+                            .unwrap_or(arg)
+                            .trim();
+                        if is_alpha_ident(arg) {
+                            true
+                        } else if arg.contains("::") {
+                            arg.split("::").all(is_alpha_ident)
+                        } else {
+                            arg.split_once('.').is_some_and(|(recv, field)| {
+                                recv == "self" && is_alpha_ident(field)
+                            })
+                        }
+                    };
+                    let safe_call_args = |args: &str| {
+                        let args = args.trim();
+                        args.is_empty() || args.split(',').all(safe_call_arg)
+                    };
                     let is_call = body
                         .strip_suffix(')')
                         .and_then(|s| s.split_once('('))
                         .is_some_and(|(callee, args)| {
                             let callee = callee.trim_start_matches(['&', '*']);
                             if is_alpha_ident(callee) {
-                                true
+                                safe_call_args(args)
                             } else if callee.contains("::") {
-                                callee.split("::").all(is_alpha_ident)
+                                callee.split("::").all(is_alpha_ident) && safe_call_args(args)
                             } else if args.trim().is_empty() {
                                 callee.split_once('.').is_some_and(|(recv, method)| {
                                     is_alpha_ident(recv) && is_alpha_ident(method)
@@ -854,6 +876,12 @@ mod embedded_credential_tests {
         assert!(carries_auth_material(
             b"let token = abc.def.ghi(production);\n"
         ));
+        assert!(carries_auth_material(b"let token = wrap(abc.def.ghi);\n"));
+        assert!(carries_auth_material(b"let token = parse(abc.def.ghi);\n"));
+        assert!(carries_auth_material(
+            b"let token = wrap(base, abc.def.ghi);\n"
+        ));
+        assert!(carries_auth_material(b"let token = wrap(secret123);\n"));
         assert!(carries_auth_material(
             b"let token = abc.def.ghi // (production)\n"
         ));

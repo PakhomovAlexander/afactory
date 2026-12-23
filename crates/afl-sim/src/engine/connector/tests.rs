@@ -595,3 +595,93 @@ workflow nested_optional_memory {
         );
     }
 }
+
+#[test]
+fn external_optional_inputs_and_some_expression_parity() {
+    let source = r#"afl 1
+workflow optional_parity {
+  inputs {
+    opt: Optional<Text>
+    items: List<Optional<Text>>
+  }
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory kv: KeyValue<Text, Text> { scope: run, min_trust: TaskOutput }
+  step read = call kv.get(key: "k")
+  outputs {
+    input_matches: in.opt == some("x")
+    mem_matches: read.value == some("x")
+  }
+}
+"#;
+    let compiled = afl_ir::compile("optional_parity.afl", source).unwrap();
+
+    // External inputs use runtime's bare value / null representation (not {"some": ...}),
+    // and both decoded inputs and strict kv.get values compare equal to `some("x")`.
+    let suite = Suite::parse(
+        &json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "optional_parity",
+            "mocks_mode": "strict",
+            "policy": {},
+            "trust": {"owners": {}},
+            "cases": [
+                {
+                    "name": "bare_input_and_mem_match_some",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {"opt": "x", "items": ["a", null]},
+                    "mocks": {
+                        "read": {"found": true, "value": {"some": "x"}, "version": 1}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"input_matches": true, "mem_matches": true}}
+                },
+                {
+                    "name": "null_input_and_absent_mem",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {"opt": null, "items": [null]},
+                    "mocks": {
+                        "read": {"found": false, "value": null, "version": 0}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"input_matches": false, "mem_matches": false}}
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for report in suite.run(&compiled.ir, 1, false) {
+        assert!(
+            report.passed,
+            "case {}: {}",
+            report.name,
+            report.failure_summary()
+        );
+    }
+
+    // External Optional<Text> input must reject runtime-wrapped {"some": "x"} just like afl-engine.
+    let bad_suite = Suite::parse(
+        &json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "optional_parity",
+            "mocks_mode": "strict",
+            "policy": {},
+            "trust": {"owners": {}},
+            "cases": [{
+                "name": "wrapped_external_optional_rejected",
+                "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                "inputs": {"opt": {"some": "x"}, "items": []},
+                "mocks": {
+                    "read": {"found": false, "value": null, "version": 0}
+                },
+                "expect": {"status": "succeeded"}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let report = bad_suite.run(&compiled.ir, 1, false).pop().unwrap();
+    assert!(
+        !report.passed && report.failure_summary().contains("E0803"),
+        "wrapped external Optional<Text> must fail with E0803, got: {}",
+        report.failure_summary()
+    );
+}

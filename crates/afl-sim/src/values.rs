@@ -28,6 +28,96 @@ pub(crate) fn unwrap_some(value: &Value) -> Option<&Value> {
         .and_then(|obj| obj.get("some"))
 }
 
+/// Validates and decodes an external workflow or policy input into the internal runtime
+/// representation, matching `afl-engine::reducer::decode_input`: external `Optional<T>`
+/// inputs supply a bare `T` (wrapped into `{"some": inner}`) or `null`.
+pub(crate) fn decode_input(value: &Value, ty: &Value) -> Result<Value> {
+    let spec = &ty["value"];
+    match ty["kind"].as_str().unwrap_or("") {
+        "scalar" | "empty" => typed(value, ty, true)
+            .then(|| value.clone())
+            .ok_or_else(|| fail("E0803", "invalid input value")),
+        "list" => value
+            .as_array()
+            .ok_or_else(|| fail("E0803", "invalid input list"))?
+            .iter()
+            .map(|item| decode_input(item, spec))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array),
+        "optional" => {
+            if value.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(json!({ "some": decode_input(value, spec)? }))
+            }
+        }
+        "tuple" => {
+            let types = spec.as_array().expect("compiled tuple");
+            let items = value
+                .as_array()
+                .filter(|items| items.len() == types.len())
+                .ok_or_else(|| fail("E0803", "invalid input tuple"))?;
+            types
+                .iter()
+                .zip(items)
+                .map(|(t, v)| decode_input(v, t))
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Array)
+        }
+        "record" | "schema" => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            let fields = fields.as_object().expect("compiled record");
+            let obj = value
+                .as_object()
+                .filter(|obj| {
+                    obj.len() == fields.len() && fields.keys().all(|k| obj.contains_key(k))
+                })
+                .ok_or_else(|| fail("E0803", "invalid input record"))?;
+            fields
+                .iter()
+                .map(|(k, t)| Ok((k.clone(), decode_input(&obj[k], t)?)))
+                .collect::<Result<serde_json::Map<_, _>>>()
+                .map(Value::Object)
+        }
+        "union" => {
+            let variants = spec.as_array().expect("compiled union");
+            if let Some(tag) = value.get("type")
+                && let Some(inner) = value.get("value")
+                && value.as_object().is_some_and(|obj| obj.len() == 2)
+            {
+                if let Some(arm) = variants.iter().find(|arm| *arm == tag) {
+                    return Ok(json!({ "type": arm, "value": decode_input(inner, arm)? }));
+                }
+                if tag.get("kind").is_some() {
+                    return Err(fail("E0803", "invalid input union tag"));
+                }
+            }
+            let mut matching = variants
+                .iter()
+                .filter_map(|arm| decode_input(value, arm).ok().map(|decoded| (arm, decoded)));
+            let first = matching
+                .next()
+                .ok_or_else(|| fail("E0803", "invalid input union value"))?;
+            if first.0["kind"] == "scalar" && first.0["value"] == "Text" {
+                return Ok(first.1);
+            }
+            let Some(second) = matching.next() else {
+                return Ok(first.1);
+            };
+            std::iter::once(second)
+                .chain(matching)
+                .find(|(arm, _)| arm["kind"] == "scalar" && arm["value"] == "Text")
+                .map(|(_, decoded)| decoded)
+                .ok_or_else(|| fail("E0803", "ambiguous input union value"))
+        }
+        _ => Err(fail("E0803", "unsupported input type")),
+    }
+}
+
 pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     let spec = &ty["value"];
     match ty["kind"].as_str().unwrap_or("") {
@@ -304,7 +394,7 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
             .ok_or_else(|| fail("E0803", format!("missing settlement observation {name}")));
     }
     if let Some(value) = expr.get("some") {
-        return eval(value, scope, frame);
+        return Ok(json!({ "some": eval(value, scope, frame)? }));
     }
     if expr["frame_key"] == true {
         return Ok(json!(format!("fk1:{frame}")));
