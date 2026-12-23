@@ -270,6 +270,8 @@ workflow fold_replay {
     step ping = call notify.send@1(
       recipient: in.owner
       message: item
+      timeout: 30s
+      retries: 0
     )
     emit count + 1
   }
