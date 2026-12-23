@@ -26,6 +26,12 @@ pub(super) struct CredentialScope<'a> {
     pub(super) cancellation: &'a AtomicBool,
 }
 
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded to match `afl_engine::publication::MAX_OPEN_DISPATCH_AGE` (90 s)
+/// so a real Git push lasting 30-90 s is not prematurely killed by the host
+/// transport while still respecting the Run deadline and cancellation.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(90);
+
 impl HostGitHub<'_> {
     fn credentials(&self, command: &mut Command) -> Result<(), Error> {
         if let Some(scope) = &self.scope {
@@ -43,7 +49,7 @@ impl HostGitHub<'_> {
         Ok(())
     }
 
-    fn timeout(&self) -> Result<Duration, Error> {
+    fn timeout_capped(&self, cap: Duration) -> Result<Duration, Error> {
         if let Some(scope) = &self.scope {
             let remaining = scope.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero()
@@ -53,10 +59,18 @@ impl HostGitHub<'_> {
             {
                 return Err(Error::AmbiguousEffect);
             }
-            Ok(remaining.min(Duration::from_secs(30)))
+            Ok(remaining.min(cap))
         } else {
-            Ok(Duration::from_secs(30))
+            Ok(cap)
         }
+    }
+
+    fn timeout(&self) -> Result<Duration, Error> {
+        self.timeout_capped(API_TIMEOUT)
+    }
+
+    fn push_timeout(&self) -> Result<Duration, Error> {
+        self.timeout_capped(PUSH_TIMEOUT)
     }
 }
 
@@ -270,7 +284,7 @@ impl GitHubIo for HostGitHub<'_> {
         authorize_send()?;
         let output = git_output_with_timeout(
             &mut command,
-            self.timeout()?,
+            self.push_timeout()?,
             self.scope.as_ref().map(|scope| scope.cancellation),
         )
         .map_err(|_| Error::AmbiguousEffect)?;
@@ -393,5 +407,68 @@ mod tests {
             assert_ne!(key, "GH_HOST");
             assert_ne!(key, "SSH_AUTH_SOCK");
         }
+    }
+
+    #[test]
+    fn host_push_timeout_matches_open_dispatch_bound_and_respects_deadline_and_cancel() {
+        let unscoped = HostGitHub {
+            login: "owner",
+            push_repo: None,
+            scope: None,
+        };
+        assert_eq!(unscoped.timeout().unwrap(), Duration::from_secs(30));
+        assert_eq!(unscoped.push_timeout().unwrap(), Duration::from_secs(90));
+
+        let cancel = AtomicBool::new(false);
+        let long_scope = HostGitHub {
+            login: "owner",
+            push_repo: None,
+            scope: Some(CredentialScope {
+                directory: Path::new("/tmp"),
+                gh: Path::new("/usr/bin/gh"),
+                git: Path::new("/usr/bin/git"),
+                deadline: Instant::now() + Duration::from_secs(180),
+                cancellation: &cancel,
+            }),
+        };
+        assert_eq!(long_scope.timeout().unwrap(), Duration::from_secs(30));
+        assert_eq!(long_scope.push_timeout().unwrap(), Duration::from_secs(90));
+
+        let short_scope = HostGitHub {
+            login: "owner",
+            push_repo: None,
+            scope: Some(CredentialScope {
+                directory: Path::new("/tmp"),
+                gh: Path::new("/usr/bin/gh"),
+                git: Path::new("/usr/bin/git"),
+                deadline: Instant::now() + Duration::from_secs(20),
+                cancellation: &cancel,
+            }),
+        };
+        let short_push = short_scope.push_timeout().unwrap();
+        assert!(short_push > Duration::ZERO && short_push <= Duration::from_secs(20));
+
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            long_scope.push_timeout(),
+            Err(Error::AmbiguousEffect)
+        ));
+
+        let cancel_off = AtomicBool::new(false);
+        let expired_scope = HostGitHub {
+            login: "owner",
+            push_repo: None,
+            scope: Some(CredentialScope {
+                directory: Path::new("/tmp"),
+                gh: Path::new("/usr/bin/gh"),
+                git: Path::new("/usr/bin/git"),
+                deadline: Instant::now(),
+                cancellation: &cancel_off,
+            }),
+        };
+        assert!(matches!(
+            expired_scope.push_timeout(),
+            Err(Error::AmbiguousEffect)
+        ));
     }
 }
