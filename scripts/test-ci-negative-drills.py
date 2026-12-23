@@ -46,8 +46,9 @@ class NegativeDrillsContractTests(unittest.TestCase):
     def test_nt13_macos_host_loss_failover_option_a_option_b_and_rollback(self):
         res = DRILLS.drill_macos_host_loss_failover()
         self.assertTrue(res['passed'])
-        self.assertEqual(res['scenarios_verified'], 7)
+        self.assertEqual(res['scenarios_verified'], 8)
         self.assertEqual(res['option_a_single_loss_slots'], 4)
+        self.assertEqual(len(res['option_b_mixed_host_reprovisioned_slots']), 1)
         self.assertEqual(res['dropped_required_tests'], 0)
         self.assertTrue(res['unwiped_pr_reuse_refused'])
         self.assertEqual(res['rollback_pool'], 'macos-15')
@@ -61,7 +62,7 @@ class NegativeDrillsContractTests(unittest.TestCase):
     def test_nt14_untrusted_pr_three_layer_trust_boundary(self):
         res = DRILLS.drill_untrusted_pr_trust_boundary()
         self.assertTrue(res['passed'])
-        self.assertEqual(res['cases_verified'], 5)
+        self.assertEqual(res['cases_verified'], 7)
 
         # Verify orchestration ref drift on workflow_run also fails closed.
         allowed, denials = DRILLS.evaluate_trust_boundary_request(
@@ -154,7 +155,16 @@ class NegativeDrillsContractTests(unittest.TestCase):
             'passed_drills': 1,
             'failed_drills': 0,
             'all_passed': True,
-            'drills': [{'drill_id': 'NT-13', 'blockers': ['B2'], 'title': 't', 'passed': True}],
+            'drills': [
+                {
+                    'drill_id': 'NT-13',
+                    'blockers': ['B2'],
+                    'title': 't',
+                    'passed': True,
+                    'selectors': [],
+                    'builtin': {'drill': 'macos_host_loss_failover', 'passed': True},
+                }
+            ],
         }
         DRILLS.validate_report(valid_partial, require_all_14=False)
         with self.assertRaises(DRILLS.DrillContractError):
@@ -163,6 +173,47 @@ class NegativeDrillsContractTests(unittest.TestCase):
         bad_summary = {**valid_partial, 'all_passed': False}
         with self.assertRaises(DRILLS.DrillContractError):
             DRILLS.validate_report(bad_summary, require_all_14=False)
+
+        # Duplicate drill_id padding to 14 entries MUST fail closed.
+        dup_drills = {
+            **valid_partial,
+            'total_drills': 14,
+            'passed_drills': 14,
+            'drills': [valid_partial['drills'][0]] * 14,
+        }
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(dup_drills, require_all_14=True)
+
+        # Drill claiming passed=True with failed or skipped selector MUST fail closed.
+        tampered_selector = {
+            **valid_partial,
+            'drills': [
+                {
+                    'drill_id': 'NT-01',
+                    'blockers': ['B1'],
+                    'title': 't',
+                    'passed': True,
+                    'selectors': [
+                        {
+                            'script': 'scripts/test-release-attestation.py',
+                            'tests': ['A.test_1'],
+                            'passed': True,
+                            'tests_run': 1,
+                            'failures': 0,
+                            'errors': 0,
+                            'skipped': 1,
+                        }
+                    ],
+                    'builtin': None,
+                }
+            ],
+        }
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(tampered_selector, require_all_14=False)
+
+        # Unknown --only drill ID MUST fail closed.
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.verify_drills(mode='worktree', only_ids={'NT-13', 'NT-99'})
 
     def test_cli_list_run_builtin_and_only_nt13_worktree_roundtrip(self):
         env = os.environ.copy()
@@ -233,9 +284,10 @@ class NegativeDrillsContractTests(unittest.TestCase):
         self.assertIn('ci / gate-verdict', text)
         self.assertIn('ADD BEFORE REMOVE', text)
 
-        # All 7 independent rollback repository variables
+        # All 7 plan rollback switches + step-09 durable queue switch documented
         for var in (
             'AF_ENABLE_EXACT_SHA_REUSE',
+            'AF_ENABLE_DURABLE_RELEASE_QUEUE',
             'AF_ENABLE_PIN_FAST_PATH',
             'AF_ENABLE_NEXTEST_ARCHIVE',
             'AF_ENABLE_DEDICATED_MACOS',

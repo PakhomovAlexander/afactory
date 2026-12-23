@@ -166,6 +166,7 @@ DRILLS: tuple[NegativeDrill, ...] = (
                 branch='ci-slo/step-10-b7-pin-gate-verdict',
                 script='scripts/test-af-pin.py',
                 tests=(
+                    'Repository.test_real_wrong_key_and_tamper_fail_before_write',
                     'TrustedPinClassifierAndReconciliation.test_raw_mode_tricks_symlinks_executables_and_downgrade_refused',
                     'TrustedPinClassifierAndReconciliation.test_published_release_content_mismatch_and_missing_repo_fail_closed',
                 ),
@@ -465,6 +466,7 @@ class MacosReleasePoolController:
                 self.overflow_hosted_macos_15_jobs.append(name)
             return {
                 'pool_used': 'macos-15',
+                'status': 'completed',
                 'capacity': len(jobs),
                 'completed_jobs': [n for n, _ in jobs],
                 'queued_jobs': [],
@@ -557,7 +559,7 @@ def drill_macos_host_loss_failover() -> dict[str, Any]:
     assert sched_a3['status'] == 'blocked_transparently'
     assert sched_a3['dropped_required_tests'] == 0
 
-    # Scenario 5: Option B (4 trusted + 2 PR across 3 hosts), lose 1 host -> preemptive wipe + reprovision to 4 trusted.
+    # Scenario 5: Option B (4 trusted + 2 PR across 3 hosts), lose all-trusted host -> wipe + reprovision 2 PR to 4 trusted.
     opt_b = MacosReleasePoolController(mode='option_b_preemptive', host_count=3)
     loss_b1 = opt_b.lose_host('mac-host-03', perform_ephemeral_wipe=True)
     sched_b1 = opt_b.schedule_release_jobs(peak_4_jobs)
@@ -567,7 +569,17 @@ def drill_macos_host_loss_failover() -> dict[str, Any]:
     assert sched_b1['capacity'] == 4 and sched_b1['queue_wait_total_s'] == 0.0
     assert sched_b1['dropped_required_tests'] == 0
 
-    # Scenario 6: Option B negative check — attempting to reuse an unwiped PR VM MUST fail closed.
+    # Scenario 6: Option B losing a mixed host (1 trusted + 1 PR) -> wipe + reprovision remaining 1 PR to 4 trusted.
+    opt_b_mixed = MacosReleasePoolController(mode='option_b_preemptive', host_count=3)
+    loss_b_mixed = opt_b_mixed.lose_host('mac-host-01', perform_ephemeral_wipe=True)
+    sched_b_mixed = opt_b_mixed.schedule_release_jobs(peak_4_jobs)
+    assert loss_b_mixed['surviving_trusted_slots'] == 4
+    assert len(loss_b_mixed['reprovisioned_slots']) == 1
+    assert opt_b_mixed.cross_trust_violations == 0
+    assert sched_b_mixed['capacity'] == 4 and sched_b_mixed['queue_wait_total_s'] == 0.0
+    assert sched_b_mixed['dropped_required_tests'] == 0
+
+    # Scenario 7: Option B negative check — attempting to reuse an unwiped PR VM MUST fail closed.
     opt_b_bad = MacosReleasePoolController(mode='option_b_preemptive', host_count=3)
     unwiped_refused = False
     try:
@@ -576,20 +588,21 @@ def drill_macos_host_loss_failover() -> dict[str, Any]:
         unwiped_refused = True
     assert unwiped_refused, 'unwiped PR VM promotion must be refused'
 
-    # Scenario 7: Rollback switch AF_ENABLE_DEDICATED_MACOS=false -> routes to hosted macos-15, never drops tests.
+    # Scenario 8: Rollback switch AF_ENABLE_DEDICATED_MACOS=false -> routes to hosted macos-15, never drops tests.
     opt_rb = MacosReleasePoolController(mode='option_a_dedicated', host_count=3, dedicated_enabled=False)
     sched_rb = opt_rb.schedule_release_jobs(peak_4_jobs)
-    assert sched_rb['pool_used'] == 'macos-15'
+    assert sched_rb['pool_used'] == 'macos-15' and sched_rb['status'] == 'completed'
     assert sched_rb['dropped_required_tests'] == 0 and len(sched_rb['completed_jobs']) == 4
 
     return {
         'drill': 'macos_host_loss_failover',
         'passed': True,
-        'scenarios_verified': 7,
+        'scenarios_verified': 8,
         'option_a_single_loss_slots': loss_a1['surviving_trusted_slots'],
         'option_a_overlap5_queue_wait_s': sched_a_overlap['queue_wait_total_s'],
         'option_a_double_loss_queue_wait_s': sched_a2['queue_wait_total_s'],
         'option_b_reprovisioned_slots': loss_b1['reprovisioned_slots'],
+        'option_b_mixed_host_reprovisioned_slots': loss_b_mixed['reprovisioned_slots'],
         'unwiped_pr_reuse_refused': unwiped_refused,
         'rollback_pool': sched_rb['pool_used'],
         'dropped_required_tests': 0,
@@ -697,6 +710,30 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
             'attestation_denied:requires_trusted_workflow_run_issuer',
         ),
         (
+            'release_branch_push_cannot_claim_macos_release_by_branch_name',
+            {
+                'event': 'push',
+                'ref': 'refs/heads/release/v0.16.0-rc.11',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+            },
+            False,
+            'runner_group_denied:macos-release_requires_trusted_ref',
+        ),
+        (
+            'pr_writes_cargo_mirror_cache',
+            {
+                'event': 'pull_request',
+                'ref': 'refs/pull/999/merge',
+                'is_fork': False,
+                'runner_group': 'ubuntu-pr',
+                'cache_op': 'write',
+                'cache_namespace': 'cargo-mirror',
+            },
+            False,
+            'cache_write_denied:cargo-mirror_requires_trusted_writer',
+        ),
+        (
             'trusted_workflow_run_attestation_allowed',
             {
                 'event': 'workflow_run',
@@ -744,6 +781,7 @@ def _run_unittest_selectors(
     script: str,
     tests: tuple[str, ...],
     tmpdir: Path,
+    devrec_target_dir: Path | None = None,
 ) -> dict[str, Any]:
     script_path = worktree_root / script
     if not script_path.is_file():
@@ -753,6 +791,8 @@ def _run_unittest_selectors(
             'passed': False,
             'exit_code': 2,
             'tests_run': 0,
+            'failures': 0,
+            'errors': 0,
             'skipped': 0,
             'duration_s': 0.0,
             'error': f'missing test script: {script}',
@@ -762,6 +802,8 @@ def _run_unittest_selectors(
     env = os.environ.copy()
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env['TMPDIR'] = str(tmpdir)
+    if devrec_target_dir is not None and devrec_target_dir.is_dir():
+        env.setdefault('AF_DEVREC_TARGET_DIR', str(devrec_target_dir))
     # Ensure cargo/rustc in ~/.cargo/bin are discoverable when tests inspect toolchain.
     cargo_bin = str(Path.home() / '.cargo' / 'bin')
     if cargo_bin not in env.get('PATH', '').split(':'):
@@ -854,6 +896,11 @@ def verify_drills(
     if mode not in ('worktree', 'branches'):
         raise DrillContractError(f'unsupported verify mode: {mode}')
 
+    if only_ids is not None:
+        known_ids = {d.drill_id for d in DRILLS}
+        unknown_ids = sorted(only_ids - known_ids)
+        if unknown_ids:
+            raise DrillContractError(f'unknown drill ID(s): {unknown_ids}')
     selected_drills = [d for d in DRILLS if only_ids is None or d.drill_id in only_ids]
     if not selected_drills:
         raise DrillContractError('no drills selected')
@@ -917,6 +964,7 @@ def verify_drills(
                     script=sel.script,
                     tests=sel.tests,
                     tmpdir=sub_tmp,
+                    devrec_target_dir=repo_root / 'target',
                 )
                 res['branch'] = sel.branch
                 res['commit_sha'] = sha
@@ -1025,22 +1073,63 @@ def validate_report(report: dict[str, Any], *, require_all_14: bool = True) -> N
         )
     if report.get('mode') not in ('worktree', 'branches'):
         raise DrillContractError(f"invalid mode: {report.get('mode')!r}")
+    if not isinstance(report.get('generated_at'), str) or not report['generated_at']:
+        raise DrillContractError('missing generated_at timestamp')
+    if not isinstance(report.get('head_sha'), str) or not report['head_sha']:
+        raise DrillContractError('missing head_sha')
     drills = report.get('drills')
     if not isinstance(drills, list) or not drills:
         raise DrillContractError('report.drills must be a non-empty list')
-    if require_all_14 and len(drills) != 14:
-        raise DrillContractError(f'expected 14 drills in report, found {len(drills)}')
-    passed = sum(1 for d in drills if isinstance(d, dict) and d.get('passed') is True)
+    canonical_ids = {d.drill_id for d in DRILLS}
+    seen_ids: set[str] = set()
+    for d in drills:
+        if not isinstance(d, dict) or not isinstance(d.get('drill_id'), str) or not d['drill_id']:
+            raise DrillContractError('malformed drill entry')
+        did = d['drill_id']
+        if did not in canonical_ids:
+            raise DrillContractError(f'unknown drill_id in report: {did!r}')
+        if did in seen_ids:
+            raise DrillContractError(f'duplicate drill_id in report: {did!r}')
+        seen_ids.add(did)
+        if not isinstance(d.get('passed'), bool):
+            raise DrillContractError(f'drill {did} missing boolean passed field')
+        selectors = d.get('selectors')
+        builtin = d.get('builtin')
+        if selectors is not None and not isinstance(selectors, list):
+            raise DrillContractError(f'drill {did} selectors must be a list')
+        if builtin is not None and not isinstance(builtin, dict):
+            raise DrillContractError(f'drill {did} builtin must be an object or null')
+        if d['passed'] is True:
+            if not selectors and builtin is None:
+                raise DrillContractError(f'drill {did} passed=True without selector or builtin evidence')
+            for sel in selectors or ():
+                if not isinstance(sel, dict):
+                    raise DrillContractError(f'drill {did} has malformed selector entry')
+                tests = sel.get('tests')
+                if (
+                    sel.get('passed') is not True
+                    or not isinstance(tests, list)
+                    or not tests
+                    or sel.get('tests_run') != len(tests)
+                    or sel.get('failures', 0) != 0
+                    or sel.get('errors', 0) != 0
+                    or sel.get('skipped', 0) != 0
+                ):
+                    raise DrillContractError(
+                        f'drill {did} claims passed=True but selector evidence is incomplete or failed'
+                    )
+            if builtin is not None and builtin.get('passed') is not True:
+                raise DrillContractError(f'drill {did} claims passed=True but builtin drill did not pass')
+
+    if require_all_14 and seen_ids != canonical_ids:
+        missing = sorted(canonical_ids - seen_ids)
+        raise DrillContractError(f'expected all 14 canonical drills in report; missing={missing}')
+    passed = sum(1 for d in drills if d.get('passed') is True)
     failed = len(drills) - passed
     if report.get('total_drills') != len(drills) or report.get('passed_drills') != passed or report.get('failed_drills') != failed:
         raise DrillContractError('report drill summary counts do not match drills array')
     if report.get('all_passed') != (failed == 0):
         raise DrillContractError('report.all_passed inconsistent with drill outcomes')
-    for d in drills:
-        if not isinstance(d, dict) or not d.get('drill_id'):
-            raise DrillContractError('malformed drill entry')
-        if not isinstance(d.get('passed'), bool):
-            raise DrillContractError(f"drill {d.get('drill_id')} missing boolean passed field")
 
 
 def render_report_markdown(report: dict[str, Any]) -> str:

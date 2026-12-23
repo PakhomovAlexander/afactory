@@ -28,7 +28,7 @@ enabling any cutover switch:
 | Ruleset `23766499` (`main-protect` on `refs/heads/main`) | `pull_request` (`allowed_merge_methods: [merge, squash, rebase]`), `deletion`, `non_fast_forward`. **No `merge_queue` rule.** Stale `DeployKey (always)` bypass still active. | Decide **D2** (Merge Queue with `merge` method + `allow_auto_merge: true` vs fast-forward-only protected release branch); remove retired `DeployKey (always)` bypass per `ADR-2026-11-09`. |
 | Ruleset `27267583` (`main-release-base-safety` on `refs/heads/main`) | Requires **ONLY** `validation / lint` and `af task report` (`integration_id: 15368`). `check (ubuntu-latest)` and `check (macos-latest)` are NOT in the GitHub ruleset (enforced only by `scripts/dev-release.py`). | Keep `validation / lint` + `af task report` during Stage 0–1 shadow mode; in Stage 2 add `ci / gate-verdict` FIRST before removing the legacy two checks (never leave `main` with zero required checks). |
 | Ruleset `26708866` (`af-performance-exclusive-writer`) | Protects `refs/heads/af-performance/**`. | **Preserve untouched.** |
-| Repository variables | Only `AFL_REFERENCE_APPROVED_LOCK`, `AF_PERF_GNU_BUILD_IMAGE`, `AF_PERF_MUSL_BUILD_IMAGE` exist. Zero `AF_ENABLE_*` flags exist. | Provision all 7 `AF_ENABLE_*` rollback switches initialized to conservative Stage 0 values before merging Phase 2 workflows. |
+| Repository variables | Only `AFL_REFERENCE_APPROVED_LOCK`, `AF_PERF_GNU_BUILD_IMAGE`, `AF_PERF_MUSL_BUILD_IMAGE` exist. Zero `AF_ENABLE_*` flags exist. | Provision all 7 plan `AF_ENABLE_*` rollback switches plus `AF_ENABLE_DURABLE_RELEASE_QUEUE` (`step-09`) initialized to conservative Stage 0 values before merging Phase 2 workflows. |
 | Credentials & GitHub App | `RELEASE_PIN_TOKEN` fine-grained PAT (`release.yml`). | Provision single-repo least-privilege GitHub App (`contents: write`, `pull-requests: write`, `checks: write`, `actions: read`) replacing `RELEASE_PIN_TOKEN` (`#1094`). |
 | Self-hosted runners & Environments | `runners: 0`, `environments: 0`. Hosted macOS queue reached `p95 = 38m 56s` (`max = 53m 57s`). | Decide **D3** (Option A: 3 Apple Silicon hosts = 6 dedicated `macos-release` VMs, OR Option B: 3 hosts = 4 trusted + 2 PR VMs with mandatory ephemeral disk wipe on failover); restrict `macos-release` runner group strictly to `main`, `merge_group`, and protected `v*` tags. |
 | Actions Cache usage | `10.04 GB` (`9.35 GiB`) across `13` caches — live at GitHub's 10 GB eviction cliff. | Land `step-03` (`cache-gc.yml` 8.5 GB ceiling + partitioned rolling `sccache` keys) in Stage 0 before enabling archive or release caches. |
@@ -39,7 +39,7 @@ enabling any cutover switch:
 - [ ] **D2 — SHA-Preserving Promotion Mode:** Confirm GitHub Merge Queue (`merge_method: merge`, `allow_auto_merge: true`) OR fast-forward-only protected release branch (`refs/heads/main` fast-forward to validated `pr_head_sha`), plus removal of the retired `DeployKey (always)` bypass from ruleset `23766499`.
 - [ ] **D3 — Dedicated `macos-release` N+1 Pool & Licensing:** Confirm Option A (6 dedicated `macos-release` VMs across 3 hosts; PRs on hosted `macos-15` or separate `macos-pr`) OR Option B (4 trusted + 2 `macos-pr` VMs with mandatory ephemeral disk wipe before reprovisioning), obeying Apple's 2-VM/host virtualization license, and verify hosted macOS concurrency quota/billing.
 - [ ] **D4 — Target Scope:** Confirm release archive targets remain `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `aarch64-apple-darwin` (Intel macOS out of scope; `x86_64-pc-windows-msvc` AFL-reference-only).
-- [ ] **D5 — GitHub App & Rollback Variable Provisioning:** Approve creation of the single-repo GitHub App and all 7 `AF_ENABLE_*` repository variables.
+- [ ] **D5 — GitHub App & Rollback Variable Provisioning:** Approve creation of the single-repo GitHub App and all 8 `AF_ENABLE_*` repository variables (7 plan switches + `AF_ENABLE_DURABLE_RELEASE_QUEUE`).
 
 ---
 
@@ -76,7 +76,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -I -B scripts/ci-negative-drills.py schema-che
   --input target/tmp/drills-report.json
 ```
 
-**Recorded pre-integration branch verification (`2026-12-23T22:35:15Z`, `14/14` PASSED):**
+**Recorded pre-integration branch verification (`2026-12-23T22:46:51Z`, `14/14` PASSED):**
 
 | ID | Blockers | Negative-Test Scenario | Status | Verified Test Evidence |
 |---|---|---|---|---|
@@ -85,14 +85,14 @@ PYTHONDONTWRITEBYTECODE=1 python3 -I -B scripts/ci-negative-drills.py schema-che
 | `NT-03` | B1 | Missing, expired, revoked, or untrusted attestation -> Full validation runs or release blocks explicitly | **PASS** | `scripts/test-release-attestation.py` (`2/2` @ `694a096`) |
 | `NT-04` | B4 | Newer shard attempt fails or crashes before upload (upstream `resolve` did not rerun) -> Attempt ledger invalidates attempt-1 pass | **PASS** | `scripts/test-test-classes.py` (`2/2` @ `11d2ddf`) |
 | `NT-05` | B4, B7 | Hard cancellation or runner loss -> `reconcile-checks.yml` posts terminal `cancelled`/`failure` on `ci / gate-verdict` | **PASS** | `scripts/test-test-classes.py` (`1/1` @ `11d2ddf`); `scripts/test-publish-gate-verdict.py` (`1/1` @ `68b9992`) |
-| `NT-06` | B7 | Invalid Pin `minisign` signature, downgrade, or mismatch against published GitHub Release assets -> Hard rejection | **PASS** | `scripts/test-af-pin.py` (`2/2` @ `68b9992`) |
+| `NT-06` | B7 | Invalid Pin `minisign` signature, downgrade, or mismatch against published GitHub Release assets -> Hard rejection | **PASS** | `scripts/test-af-pin.py` (`3/3` @ `68b9992`) |
 | `NT-07` | B7 | Non-pin change disguised on `release/pin-*` or with `nobuild` label -> Trusted diff classifier routes to full validation or rejects | **PASS** | `scripts/test-af-pin.py` (`2/2` @ `68b9992`); `scripts/test-publish-gate-verdict.py` (`1/1` @ `68b9992`) |
 | `NT-08` | B7 | Stable `reuse_attested == true` with `qualify-exact-payload` skipped or failed -> `publish` guard blocks unconditionally | **PASS** | `scripts/test-release-contract.py` (`3/3` @ `6084787`) |
 | `NT-09` | B7 | Existing draft/release asset differs from signed manifest -> `release-publish.py` blocks pending reconciliation | **PASS** | `scripts/test-release-contract.py` (`1/1` @ `6084787`) |
 | `NT-10` | B1, B7 | Publish succeeds but GitHub API response is lost -> Rerun reconciles durable state without duplicating assets | **PASS** | `scripts/test-release-contract.py` (`1/1` @ `6084787`); `scripts/test-release-attestation.py` (`1/1` @ `694a096`) |
 | `NT-11` | B1, B7 | Downstream Pin PR creation/merge fails after publication -> Resumes at Pin step from `refs/af-release/state` without republishing | **PASS** | `scripts/test-release-attestation.py` (`1/1` @ `694a096`); `scripts/test-dev-release.py` (`1/1` @ `68b9992`) |
 | `NT-12` | B5 | `sccache` HTTP 503 / daemon crash mid-build -> `ci-rustc-wrapper.sh` opens circuit at `K=3` and falls back; genuine `rustc` errors fail immediately | **PASS** | `scripts/test-ci-rustc-wrapper.py` (`2/2` @ `5740c86`) |
-| `NT-13` | B2 | Dedicated `macos-release` host lost -> Surviving 4 trusted VMs (Option A or wiped Option B) absorb peak 4-slot load, or queue/fail transparently; zero dropped tests | **PASS** | builtin `macos_host_loss_failover` (7 scenarios incl. 5-slot cap, double loss, total outage, unwiped-VM refusal, `macos-15` rollback) |
+| `NT-13` | B2 | Dedicated `macos-release` host lost -> Surviving 4 trusted VMs (Option A or wiped Option B) absorb peak 4-slot load, or queue/fail transparently; zero dropped tests | **PASS** | builtin `macos_host_loss_failover` (8 scenarios incl. 5-slot cap, mixed & all-trusted host loss, double loss, total outage, unwiped-VM refusal, `macos-15` rollback) |
 | `NT-14` | B1, B2, B5, B7 | Untrusted PR attempts privileged runner, cache write, or attestation -> Denied by runner group, cache scope, and `workflow_run` trust boundary | **PASS** | `scripts/test-ci-cache-gc.py` (`2/2` @ `5740c86`); `scripts/test-release-attestation.py` (`2/2` @ `694a096`); `scripts/test-af-pin.py` (`1/1` @ `68b9992`); builtin `untrusted_pr_trust_boundary` |
 
 **Post-integration re-verification gate (REQUIRED after merging steps 1–11 onto `main`):**
@@ -161,6 +161,7 @@ multiple risky cutover flips in a single step.
 - `AF_ENABLE_CANONICAL_VERDICT=shadow`
 - `AF_ENABLE_NEXTEST_ARCHIVE=false`
 - `AF_ENABLE_PIN_FAST_PATH=false`
+- `AF_ENABLE_DURABLE_RELEASE_QUEUE=false`
 - `AF_ENABLE_EXACT_SHA_REUSE=false`
 - `AF_ENABLE_DEDICATED_MACOS=false`
 
@@ -207,10 +208,11 @@ Execute in **exact order** (never leave `main` unprotected):
 3. Set `AF_ENABLE_CANONICAL_VERDICT=false` and (if needed) `AF_ENABLE_PIN_FAST_PATH=false`.
 4. Re-run or synchronize an open PR to confirm legacy protection passes. Note: setting `AF_ENABLE_PIN_FAST_PATH=false` routes Pin PRs back to full CI while **retaining unconditional published-asset reconciliation** in `scripts/af-pin.py`.
 
-### Stage 3A — Exact-SHA Attestation Reuse for RC Channel (`AF_ENABLE_EXACT_SHA_REUSE=true`, RC First)
+### Stage 3A — Durable Release Queue & Exact-SHA Attestation Reuse for RC Channel (`AF_ENABLE_DURABLE_RELEASE_QUEUE=true`, `AF_ENABLE_EXACT_SHA_REUSE=true`, RC First)
 
 1. [ ] Confirm `attest-release.yml` has issued valid `af.release-validation-attestation/1` statements in shadow mode across `>= 3` RC merges with `peeled_tag_sha == landed_sha == candidate_attestation.commit_sha`.
-2. [ ] Enable `AF_ENABLE_EXACT_SHA_REUSE=true` for RC releases first (keep Stable on full rebuild until Stage 3A passes).
+2. [ ] Set `AF_ENABLE_DURABLE_RELEASE_QUEUE=true` (enabling `refs/af-release/state` GraphQL `beforeOid` CAS queue, main/tag trigger deduplication, and `reconcile-release.yml`) and `AF_ENABLE_EXACT_SHA_REUSE=true`.
+   - **Operational channel-gating note:** `AF_ENABLE_EXACT_SHA_REUSE` is a boolean repository variable in `scripts/resolve-release.sh`; therefore sequence `>= 3` RC releases before cutting a Stable release (or temporarily keep `AF_ENABLE_EXACT_SHA_REUSE=false` during any intervening Stable release until Stage 3A passes).
 3. [ ] Observe `>= 3` consecutive RC releases verifying:
    - `release.yml` consumes immutable attested tarballs by `(run_id, artifact_id, sha256)` with zero duplicate compilation,
    - `sign-bundle` runs cleanly with `!cancelled()` skip-safe guards when `check` and `build` are skipped,
@@ -219,22 +221,23 @@ Execute in **exact order** (never leave `main` unprotected):
 
 ### Stage 3B — Exact-SHA Attestation Reuse for Stable Channel (Mandatory `qualify-exact-payload`)
 
-1. [ ] Enable Stable reuse under `AF_ENABLE_EXACT_SHA_REUSE=true`.
+1. [ ] Authorize cutting a Stable release with `AF_ENABLE_DURABLE_RELEASE_QUEUE=true` and `AF_ENABLE_EXACT_SHA_REUSE=true` active.
 2. [ ] Verify on the first Stable release that:
    - `sign-bundle` creates/restores the single immutable signed bundle (`release-signed-$tag-$sha`, upload-once),
    - Unprivileged `qualify-exact-payload` **unconditionally executes** against the exact signed tarballs (`AF_TEST_BIN` + `AF_TEST_BIN_SHA256`) for all 3 targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`),
    - `qualify-aggregate` verifies complete-set target-by-suite-by-shard coverage and exact `executable_sha256` parity before `publish` is permitted to run,
    - `publish` reconciles draft/published GitHub Release assets idempotently and hands off to downstream Pin PR without re-publishing on Pin failure.
 
-**Stage 3 rollback:** Set `AF_ENABLE_EXACT_SHA_REUSE=false` — immediately restores full `validate.yml` + fresh `build` in `release.yml` on the next run.
+**Stage 3 rollback:** Set `AF_ENABLE_EXACT_SHA_REUSE=false` (immediately restores full `validate.yml` + fresh `build` in `release.yml` on the next run) and, if queue/dedup issues occur, set `AF_ENABLE_DURABLE_RELEASE_QUEUE=false`.
 
 ---
 
-## 4. Independent Rollback Switch Reference (All 7 Repository Variables)
+## 4. Independent Rollback Switch Reference (All 7 Plan Switches + Durable Queue Switch)
 
 | Repository Variable | Stage 0 | Cutover | Rollback | Fail-Closed Invariant Preserved on Rollback |
 |---|---|---|---|---|
 | `AF_ENABLE_EXACT_SHA_REUSE` | `false` | `true` (Stage 3A/3B) | `false` | Runs full `validate.yml` + fresh `build` in `release.yml`; Stable `qualify-exact-payload` remains mandatory. |
+| `AF_ENABLE_DURABLE_RELEASE_QUEUE` | `false` | `true` (Stage 3A) | `false` | Disables `refs/af-release/state` CAS queue & `reconcile-release.yml` mutations while preserving single-executor concurrency and idempotent publish checks. |
 | `AF_ENABLE_PIN_FAST_PATH` | `false` | `true` (Stage 2) | `false` | Routes Pin PRs to full CI; **never** disables cryptographic or published-release asset reconciliation in `af-pin.py`. |
 | `AF_ENABLE_NEXTEST_ARCHIVE` | `false` | `true` (Stage 1) | `false` | Restores direct per-class `cargo nextest` execution; all test classes & quarantine rules preserved. |
 | `AF_ENABLE_DEDICATED_MACOS` | `false` | `true` (Stage 1) | `false` | Routes macOS legs to hosted `macos-15`; **never** drops required macOS tests. |

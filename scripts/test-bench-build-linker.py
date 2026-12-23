@@ -38,7 +38,8 @@ class BenchBuildLinkerTests(unittest.TestCase):
             fake_home = root / 'home'
             fake_tmp = root / 'custom-tmp'
             fake_cache = fake_home / '.cache' / 'af-target'
-            safe_target = root / 'repo' / 'target' / 'bench-build-linker'
+            # Must be genuinely outside /tmp, fake_tmp, and fake_home/.cache even when default TMPDIR=/tmp.
+            safe_target = REPO_ROOT / 'target' / 'bench-build-linker-unit-test'
 
             with self.assertRaises(BENCH.BenchmarkContractError):
                 BENCH.validate_cargo_target_dir(
@@ -66,6 +67,21 @@ class BenchBuildLinkerTests(unittest.TestCase):
                 ),
                 safe_target.resolve(),
             )
+            # Symlink under repo target/ escaping into /tmp must still be refused after resolve().
+            sym_parent = REPO_ROOT / 'target' / 'tmp'
+            sym_parent.mkdir(parents=True, exist_ok=True)
+            sym_path = sym_parent / f'bench-symlink-escape-{os.getpid()}'
+            sym_path.unlink(missing_ok=True)
+            try:
+                sym_path.symlink_to(Path('/tmp'))
+                with self.assertRaises(BENCH.BenchmarkContractError):
+                    BENCH.validate_cargo_target_dir(
+                        sym_path / 'escaped-target',
+                        home_dir=fake_home,
+                        tmpdir=str(fake_tmp),
+                    )
+            finally:
+                sym_path.unlink(missing_ok=True)
 
     def test_analyze_workspace_metadata_computes_blast_radius_and_recommendations(self):
         fake_metadata = {
@@ -146,6 +162,17 @@ class BenchBuildLinkerTests(unittest.TestCase):
             self.assertEqual(parsed_nd['source_format'], 'cargo-ndjson')
             self.assertEqual([c['name'] for c in parsed_nd['critical_path']], ['af-contracts', 'af-store', 'af'])
 
+            # Pipelined unlocked_rmeta_units uses rmeta_time rather than full parent duration.
+            pipelined = [
+                {'i': 0, 'name': 'af-contracts', 'target': 'lib', 'start': 0.0, 'duration': 4.0, 'rmeta_time': 1.5, 'unlocked_rmeta_units': [1]},
+                {'i': 1, 'name': 'af-store', 'target': 'lib', 'start': 1.5, 'duration': 6.0, 'rmeta_time': 2.0, 'unlocked_rmeta_units': []},
+            ]
+            pipe_html = Path(td) / 'cargo-timing-pipelined.html'
+            pipe_html.write_text(f'<script>const UNIT_DATA = {json.dumps(pipelined)};</script>', encoding='utf-8')
+            parsed_pipe = BENCH.parse_cargo_timings(pipe_html)
+            self.assertAlmostEqual(parsed_pipe['critical_path_duration_s'], 7.5, places=3)
+            self.assertEqual(parsed_pipe['critical_path'][0]['edge_to_next'], 'rmeta')
+
     def test_production_switch_gate_enforces_speedup_rss_debuginfo_and_reproducibility(self):
         base_lld = {
             'linker': 'rust-lld',
@@ -204,6 +231,25 @@ class BenchBuildLinkerTests(unittest.TestCase):
         self.assertFalse(gate_unavail['switch_recommended'])
         self.assertEqual(gate_unavail['target_linker'], 'rust-lld')
 
+        # Partial failure: mold passes debug-test with 1.67x speedup but fails release-lto -> MUST reject switch.
+        rel_lld = {**base_lld, 'profile': 'release-lto'}
+        rel_mold_failed = {
+            'linker': 'mold',
+            'profile': 'release-lto',
+            'threads': 2,
+            'status': 'failed',
+            'reason': 'LTO link error',
+        }
+        gate_partial_fail = BENCH.evaluate_production_switch_gate([base_lld, good_mold, rel_lld, rel_mold_failed])
+        self.assertFalse(gate_partial_fail['switch_recommended'])
+        self.assertEqual(gate_partial_fail['target_linker'], 'rust-lld')
+        self.assertIn('failed', ' '.join(gate_partial_fail['reasons']))
+
+        # Missing matched cell for a second baseline rust-lld cell -> MUST reject switch.
+        gate_unmatched = BENCH.evaluate_production_switch_gate([base_lld, good_mold, rel_lld])
+        self.assertFalse(gate_unmatched['switch_recommended'])
+        self.assertIn('missing measured mold cell', ' '.join(gate_unmatched['reasons']))
+
     def test_inspect_debuginfo_fidelity_fallback_and_missing_binary(self):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / 'no-such-bin'
@@ -227,6 +273,15 @@ class BenchBuildLinkerTests(unittest.TestCase):
             self.assertFalse(res_stripped_dbg['fidelity_ok'])
             self.assertTrue(res_stripped_rel['fidelity_ok'])
 
+            # Missing .debug_line (line table) even when .debug_info is present must fail fidelity.
+            no_line_table = Path(td) / 'no-line-table-bin'
+            no_line_table.write_bytes(b'\x7fELF...fake....debug_info...')
+            with mock.patch.object(BENCH.shutil, 'which', return_value=None):
+                res_no_line = BENCH.inspect_debuginfo_fidelity(no_line_table, expected_debug=True)
+            self.assertFalse(res_no_line['fidelity_ok'])
+            self.assertFalse(res_no_line['has_debug_line'])
+            self.assertTrue(res_no_line['has_debug_info'])
+
     def test_build_linker_rustflags_and_schema_check_fail_closed(self):
         info = {'linker': 'rust-lld', 'fuse_ld_arg': 'lld'}
         dbg_flags = BENCH.build_linker_rustflags(linker_info=info, threads=2, profile='debug-test')
@@ -242,6 +297,14 @@ class BenchBuildLinkerTests(unittest.TestCase):
             BENCH.validate_report({'schema': 'wrong/1', 'generated_at': '2026-12-23T00:00:00Z'})
         with self.assertRaises(BENCH.BenchmarkContractError):
             BENCH.validate_report({'schema': BENCH.SCHEMA, 'generated_at': '2026-12-23T00:00:00Z'})
+        with self.assertRaises(BENCH.BenchmarkContractError):
+            BENCH.validate_report(
+                {
+                    'schema': BENCH.SCHEMA,
+                    'generated_at': '2026-12-23T00:00:00Z',
+                    'timings': {'unit_count': 1, 'critical_path': [{'name': 'a'}], 'total_wall_s': None},
+                }
+            )
         with self.assertRaises(BENCH.BenchmarkContractError):
             BENCH.validate_report(
                 {

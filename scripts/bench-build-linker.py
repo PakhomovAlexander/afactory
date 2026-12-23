@@ -33,7 +33,6 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import shutil
 import statistics
 import subprocess
@@ -51,8 +50,8 @@ DEFAULT_TARGET_DIR = REPO_ROOT / 'target' / 'bench-build-linker'
 # B6 per-link RAM ceiling from IMPLEMENTATION-PLAN.md (2.5 GiB).
 LINK_MAX_RSS_CEILING_KIB = int(2.5 * 1024 * 1024)
 
-UNIT_DATA_RE = re.compile(r'const\s+UNIT_DATA\s*=\s*(\[.*?\]);', re.DOTALL)
-CONCURRENCY_DATA_RE = re.compile(r'const\s+CONCURRENCY_DATA\s*=\s*(\[.*?\]);', re.DOTALL)
+UNIT_DATA_PREFIX_RE = re.compile(r'const\s+UNIT_DATA\s*=\s*')
+CONCURRENCY_DATA_PREFIX_RE = re.compile(r'const\s+CONCURRENCY_DATA\s*=\s*')
 
 SUPPORTED_LINKERS = ('rust-lld', 'mold')
 SUPPORTED_PROFILES = ('debug-test', 'release-lto')
@@ -308,28 +307,37 @@ def collect_workspace_graph(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def parse_cargo_timings(path: Path) -> dict[str, Any]:
+def _extract_js_array(text: str, prefix_re: re.Pattern[str]) -> list[Any] | None:
+    match = prefix_re.search(text)
+    if not match:
+        return None
+    decoder = json.JSONDecoder()
+    try:
+        value, _ = decoder.raw_decode(text, match.end())
+    except json.JSONDecodeError as exc:
+        raise BenchmarkContractError(f'malformed embedded timing JSON array: {exc}') from exc
+    if not isinstance(value, list):
+        raise BenchmarkContractError('embedded timing payload is not a JSON array')
+    return value
+
+
+def parse_cargo_timings(path: Path, *, graph: dict[str, Any] | None = None) -> dict[str, Any]:
     """Parse Cargo timing output from stable HTML (`const UNIT_DATA = [...]`) or JSON/NDJSON."""
     text = path.read_text(encoding='utf-8')
     units: list[dict[str, Any]] = []
     concurrency: list[dict[str, Any]] = []
     source_format = 'unknown'
 
-    html_match = UNIT_DATA_RE.search(text)
-    if html_match:
+    raw_units = _extract_js_array(text, UNIT_DATA_PREFIX_RE)
+    if raw_units is not None:
         source_format = 'cargo-html'
-        raw_units = json.loads(html_match.group(1))
-        if not isinstance(raw_units, list):
-            raise BenchmarkContractError('invalid UNIT_DATA payload in cargo timings HTML')
         for idx, item in enumerate(raw_units):
             if not isinstance(item, dict):
                 continue
             units.append(_normalize_timing_unit(item, fallback_idx=idx))
-        conc_match = CONCURRENCY_DATA_RE.search(text)
-        if conc_match:
-            raw_conc = json.loads(conc_match.group(1))
-            if isinstance(raw_conc, list):
-                concurrency = [c for c in raw_conc if isinstance(c, dict)]
+        raw_conc = _extract_js_array(text, CONCURRENCY_DATA_PREFIX_RE)
+        if raw_conc is not None:
+            concurrency = [c for c in raw_conc if isinstance(c, dict)]
     else:
         stripped = text.strip()
         if not stripped:
@@ -363,7 +371,7 @@ def parse_cargo_timings(path: Path) -> dict[str, Any]:
     if not units:
         raise BenchmarkContractError(f'no timing units parsed from {path}')
 
-    return summarize_timings(units, source_format=source_format, concurrency=concurrency)
+    return summarize_timings(units, source_format=source_format, concurrency=concurrency, graph=graph)
 
 
 def _normalize_timing_unit(item: dict[str, Any], *, fallback_idx: int) -> dict[str, Any]:
@@ -378,13 +386,14 @@ def _normalize_timing_unit(item: dict[str, Any], *, fallback_idx: int) -> dict[s
     rmeta_val = float(rmeta_time) if rmeta_time is not None else None
     codegen_val = max(0.0, duration - rmeta_val) if rmeta_val is not None else None
 
-    unlocked: list[int] = []
-    for key in ('unlocked_units', 'unlocked_rmeta_units'):
-        vals = item.get(key) or []
-        if isinstance(vals, list):
-            for u in vals:
-                if isinstance(u, int) and u not in unlocked:
-                    unlocked.append(u)
+    raw_full = item.get('unlocked_units') or []
+    unlocked_full = sorted({u for u in raw_full if isinstance(u, int)}) if isinstance(raw_full, list) else []
+    raw_rmeta = item.get('unlocked_rmeta_units') or []
+    unlocked_rmeta = (
+        sorted({u for u in raw_rmeta if isinstance(u, int) and u not in unlocked_full})
+        if isinstance(raw_rmeta, list)
+        else []
+    )
 
     features = item.get('features') or []
     return {
@@ -398,7 +407,8 @@ def _normalize_timing_unit(item: dict[str, Any], *, fallback_idx: int) -> dict[s
         'duration': round(duration, 4),
         'rmeta_time': round(rmeta_val, 4) if rmeta_val is not None else None,
         'codegen_time': round(codegen_val, 4) if codegen_val is not None else None,
-        'unlocked_units': sorted(unlocked),
+        'unlocked_units': unlocked_full,
+        'unlocked_rmeta_units': unlocked_rmeta,
         'features': [str(f) for f in features] if isinstance(features, list) else [],
     }
 
@@ -415,31 +425,71 @@ def summarize_timings(
     total_wall = max((u['end'] for u in units), default=0.0)
     total_cpu_time = sum(u['duration'] for u in units)
 
-    # Reconstruct critical path through unlocked_units DAG using start/end timestamps.
-    predecessors: dict[int, list[int]] = {u['i']: [] for u in units}
+    # Reconstruct critical path through full and pipelined rmeta DAG edges.
+    # Full edges carry weight=parent.duration; pipelined rmeta edges carry weight=parent.rmeta_time.
+    predecessors: dict[int, list[tuple[int, float, str]]] = {u['i']: [] for u in units}
+    indegree: dict[int, int] = {u['i']: 0 for u in units}
+    children: dict[int, list[int]] = {u['i']: [] for u in units}
     for u in units:
-        for child_id in u['unlocked_units']:
-            if child_id in predecessors:
-                predecessors[child_id].append(u['i'])
-
-    # Dynamic programming for longest duration path along DAG edges.
-    dp_cost: dict[int, float] = {}
-    dp_prev: dict[int, int | None] = {}
-    ordered = sorted(units, key=lambda u: (u['start'], u['end'], u['i']))
-    for u in ordered:
         uid = u['i']
-        best_prev: int | None = None
-        best_pred_cost = 0.0
-        for pid in predecessors[uid]:
-            if pid in dp_cost and dp_cost[pid] > best_pred_cost:
-                best_pred_cost = dp_cost[pid]
-                best_prev = pid
-        dp_cost[uid] = best_pred_cost + u['duration']
+        for child_id in u['unlocked_units']:
+            if child_id in predecessors and child_id != uid:
+                predecessors[child_id].append((uid, u['duration'], 'full'))
+                children[uid].append(child_id)
+                indegree[child_id] += 1
+        rmeta_w = u['rmeta_time'] if u['rmeta_time'] is not None else u['duration']
+        for child_id in u.get('unlocked_rmeta_units', ()):
+            if child_id in predecessors and child_id != uid:
+                predecessors[child_id].append((uid, rmeta_w, 'rmeta'))
+                children[uid].append(child_id)
+                indegree[child_id] += 1
+
+    # Kahn topological sort with deterministic (start, end, i) priority; append any remainder deterministically.
+    ready = sorted(
+        (uid for uid, deg in indegree.items() if deg == 0),
+        key=lambda uid: (by_id[uid]['start'], by_id[uid]['end'], uid),
+    )
+    topo_order: list[int] = []
+    while ready:
+        uid = ready.pop(0)
+        topo_order.append(uid)
+        for cid in children[uid]:
+            indegree[cid] -= 1
+            if indegree[cid] == 0:
+                ready.append(cid)
+                ready.sort(key=lambda nid: (by_id[nid]['start'], by_id[nid]['end'], nid))
+    if len(topo_order) < len(units):
+        seen_topo = set(topo_order)
+        rest = sorted(
+            (u['i'] for u in units if u['i'] not in seen_topo),
+            key=lambda uid: (by_id[uid]['start'], by_id[uid]['end'], uid),
+        )
+        topo_order.extend(rest)
+
+    # Dynamic programming: dp_start[u] is longest weighted path reaching the start of unit u;
+    # total path ending at u has cost dp_start[u] + u.duration.
+    dp_start: dict[int, float] = {}
+    dp_prev: dict[int, tuple[int, float, str] | None] = {}
+    for uid in topo_order:
+        best_prev: tuple[int, float, str] | None = None
+        best_cost = 0.0
+        for pid, edge_w, edge_kind in predecessors[uid]:
+            if pid in dp_start:
+                cand = dp_start[pid] + edge_w
+                if cand > best_cost:
+                    best_cost = cand
+                    best_prev = (pid, edge_w, edge_kind)
+        dp_start[uid] = best_cost
         dp_prev[uid] = best_prev
 
-    end_node = max(dp_cost, key=lambda uid: (dp_cost[uid], by_id[uid]['end']))
+    end_node = max(
+        topo_order,
+        key=lambda uid: (dp_start[uid] + by_id[uid]['duration'], by_id[uid]['end'], -uid),
+    )
+    crit_duration = round(dp_start[end_node] + by_id[end_node]['duration'], 4)
     crit_chain: list[dict[str, Any]] = []
     cur: int | None = end_node
+    via_edge: str | None = None
     seen_guard: set[int] = set()
     while cur is not None and cur not in seen_guard:
         seen_guard.add(cur)
@@ -453,11 +503,16 @@ def summarize_timings(
                 'duration': u['duration'],
                 'rmeta_time': u['rmeta_time'],
                 'codegen_time': u['codegen_time'],
+                'edge_to_next': via_edge,
             }
         )
-        cur = dp_prev.get(cur)
+        prev_info = dp_prev.get(cur)
+        if prev_info is None:
+            cur = None
+            via_edge = None
+        else:
+            cur, _w, via_edge = prev_info
     crit_chain.reverse()
-    crit_duration = round(sum(c['duration'] for c in crit_chain), 4)
 
     # Aggregate per crate name across targets/units.
     crate_agg: dict[str, dict[str, Any]] = {}
@@ -481,7 +536,7 @@ def summarize_timings(
             entry['total_rmeta_s'] += u['rmeta_time']
         if u['codegen_time'] is not None:
             entry['total_codegen_s'] += u['codegen_time']
-        entry['unlocked_count'] += len(u['unlocked_units'])
+        entry['unlocked_count'] += len(u['unlocked_units']) + len(u.get('unlocked_rmeta_units', ()))
 
     top_crates = sorted(
         (
@@ -544,6 +599,7 @@ def run_cargo_timings(
     jobs: int | None = None,
     clean_first: bool = False,
     allow_external_target_dir: bool = False,
+    graph: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Execute `cargo build --timings` or `cargo test --no-run --timings` and parse output."""
     validated_target = validate_cargo_target_dir(
@@ -585,7 +641,7 @@ def run_cargo_timings(
     if not html_files:
         raise BenchmarkContractError(f'no cargo-timing*.html generated in {timings_dir}')
     latest = html_files[-1]
-    summary = parse_cargo_timings(latest)
+    summary = parse_cargo_timings(latest, graph=graph)
     summary['mode'] = mode
     summary['package'] = package or 'workspace'
     summary['command_wall_s'] = round(wall_s, 4)
@@ -730,7 +786,7 @@ def inspect_debuginfo_fidelity(binary_path: Path, *, expected_debug: bool = True
     sections = sorted(set(sections))
     has_debug_line = any(s in sections for s in ('.debug_line', '.zdebug_line', '__debug_line'))
     has_debug_info = any(s in sections for s in ('.debug_info', '.zdebug_info', '__debug_info'))
-    fidelity_ok = (has_debug_line or has_debug_info) if expected_debug else True
+    fidelity_ok = (has_debug_line and has_debug_info) if expected_debug else True
 
     return {
         'binary_exists': True,
@@ -739,7 +795,7 @@ def inspect_debuginfo_fidelity(binary_path: Path, *, expected_debug: bool = True
         'debug_sections': sections,
         'tool': tool_used,
         'fidelity_ok': fidelity_ok,
-        'detail': 'ok' if fidelity_ok else 'missing .debug_line / .debug_info sections',
+        'detail': 'ok' if fidelity_ok else 'missing required .debug_line and/or .debug_info sections',
     }
 
 
@@ -774,7 +830,8 @@ def evaluate_production_switch_gate(
 ) -> dict[str, Any]:
     """Evaluate whether switching default Linux linker from rust-lld to mold is justified."""
     lld_cells = [r for r in results if r.get('linker') == 'rust-lld' and r.get('status') == 'measured']
-    mold_cells = [r for r in results if r.get('linker') == 'mold' and r.get('status') == 'measured']
+    mold_all = [r for r in results if r.get('linker') == 'mold']
+    mold_cells = [r for r in mold_all if r.get('status') == 'measured']
 
     if not lld_cells:
         return {
@@ -792,6 +849,20 @@ def evaluate_production_switch_gate(
     blockers: list[str] = []
     comparisons: list[dict[str, Any]] = []
     by_key_lld = {(r['profile'], r['threads']): r for r in lld_cells}
+    by_key_mold = {(r['profile'], r['threads']): r for r in mold_cells}
+
+    for mc in mold_all:
+        if mc.get('status') == 'failed':
+            blockers.append(
+                f"mold ({mc.get('profile')}, threads={mc.get('threads')}) failed: "
+                f"{mc.get('reason', 'build/link error')}"
+            )
+
+    for key in sorted(by_key_lld):
+        if key not in by_key_mold:
+            blockers.append(
+                f'missing measured mold cell for baseline rust-lld ({key[0]}, threads={key[1]})'
+            )
 
     for mc in mold_cells:
         key = (mc['profile'], mc['threads'])
@@ -804,9 +875,14 @@ def evaluate_production_switch_gate(
                 f"mold ({mc['profile']}, threads={mc['threads']}) exceeded B6 RSS ceiling "
                 f"({mc['peak_maxrss_kib']} > {max_rss_ceiling_kib} KiB)"
             )
+        if float(mc.get('median_wall_s', 0)) <= 0:
+            blockers.append(
+                f"mold ({mc['profile']}, threads={mc['threads']}) reported non-positive median_wall_s"
+            )
+            continue
         lc = by_key_lld.get(key)
-        if lc and lc.get('median_wall_s', 0) > 0:
-            speedup = round(lc['median_wall_s'] / mc['median_wall_s'], 3) if mc['median_wall_s'] > 0 else 0.0
+        if lc and float(lc.get('median_wall_s', 0)) > 0:
+            speedup = round(lc['median_wall_s'] / mc['median_wall_s'], 3)
             comparisons.append(
                 {
                     'profile': mc['profile'],
@@ -892,6 +968,7 @@ def run_linker_benchmarks(
     package: str = 'af',
     bin_name: str = 'af',
     iterations: int = 2,
+    jobs: int | None = None,
     repo_root: Path = REPO_ROOT,
     allow_external_target_dir: bool = False,
 ) -> dict[str, Any]:
@@ -954,6 +1031,9 @@ def run_linker_benchmarks(
                     cmd = [cargo, 'test', '--locked', '--no-run', '-p', package]
                 else:
                     cmd = [cargo, 'build', '--locked', '--release', '-p', package, '--bin', bin_name]
+                if jobs is not None:
+                    cmd.extend(['-j', str(jobs)])
+                    env['CARGO_BUILD_JOBS'] = str(jobs)
 
                 # Warm compile dependencies once, then measure clean-relink iterations.
                 warm_rc, _, warm_err, _, _ = _run_with_maxrss(cmd, cwd=repo_root, env=env)
@@ -1093,27 +1173,44 @@ def validate_report(report: dict[str, Any]) -> None:
 
     if report.get('timings') is not None:
         t = report['timings']
-        if not isinstance(t.get('unit_count'), int) or t['unit_count'] < 1:
+        if not isinstance(t, dict):
+            raise BenchmarkContractError('timings must be a JSON object')
+        if not isinstance(t.get('unit_count'), int) or isinstance(t.get('unit_count'), bool) or t['unit_count'] < 1:
             raise BenchmarkContractError('timings.unit_count must be >= 1')
         if not isinstance(t.get('critical_path'), list) or not t['critical_path']:
             raise BenchmarkContractError('timings.critical_path must be non-empty')
-        if float(t.get('total_wall_s', -1)) < 0:
-            raise BenchmarkContractError('timings.total_wall_s must be >= 0')
+        wall_val = t.get('total_wall_s')
+        if isinstance(wall_val, bool) or not isinstance(wall_val, (int, float)) or float(wall_val) < 0:
+            raise BenchmarkContractError('timings.total_wall_s must be a non-negative number')
 
     if report.get('linker') is not None:
         lk = report['linker']
+        if not isinstance(lk, dict):
+            raise BenchmarkContractError('linker must be a JSON object')
         if not isinstance(lk.get('results'), list) or not lk['results']:
             raise BenchmarkContractError('linker.results must be non-empty')
         gate = lk.get('production_switch_gate')
         if not isinstance(gate, dict) or not isinstance(gate.get('switch_recommended'), bool):
             raise BenchmarkContractError('linker.production_switch_gate.switch_recommended must be bool')
         for cell in lk['results']:
+            if not isinstance(cell, dict):
+                raise BenchmarkContractError('linker result cell must be an object')
             if cell.get('status') not in ('measured', 'probed', 'unavailable', 'failed'):
                 raise BenchmarkContractError(f"invalid linker cell status: {cell.get('status')!r}")
             if cell['status'] == 'measured':
                 for req in ('median_wall_s', 'peak_maxrss_kib', 'binary_bytes', 'debuginfo', 'reproducible'):
                     if req not in cell:
                         raise BenchmarkContractError(f'measured linker cell missing required field {req!r}')
+                if isinstance(cell['median_wall_s'], bool) or not isinstance(cell['median_wall_s'], (int, float)) or cell['median_wall_s'] <= 0:
+                    raise BenchmarkContractError('measured linker cell median_wall_s must be > 0')
+                if isinstance(cell['peak_maxrss_kib'], bool) or not isinstance(cell['peak_maxrss_kib'], int) or cell['peak_maxrss_kib'] < 0:
+                    raise BenchmarkContractError('measured linker cell peak_maxrss_kib must be int >= 0')
+                if isinstance(cell['binary_bytes'], bool) or not isinstance(cell['binary_bytes'], int) or cell['binary_bytes'] <= 0:
+                    raise BenchmarkContractError('measured linker cell binary_bytes must be int > 0')
+                if not isinstance(cell['reproducible'], bool):
+                    raise BenchmarkContractError('measured linker cell reproducible must be bool')
+                if not isinstance(cell['debuginfo'], dict) or not isinstance(cell['debuginfo'].get('fidelity_ok'), bool):
+                    raise BenchmarkContractError('measured linker cell debuginfo.fidelity_ok must be bool')
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -1263,6 +1360,7 @@ def main(argv: list[str] | None = None) -> int:
     p_linker.add_argument('--package', default='af')
     p_linker.add_argument('--bin-name', default='af')
     p_linker.add_argument('--iterations', type=int, default=2)
+    p_linker.add_argument('--jobs', type=int, default=None)
     p_linker.add_argument('--target-dir', type=Path, default=DEFAULT_TARGET_DIR)
     p_linker.add_argument('--repo-root', type=Path, default=REPO_ROOT)
     p_linker.add_argument('--probe-only', action='store_true', help='Only probe linker availability without building')
@@ -1288,7 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == 'timings':
             graph = collect_workspace_graph(args.repo_root) if args.with_graph else None
             if args.parse_only:
-                timings = parse_cargo_timings(args.parse_only)
+                timings = parse_cargo_timings(args.parse_only, graph=graph)
             else:
                 timings, _ = run_cargo_timings(
                     mode=args.mode,
@@ -1297,8 +1395,8 @@ def main(argv: list[str] | None = None) -> int:
                     package=args.package,
                     jobs=args.jobs,
                     clean_first=args.clean,
+                    graph=graph,
                 )
-            _attach_refactor_priorities(timings, graph)
             report: dict[str, Any] = {'schema': SCHEMA, 'generated_at': _now_utc(), 'timings': timings}
             if graph:
                 report['graph'] = graph
@@ -1343,6 +1441,7 @@ def main(argv: list[str] | None = None) -> int:
                     package=args.package,
                     bin_name=args.bin_name,
                     iterations=args.iterations,
+                    jobs=args.jobs,
                     repo_root=args.repo_root,
                 )
             report = {'schema': SCHEMA, 'generated_at': _now_utc(), 'linker': linker_data}
