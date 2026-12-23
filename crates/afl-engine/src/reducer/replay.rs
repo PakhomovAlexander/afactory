@@ -262,12 +262,12 @@ workflow fold_replay {
     items: List<Text>
   }
   limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
-  step total = for item in in.items acc = 0 {
+  step total = for item in in.items acc count: Int = 0 with (max_items: 4) {
     step ping = call notify.send@1(
       recipient: ["principal:owner@example.com"]
       message: item
     )
-    emit acc + 1
+    emit count + 1
   }
   outputs { total: total }
 }
