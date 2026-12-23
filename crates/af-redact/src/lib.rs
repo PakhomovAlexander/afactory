@@ -227,27 +227,37 @@ fn has_token_param(raw: &str) -> bool {
             .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
             .map_or(0, |pos| pos + 1);
         // Skip code equality comparisons (`token == ...`) without discarding URL/query/assignment
-        // token parameters whose value starts with `=` (e.g. `?token==secret` or `token = =secret`).
-        let is_url_query_param = ident_start > 0
-            && (raw_bytes[ident_start - 1] == b'?'
-                || (raw_bytes[ident_start - 1] == b'&'
-                    && ident_start >= 2
-                    && !raw_bytes[ident_start - 2].is_ascii_whitespace()
-                    && !matches!(raw_bytes[ident_start - 2], b'(' | b'[' | b'{' | b',' | b'!')));
+        // token parameters whose value starts with `=` (e.g. `?token==secret`, `?\ntoken ==secret`,
+        // `token ==secret`, or `token = =secret`).
+        let compact_ident_start = compact[..at]
+            .iter()
+            .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            .map_or(0, |pos| pos + 1);
+        let is_url_query_param = compact_ident_start > 0
+            && (matches!(compact[compact_ident_start - 1], b'?' | b'#')
+                || (compact[compact_ident_start - 1] == b'&'
+                    && !(ident_start > 0
+                        && raw_bytes[ident_start - 1] == b'&'
+                        && (ident_start < 2
+                            || raw_bytes[ident_start - 2].is_ascii_whitespace()
+                            || matches!(
+                                raw_bytes[ident_start - 2],
+                                b'(' | b'[' | b'{' | b',' | b'!'
+                            )))));
         let is_adjacent_eq = raw_bytes.get(eq_raw + 1) == Some(&b'=');
-        let has_eq_spacing = (eq_raw > 0 && raw_bytes[eq_raw - 1].is_ascii_whitespace())
-            || raw_bytes
+        let has_both_eq_spaces = eq_raw > 0
+            && raw_bytes[eq_raw - 1].is_ascii_whitespace()
+            && raw_bytes
                 .get(eq_raw + 2)
                 .is_some_and(u8::is_ascii_whitespace);
-        if is_adjacent_eq && !is_url_query_param && has_eq_spacing {
+        if is_adjacent_eq && !is_url_query_param && has_both_eq_spaces {
             continue;
         }
         // Skip source-code variable declarations (`let token = identity(...)`,
-        // `let worker_token = token.clone()`, etc.) ONLY when the RHS is a bounded non-literal
-        // code expression (no quotes, starts with an identifier/`&`/`*`, and calls a function or
-        // accesses a path via `callee(...)` or `path::item` before any trailing comment). Literal
-        // assignments such as `let token = secret123`, `let token = abc.def.ghi // (production)`,
-        // or `const token = "secret123"` are still withheld.
+        // `let worker_token = token.clone();`) ONLY when terminated by `;` and the RHS is a
+        // bounded code call/path that cannot conceal a token literal (no quotes, no digits in
+        // callee, either `ident(...)`, `Path::fn(...)`, or zero-arg `receiver.method()`, with
+        // balanced closing `)` before `;`). Ambiguous or literal assignments fail closed.
         let before = &raw_bytes[..ident_start];
         if before.last().is_some_and(u8::is_ascii_whitespace) {
             let trimmed = before.trim_ascii_end();
@@ -262,31 +272,43 @@ fn has_token_param(raw: &str) -> bool {
                 || prev_word.eq_ignore_ascii_case(b"var");
             if is_decl {
                 let after_eq = &raw[eq_raw + 1..];
-                let rhs = after_eq.split([';', '\n', '\r']).next().unwrap_or("");
-                let rhs = rhs.split("//").next().unwrap_or(rhs);
-                let rhs = rhs.split("/*").next().unwrap_or(rhs);
-                let rhs = rhs.split('#').next().unwrap_or(rhs).trim();
-                let has_quotes = rhs.contains('"') || rhs.contains('\'') || rhs.contains('`');
-                let starts_code = rhs
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'&' | b'*'));
-                let is_path_byte = |b: &u8| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'&' | b'*')
-                };
-                let is_call = rhs
-                    .find('(')
-                    .is_some_and(|pos| pos > 0 && rhs.as_bytes()[..pos].iter().all(is_path_byte));
-                let is_scoped_path = rhs.find("::").is_some_and(|pos| {
-                    pos > 0
-                        && rhs.as_bytes()[..pos].iter().all(is_path_byte)
-                        && rhs
-                            .as_bytes()
-                            .get(pos + 2)
-                            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-                });
-                if !has_quotes && starts_code && (is_call || is_scoped_path) {
-                    continue;
+                let line = after_eq.split(['\n', '\r']).next().unwrap_or("");
+                let line = line.split("//").next().unwrap_or(line);
+                let line = line.split("/*").next().unwrap_or(line);
+                let line = line.split('#').next().unwrap_or(line);
+                if let Some((stmt, _)) = line.split_once(';') {
+                    let rhs = stmt.trim();
+                    let has_quotes = rhs.contains('"') || rhs.contains('\'') || rhs.contains('`');
+                    let is_alpha_ident = |s: &str| {
+                        !s.is_empty()
+                            && s.as_bytes()
+                                .iter()
+                                .all(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    };
+                    let body = rhs.strip_suffix('?').unwrap_or(rhs);
+                    let is_call = body
+                        .strip_suffix(')')
+                        .and_then(|s| s.split_once('('))
+                        .is_some_and(|(callee, args)| {
+                            let callee = callee.trim_start_matches(['&', '*']);
+                            if is_alpha_ident(callee) {
+                                true
+                            } else if callee.contains("::") {
+                                callee.split("::").all(is_alpha_ident)
+                            } else if args.trim().is_empty() {
+                                callee.split_once('.').is_some_and(|(recv, method)| {
+                                    is_alpha_ident(recv) && is_alpha_ident(method)
+                                })
+                            } else {
+                                false
+                            }
+                        });
+                    let is_scoped_path = body.contains("::")
+                        && !body.contains('.')
+                        && body.split("::").all(is_alpha_ident);
+                    if !has_quotes && (is_call || is_scoped_path) {
+                        continue;
+                    }
                 }
             }
         }
@@ -826,8 +848,12 @@ mod embedded_credential_tests {
         assert!(carries_auth_material(b"token=0123456789abcdefghij\n"));
         assert!(carries_auth_material(b"token = secret123\n"));
         assert!(carries_auth_material(b"token = =secret\n"));
+        assert!(carries_auth_material(b"token ==secret\n"));
         assert!(carries_auth_material(b"let token = secret123;\n"));
         assert!(carries_auth_material(b"let token = abc.def.ghi;\n"));
+        assert!(carries_auth_material(
+            b"let token = abc.def.ghi(production);\n"
+        ));
         assert!(carries_auth_material(
             b"let token = abc.def.ghi // (production)\n"
         ));
@@ -847,6 +873,12 @@ mod embedded_credential_tests {
         ));
         assert!(carries_auth_material(
             b"https://example.com/callback?a=1&token==secret"
+        ));
+        assert!(carries_auth_material(
+            b"https://example.com/?\ntoken ==secret123"
+        ));
+        assert!(carries_auth_material(
+            b"https://example.com/?\ntoken == secret123"
         ));
         assert!(carries_auth_material(b"access_token=FIXTURE_SECRET\n"));
         assert!(carries_auth_material(b"refresh_token=FIXTURE_SECRET\n"));

@@ -822,19 +822,18 @@ fn output(
                     .get("version")
                     .and_then(Value::as_i64)
                     .is_some_and(|v| v >= 0);
-                // Validate populated `value` against `Optional<value_type>` without lossy
-                // unwrapping so nested `Optional` values (e.g. `{"some": null}` vs `null`, or
-                // `{"some": {"some": "x"}}`) preserve every optional layer during simulation.
+                // Validate populated `value` against `Optional<value_type>`. In strict mode,
+                // require the runtime's outer `{"some": inner}` wrapper so nested `Optional`
+                // values (e.g. `{"some": {"some": "x"}}`, `{"some": null}`) cannot silently drop
+                // an optional layer.
                 let value_matches = |v: &Value| -> bool {
                     if v.is_null() {
                         return false;
                     }
-                    if let Some(inner) = values::unwrap_some(v)
-                        && memory_value_type.is_none_or(|vt| values::typed(inner, vt, strict))
-                    {
-                        return true;
+                    if let Some(inner) = values::unwrap_some(v) {
+                        return memory_value_type.is_none_or(|vt| values::typed(inner, vt, strict));
                     }
-                    memory_value_type.is_none_or(|vt| values::typed(v, vt, strict))
+                    !strict && memory_value_type.is_none_or(|vt| values::typed(v, vt, strict))
                 };
                 let found_ok = match fields.get("found") {
                     Some(Value::Bool(true)) => fields.get("value").is_some_and(value_matches),

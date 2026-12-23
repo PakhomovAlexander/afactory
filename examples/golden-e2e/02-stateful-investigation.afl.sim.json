@@ -46,7 +46,7 @@
         "loop@0/par_log/r_log": { "handle": "r_log-0" },
         "loop@0/par_log/e_log": { "handle": "e_log-0" },
         "loop@0/advance_phase": { "committed": true, "version": 1 },
-        "loop@1/prev_kv": { "found": true, "value": "Round 0 runtime", "version": 1 },
+        "loop@1/prev_kv": { "found": true, "value": { "some": "Round 0 runtime" }, "version": 1 },
         "loop@1/recent_log": { "entries": ["r0", "e0"], "summary": "2 entries from round 0" },
         "loop@1/analysts/runtime": { "blockers": 0, "summary": "Round 1 runtime: replay handles interrupted worktree release cleanly." },
         "loop@1/analysts/engine": { "blockers": 0, "summary": "Round 1 engine: cas_put rejects stale expected_version deterministically." },
@@ -55,7 +55,7 @@
         "loop@1/par_log/r_log": { "handle": "r_log-1" },
         "loop@1/par_log/e_log": { "handle": "e_log-1" },
         "loop@1/advance_phase": { "committed": true, "version": 2 },
-        "final_kv": { "found": true, "value": "Round 1 runtime", "version": 2 },
+        "final_kv": { "found": true, "value": { "some": "Round 1 runtime" }, "version": 2 },
         "final_log": { "entries": ["r0", "e0", "r1", "e1"], "summary": "4 non-duplicate findings across 2 rounds" },
         "verdict": { "accepted": true, "reason": "Verified v0->v2 CAS progression and 4 non-duplicate findings." },
         "rm_wt": { "released": true }

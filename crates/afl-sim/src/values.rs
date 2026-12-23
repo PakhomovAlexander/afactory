@@ -70,7 +70,7 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
         "optional" => {
             value.is_null()
                 || unwrap_some(value).is_some_and(|inner| typed(inner, spec, strict))
-                || typed(value, spec, strict)
+                || (!strict && typed(value, spec, strict))
         }
         "tuple" => spec
             .as_array()

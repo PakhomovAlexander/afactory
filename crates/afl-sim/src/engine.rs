@@ -1511,7 +1511,7 @@ workflow kv_mem_check {
                     },
                     "inputs": {},
                     "mocks": {
-                        "read": { "found": true, "value": "Round 0 runtime", "version": 1 },
+                        "read": { "found": true, "value": { "some": "Round 0 runtime" }, "version": 1 },
                         "write": { "committed": true, "version": 2 },
                         "fan/a": { "handle": "h-1" },
                         "fan/b": { "handle": "h-1b" }
@@ -1520,7 +1520,7 @@ workflow kv_mem_check {
                         "status": "succeeded",
                         "outputs": {
                             "found": true,
-                            "prior_value": "Round 0 runtime",
+                            "prior_value": { "some": "Round 0 runtime" },
                             "prior_version": 1,
                             "committed": true,
                             "new_version": 2

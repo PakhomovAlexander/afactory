@@ -554,4 +554,44 @@ workflow nested_optional_memory {
         let report = suite.run(&compiled.ir, 1, false).pop().unwrap();
         assert!(report.passed, "case {name}: {}", report.failure_summary());
     }
+
+    // Strict mode must reject a missing outer `some` wrapper on nested Optional kv.get.
+    for (name, bad_read) in [
+        (
+            "missing_outer_some_layer",
+            json!({"found": true, "value": {"some": "x"}, "version": 1}),
+        ),
+        (
+            "bare_value_without_some_wrapper",
+            json!({"found": true, "value": "x", "version": 1}),
+        ),
+    ] {
+        let suite = Suite::parse(
+            &json!({
+                "schema": "afl/sim-suite@1",
+                "scenario": "nested_optional_memory",
+                "mocks_mode": "strict",
+                "policy": {},
+                "trust": {"owners": {}},
+                "cases": [{
+                    "name": name,
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "read": bad_read,
+                        "recent": {"entries": [], "summary": "ok"}
+                    },
+                    "expect": {"status": "succeeded"}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = suite.run(&compiled.ir, 1, false).pop().unwrap();
+        assert!(
+            !report.passed && report.failure_summary().contains("E0803"),
+            "case {name} should fail with E0803, got: {}",
+            report.failure_summary()
+        );
+    }
 }
