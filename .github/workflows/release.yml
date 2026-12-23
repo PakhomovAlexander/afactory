@@ -87,6 +87,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+      - name: Prepare hosted Linux disk capacity
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-disk.py
       - name: Install the pinned Rust toolchain and target
         # With the components rust-toolchain.toml declares: without them the first cargo
         # invocation makes rustup install them into the toolchain it just wrote, and that
@@ -122,9 +125,17 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$CROSS" == "none" ]]; then
-            python3 scripts/ci-step.py release-build cargo build --release --locked --bin af --target "$TARGET"
+            if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+              export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$PWD/scripts/ci-linker-wrapper.sh"
+            fi
+            python3 -I scripts/worker-admission.py supervise -- \
+              python3 scripts/ci-step.py release-build cargo build --release --locked --bin af --target "$TARGET"
           else
-            python3 scripts/ci-step.py release-build cargo zigbuild --release --locked --bin af --target "$TARGET"
+            # Acquire a portable linker slot around cargo-zigbuild without breaking its internal zig shim.
+            python3 -I scripts/worker-admission.py supervise --no-configure-linker -- \
+              python3 scripts/ci-step.py release-build \
+              python3 -I scripts/ci-linker-wrapper.py --exec -- \
+              cargo zigbuild --release --locked --bin af --target "$TARGET"
           fi
       - name: Prove, plan, and package
         shell: bash

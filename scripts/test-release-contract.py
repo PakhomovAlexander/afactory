@@ -774,6 +774,9 @@ else:
 
             executable(scripts / 'release-smoke.sh',
                        'os.execv(sys.argv[1], [sys.argv[1], *' + repr(smoke_args) + '])\n')
+            executable(scripts / 'worker-admission.py',
+                       'idx = sys.argv.index("--")\n'
+                       'os.execvp(sys.argv[idx + 1], sys.argv[idx + 1:])\n')
             executable(scripts / 'ci-step.py', '')
 
             def run(body, target, runner, cross, **overrides):
@@ -799,11 +802,27 @@ sys.exit(int(os.environ['BINARY_EXIT']))
                         executable(bin_dir / emulator, 'os.execv(sys.argv[1], sys.argv[1:])\n')
                     result, calls = run(workflow_text.block(build, 'run'), target, runner, cross)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(calls, [[
-                        'scripts/ci-step.py', 'release-build', 'cargo',
-                        'build' if cross == 'none' else 'zigbuild',
-                        '--release', '--locked', '--bin', 'af', '--target', target,
-                    ]])
+                    if cross == 'none':
+                        expected_step = [
+                            'scripts/ci-step.py', 'release-build', 'cargo', 'build',
+                            '--release', '--locked', '--bin', 'af', '--target', target,
+                        ]
+                        expected_build_calls = [
+                            ['scripts/worker-admission.py', 'supervise', '--', 'python3', *expected_step],
+                            expected_step,
+                        ]
+                    else:
+                        expected_step = [
+                            'scripts/ci-step.py', 'release-build',
+                            'python3', '-I', 'scripts/ci-linker-wrapper.py', '--exec', '--',
+                            'cargo', 'zigbuild', '--release', '--locked', '--bin', 'af', '--target', target,
+                        ]
+                        expected_build_calls = [
+                            ['scripts/worker-admission.py', 'supervise', '--no-configure-linker',
+                             '--', 'python3', *expected_step],
+                            expected_step,
+                        ]
+                    self.assertEqual(calls, expected_build_calls)
                     result, calls = run(recipe, target, runner, cross)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     wrapper = runner_temp / 'run-af'

@@ -327,10 +327,11 @@ def main():
         (repo / 'scripts').mkdir()
         (repo / '.config').mkdir()
         (repo / 'tests').mkdir()
-        for name in ['verify.sh', 'verify-body.sh', 'gate-owner.py', 'nextest-gate.py',
+        for name in ['verify.sh', 'verify-body.sh', 'gate-owner.py', 'worker-admission.py',
+                     'ci-linker-wrapper.py', 'ci-linker-wrapper.sh', 'nextest-gate.py',
                      'ci-step.py', 'test-time-report.py', 'test-classes.py',
                      'gate_test_evidence.py']:
-            shutil.copyfile(ROOT / 'scripts' / name, repo / 'scripts' / name)
+            shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
         # The test recipe starts nextest through the quarantine exclusion, which reads these.
         shutil.copyfile(ROOT / '.config/nextest.toml', repo / '.config/nextest.toml')
         shutil.copyfile(ROOT / 'scripts/devrec_records.py', repo / 'scripts/devrec_records.py')
