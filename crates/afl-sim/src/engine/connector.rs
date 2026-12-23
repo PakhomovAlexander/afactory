@@ -776,33 +776,60 @@ fn output(
                         .all(|k| matches!(k.as_str(), "summary" | "entries"))
             }
             "@std/memory@1.event_log.append_entry@1" => {
-                fields.len() == 1
-                    && (fields.get("seq").is_some_and(Value::is_i64)
-                        || (deferred
-                            && (fields.get("handle").is_some_and(Value::is_string)
-                                || fields.get("deferred").is_some_and(Value::is_boolean))))
+                if deferred {
+                    fields.len() == 1
+                        && fields
+                            .get("handle")
+                            .and_then(Value::as_str)
+                            .is_some_and(|h| !h.is_empty())
+                } else {
+                    fields.len() == 1
+                        && fields
+                            .get("seq")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|s| s >= 0)
+                }
             }
             "@std/memory@1.kv.get@1" => {
-                fields.get("version").is_some_and(Value::is_i64)
-                    && if mode == Mode::Strict {
-                        fields.get("found").is_some_and(Value::is_boolean)
-                            && fields.contains_key("value")
-                    } else {
-                        fields.get("found").is_none_or(Value::is_boolean)
+                let version_ok = fields
+                    .get("version")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|v| v >= 0);
+                let found_ok = match fields.get("found") {
+                    Some(Value::Bool(true)) => {
+                        fields.get("value").is_some_and(|v| !v.is_null())
                     }
+                    Some(Value::Bool(false)) => {
+                        if mode == Mode::Strict {
+                            fields.get("value").is_some_and(Value::is_null)
+                        } else {
+                            fields.get("value").is_none_or(Value::is_null)
+                        }
+                    }
+                    Some(_) => false,
+                    None => mode != Mode::Strict,
+                };
+                version_ok
+                    && found_ok
                     && fields
                         .keys()
                         .all(|k| matches!(k.as_str(), "version" | "value" | "found"))
             }
             "@std/memory@1.kv.put@1" => {
                 fields.len() == 1
-                    && (fields.get("version").is_some_and(Value::is_i64)
+                    && (fields
+                        .get("version")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|v| v >= 0)
                         || (deferred && fields.get("deferred").is_some_and(Value::is_boolean)))
             }
             "@std/memory@1.kv.cas_put@1" => {
                 fields.len() == 2
                     && fields.get("committed").is_some_and(Value::is_boolean)
-                    && fields.get("version").is_some_and(Value::is_i64)
+                    && fields
+                        .get("version")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|v| v >= 0)
             }
             "@std/memory@1.kv.delete@1" => {
                 fields.len() == 1

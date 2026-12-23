@@ -223,9 +223,11 @@ fn has_token_param(raw: &str) -> bool {
         if compact.get(at + needle.len()) == Some(&b'=') {
             continue;
         }
-        // Skip source-code variable declarations (`let token = ...`, `let mut token = ...`,
-        // `let worker_token = ...`, `const token = ...`, `var token = ...`) where whitespace
-        // separates the declaration keyword from the identifier containing `token`.
+        // Skip source-code variable declarations (`let token = identity(...)`,
+        // `let worker_token = token.clone()`, etc.) ONLY when the RHS is a non-literal code
+        // expression (no quotes, starts with an identifier/`&`/`*`, and calls a function or
+        // accesses a field/path via `(`, `.`, or `::`). Literal assignments such as
+        // `let token = secret123` or `const token = "secret123"` are still withheld.
         let raw_start = orig_offsets[at];
         let raw_bytes = raw.as_bytes();
         let ident_start = raw_bytes[..raw_start]
@@ -240,12 +242,27 @@ fn has_token_param(raw: &str) -> bool {
                 .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
                 .map_or(0, |pos| pos + 1);
             let prev_word = &trimmed[word_start..];
-            if prev_word.eq_ignore_ascii_case(b"let")
+            let is_decl = prev_word.eq_ignore_ascii_case(b"let")
                 || prev_word.eq_ignore_ascii_case(b"mut")
                 || prev_word.eq_ignore_ascii_case(b"const")
-                || prev_word.eq_ignore_ascii_case(b"var")
-            {
-                continue;
+                || prev_word.eq_ignore_ascii_case(b"var");
+            if is_decl {
+                let eq_raw = orig_offsets[at + needle.len() - 1];
+                let after_eq = &raw[eq_raw + 1..];
+                let rhs = after_eq
+                    .split([';', '\n', '\r'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let has_quotes = rhs.contains('"') || rhs.contains('\'') || rhs.contains('`');
+                let starts_code = rhs
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'&' | b'*'));
+                let is_call_or_path = rhs.contains('(') || rhs.contains('.') || rhs.contains("::");
+                if !has_quotes && starts_code && is_call_or_path {
+                    continue;
+                }
             }
         }
         return true;
@@ -783,6 +800,8 @@ mod embedded_credential_tests {
         ));
         assert!(carries_auth_material(b"token=0123456789abcdefghij\n"));
         assert!(carries_auth_material(b"token = secret123\n"));
+        assert!(carries_auth_material(b"let token = secret123;\n"));
+        assert!(carries_auth_material(b"const token = \"secret123\";\n"));
         assert!(carries_auth_material(
             b"https://example.com/cb?to\nken=secret123"
         ));

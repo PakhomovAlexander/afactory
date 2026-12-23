@@ -1523,8 +1523,8 @@ impl Reducer<'_> {
             match self.block(ops, path, &mut nested, journal)? {
                 Control::Emit(next) | Control::Continue(next) => {
                     acc = next;
+                    acc_roots.clear();
                     if !nested.exit_bench_roots.is_empty() {
-                        acc_roots.clear();
                         rekey_bench_roots(
                             &nested.exit_bench_roots,
                             "$exit",
