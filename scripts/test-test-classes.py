@@ -4162,6 +4162,171 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         with self.assertRaisesRegex(dr.Refusal, 'checks_rejected'):
             ctrl_failed_resolve.validation_plan_artifact(selected_a2)
 
+    def test_reconciler_handles_main_advancement_label_edits_pr_lines_refresh_and_forged_markers(self):
+        al = self.al
+        sha = self.CANDIDATE_SHA
+        base_sha_old = '8' * 40
+        base_sha_new = '9' * 40
+        t0 = '2026-12-23T08:00:00+00:00'
+        t1 = '2026-12-23T08:05:00+00:00'
+
+        def ledger_ok(run_id, attempt):
+            return {
+                'schema': al.LEDGER_VERDICT_SCHEMA,
+                'status': 'verified',
+                'run_id': run_id,
+                'current_attempt': attempt,
+                'candidate_sha': sha,
+                'plan_sha256': '1' * 64,
+                'cells': {},
+            }
+
+        # 1. Unrelated merge advancing main (base.sha changes, base.ref stays 'main') MUST NOT
+        # invalidate a green PR or deadlock open PRs.
+        pr_base1 = {
+            'number': 55, 'body': 'report\n<!-- af-pr-lines:v1 -->\nold\n<!-- /af-pr-lines -->',
+            'labels': [{'name': 'release:fast'}],
+            'base': {'ref': 'main', 'sha': base_sha_old}, 'draft': False,
+        }
+        pr_base2 = {**pr_base1, 'base': {'ref': 'main', 'sha': base_sha_new}}
+        wfs_green = {
+            'CI': [{'id': 100, 'run_attempt': 1, 'head_sha': sha, 'status': 'completed',
+                    'conclusion': 'success', 'updated_at': t0}],
+            'PR report': [{'id': 200, 'run_attempt': 1, 'head_sha': sha, 'status': 'completed',
+                           'conclusion': 'success', 'updated_at': t0}],
+        }
+        snap1 = al.build_candidate_snapshot(sha, wfs_green, pr=pr_base1)
+        res1 = al.reconcile_candidate(None, snap1, ledger_verdict=ledger_ok(100, 1), now=t0)
+        self.assertEqual(res1['state']['verdict_conclusion'], 'success')
+
+        snap_main_moved = al.build_candidate_snapshot(sha, wfs_green, pr=pr_base2)
+        self.assertEqual(snap_main_moved['generation_digest'], snap1['generation_digest'])
+        res_main_moved = al.reconcile_candidate(res1['state'], snap_main_moved, ledger_verdict=ledger_ok(100, 1), now=t1)
+        self.assertEqual(res_main_moved['state']['verdict_conclusion'], 'success')
+        self.assertEqual(res_main_moved['state']['candidate_generation'], 1)
+
+        # Retargeting base.ref (main -> release/0.16) DOES invalidate both CI and PR report!
+        pr_retarget = {**pr_base1, 'base': {'ref': 'release/0.16', 'sha': base_sha_new}}
+        snap_retarget = al.build_candidate_snapshot(sha, wfs_green, pr=pr_retarget)
+        res_retarget = al.reconcile_candidate(res1['state'], snap_retarget, ledger_verdict=ledger_ok(100, 1), now=t1)
+        self.assertEqual(res_retarget['state']['verdict_status'], 'in_progress')
+        self.assertEqual(set(res_retarget['state']['awaiting_workflows']), {'CI', 'PR report'})
+
+        # 2. Label edit requires CI (NOT PR report) to advance, so it never deadlocks PR report!
+        pr_relabeled = {**pr_base1, 'labels': [{'name': 'release:full'}]}
+        snap_relabeled = al.build_candidate_snapshot(sha, wfs_green, pr=pr_relabeled)
+        res_relabeled = al.reconcile_candidate(res1['state'], snap_relabeled, ledger_verdict=ledger_ok(100, 1), now=t1)
+        self.assertEqual(res_relabeled['state']['verdict_status'], 'in_progress')
+        self.assertEqual(set(res_relabeled['state']['awaiting_workflows']), {'CI'})
+        # Once CI run 101 passes (while PR report stays at 200), verdict becomes success!
+        snap_ci_101 = al.build_candidate_snapshot(
+            sha,
+            {
+                'CI': [{'id': 101, 'run_attempt': 1, 'head_sha': sha, 'status': 'completed',
+                        'conclusion': 'success', 'updated_at': t1}],
+                'PR report': wfs_green['PR report'],
+            },
+            pr=pr_relabeled,
+        )
+        res_ci_101 = al.reconcile_candidate(res_relabeled['state'], snap_ci_101, ledger_verdict=ledger_ok(101, 1), now=t1)
+        self.assertEqual(res_ci_101['state']['verdict_conclusion'], 'success')
+        self.assertEqual(res_ci_101['state']['awaiting_workflows'], {})
+
+        # 3. ADR-0270 PR report lines-block auto-refresh while in_progress does NOT deadlock;
+        # post-completion edit to the lines block or any edit outside it DOES invalidate!
+        snap_pr_running = al.build_candidate_snapshot(
+            sha,
+            {
+                'CI': wfs_green['CI'],
+                'PR report': [{'id': 200, 'run_attempt': 1, 'head_sha': sha, 'status': 'in_progress',
+                               'conclusion': None, 'updated_at': t0}],
+            },
+            pr=pr_base1,
+        )
+        res_running = al.reconcile_candidate(None, snap_pr_running, now=t0)
+        pr_lines_refreshed = {
+            **pr_base1,
+            'body': 'report\n<!-- af-pr-lines:v1 -->\nrefreshed-by-pr-report\n<!-- /af-pr-lines -->',
+        }
+        snap_pr_done = al.build_candidate_snapshot(sha, wfs_green, pr=pr_lines_refreshed)
+        res_refreshed = al.reconcile_candidate(res_running['state'], snap_pr_done, ledger_verdict=ledger_ok(100, 1), now=t1)
+        self.assertEqual(res_refreshed['state']['verdict_conclusion'], 'success')
+        self.assertEqual(res_refreshed['state']['awaiting_workflows'], {})
+
+        # Post-completion edit to af-pr-lines block invalidates and awaits PR report > 200!
+        pr_lines_post_edit = {
+            **pr_base1,
+            'body': 'report\n<!-- af-pr-lines:v1 -->\nmanual-edit\n<!-- /af-pr-lines -->',
+        }
+        snap_post_edit = al.build_candidate_snapshot(sha, wfs_green, pr=pr_lines_post_edit)
+        res_post_edit = al.reconcile_candidate(res_refreshed['state'], snap_post_edit, ledger_verdict=ledger_ok(100, 1), now=t1)
+        self.assertEqual(res_post_edit['state']['verdict_status'], 'in_progress')
+        self.assertIn('PR report', res_post_edit['state']['awaiting_workflows'])
+
+        # Edit outside af-pr-lines even while PR report was in_progress still awaits a newer run!
+        pr_core_edit = {
+            **pr_base1,
+            'body': 'changed-task-report\n<!-- af-pr-lines:v1 -->\nold\n<!-- /af-pr-lines -->',
+        }
+        snap_core_edit = al.build_candidate_snapshot(sha, wfs_green, pr=pr_core_edit)
+        res_core_edit = al.reconcile_candidate(res_running['state'], snap_core_edit, ledger_verdict=ledger_ok(100, 1), now=t1)
+        self.assertEqual(res_core_edit['state']['verdict_status'], 'in_progress')
+        self.assertIn('PR report', res_core_edit['state']['awaiting_workflows'])
+
+        # 4. Synthetic merge commit verification accepts main advancing (compare status == 'ahead')
+        # and refuses diverged/forged merge bases!
+        plan = tc.resolve(['test:functional'], 'pr', self.SOURCE_SHA)
+        live_pr = {'head': {'ref': 'feat/x', 'sha': sha}, 'base': {'ref': 'main', 'sha': base_sha_new},
+                   'labels': [{'name': 'test:functional'}]}
+        trusted_plan, platforms = al.resolve_expected_plan_from_trusted_policy(
+            {'event': 'pull_request'},
+            head_sha=sha,
+            pr=live_pr,
+            candidate_plan=plan,
+            resolve_fn=tc.resolve,
+            event_context_fn=tc.event_context,
+            commit_lookup_fn=lambda s: {'sha': s, 'parents': [{'sha': base_sha_old}, {'sha': sha}]},
+            compare_commits_fn=lambda b, h: {'status': 'ahead'} if (b, h) == (base_sha_old, base_sha_new) else {'status': 'diverged'},
+        )
+        self.assertEqual(trusted_plan, plan)
+        self.assertEqual(platforms, ['Linux'])
+
+        with self.assertRaisesRegex(al.LedgerError, 'is not an ancestor of live PR base'):
+            al.resolve_expected_plan_from_trusted_policy(
+                {'event': 'pull_request'},
+                head_sha=sha,
+                pr=live_pr,
+                candidate_plan=plan,
+                resolve_fn=tc.resolve,
+                event_context_fn=tc.event_context,
+                commit_lookup_fn=lambda s: {'sha': s, 'parents': [{'sha': base_sha_old}, {'sha': sha}]},
+                compare_commits_fn=lambda b, h: {'status': 'diverged'},
+            )
+
+        # 5. Forged higher-ID check run with invalid HMAC cannot reset or hide authentic state!
+        hmac_key = 'reconciler-secret-key'
+        authentic_marker = al.encode_generation_marker(res_post_edit['state'], hmac_key=hmac_key)
+
+        class ForgedOverlayClient:
+            def list_check_runs(self, head_sha, check_name=None):
+                return [
+                    {
+                        'id': 100, 'name': al.CANONICAL_CHECK_NAME, 'status': 'in_progress',
+                        'output': {'summary': authentic_marker},
+                    },
+                    {
+                        'id': 999, 'name': al.CANONICAL_CHECK_NAME, 'status': 'completed',
+                        'conclusion': 'success',
+                        'output': {'summary': al.encode_generation_marker(res1['state'])},
+                    },
+                ]
+
+        recovered_state, is_auth = al._fetch_authenticated_state(
+            ForgedOverlayClient(), sha, hmac_key=hmac_key,
+        )
+        self.assertTrue(is_auth)
+        self.assertEqual(recovered_state, res_post_edit['state'])
+
 
 if __name__ == '__main__':
     unittest.main()

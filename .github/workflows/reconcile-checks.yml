@@ -87,7 +87,7 @@ jobs:
           "${args[@]}"
       - name: Install pinned minimal Rust toolchain for DevRec verification
         if: steps.preflight.outputs.needs_verification == 'true'
-        run: rustup toolchain install 1.88.0 --profile minimal
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
       - name: Reconcile candidate generation, attempt ledger and orphaned checks
         env:
           GH_TOKEN: ${{ secrets.AF_RECONCILER_TOKEN || github.token }}

@@ -68,6 +68,7 @@ RUN_URL_RE = re.compile(r'/actions/runs/([0-9]+)(?:/|$)')
 GENERATION_MARKER_PREFIX = '<!-- af-candidate-generation:v1 '
 GENERATION_HMAC_INFIX = ' hmac=sha256:'
 GENERATION_MARKER_SUFFIX = ' -->'
+PR_LINES_BLOCK_RE = re.compile(r'<!-- af-pr-lines:v1 -->.*?<!-- /af-pr-lines -->', re.DOTALL)
 
 HEX64_RE = re.compile(r'^[a-f0-9]{64}$')
 SHA_RE = re.compile(r'^[a-f0-9]{40,64}$')
@@ -1203,20 +1204,28 @@ def _now_utc(now=None):
 
 
 def pr_state_fingerprint(pr):
-    """Canonical same-SHA PR metadata fingerprint (detects same-SHA description/label/base edits)."""
+    """Canonical same-SHA PR metadata fingerprint (detects same-SHA description/label/base-ref edits).
+
+    Tracks base_ref (target branch) rather than volatile base_sha (which advances on every
+    unrelated merge to main without triggering CI or PR report). Tracks both the full body and
+    the body with the ADR-0270 af-pr-lines block stripped so PR report's own lines refresh does
+    not deadlock while post-completion or non-lines edits still invalidate prior runs.
+    """
     if pr is None:
         return None
     body = pr.get('body') or ''
+    body_core = PR_LINES_BLOCK_RE.sub('', body)
     labels = sorted({
         (item['name'] if isinstance(item, dict) else str(item))
         for item in pr.get('labels', [])
     })
-    base_sha = (pr.get('base') or {}).get('sha') if isinstance(pr.get('base'), dict) else pr.get('base_sha')
+    base_ref = (pr.get('base') or {}).get('ref') if isinstance(pr.get('base'), dict) else pr.get('base_ref')
     return {
         'number': pr.get('number'),
-        'base_sha': base_sha,
+        'base_ref': base_ref,
         'draft': bool(pr.get('draft', False)),
         'body_sha256': hashlib.sha256(body.encode('utf-8')).hexdigest(),
+        'body_core_sha256': hashlib.sha256(body_core.encode('utf-8')).hexdigest(),
         'labels_sha256': hashlib.sha256(canonical_json_bytes(labels)).hexdigest(),
     }
 
@@ -1549,11 +1558,33 @@ def reconcile_candidate(
             if new_w is None or (int(new_w['run_id']), int(new_w['run_attempt'])) <= old_pair:
                 awaiting_workflows[wf_name] = {'run_id': old_pair[0], 'run_attempt': old_pair[1]}
 
-        if old_pr.get('body_sha256') != new_pr.get('body_sha256'):
+        body_core_changed = old_pr.get('body_core_sha256') != new_pr.get('body_core_sha256')
+        body_changed = old_pr.get('body_sha256') != new_pr.get('body_sha256')
+        if body_core_changed:
             _require_advance('PR report')
+        elif body_changed:
+            # Only the ADR-0270 af-pr-lines block changed. PR report itself refreshes this block
+            # with GITHUB_TOKEN while in_progress (which does not trigger a new PR report run).
+            # Require a newer PR report run if the previous run had already completed or if the
+            # same run did not just finish cleanly.
+            old_pr_wf = cur_wfs.get('PR report')
+            new_pr_wf = live_wfs.get('PR report')
+            self_refreshed = (
+                old_pr_wf is not None
+                and new_pr_wf is not None
+                and old_pr_wf.get('status') != 'completed'
+                and (int(old_pr_wf['run_id']), int(old_pr_wf['run_attempt']))
+                == (int(new_pr_wf['run_id']), int(new_pr_wf['run_attempt']))
+                and new_pr_wf.get('status') == 'completed'
+                and new_pr_wf.get('conclusion') == 'success'
+            )
+            if not self_refreshed:
+                _require_advance('PR report')
+        if old_pr.get('labels_sha256') != new_pr.get('labels_sha256'):
+            # pr-report.yml does not trigger on labeled/unlabeled; only CI depends on labels.
+            _require_advance('CI')
         if (
-            old_pr.get('labels_sha256') != new_pr.get('labels_sha256')
-            or old_pr.get('base_sha') != new_pr.get('base_sha')
+            old_pr.get('base_ref') != new_pr.get('base_ref')
             or old_pr.get('draft') != new_pr.get('draft')
         ):
             _require_advance('CI')
@@ -2005,6 +2036,9 @@ class GhApiClient:
     def get_commit(self, sha):
         return self._gh_json(f'commits/{sha}')
 
+    def compare_commits(self, base_sha, head_sha):
+        return self._gh_json(f'compare/{base_sha}...{head_sha}')
+
     def get_commit_harness_digest(self, commit_sha):
         try:
             head_proc = subprocess.run(
@@ -2085,27 +2119,27 @@ class GhApiClient:
         ]
         if existing:
             latest = max(existing, key=lambda c: int(c.get('id', 0)))
-            if latest.get('status') != 'completed':
-                return self._gh_json(f'check-runs/{latest["id"]}', method='PATCH', payload=payload)
-            # GitHub Checks API rejects PATCHing a completed check run back to in_progress.
-            # Skip redundant writes if the completed check already records this exact state;
-            # otherwise POST a fresh check run so GitHub evaluates the newer generation.
+            latest_summary = (latest.get('output') or {}).get('summary') or ''
             try:
-                recorded = decode_generation_marker(
-                    (latest.get('output') or {}).get('summary') or '',
-                    hmac_key=hmac_key,
-                )
+                recorded = decode_generation_marker(latest_summary, hmac_key=hmac_key)
             except LedgerError:
                 recorded = None
-            if (
-                recorded is not None
-                and recorded.get('candidate_generation') == state['candidate_generation']
-                and recorded.get('generation_digest') == state['generation_digest']
-                and recorded.get('verdict_status') == state['verdict_status']
-                and recorded.get('verdict_conclusion') == state['verdict_conclusion']
-                and recorded.get('reason') == state['reason']
-            ):
-                return latest
+            if latest.get('status') != 'completed':
+                if not hmac_key or not latest_summary.strip() or recorded is not None:
+                    return self._gh_json(f'check-runs/{latest["id"]}', method='PATCH', payload=payload)
+            else:
+                # GitHub Checks API rejects PATCHing a completed check run back to in_progress.
+                # Skip redundant writes if the completed check already records this exact state;
+                # otherwise POST a fresh check run so GitHub evaluates the newer generation.
+                if (
+                    recorded is not None
+                    and recorded.get('candidate_generation') == state['candidate_generation']
+                    and recorded.get('generation_digest') == state['generation_digest']
+                    and recorded.get('verdict_status') == state['verdict_status']
+                    and recorded.get('verdict_conclusion') == state['verdict_conclusion']
+                    and recorded.get('reason') == state['reason']
+                ):
+                    return latest
         return self._gh_json('check-runs', method='POST', payload=payload)
 
 
@@ -2147,6 +2181,13 @@ class FixtureApiClient:
         if sha in commits:
             return commits[sha]
         raise LedgerError(f'fixture missing commit {sha}')
+
+    def compare_commits(self, base_sha, head_sha):
+        comparisons = self.data.get('comparisons') or {}
+        key = f'{base_sha}...{head_sha}'
+        if key in comparisons:
+            return comparisons[key]
+        raise LedgerError(f'fixture missing comparison {key}')
 
     def get_commit_harness_digest(self, commit_sha):
         digests = self.data.get('harness_digests') or {}
@@ -2206,6 +2247,7 @@ def resolve_expected_plan_from_trusted_policy(
     resolve_fn=None,
     event_context_fn=None,
     commit_lookup_fn=None,
+    compare_commits_fn=None,
 ):
     """Independently recompute the required plan and platforms from trusted main policy.
 
@@ -2244,15 +2286,23 @@ def resolve_expected_plan_from_trusted_policy(
                     p.get('sha') for p in (commit.get('parents') or ())
                     if isinstance(p, dict) and p.get('sha')
                 ]
-                if head_sha not in parents:
+                if len(parents) != 2 or head_sha not in parents:
                     raise LedgerError(
-                        f'candidate plan sha {tested_sha} does not descend from candidate head {head_sha}'
+                        f'candidate plan sha {tested_sha} is not a 2-parent merge descending from candidate head {head_sha}'
                     )
+                other_parent = parents[1] if parents[0] == head_sha else parents[0]
                 pr_base_sha = (pr.get('base') or {}).get('sha')
-                if pr_base_sha and pr_base_sha not in parents:
-                    raise LedgerError(
-                        f'candidate plan sha {tested_sha} does not descend from live PR base {pr_base_sha}'
-                    )
+                if pr_base_sha and other_parent != pr_base_sha:
+                    if compare_commits_fn is None:
+                        raise LedgerError(
+                            f'candidate plan sha {tested_sha} does not descend from live PR base {pr_base_sha}'
+                        )
+                    comparison = compare_commits_fn(other_parent, pr_base_sha)
+                    if not isinstance(comparison, dict) or comparison.get('status') not in ('identical', 'ahead'):
+                        raise LedgerError(
+                            f'candidate plan sha {tested_sha} merge base {other_parent} is not an ancestor '
+                            f'of live PR base {pr_base_sha} (status={comparison.get("status") if isinstance(comparison, dict) else None!r})'
+                        )
         else:
             tested_sha = head_sha
 
@@ -2379,15 +2429,15 @@ def _fetch_authenticated_state(
     ]
     if not checks:
         return None, False
-    latest = max(checks, key=lambda c: int(c.get('id', 0)))
-    summary = (latest.get('output') or {}).get('summary') or ''
-    try:
-        parsed = decode_generation_marker(summary, hmac_key=hmac_key)
-    except LedgerError:
-        return None, False
-    if parsed is None:
-        return None, False
-    return parsed, auth_configured
+    for check in sorted(checks, key=lambda c: int(c.get('id', 0)), reverse=True):
+        summary = (check.get('output') or {}).get('summary') or ''
+        try:
+            parsed = decode_generation_marker(summary, hmac_key=hmac_key)
+        except LedgerError:
+            continue
+        if parsed is not None:
+            return parsed, auth_configured
+    return None, False
 
 
 def _reconcile_live_sha(
@@ -2583,6 +2633,7 @@ def _verify_ci_run_remotely(
             candidate_plan = json.loads((Path(tmp) / 'plan.json').read_text(encoding='utf-8'))
 
         commit_lookup = client.get_commit if hasattr(client, 'get_commit') else None
+        compare_commits = client.compare_commits if hasattr(client, 'compare_commits') else None
         plan, platforms = resolve_expected_plan_from_trusted_policy(
             run_obj,
             head_sha=head_sha,
@@ -2591,6 +2642,7 @@ def _verify_ci_run_remotely(
             resolve_fn=mod.resolve,
             event_context_fn=mod.event_context,
             commit_lookup_fn=commit_lookup,
+            compare_commits_fn=compare_commits,
         )
 
         wf_ref_sha = expected_workflow_ref_sha or _derive_expected_workflow_ref_sha(
