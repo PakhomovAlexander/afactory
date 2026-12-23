@@ -77,11 +77,11 @@ jobs:
           case "$AF_REFERENCE_TARGET" in
             x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl)
               target_flags="-C link-arg=-Wl,--build-id=none"
-              export CFLAGS="${CFLAGS:+${CFLAGS} }-ffile-prefix-map=${workspace_root}=/afactory"
+              export CFLAGS="${CFLAGS:+${CFLAGS} }-g0 -ffile-prefix-map=${workspace_root}=/afactory -ffile-prefix-map=${cargo_home}=/cargo"
               ;;
             aarch64-apple-darwin)
               target_flags="-C link-arg=-Wl,-no_uuid"
-              export CFLAGS="${CFLAGS:+${CFLAGS} }-ffile-prefix-map=${workspace_root}=/afactory"
+              export CFLAGS="${CFLAGS:+${CFLAGS} }-g0 -ffile-prefix-map=${workspace_root}=/afactory -ffile-prefix-map=${cargo_home}=/cargo"
               ;;
             x86_64-pc-windows-msvc)
               target_flags="-C link-arg=/Brepro -C link-arg=/EMITTOOLVERSIONINFO:NO -C link-arg=/DEBUG:NONE -C link-arg=/NOCOFFGRPINFO"

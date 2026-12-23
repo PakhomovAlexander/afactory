@@ -23,6 +23,11 @@ _bundle_spec = importlib.util.spec_from_file_location(
 release_bundle = importlib.util.module_from_spec(_bundle_spec)
 _bundle_spec.loader.exec_module(release_bundle)
 
+_qualify_spec = importlib.util.spec_from_file_location(
+    'release_qualify', Path(__file__).resolve().with_name('release-qualify.py'))
+release_qualify = importlib.util.module_from_spec(_qualify_spec)
+_qualify_spec.loader.exec_module(release_qualify)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_policy  # noqa: E402
 
@@ -50,7 +55,9 @@ def canonical_aggregate_digest(document):
 
 
 def verify_qualify_aggregate(path, tag, source, sums, bundle_digest, targets,
-                             expected_aggregate_digest=None):
+                             expected_aggregate_digest=None,
+                             expected_bundle_run_id=None,
+                             expected_bundle_artifact_id=None):
     """Fail-closed verification of the Stable exact-payload qualification aggregate receipt."""
     aggregate_path = Path(path)
     if not aggregate_path.is_file() or aggregate_path.is_symlink():
@@ -68,8 +75,12 @@ def verify_qualify_aggregate(path, tag, source, sums, bundle_digest, targets,
     computed = canonical_aggregate_digest(doc)
     if doc['aggregate_digest'] != computed:
         raise ValueError('Stable qualification aggregate digest mismatch')
-    if expected_aggregate_digest and doc['aggregate_digest'] != expected_aggregate_digest:
+    if expected_aggregate_digest is not None and doc['aggregate_digest'] != expected_aggregate_digest:
         raise ValueError('Stable qualification aggregate digest differs from workflow output')
+    if expected_bundle_run_id is not None and str(doc['bundle_run_id']) != str(expected_bundle_run_id):
+        raise ValueError('Stable qualification aggregate bundle_run_id differs from signed bundle')
+    if expected_bundle_artifact_id is not None and str(doc['bundle_artifact_id']) != str(expected_bundle_artifact_id):
+        raise ValueError('Stable qualification aggregate bundle_artifact_id differs from signed bundle')
     sums_digest = 'sha256:' + release_bundle.sha256_file(Path('SHA256SUMS'))
     if (doc['tag'] != tag or doc['sha'] != source
             or doc['bundle_digest'] != bundle_digest
@@ -79,23 +90,33 @@ def verify_qualify_aggregate(path, tag, source, sums, bundle_digest, targets,
     if not isinstance(cells, list) or not cells:
         raise ValueError('Stable qualification aggregate contains no cells')
     seen_targets = set()
+    seen_cells = set()
     for cell in cells:
         if not isinstance(cell, dict) or cell.get('status') != 'passed':
             raise ValueError('Stable qualification cell did not pass')
         target = cell.get('target')
+        cell_key = (target, cell.get('suite'), cell.get('shard_id'))
+        if cell_key in seen_cells:
+            raise ValueError('duplicate Stable qualification cell: ' + repr(cell_key))
+        seen_cells.add(cell_key)
         expected_archive = f'af-{tag}-{target}.tar.gz'
         if (target not in targets
                 or cell.get('archive_name') != expected_archive
                 or cell.get('archive_sha256') != sums.get(expected_archive)
-                or not re.fullmatch(r'[0-9a-f]{64}', str(cell.get('executable_sha256', '')))):
+                or not re.fullmatch(r'[0-9a-f]{64}', str(cell.get('executable_sha256', '')))
+                or cell.get('observed_suite_inventory') != list(release_qualify.REQUIRED_SUITE_INVENTORY)):
             raise ValueError('Stable qualification cell archive/target mismatch: ' + str(target))
+        actual_exe_sha = release_qualify.archive_executable_sha256(Path('dist') / expected_archive)
+        if cell['executable_sha256'] != actual_exe_sha:
+            raise ValueError('Stable qualification cell executable digest differs from dist archive: ' + str(target))
         seen_targets.add(target)
     if seen_targets != set(targets):
         raise ValueError('Stable qualification aggregate does not cover every release target')
     return doc
 
 
-def publish(tag, source, files, notes, *, qualify_aggregate=None, expected_aggregate_digest=None):
+def publish(tag, source, files, notes, *, qualify_aggregate=None, expected_aggregate_digest=None,
+            expected_bundle_run_id=None, expected_bundle_artifact_id=None):
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?', tag) or not re.fullmatch('[0-9a-f]{40}', source):
         raise ValueError('expected exact release tag and source SHA')
     provenance = json.loads(Path('dist/release-provenance.json').read_text())
@@ -126,12 +147,16 @@ def publish(tag, source, files, notes, *, qualify_aggregate=None, expected_aggre
         verify_qualify_aggregate(
             qualify_aggregate, tag, source, sums, bundle_digest, targets,
             expected_aggregate_digest=expected_aggregate_digest,
+            expected_bundle_run_id=expected_bundle_run_id,
+            expected_bundle_artifact_id=expected_bundle_artifact_id,
         )
     elif qualify_aggregate is not None:
         bundle_digest = release_bundle.compute_bundle_digest(Path.cwd(), strict_inventory=False)
         verify_qualify_aggregate(
             qualify_aggregate, tag, source, sums, bundle_digest, targets,
             expected_aggregate_digest=expected_aggregate_digest,
+            expected_bundle_run_id=expected_bundle_run_id,
+            expected_bundle_artifact_id=expected_bundle_artifact_id,
         )
     release = find_release(tag)
     if release is None:
@@ -174,15 +199,21 @@ def main():
     parser.add_argument('source')
     parser.add_argument('--qualify-aggregate', type=Path, default=None,
                         help='Verified Stable exact-payload qualification aggregate receipt')
-    parser.add_argument('--expected-aggregate-digest', default='',
+    parser.add_argument('--expected-aggregate-digest', default=None,
                         help='Expected aggregate_digest from qualify-aggregate job output')
+    parser.add_argument('--expected-bundle-run-id', default=None,
+                        help='Expected bundle_run_id from sign-bundle job output')
+    parser.add_argument('--expected-bundle-artifact-id', default=None,
+                        help='Expected bundle_artifact_id from sign-bundle job output')
     args = parser.parse_args()
     try:
         publish(args.tag, args.source,
                 [*sorted(Path('dist').glob('*.tar.gz')), Path('dist/release-provenance.json'), Path('SHA256SUMS'),
                  Path('SHA256SUMS.minisig'), Path('install.sh')], Path('notes.md'),
                 qualify_aggregate=args.qualify_aggregate,
-                expected_aggregate_digest=args.expected_aggregate_digest or None)
+                expected_aggregate_digest=args.expected_aggregate_digest,
+                expected_bundle_run_id=args.expected_bundle_run_id,
+                expected_bundle_artifact_id=args.expected_bundle_artifact_id)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print('release-publish: ' + str(error), file=sys.stderr)
         return 1

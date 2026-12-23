@@ -84,15 +84,22 @@ def safe_extract_tar_gz(archive_path, dest_dir):
         members = archive.getmembers()
         if not members:
             raise ValueError('signed release archive is empty')
+        seen_names = set()
         for member in members:
             if member.issym() or member.islnk() or member.isdev():
                 raise ValueError('signed release archive contains unsafe entry: ' + member.name)
-            name = member.name.lstrip('./') if member.name.startswith('./') else member.name
+            if member.name in ('.', './') and member.isdir():
+                continue
+            name = member.name[2:] if member.name.startswith('./') else member.name
             if not name or name.startswith('/') or '\\' in name:
                 raise ValueError('signed release archive contains invalid path: ' + member.name)
             parts = Path(name).parts
             if any(part in ('', '.', '..') for part in parts):
                 raise ValueError('signed release archive contains path traversal: ' + member.name)
+            canonical_name = '/'.join(parts)
+            if canonical_name in seen_names:
+                raise ValueError('signed release archive contains duplicate entry: ' + canonical_name)
+            seen_names.add(canonical_name)
             target = (dest_dir / name).resolve()
             if dest_dir != target and dest_dir not in target.parents:
                 raise ValueError('signed release archive escapes destination: ' + member.name)
@@ -105,7 +112,7 @@ def safe_extract_tar_gz(archive_path, dest_dir):
                     raise ValueError('unreadable archive member: ' + member.name)
                 with extracted, target.open('wb') as dst:
                     shutil.copyfileobj(extracted, dst)
-                target.chmod(0o755 if name == 'af' else (member.mode & 0o755) | 0o644)
+                target.chmod(0o755 if canonical_name == 'af' else (member.mode & 0o755) | 0o644)
             else:
                 raise ValueError('unsupported archive member type: ' + member.name)
 
@@ -287,8 +294,16 @@ def _discover_receipt_files(receipts_dir):
 
 def aggregate_receipts(*, tag, sha, run_id, run_attempt, bundle_dir, bundle_run_id,
                        bundle_artifact_id, bundle_digest, receipts_dir, output_path,
-                       pubkey=None, root=None, projected=None, repo=None):
-    """Fail-closed complete-set aggregation of Stable exact-payload qualification receipts."""
+                       pubkey=None, root=None, projected=None, repo=None,
+                       expected_cell_attempts=None, artifact_name=None):
+    """Fail-closed complete-set aggregation of Stable exact-payload qualification receipts.
+
+    Supports partial reruns of a workflow run: untouched passing cells from earlier
+    attempts (1 <= cell_attempt <= run_attempt) of the SAME run_id and exact same
+    signed bundle identity are retained while higher attempts supersede earlier ones.
+    Duplicate receipts within the same (cell, attempt), foreign run_id, future attempt,
+    or mismatched expected_cell_attempts fail closed.
+    """
     if not re.fullmatch(r'[0-9]+', str(run_id)) or type(run_attempt) is not int or run_attempt < 1:
         raise ValueError('invalid run_id/run_attempt')
     if not re.fullmatch(r'[0-9]+', str(bundle_run_id)) or not re.fullmatch(r'[0-9]+', str(bundle_artifact_id)):
@@ -321,7 +336,8 @@ def aggregate_receipts(*, tag, sha, run_id, run_attempt, bundle_dir, bundle_run_
         expected_exe_digests[target] = archive_executable_sha256(bundle_dir / 'dist' / archive_name)
 
     receipt_files = _discover_receipt_files(receipts_dir)
-    seen = {}
+    seen_attempts = {}
+    selected = {}
     for path in receipt_files:
         raw = path.read_bytes()
         doc = json.loads(raw.decode('utf-8'))
@@ -331,9 +347,11 @@ def aggregate_receipts(*, tag, sha, run_id, run_attempt, bundle_dir, bundle_run_
             raise ValueError('unsupported qualification receipt schema: ' + str(doc['schema']))
         if doc['status'] != 'passed':
             raise ValueError('qualification cell did not pass: ' + str(doc.get('target')))
+        cell_attempt = doc['run_attempt']
         if (doc['tag'] != tag or doc['sha'] != sha
                 or str(doc['run_id']) != str(run_id)
-                or doc['run_attempt'] != run_attempt):
+                or type(cell_attempt) is not int
+                or not (1 <= cell_attempt <= run_attempt)):
             raise ValueError('stale or mismatched run identity in receipt: ' + path.name)
         if (str(doc['bundle_run_id']) != str(bundle_run_id)
                 or str(doc['bundle_artifact_id']) != str(bundle_artifact_id)
@@ -344,8 +362,10 @@ def aggregate_receipts(*, tag, sha, run_id, run_attempt, bundle_dir, bundle_run_
         cell_key = (doc['target'], doc['suite'], doc['shard_id'])
         if cell_key not in expected_by_key:
             raise ValueError('unexpected qualification cell: ' + repr(cell_key))
-        if cell_key in seen:
+        attempt_key = (cell_key, cell_attempt)
+        if attempt_key in seen_attempts:
             raise ValueError('duplicate qualification receipt for cell: ' + repr(cell_key))
+        seen_attempts[attempt_key] = path.name
 
         expected_cell = expected_by_key[cell_key]
         if (doc['runner'] != expected_cell['os']
@@ -364,26 +384,36 @@ def aggregate_receipts(*, tag, sha, run_id, run_attempt, bundle_dir, bundle_run_
         if doc['observed_suite_inventory'] != list(REQUIRED_SUITE_INVENTORY):
             raise ValueError('incomplete observed_suite_inventory for ' + doc['target'])
 
-        seen[cell_key] = {
-            'target': doc['target'],
-            'runner': doc['runner'],
-            'cross': doc['cross'],
-            'suite': doc['suite'],
-            'shard_id': doc['shard_id'],
-            'shard_count': doc['shard_count'],
-            'archive_name': doc['archive_name'],
-            'archive_sha256': doc['archive_sha256'],
-            'executable_sha256': doc['executable_sha256'],
-            'observed_suite_inventory': doc['observed_suite_inventory'],
-            'receipt_digest': 'sha256:' + hashlib.sha256(canonical_json(doc)).hexdigest(),
-            'status': 'passed',
-        }
+        prev = selected.get(cell_key)
+        if prev is None or cell_attempt > prev['cell_run_attempt']:
+            selected[cell_key] = {
+                'target': doc['target'],
+                'runner': doc['runner'],
+                'cross': doc['cross'],
+                'suite': doc['suite'],
+                'shard_id': doc['shard_id'],
+                'shard_count': doc['shard_count'],
+                'cell_run_attempt': cell_attempt,
+                'archive_name': doc['archive_name'],
+                'archive_sha256': doc['archive_sha256'],
+                'executable_sha256': doc['executable_sha256'],
+                'observed_suite_inventory': doc['observed_suite_inventory'],
+                'receipt_digest': 'sha256:' + hashlib.sha256(canonical_json(doc)).hexdigest(),
+                'status': 'passed',
+            }
 
-    missing = sorted(set(expected_by_key) - set(seen))
+    missing = sorted(set(expected_by_key) - set(selected))
     if missing:
         raise ValueError('missing qualification receipts for cells: ' + repr(missing))
 
-    cells = [seen[key] for key in sorted(seen)]
+    if expected_cell_attempts is not None:
+        for cell_key, record in selected.items():
+            cell_id = expected_by_key[cell_key]['cell_id']
+            expected_att = expected_cell_attempts.get(cell_id)
+            if expected_att is None or record['cell_run_attempt'] != expected_att:
+                raise ValueError('stale qualification attempt for cell: ' + cell_id)
+
+    cells = [selected[key] for key in sorted(selected)]
     aggregate = {
         'schema': AGGREGATE_SCHEMA,
         'tag': tag,
@@ -406,6 +436,8 @@ def aggregate_receipts(*, tag, sha, run_id, run_attempt, bundle_dir, bundle_run_
     if github_output:
         with open(github_output, 'a', encoding='utf-8') as out:
             out.write('aggregate_digest=' + aggregate['aggregate_digest'] + '\n')
+            if artifact_name:
+                out.write('aggregate_artifact_name=' + artifact_name + '\n')
     return aggregate
 
 
@@ -450,6 +482,8 @@ def main():
     p_agg.add_argument('--output', type=Path, required=True)
     p_agg.add_argument('--pubkey', type=Path, default=None)
     p_agg.add_argument('--root', type=Path, default=Path('.'))
+    p_agg.add_argument('--expected-cell-attempts-json', default='')
+    p_agg.add_argument('--artifact-name', default='')
 
     args = parser.parse_args()
     try:
@@ -477,12 +511,16 @@ def main():
                 scratch_dir=args.scratch,
             )
         else:
+            expected_attempts = (json.loads(args.expected_cell_attempts_json)
+                                 if args.expected_cell_attempts_json else None)
             aggregate_receipts(
                 tag=args.tag, sha=args.sha, run_id=args.run_id,
                 run_attempt=args.run_attempt, bundle_dir=args.bundle_dir,
                 bundle_run_id=args.bundle_run_id, bundle_artifact_id=args.bundle_artifact_id,
                 bundle_digest=args.bundle_digest, receipts_dir=args.receipts_dir,
                 output_path=args.output, pubkey=args.pubkey, root=args.root,
+                expected_cell_attempts=expected_attempts,
+                artifact_name=args.artifact_name or None,
             )
     except (ValueError, OSError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         print('release-qualify: ' + str(error), file=sys.stderr)

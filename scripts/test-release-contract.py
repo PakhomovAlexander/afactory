@@ -2048,6 +2048,9 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         self.assertNotIn('RELEASE_PIN_TOKEN', sign_text)
         self.assertEqual(sign_text.count('apt-get install -y --no-install-recommends minisign'), 1)
         self.assertIn('minisign -v', sign_text)
+        self.assertIn('trap \'rm -f "$key"\' EXIT', sign_text)
+        self.assertIn('--expected-run-id "$GITHUB_RUN_ID"', sign_text)
+        self.assertIn('reuse_attested=true requires a numeric attested_artifact_run_id', sign_text)
         upload_steps = [s for s in workflow_text.steps(jobs['sign-bundle'])
                         if 'actions/upload-artifact@' in '\n'.join(s)]
         self.assertEqual(len(upload_steps), 1)
@@ -2069,7 +2072,9 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         self.assertIn('scripts/release-qualify.py qualify-cell', qualify_text)
 
         agg_text = code_lines(jobs['qualify-aggregate'])
-        self.assertIn('pattern: qualify-receipt-*-${{ github.run_id }}-${{ github.run_attempt }}', agg_text)
+        # Cross-attempt pattern so partial reruns retain untouched passing attempt-1 cells.
+        self.assertIn('pattern: qualify-receipt-*-${{ github.run_id }}-*', agg_text)
+        self.assertIn('aggregate_artifact_name: ${{ steps.aggregate.outputs.aggregate_artifact_name }}', agg_text)
         self.assertIn('scripts/release-qualify.py aggregate', agg_text)
 
         # publish: contents: write, ZERO signing key, stable display identity, enforces Stable aggregate.
@@ -2079,8 +2084,11 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         self.assertNotIn('MINISIGN_SECRET_KEY', pub_text)
         self.assertNotIn('RELEASE_PIN_TOKEN', pub_text)
         self.assertIn('scripts/release-bundle.py --download-by-id', pub_text)
+        self.assertIn('name: ${{ needs.qualify-aggregate.outputs.aggregate_artifact_name }}', pub_text)
         self.assertIn('--qualify-aggregate', pub_text)
         self.assertIn('--expected-aggregate-digest', pub_text)
+        self.assertIn('--expected-bundle-run-id', pub_text)
+        self.assertIn('--expected-bundle-artifact-id', pub_text)
 
     def test_release_workflow_actions_skip_propagation_matrix(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
@@ -2458,8 +2466,18 @@ else:
                         output_path=agg_path, pubkey=pub, root=ROOT, repo='fixture/repo',
                     )
 
-                # Negative 4: Stale run_attempt fails closed.
+                # Negative 4: Foreign run_id, future run_attempt, and stale expected_cell_attempts fail closed.
                 arm_receipt.write_bytes(arm_bytes)
+                with self.assertRaisesRegex(ValueError, 'stale or mismatched run identity'):
+                    qualify_mod.aggregate_receipts(
+                        tag=tag, sha=sha, run_id='999', run_attempt=1,
+                        bundle_dir=bundle_dir, bundle_run_id='201', bundle_artifact_id='909',
+                        bundle_digest=bundle_digest, receipts_dir=receipts_dir,
+                        output_path=agg_path, pubkey=pub, root=ROOT, repo='fixture/repo',
+                    )
+                future_rec = json.loads(arm_bytes.decode())
+                future_rec['run_attempt'] = 3
+                arm_receipt.write_bytes(qualify_mod.canonical_json(future_rec))
                 with self.assertRaisesRegex(ValueError, 'stale or mismatched run identity'):
                     qualify_mod.aggregate_receipts(
                         tag=tag, sha=sha, run_id='301', run_attempt=2,
@@ -2467,6 +2485,40 @@ else:
                         bundle_digest=bundle_digest, receipts_dir=receipts_dir,
                         output_path=agg_path, pubkey=pub, root=ROOT, repo='fixture/repo',
                     )
+                arm_receipt.write_bytes(arm_bytes)
+                with self.assertRaisesRegex(ValueError, 'stale qualification attempt'):
+                    qualify_mod.aggregate_receipts(
+                        tag=tag, sha=sha, run_id='301', run_attempt=2,
+                        bundle_dir=bundle_dir, bundle_run_id='201', bundle_artifact_id='909',
+                        bundle_digest=bundle_digest, receipts_dir=receipts_dir,
+                        output_path=agg_path, pubkey=pub, root=ROOT, repo='fixture/repo',
+                        expected_cell_attempts={
+                            'aarch64-apple-darwin--exact-payload--0': 1,
+                            'x86_64-unknown-linux-musl--exact-payload--0': 1,
+                            'aarch64-unknown-linux-musl--exact-payload--0': 2,
+                        },
+                    )
+
+                # Positive partial-rerun: attempt 2 reruns only arm64 while other 2 cells remain from attempt 1.
+                arm_v2 = receipts_dir / 'qualify-receipt-aarch64-unknown-linux-musl-exact-payload-0-301-2' / 'receipt.json'
+                arm_v2_doc = json.loads(arm_bytes.decode())
+                arm_v2_doc['run_attempt'] = 2
+                arm_v2.parent.mkdir(parents=True)
+                arm_v2.write_bytes(qualify_mod.canonical_json(arm_v2_doc))
+                partial_agg = qualify_mod.aggregate_receipts(
+                    tag=tag, sha=sha, run_id='301', run_attempt=2,
+                    bundle_dir=bundle_dir, bundle_run_id='201', bundle_artifact_id='909',
+                    bundle_digest=bundle_digest, receipts_dir=receipts_dir,
+                    output_path=agg_path, pubkey=pub, root=ROOT, repo='fixture/repo',
+                    expected_cell_attempts={
+                        'aarch64-apple-darwin--exact-payload--0': 1,
+                        'x86_64-unknown-linux-musl--exact-payload--0': 1,
+                        'aarch64-unknown-linux-musl--exact-payload--0': 2,
+                    },
+                )
+                arm_cell = next(c for c in partial_agg['cells'] if c['target'] == 'aarch64-unknown-linux-musl')
+                self.assertEqual(arm_cell['cell_run_attempt'], 2)
+                shutil.rmtree(arm_v2.parent)
 
                 # Negative 5: Incomplete observed_suite_inventory fails closed.
                 incomplete = json.loads(arm_bytes.decode())
@@ -2480,6 +2532,30 @@ else:
                         output_path=agg_path, pubkey=pub, root=ROOT, repo='fixture/repo',
                     )
                 arm_receipt.write_bytes(arm_bytes)
+
+                # Negative 6: safe_extract_tar_gz rejects ./../ traversal, symlinks, hardlinks, and duplicate entries.
+                import io
+                for label, entries, pattern in (
+                    ('dot-slash-dotdot', [('./../escape.txt', tarfile.REGTYPE, b'x')], 'path traversal'),
+                    ('dotdot', [('../escape.txt', tarfile.REGTYPE, b'x')], 'path traversal'),
+                    ('symlink', [('af', tarfile.SYMTYPE, b'/bin/sh')], 'unsafe entry'),
+                    ('hardlink', [('af', tarfile.LNKTYPE, b'/bin/sh')], 'unsafe entry'),
+                    ('duplicate', [('af', tarfile.REGTYPE, b'a'), ('./af', tarfile.REGTYPE, b'b')], 'duplicate entry'),
+                ):
+                    with self.subTest(malicious_tar=label):
+                        bad_tar = tmp / f'bad-{label}.tar.gz'
+                        with tarfile.open(bad_tar, 'w:gz') as tf:
+                            for mname, mtype, mdata in entries:
+                                info = tarfile.TarInfo(mname)
+                                info.type = mtype
+                                if mtype in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                                    info.linkname = mdata.decode()
+                                    tf.addfile(info)
+                                else:
+                                    info.size = len(mdata)
+                                    tf.addfile(info, io.BytesIO(mdata))
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            qualify_mod.safe_extract_tar_gz(bad_tar, tmp / f'out-{label}')
 
     def test_stable_publish_requires_verified_aggregate_and_recovers_from_lost_effects(self):
         bundle_mod = telemetry_lab.script_module('scripts/release-bundle.py')
@@ -2607,15 +2683,23 @@ else:
             self.assertIn('requires verified --qualify-aggregate', no_agg.stderr)
             self.assertEqual(json.loads(state_path.read_text())['creates'], 0)
 
-            # 2. Wrong --expected-aggregate-digest is refused before any API effect.
-            bad_dig = subprocess.run(
-                [sys.executable, '-I', str(ROOT / 'scripts/release-publish.py'), tag, sha,
-                 '--qualify-aggregate', str(agg_path),
-                 '--expected-aggregate-digest', 'sha256:' + '0' * 64],
-                cwd=work, env=env, capture_output=True, text=True,
-            )
-            self.assertNotEqual(bad_dig.returncode, 0)
-            self.assertIn('aggregate digest differs', bad_dig.stderr)
+            # 2. Wrong or empty --expected-aggregate-digest / bundle IDs are refused before any API effect.
+            for bad_args, err_text in (
+                (['--expected-aggregate-digest', 'sha256:' + '0' * 64], 'aggregate digest differs'),
+                (['--expected-aggregate-digest', ''], 'aggregate digest differs'),
+                (['--expected-aggregate-digest', agg['aggregate_digest'],
+                  '--expected-bundle-run-id', '999'], 'bundle_run_id differs'),
+                (['--expected-aggregate-digest', agg['aggregate_digest'],
+                  '--expected-bundle-artifact-id', '999'], 'bundle_artifact_id differs'),
+            ):
+                bad_dig = subprocess.run(
+                    [sys.executable, '-I', str(ROOT / 'scripts/release-publish.py'), tag, sha,
+                     '--qualify-aggregate', str(agg_path), *bad_args],
+                    cwd=work, env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(bad_dig.returncode, 0)
+                self.assertIn(err_text, bad_dig.stderr)
+            self.assertEqual(json.loads(state_path.read_text())['creates'], 0)
 
             # 3. Conflicting existing draft asset blocks publication.
             conflict_state = json.loads(state_path.read_text())
@@ -2733,6 +2817,8 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
                     self.assertIn(required_flag, rf)
                     if expects_cflags:
                         self.assertIn('-ffile-prefix-map=', recorded['CFLAGS'])
+                        self.assertIn('=/cargo', recorded['CFLAGS'])
+                        self.assertIn('-g0', recorded['CFLAGS'])
                     if target == 'x86_64-pc-windows-msvc':
                         self.assertIn('/EMITTOOLVERSIONINFO:NO', rf)
                         self.assertIn('/DEBUG:NONE', rf)
@@ -2802,15 +2888,34 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
                 False,
             )
 
-            # Mixed pin PR (touches non-pin file) -> runs!
-            mixed_head = commit_files('release/pin-v0.16.0-rc.11', {
-                '.af/af.lock': 'version = 1\n# mixed\n',
-                'README.md': 'mixed edit\n',
-            })
-            mixed = scope_mod.classify_scope(event_name='pull_request', head_ref='release/pin-v0.16.0-rc.11',
-                                             base_sha=base, head_sha=mixed_head, repo_root=repo)
-            self.assertTrue(mixed['run'])
-            self.assertEqual(mixed['reason'], 'mixed_release_pin_pr')
+            # Mixed pin PR (touches non-pin file or unexpected file under .af/release-checksums/) -> runs!
+            for mixed_files in (
+                {'.af/af.lock': 'version = 1\n# mixed\n', 'README.md': 'mixed edit\n'},
+                {'.af/af.lock': 'version = 1\n# bad\n', '.af/release-checksums/evil.sh': 'echo x\n'},
+            ):
+                mixed_head = commit_files('release/pin-v0.16.0-rc.11', mixed_files)
+                mixed = scope_mod.classify_scope(event_name='pull_request', head_ref='release/pin-v0.16.0-rc.11',
+                                                 base_sha=base, head_sha=mixed_head, repo_root=repo)
+                self.assertTrue(mixed['run'])
+                self.assertEqual(mixed['reason'], 'mixed_release_pin_pr')
+
+            # Pin-only PR stays skipped even after main advances with an unrelated AFL change!
+            git('switch', '-q', 'main')
+            (repo / 'crates/af-connector/src').mkdir(parents=True, exist_ok=True)
+            (repo / 'crates/af-connector/src/lib.rs').write_text('// later main change\n')
+            git('add', '.')
+            git('commit', '-qm', 'main-advanced-afl')
+            advanced_main = git('rev-parse', 'HEAD')
+            # Simulate GitHub pull_request synthetic merge commit (parents: advanced_main, pin_head).
+            git('checkout', '-q', '--detach', advanced_main)
+            git('merge', '-q', '--no-ff', '--no-edit', pin_head)
+            moved_pin = scope_mod.classify_scope(
+                event_name='pull_request', head_ref='release/pin-v0.16.0-rc.10',
+                base_sha=advanced_main, head_sha=pin_head, repo_root=repo,
+            )
+            self.assertFalse(moved_pin['run'])
+            self.assertEqual(moved_pin['reason'], 'pin_only_pr')
+            git('switch', '-q', '-C', 'main', base)
 
             # Ordinary unrelated PR -> skipped.
             docs_head = commit_files('feat/docs-only', {'README.md': 'docs\n'})
@@ -2820,14 +2925,18 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
                 False,
             )
 
-            # Every AFL path triggers qualification.
+            # Every AFL path (including transitive af-process/af-redact/Cargo.lock) triggers qualification.
             for afl_path in (
                 'crates/af-connector/src/lib.rs',
                 'crates/af-extension/src/lib.rs',
+                'crates/af-process/src/lib.rs',
+                'crates/af-redact/src/lib.rs',
                 'crates/afl-core/src/lib.rs',
                 'docs/design/afl-v1/spec.md',
                 'scripts/issue-sync-ref.py',
                 '.github/workflows/afl-native-reference.yml',
+                '.github/workflows/ci.yml',
+                'Cargo.lock',
             ):
                 with self.subTest(afl_path=afl_path):
                     h = commit_files('feat/afl-change', {afl_path: 'changed\n'})

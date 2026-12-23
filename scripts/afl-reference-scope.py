@@ -14,6 +14,8 @@ SHA_PATTERN = re.compile(r'^[0-9a-f]{40}$')
 AFL_PATH_PREFIXES = (
     'crates/af-connector/',
     'crates/af-extension/',
+    'crates/af-process/',
+    'crates/af-redact/',
     'crates/afl-',
     'docs/design/afl-v1/',
 )
@@ -22,10 +24,14 @@ AFL_EXACT_PATHS = frozenset({
     'scripts/test-issue-sync-ref.py',
     'scripts/afl-reference-scope.py',
     '.github/workflows/afl-native-reference.yml',
+    '.github/workflows/ci.yml',
+    'Cargo.lock',
     'rust-toolchain.toml',
 })
 PIN_ONLY_EXACT = frozenset({'.af/af.lock'})
-PIN_ONLY_PREFIX = '.af/release-checksums/'
+PIN_CHECKSUM_PATTERN = re.compile(
+    r'^\.af/release-checksums/v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?/(?:SHA256SUMS|SHA256SUMS\.minisig)$'
+)
 
 
 def is_afl_path(path):
@@ -33,18 +39,56 @@ def is_afl_path(path):
 
 
 def _is_pin_path(path):
-    return path in PIN_ONLY_EXACT or path.startswith(PIN_ONLY_PREFIX)
+    return path in PIN_ONLY_EXACT or bool(PIN_CHECKSUM_PATTERN.fullmatch(path))
+
+
+def _git_env():
+    return {
+        **os.environ,
+        'GIT_NO_REPLACE_OBJECTS': '1',
+        'GIT_NO_LAZY_FETCH': '1',
+        'GIT_ALLOW_PROTOCOL': '',
+    }
+
+
+def _resolve_diff_range(repo_root, base_sha, head_sha):
+    """Resolve exact PR diff range without false positives when main advances.
+
+    On GitHub Actions `pull_request` checkouts (`fetch-depth: 2`), HEAD is the
+    synthesized merge commit `refs/pull/<N>/merge` whose parents are `(main, head_sha)`.
+    Comparing `HEAD^1` to `HEAD` works with depth 2 and reflects only the PR's changes.
+    Otherwise, prefer `merge-base(base_sha, head_sha)..head_sha` when available.
+    """
+    env = _git_env()
+    parents_proc = subprocess.run(
+        ['git', 'rev-list', '--parents', '-n', '1', 'HEAD'],
+        cwd=repo_root, capture_output=True, text=True, timeout=30, env=env,
+    )
+    if parents_proc.returncode == 0:
+        tokens = parents_proc.stdout.strip().split()
+        if len(tokens) == 3 and tokens[2] == head_sha:
+            return tokens[1], tokens[0]
+
+    mb_proc = subprocess.run(
+        ['git', 'merge-base', base_sha, head_sha],
+        cwd=repo_root, capture_output=True, text=True, timeout=30, env=env,
+    )
+    if mb_proc.returncode == 0:
+        mb = mb_proc.stdout.strip()
+        if SHA_PATTERN.fullmatch(mb):
+            return mb, head_sha
+    return base_sha, head_sha
 
 
 def diff_entries(repo_root, base_sha, head_sha):
-    """Return [(new_mode, path), ...] from `git diff --raw --no-renames -z`."""
+    """Return [(old_mode, new_mode, status, path), ...] from `git diff --raw --no-renames -z`."""
     if not SHA_PATTERN.fullmatch(base_sha or '') or not SHA_PATTERN.fullmatch(head_sha or ''):
         raise ValueError('missing or invalid base/head commit SHA')
+    left_sha, right_sha = _resolve_diff_range(repo_root, base_sha, head_sha)
     result = subprocess.run(
-        ['git', 'diff', '--raw', '--no-renames', '-z', base_sha, head_sha],
+        ['git', 'diff', '--raw', '--no-renames', '-z', left_sha, right_sha],
         cwd=repo_root, capture_output=True, check=True, timeout=30,
-        env={**os.environ, 'GIT_NO_REPLACE_OBJECTS': '1',
-             'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': ''},
+        env=_git_env(),
     )
     tokens = result.stdout.split(b'\0')
     entries = []

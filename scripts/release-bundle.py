@@ -75,8 +75,12 @@ def verify_sha256sums(sums_path, dist_dir, expected_names=None):
         if name in ('.', '..') or '/' in name or '\\' in name or name in sums:
             raise ValueError('invalid or duplicate SHA256SUMS entry: ' + name)
         sums[name] = checksum
-    if expected_names is not None and set(sums) != set(expected_names):
-        raise ValueError('signed checksum inventory differs from reviewed policy')
+    if expected_names is not None:
+        if set(sums) != set(expected_names):
+            raise ValueError('signed checksum inventory differs from reviewed policy')
+        actual_dir = {p.name for p in dist_dir.iterdir()}
+        if actual_dir != set(expected_names):
+            raise ValueError('dist directory inventory differs from signed checksums')
     for name, expected_hex in sorted(sums.items()):
         target = dist_dir / name
         if target.is_symlink() or not target.is_file():
@@ -134,7 +138,13 @@ def verify_bundle_dir(root, tag, source, *, pubkey=None, expected_targets=None,
             raise ValueError('signed bundle inventory differs')
     elif not EXPECTED_BUNDLE_ENTRIES.issubset(top):
         raise ValueError('signed bundle inventory incomplete')
-    provenance = json.loads((root / 'dist/release-provenance.json').read_text(encoding='utf-8'))
+    dist_dir = root / 'dist'
+    if dist_dir.is_symlink() or not dist_dir.is_dir():
+        raise ValueError('signed bundle dist entry is not a directory')
+    prov_path = dist_dir / 'release-provenance.json'
+    if prov_path.is_symlink() or not prov_path.is_file():
+        raise ValueError('signed bundle provenance is missing or not a regular file')
+    provenance = json.loads(prov_path.read_text(encoding='utf-8'))
     expected_repo = repo if repo is not None else os.environ.get('GH_REPO')
     if (set(provenance) != {'schema', 'version', 'source', 'repository', 'run_id'}
             or provenance['schema'] != 'af.release-provenance/1'
@@ -161,7 +171,10 @@ def verify_bundle_dir(root, tag, source, *, pubkey=None, expected_targets=None,
     if expected_digests is not None:
         if set(expected_digests) != set(targets):
             raise ValueError('expected target digests do not match reviewed policy targets')
-        for target, digest in expected_digests.items():
+        for target, raw_digest in expected_digests.items():
+            digest = raw_digest.removeprefix('sha256:') if isinstance(raw_digest, str) else ''
+            if not re.fullmatch(r'[0-9a-f]{64}', digest):
+                raise ValueError('invalid expected digest format for target: ' + target)
             archive = _archive_name(tag, target)
             if sums.get(archive) != digest:
                 raise ValueError('restored bundle digest differs from attested target: ' + target)
@@ -268,7 +281,8 @@ def download_by_id(tag, source, run_id, artifact_id, expected_digest, destinatio
     expected_name = 'release-signed-' + tag + '-' + source
     artifact = json.loads(read('actions/artifacts/' + str(artifact_id)))
     origin = artifact.get('workflow_run') or {}
-    if (artifact.get('name') != expected_name
+    if (str(artifact.get('id')) != str(artifact_id)
+            or artifact.get('name') != expected_name
             or artifact.get('expired') is not False
             or str(origin.get('id')) != str(run_id)
             or origin.get('head_sha') != source):
@@ -289,6 +303,8 @@ def download_by_id(tag, source, run_id, artifact_id, expected_digest, destinatio
         )
         if verified['bundle_digest'] != expected_digest:
             raise ValueError('downloaded signed bundle digest differs from signed identity')
+        if destination.exists() and destination.resolve() != Path.cwd().resolve():
+            shutil.rmtree(destination)
         destination.mkdir(parents=True, exist_ok=True)
         if (destination / 'dist').exists():
             shutil.rmtree(destination / 'dist')
@@ -315,6 +331,10 @@ def main():
     parser.add_argument('source')
     parser.add_argument('--expected-digests', type=Path, default=None,
                         help='Optional JSON file mapping target -> expected sha256 hex')
+    parser.add_argument('--expected-digests-json', default='',
+                        help='Optional JSON string mapping target -> expected sha256 hex')
+    parser.add_argument('--expected-run-id', default='',
+                        help='Optional expected workflow run_id in release-provenance.json')
     parser.add_argument('--compute-digest', action='store_true',
                         help='Verify local signed bundle and emit bundle_digest and sha256sums_digest')
     parser.add_argument('--download-by-id', action='store_true',
@@ -341,10 +361,20 @@ def main():
         else:
             raise ValueError('invalid --expected-targets-json payload')
 
+    expected_digests = None
+    if args.expected_digests is not None:
+        expected_digests = json.loads(args.expected_digests.read_text(encoding='utf-8'))
+    elif args.expected_digests_json:
+        expected_digests = json.loads(args.expected_digests_json)
+
     if args.compute_digest:
-        verified = verify_bundle_dir(args.dir, args.tag, args.source,
-                                     pubkey=args.pubkey, expected_targets=expected_targets,
-                                     strict_inventory=False)
+        verified = verify_bundle_dir(
+            args.dir, args.tag, args.source,
+            pubkey=args.pubkey, expected_targets=expected_targets,
+            expected_digests=expected_digests,
+            expected_run_id=args.expected_run_id or None,
+            strict_inventory=False,
+        )
         _write_outputs({
             'bundle_name': 'release-signed-' + args.tag + '-' + args.source,
             'bundle_digest': verified['bundle_digest'],
@@ -364,9 +394,6 @@ def main():
         })
         return
 
-    expected_digests = None
-    if args.expected_digests is not None:
-        expected_digests = json.loads(args.expected_digests.read_text(encoding='utf-8'))
     result = restore(args.tag, args.source, expected_digests=expected_digests)
     _write_outputs(result)
 
