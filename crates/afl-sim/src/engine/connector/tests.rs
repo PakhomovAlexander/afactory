@@ -354,3 +354,122 @@ workflow dynamic_budget_sim {
     assert_eq!(report.detail.as_deref(), Some("max_cost_usd exceeded"));
     assert_eq!(report.counts.agent_attempts, 1);
 }
+
+#[test]
+fn strict_memory_mocks_enforce_declared_types_optional_match_and_deferred_shapes() {
+    let source = r#"afl 1
+workflow memory_strict_sim {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory kv: KeyValue<Text, Text> { scope: run, min_trust: TaskOutput }
+  memory log: EventLog<Text> { scope: run, min_trust: TaskOutput }
+  step par = parallel(max_concurrency: 2) {
+    a: call kv.put(key: frame_key(), value: "va")
+    b: call kv.put(key: frame_key(), value: "vb")
+  }
+  step read = call kv.get(key: "a")
+  step label = match read.value {
+    some(v) => { emit v }
+    none => { emit "empty" }
+  }
+  step recent = call log.recent(limit: 5)
+  outputs {
+    label: label
+    summary: recent.summary
+  }
+}
+"#;
+    let compiled = afl_ir::compile("memory_strict_sim.afl", source).unwrap();
+
+    // 1. Valid strict run with runtime {"some": ...} Optional shape and deferred kv.put.
+    let suite_ok = Suite::parse(
+        &json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "memory_strict_sim",
+            "mocks_mode": "strict",
+            "policy": {},
+            "trust": {"owners": {}},
+            "cases": [{
+                "name": "valid_some_and_deferred",
+                "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                "inputs": {},
+                "mocks": {
+                    "par/a": {"deferred": true},
+                    "par/b": {"deferred": true},
+                    "read": {"found": true, "value": {"some": "Round 0 runtime"}, "version": 1},
+                    "recent": {"entries": ["e1"], "summary": "1 entry"}
+                },
+                "expect": {"status": "succeeded", "outputs": {"label": "Round 0 runtime", "summary": "1 entry"}}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ok_report = suite_ok.run(&compiled.ir, 1, false).pop().unwrap();
+    assert!(ok_report.passed, "{}", ok_report.failure_summary());
+
+    // 2. Rejects wrong value type on kv.get, wrong item type or missing entries on event_log.recent,
+    // and immediate version shape on deferred kv.put.
+    for (name, mocks) in [
+        (
+            "wrong_kv_value_type",
+            json!({
+                "par/a": {"deferred": true},
+                "par/b": {"deferred": true},
+                "read": {"found": true, "value": 42, "version": 1},
+                "recent": {"entries": ["e1"], "summary": "ok"}
+            }),
+        ),
+        (
+            "deferred_put_with_version",
+            json!({
+                "par/a": {"version": 1},
+                "par/b": {"deferred": true},
+                "read": {"found": false, "value": null, "version": 0},
+                "recent": {"entries": [], "summary": "ok"}
+            }),
+        ),
+        (
+            "recent_wrong_item_type",
+            json!({
+                "par/a": {"deferred": true},
+                "par/b": {"deferred": true},
+                "read": {"found": false, "value": null, "version": 0},
+                "recent": {"entries": [42], "summary": "ok"}
+            }),
+        ),
+        (
+            "recent_non_array_entries",
+            json!({
+                "par/a": {"deferred": true},
+                "par/b": {"deferred": true},
+                "read": {"found": false, "value": null, "version": 0},
+                "recent": {"entries": "not-a-list", "summary": "ok"}
+            }),
+        ),
+    ] {
+        let suite = Suite::parse(
+            &json!({
+                "schema": "afl/sim-suite@1",
+                "scenario": "memory_strict_sim",
+                "mocks_mode": "strict",
+                "policy": {},
+                "trust": {"owners": {}},
+                "cases": [{
+                    "name": name,
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": mocks,
+                    "expect": {"status": "succeeded"}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = suite.run(&compiled.ir, 1, false).pop().unwrap();
+        assert!(
+            !report.passed && report.failure_summary().contains("E0803"),
+            "{name}: expected E0803 failure, got {}",
+            report.failure_summary()
+        );
+    }
+}

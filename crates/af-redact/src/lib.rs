@@ -259,7 +259,7 @@ fn has_token_param(raw: &str) -> bool {
                     .as_bytes()
                     .first()
                     .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'&' | b'*'));
-                let is_call_or_path = rhs.contains('(') || rhs.contains('.') || rhs.contains("::");
+                let is_call_or_path = rhs.contains('(') || rhs.contains("::");
                 if !has_quotes && starts_code && is_call_or_path {
                     continue;
                 }
@@ -801,6 +801,8 @@ mod embedded_credential_tests {
         assert!(carries_auth_material(b"token=0123456789abcdefghij\n"));
         assert!(carries_auth_material(b"token = secret123\n"));
         assert!(carries_auth_material(b"let token = secret123;\n"));
+        assert!(carries_auth_material(b"let token = abc.def.ghi;\n"));
+        assert!(carries_auth_material(b"const token = secret123.example;\n"));
         assert!(carries_auth_material(b"const token = \"secret123\";\n"));
         assert!(carries_auth_material(
             b"https://example.com/cb?to\nken=secret123"
