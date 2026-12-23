@@ -172,7 +172,16 @@ def check_toml_subset():
     assert (ci['retries'], ci['fail-fast'], ci['junit']) == (0, False, {'path': 'junit.xml'}), ci
     assert (default['test-threads'], ci['test-threads']) == (4, 4), real
     assert default['slow-timeout'] == {'period': '120s'}, default
-    assert 'overrides' not in ci, ci
+    assert real['test-groups'] == {
+        'heavy-publish': {'max-threads': 1},
+        'heavy-process': {'max-threads': 2},
+        'heavy-store': {'max-threads': 2},
+    }, real
+    ci_overrides = ci['overrides']
+    assert len(ci_overrides) == 3, ci_overrides
+    assert [o['test-group'] for o in ci_overrides] == [
+        'heavy-publish', 'heavy-process', 'heavy-store'], ci_overrides
+    assert all(o.get('threads-required') != 'num-test-threads' for o in ci_overrides), ci_overrides
     [override] = default['overrides']
     assert (override['threads-required'], override['priority']) == ('num-test-threads', 100)
     # The multi-line literal filter keeps its text byte for byte, without the leading newline,

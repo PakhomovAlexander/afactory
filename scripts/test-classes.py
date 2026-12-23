@@ -36,7 +36,10 @@ SCHEMA = 'af.test-plan/3'
 BINDING = 'af.release-tests/3'
 RECEIPT = 'af.test-class-receipt/3'
 TAGGED_CONTEXT = {'release': 'tagged_release', 'release_pr': 'tagged_release_pr'}
-CONTEXTS = ('pr', 'gate', 'release_pr', 'local', 'release', *TAGGED_CONTEXT.values())
+CONTEXTS = ('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release', *TAGGED_CONTEXT.values())
+STRICT_FLAKE_CONTEXTS = frozenset({
+    'release_pr', 'release', 'tagged_release', 'tagged_release_pr', 'merge_group',
+})
 PERF_VARIANTS = (
     ('trace', 'af-contracts/perf-trace,af-contracts/perf-calibration',
      'binary_id(=af-contracts) & test(perf_)'),
@@ -191,14 +194,57 @@ def quarantine_exclusion(held):
     return 'not (' + ' | '.join(clauses) + ')'
 
 
-def gate_arguments(arguments, held):
+def strict_flakes_enabled(plan, *, strict_flakes=False):
+    """Return True when strict flake enforcement applies to `plan`."""
+    return bool(strict_flakes) or plan['context'] in STRICT_FLAKE_CONTEXTS
+
+
+def is_stable_version(version):
+    """Return True for a non-RC semantic release version (`X.Y.Z`)."""
+    return isinstance(version, str) and bool(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version))
+
+
+def quarantine_disallowed(plan):
+    """Return True when channel policy forbids omitting active quarantined tests.
+
+    Stable tagged releases and full release-channel runs must not omit quarantined tests.
+    """
+    context = plan['context']
+    if context in TAGGED_CONTEXT.values() and is_stable_version(plan.get('version')):
+        return True
+    if context in ('release', 'release_pr', 'merge_group') and plan['profile'] == 'full':
+        return True
+    return False
+
+
+def check_channel_quarantine(plan, held=None, cat=None):
+    """Enforce channel quarantine policy before partitioning, execution, or aggregation."""
+    held = quarantine(cat) if held is None else held
+    if held and quarantine_disallowed(plan):
+        raise ValueError(
+            f'.config/test-quarantine.json: active quarantined tests {sorted(held)} '
+            f'are disallowed for {plan["context"]} ({plan["profile"]}); '
+            'fix: fix and remove quarantined entries before a Stable or full release')
+    return held
+
+
+def gate_arguments(arguments, held, *, strict_flakes=False, offline=False, diagnostics_dir=None):
     """nextest-gate.py's arguments for the full gate's unplanned run (`make test`): the caller's,
-    plus the quarantine exclusion when an entry is held, so an empty file changes nothing."""
+    plus strict/offline/diagnostics options and the quarantine exclusion when an entry is held,
+    so an empty file with default options changes nothing."""
     if any(a in FILTER_OPTIONS or a.startswith(tuple(o + '=' for o in FILTER_OPTIONS)) for a in arguments):
         raise ValueError('nextest-gate: the quarantine exclusion is this run\'s only filter; fix: run '
                          'scripts/nextest-gate.py with an explicit filter instead (make test-repeat)')
+    prefix = []
+    if diagnostics_dir is not None and '--diagnostics-dir' not in arguments and not any(
+            a.startswith('--diagnostics-dir=') for a in arguments):
+        prefix.extend(['--diagnostics-dir', str(diagnostics_dir)])
+    if strict_flakes and '--strict-flakes' not in arguments:
+        prefix.append('--strict-flakes')
+    if offline and '--offline' not in arguments:
+        prefix.append('--offline')
     exclusion = quarantine_exclusion(held)
-    return [*arguments, '-E', exclusion] if exclusion else list(arguments)
+    return [*prefix, *arguments, '-E', exclusion] if exclusion else [*prefix, *arguments]
 
 
 def schema_documents():
@@ -303,7 +349,7 @@ def resolve(labels=(), context='local', sha=None, version=None):
         raise ValueError('contradictory release profiles')
     if full and (negative or (positive and positive != set(CLASSES))):
         raise ValueError('release:full refuses exclusions or a partial allowlist')
-    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'tagged_release_pr') else list(CLASSES)
+    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'merge_group', 'tagged_release_pr') else list(CLASSES)
     if fast:
         defaults = FAST
     selection = set(CLASSES) if full else (positive or set(defaults)) - negative
@@ -345,10 +391,14 @@ def validate_plan(plan):
 
 
 def event_labels(event):
+    if 'pull_request' not in event and 'merge_group' in event:
+        return []
     return [item['name'] for item in event['pull_request']['labels']]
 
 
 def event_context(event):
+    if 'pull_request' not in event and 'merge_group' in event:
+        return 'merge_group'
     pr = event['pull_request']
     if pr.get('base', {}).get('ref', '').startswith('af-gate/'):
         return 'gate'
@@ -356,6 +406,8 @@ def event_context(event):
 
 
 def check_release_pr(event):
+    if 'pull_request' not in event:
+        return
     branch = event['pull_request'].get('head', {}).get('ref', '')
     if not branch.startswith('release/v'):
         return
@@ -427,9 +479,11 @@ def classify(binary, name, cat=None, held=None):
     return matches[0] if matches else cat['binaries'][binary]
 
 
-def partition(inventory, cat=None, held=None):
+def partition(inventory, cat=None, held=None, *, plan=None):
     cat = cat or catalog()
     held = quarantine(cat) if held is None else held
+    if plan is not None:
+        held = check_channel_quarantine(plan, held=held, cat=cat)
     entries = []
     for binary, suite in inventory['rust-suites'].items():
         if binary not in cat['binaries'] and binary not in cat['modules']:
@@ -833,6 +887,7 @@ def audit_source(cat=None):
 def aggregate(plan, needs):
     """Missing/skipped/cancelled selected output is failure, never an empty green gate."""
     validate_plan(plan)
+    check_channel_quarantine(plan)
     for job in ('resolve', 'base', 'classes'):
         if needs.get(job, {}).get('result') != 'success':
             raise ValueError(f'{job} did not succeed')
@@ -1234,14 +1289,17 @@ def non_rust_only_diff_env(env_name, root=ROOT):
 
 
 def run_class(plan, kind, out, threads, build_scope='class', *, development_preflight=False,
-              skip_rust=False, skip_rust_reason='non-Rust-only diff'):
+              skip_rust=False, skip_rust_reason='non-Rust-only diff', strict_flakes=False,
+              offline=False):
     validate_plan(plan)
     audit_source()
+    held = check_channel_quarantine(plan)
     if kind not in plan['selected']:
         raise ValueError(f'{kind} is NOT RUN in this plan')
     out.mkdir(parents=True, exist_ok=True)
     for path in [*out.glob('*.xml'), out / 'receipt.json', out / 'report.json', out / 'rust-skipped.json']:
         path.unlink(missing_ok=True)
+    shutil.rmtree(out / 'diagnostics' / 'first-failure', ignore_errors=True)
     write(out / 'plan.json', plan)
     # Ownership is mandatory even for a single selected class, before any Cargo process.
     call([sys.executable, 'scripts/test-class-python.py', 'test-gate-owner.py',
@@ -1253,9 +1311,10 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         call([sys.executable, str(Path(__file__)), 'build-inventory',
               '--plan', str(out / 'plan.json'), '--class', kind, '--build-scope', build_scope,
               '--output', str(out)], 'class-build', 'build')
-        entries = partition(read(out / 'nextest-list.json'))
+        entries = partition(read(out / 'nextest-list.json'), held=held, plan=plan)
         write(out / 'inventory.json', entries)
         expression = filterset(entries, [kind])
+    use_strict_flakes = strict_flakes_enabled(plan, strict_flakes=strict_flakes)
     failure = None
     def rust_run(arguments, label, destination, expected):
         shared = (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'store/ci/junit.xml'
@@ -1268,9 +1327,15 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         position = arguments.index('-E')
         filter_path.write_text(arguments[position + 1])
         arguments[position:position + 2] = ['--filterset-file', str(filter_path)]
+        gate_command = [sys.executable, 'scripts/nextest-gate.py', '--diagnostics-dir', str(out)]
+        if use_strict_flakes:
+            gate_command.append('--strict-flakes')
+        if offline:
+            gate_command.append('--offline')
+        gate_command.extend(['--workspace', '--locked', '--profile', 'ci',
+                             '--test-threads', str(threads), *arguments])
         try:
-            call([sys.executable, 'scripts/nextest-gate.py', '--workspace', '--locked',
-                  '--profile', 'ci', '--test-threads', str(threads), *arguments], label)
+            call(gate_command, label)
         finally:
             if shared.is_file():
                 shutil.copyfile(shared, destination)
@@ -1350,7 +1415,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     plan = sub.add_parser('plan')
-    plan.add_argument('--context', choices=('pr', 'gate', 'release_pr', 'local', 'release'), default='local')
+    plan.add_argument('--context', choices=('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release'), default='local')
     plan.add_argument('--label', action='append', default=[])
     plan.add_argument('--event')
     plan.add_argument('--bound')
@@ -1387,6 +1452,8 @@ def main():
     run.add_argument('--development-preflight', action='store_true')
     run.add_argument('--skip-rust', action='store_true')
     run.add_argument('--skip-rust-reason', default='non-Rust-only diff')
+    run.add_argument('--strict-flakes', action='store_true')
+    run.add_argument('--offline', action='store_true')
     build = sub.add_parser('build-inventory')
     build.add_argument('--plan', required=True)
     build.add_argument('--output', required=True)
@@ -1398,6 +1465,8 @@ def main():
     execute.add_argument('--development-preflight', action='store_true')
     execute.add_argument('--skip-rust', action='store_true')
     execute.add_argument('--skip-rust-reason', default='non-Rust-only diff')
+    execute.add_argument('--strict-flakes', action='store_true')
+    execute.add_argument('--offline', action='store_true')
     non_rust = sub.add_parser('non-rust-only')
     non_rust_source = non_rust.add_mutually_exclusive_group(required=True)
     non_rust_source.add_argument('--changed-files')
@@ -1413,6 +1482,10 @@ def main():
     gate.add_argument('--evidence', required=True)
     gate.add_argument('--platforms', nargs='+', required=True)
     gate_run = sub.add_parser('nextest-gate', help='run scripts/nextest-gate.py without the quarantined tests')
+    gate_run.add_argument('--plan')
+    gate_run.add_argument('--strict-flakes', action='store_true')
+    gate_run.add_argument('--offline', action='store_true')
+    gate_run.add_argument('--diagnostics-dir')
     gate_run.add_argument('arguments', nargs=argparse.REMAINDER)
     metrics = sub.add_parser('report')
     metrics.add_argument('--plan', required=True)
@@ -1467,8 +1540,17 @@ def main():
         print(json.dumps({'plan': resolved, 'exclude_release_steps': excluded}, indent=2))
     elif args.command == 'nextest-gate':
         arguments = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
+        strict_flakes = args.strict_flakes
+        if args.plan:
+            plan = validate_plan(read(args.plan))
+            held = check_channel_quarantine(plan)
+            strict_flakes = strict_flakes_enabled(plan, strict_flakes=strict_flakes)
+        else:
+            held = quarantine()
         gate = str(ROOT / 'scripts/nextest-gate.py')
-        os.execv(sys.executable, [sys.executable, gate, *gate_arguments(arguments, quarantine())])
+        os.execv(sys.executable, [sys.executable, gate, *gate_arguments(
+            arguments, held, strict_flakes=strict_flakes, offline=args.offline,
+            diagnostics_dir=args.diagnostics_dir)])
     elif args.command == 'schemas':
         schema_parity(args.write)
     elif args.command == 'measurement-scope':
@@ -1483,7 +1565,8 @@ def main():
     elif args.command == 'run':
         run_class(read(args.plan), args.kind, Path(args.output).resolve(), args.threads,
                   args.build_scope, development_preflight=args.development_preflight,
-                  skip_rust=args.skip_rust, skip_rust_reason=args.skip_rust_reason)
+                  skip_rust=args.skip_rust, skip_rust_reason=args.skip_rust_reason,
+                  strict_flakes=args.strict_flakes, offline=args.offline)
     elif args.command == 'non-rust-only':
         if args.changed_files_env is not None:
             return 0 if non_rust_only_diff_env(args.changed_files_env) else 1
@@ -1502,6 +1585,10 @@ def main():
                 command.append('--development-preflight')
             if args.skip_rust:
                 command.extend(['--skip-rust', '--skip-rust-reason', args.skip_rust_reason])
+            if args.strict_flakes:
+                command.append('--strict-flakes')
+            if args.offline:
+                command.append('--offline')
             call(command, 'class-' + kind)
             print(summary(read(evidence_root / kind / 'report.json')))
         if 'e2e' in plan['selected'] and not args.skip_rust:

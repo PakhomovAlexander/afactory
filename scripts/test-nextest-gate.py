@@ -165,8 +165,50 @@ def check_rerun_bounds():
             raise AssertionError('missing filter file fell back to an unfiltered run')
     assert gate.without_selection(['--locked', '--test-threads', '4', '-E', 'all()',
                                    '--profile=ci', '-j=2']) == ['--locked', '--profile=ci']
-    print('PASS: the isolation rerun stops at its time and test bounds and fails with every '
-          'test it did not show flaky; --repeat is an argument only')
+    opts, rest = gate.parse_gate_options(['--strict-flakes', '--offline', '--diagnostics-dir',
+                                          '/tmp/diag', '--profile', 'ci'])
+    assert opts == {'repeat': None, 'strict_flakes': True, 'diagnostics_dir': Path('/tmp/diag'),
+                    'offline': True}, opts
+    assert rest == ['--profile', 'ci'], rest
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / 'out'
+        run_dir = Path(tmp) / 'run'
+        junit = run_dir / 'store/ci/junit.xml'
+        junit.parent.mkdir(parents=True)
+        junit.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<testsuites name="nextest-run" tests="1" failures="1">\n'
+            '  <testsuite name="af::it" tests="1">\n'
+            '    <testcase classname="af::it" name="demo::flaky_case" time="0.25">'
+            '<failure message="race">panicked in parallel</failure></testcase>\n'
+            '  </testsuite>\n'
+            '</testsuites>\n'
+        )
+        original_runner = gate.isolated_runner
+        gate.isolated_runner = lambda _args, _run, **_kw: (lambda _test, _sec: True)
+        try:
+            normal_code = gate.settle_failures(
+                gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'], run_dir, junit,
+                strict_flakes=False, diagnostics_dir=out)
+            assert normal_code == 0, normal_code
+            strict_code = gate.settle_failures(
+                gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'], run_dir, junit,
+                strict_flakes=True, diagnostics_dir=out)
+            assert strict_code == gate.TESTS_FAILED == 100, strict_code
+        finally:
+            gate.isolated_runner = original_runner
+        # First-failure artifacts live strictly under diagnostics/first-failure/, never out/*.xml.
+        assert list(out.glob('*.xml')) == []
+        diag_dir = out / 'diagnostics' / 'first-failure'
+        assert (diag_dir / 'junit.xml').is_file()
+        evidence = json.loads((diag_dir / 'flake-evidence.json').read_text())
+        assert evidence['schema'] == 'af.flake-evidence/1', evidence
+        assert evidence['strict_flakes'] is True and evidence['exit_code'] == 100, evidence
+        assert evidence['flaky'][0]['name'] == 'af::it demo::flaky_case', evidence
+        assert evidence['failed_twice'] == [], evidence
+    print('PASS: the isolation rerun stops at its time and test bounds, preserves first-failure '
+          'diagnostics under diagnostics/first-failure/, enforces --strict-flakes (exit 100), '
+          'and --repeat is an argument only')
 
 
 def report_lines(path):

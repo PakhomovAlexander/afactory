@@ -2684,5 +2684,345 @@ class TaskGateConfig(unittest.TestCase):
             self.assertNotIn('test-adr.py', tc.RUST_BINARY_DEPENDENT_SCRIPTS)
 
 
+class StrictFlakesAndOfflineIsolation(unittest.TestCase):
+    sha = 'a' * 40
+    held = 'af::it cli_surface::usage_errors_name_only_the_failing_command'
+
+    @staticmethod
+    def load_script(name, filename):
+        spec = importlib.util.spec_from_file_location(name, ROOT / 'scripts' / filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def quarantine_entry(self, **overrides):
+        entry = {'state': 'quarantined', 'since': '2026-10-20', 'expires': '2026-11-03',
+                 'evidence': ['gate-flake-1'], 'issue': 466}
+        entry.update(overrides)
+        return entry
+
+    def test_merge_group_context_and_strict_flake_contexts_cover_all_release_contexts(self):
+        self.assertIn('merge_group', tc.CONTEXTS)
+        expected_strict = {'release_pr', 'release', 'tagged_release', 'tagged_release_pr', 'merge_group'}
+        self.assertEqual(set(tc.STRICT_FLAKE_CONTEXTS), expected_strict)
+        # Every release and merge_group context in CONTEXTS enables strict flakes;
+        # ordinary PR, gate, and local contexts do not unless explicitly requested.
+        for context in tc.CONTEXTS:
+            version = '1.2.3-rc.1' if context in tc.TAGGED_CONTEXT.values() else None
+            plan = tc.resolve([], context, self.sha, version)
+            expected = context in expected_strict
+            self.assertEqual(tc.strict_flakes_enabled(plan), expected, context)
+            self.assertTrue(tc.strict_flakes_enabled(plan, strict_flakes=True), context)
+        # merge_group defaults to FAST and parses merge_group webhook payloads.
+        mg_plan = tc.resolve([], 'merge_group', self.sha)
+        self.assertEqual(mg_plan['selected'], tc.FAST)
+        self.assertEqual(tc.validate_plan(mg_plan), mg_plan)
+        mg_event = {'merge_group': {'head_sha': self.sha, 'base_ref': 'refs/heads/main'}}
+        self.assertEqual(tc.event_context(mg_event), 'merge_group')
+        self.assertEqual(tc.event_labels(mg_event), [])
+        tc.check_release_pr(mg_event)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'plan.json'
+            subprocess.run([sys.executable, str(ROOT / 'scripts/test-classes.py'), 'plan',
+                            '--context', 'merge_group', '--sha', self.sha, '--output', str(output)],
+                           check=True, capture_output=True)
+            self.assertEqual(tc.read(output), mg_plan)
+        tc.schema_parity()
+
+    def test_run_class_propagates_strict_flakes_and_diagnostics_dir_by_context(self):
+        fixture = tc.read(ROOT / 'fixtures/test-classes/inventory.json')
+        for context, version, expect_strict in (
+            ('pr', None, False),
+            ('gate', None, False),
+            ('local', None, False),
+            ('release_pr', None, True),
+            ('merge_group', None, True),
+            ('release', None, True),
+            ('tagged_release', '1.2.3', True),
+            ('tagged_release_pr', '1.2.3-rc.1', True),
+        ):
+            with self.subTest(context=context), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / 'out'
+                plan = tc.resolve(['test:uix'], context, self.sha, version)
+                recorded_commands = []
+
+                def fake_call(command, label, stage='tests'):
+                    recorded_commands.append((label, list(command)))
+                    if label == 'class-build':
+                        tc.write(out / 'nextest-list.json', fixture)
+                    elif label == 'rust-uix':
+                        shared = ROOT / 'target/nextest/ci/junit.xml'
+                        shared = Path(tmp) / 'shared-junit.xml'
+                        shared.write_text(
+                            '<?xml version="1.0" encoding="UTF-8"?>\n'
+                            '<testsuites name="nextest-run" tests="1">\n'
+                            '  <testsuite name="af::it" tests="1">\n'
+                            '    <testcase classname="af::it" '
+                            'name="cli_surface::usage_errors_name_only_the_failing_command" '
+                            'time="0.1"/>\n'
+                            '  </testsuite>\n'
+                            '</testsuites>\n'
+                        )
+                        (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'store/ci').mkdir(
+                            parents=True, exist_ok=True)
+                        shutil.copyfile(
+                            shared, Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'store/ci/junit.xml')
+
+                with mock.patch.dict(os.environ, {'AF_GATE_NEXTEST_RUN': str(Path(tmp) / 'run')}), \
+                        mock.patch.object(tc, 'audit_source'), \
+                        mock.patch.object(tc, 'call', side_effect=fake_call):
+                    tc.run_class(plan, 'uix', out, 4)
+                rust_cmds = [cmd for label, cmd in recorded_commands if label == 'rust-uix']
+                self.assertEqual(len(rust_cmds), 1)
+                cmd = rust_cmds[0]
+                self.assertIn('--diagnostics-dir', cmd)
+                self.assertEqual(cmd[cmd.index('--diagnostics-dir') + 1], str(out))
+                self.assertEqual('--strict-flakes' in cmd, expect_strict, (context, cmd))
+
+    def test_stable_and_full_release_disallow_active_quarantine_before_partition_and_aggregate(self):
+        fixture = tc.read(ROOT / 'fixtures/test-classes/inventory.json')
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        qpath = Path(tmp.name) / 'test-quarantine.json'
+        tc.write(qpath, {'schema': 'af.test-quarantine/1',
+                         'tests': {self.held: self.quarantine_entry()}})
+        disallowed_plans = [
+            tc.resolve([], 'tagged_release', self.sha, '1.2.3'),
+            tc.resolve([], 'tagged_release_pr', self.sha, '1.2.3'),
+            tc.resolve(['release:full'], 'release', self.sha),
+            tc.resolve(['release:full'], 'release_pr', self.sha),
+            tc.resolve(['release:full'], 'merge_group', self.sha),
+        ]
+        allowed_plans = [
+            tc.resolve([], 'pr', self.sha),
+            tc.resolve(['release:full'], 'pr', self.sha),
+            tc.resolve([], 'tagged_release_pr', self.sha, '1.2.3-rc.1'),
+            tc.resolve(['release:fast'], 'release_pr', self.sha),
+        ]
+        with mock.patch.object(tc, 'QUARANTINE', qpath), \
+                mock.patch.dict(os.environ, {'AF_TEST_QUARANTINE_TODAY': '2026-10-29'}):
+            for plan in disallowed_plans:
+                with self.subTest(disallowed=(plan['context'], plan['profile'], plan['version'])):
+                    self.assertTrue(tc.quarantine_disallowed(plan))
+                    with self.assertRaisesRegex(ValueError, 'disallowed.*fix:'):
+                        tc.partition(fixture, plan=plan)
+                    with self.assertRaisesRegex(ValueError, 'disallowed.*fix:'):
+                        tc.aggregate(plan, {})
+                    with mock.patch.object(tc, 'audit_source'), \
+                            self.assertRaisesRegex(ValueError, 'disallowed.*fix:'):
+                        tc.run_class(plan, plan['selected'][0], Path(tmp.name) / 'out', 4)
+            for plan in allowed_plans:
+                with self.subTest(allowed=(plan['context'], plan['profile'], plan['version'])):
+                    self.assertFalse(tc.quarantine_disallowed(plan))
+                    entries = tc.partition(fixture, plan=plan)
+                    self.assertTrue(any(e['class'] == tc.QUARANTINED for e in entries))
+            # Direct nextest-gate entry enforces plan quarantine policy and strict-flakes.
+            stable_plan_path = Path(tmp.name) / 'stable-plan.json'
+            tc.write(stable_plan_path, disallowed_plans[0])
+            with mock.patch.object(sys, 'argv', ['test-classes.py', 'nextest-gate', '--plan',
+                                                 str(stable_plan_path), '--', '--profile', 'ci']), \
+                    mock.patch.object(tc.os, 'execv') as execv:
+                with self.assertRaisesRegex(ValueError, 'disallowed.*fix:'):
+                    tc.main()
+                execv.assert_not_called()
+            rc_plan_path = Path(tmp.name) / 'rc-plan.json'
+            tc.write(rc_plan_path, tc.resolve([], 'tagged_release_pr', self.sha, '1.2.3-rc.1'))
+            with mock.patch.object(sys, 'argv', ['test-classes.py', 'nextest-gate', '--plan',
+                                                 str(rc_plan_path), '--offline',
+                                                 '--diagnostics-dir', tmp.name, '--',
+                                                 '--profile', 'ci']), \
+                    mock.patch.object(tc.os, 'execv') as execv:
+                tc.main()
+            _, command = execv.call_args.args
+            self.assertIn('--strict-flakes', command)
+            self.assertIn('--offline', command)
+            self.assertIn('--diagnostics-dir', command)
+            self.assertIn('-E', command)
+
+    def test_nextest_gate_first_failure_diagnostics_isolated_from_junit_discovery_and_strict_exits_100(self):
+        gate = self.load_script('nextest_gate_b3', 'nextest-gate.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'out'
+            out.mkdir()
+            run_dir = root / 'run'
+            junit = run_dir / 'store' / 'ci' / 'junit.xml'
+            junit.parent.mkdir(parents=True)
+            junit.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<testsuites name="nextest-run" tests="2" failures="1">\n'
+                '  <testsuite name="af::it" tests="2">\n'
+                '    <testcase classname="af::it" name="cli_surface::help_lists_every_command" '
+                'time="0.10"/>\n'
+                '    <testcase classname="af::it" '
+                'name="cli_surface::usage_errors_name_only_the_failing_command" time="0.20">'
+                '<failure message="parallel flake">timed out under contention</failure>'
+                '<system-err>worker stderr</system-err></testcase>\n'
+                '  </testsuite>\n'
+                '</testsuites>\n'
+            )
+            with mock.patch.object(gate, 'isolated_runner',
+                                   return_value=lambda _test, _sec: True):
+                strict_code = gate.settle_failures(
+                    gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'],
+                    run_dir, junit, strict_flakes=True, diagnostics_dir=out)
+                self.assertEqual(strict_code, 100)
+                non_strict_code = gate.settle_failures(
+                    gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'],
+                    run_dir, junit, strict_flakes=False, diagnostics_dir=out)
+                self.assertEqual(non_strict_code, 0)
+            # First-failure artifacts live under out/diagnostics/first-failure/, never out/*.xml.
+            diag_junit = out / 'diagnostics' / 'first-failure' / 'junit.xml'
+            diag_evidence = out / 'diagnostics' / 'first-failure' / 'flake-evidence.json'
+            self.assertTrue(diag_junit.is_file())
+            self.assertTrue(diag_evidence.is_file())
+            self.assertEqual(list(out.glob('*.xml')), [])
+            # Copy one authoritative shard XML to out/rust.xml and confirm tc.report() sees only it.
+            shutil.copyfile(junit, out / 'rust.xml')
+            plan = tc.resolve(['test:uix'], 'merge_group', self.sha)
+            reported = tc.report(plan, sorted(out.glob('*.xml')))
+            self.assertEqual(len(reported['junit_runs']), 1)
+            self.assertEqual(reported['classes']['uix']['count'], 2)
+            # Re-verify strict evidence JSON payload structure.
+            with mock.patch.object(gate, 'isolated_runner',
+                                   return_value=lambda _test, _sec: True):
+                self.assertEqual(
+                    gate.settle_failures(gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'],
+                                         run_dir, junit, strict_flakes=True, diagnostics_dir=out),
+                    100,
+                )
+            evidence = tc.read(diag_evidence)
+            self.assertEqual(evidence['schema'], 'af.flake-evidence/1')
+            self.assertTrue(evidence['strict_flakes'])
+            self.assertEqual(evidence['exit_code'], 100)
+            self.assertEqual(evidence['first_failure_junit'], 'junit.xml')
+            self.assertEqual(evidence['failed_twice'], [])
+            self.assertEqual(len(evidence['flaky']), 1)
+            self.assertEqual(evidence['flaky'][0]['name'], self.held)
+            self.assertIn('timed out under contention', evidence['flaky'][0]['output'])
+
+    def test_nextest_toml_defines_resource_groups_and_ci_overrides(self):
+        report_mod = self.load_script('test_time_report_b3', 'test-time-report.py')
+        config_path = ROOT / '.config/nextest.toml'
+        parsed = report_mod.parse_toml(config_path.read_text(encoding='utf-8'), config_path)
+        self.assertEqual(parsed['test-groups'], {
+            'heavy-publish': {'max-threads': 1},
+            'heavy-process': {'max-threads': 2},
+            'heavy-store': {'max-threads': 2},
+        })
+        ci_overrides = parsed['profile']['ci']['overrides']
+        by_group = {entry['test-group']: entry['filter'] for entry in ci_overrides}
+        self.assertEqual(set(by_group), {'heavy-publish', 'heavy-process', 'heavy-store'})
+        self.assertIn('binary_id(=af-runtime::perf_probe)', by_group['heavy-publish'])
+        self.assertIn('scenario::performance::', by_group['heavy-publish'])
+        for mod in ('task_heavy::', 'task_starters::', 'task_agent_loop::', 'fleet::'):
+            self.assertIn(mod, by_group['heavy-process'])
+        self.assertIn('binary_id(=af-store)', by_group['heavy-store'])
+        # Exclusive patterns continue to cover only the 14 num-test-threads tests.
+        patterns = report_mod.exclusive_patterns(config_path, True)
+        self.assertEqual(len(patterns), 14)
+
+    def test_offline_isolation_wrapper_platforms_and_fail_closed_contracts(self):
+        iso = self.load_script('offline_isolation_b3', 'offline-isolation.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_net = Path(tmp) / 'proc_net'
+            proc_net.mkdir()
+            # 1. Linux host with eth0 + working unshare -> wraps in unshare -rn + lo up.
+            (proc_net / 'dev').write_text(
+                'Inter-|   Receive | Transmit\n'
+                ' face |bytes packets|bytes packets\n'
+                '    lo: 0 0 0 0\n'
+                '  eth0: 0 0 0 0\n'
+            )
+            (proc_net / 'route').write_text('Iface\tDestination\tGateway\neth0\t00000000\t0100000A\n')
+            plan = iso.resolve_isolation(
+                ['cargo', 'nextest', 'run'],
+                platform='linux',
+                which=lambda tool: f'/usr/bin/{tool}',
+                proc_net=proc_net,
+                probe_unshare_fn=lambda _bin: (True, 'ok'),
+            )
+            self.assertEqual(plan['backend'], 'linux-unshare')
+            self.assertEqual(plan['argv'][:6], [
+                '/usr/bin/unshare', '-rn', '--', '/usr/bin/bash', '-c',
+                'ip link set lo up && exec "$@"',
+            ])
+            self.assertEqual(plan['argv'][6:], ['--', 'cargo', 'nextest', 'run'])
+            self.assertEqual(plan['env']['AF_SELF_OFFLINE'], '1')
+            self.assertEqual(plan['env']['AF_OFFLINE_ISOLATION'], '1')
+
+            # 2. Linux host with eth0 + failing unshare -> FAILS CLOSED (never silent env fallback).
+            with self.assertRaisesRegex(iso.OfflineIsolationError, 'unshare -rn.*failed'):
+                iso.resolve_isolation(
+                    ['cargo', 'nextest', 'run'],
+                    platform='linux',
+                    which=lambda tool: f'/usr/bin/{tool}',
+                    proc_net=proc_net,
+                    probe_unshare_fn=lambda _bin: (False, 'Operation not permitted'),
+                )
+
+            # 3. Linux already inside a verified loopback-only netns (--network=none).
+            (proc_net / 'dev').write_text(
+                'Inter-|   Receive | Transmit\n'
+                ' face |bytes packets|bytes packets\n'
+                '    lo: 0 0 0 0\n'
+            )
+            (proc_net / 'route').write_text('Iface\tDestination\tGateway\n')
+            (proc_net / 'ipv6_route').write_text(
+                '00000000000000000000000000000001 80 0 0 0 0 0 0 0 lo\n'
+            )
+            netns_plan = iso.resolve_isolation(
+                ['cargo', 'nextest', 'run'],
+                platform='linux',
+                which=lambda _tool: None,
+                proc_net=proc_net,
+            )
+            self.assertEqual(netns_plan['backend'], 'linux-existing-loopback-netns')
+            self.assertEqual(netns_plan['argv'], ['cargo', 'nextest', 'run'])
+
+            # 4. macOS sandbox-exec wraps with outbound-deny Seatbelt profile permitting localhost.
+            mac_plan = iso.resolve_isolation(
+                ['cargo', 'nextest', 'run'],
+                platform='darwin',
+                which=lambda tool: '/usr/bin/sandbox-exec' if tool == 'sandbox-exec' else None,
+                probe_sandbox_fn=lambda _bin: (True, 'ok'),
+            )
+            self.assertEqual(mac_plan['backend'], 'darwin-sandbox-exec')
+            self.assertEqual(mac_plan['argv'][:3], ['/usr/bin/sandbox-exec', '-p', iso.MACOS_SBPL_PROFILE])
+            self.assertIn('(deny network-outbound (remote ip "*:*"))', iso.MACOS_SBPL_PROFILE)
+            self.assertIn('(allow network-outbound (remote ip "localhost:*"))', iso.MACOS_SBPL_PROFILE)
+            self.assertEqual(mac_plan['argv'][3:], ['--', 'cargo', 'nextest', 'run'])
+
+            # 5. Unsupported OS fails closed.
+            with self.assertRaisesRegex(iso.OfflineIsolationError, 'unsupported'):
+                iso.resolve_isolation(['cargo', 'nextest', 'run'], platform='win32')
+
+        # 6. End-to-end execution check on the current host when isolation is available:
+        # loopback bind must succeed, outbound TCP connect to a non-loopback IP must fail.
+        check = subprocess.run([sys.executable, str(ROOT / 'scripts/offline-isolation.py'), '--check'],
+                               capture_output=True, text=True)
+        if check.returncode == 0:
+            probe_code = (
+                'import os, socket, sys\n'
+                'assert os.environ.get("AF_SELF_OFFLINE") == "1"\n'
+                'assert os.environ.get("AF_OFFLINE_ISOLATION") == "1"\n'
+                's = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+                's.bind(("127.0.0.1", 0))\n'
+                's.close()\n'
+                'out = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+                'out.settimeout(1.0)\n'
+                'try:\n'
+                '    out.connect(("192.0.2.1", 80))\n'
+                'except OSError:\n'
+                '    sys.exit(0)\n'
+                'finally:\n'
+                '    out.close()\n'
+                'sys.exit(1)\n'
+            )
+            run = subprocess.run([sys.executable, str(ROOT / 'scripts/offline-isolation.py'), '--',
+                                  sys.executable, '-c', probe_code], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
