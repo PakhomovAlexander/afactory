@@ -21,6 +21,13 @@ pub(crate) fn principal(value: &str) -> bool {
 
 pub(crate) use afl_ir::value::is_digest as digest;
 
+pub(crate) fn unwrap_some(value: &Value) -> Option<&Value> {
+    value
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.get("some"))
+}
+
 pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     let spec = &ty["value"];
     match ty["kind"].as_str().unwrap_or("") {
@@ -60,7 +67,11 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
         "list" => value
             .as_array()
             .is_some_and(|items| items.iter().all(|item| typed(item, spec, strict))),
-        "optional" => value.is_null() || typed(value, spec, strict),
+        "optional" => {
+            value.is_null()
+                || unwrap_some(value).is_some_and(|inner| typed(inner, spec, strict))
+                || typed(value, spec, strict)
+        }
         "tuple" => spec
             .as_array()
             .zip(value.as_array())
@@ -157,7 +168,13 @@ pub(crate) fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value>
                 normalize(value.clone(), arm, from)?,
             ))
         }
-        Some("optional") if !value.is_null() => normalize(value, spec, source),
+        Some("optional") if !value.is_null() => {
+            if let Some(inner) = unwrap_some(&value) {
+                Ok(json!({ "some": normalize(inner.clone(), spec, source)? }))
+            } else {
+                normalize(value, spec, source)
+            }
+        }
         Some("list" | "tuple") => {
             let Value::Array(items) = value else {
                 return Ok(value);
@@ -418,7 +435,10 @@ pub(crate) fn arm_matches(
 
 pub(crate) fn arm_scope(guard: &Value, subject: &Value, path: &str, scope: &Object) -> Object {
     let mut scope = scope.clone();
-    if let Some(name) = guard["bind"].as_str().or_else(|| guard["some"].as_str()) {
+    if let Some(name) = guard["some"].as_str() {
+        let bound = unwrap_some(subject).unwrap_or(subject);
+        scope.insert(format!("{path}/{name}"), bound.clone());
+    } else if let Some(name) = guard["bind"].as_str() {
         scope.insert(format!("{path}/{name}"), subject.clone());
     }
     scope

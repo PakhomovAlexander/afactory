@@ -787,14 +787,14 @@ fn output(
         let deferred = operands["deferred"].as_bool().unwrap_or(false);
         let valid = match operation {
             "@std/memory@1.event_log.recent@1" => {
-                // Normative fixtures (e.g. podcast-episode.afl.sim.json) may omit `entries` when
-                // only `summary` is referenced; when present, every item must match `value_type`.
+                // In strict mode, `entries` is required (matching the runtime result shape) and
+                // every item must match the declared memory `value_type`.
                 let entries_ok = match fields.get("entries") {
                     Some(Value::Array(items)) => items.iter().all(|item| {
                         memory_value_type.is_none_or(|vt| values::typed(item, vt, strict))
                     }),
                     Some(_) => false,
-                    None => true,
+                    None => !strict,
                 };
                 fields.get("summary").is_some_and(Value::is_string)
                     && entries_ok
@@ -822,25 +822,22 @@ fn output(
                     .get("version")
                     .and_then(Value::as_i64)
                     .is_some_and(|v| v >= 0);
-                let mut unwrapped_some: Option<Value> = None;
-                let value_matches = |v: &Value, out: &mut Option<Value>| -> bool {
+                // Validate populated `value` against `Optional<value_type>` without lossy
+                // unwrapping so nested `Optional` values (e.g. `{"some": null}` vs `null`, or
+                // `{"some": {"some": "x"}}`) preserve every optional layer during simulation.
+                let value_matches = |v: &Value| -> bool {
                     if v.is_null() {
                         return false;
                     }
-                    if let Some(obj) = v.as_object()
-                        && obj.len() == 1
-                        && let Some(inner) = obj.get("some")
+                    if let Some(inner) = values::unwrap_some(v)
                         && memory_value_type.is_none_or(|vt| values::typed(inner, vt, strict))
                     {
-                        *out = Some(inner.clone());
                         return true;
                     }
                     memory_value_type.is_none_or(|vt| values::typed(v, vt, strict))
                 };
                 let found_ok = match fields.get("found") {
-                    Some(Value::Bool(true)) => fields
-                        .get("value")
-                        .is_some_and(|v| value_matches(v, &mut unwrapped_some)),
+                    Some(Value::Bool(true)) => fields.get("value").is_some_and(value_matches),
                     Some(Value::Bool(false)) => {
                         if strict {
                             fields.get("value").is_some_and(Value::is_null)
@@ -853,13 +850,10 @@ fn output(
                         !strict
                             && match fields.get("value") {
                                 None | Some(Value::Null) => true,
-                                Some(v) => value_matches(v, &mut unwrapped_some),
+                                Some(v) => value_matches(v),
                             }
                     }
                 };
-                if let Some(inner) = unwrapped_some {
-                    fields.insert("value".into(), inner);
-                }
                 version_ok
                     && found_ok
                     && fields

@@ -446,6 +446,15 @@ workflow memory_strict_sim {
                 "recent": {"entries": "not-a-list", "summary": "ok"}
             }),
         ),
+        (
+            "recent_missing_entries",
+            json!({
+                "par/a": {"deferred": true},
+                "par/b": {"deferred": true},
+                "read": {"found": false, "value": null, "version": 0},
+                "recent": {"summary": "ok"}
+            }),
+        ),
     ] {
         let suite = Suite::parse(
             &json!({
@@ -471,5 +480,78 @@ workflow memory_strict_sim {
             "{name}: expected E0803 failure, got {}",
             report.failure_summary()
         );
+    }
+}
+
+#[test]
+fn memory_strict_sim_preserves_nested_optional_layers_for_kv_and_event_log() {
+    let source = r#"afl 1
+workflow nested_optional_memory {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory kv: KeyValue<Text, Optional<Text>> { scope: run, min_trust: TaskOutput }
+  memory log: EventLog<Optional<Text>> { scope: run, min_trust: TaskOutput }
+  step read = call kv.get(key: "k")
+  step recent = call log.recent(limit: 10)
+  step outcome = match read.value {
+    some(inner) => {
+      step nested = match inner {
+        some(v) => { emit "some:" + v }
+        none => { emit "present-inner-none" }
+      }
+      emit nested
+    }
+    none => { emit "outer-none" }
+  }
+  outputs {
+    outcome: outcome
+    summary: recent.summary
+  }
+}
+"#;
+    let compiled = afl_ir::compile("nested_optional_memory.afl", source).unwrap();
+
+    for (name, read_mock, recent_entries, expected_outcome) in [
+        (
+            "present_inner_some",
+            json!({"found": true, "value": {"some": {"some": "x"}}, "version": 1}),
+            json!([{"some": "a"}, null]),
+            "some:x",
+        ),
+        (
+            "present_inner_none",
+            json!({"found": true, "value": {"some": null}, "version": 1}),
+            json!([null]),
+            "present-inner-none",
+        ),
+        (
+            "outer_none",
+            json!({"found": false, "value": null, "version": 0}),
+            json!([]),
+            "outer-none",
+        ),
+    ] {
+        let suite = Suite::parse(
+            &json!({
+                "schema": "afl/sim-suite@1",
+                "scenario": "nested_optional_memory",
+                "mocks_mode": "strict",
+                "policy": {},
+                "trust": {"owners": {}},
+                "cases": [{
+                    "name": name,
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "read": read_mock,
+                        "recent": {"entries": recent_entries, "summary": "ok"}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"outcome": expected_outcome, "summary": "ok"}}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let report = suite.run(&compiled.ir, 1, false).pop().unwrap();
+        assert!(report.passed, "case {name}: {}", report.failure_summary());
     }
 }
