@@ -1,0 +1,84 @@
+# Independently controlled trusted Pin diff classifier and changed-Pin verifier (B7).
+#
+# Runs strictly from the trusted base branch checkout (`pull_request_target` at base SHA or
+# `merge_group` at base SHA). Candidate commits are fetched as Git objects only and are never
+# checked out or executed. Every changed release pin undergoes unconditional minisign and
+# published GitHub Release asset reconciliation regardless of `AF_ENABLE_PIN_FAST_PATH`,
+# which controls only whether extra workspace build steps are skipped for proven pin-only diffs.
+name: Pin Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+concurrency:
+  group: pin-gate-${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pin-classify-and-verify:
+    name: pin classify and verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      classification: ${{ steps.classify.outputs.classification }}
+      pin_changed: ${{ steps.classify.outputs.pin_changed }}
+      is_pin_only: ${{ steps.classify.outputs.is_pin_only }}
+      skip_extra_build: ${{ steps.classify.outputs.skip_extra_build }}
+      verdict: ${{ steps.classify.outputs.verdict }}
+      published_reconciliation_performed: ${{ steps.classify.outputs.published_reconciliation_performed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch candidate commit as Git objects only (never checked out or run)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request_target" ]; then
+            git fetch --no-tags origin "refs/pull/$NUMBER/head"
+          fi
+          git cat-file -e "$HEAD_SHA^{commit}" || git fetch --no-tags origin "$HEAD_SHA"
+      - name: Ensure release signature verifier is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+          minisign -v
+      - name: Classify raw diff and unconditionally verify changed release pins
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AF_ENABLE_PIN_FAST_PATH: ${{ vars.AF_ENABLE_PIN_FAST_PATH || 'false' }}
+          AF_PIN_PUBLISHED_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/pin-classify.py \
+            --event "$GITHUB_EVENT_PATH" \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --published-repo "$GITHUB_REPOSITORY" \
+            --require-trusted-base \
+            --verify \
+            --output "$RUNNER_TEMP/pin-gate-receipt.json" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Retain immutable pin gate receipt
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pin-gate-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pin-gate-receipt.json
+          if-no-files-found: error

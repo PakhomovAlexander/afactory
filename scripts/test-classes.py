@@ -36,7 +36,7 @@ SCHEMA = 'af.test-plan/3'
 BINDING = 'af.release-tests/3'
 RECEIPT = 'af.test-class-receipt/3'
 TAGGED_CONTEXT = {'release': 'tagged_release', 'release_pr': 'tagged_release_pr'}
-CONTEXTS = ('pr', 'gate', 'release_pr', 'local', 'release', *TAGGED_CONTEXT.values())
+CONTEXTS = ('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release', *TAGGED_CONTEXT.values())
 PERF_VARIANTS = (
     ('trace', 'af-contracts/perf-trace,af-contracts/perf-calibration',
      'binary_id(=af-contracts) & test(perf_)'),
@@ -303,7 +303,7 @@ def resolve(labels=(), context='local', sha=None, version=None):
         raise ValueError('contradictory release profiles')
     if full and (negative or (positive and positive != set(CLASSES))):
         raise ValueError('release:full refuses exclusions or a partial allowlist')
-    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'tagged_release_pr') else list(CLASSES)
+    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'merge_group', 'tagged_release_pr') else list(CLASSES)
     if fast:
         defaults = FAST
     selection = set(CLASSES) if full else (positive or set(defaults)) - negative
@@ -345,10 +345,14 @@ def validate_plan(plan):
 
 
 def event_labels(event):
+    if 'pull_request' not in event and 'merge_group' in event:
+        return []
     return [item['name'] for item in event['pull_request']['labels']]
 
 
 def event_context(event):
+    if 'pull_request' not in event and 'merge_group' in event:
+        return 'merge_group'
     pr = event['pull_request']
     if pr.get('base', {}).get('ref', '').startswith('af-gate/'):
         return 'gate'
@@ -356,6 +360,8 @@ def event_context(event):
 
 
 def check_release_pr(event):
+    if 'pull_request' not in event:
+        return
     branch = event['pull_request'].get('head', {}).get('ref', '')
     if not branch.startswith('release/v'):
         return

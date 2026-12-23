@@ -1,0 +1,60 @@
+# Trusted `ci / gate-verdict` check-run publisher for pull_request and merge_group (B4 + B7).
+#
+# Runs strictly from the trusted default branch (`main`). Serializes updates per candidate SHA
+# and reconciles Pin Gate, CI (`validate.yml`), and PR report (`pr-report.yml`) into a single
+# canonical `ci / gate-verdict` check-run. Controlled by `vars.AF_ENABLE_CANONICAL_VERDICT`
+# (`shadow` | `true` | `false`) and `vars.AF_ENABLE_PIN_FAST_PATH` (`true` | `false`).
+name: Gate Verdict
+
+on:
+  workflow_run:
+    workflows: ["CI", "PR report", "Pin Gate"]
+    types: [requested, in_progress, completed]
+  workflow_job:
+    types: [queued, in_progress, completed]
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+concurrency:
+  group: gate-verdict-${{ github.event.merge_group.head_sha || github.event.workflow_run.head_sha || github.event.workflow_job.head_sha || github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish-gate-verdict:
+    name: publish ci / gate-verdict
+    if: ${{ (vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow') != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+      - name: Evaluate and publish canonical ci / gate-verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AF_ENABLE_CANONICAL_VERDICT: ${{ vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow' }}
+          AF_ENABLE_PIN_FAST_PATH: ${{ vars.AF_ENABLE_PIN_FAST_PATH || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+          JOB_STATUS: ${{ github.event.workflow_job.status || '' }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ -n "$JOB_STATUS" ]; then
+            extra+=(--trigger-job-status "$JOB_STATUS")
+          fi
+          python3 -I scripts/publish-gate-verdict.py publish \
+            --event "$GITHUB_EVENT_PATH" \
+            --event-name "$EVENT_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            "${extra[@]}" \
+            --output "$RUNNER_TEMP/gate-verdict.json"

@@ -274,7 +274,7 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
         env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='',
                    CARGO_NET_OFFLINE='true', AF_DEVREC_TARGET_DIR=str(records.target_base()),
-                   AF_PIN_TARGET_BASE='')
+                   AF_PIN_TARGET_BASE='', AF_PIN_PUBLISHED_REPO='')
         build_log = scratch / 'build.log'
         cold = scratch / 'cold-target'
         cold_env = {**env, 'GITHUB_STEP_SUMMARY': str(summary), 'BUILD_LOG': str(build_log),
