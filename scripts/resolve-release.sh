@@ -37,10 +37,56 @@ PYSOURCE
   python3 -I scripts/release_policy.py --verify-release-targets "$version"
 }
 
+duplicate_intent_trigger=false
+reuse_attested=false
+attested_run_id=""
+
+dedup_release_intent() {
+  local trigger_event="$1"
+  [[ "${AF_ENABLE_DURABLE_RELEASE_QUEUE:-false}" == "true" ]] || return 0
+  local queue_script dedup_out queue_token
+  queue_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-queue.py"
+  queue_token="${AF_RELEASE_APP_TOKEN:-${GH_TOKEN:-}}"
+  dedup_out="$(mktemp)"
+  GH_TOKEN="$queue_token" python3 -I "$queue_script" --repo "${GH_REPO:-${GITHUB_REPOSITORY:-}}" dedup-trigger \
+    --tag "$candidate" --sha "$head" --run-id "${GITHUB_RUN_ID:-0}" \
+    --event "$trigger_event" --version "$version" --github-output "$dedup_out" >/dev/null
+  duplicate_intent_trigger="$(sed -n 's/^duplicate_intent_trigger=//p' "$dedup_out" | tail -1)"
+  rm -f "$dedup_out"
+  [[ "$duplicate_intent_trigger" == "true" ]] || duplicate_intent_trigger=false
+}
+
+push_tag_ref() {
+  local ref="refs/tags/$candidate"
+  if [[ -n "${AF_RELEASE_APP_TOKEN:-}" ]]; then
+    [[ "$AF_RELEASE_APP_TOKEN" == ghs_* ]] || {
+      echo "resolve-release: AF_RELEASE_APP_TOKEN must be a GitHub App installation token (ghs_*)" >&2
+      return 1
+    }
+    if [[ -n "${GITHUB_TOKEN:-}" && "$AF_RELEASE_APP_TOKEN" == "$GITHUB_TOKEN" ]]; then
+      echo "resolve-release: AF_RELEASE_APP_TOKEN must not be GITHUB_TOKEN" >&2
+      return 1
+    fi
+    local repo="${GH_REPO:-${GITHUB_REPOSITORY:-}}"
+    local origin_url
+    origin_url="$(git config --get remote.origin.url || true)"
+    if [[ "$origin_url" == "https://github.com/$repo.git" || "$origin_url" == "https://github.com/$repo" ]]; then
+      GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false git \
+        -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false \
+        -c http.extraheader= -c credential.helper= \
+        -c 'credential.helper=!f() { echo username=x-access-token; echo password=$AF_RELEASE_APP_TOKEN; }; f' \
+        push "https://github.com/$repo.git" "$ref"
+      return $?
+    fi
+  fi
+  git push origin "$ref"
+}
+
 if [[ "$GITHUB_REF_TYPE" == tag ]]; then
   tag="$GITHUB_REF_NAME"
   [[ "$tag" == "$candidate" ]] || { echo "tag $tag does not match version $version" >&2; exit 1; }
   check_release_source
+  dedup_release_intent push_tag
 else
   # fetch-depth: 2 supplies the first parent for squash, merge and fast-forward commits.
   parent_manifest="$(git show HEAD^:Cargo.toml)"
@@ -54,18 +100,28 @@ else
     remote="$(remote_commit)"
     if [[ -z "$remote" ]]; then
       check_release_source
-      git config user.name "github-actions[bot]"
-      git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      mkdir -p target/release-tests
-      python3 "$policy" prepare "$head" "$version" target/release-tests/binding.json
-      git tag -a "$candidate" -F target/release-tests/binding.json "$head"
-      if git push origin "refs/tags/$candidate"; then
+      # Claim durable intent BEFORE pushing the tag so an App-authenticated tag push
+      # cannot race ahead and create a competing authoritative run.
+      dedup_release_intent push_main
+      if [[ "$duplicate_intent_trigger" == "true" ]]; then
+        tag="$candidate"
         remote="$head"
       else
-        # A concurrent creator may have won. Never force or silently swallow a network error.
-        remote="$(remote_commit)"
-        [[ -n "$remote" ]] || { echo "tag push failed and no remote tag exists" >&2; exit 1; }
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        mkdir -p target/release-tests
+        python3 "$policy" prepare "$head" "$version" target/release-tests/binding.json
+        git tag -a "$candidate" -F target/release-tests/binding.json "$head"
+        if push_tag_ref; then
+          remote="$head"
+        else
+          # A concurrent creator may have won. Never force or silently swallow a network error.
+          remote="$(remote_commit)"
+          [[ -n "$remote" ]] || { echo "tag push failed and no remote tag exists" >&2; exit 1; }
+        fi
       fi
+    elif [[ "$remote" == "$head" ]]; then
+      dedup_release_intent push_main
     fi
     if [[ "$remote" == "$head" ]]; then
       tag="$candidate"
@@ -92,23 +148,10 @@ fi
 if [[ -n "$tag" ]]; then check_release_source; fi
 prerelease=false
 [[ "$version" == *-* ]] && prerelease=true
-duplicate_intent_trigger=false
-reuse_attested=false
-if [[ -n "$tag" && "${AF_ENABLE_DURABLE_RELEASE_QUEUE:-false}" == "true" ]]; then
-  queue_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-queue.py"
-  trigger_event="push_main"
-  [[ "$GITHUB_REF_TYPE" == tag ]] && trigger_event="push_tag"
-  dedup_out="$(mktemp)"
-  python3 -I "$queue_script" --repo "${GH_REPO:-${GITHUB_REPOSITORY:-}}" dedup-trigger \
-    --tag "$tag" --sha "$head" --run-id "${GITHUB_RUN_ID:-0}" \
-    --event "$trigger_event" --version "$version" --github-output "$dedup_out" >/dev/null
-  duplicate_intent_trigger="$(sed -n 's/^duplicate_intent_trigger=//p' "$dedup_out" | tail -1)"
-  rm -f "$dedup_out"
-  [[ "$duplicate_intent_trigger" == "true" ]] || duplicate_intent_trigger=false
-fi
 mkdir -p target/release-tests
 python3 "$policy" resolve "$head" "$version" "$tag" target/release-tests/plan.json
-if [[ -n "$tag" && "${AF_ENABLE_EXACT_SHA_REUSE:-false}" == "true" &&
+if [[ -n "$tag" && "$duplicate_intent_trigger" != "true" &&
+      "${AF_ENABLE_EXACT_SHA_REUSE:-false}" == "true" &&
       -n "${AF_RELEASE_ATTESTATION_FILE:-}" && -n "${AF_RELEASE_ATTESTATION_SIG:-}" &&
       -n "${AF_RELEASE_TAG_BINDING_FILE:-}" ]]; then
   attest_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-attestation.py"
@@ -124,8 +167,12 @@ if [[ -n "$tag" && "${AF_ENABLE_EXACT_SHA_REUSE:-false}" == "true" &&
     --min-revocation-epoch "${AF_ATTESTATION_REVOCATION_EPOCH:-1}" \
     --github-output "$attest_out" >/dev/null || true
   reuse_attested="$(sed -n 's/^reuse_attested=//p' "$attest_out" | tail -1)"
+  attested_run_id="$(sed -n 's/^attested_run_id=//p' "$attest_out" | tail -1)"
   rm -f "$attest_out"
-  [[ "$reuse_attested" == "true" ]] || reuse_attested=false
+  if [[ "$reuse_attested" != "true" ]]; then
+    reuse_attested=false
+    attested_run_id=""
+  fi
 fi
 {
   echo "tag=$tag"
@@ -133,4 +180,5 @@ fi
   echo "prerelease=$prerelease"
   echo "duplicate_intent_trigger=$duplicate_intent_trigger"
   echo "reuse_attested=$reuse_attested"
+  echo "attested_run_id=$attested_run_id"
 } >> "$GITHUB_OUTPUT"

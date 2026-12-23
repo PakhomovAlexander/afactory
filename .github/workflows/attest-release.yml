@@ -83,12 +83,19 @@ jobs:
           candidate_sha="$(python3 -c 'import json; print(json.load(open("target/attestation/run.json"))["head_sha"])')"
           run_attempt="$(python3 -c 'import json; print(json.load(open("target/attestation/run.json")).get("run_attempt", 1))')"
           git fetch -q origin "$candidate_sha"
-          # Verify exact harness via the supported AF_HARNESS_EXACT_RELEASE=true --preflight invocation.
-          harness_digest="$(python3 -I scripts/release-attestation.py verify-harness --root .)"
+          # Inspect candidate tree in a detached worktree using trusted main's scripts only.
+          candidate_wt="$RUNNER_TEMP/attest-candidate-$candidate_sha"
+          cleanup() {
+            git worktree remove --force "$candidate_wt" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          git worktree add --detach -q "$candidate_wt" "$candidate_sha"
+          # Verify exact harness on candidate tree via trusted main's supported AF_HARNESS_EXACT_RELEASE=true --preflight.
+          harness_digest="$(python3 -I scripts/release-attestation.py verify-harness --cli-root . --root "$candidate_wt")"
           orch_json="$(python3 -I scripts/release-attestation.py orchestration-digest --root . --commit "$trusted_sha")"
           printf '%s\n' "$orch_json" > target/attestation/orchestration.json
           python3 -I - "$PRODUCER_RUN_ID" "$run_attempt" "$GH_REPO" "$candidate_sha" "$harness_digest" <<'PYPREP'
-          import importlib.util, json, re, subprocess, sys
+          import importlib.util, json, re, subprocess, sys, zipfile
           from pathlib import Path
 
           run_id, max_attempt, repo, candidate_sha, harness_digest = (
@@ -130,7 +137,7 @@ jobs:
           targets = sorted(row['target'] for row in release_policy.build_matrix(Path('.'))['include'])
           devrec_digest = att.compute_devrec_digest(Path('.'))
 
-          # Download candidate tarballs by exact artifact ID when present in run artifacts.
+          # Download candidate tarballs strictly by immutable artifact_id (never ambiguous name lookup).
           tarball_dir = Path('target/attestation/tarballs')
           expected_names = {f'af-{tag}-{t}.tar.gz': t for t in targets}
           found_all = True
@@ -139,15 +146,43 @@ jobs:
               if len(matches) != 1:
                   found_all = False
                   continue
-              subprocess.run(
-                  ['gh', 'run', 'download', str(run_id), '--name', name, '--dir', str(tarball_dir)],
-                  check=True,
-              )
+              artifact_id = matches[0]['id']
+              zip_path = tarball_dir / f'{artifact_id}.zip'
+              with zip_path.open('wb') as zout:
+                  subprocess.run(
+                      ['gh', 'api', f'repos/{repo}/actions/artifacts/{artifact_id}/zip'],
+                      stdout=zout,
+                      check=True,
+                  )
+              with zipfile.ZipFile(zip_path) as zf:
+                  members = [m for m in zf.namelist() if not m.endswith('/')]
+                  if members != [name]:
+                      raise SystemExit(f'artifact {artifact_id} unexpected members {members!r}, expected [{name!r}]')
+                  (tarball_dir / name).write_bytes(zf.read(name))
+              zip_path.unlink()
 
           event = run_meta.get('event')
           candidate_context = 'merge_group' if event == 'merge_group' else 'release_pr'
           prs = run_meta.get('pull_requests') or []
-          pr_numbers = [int(p['number']) for p in prs if p.get('number')] or [1]
+          if not prs:
+              prs = json.loads(subprocess.check_output(
+                  ['gh', 'api', f'repos/{repo}/commits/{candidate_sha}/pulls?per_page=100'],
+                  text=True,
+              ))
+          pr_numbers = sorted({int(p['number']) for p in prs if p.get('number')})
+          if not pr_numbers:
+              raise SystemExit('cannot resolve unambiguous PR provenance for candidate_sha; refusing attestation')
+          labels = sorted({lbl['name'] for p in prs for lbl in (p.get('labels') or []) if isinstance(lbl, dict) and lbl.get('name')})
+          merge_group_members = []
+          if candidate_context == 'merge_group':
+              for p in prs:
+                  merge_group_members.append({
+                      'number': int(p['number']),
+                      'head_sha': (p.get('head') or {}).get('sha', ''),
+                      'head_ref': (p.get('head') or {}).get('ref', ''),
+                      'base_ref': (p.get('base') or {}).get('ref', ''),
+                      'labels': sorted({lbl['name'] for lbl in (p.get('labels') or []) if isinstance(lbl, dict) and lbl.get('name')}),
+                  })
           identities = {
               'pr_head_sha': candidate_sha if candidate_context == 'release_pr' else None,
               'synthetic_merge_sha': None,
@@ -155,7 +190,20 @@ jobs:
               'landed_sha': None,
               'peeled_tag_sha': None,
           }
-          plan = tc.resolve([], candidate_context, candidate_sha, version)
+          plan = tc.resolve(labels, candidate_context, candidate_sha, version)
+          required_jobs = []
+          job_id_by_target = {}
+          verified_matrix = {'Linux': plan['selected']}
+          if found_all:
+              required_jobs, job_id_by_target, verified_matrix = att.derive_producer_job_inputs(
+                  jobs_by_attempt, max_attempt, targets, plan['selected']
+              )
+          Path('target/attestation/required-jobs.json').write_text(
+              json.dumps(required_jobs, indent=2) + '\n', encoding='utf-8'
+          )
+          Path('target/attestation/job-id-by-target.json').write_text(
+              json.dumps(job_id_by_target, indent=2, sort_keys=True) + '\n', encoding='utf-8'
+          )
           qid = tc.build_qualification_identity(
               repository=repo,
               version=version,
@@ -165,9 +213,10 @@ jobs:
               candidate_context=candidate_context,
               labels=plan['labels'],
               pr_numbers=pr_numbers,
+              merge_group_members=merge_group_members,
               harness_digest=harness_digest,
               devrec_digest=devrec_digest,
-              verified_matrix={'Linux': plan['selected'], 'macOS': plan['selected']},
+              verified_matrix=verified_matrix,
               required_targets=targets,
               catalog_sha256=plan['catalog_sha256'],
           )
@@ -189,13 +238,14 @@ jobs:
             required_jobs=()
             while IFS= read -r jname; do
               [[ -n "$jname" ]] && required_jobs+=(--required-job "$jname")
-            done < <(python3 -c 'import json; d=json.load(open("target/attestation/jobs.json")); print("\n".join(sorted({j["name"] for jobs in d.values() for j in jobs if j.get("conclusion")=="success"})))')
+            done < <(python3 -c 'import json; print("\n".join(json.load(open("target/attestation/required-jobs.json"))))')
             python3 -I scripts/release-attestation.py issue \
               --repository "$GH_REPO" \
               --run-metadata target/attestation/run.json \
               --jobs-by-attempt target/attestation/jobs.json \
               "${required_jobs[@]}" \
               --artifacts-metadata target/attestation/artifacts.json \
+              --job-id-by-target target/attestation/job-id-by-target.json \
               --qualification-identity target/attestation/qualification-identity.json \
               --trusted-orchestration-sha "$trusted_sha" \
               --repo-root . \
@@ -204,11 +254,21 @@ jobs:
               "${key_args[@]}" \
               --output target/attestation/attestation.json
             [[ -n "$key_file" ]] && rm -f "$key_file"
+            echo "attestation_issued=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "attestation_issued=false" >> "$GITHUB_OUTPUT"
           fi
           echo "trusted_sha=$trusted_sha" >> "$GITHUB_OUTPUT"
           echo "candidate_sha=$candidate_sha" >> "$GITHUB_OUTPUT"
           echo "harness_digest=$harness_digest" >> "$GITHUB_OUTPUT"
           echo "producer_run_id=$PRODUCER_RUN_ID" >> "$GITHUB_OUTPUT"
+      - name: Issue OIDC Sigstore provenance attestation for statement and archives
+        if: steps.issue.outputs.attestation_issued == 'true'
+        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v3.0.0
+        with:
+          subject-path: |
+            target/attestation/attestation.json
+            target/attestation/tarballs/*.tar.gz
       - name: Upload attestation evidence bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

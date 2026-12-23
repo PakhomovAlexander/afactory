@@ -41,6 +41,7 @@ jobs:
       test_plan: ${{ steps.resolve.outputs.test_plan }}
       duplicate_intent_trigger: ${{ steps.resolve.outputs.duplicate_intent_trigger }}
       reuse_attested: ${{ steps.resolve.outputs.reuse_attested }}
+      attested_run_id: ${{ steps.resolve.outputs.attested_run_id }}
       build_matrix: ${{ steps.platforms.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,7 +71,8 @@ jobs:
       - name: Decide whether this commit is a release, and tag it
         id: resolve
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ github.token }}
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
           AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
           AF_ENABLE_EXACT_SHA_REUSE: ${{ vars.AF_ENABLE_EXACT_SHA_REUSE || 'false' }}
@@ -224,10 +226,24 @@ jobs:
       - name: Install pinned Rust toolchain for DevRec
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.resolve.outputs.reuse_attested != 'true'
         with:
           pattern: af-*
           path: dist
           merge-multiple: true
+      - name: Download attested candidate archives (exact-SHA reuse)
+        if: needs.resolve.outputs.reuse_attested == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ATTESTED_RUN_ID: ${{ needs.resolve.outputs.attested_run_id }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$ATTESTED_RUN_ID" ]] || { echo "reuse_attested=true requires attested_run_id" >&2; exit 1; }
+          mkdir -p dist
+          gh run download "$ATTESTED_RUN_ID" --repo "$GH_REPO" --pattern "af-${RELEASE_TAG}-*" --dir dist
       - name: Install signature verifier
         run: |
           sudo apt-get update

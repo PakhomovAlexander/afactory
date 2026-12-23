@@ -914,12 +914,10 @@ class ReleaseQueue:
                 }
 
             active_run = intent.get('active_run')
-            if (event == 'push_tag'
-                    and active_run is not None
-                    and active_run.get('event') == 'push_main'
+            if (active_run is not None
                     and str(active_run.get('run_id')) != run_id_str
                     and intent['state'] not in TERMINAL_STATES):
-                # Determine whether the owning main run is still alive.
+                # Determine whether the owning run is still alive.
                 lease_alive = (
                     lease is not None
                     and lease['active']
@@ -931,11 +929,16 @@ class ReleaseQueue:
                     else bool(active_run_checker(str(active_run['run_id'])))
                 )
                 if lease_alive or api_alive:
+                    reason = (
+                        'active_main_run_owns_intent'
+                        if active_run.get('event') == 'push_main'
+                        else 'active_run_owns_intent'
+                    )
                     return lease, intents, {
                         'duplicate_intent_trigger': True,
                         'authoritative_run_id': str(active_run['run_id']),
                         'intent_id': intent_id,
-                        'reason': 'active_main_run_owns_intent',
+                        'reason': reason,
                     }
 
             # Otherwise this run claims authoritative ownership (including manual tag pushes
@@ -1064,6 +1067,87 @@ class SingletonReleaseExecutor:
                 lock_fh.close()
 
 
+def make_github_active_run_checker(backend):
+    """Return an active_run_checker backed by GitHub Actions Runs API."""
+    active_statuses = frozenset({'queued', 'in_progress', 'waiting', 'requested', 'pending'})
+
+    def is_run_active(run_id):
+        try:
+            data = backend._api_caller('GET', f'repos/{backend.repository}/actions/runs/{run_id}')
+        except ReleaseQueueError:
+            # Fail closed on transient API error: assume existing run may still be active.
+            return True
+        return data.get('status') in active_statuses
+
+    return is_run_active
+
+
+def build_github_probes(backend):
+    """Build real idempotent GitHub API probes for lost-response reconciliation."""
+    owner, _ = backend.repository.split('/', 1)
+
+    def probe_tag(intent):
+        tag = intent['tag']
+        expected_sha = intent['commit_identities'].get('landed_sha')
+        try:
+            ref = backend._api_caller('GET', f'repos/{backend.repository}/git/ref/tags/{tag}')
+        except ReleaseQueueError:
+            return {'exists': False}
+        obj = ref.get('object') or {}
+        sha = obj.get('sha')
+        if obj.get('type') == 'tag' and sha:
+            try:
+                tag_obj = backend._api_caller('GET', f'repos/{backend.repository}/git/tags/{sha}')
+                sha = (tag_obj.get('object') or {}).get('sha', sha)
+            except ReleaseQueueError:
+                pass
+        if expected_sha and sha and sha != expected_sha:
+            return {'exists': True, 'conflict': True, 'reason': f'tag {tag} points to {sha}, expected {expected_sha}'}
+        return {'exists': bool(sha), 'metadata': {'sha': sha}}
+
+    def probe_release(intent, *, require_published):
+        tag = intent['tag']
+        try:
+            rel = backend._api_caller('GET', f'repos/{backend.repository}/releases/tags/{tag}')
+        except ReleaseQueueError:
+            return {'exists': False}
+        is_draft = bool(rel.get('draft'))
+        if require_published and is_draft:
+            return {'exists': False}
+        return {
+            'exists': True,
+            'metadata': {
+                'release_id': rel.get('id'),
+                'url': rel.get('html_url'),
+            },
+        }
+
+    def probe_pin_pr(intent):
+        branch = f"release/pin-v{intent['version']}"
+        try:
+            prs = backend._api_caller(
+                'GET', f'repos/{backend.repository}/pulls?head={owner}:{branch}&state=all&per_page=5'
+            )
+        except ReleaseQueueError:
+            return {'exists': False}
+        if not isinstance(prs, list) or not prs:
+            return {'exists': False}
+        if len(prs) > 1:
+            return {'exists': True, 'conflict': True, 'reason': f'multiple pin PRs for {branch}'}
+        pr = prs[0]
+        return {
+            'exists': True,
+            'metadata': {'number': pr.get('number'), 'url': pr.get('html_url')},
+        }
+
+    return {
+        'tag': probe_tag,
+        'release_draft': lambda intent: probe_release(intent, require_published=False),
+        'release_publish': lambda intent: probe_release(intent, require_published=True),
+        'pin_pr': probe_pin_pr,
+    }
+
+
 def reconcile(queue, *, probes=None, stalled_threshold_seconds=DEFAULT_STALLED_TRIGGER_SECONDS):
     """Independent reconciliation pass for expired leases, stalled triggers, lost responses, and failed pins."""
     probes = probes or {}
@@ -1072,6 +1156,8 @@ def reconcile(queue, *, probes=None, stalled_threshold_seconds=DEFAULT_STALLED_T
     actions = []
 
     def mutate(lease, intents):
+        # Reset actions on every CAS attempt so retries never duplicate reported actions.
+        actions.clear()
         updated_lease = lease
         updated_intents = dict(intents)
 
@@ -1191,19 +1277,41 @@ def reconcile(queue, *, probes=None, stalled_threshold_seconds=DEFAULT_STALLED_T
 
         return updated_lease, updated_intents, None
 
-    oid, lease, intents = queue.read_snapshot()
-    # Run mutate inside CAS only when a state change is required; if read-only report suffices,
-    # still perform idempotent check cleanly.
-    new_oid, final_lease, final_intents, _ = queue._cas_update(mutate, 'reconcile release queue state')
+    previous_oid = None
+    final_oid = None
+    final_lease = None
+    final_intents = None
+    mutated = False
+    for attempt in range(queue.max_cas_retries):
+        oid, lease, intents = queue.read_snapshot()
+        previous_oid = oid
+        new_lease, new_intents, _ = mutate(lease, intents)
+        if new_lease == lease and new_intents == intents:
+            final_oid = oid
+            final_lease = lease
+            final_intents = intents
+            mutated = False
+            break
+        files = serialize_state_files(new_lease, new_intents)
+        try:
+            final_oid = queue.backend.cas_write(oid, files, 'reconcile release queue state')
+            final_lease = new_lease
+            final_intents = new_intents
+            mutated = True
+            break
+        except CASConflictError:
+            if attempt + 1 >= queue.max_cas_retries:
+                raise
     return {
         'schema': RECONCILE_REPORT_SCHEMA,
         'reconciled_at': now_iso,
         'state_ref': queue.backend.ref,
-        'previous_oid': oid,
-        'current_oid': new_oid,
+        'previous_oid': previous_oid,
+        'current_oid': final_oid,
+        'mutated': mutated,
         'active_lease': final_lease,
         'non_terminal_intents': [
-            intent_id for intent_id, intent in sorted(final_intents.items())
+            intent_id for intent_id, intent in sorted((final_intents or {}).items())
             if intent['state'] not in TERMINAL_STATES
         ],
         'actions': actions,
@@ -1411,8 +1519,13 @@ def main(argv=None):
         return 0
     if args.command == 'dedup-trigger':
         repo = args.repo or os.environ.get('GH_REPO') or os.environ.get('GITHUB_REPOSITORY') or 'local/repo'
+        checker = (
+            make_github_active_run_checker(backend)
+            if isinstance(backend, GitHubGraphQLStateBackend) else None
+        )
         verdict = queue.deduplicate_release_trigger(
-            args.tag, args.sha, args.run_id, args.event, repository=repo, version=args.version
+            args.tag, args.sha, args.run_id, args.event,
+            repository=repo, version=args.version, active_run_checker=checker,
         )
         if args.github_output:
             with Path(args.github_output).open('a', encoding='utf-8') as stream:
@@ -1424,7 +1537,12 @@ def main(argv=None):
         print(json.dumps(verdict, indent=2, sort_keys=True))
         return 0
     if args.command == 'reconcile':
-        report = reconcile(queue, stalled_threshold_seconds=args.stalled_threshold_seconds)
+        probes = build_github_probes(backend) if isinstance(backend, GitHubGraphQLStateBackend) else None
+        report = reconcile(
+            queue,
+            probes=probes,
+            stalled_threshold_seconds=args.stalled_threshold_seconds,
+        )
         if args.output:
             out_path = Path(args.output)
             out_path.parent.mkdir(parents=True, exist_ok=True)

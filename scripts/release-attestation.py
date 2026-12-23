@@ -234,8 +234,12 @@ def is_admitted_runner(labels):
     return label_set <= HOSTED_RUNNER_LABELS
 
 
-def verify_exact_harness(root=ROOT, *, pr_base=None):
-    """Run the real supported exact-release harness preflight (AF_HARNESS_EXACT_RELEASE=true --preflight)."""
+def verify_exact_harness(root=ROOT, *, pr_base=None, cli_root=None):
+    """Run the real supported exact-release harness preflight (AF_HARNESS_EXACT_RELEASE=true --preflight).
+
+    When `cli_root` is provided, execute `scripts/performance/cli.py` strictly from the
+    trusted `cli_root` (e.g. immutable `main`) while inspecting the candidate checkout `root`.
+    """
     env = {
         **os.environ,
         'AF_HARNESS_EXACT_RELEASE': 'true',
@@ -244,9 +248,13 @@ def verify_exact_harness(root=ROOT, *, pr_base=None):
         env['AF_HARNESS_PR_BASE'] = pr_base
     else:
         env.pop('AF_HARNESS_PR_BASE', None)
-    cmd = [sys.executable, '-I', str(Path(root) / 'scripts/performance/cli.py'),
+    script_root = Path(cli_root or root).resolve()
+    target_root = Path(root).resolve()
+    cmd = [sys.executable, '-I', str(script_root / 'scripts/performance/cli.py'),
            'harness-digest', '--preflight']
-    proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=180)
+    if cli_root is not None and target_root != script_root:
+        cmd.extend(['--root', str(target_root)])
+    proc = subprocess.run(cmd, cwd=target_root, env=env, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0:
         raise AttestationError(
             f'exact harness preflight failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}'
@@ -256,6 +264,65 @@ def verify_exact_harness(root=ROOT, *, pr_base=None):
     if not _is_sha256_digest(normalized):
         raise AttestationError(f'unexpected harness-digest output: {raw!r}')
     return normalized
+
+
+def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_targets, selected_classes):
+    """Derive complete required job names, target->job_id map, and verified platform matrix.
+
+    Includes EVERY job name observed across attempts 1..=current_attempt (never filtering to
+    only successful jobs, which would silently drop failed jobs) and verifies per-target build
+    jobs and per-platform validation jobs.
+    """
+    if type(current_attempt) is not int or current_attempt < 1:
+        raise AttestationError('current_attempt must be a positive integer')
+    all_names = set()
+    latest_by_name = {}
+    for attempt in range(1, current_attempt + 1):
+        jobs = jobs_by_attempt.get(attempt)
+        if jobs is None:
+            jobs = jobs_by_attempt.get(str(attempt), [])
+        if not isinstance(jobs, list):
+            raise AttestationError(f'jobs list for attempt {attempt} must be a list')
+        for job in jobs:
+            if not isinstance(job, dict) or not isinstance(job.get('name'), str) or not job['name']:
+                raise AttestationError(f'malformed job entry in attempt {attempt}')
+            all_names.add(job['name'])
+            latest_by_name[job['name']] = (attempt, job)
+    if not all_names:
+        raise AttestationError('no producing jobs observed across attempts')
+
+    job_id_by_target = {}
+    for target in sorted(set(required_targets)):
+        matches = [
+            job for name, (_att, job) in latest_by_name.items()
+            if target in name and ('build' in name.lower())
+        ]
+        if len(matches) != 1:
+            raise AttestationError(
+                f'missing_or_ambiguous_target_build_job: expected 1 build job for {target}, found {len(matches)}'
+            )
+        job_id_by_target[target] = matches[0]['id']
+
+    # Determine verified platform coverage strictly from observed successful platform jobs.
+    verified_matrix = {}
+    selected = sorted(set(selected_classes))
+    for platform, os_tokens in (
+        ('Linux', ('ubuntu', 'linux')),
+        ('macOS', ('macos', 'darwin')),
+    ):
+        platform_jobs = [
+            job for name, (_att, job) in latest_by_name.items()
+            if any(tok in name.lower() for tok in os_tokens)
+            or any(any(tok in str(lbl).lower() for tok in os_tokens) for lbl in (job.get('labels') or []))
+        ]
+        if platform_jobs and all(
+            job.get('status') == 'completed' and job.get('conclusion') == 'success'
+            for job in platform_jobs
+        ):
+            verified_matrix[platform] = selected
+    if not verified_matrix:
+        raise AttestationError('no verified platform jobs found in producing run')
+    return sorted(all_names), job_id_by_target, verified_matrix
 
 
 def compute_devrec_digest(root=ROOT):
@@ -729,6 +796,7 @@ def main(argv=None):
 
     harness = sub.add_parser('verify-harness')
     harness.add_argument('--root', default=str(ROOT))
+    harness.add_argument('--cli-root', default='')
     harness.add_argument('--pr-base', default='')
 
     iss = sub.add_parser('issue')
@@ -772,7 +840,9 @@ def main(argv=None):
         return 0
 
     if args.command == 'verify-harness':
-        digest = verify_exact_harness(args.root, pr_base=args.pr_base or None)
+        digest = verify_exact_harness(
+            args.root, pr_base=args.pr_base or None, cli_root=args.cli_root or None
+        )
         print(digest)
         return 0
 

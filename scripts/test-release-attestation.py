@@ -381,6 +381,69 @@ class TestReleaseQueueGraphQLCAS(unittest.TestCase):
         self.assertFalse(v_tag_retry['duplicate_intent_trigger'])
         self.assertEqual(v_tag_retry['authoritative_run_id'], '1003')
 
+        # 5. A racing push_main while push_tag 1003 is actively running is also deduplicated.
+        v_main_race = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.10', SHA_A, '1004', 'push_main', repository=REPO, version='0.16.0-rc.10',
+            active_run_checker=lambda run_id: run_id == '1003',
+        )
+        self.assertTrue(v_main_race['duplicate_intent_trigger'])
+        self.assertEqual(v_main_race['authoritative_run_id'], '1003')
+
+    def test_reconcile_noop_skips_write_and_cas_retry_does_not_duplicate_actions(self):
+        fake = FakeGraphQLGitHub()
+        clock = MutableClock()
+        backend = rq.GitHubGraphQLStateBackend(REPO, api_caller=fake)
+        queue = rq.ReleaseQueue(backend, clock=clock)
+        first = queue.enqueue_intent('intent-noop', REPO, '0.16.0-rc.10')
+        first_oid = first['oid']
+
+        # Immediate reconcile with nothing expired/stalled -> zero CAS writes, mutated=False.
+        report_noop = rq.reconcile(queue, stalled_threshold_seconds=120)
+        self.assertFalse(report_noop['mutated'])
+        self.assertEqual(report_noop['previous_oid'], first_oid)
+        self.assertEqual(report_noop['current_oid'], first_oid)
+        self.assertEqual(report_noop['actions'], [])
+
+        # Expired lease + injected CAS conflict on first reconcile write -> actions appear ONCE.
+        queue.acquire_lease('holder-stale', 'intent-noop', ttl_seconds=60)
+        clock.advance(90)
+        fake.inject_conflict_once = True
+        report_retry = rq.reconcile(queue, stalled_threshold_seconds=120)
+        self.assertTrue(report_retry['mutated'])
+        expired_actions = [a for a in report_retry['actions'] if a['kind'] == 'expired_lease_reclaimed']
+        self.assertEqual(len(expired_actions), 1, 'CAS retry must never duplicate reconcile actions')
+
+    def test_github_probes_and_active_run_checker(self):
+        responses = {
+            ('GET', f'repos/{REPO}/actions/runs/5001'): {'status': 'in_progress'},
+            ('GET', f'repos/{REPO}/actions/runs/5002'): {'status': 'completed'},
+            ('GET', f'repos/{REPO}/git/ref/tags/v0.16.0-rc.10'): {
+                'object': {'type': 'commit', 'sha': SHA_A}
+            },
+            ('GET', f'repos/{REPO}/releases/tags/v0.16.0-rc.10'): {
+                'id': 777, 'draft': False, 'html_url': 'https://github.com/example/releases/tag/v0.16.0-rc.10'
+            },
+            ('GET', f'repos/{REPO}/pulls?head=PakhomovAlexander:release/pin-v0.16.0-rc.10&state=all&per_page=5'): [
+                {'number': 1500, 'html_url': 'https://github.com/example/pull/1500'}
+            ],
+        }
+        backend = rq.GitHubGraphQLStateBackend(
+            REPO, api_caller=lambda m, e, _p=None: responses[(m, e)]
+        )
+        checker = rq.make_github_active_run_checker(backend)
+        self.assertTrue(checker('5001'))
+        self.assertFalse(checker('5002'))
+
+        probes = rq.build_github_probes(backend)
+        intent = {
+            'tag': 'v0.16.0-rc.10',
+            'version': '0.16.0-rc.10',
+            'commit_identities': {'landed_sha': SHA_A},
+        }
+        self.assertEqual(probes['tag'](intent), {'exists': True, 'metadata': {'sha': SHA_A}})
+        self.assertTrue(probes['release_publish'](intent)['exists'])
+        self.assertEqual(probes['pin_pr'](intent)['metadata']['number'], 1500)
+
     def test_app_token_minting_is_single_repo_least_privilege(self):
         if shutil.which('openssl') is None:
             self.skipTest('openssl not available')
@@ -969,6 +1032,52 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             self.assertEqual(recorded['argv'], ['harness-digest', '--preflight'])
             self.assertEqual(recorded['exact_env'], 'true')
 
+            # Separate trusted --cli-root inspecting candidate --root passes --root explicitly.
+            candidate_root = Path(tmp) / 'candidate-wt'
+            candidate_root.mkdir()
+            cli.write_text(
+                'import json, os, sys\n'
+                'from pathlib import Path\n'
+                f'Path({str(log_file)!r}).write_text(json.dumps({{"argv": sys.argv[1:], '
+                '"exact_env": os.environ.get("AF_HARNESS_EXACT_RELEASE")}))\n'
+                'assert "--exact" not in sys.argv\n'
+                'assert sys.argv[1:4] == ["harness-digest", "--preflight", "--root"]\n'
+                'assert os.environ.get("AF_HARNESS_EXACT_RELEASE") == "true"\n'
+                f'print({HARNESS_DIGEST!r})\n',
+                encoding='utf-8',
+            )
+            digest2 = ra.verify_exact_harness(candidate_root, cli_root=fake_root)
+            self.assertEqual(digest2, HARNESS_DIGEST)
+            recorded2 = json.loads(log_file.read_text(encoding='utf-8'))
+            self.assertEqual(recorded2['argv'], ['harness-digest', '--preflight', '--root', str(candidate_root.resolve())])
+
+    def test_derive_producer_job_inputs_retains_failed_jobs_and_maps_targets(self):
+        jobs_by_attempt = {
+            1: [
+                {'id': 10, 'name': 'base (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 11, 'name': 'base (macos-latest)', 'status': 'completed', 'conclusion': 'failure',
+                 'labels': ['macos-latest']},
+                {'id': 12, 'name': 'build-release-bin (aarch64-apple-darwin)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['self-hosted', 'macOS', 'ARM64', 'macos-release']},
+                {'id': 13, 'name': 'build-release-bin (aarch64-unknown-linux-musl)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-24.04-8core']},
+                {'id': 14, 'name': 'build-release-bin (x86_64-unknown-linux-musl)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-24.04-8core']},
+            ],
+        }
+        req_jobs, job_map, matrix = ra.derive_producer_job_inputs(
+            jobs_by_attempt, 1, TARGETS, ['functional', 'uix']
+        )
+        # Failed job MUST still be included in required_jobs so issue_attestation fails closed.
+        self.assertIn('base (macos-latest)', req_jobs)
+        self.assertEqual(job_map['aarch64-apple-darwin'], 12)
+        self.assertEqual(job_map['aarch64-unknown-linux-musl'], 13)
+        self.assertEqual(job_map['x86_64-unknown-linux-musl'], 14)
+        # macOS failed, so macOS MUST NOT appear in verified_matrix.
+        self.assertIn('Linux', matrix)
+        self.assertNotIn('macOS', matrix)
+
 
 class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
     def test_reconcile_and_attest_workflows_enforce_b1_contracts(self):
@@ -987,8 +1096,10 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('attestations: write', attest_yml)
         self.assertIn('id-token: write', attest_yml)
         self.assertIn('ref: main', attest_yml)
-        self.assertIn('scripts/release-attestation.py verify-harness', attest_yml)
+        self.assertIn('scripts/release-attestation.py verify-harness --cli-root . --root', attest_yml)
         self.assertIn('scripts/release-attestation.py issue', attest_yml)
+        self.assertIn('--job-id-by-target', attest_yml)
+        self.assertIn('actions/attest-build-provenance', attest_yml)
         self.assertNotIn('--exact', attest_yml)
 
     def test_ci_and_release_workflows_have_event_specific_guards_and_no_blanket_actor_block(self):
@@ -998,12 +1109,26 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         # Never apply a blanket actor exclusion that would block App-created release/pin PR CI.
         self.assertNotIn("github.actor != 'af-release-bot[bot]'", ci_yml)
 
+        validate_yml = (ROOT / '.github/workflows/validate.yml').read_text(encoding='utf-8')
+        self.assertIn('elif [ "$EVENT_NAME" = merge_group ]; then', validate_yml)
+        self.assertIn('--context merge_group --event "$GITHUB_EVENT_PATH"', validate_yml)
+
         release_yml = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
         self.assertIn('duplicate_intent_trigger', release_yml)
         self.assertIn('reuse_attested', release_yml)
+        self.assertIn('attested_run_id', release_yml)
         self.assertIn('group: release-executor-singleton', release_yml)
         self.assertIn('!cancelled()', release_yml)
         self.assertIn('AF_RELEASE_APP_ID', release_yml)
+        self.assertIn('AF_RELEASE_APP_TOKEN', release_yml)
+
+        resolve_sh = (ROOT / 'scripts/resolve-release.sh').read_text(encoding='utf-8')
+        self.assertLess(
+            resolve_sh.index('dedup_release_intent push_main'),
+            resolve_sh.index('if push_tag_ref; then'),
+            'push_main must claim durable intent BEFORE pushing the tag',
+        )
+        self.assertIn('AF_RELEASE_APP_TOKEN must not be GITHUB_TOKEN', resolve_sh)
 
     def test_pin_release_sh_refuses_github_token_disguised_as_app_token(self):
         script = (ROOT / 'scripts/pin-release.sh').read_text(encoding='utf-8')
