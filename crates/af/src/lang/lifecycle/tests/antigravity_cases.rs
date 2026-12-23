@@ -97,6 +97,11 @@ case "$mode" in
         printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"rate limited","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
         exit 1
         ;;
+    failed_zero_usage)
+        printf '%s\n' '{"event":"init","conversation_id":"conv-fixture","init":{"model":"gemini-4-neon-high"}}'
+        printf '%s\n' '{"event":"result","result":{"status":"ERROR","error":"auth failed before inference","usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0}}}'
+        exit 1
+        ;;
     *)
         if [ "$role" = critic ]; then
             reply='{"blockers":0,"summary":"Critic reviewed the excerpt"}'
@@ -309,4 +314,26 @@ fn antigravity_failed_result_retains_reported_token_usage() {
             .map(|raw| serde_json::from_str::<Value>(raw).unwrap()),
         Some(json!({"cost_microusd": 0, "tokens": 18}))
     );
+}
+
+#[test]
+fn antigravity_failed_result_with_zero_counters_records_unknown_usage() {
+    let f = Fixture::new();
+    let pin = configure(&f, "failed_zero_usage");
+    let (run, error) = signed_start(&f, &pin, 3);
+    assert!(
+        error["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("InvalidResult")),
+        "error={error}"
+    );
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let failure_usage: Option<String> = db
+        .query_row(
+            "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(failure_usage, None);
 }
