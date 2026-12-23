@@ -1314,12 +1314,14 @@ pub(super) fn scaffold(ir: &Ir) -> Object {
                         }
                         "@std/memory@1.event_log.append_entry@1" => {
                             if deferred {
-                                json!({"deferred": null})
+                                json!({"handle": null})
                             } else {
                                 json!({"seq": null})
                             }
                         }
-                        "@std/memory@1.kv.get@1" => json!({"value": null, "version": null}),
+                        "@std/memory@1.kv.get@1" => {
+                            json!({"found": null, "value": null, "version": null})
+                        }
                         "@std/memory@1.kv.put@1" => {
                             if deferred {
                                 json!({"deferred": null})
@@ -1451,6 +1453,10 @@ workflow kv_mem_check {
     scope: run
     min_trust: Untrusted
   }
+  memory audit_log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
   step read = call state_kv.get(key: "phase", timeout: 1m)
   step write = call state_kv.cas_put(
     idempotency_key: frame_key()
@@ -1459,7 +1465,20 @@ workflow kv_mem_check {
     value: "next"
     timeout: 1m
   )
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call audit_log.append_entry(
+      idempotency_key: frame_key()
+      entry: "logged"
+      timeout: 1m
+    )
+    b: call audit_log.append_entry(
+      idempotency_key: frame_key()
+      entry: "logged-b"
+      timeout: 1m
+    )
+  }
   outputs {
+    found: read.found
     prior_value: read.value
     prior_version: read.version
     committed: write.committed
@@ -1469,8 +1488,13 @@ workflow kv_mem_check {
 "#;
         let compiled = afl_ir::compile("kv_mem_check.afl", source).expect("workflow compiles");
         let mocks = super::scaffold(&compiled.ir);
-        assert_eq!(mocks["read"], json!({"value": null, "version": null}));
+        assert_eq!(
+            mocks["read"],
+            json!({"found": null, "value": null, "version": null})
+        );
         assert_eq!(mocks["write"], json!({"committed": null, "version": null}));
+        assert_eq!(mocks["fan/a"], json!({"handle": null}));
+        assert_eq!(mocks["fan/b"], json!({"handle": null}));
 
         let suite: crate::Suite = serde_json::from_value(json!({
             "schema": "afl/sim-suite@1",
@@ -1478,30 +1502,90 @@ workflow kv_mem_check {
             "mocks_mode": "strict",
             "policy": {},
             "trust": { "owners": {} },
-            "cases": [{
-                "name": "kv_get_with_non_null_value",
-                "run_meta": {
-                    "started_by": "principal:tester@afactory.example",
-                    "start_time": "2026-12-22T18:00:00Z"
+            "cases": [
+                {
+                    "name": "kv_get_with_non_null_value",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "found": true, "value": "Round 0 runtime", "version": 1 },
+                        "write": { "committed": true, "version": 2 },
+                        "fan/a": { "handle": "h-1" },
+                        "fan/b": { "handle": "h-1b" }
+                    },
+                    "expect": {
+                        "status": "succeeded",
+                        "outputs": {
+                            "found": true,
+                            "prior_value": "Round 0 runtime",
+                            "prior_version": 1,
+                            "committed": true,
+                            "new_version": 2
+                        }
+                    }
                 },
-                "inputs": {},
-                "mocks": {
-                    "read": { "value": "Round 0 runtime", "version": 1 },
-                    "write": { "committed": true, "version": 2 }
+                {
+                    "name": "kv_get_with_explicit_null_value",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "found": false, "value": null, "version": 0 },
+                        "write": { "committed": true, "version": 1 },
+                        "fan/a": { "handle": "h-2" },
+                        "fan/b": { "handle": "h-2b" }
+                    },
+                    "expect": {
+                        "status": "succeeded",
+                        "outputs": {
+                            "found": false,
+                            "prior_value": null,
+                            "prior_version": 0,
+                            "committed": true,
+                            "new_version": 1
+                        }
+                    }
                 },
-                "expect": {
-                    "status": "succeeded",
-                    "outputs": {
-                        "prior_value": "Round 0 runtime",
-                        "prior_version": 1,
-                        "committed": true,
-                        "new_version": 2
+                {
+                    "name": "kv_get_missing_value_fails_strict_mode",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "found": true, "version": 1 },
+                        "write": { "committed": true, "version": 2 },
+                        "fan/a": { "handle": "h-3" },
+                        "fan/b": { "handle": "h-3b" }
+                    },
+                    "expect": {
+                        "status": "succeeded"
                     }
                 }
-            }]
+            ]
         }))
         .expect("suite parses");
         let reports = suite.run(&compiled.ir, 1, false);
+        assert_eq!(reports.len(), 3);
         assert!(reports[0].passed, "{:?}", reports[0].failures);
+        assert!(reports[1].passed, "{:?}", reports[1].failures);
+        assert!(
+            !reports[2].passed,
+            "missing kv.get value must fail strict mode"
+        );
+        assert!(
+            reports[2]
+                .failures
+                .iter()
+                .any(|failure| failure.code == "E0803" && failure.message.contains("read.value")),
+            "{:?}",
+            reports[2].failures
+        );
     }
 }

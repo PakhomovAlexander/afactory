@@ -167,8 +167,6 @@ impl Execution<'_> {
                 let mut fields = mock.fields.clone();
                 if let Some(value) = &mock.value {
                     fields.insert("value".into(), value.clone());
-                } else if !fields.contains_key("value") {
-                    fields.insert("value".into(), Value::Null);
                 }
                 json!(fields)
             } else {
