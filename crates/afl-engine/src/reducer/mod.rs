@@ -1064,7 +1064,7 @@ impl Reducer<'_> {
                                 }
                             }
                         }
-                        "revise" => {
+                        "revise" | "for" => {
                             if !state.exit_bench_roots.is_empty() {
                                 let exit = std::mem::take(&mut state.exit_bench_roots);
                                 rekey_bench_roots(

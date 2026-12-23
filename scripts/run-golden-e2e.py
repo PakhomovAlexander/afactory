@@ -423,6 +423,8 @@ def run_live_models_research(
 
     return {
         "mode": "live-models-research",
+        "execution_kind": "direct_provider_cli_probe",
+        "note": "Direct provider CLI probe over the research source bundle; does not execute the .afl workflow through the AFL runtime (use `af lang pin` + `af lang start` for full AFL runtime execution).",
         "host": platform.node(),
         "os": platform.platform(),
         "base_sha": sha,
@@ -489,7 +491,31 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(encoded + "\n", encoding="utf-8")
     print(encoded)
-    return 0
+
+    if args.mode == "offline":
+        scenarios = result.get("scenarios", [])
+        ok = bool(scenarios) and all(
+            s.get("check", {}).get("passed")
+            and s.get("compile", {}).get("passed")
+            and s.get("scaffold_mocks", {}).get("passed")
+            and s.get("simulation", {}).get("passed")
+            for s in scenarios
+        )
+    elif args.mode == "live-admission-probe":
+        probes = result.get("probes", [])
+        ok = bool(probes) and all(p.get("exit_code") == 0 for p in probes)
+    else:
+        tracks = result.get("tracks", {})
+        synth = result.get("synthesis", {})
+        synth_ok = bool(synth.get("ok")) or bool(
+            synth.get("fallback_codex", {}).get("ok")
+        )
+        ok = (
+            bool(tracks)
+            and all(t.get("ok") for t in tracks.values())
+            and synth_ok
+        )
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

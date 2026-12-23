@@ -784,8 +784,12 @@ fn output(
             }
             "@std/memory@1.kv.get@1" => {
                 fields.get("version").is_some_and(Value::is_i64)
-                    && fields.get("found").is_none_or(Value::is_boolean)
-                    && (mode != Mode::Strict || fields.contains_key("value"))
+                    && if mode == Mode::Strict {
+                        fields.get("found").is_some_and(Value::is_boolean)
+                            && fields.contains_key("value")
+                    } else {
+                        fields.get("found").is_none_or(Value::is_boolean)
+                    }
                     && fields
                         .keys()
                         .all(|k| matches!(k.as_str(), "version" | "value" | "found"))
@@ -797,8 +801,7 @@ fn output(
             }
             "@std/memory@1.kv.cas_put@1" => {
                 fields.len() == 2
-                    && (fields.get("committed").is_some_and(Value::is_boolean)
-                        || fields.get("applied").is_some_and(Value::is_boolean))
+                    && fields.get("committed").is_some_and(Value::is_boolean)
                     && fields.get("version").is_some_and(Value::is_i64)
             }
             "@std/memory@1.kv.delete@1" => {

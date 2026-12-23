@@ -198,18 +198,57 @@ pub fn carries_auth_material(bytes: &[u8]) -> bool {
     AUTH_MARKERS.iter().any(|marker| text.contains(marker))
 }
 
-/// Match `token=<value>` (URL query/fragment/header/env parameter) without false-positiving on
-/// spaced source-code assignments like `let token = identity(...)` or comparisons `token == x`.
+/// Match `token=<value>` (including whitespace-wrapped URL/header/env forms like `?to\nken=secret`
+/// and spaced assignments like `token = secret123`) while avoiding false positives on source-code
+/// declarations (`let token = ...`, `const token = ...`, `var token = ...`) and equality checks
+/// (`token == ...`).
 fn has_token_param(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    for (at, _) in lower.match_indices("token=") {
-        let preceded_by_ident =
-            at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        let is_equality = bytes.get(at + 6) == Some(&b'=');
-        if !preceded_by_ident && !is_equality {
-            return true;
+    let mut compact = Vec::with_capacity(raw.len());
+    let mut orig_offsets = Vec::with_capacity(raw.len());
+    for (idx, byte) in raw.bytes().enumerate() {
+        if !byte.is_ascii_whitespace() {
+            compact.push(byte.to_ascii_lowercase());
+            orig_offsets.push(idx);
         }
+    }
+    let needle = b"token=";
+    if compact.len() < needle.len() {
+        return false;
+    }
+    for at in 0..=compact.len() - needle.len() {
+        if &compact[at..at + needle.len()] != needle {
+            continue;
+        }
+        // Skip equality comparisons (`token == ...`).
+        if compact.get(at + needle.len()) == Some(&b'=') {
+            continue;
+        }
+        // Skip source-code variable declarations (`let token = ...`, `let mut token = ...`,
+        // `let worker_token = ...`, `const token = ...`, `var token = ...`) where whitespace
+        // separates the declaration keyword from the identifier containing `token`.
+        let raw_start = orig_offsets[at];
+        let raw_bytes = raw.as_bytes();
+        let ident_start = raw_bytes[..raw_start]
+            .iter()
+            .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            .map_or(0, |pos| pos + 1);
+        let before = &raw_bytes[..ident_start];
+        if before.last().is_some_and(u8::is_ascii_whitespace) {
+            let trimmed = before.trim_ascii_end();
+            let word_start = trimmed
+                .iter()
+                .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(0, |pos| pos + 1);
+            let prev_word = &trimmed[word_start..];
+            if prev_word.eq_ignore_ascii_case(b"let")
+                || prev_word.eq_ignore_ascii_case(b"mut")
+                || prev_word.eq_ignore_ascii_case(b"const")
+                || prev_word.eq_ignore_ascii_case(b"var")
+            {
+                continue;
+            }
+        }
+        return true;
     }
     false
 }
@@ -743,6 +782,10 @@ mod embedded_credential_tests {
             b"let worker_token = token.clone();\nif token == expected {}"
         ));
         assert!(carries_auth_material(b"token=0123456789abcdefghij\n"));
+        assert!(carries_auth_material(b"token = secret123\n"));
+        assert!(carries_auth_material(
+            b"https://example.com/cb?to\nken=secret123"
+        ));
         assert!(carries_auth_material(
             b"https://example.com/cb?token=secret123"
         ));
