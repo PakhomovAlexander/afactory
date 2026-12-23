@@ -776,13 +776,11 @@ fn output(
                         .all(|k| matches!(k.as_str(), "summary" | "entries"))
             }
             "@std/memory@1.event_log.append_entry@1" => {
-                if deferred {
-                    fields.len() == 1
-                        && (fields.get("handle").is_some_and(Value::is_string)
-                            || fields.get("deferred").is_some_and(Value::is_boolean))
-                } else {
-                    fields.len() == 1 && fields.get("seq").is_some_and(Value::is_i64)
-                }
+                fields.len() == 1
+                    && (fields.get("seq").is_some_and(Value::is_i64)
+                        || (deferred
+                            && (fields.get("handle").is_some_and(Value::is_string)
+                                || fields.get("deferred").is_some_and(Value::is_boolean))))
             }
             "@std/memory@1.kv.get@1" => {
                 fields.get("version").is_some_and(Value::is_i64)
@@ -793,11 +791,9 @@ fn output(
                         .all(|k| matches!(k.as_str(), "version" | "value" | "found"))
             }
             "@std/memory@1.kv.put@1" => {
-                if deferred {
-                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
-                } else {
-                    fields.len() == 1 && fields.get("version").is_some_and(Value::is_i64)
-                }
+                fields.len() == 1
+                    && (fields.get("version").is_some_and(Value::is_i64)
+                        || (deferred && fields.get("deferred").is_some_and(Value::is_boolean)))
             }
             "@std/memory@1.kv.cas_put@1" => {
                 fields.len() == 2
@@ -806,11 +802,9 @@ fn output(
                     && fields.get("version").is_some_and(Value::is_i64)
             }
             "@std/memory@1.kv.delete@1" => {
-                if deferred {
-                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
-                } else {
-                    fields.len() == 1 && fields.get("deleted").is_some_and(Value::is_boolean)
-                }
+                fields.len() == 1
+                    && (fields.get("deleted").is_some_and(Value::is_boolean)
+                        || (deferred && fields.get("deferred").is_some_and(Value::is_boolean)))
             }
             _ => false,
         };
