@@ -2,37 +2,40 @@
 
 - **Repository:** `PakhomovAlexander/afactory`
 - **Baseline commit:** `0ef15766092ecbb3fe1e8cf9e8e258f52ff90198` (`v0.16.0-rc.10`)
-- **Observation date (UTC):** `2026-12-23T08:40:49Z`
+- **Observation date (UTC):** `2026-12-23T08:57:07Z`
 - **Telemetry tool:** [`scripts/ci-release-slo.py`](../scripts/ci-release-slo.py) (`af.ci-release-slo/1`, tested by [`scripts/test-ci-release-slo.py`](../scripts/test-ci-release-slo.py))
 - **Complete issue register:** [`docs/ci-issue-register.json`](ci-issue-register.json) (`af.ci-issue-register/1`)
 - **Safety boundary:** All GitHub queries in Phase 0 were strictly read-only (`GET`). **No repository settings, rulesets, secrets, variables, GitHub App permissions, or runner groups were modified.**
 
 ---
 
-## 1. Live Baseline SLO Telemetry (65 Authenticated Runs, 1,450 Jobs)
+## 1. Live Baseline SLO Telemetry (65 Authenticated Runs, 1,715 Jobs)
 
 Collected via:
 
 ```bash
 python3 -I scripts/ci-release-slo.py collect \
   --repo PakhomovAlexander/afactory --ci-limit 35 --release-limit 30 \
-  --pr-limit 80 --release-count 20 --max-attempts 2 --output /tmp/phase0-raw.json
+  --pr-limit 80 --release-count 20 --max-attempts 4 --output /tmp/phase0-raw.json
 python3 -I scripts/ci-release-slo.py analyze \
   --input /tmp/phase0-raw.json --output /tmp/phase0-slo.json --markdown /tmp/phase0-slo.md
 python3 -I scripts/ci-release-slo.py schema-check --input /tmp/phase0-slo.json
 ```
 
-- **Corpus:** `65` authenticated workflow runs (`35` `CI`, `30` `Release`), `1,450` job records, `23` joined release intents (`19` RC, `4` Stable), `65` unique workflow head SHAs.
-- **Timestamp anomaly hygiene:** `skipped=202`, `invalid_negative_timestamp=87`, `missing_timestamp=0`, `in_progress=6`. All skipped and negative-delta GitHub timestamps (previously producing `-1m59s` / `-51m57s` artifacts) were isolated and excluded from measured duration percentiles.
+- **Corpus:** `65` authenticated workflow runs (`35` `CI`, `30` `Release`), `1,715` job records, `23` joined release intents (`19` RC, `4` Stable), `65` unique workflow head SHAs.
+- **Collection completeness:** `fetch_errors=0` (fail-closed paginated collection), `omitted_attempts=44` across `3` extreme-retry runs (`50912443825` attempts `2–5`, `51026552139` attempts `2–3`, `51075502655` attempts `2–39`); runner minutes for those 3 runs are therefore explicit lower bounds.
+- **Timestamp anomaly hygiene:** `skipped=235`, `invalid_negative_timestamp=119`, `missing_timestamp=0`, `in_progress=8`. All skipped and negative-delta GitHub timestamps (previously producing `-1m59s` / `-51m57s` artifacts) were isolated and excluded from measured duration percentiles.
 
 ### 1.1 Workflow Run Segments by Channel
 
 | Channel | Runs | Completed | p50 Wall | p95 Wall | Max Wall | First-Pass Rate (95% One-Sided LCB) | Eventual Pass | Runner Min | Wasted Min | Wasted % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `rc` | 10 | 10 | 3h 09m 26s | 11h 27m 45s | 16h 12m 00s | 1/10 (10.0%, LCB95=0.5%) | 7/10 (70.0%) | 5,120.8 | 4,068.2 | 79.4% |
-| `pin_pr` | 9 | 8 | 59m 30s | 12h 33m 51s | 16h 34m 12s | 4/9 (44.4%, LCB95=16.9%) | 5/8 (62.5%) | 2,638.9 | 1,847.1 | 70.0% |
-| `ordinary_pr` | 27 | 26 | 29m 50s | 40m 56s | 41m 39s | 8/26 (30.8%, LCB95=16.3%) | 9/26 (34.6%) | 2,521.2 | 1,506.0 | 59.7% |
-| `main_push` | 19 | 19 | 50m 37s | 1h 14m 23s | 3h 01m 51s | 15/19 (78.9%, LCB95=58.1%) | 15/19 (78.9%) | 2,926.7 | 762.3 | 26.0% |
+| `rc` | 10 | 10 | 3h 09m 26s | 11h 27m 45s | 16h 12m 00s | 1/10 (10.0%, LCB95=0.5%) | 7/10 (70.0%) | 7,108.4 | 5,543.4 | 78.0% |
+| `pin_pr` | 4 | 3 | 5h 07m 30s | 15h 25m 32s | 16h 34m 12s | 0/4 (0.0%, LCB95=0.0%) | 1/3 (33.3%) | 2,468.7 | 2,226.4 | 90.2% |
+| `ordinary_pr` | 27 | 27 | 30m 00s | 41m 26s | 41m 47s | 8/27 (29.6%, LCB95=15.7%) | 9/27 (33.3%) | 2,562.8 | 1,632.6 | 63.7% |
+| `main_push` | 24 | 24 | 50m 40s | 1h 03m 00s | 3h 01m 51s | 19/24 (79.2%, LCB95=61.1%) | 19/24 (79.2%) | 3,707.9 | 916.2 | 24.7% |
+
+*Wasted-minutes accounting rule:* On winning multi-attempt runs, only failed/cancelled/timed-out jobs and earlier attempts superseded by a later rerun of the same job are counted as wasted; winning executions (whether preserved from attempt 1 on partial rerun or passed on the final attempt) are excluded from waste. Post-merge Pin commits pushed to `main` are classified under `main_push` rather than `pin_pr`.
 
 **Live extreme retry proof observed during audit:**
 - `v0.16.0-rc.10` Release workflow run `51075502655` required **43 attempts** (confirmed directly in active cache keys `...-51075502655-43`).
@@ -57,44 +60,44 @@ python3 -I scripts/ci-release-slo.py schema-check --input /tmp/phase0-slo.json
 | `v0.15.4` | `stable` | `completed_pinned` | 2h 00m 09s | 1h 41m 31s | 1h 26m 16s | *(older than run window)* |
 | `v0.15.4-rc.1` | `rc` | `completed_pinned` | 5h 35m 51s | 1h 36m 06s | 12h 03m 30s | *(older than run window)* |
 | `v0.16.0-rc.1`–`rc.4` | `rc` | `abandoned` (4 closed unmerged PRs) | N/A | N/A | N/A | *(censored in denominator)* |
-| `v0.16.0-rc.5` | `rc` | `completed_pinned` | 6h 26m 07s | 5h 39m 43s | 2h 31m 09s | 1,029.0 (821.3) |
-| `v0.16.0-rc.6` | `rc` | `completed_pinned` | 7h 37m 15s | 5h 09m 10s | 1h 05m 05s | 987.3 (699.3) |
-| `v0.16.0-rc.7` | `rc` | `completed_pinned` | 4h 17m 51s | 49m 08s | 30h 36m 40s | 1,636.7 (940.1) |
-| `v0.16.0-rc.8` | `rc` | `completed_pinned` | 3h 55m 49s | 2h 52m 10s | 1h 06m 43s | 1,108.5 (773.7) |
-| `v0.16.0-rc.9` | `rc` | `completed_pinned` | 3h 46m 56s | 1h 25m 02s | 4h 58m 21s | 1,763.2 (1,565.4) |
-| `v0.16.0-rc.10` | `rc` | `published_pin_pending` (PR `#1478` open) | 20h 17m 56s | 16h 10m 54s | N/A (censored) | 1,235.0 (1,115.5) |
+| `v0.16.0-rc.5` | `rc` | `completed_pinned` | 6h 26m 07s | 5h 39m 43s | 2h 31m 09s | 1,147.4 (815.7) |
+| `v0.16.0-rc.6` | `rc` | `completed_pinned` | 7h 37m 15s | 5h 09m 10s | 1h 05m 05s | 1,361.6 (1,051.9) |
+| `v0.16.0-rc.7` | `rc` | `completed_pinned` | 4h 17m 51s | 49m 08s | 30h 36m 40s | 1,666.3 (1,043.6) |
+| `v0.16.0-rc.8` | `rc` | `completed_pinned` | 3h 55m 49s | 2h 52m 10s | 1h 06m 43s | 1,304.0 (1,142.9) |
+| `v0.16.0-rc.9` | `rc` | `completed_pinned` | 3h 46m 56s | 1h 25m 02s | 4h 58m 21s | 1,878.7 (1,692.1) |
+| `v0.16.0-rc.10` | `rc` | `published_pin_pending` (PR `#1478` open) | 20h 17m 56s | 16h 10m 54s | N/A (censored) | 2,219.2 (2,023.6) |
 
 ### 1.3 Worker Pool Queue & Execution Breakdown
 
 | Worker Type | Jobs | Measured | Skipped | Queue p50 / p95 | Wall p50 / p95 / Max | Runner Min |
 |---|---:|---:|---:|---:|---:|---:|
-| `github-hosted-linux` | 1,146 | 953 | 178 | 6s / 12m 43s | 5m 30s / 34m 35s / 3h 00m 03s | 9,049.2 |
-| `github-hosted-macos` | 214 | 213 | 0 | **3s / 41m 11s** | 14m 50s / 52m 08s / 1h 25m 32s | 3,946.4 |
-| `github-hosted-windows` | 48 | 47 | 0 | 2s / 3s | 4m 47s / 5m 14s / 5m 24s | 211.9 |
-| `unknown` | 42 | 12 | 24 | 0s / 0s | 0s / 0s / 0s | 0.0 |
+| `github-hosted-linux` | 1,327 | 1,097 | 211 | 6s / 13m 44s | 5m 30s / 33m 57s / 3h 00m 03s | 10,269.8 |
+| `github-hosted-macos` | 284 | 280 | 0 | **3s / 38m 56s** | 15m 01s / 52m 03s / 1h 25m 32s | 5,333.4 |
+| `github-hosted-windows` | 54 | 54 | 0 | 2s / 3s | 4m 49s / 5m 13s / 5m 24s | 244.7 |
+| `unknown` | 50 | 18 | 24 | 0s / 0s | 0s / 0s / 0s | 0.0 |
 
-**Critical bottleneck finding:** `github-hosted-macos` runner acquisition (`started_at - created_at`) reached **`p95 = 41m 11s`** (and `runner_acquisition` max `53m 57s` across all jobs), exceeding the entire 20m RC end-to-end budget on queue wait alone.
+**Critical bottleneck finding:** `github-hosted-macos` runner acquisition (`started_at - created_at`) reached **`p95 = 38m 56s`** (and `runner_acquisition` max `53m 57s` across all jobs), exceeding the entire 20m RC end-to-end budget on queue wait alone.
 
 ### 1.4 Key Job Wall Times (Measured p50 / p95 / Max)
 
 | Job Name | Samples | p50 | p95 | Max |
 |---|---:|---:|---:|---:|
-| `check / class perf (macos-latest)` | 6 | 1h 09m 02s | 1h 25m 09s | 1h 25m 32s |
-| `check / class perf (ubuntu-latest)` | 30 | 46m 54s | 1h 00m 52s | 1h 01m 08s |
-| `check / base (macos-latest)` | 15 | 45m 56s | 59m 42s | 1h 00m 27s |
-| `validation / base (macos-latest)` | 19 | 45m 20s | 57m 02s | 1h 02m 04s |
-| `validation / class e2e (macos-latest)` | 19 | 37m 09s | 43m 13s | 43m 37s |
-| `validation / base (ubuntu-latest)` | 46 | 28m 32s | 39m 15s | 40m 25s |
-| `check / base (ubuntu-latest)` | 39 | 29m 30s | 38m 18s | 40m 48s |
-| `validation / class e2e (ubuntu-latest)` | 47 | 21m 21s | 28m 04s | 29m 36s |
-| `build aarch64-apple-darwin` | 15 | 13m 50s | 16m 10s | 16m 34s |
-| `build aarch64-unknown-linux-musl` | 15 | 9m 23s | 12m 13s | 12m 21s |
-| `build x86_64-unknown-linux-musl` | 15 | 9m 03s | 11m 16s | 11m 17s |
-| `afl-native-reference / Offline reference (aarch64-apple-darwin)` | 47 | 3m 18s | 11m 56s | 15m 01s |
-| `afl-native-reference / Offline reference (x86_64-unknown-linux-gnu)` | 47 | 6m 27s | 8m 00s | 8m 09s |
-| `afl-native-reference / Qualify AFL native targets` | 46 | 1m 29s | 1m 48s | 1m 54s |
-| `sign and publish` | 12 | 52s | 1m 30s | 1m 33s |
-| `pin the release in .af/af.lock` | 11 | 30s | 32s | 33s |
+| `check / class perf (macos-latest)` | 9 | 54m 04s | 1h 24m 55s | 1h 25m 32s |
+| `check / class perf (ubuntu-latest)` | 33 | 47m 43s | 1h 00m 47s | 1h 01m 08s |
+| `check / base (macos-latest)` | 22 | 45m 32s | 59m 09s | 1h 00m 27s |
+| `validation / base (macos-latest)` | 25 | 38m 29s | 56m 28s | 1h 02m 04s |
+| `validation / class e2e (macos-latest)` | 25 | 35m 45s | 43m 32s | 47m 59s |
+| `validation / base (ubuntu-latest)` | 53 | 25m 48s | 39m 17s | 40m 32s |
+| `check / base (ubuntu-latest)` | 46 | 30m 13s | 38m 18s | 40m 48s |
+| `validation / class e2e (ubuntu-latest)` | 53 | 21m 20s | 28m 02s | 29m 36s |
+| `build aarch64-apple-darwin` | 22 | 13m 33s | 15m 59s | 16m 34s |
+| `build aarch64-unknown-linux-musl` | 22 | 9m 34s | 12m 19s | 12m 21s |
+| `build x86_64-unknown-linux-musl` | 22 | 9m 01s | 11m 16s | 11m 17s |
+| `afl-native-reference / Offline reference (aarch64-apple-darwin)` | 54 | 3m 20s | 15m 01s | 15m 01s |
+| `afl-native-reference / Offline reference (x86_64-unknown-linux-gnu)` | 54 | 6m 26s | 8m 00s | 8m 09s |
+| `afl-native-reference / Qualify AFL native targets` | 53 | 1m 29s | 1m 49s | 1m 54s |
+| `sign and publish` | 16 | 0s | 1m 29s | 1m 33s |
+| `pin the release in .af/af.lock` | 14 | 0s | 32s | 33s |
 
 ---
 

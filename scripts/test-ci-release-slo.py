@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit and contract tests for scripts/ci-release-slo.py."""
 
+from collections import Counter
 import importlib.util
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -447,11 +449,20 @@ class CiReleaseSloTests(unittest.TestCase):
         self.assertEqual(slo.classify_worker_type({'labels': ['ubuntu-24.04']}), 'github-hosted-linux')
 
         self.assertEqual(slo.classify_step_phase('Install pinned Rust toolchain'), 'dependency_restore')
+        self.assertEqual(slo.classify_step_phase('Link with pinned rust-lld'), 'dependency_restore')
+        self.assertEqual(
+            slo.classify_step_phase('Install native Linux launch and link prerequisites'),
+            'dependency_restore',
+        )
         self.assertEqual(slo.classify_step_phase('Checksum and sign'), 'signing')
+        self.assertEqual(slo.classify_step_phase('Publish', 'sign and publish'), 'signing')
+        self.assertEqual(slo.classify_step_phase('Open the pin-only PR for CI and human merge'), 'merge_and_pin_wait')
         self.assertEqual(slo.classify_step_phase('Qualify AFL native targets'), 'qualification')
         self.assertEqual(slo.classify_step_phase('Always-on format, lint, policy and binary smoke'), 'compilation')
         self.assertEqual(slo.classify_step_phase('Upload artifact'), 'archive_transfer')
+        self.assertEqual(slo.classify_step_phase('Fetch selected class receipts'), 'archive_transfer')
         self.assertEqual(slo.classify_step_phase('Run nextest class e2e'), 'shard_execution')
+        self.assertEqual(slo.classify_step_phase('Run linker-wrapper'), 'linking')
 
     def test_intent_join_censored_denominator_and_unobservable_admission(self):
         raw = sample_raw()
@@ -515,6 +526,7 @@ class CiReleaseSloTests(unittest.TestCase):
             p.write_text('\n'.join([
                 json.dumps({'schema': 'af.ci-step/1', 'label': 'lint', 'elapsed_seconds': 42.5, 'exit_code': 0}),
                 json.dumps({'schema': 'af.ci-step/1', 'label': 'release-smoke', 'elapsed_seconds': 18.0, 'exit_code': 0}),
+                json.dumps({'schema': 'af.ci-step/1', 'label': 'bogus-bool', 'elapsed_seconds': True, 'exit_code': 0}),
                 json.dumps({'schema': 'af.linker-metric/1', 'label': 'rust-lld', 'elapsed_seconds': 6.25, 'exit_code': 0}),
             ]) + '\n', encoding='utf-8')
             parsed = slo.parse_ci_step_jsonl([str(p)])
@@ -522,6 +534,209 @@ class CiReleaseSloTests(unittest.TestCase):
             self.assertEqual(parsed['phase_totals_seconds']['compilation'], 42.5)
             self.assertEqual(parsed['phase_totals_seconds']['qualification'], 18.0)
             self.assertEqual(parsed['phase_totals_seconds']['linking'], 6.25)
+
+    def test_wasted_runner_minutes_partial_full_and_failed_reruns(self):
+        def make_job(jid, run_id, att, name, concl, dur_min, status='completed'):
+            start = '2026-12-22T01:00:00Z'
+            end = None
+            if status == 'completed':
+                end_dt = slo.parse_ts(start) + slo.dt.timedelta(minutes=dur_min)
+                end = end_dt.isoformat().replace('+00:00', 'Z')
+            return {
+                'id': jid,
+                'run_id': run_id,
+                'run_attempt': att,
+                'name': name,
+                'labels': ['ubuntu-latest'],
+                'status': status,
+                'conclusion': concl,
+                'created_at': start,
+                'started_at': start,
+                'completed_at': end,
+                'steps': [],
+            }
+
+        # 1. Partial rerun ("Re-run failed jobs") that ends green:
+        #    Att 1: Job A 10m pass, Job B 5m fail; Att 2: Job B 5m pass.
+        #    Useful = 15m (Job A att1 + Job B att2); Wasted = 5m (Job B att1 only!).
+        partial_run = {
+            'id': 501, 'name': 'CI', 'path': '.github/workflows/ci.yml',
+            'event': 'pull_request', 'head_branch': 'feat/partial', 'head_sha': 'a' * 40,
+            'display_title': 'feat: partial rerun', 'status': 'completed', 'conclusion': 'success',
+            'run_attempt': 2, 'created_at': '2026-12-22T01:00:00Z', 'updated_at': '2026-12-22T01:20:00Z',
+        }
+        partial_summary = slo._run_summary(partial_run, {
+            501: [
+                make_job(1, 501, 1, 'Job A', 'success', 10),
+                make_job(2, 501, 1, 'Job B', 'failure', 5),
+                make_job(3, 501, 2, 'Job B', 'success', 5),
+            ],
+        })
+        self.assertEqual(partial_summary['total_runner_minutes'], 20.0)
+        self.assertEqual(partial_summary['wasted_runner_minutes'], 5.0)
+        self.assertFalse(partial_summary['first_pass'])
+        self.assertTrue(partial_summary['eventual_success'])
+
+        # 2. Full rerun ("Re-run all jobs") that ends green:
+        #    Att 1: Job A 10m pass (superseded!), Job B 5m fail; Att 2: Job A 12m pass, Job B 6m pass.
+        #    Useful = 18m (att 2); Wasted = 15m (att 1).
+        full_run = dict(partial_run, id=502, head_branch='feat/full')
+        full_summary = slo._run_summary(full_run, {
+            502: [
+                make_job(11, 502, 1, 'Job A', 'success', 10),
+                make_job(12, 502, 1, 'Job B', 'failure', 5),
+                make_job(13, 502, 2, 'Job A', 'success', 12),
+                make_job(14, 502, 2, 'Job B', 'success', 6),
+            ],
+        })
+        self.assertEqual(full_summary['total_runner_minutes'], 33.0)
+        self.assertEqual(full_summary['wasted_runner_minutes'], 15.0)
+
+        # 3. Failed run: all measured jobs are wasted.
+        failed_run = dict(partial_run, id=503, conclusion='failure', run_attempt=1)
+        failed_summary = slo._run_summary(failed_run, {
+            503: [
+                make_job(21, 503, 1, 'Job A', 'success', 10),
+                make_job(22, 503, 1, 'Job B', 'failure', 5),
+            ],
+        })
+        self.assertEqual(failed_summary['total_runner_minutes'], 15.0)
+        self.assertEqual(failed_summary['wasted_runner_minutes'], 15.0)
+
+        # 4. In-progress attempt 2: untouched passing Job A from att 1 is NOT wasted yet.
+        inprog_run = dict(partial_run, id=504, status='in_progress', conclusion=None, run_attempt=2)
+        inprog_summary = slo._run_summary(inprog_run, {
+            504: [
+                make_job(31, 504, 1, 'Job A', 'success', 10),
+                make_job(32, 504, 1, 'Job B', 'failure', 5),
+                make_job(33, 504, 2, 'Job B', None, 0, status='in_progress'),
+            ],
+        })
+        self.assertEqual(inprog_summary['total_runner_minutes'], 15.0)
+        self.assertEqual(inprog_summary['wasted_runner_minutes'], 5.0)
+
+        # 5. Skipped workflow run is neither first_pass failure nor eventual failure.
+        skipped_run = dict(partial_run, id=505, conclusion='skipped', run_attempt=1)
+        skipped_summary = slo._run_summary(skipped_run, {505: []})
+        self.assertIsNone(skipped_summary['first_pass'])
+        self.assertIsNone(skipped_summary['eventual_success'])
+
+    def test_main_push_pin_merge_and_ordinary_pr_titles_not_misclassified(self):
+        raw = sample_raw()
+        # Add a post-merge main push for Pin PR v0.15.4 — MUST stay main_push, NOT pin_ci_runs!
+        raw['workflow_runs'].append({
+            'id': 4001,
+            'name': 'Release',
+            'path': '.github/workflows/release.yml',
+            'event': 'push',
+            'head_branch': 'main',
+            'head_sha': '5' * 40,
+            'display_title': 'Pin af 0.15.4 in .af/af.lock (#1301)',
+            'status': 'completed',
+            'conclusion': 'success',
+            'run_attempt': 1,
+            'created_at': '2026-12-09T11:28:05Z',
+            'updated_at': '2026-12-09T11:29:00Z',
+        })
+        # Add an ordinary PR whose title mentions Pin af 0.15.4 — MUST NOT overwrite v0.15.4 pin_pr!
+        raw['pull_requests'].append({
+            'number': 1500,
+            'title': 'fix: Pin af 0.15.4 check edge case',
+            'state': 'open',
+            'draft': False,
+            'created_at': '2026-12-10T01:00:00Z',
+            'merged_at': None,
+            'closed_at': None,
+            'head': {'ref': 'fix/pin-edge-case', 'sha': '7' * 40},
+            'merge_commit_sha': None,
+            'labels': [],
+        })
+        # Add an earlier abandoned release PR for v0.15.4 AFTER the merged one to verify deterministic rank.
+        raw['pull_requests'].append({
+            'number': 1299,
+            'title': 'release: v0.15.4',
+            'state': 'closed',
+            'draft': False,
+            'created_at': '2026-12-09T10:00:00Z',
+            'merged_at': None,
+            'closed_at': '2026-12-09T10:30:00Z',
+            'head': {'ref': 'release/v0.15.4', 'sha': '8' * 40},
+            'merge_commit_sha': None,
+            'labels': [],
+        })
+
+        self.assertEqual(slo.classify_channel(raw['workflow_runs'][-1]), 'main_push')
+        report = slo.analyze(raw)
+        st = next(o for o in report['intents'] if o['version'] == '0.15.4')
+        self.assertEqual(st['release_pr']['number'], 1300)
+        self.assertEqual(st['pin_pr']['number'], 1301)
+        self.assertEqual(len(st['runs']['pin_ci']), 1)
+        self.assertTrue(st['first_pass']['pin_ci'])
+        self.assertTrue(st['first_pass']['end_to_end'])
+
+    def test_collect_fails_closed_on_fetch_error_and_paginates(self):
+        # 1. Default fail-closed behavior when a job-attempt fetch fails (NEVER silently skips!).
+        def fake_api_failing(endpoint, **_kw):
+            if 'workflows/ci.yml/runs' in endpoint:
+                return {'workflow_runs': [{'id': 9001, 'run_attempt': 2}]}
+            if 'workflows/release.yml/runs' in endpoint:
+                return {'workflow_runs': []}
+            if '/attempts/2/jobs' in endpoint:
+                raise RuntimeError('HTTP 502 Bad Gateway')
+            if '/attempts/1/jobs' in endpoint:
+                return {'jobs': [{'id': 1, 'run_attempt': 1}]}
+            return []
+
+        with mock.patch.object(slo, '_gh_api_json', side_effect=fake_api_failing):
+            with self.assertRaisesRegex(RuntimeError, 'failed to fetch jobs for run 9001 attempt 2'):
+                slo.collect_github('owner/repo', ci_limit=1, release_limit=0, workers=1)
+
+            # With opt-in allow_partial=True, the failure is explicitly recorded (never silent).
+            partial = slo.collect_github(
+                'owner/repo', ci_limit=1, release_limit=0, workers=1, allow_partial=True
+            )
+            meta = partial['collection_metadata']
+            self.assertFalse(meta['complete'])
+            self.assertEqual(len(meta['fetch_errors']), 1)
+            self.assertEqual(meta['fetch_errors'][0]['run_id'], 9001)
+            self.assertEqual(meta['fetch_errors'][0]['attempt'], 2)
+            analyzed = slo.analyze(partial)
+            self.assertFalse(analyzed['collection_completeness']['is_complete'])
+            self.assertEqual(analyzed['collection_completeness']['fetch_error_count'], 1)
+
+        # 2. Pagination (>100 jobs across 2 pages) and omitted-attempts tracking.
+        page1_jobs = [{'id': i, 'run_attempt': 1} for i in range(1, 101)]
+        page2_jobs = [{'id': 101, 'run_attempt': 1}, {'id': 102, 'run_attempt': 1}]
+
+        def fake_api_paginated(endpoint, **_kw):
+            if 'workflows/ci.yml/runs' in endpoint:
+                return {'workflow_runs': [{'id': 9002, 'run_attempt': 5}]}
+            if 'workflows/release.yml/runs' in endpoint:
+                return {'workflow_runs': []}
+            if '/attempts/1/jobs' in endpoint and '&page=1' in endpoint:
+                return {'jobs': page1_jobs}
+            if '/attempts/1/jobs' in endpoint and '&page=2' in endpoint:
+                return {'jobs': page2_jobs}
+            if '/attempts/5/jobs' in endpoint:
+                return {'jobs': [{'id': 200, 'run_attempt': 5}]}
+            if '/attempts/' in endpoint:
+                att = int(endpoint.split('/attempts/')[1].split('/')[0])
+                return {'jobs': [{'id': 200 + att, 'run_attempt': att}]}
+            return []
+
+        with mock.patch.object(slo, '_gh_api_json', side_effect=fake_api_paginated):
+            sampled = slo.collect_github(
+                'owner/repo', ci_limit=1, release_limit=0, max_job_attempts_per_run=1, workers=1
+            )
+            self.assertEqual(len(sampled['jobs_by_run']['9002']), 103)
+            self.assertEqual(sampled['collection_metadata']['omitted_attempts_by_run'], {'9002': [2, 3, 4]})
+            self.assertFalse(sampled['collection_metadata']['complete'])
+
+            complete = slo.collect_github(
+                'owner/repo', ci_limit=1, release_limit=0, max_job_attempts_per_run=0, workers=1
+            )
+            self.assertEqual(complete['collection_metadata']['omitted_attempts_by_run'], {})
+            self.assertTrue(complete['collection_metadata']['complete'])
 
     def test_validate_report_fails_closed_on_contract_violations(self):
         report = slo.analyze(sample_raw())
@@ -538,6 +753,14 @@ class CiReleaseSloTests(unittest.TestCase):
         bad_denom['intents'][0]['denominator_included'] = False
         with self.assertRaisesRegex(ValueError, 'omitted from denominator'):
             slo.validate_report(bad_denom)
+
+        bad_wasted = json.loads(json.dumps(report))
+        first_ch = next(iter(bad_wasted['segments']['by_channel']))
+        bad_wasted['segments']['by_channel'][first_ch]['wasted_runner_minutes'] = (
+            bad_wasted['segments']['by_channel'][first_ch]['total_runner_minutes'] + 10.0
+        )
+        with self.assertRaisesRegex(ValueError, 'invalid runner minutes'):
+            slo.validate_report(bad_wasted)
 
     def test_cli_analyze_report_and_schema_check_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -593,6 +816,18 @@ class CiReleaseSloTests(unittest.TestCase):
             self.assertIn(row['environment'], valid_envs)
             self.assertIn(row['blocker_id'], valid_blockers)
             self.assertIn(row['state'], {'open', 'closed'})
+        # Verify internal summary counts match issue rows exactly.
+        self.assertEqual([r['issue'] for r in issues], sorted(r['issue'] for r in issues))
+        self.assertEqual(summary['open_count'], sum(1 for r in issues if r['state'] == 'open'))
+        self.assertEqual(summary['closed_count'], sum(1 for r in issues if r['state'] == 'closed'))
+        self.assertEqual(summary['range_1_to_581_included'], sum(1 for r in issues if r['range_bucket'] == '1-581'))
+        self.assertEqual(summary['range_582_to_1476_included'], sum(1 for r in issues if r['range_bucket'] == '582-1476'))
+        self.assertEqual(summary['by_blocker'], dict(sorted(Counter(r['blocker_id'] for r in issues).items())))
+        self.assertEqual(
+            summary['open_by_blocker'],
+            dict(sorted(Counter(r['blocker_id'] for r in issues if r['state'] == 'open').items())),
+        )
+        self.assertEqual(summary['by_environment'], dict(sorted(Counter(r['environment'] for r in issues).items())))
         # All key plan-cited issues must be present in the register.
         for num in (161, 331, 581, 654, 723, 729, 779, 915, 954, 1006, 1023, 1025,
                     1083, 1094, 1098, 1146, 1149, 1178, 1183, 1186, 1200, 1208, 1339, 1396):

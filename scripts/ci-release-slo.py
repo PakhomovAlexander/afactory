@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -58,6 +59,10 @@ PHASES = (
 )
 
 CHANNELS = ('rc', 'stable', 'pin_pr', 'ordinary_pr', 'main_push', 'other')
+FAILED_CONCLUSIONS = frozenset({
+    'failure', 'cancelled', 'timed_out', 'startup_failure', 'action_required',
+})
+SKIPPED_CONCLUSIONS = frozenset({'skipped', 'neutral'})
 WORKER_TYPES = (
     'github-hosted-linux',
     'github-hosted-macos',
@@ -72,14 +77,14 @@ VERSION_RE = re.compile(r'v?(\d+\.\d+\.\d+(?:-rc\.\d+)?)')
 PIN_BRANCH_RE = re.compile(r'^release/pin-v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$')
 RELEASE_BRANCH_RE = re.compile(r'^release/v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$')
 RELEASE_TAG_RE = re.compile(r'^v(\d+\.\d+\.\d+(?:-rc\.\d+)?)$')
-PIN_TITLE_RE = re.compile(r'\bPin\s+af\s+v?(\d+\.\d+\.\d+(?:-rc\.\d+)?)\b', re.I)
-RELEASE_TITLE_RE = re.compile(r'\brelease:\s*v?(\d+\.\d+\.\d+(?:-rc\.\d+)?)\b', re.I)
+PIN_TITLE_RE = re.compile(r'^Pin\s+af\s+v?(\d+\.\d+\.\d+(?:-rc\.\d+)?)\b', re.I)
+RELEASE_TITLE_RE = re.compile(r'^release:\s*v?(\d+\.\d+\.\d+(?:-rc\.\d+)?)\b', re.I)
 MERGE_RELEASE_TITLE_RE = re.compile(
-    r'Merge pull request #\d+ from [^/\s]+/release/v(\d+\.\d+\.\d+(?:-rc\.\d+)?)',
+    r'^Merge pull request #\d+ from [^/\s]+/release/v(\d+\.\d+\.\d+(?:-rc\.\d+)?)',
     re.I,
 )
 MERGE_PIN_TITLE_RE = re.compile(
-    r'Merge pull request #\d+ from [^/\s]+/release/pin-v(\d+\.\d+\.\d+(?:-rc\.\d+)?)',
+    r'^Merge pull request #\d+ from [^/\s]+/release/pin-v(\d+\.\d+\.\d+(?:-rc\.\d+)?)',
     re.I,
 )
 
@@ -265,7 +270,7 @@ def binomial_ci_95(successes, trials):
     }
 
 
-def extract_release_version(branch=None, title=None, tag=None):
+def extract_release_version(branch=None, title=None, tag=None, *, allow_title_fallback=True):
     """Extract (kind, version) where kind is 'pin_pr', 'rc', 'stable', or None."""
     branch = (branch or '').strip()
     title = (title or '').strip()
@@ -282,36 +287,58 @@ def extract_release_version(branch=None, title=None, tag=None):
     if m:
         ver = m.group(1)
         return ('rc' if '-rc.' in ver else 'stable'), ver
-    m = PIN_TITLE_RE.search(title)
+    if not allow_title_fallback:
+        return None, None
+    m = PIN_TITLE_RE.match(title)
     if m:
         return 'pin_pr', m.group(1)
-    m = MERGE_PIN_TITLE_RE.search(title)
+    m = MERGE_PIN_TITLE_RE.match(title)
     if m:
         return 'pin_pr', m.group(1)
-    m = MERGE_RELEASE_TITLE_RE.search(title)
+    m = MERGE_RELEASE_TITLE_RE.match(title)
     if m:
         ver = m.group(1)
         return ('rc' if '-rc.' in ver else 'stable'), ver
-    m = RELEASE_TITLE_RE.search(title)
+    m = RELEASE_TITLE_RE.match(title)
     if m:
         ver = m.group(1)
         return ('rc' if '-rc.' in ver else 'stable'), ver
     return None, None
 
 
+def _is_release_workflow(run):
+    wf = (run.get('name') or run.get('workflowName') or run.get('workflow') or '').strip().lower()
+    path = (run.get('path') or run.get('workflow_path') or '').strip().lower()
+    return wf == 'release' or path.endswith('/release.yml') or path == 'release.yml'
+
+
 def classify_channel(run):
-    """Classify a workflow run into CHANNELS."""
-    branch = run.get('head_branch') or run.get('headBranch') or ''
-    title = run.get('display_title') or run.get('displayTitle') or ''
-    event = run.get('event') or ''
-    kind, _ = extract_release_version(branch=branch, title=title,
-                                      tag=branch if event == 'push' and branch.startswith('v') else '')
+    """Classify a workflow run into CHANNELS without conflating main pushes with PRs."""
+    branch = (run.get('head_branch') or run.get('headBranch') or '').strip()
+    title = (run.get('display_title') or run.get('displayTitle') or '').strip()
+    event = (run.get('event') or '').strip()
+    if event == 'push':
+        if branch.startswith('v'):
+            kind, _ = extract_release_version(tag=branch, allow_title_fallback=False)
+            if kind in ('rc', 'stable'):
+                return kind
+        if branch == 'main':
+            # Only Release workflow runs for an actual release commit belong to rc/stable;
+            # post-merge Pin commits and CI pushes on main are always main_push.
+            if _is_release_workflow(run):
+                kind, _ = extract_release_version(title=title, allow_title_fallback=True)
+                if kind in ('rc', 'stable'):
+                    return kind
+            return 'main_push'
+        return 'other'
+    if event in ('pull_request', 'pull_request_target', 'merge_group'):
+        kind, _ = extract_release_version(branch=branch, allow_title_fallback=not branch, title=title)
+        if kind in ('rc', 'stable', 'pin_pr'):
+            return kind
+        return 'ordinary_pr'
+    kind, _ = extract_release_version(branch=branch, title=title, allow_title_fallback=True)
     if kind in ('rc', 'stable', 'pin_pr'):
         return kind
-    if event == 'push' and branch == 'main':
-        return 'main_push'
-    if event in ('pull_request', 'pull_request_target', 'merge_group'):
-        return 'ordinary_pr'
     return 'other'
 
 
@@ -372,35 +399,43 @@ def classify_step_phase(step_name, job_name=''):
     # Ignore GitHub Actions housekeeping steps.
     if name in ('set up job', 'complete job') or name.startswith('post '):
         return 'other'
-    if any(k in name for k in ('linker-wrapper', 'ld.lld', 'rust-lld', 'mold', 'link ')):
-        return 'linking'
     if any(k in name for k in (
-            'upload-artifact', 'download-artifact', 'retain ', 'upload ', 'download ',
-            'nextest archive', 'extract archive', 'archive pack', 'persist native bundle')):
+            'upload-artifact', 'download-artifact', 'fetch selected class receipts',
+            'retain ', 'upload ', 'download ', 'nextest archive', 'extract archive',
+            'archive pack', 'persist native bundle')):
         return 'archive_transfer'
-    if any(k in name for k in ('checksum and sign', 'restore original signed', 'sign-bundle', 'minisign -s')):
-        return 'signing'
-    if any(k in name for k in (
-            'qualify', 'check receipt and package matches', 'prove, plan, and package',
-            'release-smoke', 'cli-smoke', 'verify checksums', 'darwin-proof')):
-        return 'qualification'
     if any(k in name for k in (
             'checkout', 'setup-python', 'toolchain', 'cargo-cache', 'sccache-cache',
             'save sccache', 'save cargo', 'probe optional compiler cache',
-            'install ', 'prepare hosted linux disk', 'prepare-linux', 'ci-disk',
+            'install ', 'link with pinned rust-lld', 'prepare hosted linux disk',
+            'prepare-linux', 'ci-disk', 'provide openssh', 'verify container runtime',
             'require ci-triggering', 'resolve exact class', 'resolve reviewed',
-            'decide whether this commit')):
+            'decide whether this commit', 'release notes from changelog',
+            'state the validation scope', 'report observed class costs',
+            'report the nobuild exemption')):
         return 'dependency_restore'
+    if any(k in name for k in ('checksum and sign', 'restore original signed', 'sign-bundle', 'minisign -s')):
+        return 'signing'
+    if name == 'publish' and ('publish' in jname or 'release' in jname):
+        return 'signing'
+    if 'open the pin-only pr' in name:
+        return 'merge_and_pin_wait'
+    if any(k in name for k in (
+            'qualify', 'check receipt and package matches', 'prove, plan, and package',
+            'release-smoke', 'cli-smoke', 'verify checksums', 'darwin-proof',
+            'check pin metadata')):
+        return 'qualification'
+    if any(k in name for k in ('linker-wrapper', 'ld.lld', 'mold', 'cargo link', 'af.linker-metric')):
+        return 'linking'
     if any(k in name for k in (
             'always-on format', 'clippy', 'fmt', 'lint', 'build', 'compile',
             'test-build', 'release-build')):
         return 'compilation'
     if any(k in name for k in (
-            'nextest', 'test', 'class ', 'probe', 'smoke', 'podcast',
+            'nextest', 'test', 'class ', 'class-', 'probe', 'smoke', 'podcast',
             'confinement', 'bundle and receipt', 'status boundary', 'sandbox',
-            'telemetry', 'aggregate', 'open the pin-only pr', 'publish')):
-        if 'publish' in name and 'release' in jname:
-            return 'signing'
+            'telemetry', 'aggregate', 'require resolver', 'exercise the narrow apple silicon',
+            'run installed bundle', 'run exactly the selected class', 'run live e2e')):
         return 'shard_execution'
     return 'other'
 
@@ -492,7 +527,9 @@ def parse_ci_step_jsonl(paths):
                 continue
             schema = rec.get('schema')
             elapsed = rec.get('elapsed_seconds')
-            if elapsed is None or not isinstance(elapsed, (int, float)) or elapsed < 0:
+            if (elapsed is None or isinstance(elapsed, bool)
+                    or not isinstance(elapsed, (int, float))
+                    or not math.isfinite(elapsed) or elapsed < 0):
                 continue
             if schema == 'af.linker-metric/1':
                 phase = 'linking'
@@ -544,24 +581,53 @@ def _run_summary(run, jobs_by_run):
         end_ts = max(completed_job_times).isoformat().replace('+00:00', 'Z')
     wall = measure_interval(created_at, end_ts, conclusion=conclusion, status=status)
 
-    # First-pass means attempt 1 succeeded with no failed/cancelled attempt-1 jobs.
-    if max_attempt == 1 and status == 'completed':
-        first_pass = conclusion == 'success'
+    # First-pass means attempt 1 completed cleanly with no failed/cancelled attempt-1 jobs.
+    if status == 'completed' and conclusion in SKIPPED_CONCLUSIONS:
+        first_pass = None
+        eventual_success = None
+    elif max_attempt == 1 and status == 'completed':
+        att1_failed = any(
+            j['run_attempt'] == 1 and j['conclusion'] in FAILED_CONCLUSIONS
+            for j in analyzed_jobs
+        )
+        first_pass = (conclusion == 'success' and not att1_failed)
+        eventual_success = (conclusion == 'success')
     elif max_attempt > 1:
         first_pass = False
+        eventual_success = (conclusion == 'success') if status == 'completed' else None
     else:
         first_pass = None
+        eventual_success = None
 
     total_job_s = sum(j['wall']['seconds'] for j in analyzed_jobs if j['wall']['status'] == 'measured')
-    # Wasted runner time: all jobs in non-winning attempts + all failed/cancelled jobs in any attempt.
+    # Wasted runner time:
+    # - On a failed/cancelled/timed-out completed run: all measured jobs in that run.
+    # - Otherwise (winning or in-progress run): individually failed/cancelled jobs AND
+    #   earlier attempts of a job name superseded by a later non-skipped attempt.
+    #   Winning jobs (whether kept from attempt 1 on partial rerun or passed on max_attempt)
+    #   are useful work and MUST NOT be counted as wasted.
+    latest_exec_attempt_by_name = {}
+    for j in analyzed_jobs:
+        jname = j.get('name')
+        if not jname or j.get('conclusion') == 'skipped':
+            continue
+        att = int(j.get('run_attempt') or 1)
+        prev = latest_exec_attempt_by_name.get(jname)
+        if prev is None or att > prev:
+            latest_exec_attempt_by_name[jname] = att
+
+    run_failed = (status == 'completed' and conclusion in FAILED_CONCLUSIONS)
     wasted_job_s = 0.0
     for j in analyzed_jobs:
         if j['wall']['status'] != 'measured':
             continue
-        is_failed_job = j['conclusion'] in ('failure', 'cancelled', 'timed_out', 'startup_failure')
-        is_superseded = (max_attempt > 1 and j['run_attempt'] < max_attempt and conclusion != 'success')
-        is_retry_attempt = j['run_attempt'] > 1
-        if is_failed_job or is_superseded or is_retry_attempt or conclusion in ('failure', 'cancelled', 'timed_out'):
+        jname = j.get('name')
+        att = int(j.get('run_attempt') or 1)
+        is_failed_job = j['conclusion'] in FAILED_CONCLUSIONS
+        is_superseded = bool(
+            jname and jname in latest_exec_attempt_by_name and att < latest_exec_attempt_by_name[jname]
+        )
+        if run_failed or is_failed_job or is_superseded:
             wasted_job_s += j['wall']['seconds']
 
     return {
@@ -581,7 +647,7 @@ def _run_summary(run, jobs_by_run):
         'updated_at': updated_at,
         'wall': wall,
         'first_pass': first_pass,
-        'eventual_success': (conclusion == 'success') if status == 'completed' else None,
+        'eventual_success': eventual_success,
         'total_runner_minutes': round(total_job_s / 60.0, 2),
         'wasted_runner_minutes': round(wasted_job_s / 60.0, 2),
         'jobs': analyzed_jobs,
@@ -636,10 +702,14 @@ def build_intent_observations(raw, analyzed_runs):
             it = ensure_intent(ver)
             it['admitted_at'] = rec.get('admitted_at')
 
+    def _pr_rank(entry):
+        merged = 2 if entry.get('merged_at') else (1 if str(entry.get('state') or '').lower() == 'open' else 0)
+        return (merged, entry.get('merged_at') or '', int(entry.get('number') or 0))
+
     for pr in (raw.get('pull_requests') or []):
         head_ref = (pr.get('head') or {}).get('ref') if isinstance(pr.get('head'), dict) else pr.get('headRefName', '')
         title = pr.get('title') or ''
-        kind, ver = extract_release_version(branch=head_ref, title=title)
+        kind, ver = extract_release_version(branch=head_ref, title=title, allow_title_fallback=not head_ref)
         if not ver:
             continue
         it = ensure_intent(ver, channel_hint=None if kind == 'pin_pr' else kind)
@@ -660,14 +730,13 @@ def build_intent_observations(raw, analyzed_runs):
                 (l['name'] if isinstance(l, dict) else str(l)) for l in (pr.get('labels') or [])
             ),
         }
-        if kind == 'pin_pr':
-            it['pin_pr'] = entry
-        else:
-            it['release_pr'] = entry
+        slot = 'pin_pr' if kind == 'pin_pr' else 'release_pr'
+        if it[slot] is None or _pr_rank(entry) > _pr_rank(it[slot]):
+            it[slot] = entry
 
     for rel in (raw.get('releases') or []):
         tag = rel.get('tag_name') or ''
-        kind, ver = extract_release_version(tag=tag)
+        kind, ver = extract_release_version(tag=tag, allow_title_fallback=False)
         if not ver:
             continue
         it = ensure_intent(ver, channel_hint=kind)
@@ -691,16 +760,47 @@ def build_intent_observations(raw, analyzed_runs):
             merged_sha_to_ver[rel['target_commitish']] = ver
 
     for run in analyzed_runs:
-        wf = (run.get('workflow') or '').lower()
-        kind, ver = extract_release_version(
-            branch=run.get('head_branch'),
-            title=run.get('display_title'),
-            tag=run.get('head_branch') if run.get('event') == 'push' and str(run.get('head_branch')).startswith('v') else '',
-        )
-        if not ver and run.get('head_sha') in merged_sha_to_ver:
-            ver = merged_sha_to_ver[run['head_sha']]
-            kind = intents[ver]['channel']
-        if not ver:
+        event = (run.get('event') or '').strip()
+        head_branch = (run.get('head_branch') or '').strip()
+        is_rel_wf = _is_release_workflow(run)
+        kind, ver = None, None
+        bucket = None
+
+        if event == 'push':
+            if head_branch.startswith('v'):
+                kind, ver = extract_release_version(tag=head_branch, allow_title_fallback=False)
+                if kind in ('rc', 'stable'):
+                    bucket = 'release_workflow_runs'
+            elif head_branch == 'main' and is_rel_wf:
+                if run.get('head_sha') in merged_sha_to_ver:
+                    ver = merged_sha_to_ver[run['head_sha']]
+                    kind = intents[ver]['channel']
+                    bucket = 'release_workflow_runs'
+                else:
+                    cand_kind, cand_ver = extract_release_version(
+                        title=run.get('display_title'), allow_title_fallback=True
+                    )
+                    if cand_kind in ('rc', 'stable') and cand_ver:
+                        kind, ver = cand_kind, cand_ver
+                        bucket = 'release_workflow_runs'
+        elif event in ('pull_request', 'pull_request_target', 'merge_group'):
+            kind, ver = extract_release_version(
+                branch=head_branch, title=run.get('display_title'), allow_title_fallback=not head_branch
+            )
+            if kind == 'pin_pr':
+                bucket = 'pin_ci_runs'
+            elif kind in ('rc', 'stable'):
+                bucket = 'release_ci_runs'
+        else:
+            kind, ver = extract_release_version(
+                branch=head_branch, title=run.get('display_title'), allow_title_fallback=True
+            )
+            if kind == 'pin_pr':
+                bucket = 'pin_ci_runs'
+            elif kind in ('rc', 'stable'):
+                bucket = 'release_workflow_runs' if is_rel_wf else 'release_ci_runs'
+
+        if not ver or not bucket:
             continue
         it = ensure_intent(ver, channel_hint=None if kind == 'pin_pr' else kind)
         compact = {
@@ -718,12 +818,7 @@ def build_intent_observations(raw, analyzed_runs):
             'total_runner_minutes': run['total_runner_minutes'],
             'wasted_runner_minutes': run['wasted_runner_minutes'],
         }
-        if kind == 'pin_pr':
-            it['pin_ci_runs'].append(compact)
-        elif wf == 'release' or run.get('event') == 'push':
-            it['release_workflow_runs'].append(compact)
-        else:
-            it['release_ci_runs'].append(compact)
+        it[bucket].append(compact)
 
     pr_created_times = [
         parse_ts(pr.get('created_at') or pr.get('createdAt'))
@@ -802,12 +897,13 @@ def build_intent_observations(raw, analyzed_runs):
         }
 
         def stage_first_pass(runs_list):
-            if not runs_list:
+            active = [r for r in runs_list if r.get('conclusion') not in SKIPPED_CONCLUSIONS]
+            if not active:
                 return None
-            # All runs for the stage must be completed and first_pass == True, and only 1 run.
-            if len(runs_list) == 1 and runs_list[0]['first_pass'] is True:
+            # All non-skipped runs for the stage must be a single clean first-pass run.
+            if len(active) == 1 and active[0]['first_pass'] is True:
                 return True
-            if any(r['first_pass'] is False for r in runs_list) or len(runs_list) > 1:
+            if any(r['first_pass'] is False for r in active) or len(active) > 1:
                 return False
             return None
 
@@ -935,8 +1031,9 @@ def analyze(raw, *, ci_step_files=None):
             continue
         completed = [r for r in ch_runs if r['status'] == 'completed']
         fp_known = [r for r in ch_runs if r['first_pass'] is not None]
+        ev_known = [r for r in ch_runs if r['eventual_success'] is not None]
         fp_ok = sum(1 for r in fp_known if r['first_pass'])
-        ev_ok = sum(1 for r in completed if r['eventual_success'])
+        ev_ok = sum(1 for r in ev_known if r['eventual_success'])
         by_channel[ch] = {
             'run_count': len(ch_runs),
             'completed_count': len(completed),
@@ -945,7 +1042,7 @@ def analyze(raw, *, ci_step_files=None):
                 [r['wall']['seconds'] for r in ch_runs if r['wall']['status'] == 'measured']
             ),
             'first_pass_rate': binomial_ci_95(fp_ok, len(fp_known)),
-            'eventual_success_rate': binomial_ci_95(ev_ok, len(completed)),
+            'eventual_success_rate': binomial_ci_95(ev_ok, len(ev_known)),
             'total_runner_minutes': round(sum(r['total_runner_minutes'] for r in ch_runs), 2),
             'wasted_runner_minutes': round(sum(r['wasted_runner_minutes'] for r in ch_runs), 2),
         }
@@ -1031,14 +1128,27 @@ def analyze(raw, *, ci_step_files=None):
             'total_runner_minutes': round(sum(o['total_runner_minutes'] for o in ch_intents), 2),
             'wasted_runner_minutes': round(sum(o['wasted_runner_minutes'] for o in ch_intents), 2),
         }
-        # Populate merge_and_pin_wait phase stats from observed intents.
-        pin_waits = [
-            o['intervals']['published_to_pin_merged']['seconds']
-            for o in intents
-            if o['intervals']['published_to_pin_merged']['status'] == 'measured'
-        ]
-        if pin_waits:
-            by_phase['merge_and_pin_wait'] = summarize_durations(pin_waits)
+
+    # Populate merge_and_pin_wait phase stats from observed intents.
+    pin_waits = [
+        o['intervals']['published_to_pin_merged']['seconds']
+        for o in intents
+        if o['intervals']['published_to_pin_merged']['status'] == 'measured'
+    ]
+    if pin_waits:
+        by_phase['merge_and_pin_wait'] = summarize_durations(pin_waits)
+
+    col_meta = raw.get('collection_metadata') or {}
+    fetch_errors = list(col_meta.get('fetch_errors') or [])
+    omitted_by_run = dict(col_meta.get('omitted_attempts_by_run') or {})
+    omitted_total = sum(len(v) for v in omitted_by_run.values() if isinstance(v, list))
+    collection_completeness = {
+        'fetch_error_count': len(fetch_errors),
+        'fetch_errors': fetch_errors,
+        'omitted_attempts_runs': len(omitted_by_run),
+        'omitted_attempts_total': omitted_total,
+        'is_complete': (len(fetch_errors) == 0 and omitted_total == 0),
+    }
 
     workflow_revisions = sorted({r['head_sha'] for r in analyzed_runs if r.get('head_sha')})
     ci_step_summary = parse_ci_step_jsonl(ci_step_files) if ci_step_files else None
@@ -1048,6 +1158,7 @@ def analyze(raw, *, ci_step_files=None):
         'generated_at': dt.datetime.now(dt.timezone.utc).isoformat().replace('+00:00', 'Z'),
         'repository': raw.get('repository') or 'unknown',
         'collected_at': raw.get('collected_at'),
+        'collection_completeness': collection_completeness,
         'slo_targets': {
             'rc_cap_seconds': SLO_CAPS_SECONDS['rc'],
             'stable_p95_target_seconds': SLO_CAPS_SECONDS['stable'],
@@ -1102,12 +1213,27 @@ def validate_report(report):
             if val is not None and val < 0:
                 raise ValueError(f'negative duration in phase {phase}.{stat_key}: {val}')
 
+    # Ensure wasted runner minutes never exceed total runner minutes or go negative.
+    for ch, row in (report.get('segments') or {}).get('by_channel', {}).items():
+        total_m = row.get('total_runner_minutes', 0.0)
+        wasted_m = row.get('wasted_runner_minutes', 0.0)
+        if wasted_m < 0 or total_m < 0 or wasted_m > total_m + 0.05:
+            raise ValueError(
+                f'channel {ch} has invalid runner minutes: wasted={wasted_m}, total={total_m}'
+            )
+
     # Ensure every intent stays in denominator and uses valid schema.
     for obs in report['intents']:
         if obs.get('schema') != INTENT_SCHEMA:
             raise ValueError(f'invalid intent schema: {obs.get("schema")!r}')
         if obs.get('denominator_included') is not True:
             raise ValueError(f'intent {obs.get("intent_id")} omitted from denominator')
+        total_m = obs.get('total_runner_minutes', 0.0)
+        wasted_m = obs.get('wasted_runner_minutes', 0.0)
+        if wasted_m < 0 or total_m < 0 or wasted_m > total_m + 0.05:
+            raise ValueError(
+                f'intent {obs.get("intent_id")} has invalid runner minutes: wasted={wasted_m}, total={total_m}'
+            )
         for ikey, iv in (obs.get('intervals') or {}).items():
             if iv.get('status') == 'measured' and (iv.get('seconds') is None or iv['seconds'] < 0):
                 raise ValueError(f'intent {obs.get("intent_id")} has invalid measured interval {ikey}')
@@ -1116,6 +1242,7 @@ def validate_report(report):
 
 def render_markdown(report):
     """Render a concise Markdown summary from an af.ci-release-slo/1 JSON report."""
+    comp = report.get('collection_completeness') or {}
     lines = [
         f"# CI & Release SLO Telemetry Summary (`{report['repository']}`)",
         '',
@@ -1124,6 +1251,9 @@ def render_markdown(report):
         f"- **Corpus:** {report['corpus']['workflow_runs_count']} workflow runs, "
         f"{report['corpus']['jobs_count']} jobs, {report['corpus']['intents_count']} release intents, "
         f"{report['corpus']['workflow_revisions_count']} unique workflow head SHAs",
+        f"- **Collection completeness:** fetch_errors={comp.get('fetch_error_count', 0)}, "
+        f"omitted_attempts={comp.get('omitted_attempts_total', 0)} across "
+        f"{comp.get('omitted_attempts_runs', 0)} runs",
         f"- **Timestamp anomalies handled safely:** "
         f"skipped={report['timestamp_anomalies']['counts']['skipped']}, "
         f"invalid_negative={report['timestamp_anomalies']['counts']['invalid_negative_timestamp']}, "
@@ -1215,60 +1345,133 @@ def render_markdown(report):
     return '\n'.join(lines) + '\n'
 
 
-def _gh_api_json(endpoint):
-    out = subprocess.check_output(['gh', 'api', endpoint], text=True, timeout=30)
-    return json.loads(out)
+def _gh_api_json(endpoint, *, retries=2, timeout=30):
+    """Run read-only `gh api` with bounded retries; fail closed with RuntimeError on persistent error."""
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            out = subprocess.check_output(
+                ['gh', 'api', endpoint], text=True, stderr=subprocess.PIPE, timeout=timeout
+            )
+            return json.loads(out)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+    detail = ''
+    if isinstance(last_err, subprocess.CalledProcessError) and last_err.stderr:
+        detail = f': {last_err.stderr.strip()}'
+    raise RuntimeError(f'gh api failed for {endpoint} after {retries + 1} attempts ({last_err}{detail})')
+
+
+def _gh_api_paginated(base_endpoint, *, items_key=None, limit=None, per_page=100, max_pages=50):
+    """Fetch paginated GitHub REST API lists without silently truncating at page 1."""
+    if limit is not None and limit <= 0:
+        return []
+    sep = '&' if '?' in base_endpoint else '?'
+    effective_per_page = min(100, per_page if limit is None else max(1, min(per_page, limit)))
+    items = []
+    for page in range(1, max_pages + 1):
+        payload = _gh_api_json(f'{base_endpoint}{sep}per_page={effective_per_page}&page={page}')
+        batch = payload.get(items_key, []) if items_key else payload
+        if not isinstance(batch, list):
+            raise RuntimeError(f'unexpected non-list response from {base_endpoint} (page {page})')
+        items.extend(batch)
+        if limit is not None and len(items) >= limit:
+            return items[:limit]
+        if len(batch) < effective_per_page:
+            break
+    return items
 
 
 def collect_github(repo, *, ci_limit=30, release_limit=25, pr_limit=50,
-                   release_count=20, max_job_attempts_per_run=5, workers=6):
-    """Read-only collection of authenticated CI, Release, PR, and Release histories via gh CLI."""
+                   release_count=20, max_job_attempts_per_run=5, workers=6,
+                   allow_partial=False):
+    """Read-only collection of authenticated CI, Release, PR, and Release histories via gh CLI.
+
+    Fails closed by default on any failed GitHub API fetch (never silently drops job attempts).
+    Pass allow_partial=True only to opt into recording fetch errors explicitly in metadata.
+    """
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
         raise ValueError(f'invalid repository selector: {repo!r}')
 
-    ci_runs = _gh_api_json(
-        f'repos/{repo}/actions/workflows/ci.yml/runs?per_page={min(100, ci_limit)}'
-    ).get('workflow_runs', [])[:ci_limit]
-    rel_runs = _gh_api_json(
-        f'repos/{repo}/actions/workflows/release.yml/runs?per_page={min(100, release_limit)}'
-    ).get('workflow_runs', [])[:release_limit]
+    ci_runs = _gh_api_paginated(
+        f'repos/{repo}/actions/workflows/ci.yml/runs', items_key='workflow_runs', limit=ci_limit
+    )
+    rel_runs = _gh_api_paginated(
+        f'repos/{repo}/actions/workflows/release.yml/runs', items_key='workflow_runs', limit=release_limit
+    )
 
-    all_runs = ci_runs + rel_runs
+    all_runs = []
+    seen_run_ids = set()
+    for run in (*ci_runs, *rel_runs):
+        rid = run.get('id')
+        if rid not in seen_run_ids:
+            seen_run_ids.add(rid)
+            all_runs.append(run)
 
     def fetch_run_jobs(run):
         rid = run['id']
         max_att = int(run.get('run_attempt') or 1)
-        attempts = sorted({1, *range(max(1, max_att - max_job_attempts_per_run + 1), max_att + 1)})
+        if max_job_attempts_per_run <= 0 or max_att <= max_job_attempts_per_run:
+            attempts = list(range(1, max_att + 1))
+        else:
+            attempts = sorted({1, *range(max(1, max_att - max_job_attempts_per_run + 1), max_att + 1)})
+        omitted = [a for a in range(1, max_att + 1) if a not in attempts]
         run_jobs = []
         seen_job_ids = set()
+        run_errors = []
         for att in attempts:
+            endpoint = f'repos/{repo}/actions/runs/{rid}/attempts/{att}/jobs'
             try:
-                page = _gh_api_json(f'repos/{repo}/actions/runs/{rid}/attempts/{att}/jobs?per_page=100')
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                jobs_page = _gh_api_paginated(endpoint, items_key='jobs', limit=None, per_page=100)
+            except Exception as exc:
+                if not allow_partial:
+                    raise RuntimeError(
+                        f'failed to fetch jobs for run {rid} attempt {att}: {exc}'
+                    ) from exc
+                run_errors.append({
+                    'run_id': rid,
+                    'attempt': att,
+                    'endpoint': endpoint,
+                    'error': str(exc),
+                })
                 continue
-            for job in page.get('jobs', []):
+            for job in jobs_page:
                 if job['id'] not in seen_job_ids:
                     seen_job_ids.add(job['id'])
                     run_jobs.append(job)
         run_jobs.sort(key=lambda j: (j.get('run_attempt', 1), j.get('id', 0)))
-        return str(rid), run_jobs
+        return str(rid), run_jobs, omitted, run_errors
 
     jobs_by_run = {}
+    omitted_attempts_by_run = {}
+    fetch_errors = []
     with ThreadPoolExecutor(max_workers=max(1, min(8, workers))) as pool:
-        for rid_str, run_jobs in pool.map(fetch_run_jobs, all_runs):
+        for rid_str, run_jobs, omitted, run_errors in pool.map(fetch_run_jobs, all_runs):
             jobs_by_run[rid_str] = run_jobs
+            if omitted:
+                omitted_attempts_by_run[rid_str] = omitted
+            fetch_errors.extend(run_errors)
 
-    prs = _gh_api_json(
-        f'repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page={min(100, pr_limit)}'
-    )[:pr_limit]
-    releases = _gh_api_json(
-        f'repos/{repo}/releases?per_page={min(100, release_count)}'
-    )[:release_count]
+    prs = _gh_api_paginated(
+        f'repos/{repo}/pulls?state=all&sort=updated&direction=desc', items_key=None, limit=pr_limit
+    )
+    releases = _gh_api_paginated(
+        f'repos/{repo}/releases', items_key=None, limit=release_count
+    )
 
     return {
         'schema': RAW_SCHEMA,
         'repository': repo,
         'collected_at': dt.datetime.now(dt.timezone.utc).isoformat().replace('+00:00', 'Z'),
+        'collection_metadata': {
+            'allow_partial': bool(allow_partial),
+            'fetch_errors': fetch_errors,
+            'omitted_attempts_by_run': omitted_attempts_by_run,
+            'complete': (len(fetch_errors) == 0 and len(omitted_attempts_by_run) == 0),
+        },
         'workflow_runs': all_runs,
         'jobs_by_run': jobs_by_run,
         'pull_requests': prs,
@@ -1286,7 +1489,10 @@ def main(argv=None):
     p_col.add_argument('--release-limit', type=int, default=25)
     p_col.add_argument('--pr-limit', type=int, default=60)
     p_col.add_argument('--release-count', type=int, default=20)
-    p_col.add_argument('--max-attempts', type=int, default=4)
+    p_col.add_argument('--max-attempts', type=int, default=4,
+                       help='Max recent attempts per run to fetch in addition to attempt 1 (0 = all attempts)')
+    p_col.add_argument('--allow-partial', action='store_true',
+                       help='Record failed job-attempt fetches in collection_metadata instead of failing closed')
     p_col.add_argument('--output', required=True, type=Path)
 
     p_ana = sub.add_parser('analyze', help='Analyze raw snapshot JSON into af.ci-release-slo/1')
@@ -1311,6 +1517,7 @@ def main(argv=None):
             pr_limit=args.pr_limit,
             release_count=args.release_count,
             max_job_attempts_per_run=args.max_attempts,
+            allow_partial=args.allow_partial,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(raw, indent=2, sort_keys=True) + '\n', encoding='utf-8')
