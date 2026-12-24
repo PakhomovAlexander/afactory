@@ -29,8 +29,9 @@ pub(crate) fn unwrap_some(value: &Value) -> Option<&Value> {
 }
 
 /// Normalizes a value already validated in permissive mode into the runtime
-/// `Optional` representation (`{"some": inner}` / `null`), recursively handling
-/// nested optionals, lists, tuples, records, schemas, and unions.
+/// representation (canonical `Optional` `{"some": inner}` / `null`, millisecond
+/// `Timestamp` scalars, and tagged `union` arms), recursively handling nested
+/// optionals, lists, tuples, records, schemas, and unions.
 ///
 /// Deterministic ambiguity rule for `Optional<T>`: if the candidate is a
 /// single-key `{"some": inner}` object whose `inner` matches `T` under
@@ -40,6 +41,14 @@ pub(crate) fn unwrap_some(value: &Value) -> Option<&Value> {
 pub(crate) fn normalize_permissive(value: Value, ty: &Value) -> Value {
     let spec = &ty["value"];
     match ty["kind"].as_str().unwrap_or("") {
+        "scalar" if spec.as_str() == Some("Timestamp") => {
+            if let Some(text) = value.as_str()
+                && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text)
+            {
+                return json!(dt.timestamp_millis());
+            }
+            value
+        }
         "optional" => {
             if value.is_null() {
                 Value::Null

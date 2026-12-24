@@ -903,56 +903,78 @@ fn output(
                 format!("{frame}: missing, unknown or invalid mock output field"),
             ));
         }
-        if operation == "@std/memory@1.kv.get@1" && !strict {
-            if let Some(val) = fields.remove("value") {
-                let normalized = if val.is_null() {
-                    Value::Null
+        if operation == "@std/memory@1.kv.get@1" {
+            if !strict {
+                if let Some(val) = fields.remove("value") {
+                    let normalized = if val.is_null() {
+                        Value::Null
+                    } else {
+                        // Deterministic ambiguity rule: treat `{"some": inner}` as an explicit
+                        // outer `Optional` wrapper only when `inner` matches `value_type`;
+                        // otherwise treat `val` as a bare `value_type` (e.g. a record with sole
+                        // field `some`).
+                        let inner = match values::unwrap_some(&val) {
+                            Some(inner)
+                                if memory_value_type
+                                    .is_none_or(|vt| values::typed(inner, vt, false)) =>
+                            {
+                                inner.clone()
+                            }
+                            _ => val,
+                        };
+                        let normalized_inner = match memory_value_type {
+                            Some(vt) => values::normalize_permissive(inner, vt),
+                            None => inner,
+                        };
+                        json!({ "some": normalized_inner })
+                    };
+                    fields.insert("value".into(), normalized);
                 } else {
-                    // Deterministic ambiguity rule: treat `{"some": inner}` as an explicit
-                    // outer `Optional` wrapper only when `inner` matches `value_type`;
-                    // otherwise treat `val` as a bare `value_type` (e.g. a record with sole
-                    // field `some`).
-                    let inner = match values::unwrap_some(&val) {
-                        Some(inner)
-                            if memory_value_type
-                                .is_none_or(|vt| values::typed(inner, vt, false)) =>
-                        {
-                            inner.clone()
-                        }
-                        _ => val,
-                    };
-                    let normalized_inner = match memory_value_type {
-                        Some(vt) => values::normalize_permissive(inner, vt),
-                        None => inner,
-                    };
-                    json!({ "some": normalized_inner })
+                    fields.insert("value".into(), Value::Null);
+                }
+                if !fields.contains_key("found") {
+                    let is_found = !fields.get("value").is_none_or(Value::is_null);
+                    fields.insert("found".into(), Value::Bool(is_found));
+                }
+            } else if let Some(vt) = memory_value_type
+                && let Some(val) = fields.remove("value")
+            {
+                let normalized = match values::unwrap_some(&val) {
+                    Some(inner) => {
+                        json!({ "some": values::normalize(inner.clone(), vt, &Value::Null)? })
+                    }
+                    None => val,
                 };
                 fields.insert("value".into(), normalized);
-            } else {
-                fields.insert("value".into(), Value::Null);
             }
-            if !fields.contains_key("found") {
-                let is_found = !fields.get("value").is_none_or(Value::is_null);
-                fields.insert("found".into(), Value::Bool(is_found));
-            }
-        } else if operation == "@std/memory@1.event_log.recent@1" && !strict {
-            match fields.remove("entries") {
-                Some(Value::Array(items)) => {
-                    let normalized: Vec<Value> = match memory_value_type {
-                        Some(vt) => items
-                            .into_iter()
-                            .map(|item| values::normalize_permissive(item, vt))
-                            .collect(),
-                        None => items,
-                    };
-                    fields.insert("entries".into(), Value::Array(normalized));
+        } else if operation == "@std/memory@1.event_log.recent@1" {
+            if !strict {
+                match fields.remove("entries") {
+                    Some(Value::Array(items)) => {
+                        let normalized: Vec<Value> = match memory_value_type {
+                            Some(vt) => items
+                                .into_iter()
+                                .map(|item| values::normalize_permissive(item, vt))
+                                .collect(),
+                            None => items,
+                        };
+                        fields.insert("entries".into(), Value::Array(normalized));
+                    }
+                    None => {
+                        fields.insert("entries".into(), Value::Array(Vec::new()));
+                    }
+                    Some(other) => {
+                        fields.insert("entries".into(), other);
+                    }
                 }
-                None => {
-                    fields.insert("entries".into(), Value::Array(Vec::new()));
-                }
-                Some(other) => {
-                    fields.insert("entries".into(), other);
-                }
+            } else if let Some(vt) = memory_value_type
+                && let Some(Value::Array(items)) = fields.remove("entries")
+            {
+                let normalized = items
+                    .into_iter()
+                    .map(|item| values::normalize(item, vt, &Value::Null))
+                    .collect::<Result<Vec<_>>>()?;
+                fields.insert("entries".into(), Value::Array(normalized));
             }
         }
         return Ok(json!(fields));

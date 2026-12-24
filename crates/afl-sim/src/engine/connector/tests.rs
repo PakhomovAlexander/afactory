@@ -913,6 +913,68 @@ workflow permissive_kv_found_parity {
         );
     }
 
+    // Memory mocks returning RFC 3339 Timestamp strings must normalize to runtime
+    // integer milliseconds so equality against a Timestamp workflow input matches
+    // for both kv.get and event_log.recent (permissive and strict).
+    let ts_source = r#"afl 1
+workflow memory_timestamp_parity {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  inputs { target: Timestamp }
+  memory kv: KeyValue<Text, Timestamp> { scope: run, min_trust: TaskOutput }
+  memory log: EventLog<Timestamp> { scope: run, min_trust: TaskOutput }
+  step read = call kv.get(key: "ts")
+  step recent = call log.recent(limit: 5)
+  step log_matched = for entry in recent.entries acc ok: Bool = false with (max_items: 5) {
+    emit ok || entry == target
+  }
+  outputs {
+    kv_matched: read.value == some(target),
+    log_matched: log_matched
+  }
+}
+"#;
+    let ts_compiled = afl_ir::compile("memory_timestamp_parity.afl", ts_source).unwrap();
+    for (mocks_mode, kv_val) in [
+        ("permissive", json!("2026-01-01T00:00:00Z")),
+        ("strict", json!({"some": "2026-01-01T00:00:00Z"})),
+    ] {
+        let ts_suite = Suite::parse(
+            &json!({
+                "schema": "afl/sim-suite@1",
+                "scenario": "memory_timestamp_parity",
+                "mocks_mode": mocks_mode,
+                "policy": {},
+                "trust": {"owners": {}},
+                "cases": [{
+                    "name": format!("{mocks_mode}_rfc3339_matches_timestamp_input"),
+                    "run_meta": {
+                        "started_by": "principal:tester",
+                        "start_time": "2026-01-01T00:00:00Z"
+                    },
+                    "inputs": {"target": "2026-01-01T00:00:00Z"},
+                    "mocks": {
+                        "read": {"found": true, "value": kv_val, "version": 1},
+                        "recent": {"entries": ["2026-01-01T00:00:00Z"], "summary": "ok"}
+                    },
+                    "expect": {
+                        "status": "succeeded",
+                        "outputs": {"kv_matched": true, "log_matched": true}
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        for report in ts_suite.run(&ts_compiled.ir, 1, false) {
+            assert!(
+                report.passed,
+                "timestamp parity case {}: {}",
+                report.name,
+                report.failure_summary()
+            );
+        }
+    }
+
     // Permissive kv.get must tag bare union values (and recursively normalize nested unions)
     // using the runtime union representation.
     let int_ty = json!({"kind": "scalar", "value": "Int"});

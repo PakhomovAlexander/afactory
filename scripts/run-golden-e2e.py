@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -201,6 +202,7 @@ def run_live_admission_probe(af_bin: str, suite_dir: Path) -> dict[str, Any]:
         "host": platform.node(),
         "os": platform.platform(),
         "af_bin": af_bin,
+        "af_version": run_cmd([af_bin, "--version"], suite_dir)["stdout"].strip(),
         "probes": [],
     }
     with tempfile.TemporaryDirectory(prefix="af-golden-probe-") as tmp:
@@ -248,12 +250,37 @@ def run_live_admission_probe(af_bin: str, suite_dir: Path) -> dict[str, Any]:
     return report
 
 
+def resolve_af_bin(explicit: str | None) -> str:
+    """Resolve the af binary under test portably without machine-specific paths."""
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.resolve())
+        found = shutil.which(explicit)
+        if found:
+            return str(Path(found).resolve())
+        raise SystemExit(f"error: --af-bin not found or not executable: {explicit}")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    for rel in ("target/debug/af", "target/release/af"):
+        candidate = repo_root / rel
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.resolve())
+    found = shutil.which("af")
+    if found:
+        return str(Path(found).resolve())
+    raise SystemExit(
+        "error: no af binary found (checked target/debug/af, target/release/af, and PATH); "
+        "build af or pass --af-bin <path>"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AFL Golden E2E Test Harness")
     parser.add_argument(
         "--af-bin",
-        default=os.path.expanduser("~/.local/share/af/versions/dev-rc10-0ef157660/af"),
-        help="Path to the af binary under test",
+        default=None,
+        help="Path to the af binary under test (defaults to target/debug/af, target/release/af, or af on PATH)",
     )
     parser.add_argument(
         "--suite-dir",
@@ -269,11 +296,12 @@ def main() -> int:
     parser.add_argument("--out", help="Optional path to write JSON report")
     args = parser.parse_args()
 
+    af_bin = resolve_af_bin(args.af_bin)
     suite_dir = Path(args.suite_dir).resolve()
     if args.mode == "offline":
-        result = run_offline(args.af_bin, suite_dir, args.seeds)
+        result = run_offline(af_bin, suite_dir, args.seeds)
     else:
-        result = run_live_admission_probe(args.af_bin, suite_dir)
+        result = run_live_admission_probe(af_bin, suite_dir)
 
     encoded = json.dumps(result, indent=2, ensure_ascii=False)
     if args.out:
