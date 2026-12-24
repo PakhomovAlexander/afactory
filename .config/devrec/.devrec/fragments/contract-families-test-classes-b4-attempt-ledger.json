@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-test-classes-b4-attempt-ledger",
+  "name": "contract-families-test-classes-b4-attempt-ledger",
+  "kind": "docs",
+  "title": "contract-families test-classes",
+  "body": "{\"name\": \"test-classes\", \"reader_writer\": [\"scripts/test-classes.py\", \"scripts/attempt-ledger.py\"], \"semantic_owner\": [\"scripts/test-classes.py\", \"scripts/attempt-ledger.py\"], \"tests\": [\"scripts/test-test-classes.py\"], \"schemas\": [\"schemas/task-gate-v1.json\", \"schemas/test-class-catalog-v1.json\", \"schemas/test-class-plan-v3.json\", \"schemas/test-class-receipt-v4.json\", \"schemas/test-quarantine-confirm-v1.json\", \"schemas/test-quarantine-v1.json\"]}",
+  "revision": 2,
+  "revises": "contract-families-test-classes-fe3e751d8eee",
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "test-classes"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}
