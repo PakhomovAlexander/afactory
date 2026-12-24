@@ -151,16 +151,13 @@ fn build_confined_command_raw(
             .arg("--ro-bind")
             .arg(&workspace.root_path)
             .arg(&workspace.root_path)
-            .arg("--ro-bind")
-            .arg(program)
-            .arg(program)
             .arg("--bind")
             .arg(scratch)
-            .arg(scratch)
-            .arg("--chdir")
-            .arg(&workspace.cwd)
-            .arg("--")
-            .arg(program);
+            .arg(scratch);
+        if !program.starts_with("/usr/") && !program.starts_with("/bin/") {
+            cmd.arg("--ro-bind").arg(program).arg(program);
+        }
+        cmd.arg("--chdir").arg(&workspace.cwd).arg("--").arg(program);
         Ok(cmd)
     }
     #[cfg(not(target_os = "linux"))]
