@@ -318,7 +318,7 @@ impl Subscription<'_> {
             .is_some();
         if allow_filesystem {
             verify_codex_code_mode_host(&config.executable)
-                .map_err(|msg| Error::AgentDiagnostic(msg))?;
+                .map_err(Error::AgentDiagnostic)?;
         }
         let workspace = super::filesystem::materialize(
             arguments,
