@@ -89,23 +89,10 @@ pub(crate) fn normalize_permissive(value: Value, ty: &Value) -> Value {
             }
         }
         "union" => {
-            if let Some(variants) = spec.as_array() {
-                if let Value::Object(ref obj) = value
-                    && obj.len() == 2
-                    && let (Some(tag), Some(inner)) = (obj.get("type"), obj.get("value"))
-                    && let Some(arm) = variants.iter().find(|arm| *arm == tag)
-                {
-                    return json!({
-                        "type": arm,
-                        "value": normalize_permissive(inner.clone(), arm)
-                    });
-                }
-                let mut matching = variants.iter().filter(|arm| typed(&value, arm, false));
-                if let Some(first) = matching.next()
-                    && matching.next().is_none()
-                {
-                    return normalize_permissive(value, first);
-                }
+            if let Some(variants) = spec.as_array()
+                && let Some((arm, inner)) = union_arm(&value, variants, false)
+            {
+                return afl_ir::binding::tagged(arm, normalize_permissive(inner.clone(), arm));
             }
             value
         }

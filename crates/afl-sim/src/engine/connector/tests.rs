@@ -802,6 +802,91 @@ workflow permissive_kv_parity {
         json!({"found": true, "value": {"some": null}, "version": 5})
     );
 
+    // Permissive EventLog<Optional<Text>> recent entries must normalize bare optional items
+    // so comparing an entry against `some("x")` matches the live reducer.
+    let log_source = r#"afl 1
+workflow permissive_log_parity {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory log: EventLog<Optional<Text>> { scope: run, min_trust: TaskOutput }
+  step recent = call log.recent(limit: 5)
+  step has_x = for entry in recent.entries acc found: Bool = false with (max_items: 5) {
+    emit found || entry == some("x")
+  }
+  outputs {
+    has_x: has_x
+  }
+}
+"#;
+    let log_compiled = afl_ir::compile("permissive_log_parity.afl", log_source).unwrap();
+    let log_suite = Suite::parse(
+        &json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "permissive_log_parity",
+            "mocks_mode": "permissive",
+            "policy": {},
+            "trust": {"owners": {}},
+            "cases": [{
+                "name": "bare_optional_event_log_entry_matches_some",
+                "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                "inputs": {},
+                "mocks": {
+                    "recent": {"entries": ["x", null], "summary": "ok"}
+                },
+                "expect": {"status": "succeeded", "outputs": {"has_x": true}}
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for report in log_suite.run(&log_compiled.ir, 1, false) {
+        assert!(
+            report.passed,
+            "permissive event_log case {}: {}",
+            report.name,
+            report.failure_summary()
+        );
+    }
+
+    // Permissive kv.get must tag bare union values (and recursively normalize nested unions)
+    // using the runtime union representation.
+    let int_ty = json!({"kind": "scalar", "value": "Int"});
+    let text_ty = json!({"kind": "scalar", "value": "Text"});
+    let union_ty = json!({"kind": "union", "value": [int_ty, text_ty]});
+    let union_list_ty = json!({"kind": "list", "value": union_ty});
+    let bare_union = super::output(
+        json!({"found": true, "value": "x", "version": 6}),
+        &empty_args,
+        &kv_operands,
+        Some(&union_ty),
+        "read_union",
+        crate::Mode::Permissive,
+    )
+    .expect("bare union in permissive kv.get must be tagged");
+    assert_eq!(
+        bare_union,
+        json!({"found": true, "value": {"some": {"type": text_ty, "value": "x"}}, "version": 6})
+    );
+    let nested_union = super::output(
+        json!({"found": true, "value": [42, {"type": text_ty, "value": "y"}], "version": 7}),
+        &empty_args,
+        &kv_operands,
+        Some(&union_list_ty),
+        "read_union_list",
+        crate::Mode::Permissive,
+    )
+    .expect("nested bare and tagged unions in permissive kv.get must normalize");
+    assert_eq!(
+        nested_union,
+        json!({
+            "found": true,
+            "value": {"some": [
+                {"type": int_ty, "value": 42},
+                {"type": text_ty, "value": "y"}
+            ]},
+            "version": 7
+        })
+    );
+
     // External Optional<Text> input must reject runtime-wrapped {"some": "x"} just like afl-engine.
     let bad_suite = Suite::parse(
         &json!({
