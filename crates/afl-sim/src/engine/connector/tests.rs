@@ -863,7 +863,7 @@ workflow permissive_log_parity {
     let kv_found_source = r#"afl 1
 workflow permissive_kv_found_parity {
   limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
-  memory kv: KeyValue<Text> { scope: run, min_trust: TaskOutput }
+  memory kv: KeyValue<Text, Text> { scope: run, min_trust: TaskOutput }
   step read = call kv.get(key: "k")
   outputs {
     found: read.found,
