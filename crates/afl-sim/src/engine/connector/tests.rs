@@ -657,26 +657,19 @@ workflow optional_parity {
         );
     }
 
-    // Permissive mode must normalize bare kv.get values (including nested Optional<Text>
-    // and records whose sole field is named `some`) into the runtime Optional representation
-    // so `== some(...)` matches the live reducer.
+    // Permissive mode must normalize bare kv.get values (including nested Optional<Text>)
+    // into the runtime Optional representation so `== some(...)` matches the live reducer.
     let nested_source = r#"afl 1
 workflow permissive_kv_parity {
   limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
   memory kv: KeyValue<Text, Text> { scope: run, min_trust: TaskOutput }
   memory nested_kv: KeyValue<Text, Optional<Text>> { scope: run, min_trust: TaskOutput }
-  memory rec_kv: KeyValue<Text, { some: Text }> { scope: run, min_trust: TaskOutput }
-  memory opt_rec_kv: KeyValue<Text, Optional<{ some: Text }>> { scope: run, min_trust: TaskOutput }
   step read_plain = call kv.get(key: "k")
   step read_nested = call nested_kv.get(key: "nk")
-  step read_rec = call rec_kv.get(key: "rk")
-  step read_opt_rec = call opt_rec_kv.get(key: "ork")
   outputs {
     plain_matches: read_plain.value == some("x")
     nested_matches: read_nested.value == some(some("y"))
     nested_some_none: read_nested.value == some(none)
-    rec_matches: read_rec.value == some({ some: "r" })
-    opt_rec_matches: read_opt_rec.value == some(some({ some: "z" }))
   }
 }
 "#;
@@ -690,28 +683,24 @@ workflow permissive_kv_parity {
             "trust": {"owners": {}},
             "cases": [
                 {
-                    "name": "bare_plain_nested_and_some_field_record_normalize",
+                    "name": "bare_plain_and_nested_values_normalize_to_some",
                     "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
                     "inputs": {},
                     "mocks": {
                         "read_plain": {"found": true, "value": "x", "version": 1},
-                        "read_nested": {"found": true, "value": "y", "version": 2},
-                        "read_rec": {"found": true, "value": {"some": "r"}, "version": 3},
-                        "read_opt_rec": {"found": true, "value": {"some": "z"}, "version": 4}
+                        "read_nested": {"found": true, "value": "y", "version": 2}
                     },
-                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": true, "nested_some_none": false, "rec_matches": true, "opt_rec_matches": true}}
+                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": true, "nested_some_none": false}}
                 },
                 {
-                    "name": "outer_wrapped_inner_null_and_wrapped_some_record",
+                    "name": "outer_wrapped_inner_null_normalizes_to_some_none",
                     "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
                     "inputs": {},
                     "mocks": {
                         "read_plain": {"found": true, "value": {"some": "x"}, "version": 1},
-                        "read_nested": {"found": true, "value": {"some": null}, "version": 3},
-                        "read_rec": {"found": true, "value": {"some": {"some": "r"}}, "version": 4},
-                        "read_opt_rec": {"found": true, "value": {"some": {"some": "z"}}, "version": 5}
+                        "read_nested": {"found": true, "value": {"some": null}, "version": 3}
                     },
-                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": false, "nested_some_none": true, "rec_matches": true, "opt_rec_matches": true}}
+                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": false, "nested_some_none": true}}
                 }
             ]
         })
@@ -726,6 +715,92 @@ workflow permissive_kv_parity {
             report.failure_summary()
         );
     }
+
+    // Type-aware permissive kv.get normalization for a record whose sole field is named `some`
+    // (and Optional<record>): bare `{"some": "r"}` must not be misclassified as an invalid wrapper.
+    let some_record_ty = json!({
+        "kind": "record",
+        "value": { "some": { "kind": "scalar", "value": "Text" } }
+    });
+    let opt_some_record_ty = json!({
+        "kind": "optional",
+        "value": some_record_ty
+    });
+    let kv_operands = json!({
+        "operation": "@std/memory@1.kv.get@1",
+        "result_type": { "kind": "record", "value": {} }
+    });
+    let empty_args = crate::Object::new();
+
+    let bare_rec = super::output(
+        json!({"found": true, "value": {"some": "r"}, "version": 1}),
+        &empty_args,
+        &kv_operands,
+        Some(&some_record_ty),
+        "read_rec",
+        crate::Mode::Permissive,
+    )
+    .expect("bare record with sole `some` field must be accepted in permissive mode");
+    assert_eq!(
+        bare_rec,
+        json!({"found": true, "value": {"some": {"some": "r"}}, "version": 1})
+    );
+
+    let wrapped_rec = super::output(
+        json!({"found": true, "value": {"some": {"some": "r"}}, "version": 2}),
+        &empty_args,
+        &kv_operands,
+        Some(&some_record_ty),
+        "read_rec",
+        crate::Mode::Permissive,
+    )
+    .expect("wrapped record with sole `some` field must be accepted in permissive mode");
+    assert_eq!(
+        wrapped_rec,
+        json!({"found": true, "value": {"some": {"some": "r"}}, "version": 2})
+    );
+
+    let bare_opt_rec = super::output(
+        json!({"found": true, "value": {"some": "z"}, "version": 3}),
+        &empty_args,
+        &kv_operands,
+        Some(&opt_some_record_ty),
+        "read_opt_rec",
+        crate::Mode::Permissive,
+    )
+    .expect("bare Optional<{ some: Text }> must normalize recursively");
+    assert_eq!(
+        bare_opt_rec,
+        json!({"found": true, "value": {"some": {"some": {"some": "z"}}}, "version": 3})
+    );
+
+    let wrapped_opt_rec = super::output(
+        json!({"found": true, "value": {"some": {"some": "z"}}, "version": 4}),
+        &empty_args,
+        &kv_operands,
+        Some(&opt_some_record_ty),
+        "read_opt_rec",
+        crate::Mode::Permissive,
+    )
+    .expect("outer-wrapped Optional<{ some: Text }> must normalize recursively");
+    assert_eq!(
+        wrapped_opt_rec,
+        json!({"found": true, "value": {"some": {"some": {"some": "z"}}}, "version": 4})
+    );
+
+    let some_none_opt_rec = super::output(
+        json!({"found": true, "value": {"some": null}, "version": 5}),
+        &empty_args,
+        &kv_operands,
+        Some(&opt_some_record_ty),
+        "read_opt_rec",
+        crate::Mode::Permissive,
+    )
+    .expect("some(none) Optional<{ some: Text }> must stay {\"some\": null}");
+    assert_eq!(
+        some_none_opt_rec,
+        json!({"found": true, "value": {"some": null}, "version": 5})
+    );
 
     // External Optional<Text> input must reject runtime-wrapped {"some": "x"} just like afl-engine.
     let bad_suite = Suite::parse(
