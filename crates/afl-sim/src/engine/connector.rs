@@ -140,7 +140,7 @@ impl Execution<'_> {
             None
         };
         let mock = self.mock(frame)?;
-        validate_call(mock, frame, &args, grace.is_some())?;
+        validate_call(mock, frame, &args, grace.is_some(), operation)?;
         let agent = operands["harness"] == "afl-harness@1";
         let mutable = afl_ir::is_remote_mutation(operation);
         let timing = &operands["timing"];
@@ -162,7 +162,17 @@ impl Execution<'_> {
         let retries = timing["retries"].as_u64().unwrap_or(0);
 
         // Keep the raw fixture response until the caller actually observes it.
-        let response = (!missing).then(|| mock.value.clone().unwrap_or_else(|| json!(mock.fields)));
+        let response = (!missing).then(|| {
+            if operation == "@std/memory@1.kv.get@1" && grace.is_none() {
+                let mut fields = mock.fields.clone();
+                if let Some(value) = &mock.value {
+                    fields.insert("value".into(), value.clone());
+                }
+                json!(fields)
+            } else {
+                mock.value.clone().unwrap_or_else(|| json!(mock.fields))
+            }
+        });
         self.check_call_start(agent, latency.min(capped))?;
         let endorsed = &operands["endorse_with"];
         let verified_paths = if let Some(trust) = self.trust
@@ -348,10 +358,16 @@ impl Execution<'_> {
                     self.event(frame, "remote_committed");
                 }
                 if !lose_completion {
+                    let memory_value_type = operands
+                        .get("memory")
+                        .and_then(Value::as_str)
+                        .and_then(|path| self.plan.ops.get(path))
+                        .map(|mem_op| &mem_op.operands["value_type"]);
                     let result = output(
                         response.expect("observed response"),
                         &args,
                         operands,
+                        memory_value_type,
                         frame,
                         self.suite.mocks_mode,
                     )?;
@@ -382,8 +398,19 @@ impl Execution<'_> {
                             self.event(frame, "remote_ambiguous");
                             return Err(ambiguous(frame));
                         };
-                        let result =
-                            output(response, &args, operands, frame, self.suite.mocks_mode)?;
+                        let memory_value_type = operands
+                            .get("memory")
+                            .and_then(Value::as_str)
+                            .and_then(|path| self.plan.ops.get(path))
+                            .map(|mem_op| &mem_op.operands["value_type"]);
+                        let result = output(
+                            response,
+                            &args,
+                            operands,
+                            memory_value_type,
+                            frame,
+                            self.suite.mocks_mode,
+                        )?;
                         self.shared.borrow_mut().report.counts.fault_reconciliations += 1;
                         self.event(frame, "remote_reconciled");
                         return Ok(result);
@@ -582,7 +609,13 @@ impl ParallelResults {
         fail_fast: bool,
     ) -> bool {
         let value = match outcome {
-            Ok(value) => value,
+            Ok(value) => {
+                if optional {
+                    json!({ "some": value })
+                } else {
+                    value
+                }
+            }
             Err(Stop::OptionalExpired(deadline)) if own_deadline == Some(deadline) => Value::Null,
             Err(Stop::Terminal {
                 code: Some(FailureCode::Connector(_)),
@@ -629,20 +662,29 @@ fn is_diagnostic_code(code: &str) -> bool {
         .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Result<()> {
+fn validate_call(
+    mock: &Mock,
+    frame: &str,
+    args: &Object,
+    optional: bool,
+    operation: &str,
+) -> Result<()> {
     let allowed_error_fields = mock.error.as_deref() == Some("IncomparableWorkerFingerprint")
         && mock.fields.len() == 1
         && mock
             .fields
             .get("worker_fingerprint")
             .is_some_and(Value::is_string);
+    // `@std/memory@1.kv.get@1` returns a record with a field literally named `value`,
+    // which serde captures into `Mock.value` (normally reserved for optional-call wrappers).
+    let kv_get_value = !optional && operation == "@std/memory@1.kv.get@1" && mock.present.is_none();
     if mock.decision.is_some()
         || mock.signers.is_some()
         || mock.bound_payload_digest.is_some()
         || mock.decision_proof.is_some()
-        || !optional && (mock.present.is_some() || mock.value.is_some())
+        || !optional && (mock.present.is_some() || (!kv_get_value && mock.value.is_some()))
         || mock.present == Some(false) && (mock.value.is_some() || !mock.fields.is_empty())
-        || mock.value.is_some() && !mock.fields.is_empty()
+        || !kv_get_value && mock.value.is_some() && !mock.fields.is_empty()
         || mock.error.is_some()
             && (mock.value.is_some() || (!mock.fields.is_empty() && !allowed_error_fields))
     {
@@ -683,6 +725,7 @@ fn output(
     response: Value,
     args: &Object,
     operands: &Value,
+    memory_value_type: Option<&Value>,
     frame: &str,
     mode: Mode,
 ) -> Result<Value> {
@@ -693,9 +736,6 @@ fn output(
             "E0803",
             format!("{frame}: optional value must be a record"),
         ));
-    }
-    if ty.is_null() && operation.starts_with("@std/memory@1.") {
-        return Ok(response);
     }
     if operation == afl_ir::INSPECT_CANDIDATE
         && !afl_ir::candidate_observation_matches(&json!(args), &response)
@@ -748,45 +788,109 @@ fn output(
             ));
         }
     }
-    let output = json!(fields);
     if ty.is_null() && operation.starts_with("@std/memory@1.") {
+        let strict = mode == Mode::Strict;
         let deferred = operands["deferred"].as_bool().unwrap_or(false);
         let valid = match operation {
             "@std/memory@1.event_log.recent@1" => {
+                // In strict mode, `entries` is required (matching the runtime result shape) and
+                // every item must match the declared memory `value_type`.
+                let entries_ok = match fields.get("entries") {
+                    Some(Value::Array(items)) => items.iter().all(|item| {
+                        memory_value_type.is_none_or(|vt| values::typed(item, vt, strict))
+                    }),
+                    Some(_) => false,
+                    None => !strict,
+                };
                 fields.get("summary").is_some_and(Value::is_string)
-                    && fields.get("entries").is_none_or(Value::is_array)
+                    && entries_ok
                     && fields
                         .keys()
                         .all(|k| matches!(k.as_str(), "summary" | "entries"))
             }
             "@std/memory@1.event_log.append_entry@1" => {
                 if deferred {
-                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
+                    fields.len() == 1
+                        && fields
+                            .get("handle")
+                            .and_then(Value::as_str)
+                            .is_some_and(|h| !h.is_empty())
                 } else {
-                    fields.len() == 1 && fields.get("seq").is_some_and(Value::is_i64)
+                    fields.len() == 1
+                        && fields
+                            .get("seq")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|s| s >= 0)
                 }
             }
             "@std/memory@1.kv.get@1" => {
-                fields.get("version").is_some_and(Value::is_i64)
+                let version_ok = fields
+                    .get("version")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|v| v >= 0);
+                // Validate populated `value` against `Optional<value_type>`. In strict mode,
+                // require the runtime's outer `{"some": inner}` wrapper so nested `Optional`
+                // values (e.g. `{"some": {"some": "x"}}`, `{"some": null}`) cannot silently drop
+                // an optional layer. In permissive mode, check both wrapped and bare
+                // interpretations against `value_type` so a bare record whose sole field is
+                // named `some` is not misclassified as an invalid wrapper.
+                let value_matches = |v: &Value| -> bool {
+                    if v.is_null() {
+                        return false;
+                    }
+                    let wrapped_ok = values::unwrap_some(v).is_some_and(|inner| {
+                        memory_value_type.is_none_or(|vt| values::typed(inner, vt, strict))
+                    });
+                    let bare_ok =
+                        !strict && memory_value_type.is_none_or(|vt| values::typed(v, vt, strict));
+                    wrapped_ok || bare_ok
+                };
+                let found_ok = match fields.get("found") {
+                    Some(Value::Bool(true)) => fields.get("value").is_some_and(value_matches),
+                    Some(Value::Bool(false)) => {
+                        if strict {
+                            fields.get("value").is_some_and(Value::is_null)
+                        } else {
+                            fields.get("value").is_none_or(Value::is_null)
+                        }
+                    }
+                    Some(_) => false,
+                    None => {
+                        !strict
+                            && match fields.get("value") {
+                                None | Some(Value::Null) => true,
+                                Some(v) => value_matches(v),
+                            }
+                    }
+                };
+                version_ok
+                    && found_ok
                     && fields
                         .keys()
-                        .all(|k| matches!(k.as_str(), "version" | "value"))
+                        .all(|k| matches!(k.as_str(), "version" | "value" | "found"))
             }
             "@std/memory@1.kv.put@1" => {
                 if deferred {
-                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
+                    fields.len() == 1 && fields.get("deferred") == Some(&Value::Bool(true))
                 } else {
-                    fields.len() == 1 && fields.get("version").is_some_and(Value::is_i64)
+                    fields.len() == 1
+                        && fields
+                            .get("version")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|v| v >= 0)
                 }
             }
             "@std/memory@1.kv.cas_put@1" => {
                 fields.len() == 2
-                    && fields.get("applied").is_some_and(Value::is_boolean)
-                    && fields.get("version").is_some_and(Value::is_i64)
+                    && fields.get("committed").is_some_and(Value::is_boolean)
+                    && fields
+                        .get("version")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|v| v >= 0)
             }
             "@std/memory@1.kv.delete@1" => {
                 if deferred {
-                    fields.len() == 1 && fields.get("deferred").is_some_and(Value::is_boolean)
+                    fields.len() == 1 && fields.get("deferred") == Some(&Value::Bool(true))
                 } else {
                     fields.len() == 1 && fields.get("deleted").is_some_and(Value::is_boolean)
                 }
@@ -799,8 +903,83 @@ fn output(
                 format!("{frame}: missing, unknown or invalid mock output field"),
             ));
         }
-        return Ok(output);
+        if operation == "@std/memory@1.kv.get@1" {
+            if !strict {
+                if let Some(val) = fields.remove("value") {
+                    let normalized = if val.is_null() {
+                        Value::Null
+                    } else {
+                        // Deterministic ambiguity rule: treat `{"some": inner}` as an explicit
+                        // outer `Optional` wrapper only when `inner` matches `value_type`;
+                        // otherwise treat `val` as a bare `value_type` (e.g. a record with sole
+                        // field `some`).
+                        let inner = match values::unwrap_some(&val) {
+                            Some(inner)
+                                if memory_value_type
+                                    .is_none_or(|vt| values::typed(inner, vt, false)) =>
+                            {
+                                inner.clone()
+                            }
+                            _ => val,
+                        };
+                        let normalized_inner = match memory_value_type {
+                            Some(vt) => values::normalize_permissive(inner, vt),
+                            None => inner,
+                        };
+                        json!({ "some": normalized_inner })
+                    };
+                    fields.insert("value".into(), normalized);
+                } else {
+                    fields.insert("value".into(), Value::Null);
+                }
+                if !fields.contains_key("found") {
+                    let is_found = !fields.get("value").is_none_or(Value::is_null);
+                    fields.insert("found".into(), Value::Bool(is_found));
+                }
+            } else if let Some(vt) = memory_value_type
+                && let Some(val) = fields.remove("value")
+            {
+                let normalized = match values::unwrap_some(&val) {
+                    Some(inner) => {
+                        json!({ "some": values::normalize(inner.clone(), vt, &Value::Null)? })
+                    }
+                    None => val,
+                };
+                fields.insert("value".into(), normalized);
+            }
+        } else if operation == "@std/memory@1.event_log.recent@1" {
+            if !strict {
+                match fields.remove("entries") {
+                    Some(Value::Array(items)) => {
+                        let normalized: Vec<Value> = match memory_value_type {
+                            Some(vt) => items
+                                .into_iter()
+                                .map(|item| values::normalize_permissive(item, vt))
+                                .collect(),
+                            None => items,
+                        };
+                        fields.insert("entries".into(), Value::Array(normalized));
+                    }
+                    None => {
+                        fields.insert("entries".into(), Value::Array(Vec::new()));
+                    }
+                    Some(other) => {
+                        fields.insert("entries".into(), other);
+                    }
+                }
+            } else if let Some(vt) = memory_value_type
+                && let Some(Value::Array(items)) = fields.remove("entries")
+            {
+                let normalized = items
+                    .into_iter()
+                    .map(|item| values::normalize(item, vt, &Value::Null))
+                    .collect::<Result<Vec<_>>>()?;
+                fields.insert("entries".into(), Value::Array(normalized));
+            }
+        }
+        return Ok(json!(fields));
     }
+    let output = json!(fields);
     if !values::typed(&output, ty, mode == Mode::Strict) {
         return Err(fail(
             "E0803",

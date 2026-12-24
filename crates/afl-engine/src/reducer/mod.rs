@@ -739,9 +739,11 @@ struct Checkpoint {
     obligations: Vec<Obligation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     drain_hooks: Vec<DrainHook>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exit_bench_roots: BTreeMap<String, String>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@5";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
 
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -761,6 +763,9 @@ impl Checkpoint {
             || !wire["control"].is_object()
             || wire
                 .get("deferred_writes")
+                .is_some_and(|value| !value.is_object())
+            || wire
+                .get("exit_bench_roots")
                 .is_some_and(|value| !value.is_object())
             || writes
                 .into_iter()
@@ -1064,25 +1069,7 @@ impl Reducer<'_> {
                                 }
                             }
                         }
-                        "revise" => {
-                            if !state.exit_bench_roots.is_empty() {
-                                let exit = std::mem::take(&mut state.exit_bench_roots);
-                                rekey_bench_roots(
-                                    &exit,
-                                    "$exit",
-                                    step.path,
-                                    &mut state.bench_roots,
-                                );
-                            } else {
-                                record_expr_bench_roots(
-                                    step.path,
-                                    &step.operands["initial"]["expression"],
-                                    &parent_roots,
-                                    &mut state.bench_roots,
-                                );
-                            }
-                        }
-                        "branch" | "match" | "subflow" | "parallel" => {
+                        "revise" | "for" | "branch" | "match" | "subflow" | "parallel" => {
                             if !state.exit_bench_roots.is_empty() {
                                 let exit = std::mem::take(&mut state.exit_bench_roots);
                                 rekey_bench_roots(
@@ -1140,6 +1127,7 @@ impl Reducer<'_> {
             }
             journal.obligations.extend(checkpoint.obligations);
             journal.drain_hooks.extend(checkpoint.drain_hooks);
+            state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);
         }
         if let Some(entry) = journal.as_mut()
@@ -1182,6 +1170,7 @@ impl Reducer<'_> {
                 deferred_writes,
                 obligations: journal.obligations[obligation_start..].to_vec(),
                 drain_hooks: journal.drain_hooks[drain_hook_start..].to_vec(),
+                exit_bench_roots: state.exit_bench_roots.clone(),
             };
             let bytes = serde_json::to_vec(&checkpoint)?;
             if let Some(outbox) = journal.pending_barrier_commit.take() {
@@ -1341,6 +1330,7 @@ impl Reducer<'_> {
                     Err(exit) => return Ok(exit),
                 }
             }
+            "for" => self.for_fold(ops, path, args, state, journal)?,
             "for_each" => self.for_each(ops, path, args, state, journal)?,
             "revise" => self.revise(ops, path, args, state, journal)?,
             "call"
@@ -1443,8 +1433,8 @@ impl Reducer<'_> {
             match self.block(ops, path, &mut nested, journal)? {
                 Control::Continue(next) => {
                     value = next;
+                    state_roots.clear();
                     if !nested.exit_bench_roots.is_empty() {
-                        state_roots.clear();
                         rekey_bench_roots(
                             &nested.exit_bench_roots,
                             "$exit",
@@ -1479,6 +1469,76 @@ impl Reducer<'_> {
             }
             action => failure_exit(action, "revise iteration bound exhausted"),
         }
+    }
+
+    fn for_fold(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        args: &Value,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let items_val = self.eval(&args["source"]["expression"], state)?;
+        let items = items_val.as_array().ok_or(Error::Invalid("for source"))?;
+        let max_items = self.eval(&args["max_items"]["expression"], state)?;
+        let max_items = max_items
+            .as_u64()
+            .filter(|count| {
+                args["upper_bound"]
+                    .as_u64()
+                    .is_some_and(|max| *count <= max)
+            })
+            .ok_or(Error::Invalid("for max_items bound"))?;
+        if (items.len() as u64) > max_items {
+            return Err(Error::Invalid("for source exceeds max_items"));
+        }
+        let acc_init = &args["accumulator"][2]["expression"];
+        let mut acc = self.eval(acc_init, state)?;
+        let mut acc_roots = BTreeMap::new();
+        record_expr_bench_roots("$acc", acc_init, &state.bench_roots, &mut acc_roots);
+        for (index, item) in items.iter().enumerate() {
+            let epoch = u64::try_from(index).map_err(|_| Error::Invalid("for epoch"))?;
+            let mut nested = state.clone();
+            nested.epochs.push((path.into(), epoch));
+            nested.values.insert(format!("{path}/$item"), item.clone());
+            record_expr_bench_roots(
+                &format!("{path}/$item"),
+                &args["source"]["expression"],
+                &state.bench_roots,
+                &mut nested.bench_roots,
+            );
+            nested.values.insert(format!("{path}/$acc"), acc);
+            rekey_bench_roots(
+                &acc_roots,
+                "$acc",
+                &format!("{path}/$acc"),
+                &mut nested.bench_roots,
+            );
+            match self.block(ops, path, &mut nested, journal)? {
+                Control::Emit(next) | Control::Continue(next) => {
+                    acc = next;
+                    acc_roots.clear();
+                    if !nested.exit_bench_roots.is_empty() {
+                        rekey_bench_roots(
+                            &nested.exit_bench_roots,
+                            "$exit",
+                            "$acc",
+                            &mut acc_roots,
+                        );
+                    }
+                }
+                Control::Break(done) => {
+                    state.exit_bench_roots = nested.exit_bench_roots;
+                    return Ok(Control::Bind(done));
+                }
+                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
+                _ => return Err(Error::Invalid("for exit")),
+            }
+        }
+        state.exit_bench_roots.clear();
+        rekey_bench_roots(&acc_roots, "$acc", "$exit", &mut state.exit_bench_roots);
+        Ok(Control::Bind(acc))
     }
 
     fn for_each(
@@ -1762,19 +1822,19 @@ mod checkpoint_tests {
         for (case, bytes) in [
             (
                 "positional",
-                br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#.as_slice(),
+                br#"["afl/structural-checkpoint@6",{"transition":"bind","value":"replayed"}]"#.as_slice(),
             ),
             (
                 "positional-control",
-                br#"{"schema":"afl/structural-checkpoint@5","control":["bind",["replayed"]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","control":["bind",["replayed"]]}"#,
             ),
             (
                 "positional-outbox",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
             ),
             (
                 "positional-write",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
                      "deferred_writes":{"event_appends":[],"kv_puts":[
                        ["run","idem","sha256:0000000000000000000000000000000000000000000000000000000000000000",
                         "kv","fk1:result",0,[1],[2]]
@@ -1782,16 +1842,16 @@ mod checkpoint_tests {
             ),
             (
                 "positional-hook-state",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
                      "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{}]}]}"#,
             ),
             (
                 "duplicate-field",
-                br#"{"schema":"afl/structural-checkpoint@5","schema":"afl/structural-checkpoint@5","control":{"transition":"next"}}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","schema":"afl/structural-checkpoint@6","control":{"transition":"next"}}"#,
             ),
             (
                 "unknown-field",
-                br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"next"},"other":true}"#,
+                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"other":true}"#,
             ),
         ] {
             let result = Checkpoint::decode(bytes);
@@ -1812,11 +1872,25 @@ mod checkpoint_tests {
                                 "path":"hook","epochs":[["loop",0]],"hook_trigger":null,
                                 "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{}
                               }}],
-                              "schema":"afl/structural-checkpoint@5"} "#;
+                              "exit_bench_roots":{"":"fk1:suite"},
+                              "schema":"afl/structural-checkpoint@6"} "#;
         let checkpoint = Checkpoint::decode(canonical).unwrap();
         assert!(matches!(checkpoint.control, Control::Bind(value) if value == json!(["replayed"])));
         assert!(checkpoint.deferred_writes.is_some());
         assert_eq!(checkpoint.drain_hooks.len(), 1);
+        assert_eq!(
+            checkpoint.exit_bench_roots.get("").map(String::as_str),
+            Some("fk1:suite")
+        );
+
+        let obsolete_v5 =
+            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#;
+        assert!(matches!(
+            Checkpoint::decode(obsolete_v5),
+            Err(Error::Invalid("checkpoint schema"))
+        ));
+        let bad_roots = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"exit_bench_roots":[]}"#;
+        assert!(Checkpoint::decode(bad_roots).is_err());
     }
 }
 
@@ -1969,11 +2043,395 @@ mod bench_lineage_tests {
         assert!(bound_steps.signing_bytes().is_ok());
         assert!(effects::bindable(&step_tuple, &json!(["only", "two"])).is_err());
 
-        let encoded_steps = decision::encode(&steps_list, &valid_steps).unwrap();
-        assert!(encoded_steps.signing_bytes().is_ok());
         let encoded_record = decision::encode(&record_ty, &json!({"id": "x", "count": 3})).unwrap();
         assert!(encoded_record.signing_bytes().is_ok());
+        let encoded_steps = decision::encode(&steps_list, &valid_steps).unwrap();
+        assert!(encoded_steps.signing_bytes().is_ok());
         assert!(decision::encode(&step_tuple, &json!(["only", "two"])).is_err());
         assert!(decision::encode(&record_ty, &json!({"id": "x"})).is_err());
+    }
+
+    #[test]
+    fn for_accumulator_folds_items_and_enforces_max_items() {
+        let source = r#"afl 1
+workflow fold_demo {
+  inputs {
+    items: List<Text>
+  }
+  limits { max_active_wall: 10m, max_wall: 10m }
+  step joined = for item in in.items acc selected: Text = "" with (max_items: 4) {
+    emit selected + item + ";"
+  }
+  outputs {
+    joined: joined
+  }
+}
+"#;
+        let compiled = afl_ir::compile("fold_demo.afl", source).expect("workflow compiles");
+        let program = Program {
+            ir: compiled.ir,
+            closure_digest: String::new(),
+        };
+        let ops: Vec<_> = program.ir.opcodes.iter().map(Step::from).collect();
+
+        let mut state = program
+            .bind_with_env(&json!({"items": ["a", "b", "c"]}), &json!({}), &json!({}))
+            .expect("bindings valid");
+        let control = Reducer::default()
+            .block(&ops, "", &mut state, &mut None)
+            .expect("for fold succeeds");
+        assert!(matches!(control, Control::Next));
+        assert_eq!(state.values.get("joined"), Some(&json!("a;b;c;")));
+
+        let mut empty_state = program
+            .bind_with_env(&json!({"items": []}), &json!({}), &json!({}))
+            .expect("empty bindings valid");
+        let empty = Reducer::default()
+            .block(&ops, "", &mut empty_state, &mut None)
+            .expect("empty for fold succeeds");
+        assert!(matches!(empty, Control::Next));
+        assert_eq!(empty_state.values.get("joined"), Some(&json!("")));
+
+        let mut over_state = program
+            .bind_with_env(
+                &json!({"items": ["1", "2", "3", "4", "5"]}),
+                &json!({}),
+                &json!({}),
+            )
+            .expect("over bindings valid");
+        let over = Reducer::default().block(&ops, "", &mut over_state, &mut None);
+        assert!(over.is_err(), "exceeding max_items must fail");
+    }
+
+    #[test]
+    fn binding_replay_restores_checkpointed_exit_bench_roots() {
+        use super::execution::{AdmittedExecution, ExecutionPolicy};
+        use super::replay::{BindingReplay, SourceExecution};
+        use crate::approval::RunContext;
+        use crate::storage::{
+            Allowance, ClockEvidence, ConsumerBinding, EffectKey, EffectRequest, FrameKey,
+            RunHeader, Store,
+        };
+        use std::cell::RefCell;
+
+        let source = r#"afl 1
+workflow for_bench {
+  inputs {
+    items: List<Text>
+  }
+  limits { max_active_wall: 10m, max_wall: 10m }
+  step picked = for item in in.items acc selected: Text = "" with (max_items: 4) {
+    emit selected + item
+  }
+  outputs {
+    picked: picked
+  }
+}
+"#;
+        let compiled = afl_ir::compile("for_bench.afl", source).expect("workflow compiles");
+        let program = Program {
+            ir: compiled.ir,
+            closure_digest: String::new(),
+        };
+        let ops: Vec<_> = program.ir.opcodes.iter().map(Step::from).collect();
+        let branch_step = ops
+            .iter()
+            .copied()
+            .find(|s| s.opcode == "for")
+            .expect("for opcode");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = Store::create(dir.path().join("store")).expect("temp store");
+        let pin_digest =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        let header = RunHeader {
+            pin_digest: pin_digest.clone(),
+            bytes: br#"{"schema":"afl/run-header@1"}"#.to_vec(),
+        };
+        store.record_run("run-replay-bench", &header).unwrap();
+
+        let frame = FrameKey::new("fk1:picked").unwrap();
+        let checkpoint = Checkpoint {
+            schema: CHECKPOINT_SCHEMA.into(),
+            control: Control::Bind(json!("suite-val")),
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+            exit_bench_roots: BTreeMap::from([(String::new(), "fk1:suite".into())]),
+        };
+        store
+            .record_checkpoint(
+                "run-replay-bench",
+                &frame,
+                &serde_json::to_vec(&checkpoint).unwrap(),
+            )
+            .unwrap();
+
+        let run_ctx = RunContext {
+            pin_digest,
+            trust_digest: "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+                .into(),
+            trust_serial: 1,
+            workflow: "for_bench".into(),
+            run_id: "run-replay-bench".into(),
+            repository: "PakhomovAlexander/afactory".into(),
+            inputs_digest:
+                "sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
+            on_behalf_of: "principal:test@afactory.example".into(),
+            started_by: "principal:test@afactory.example".into(),
+        };
+        let execution_policy = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "boot-1".into(),
+                boot_ms: 0,
+                utc_upper_ms: 1_700_000_000_000,
+                utc_lower_ms: 1_700_000_000_000,
+            },
+            max_slew_ppm: 100,
+            run_ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+            operations: BTreeMap::new(),
+            providers: BTreeMap::new(),
+        };
+        let inputs = json!({"items": ["a"]});
+        let policy = json!({});
+        let env = json!({});
+        let owners = afl_ir::OwnerGroups::default();
+        let source_exec = SourceExecution {
+            binding: AdmittedExecution {
+                run: &run_ctx,
+                inputs: &inputs,
+                policy: &policy,
+                env: &env,
+                execution: &execution_policy,
+            },
+            owners: &owners,
+            inputs_bytes: None,
+        };
+        let target = EffectRequest {
+            run_id: "run-replay-bench".into(),
+            frame: FrameKey::new("fk1:later_patch").unwrap(),
+            key: EffectKey {
+                authority_instance_id: "bench".into(),
+                effect_id: "eff-1".into(),
+            },
+            idempotency_key: "k1".into(),
+            consumer: ConsumerBinding {
+                op_id: "@af/bench@1.run_patch@1".into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let replay = BindingReplay {
+            source: &source_exec,
+            store: &store,
+            effects: &[],
+            target: &target,
+            cleanups: RefCell::new(Vec::new()),
+            hooks: RefCell::new(Vec::new()),
+        };
+
+        let mut state = program
+            .bind_with_env(&inputs, &policy, &env)
+            .expect("bindings valid");
+        let control = Reducer::default()
+            .replay_frame(&replay, &ops, branch_step, &mut state, &frame)
+            .expect("replay_frame succeeds");
+        assert!(matches!(control, Some(Control::Bind(v)) if v == json!("suite-val")));
+        assert_eq!(
+            state.exit_bench_roots.get("").map(String::as_str),
+            Some("fk1:suite")
+        );
+    }
+
+    #[test]
+    fn for_fold_replacement_clears_initial_bench_root_and_propagates_item_root() {
+        let source = r#"afl 1
+workflow fold_roots {
+  inputs {
+    items: List<Text>
+    initial: Text
+    replacement: Text
+  }
+  limits { max_active_wall: 10m, max_wall: 10m }
+  step replaced = for item in in.items acc cur: Text = in.initial with (max_items: 4) {
+    emit in.replacement
+  }
+  step from_item = for item in in.items acc cur: Text = in.initial with (max_items: 4) {
+    emit item
+  }
+  outputs {
+    replaced: replaced
+    from_item: from_item
+  }
+}
+"#;
+        let compiled = afl_ir::compile("fold_roots.afl", source).expect("workflow compiles");
+        let program = Program {
+            ir: compiled.ir,
+            closure_digest: String::new(),
+        };
+        let ops: Vec<_> = program.ir.opcodes.iter().map(Step::from).collect();
+        let replaced_step = ops
+            .iter()
+            .copied()
+            .find(|s| s.path == "replaced")
+            .expect("replaced step");
+        let from_item_step = ops
+            .iter()
+            .copied()
+            .find(|s| s.path == "from_item")
+            .expect("from_item step");
+
+        // 1. Nonempty fold: initial has root fk1:suite_a, items has root fk1:suite_b,
+        //    replacement has NO benchmark root.
+        let inputs = json!({
+            "items": ["digest-same"],
+            "initial": "digest-same",
+            "replacement": "unrelated-digest"
+        });
+        let empty = json!({});
+        let mut state = program
+            .bind_with_env(&inputs, &empty, &empty)
+            .expect("bindings valid");
+        state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        state
+            .bench_roots
+            .insert("in.items".into(), "fk1:suite_b".into());
+
+        // Execute `replaced` step through block() so the step-completion root
+        // transfer (lines handling `for`) is exercised directly.
+        let mut no_journal = None;
+        let replaced_ops: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|s| s.path == "replaced" || s.path.starts_with("replaced/"))
+            .collect();
+        Reducer::default()
+            .block(&replaced_ops, "", &mut state, &mut no_journal)
+            .expect("replaced fold runs");
+        assert_eq!(
+            state.values.get("replaced"),
+            Some(&json!("unrelated-digest"))
+        );
+        assert!(
+            !state.bench_roots.contains_key("replaced"),
+            "nonempty fold replacing benchmark-derived acc with unrelated value must not inherit initial root, got {:?}",
+            state.bench_roots.get("replaced")
+        );
+
+        // Execute `from_item` step: $item must inherit fk1:suite_b from in.items
+        // (distinct from fk1:suite_a on in.initial even with equal digests).
+        let from_item_ops: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|s| s.path == "from_item" || s.path.starts_with("from_item/"))
+            .collect();
+        Reducer::default()
+            .block(&from_item_ops, "", &mut state, &mut no_journal)
+            .expect("from_item fold runs");
+        assert_eq!(state.values.get("from_item"), Some(&json!("digest-same")));
+        assert_eq!(
+            state.bench_roots.get("from_item").map(String::as_str),
+            Some("fk1:suite_b"),
+            "fold $item must carry source expression benchmark root"
+        );
+
+        // 2. Empty fold: initial accumulator survives and keeps fk1:suite_a.
+        let empty_inputs = json!({
+            "items": [],
+            "initial": "digest-same",
+            "replacement": "unrelated-digest"
+        });
+        let mut empty_state = program
+            .bind_with_env(&empty_inputs, &empty, &empty)
+            .expect("bindings valid");
+        empty_state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        Reducer::default()
+            .block(&replaced_ops, "", &mut empty_state, &mut no_journal)
+            .expect("empty fold runs");
+        assert_eq!(
+            empty_state.values.get("replaced"),
+            Some(&json!("digest-same"))
+        );
+        assert_eq!(
+            empty_state.bench_roots.get("replaced").map(String::as_str),
+            Some("fk1:suite_a"),
+            "empty fold must preserve initial accumulator benchmark root"
+        );
+
+        // 3. Real Store checkpoint replay of the nonempty replacement fold must NOT
+        //    fall back to the initial accumulator's benchmark root.
+        assert_eq!(replaced_step.opcode, "for");
+        assert_eq!(from_item_step.opcode, "for");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = crate::storage::Store::create(dir.path().join("store")).expect("store");
+        let header = crate::storage::RunHeader {
+            pin_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            bytes: br#"{"schema":"afl/run-header@1"}"#.to_vec(),
+        };
+        store.record_run("run-fold-replace", &header).unwrap();
+        let mut first_state = program
+            .bind_with_env(&inputs, &empty, &empty)
+            .expect("bindings valid");
+        first_state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        let mut first_journal = Some(Journal {
+            store: &mut store,
+            run_id: "run-fold-replace",
+            execution: None,
+            admission: None,
+            cleanups: Vec::new(),
+            obligations: Vec::new(),
+            decision_hooks: Vec::new(),
+            event_hooks: Vec::new(),
+            drain_hooks: Vec::new(),
+            barriers: Vec::new(),
+            pending_barrier_commit: None,
+        });
+        Reducer::default()
+            .block(&replaced_ops, "", &mut first_state, &mut first_journal)
+            .expect("initial journaled fold runs");
+        drop(first_journal);
+        assert!(!first_state.bench_roots.contains_key("replaced"));
+
+        let mut replay_state = program
+            .bind_with_env(&inputs, &empty, &empty)
+            .expect("bindings valid");
+        replay_state
+            .bench_roots
+            .insert("in.initial".into(), "fk1:suite_a".into());
+        let mut replay_journal = Some(Journal {
+            store: &mut store,
+            run_id: "run-fold-replace",
+            execution: None,
+            admission: None,
+            cleanups: Vec::new(),
+            obligations: Vec::new(),
+            decision_hooks: Vec::new(),
+            event_hooks: Vec::new(),
+            drain_hooks: Vec::new(),
+            barriers: Vec::new(),
+            pending_barrier_commit: None,
+        });
+        Reducer::default()
+            .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)
+            .expect("checkpoint-replayed fold runs");
+        assert_eq!(
+            replay_state.values.get("replaced"),
+            Some(&json!("unrelated-digest"))
+        );
+        assert!(
+            !replay_state.bench_roots.contains_key("replaced"),
+            "checkpoint replay of replacement fold must not inherit initial root, got {:?}",
+            replay_state.bench_roots.get("replaced")
+        );
     }
 }

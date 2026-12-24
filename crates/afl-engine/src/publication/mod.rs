@@ -631,7 +631,12 @@ struct Dispatch {
 // Bound the age of the dispatch observation through signing, reservation and
 // transport preflight. Compare clock advances, independently of the calibrated
 // offset between observed UTC and the policy bound.
+// Opening a PR pushes Git objects over HTTPS before sending the PR-creation API
+// mutation, which routinely exceeds 5 s on real remotes, so `Target::Open` uses
+// a wider bound while `authorize_send` still re-verifies live trust, revocation
+// and decision expiry immediately before the API mutation.
 const MAX_DISPATCH_AGE: Duration = Duration::from_secs(5);
+const MAX_OPEN_DISPATCH_AGE: Duration = Duration::from_secs(90);
 
 pub struct PublicationTiming<'a> {
     read: &'a dyn Fn() -> Result<LiveAdmission<'a>>,
@@ -791,6 +796,10 @@ impl Publication<'_> {
             mutation,
         };
         let bytes = canonical(&dispatch)?;
+        let max_dispatch_age = match self.target {
+            Target::Open { .. } => MAX_OPEN_DISPATCH_AGE,
+            Target::Merge { .. } => MAX_DISPATCH_AGE,
+        };
         let authorize_send = || {
             let live = timing.sample()?;
             check(&live)?;
@@ -804,14 +813,14 @@ impl Publication<'_> {
             )?;
             if live.revoked != final_sample.revoked
                 || live.trust.digest() != final_sample.trust.digest()
-                || observation_started.elapsed() >= MAX_DISPATCH_AGE
+                || observation_started.elapsed() >= max_dispatch_age
                 || Duration::from_millis(final_sample.now_ms.abs_diff(sampled.now_ms))
-                    >= MAX_DISPATCH_AGE
+                    >= max_dispatch_age
                 || Duration::from_millis(
                     final_sample
                         .observed_utc_ms
                         .abs_diff(sampled.observed_utc_ms),
-                ) >= MAX_DISPATCH_AGE
+                ) >= max_dispatch_age
             {
                 return Err(Error::Deadline);
             }

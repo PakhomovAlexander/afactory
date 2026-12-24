@@ -1231,18 +1231,18 @@ fn fields(
     }
     for decl in decls {
         let name = text(&decl["name"]);
-        if !values.contains_key(name) && !decl["default"].is_null() {
-            values.insert(
-                name.into(),
-                eval(&decl["default"]["expression"], scope, "")?,
-            );
-        }
-        let value = values
-            .get(name)
-            .ok_or_else(|| fail("E0803", format!("missing input {name}")))?;
-        if !typed(value, &decl["type"], true) {
-            return Err(fail("E0803", format!("invalid value for {name}")).into());
-        }
+        let value = if let Some(raw) = values.remove(name) {
+            values::decode_input(&raw, &decl["type"])
+                .map_err(|_| fail("E0803", format!("invalid value for {name}")))?
+        } else if !decl["default"].is_null() {
+            let default = eval(&decl["default"]["expression"], scope, "")?;
+            if !typed(&default, &decl["type"], true) {
+                return Err(fail("E0803", format!("invalid value for {name}")).into());
+            }
+            default
+        } else {
+            return Err(fail("E0803", format!("missing input {name}")).into());
+        };
         if let Some(range) = decl["range"].as_array()
             && !value.as_i64().is_some_and(|n| {
                 range[0].as_i64().expect("compiled lower bound") <= n
@@ -1251,11 +1251,7 @@ fn fields(
         {
             return Err(denied("E0701", format!("{name}: range exceeded")));
         }
-        let normalized = values::normalize(
-            values.remove(name).expect("checked input"),
-            &decl["type"],
-            &Value::Null,
-        )?;
+        let normalized = values::normalize(value, &decl["type"], &Value::Null)?;
         if let Some(allowlist) = decl["within"].as_str() {
             let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
             let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;
@@ -1305,19 +1301,55 @@ pub(super) fn scaffold(ir: &Ir) -> Object {
                 json!({"decision": null, "signers": []})
             } else {
                 let ty = &op.operands["result_type"];
-                let record = if ty["kind"] == "schema" {
-                    &ty["value"][1]
+                let operation = op.operands["operation"].as_str().unwrap_or("");
+                if ty.is_null() && operation.starts_with("@std/memory@1.") {
+                    let deferred = op.operands["deferred"].as_bool().unwrap_or(false);
+                    match operation {
+                        "@std/memory@1.event_log.recent@1" => {
+                            json!({"entries": [], "summary": null})
+                        }
+                        "@std/memory@1.event_log.append_entry@1" => {
+                            if deferred {
+                                json!({"handle": null})
+                            } else {
+                                json!({"seq": null})
+                            }
+                        }
+                        "@std/memory@1.kv.get@1" => {
+                            json!({"found": null, "value": null, "version": null})
+                        }
+                        "@std/memory@1.kv.put@1" => {
+                            if deferred {
+                                json!({"deferred": null})
+                            } else {
+                                json!({"version": null})
+                            }
+                        }
+                        "@std/memory@1.kv.cas_put@1" => json!({"committed": null, "version": null}),
+                        "@std/memory@1.kv.delete@1" => {
+                            if deferred {
+                                json!({"deferred": null})
+                            } else {
+                                json!({"deleted": null})
+                            }
+                        }
+                        _ => json!({}),
+                    }
                 } else {
-                    &ty["value"]
-                };
-                json!(
-                    record
-                        .as_object()
-                        .expect("compiled result record")
-                        .keys()
-                        .map(|key| (key, Value::Null))
-                        .collect::<BTreeMap<_, _>>()
-                )
+                    let record = if ty["kind"] == "schema" {
+                        &ty["value"][1]
+                    } else {
+                        &ty["value"]
+                    };
+                    json!(
+                        record
+                            .as_object()
+                            .expect("compiled result record")
+                            .keys()
+                            .map(|key| (key, Value::Null))
+                            .collect::<BTreeMap<_, _>>()
+                    )
+                }
             };
             (selectors::template(&plan, op).replace("#*", ""), fields)
         })
@@ -1406,5 +1438,179 @@ mod tests {
             ),
             Err(Stop::AmbiguousEffect(frame)) if frame == "primary frame"
         ));
+    }
+
+    #[test]
+    fn scaffold_and_kv_get_non_null_value_mocks_succeed() {
+        let source = r#"afl 1
+workflow kv_mem_check {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory state_kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory audit_log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step read = call state_kv.get(key: "phase", timeout: 1m)
+  step write = call state_kv.cas_put(
+    idempotency_key: frame_key()
+    key: "phase"
+    expected_version: read.version
+    value: "next"
+    timeout: 1m
+  )
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call audit_log.append_entry(
+      idempotency_key: frame_key()
+      entry: "logged"
+      timeout: 1m
+    )
+    b: call audit_log.append_entry(
+      idempotency_key: frame_key()
+      entry: "logged-b"
+      timeout: 1m
+    )
+  }
+  outputs {
+    found: read.found
+    prior_value: read.value
+    prior_version: read.version
+    committed: write.committed
+    new_version: write.version
+  }
+}
+"#;
+        let compiled = afl_ir::compile("kv_mem_check.afl", source).expect("workflow compiles");
+        let mocks = super::scaffold(&compiled.ir);
+        assert_eq!(
+            mocks["read"],
+            json!({"found": null, "value": null, "version": null})
+        );
+        assert_eq!(mocks["write"], json!({"committed": null, "version": null}));
+        assert_eq!(mocks["fan/a"], json!({"handle": null}));
+        assert_eq!(mocks["fan/b"], json!({"handle": null}));
+
+        let suite: crate::Suite = serde_json::from_value(json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "kv_mem_check.afl",
+            "mocks_mode": "strict",
+            "policy": {},
+            "trust": { "owners": {} },
+            "cases": [
+                {
+                    "name": "kv_get_with_non_null_value",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "found": true, "value": { "some": "Round 0 runtime" }, "version": 1 },
+                        "write": { "committed": true, "version": 2 },
+                        "fan/a": { "handle": "h-1" },
+                        "fan/b": { "handle": "h-1b" }
+                    },
+                    "expect": {
+                        "status": "succeeded",
+                        "outputs": {
+                            "found": true,
+                            "prior_value": { "some": "Round 0 runtime" },
+                            "prior_version": 1,
+                            "committed": true,
+                            "new_version": 2
+                        }
+                    }
+                },
+                {
+                    "name": "kv_get_with_explicit_null_value",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "found": false, "value": null, "version": 0 },
+                        "write": { "committed": true, "version": 1 },
+                        "fan/a": { "handle": "h-2" },
+                        "fan/b": { "handle": "h-2b" }
+                    },
+                    "expect": {
+                        "status": "succeeded",
+                        "outputs": {
+                            "found": false,
+                            "prior_value": null,
+                            "prior_version": 0,
+                            "committed": true,
+                            "new_version": 1
+                        }
+                    }
+                },
+                {
+                    "name": "kv_get_missing_value_fails_strict_mode",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "found": true, "version": 1 },
+                        "write": { "committed": true, "version": 2 },
+                        "fan/a": { "handle": "h-3" },
+                        "fan/b": { "handle": "h-3b" }
+                    },
+                    "expect": {
+                        "status": "succeeded"
+                    }
+                },
+                {
+                    "name": "kv_get_missing_version_fails_strict_mode",
+                    "run_meta": {
+                        "started_by": "principal:tester@afactory.example",
+                        "start_time": "2026-12-22T18:00:00Z"
+                    },
+                    "inputs": {},
+                    "mocks": {
+                        "read": { "value": "x" },
+                        "write": { "committed": true, "version": 2 },
+                        "fan/a": { "handle": "h-4" },
+                        "fan/b": { "handle": "h-4b" }
+                    },
+                    "expect": {
+                        "status": "succeeded"
+                    }
+                }
+            ]
+        }))
+        .expect("suite parses");
+        let reports = suite.run(&compiled.ir, 1, false);
+        assert_eq!(reports.len(), 4);
+        assert!(reports[0].passed, "{:?}", reports[0].failures);
+        assert!(reports[1].passed, "{:?}", reports[1].failures);
+        assert!(
+            !reports[2].passed,
+            "missing kv.get value must fail strict mode"
+        );
+        assert!(
+            reports[2]
+                .failures
+                .iter()
+                .any(|failure| failure.code == "E0803"),
+            "{:?}",
+            reports[2].failures
+        );
+        assert!(
+            !reports[3].passed,
+            "missing kv.get version must fail strict mode"
+        );
+        assert!(
+            reports[3]
+                .failures
+                .iter()
+                .any(|failure| failure.code == "E0803"),
+            "{:?}",
+            reports[3].failures
+        );
     }
 }

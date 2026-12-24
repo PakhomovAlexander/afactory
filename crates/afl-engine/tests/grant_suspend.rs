@@ -962,7 +962,7 @@ workflow loop_cleanup {
         .unwrap();
     let checkpoint: Value = serde_json::from_slice(&parent).unwrap();
     let schema: Value = serde_json::from_str(include_str!(
-        "../../../schemas/afl-structural-checkpoint-v5.json"
+        "../../../schemas/afl-structural-checkpoint-v6.json"
     ))
     .unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
@@ -1213,7 +1213,7 @@ fn nested_drain_hooks_replay_each_epoch_after_suspend_wait() {
     assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 4);
 
     let schema: Value = serde_json::from_str(include_str!(
-        "../../../schemas/afl-structural-checkpoint-v5.json"
+        "../../../schemas/afl-structural-checkpoint-v6.json"
     ))
     .unwrap();
     let validator = jsonschema::validator_for(&schema).unwrap();
