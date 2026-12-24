@@ -1187,7 +1187,9 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
 /// Resolve every symlink in the tree component-by-component through the complete in-memory
 /// symlink graph, rejecting any multi-hop escape above mount root, cycle, hop-limit overflow,
 /// or unsafe intermediate target before any checkout or extraction occurs.
-fn validate_symlink_graph(symlinks: &BTreeMap<String, String>) -> std::result::Result<(), &'static str> {
+fn validate_symlink_graph(
+    symlinks: &BTreeMap<String, String>,
+) -> std::result::Result<(), &'static str> {
     const MAX_HOPS: usize = 40;
     for link_path in symlinks.keys() {
         let mut resolved: Vec<String> = Vec::new();
