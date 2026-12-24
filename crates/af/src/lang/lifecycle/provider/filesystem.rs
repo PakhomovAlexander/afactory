@@ -464,3 +464,118 @@ fn collect_entries(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn disjoint_media_type_rejects_local_tree_as_generic_artifact_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"{}";
+        let d = digest(bytes);
+        let hex = d.strip_prefix("sha256:").unwrap();
+        fs::write(dir.path().join(hex), bytes).unwrap();
+        let bad_ref = format!("artifact:{d}@{REPO_TREE_MEDIA}:{}", bytes.len());
+        let args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": ".",
+                    "entries": {
+                        "repo": {
+                            "kind": "artifact_file",
+                            "access": "read_only",
+                            "source": bad_ref
+                        }
+                    }
+                }
+            }
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let call = Call {
+            frame: "test",
+            operation: "@std/agent@1.run@1",
+            arguments: &args,
+            timeout: std::time::Duration::from_secs(30),
+            cancellation: &cancel,
+        };
+        let err = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &call)
+            .err()
+            .expect("must reject RepoTree media type on generic artifact_file");
+        assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
+    }
+
+    #[test]
+    fn dir_ref_filters_and_rejects_escaping_or_dangling_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = b"hello world\n";
+        let cd = digest(content);
+        fs::write(dir.path().join(cd.strip_prefix("sha256:").unwrap()), content).unwrap();
+        let desc = json!({
+            "schema": "afl/fs-dir@1",
+            "root_digest": cd,
+            "entries": [
+                { "path": "docs/a.md", "kind": "file", "mode": "0644", "sha256": cd, "size": content.len() },
+                { "path": "docs/link.md", "kind": "symlink", "mode": "0777", "target": "a.md" },
+                { "path": "secret.txt", "kind": "file", "mode": "0644", "sha256": cd, "size": content.len() }
+            ]
+        });
+        let desc_bytes = serde_json::to_vec(&desc).unwrap();
+        let dd = digest(&desc_bytes);
+        fs::write(dir.path().join(dd.strip_prefix("sha256:").unwrap()), &desc_bytes).unwrap();
+        let dir_ref = format!("artifact:{dd}@{DIR_REF_MEDIA}:{}", desc_bytes.len());
+
+        // Valid filtered DirRef materialization + post-exit integrity check
+        let args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": "bundle",
+                    "entries": {
+                        "bundle": {
+                            "kind": "dir_ref",
+                            "access": "read_only",
+                            "source": dir_ref,
+                            "paths": ["docs"]
+                        }
+                    }
+                }
+            }
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let call = Call {
+            frame: "test",
+            operation: "@std/agent@1.run@1",
+            arguments: &args,
+            timeout: std::time::Duration::from_secs(30),
+            cancellation: &cancel,
+        };
+        let ws = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &call)
+            .unwrap()
+            .expect("workspace materialized");
+        assert!(ws.cwd.join("docs/a.md").is_file());
+        assert!(!ws.cwd.join("secret.txt").exists());
+        ws.verify_integrity().expect("unmodified workspace verifies");
+
+        // Filter that selects symlink without its target must fail closed
+        let bad_args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": "bundle",
+                    "entries": {
+                        "bundle": {
+                            "kind": "dir_ref",
+                            "access": "read_only",
+                            "source": dir_ref,
+                            "paths": ["docs/link.md"]
+                        }
+                    }
+                }
+            }
+        });
+        let err = materialize(&bad_args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &call)
+            .err()
+            .expect("dangling filtered symlink must fail");
+        assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
+    }
+}
