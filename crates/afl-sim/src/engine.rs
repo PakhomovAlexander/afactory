@@ -727,7 +727,7 @@ impl<'a> Execution<'a> {
                 let mut ctx = json!({"include": include, "mounts": self.value(&args["mounts"], scope, path)?});
                 if let Some(fs) = args.get("filesystem") {
                     let mut entries = Object::new();
-                    for (mount_path, entry) in object(&fs["entries"]) {
+                    for (mount_path, entry) in fs["entries"].as_object().into_iter().flatten() {
                         let source = self.value(&entry["source"], scope, path)?;
                         let kind = text(&entry["kind"]);
                         if kind == "artifact_file" {
@@ -736,7 +736,7 @@ impl<'a> Execution<'a> {
                                 .and_then(afl_ir::value::ArtifactRef::parse)
                             {
                                 if matches!(
-                                    parsed.media_type.as_str(),
+                                    parsed.media_type,
                                     "application/vnd.afl.local-tree+json"
                                         | "application/vnd.afl.fs-dir+json"
                                 ) {
