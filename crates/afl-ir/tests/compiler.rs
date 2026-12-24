@@ -3349,10 +3349,9 @@ import "@af/git@1" as git
 workflow verified_cap {
   inputs {
     repo: git.RepoSlug within policy.allowed_repos
-    branch: git.Branch = "main"
   }
   limits { max_active_wall: 20m, max_wall: 30m, max_cost_usd: 1 }
-  step snap = call git.snapshot_repo@1(repo: in.repo, branch: in.branch, timeout: 2m)
+  step snap = call git.snapshot_repo@1(repo: in.repo, branch: "main", timeout: 2m)
   agent rev {
     provider: env.p
     timeout: 5m
