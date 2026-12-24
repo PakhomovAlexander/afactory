@@ -736,10 +736,12 @@ fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     if !matches!(interpreter, "/usr/bin/env" | "/bin/env") {
         return Ok(());
     }
-    let Some(cmd) = tokens.find(|token| !token.starts_with('-') && !token.contains('=')) else {
+    // Only precheck the unambiguous single-argument `#!/usr/bin/env <cmd>` form; leave
+    // option-bearing forms (such as `-S -u VAR sh`) to runtime execution diagnostics.
+    let Some(cmd) = tokens.next() else {
         return Ok(());
     };
-    if cmd.contains('/') {
+    if cmd.starts_with('-') || cmd.contains('=') || cmd.contains('/') || tokens.next().is_some() {
         return Ok(());
     }
     let resolvable = ["/usr/bin", "/bin"].iter().any(|dir| {
@@ -920,4 +922,17 @@ fn transcript_rejects_item_events_after_turn_completed() {
         "\n"
     );
     assert!(Transcript::parse(mid_turn_error.as_bytes()).invalid);
+}
+
+#[cfg(test)]
+#[test]
+fn shebang_precheck_skips_ambiguous_env_option_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("env-opts");
+    fs::write(&script, "#!/usr/bin/env -S -u SOME_VARIABLE sh\nexit 0\n").unwrap();
+    assert!(check_shebang_resolvable(&script).is_ok());
+
+    let missing = dir.path().join("env-missing");
+    fs::write(&missing, "#!/usr/bin/env nonexistent_afl_interp_999\n").unwrap();
+    assert!(check_shebang_resolvable(&missing).is_err());
 }
