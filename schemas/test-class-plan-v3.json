@@ -116,6 +116,7 @@
         "pr",
         "gate",
         "release_pr",
+        "merge_group",
         "local",
         "release",
         "tagged_release",
