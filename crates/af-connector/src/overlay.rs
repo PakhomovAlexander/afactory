@@ -231,7 +231,15 @@ impl Overlay {
         let repository = run.unpack(pack)?;
         repository.restore(tree, diff)?;
         let candidate = repository.seal(false)?;
-        if &candidate.tree != tree || candidate.diff != diff {
+        if candidate.tree.schema != tree.schema
+            || candidate.tree.base_tree_ref != tree.base_tree_ref
+            || candidate.tree.base_sha != tree.base_sha
+            || candidate.tree.commit_sha != tree.commit_sha
+            || candidate.tree.git_tree_sha != tree.git_tree_sha
+            || candidate.tree.diff_ref != tree.diff_ref
+            || candidate.tree.changed_paths != tree.changed_paths
+            || candidate.diff != diff
+        {
             return Err(Error::InvalidResult);
         }
         Ok(repository.directory)

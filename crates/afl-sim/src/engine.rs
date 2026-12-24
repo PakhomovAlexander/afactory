@@ -1533,7 +1533,7 @@ workflow kv_mem_check {
         assert_eq!(mocks["fan/b"], json!({"handle": null}));
 
         let suite: crate::Suite = serde_json::from_value(json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "kv_mem_check.afl",
             "mocks_mode": "strict",
             "policy": {},

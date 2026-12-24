@@ -383,7 +383,7 @@ workflow memory_strict_sim {
     // 1. Valid strict run with runtime {"some": ...} Optional shape and deferred kv.put.
     let suite_ok = Suite::parse(
         &json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "memory_strict_sim",
             "mocks_mode": "strict",
             "policy": {},
@@ -458,7 +458,7 @@ workflow memory_strict_sim {
     ] {
         let suite = Suite::parse(
             &json!({
-                "schema": "afl/sim-suite@1",
+                "schema": "afl/sim-suite@2",
                 "scenario": "memory_strict_sim",
                 "mocks_mode": "strict",
                 "policy": {},
@@ -532,7 +532,7 @@ workflow nested_optional_memory {
     ] {
         let suite = Suite::parse(
             &json!({
-                "schema": "afl/sim-suite@1",
+                "schema": "afl/sim-suite@2",
                 "scenario": "nested_optional_memory",
                 "mocks_mode": "strict",
                 "policy": {},
@@ -568,7 +568,7 @@ workflow nested_optional_memory {
     ] {
         let suite = Suite::parse(
             &json!({
-                "schema": "afl/sim-suite@1",
+                "schema": "afl/sim-suite@2",
                 "scenario": "nested_optional_memory",
                 "mocks_mode": "strict",
                 "policy": {},
@@ -619,7 +619,7 @@ workflow optional_parity {
     // and both decoded inputs and strict kv.get values compare equal to `some("x")`.
     let suite = Suite::parse(
         &json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "optional_parity",
             "mocks_mode": "strict",
             "policy": {},
@@ -676,7 +676,7 @@ workflow permissive_kv_parity {
     let nested_compiled = afl_ir::compile("permissive_kv_parity.afl", nested_source).unwrap();
     let permissive_suite = Suite::parse(
         &json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "permissive_kv_parity",
             "mocks_mode": "permissive",
             "policy": {},
@@ -820,7 +820,7 @@ workflow permissive_log_parity {
     let log_compiled = afl_ir::compile("permissive_log_parity.afl", log_source).unwrap();
     let log_suite = Suite::parse(
         &json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "permissive_log_parity",
             "mocks_mode": "permissive",
             "policy": {},
@@ -875,7 +875,7 @@ workflow permissive_kv_found_parity {
         afl_ir::compile("permissive_kv_found_parity.afl", kv_found_source).unwrap();
     let kv_found_suite = Suite::parse(
         &json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "permissive_kv_found_parity",
             "mocks_mode": "permissive",
             "policy": {},
@@ -940,7 +940,7 @@ workflow memory_timestamp_parity {
     ] {
         let ts_suite = Suite::parse(
             &json!({
-                "schema": "afl/sim-suite@1",
+                "schema": "afl/sim-suite@2",
                 "scenario": "memory_timestamp_parity",
                 "mocks_mode": mocks_mode,
                 "policy": {},
@@ -1018,7 +1018,7 @@ workflow memory_timestamp_parity {
     // External Optional<Text> input must reject runtime-wrapped {"some": "x"} just like afl-engine.
     let bad_suite = Suite::parse(
         &json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "optional_parity",
             "mocks_mode": "strict",
             "policy": {},
