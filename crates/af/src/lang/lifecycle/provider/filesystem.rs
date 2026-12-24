@@ -402,7 +402,11 @@ fn materialize_dir_ref(
         }
         root_hasher.update([0xff]);
     }
-    let computed_root = format!("{:x}", root_hasher.finalize());
+    let computed_root: String = root_hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if computed_root != expected_hex {
         return Err(Error::AgentDiagnostic(
             "E_FILESYSTEM_MOUNT_ERROR: DirRef root_digest mismatch".into(),
@@ -720,7 +724,8 @@ mod tests {
             }
             h.update([0xff]);
         }
-        let root_digest = format!("sha256:{:x}", h.finalize());
+        let root_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let root_digest = format!("sha256:{root_hex}");
         let desc = json!({
             "schema": "afl/fs-dir@1",
             "root_digest": root_digest,

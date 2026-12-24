@@ -807,7 +807,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
             "\n"
         );
-        let parsed = Transcript::parse(denied_then_ok.as_bytes(), "gemini-4-neon-low");
+        let parsed = Transcript::parse(denied_then_ok.as_bytes(), "gemini-4-neon-low", false);
         assert!(!parsed.invalid);
         assert_eq!(
             parsed.reply.as_deref(),
@@ -824,7 +824,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(executed_tool.as_bytes(), "gemini-4-neon-low").invalid);
+        assert!(Transcript::parse(executed_tool.as_bytes(), "gemini-4-neon-low", false).invalid);
 
         assert_eq!(
             strip_markdown_json_fence("```json\n{\"blockers\":0,\"summary\":\"ok\"}\n```"),
