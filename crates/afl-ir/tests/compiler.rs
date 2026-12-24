@@ -2650,7 +2650,7 @@ workflow bad_watch {
     branch: git.Branch
     tree: ArtifactRef
   }
-  limits { max_active_wall: 10m, max_wall: 20m }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
   monitor m {
     watch: git.tag@1(repo: in.repo, sha: in.sha, timeout: 1m)
     mode: on_tick
@@ -2679,7 +2679,7 @@ workflow bad_cleanup {
     repo: git.RepoSlug within policy.allowed_repos
     issue_number: Int
   }
-  limits { max_active_wall: 10m, max_wall: 20m }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
   cleanup(on: always) {
     monitor m {
       watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
@@ -2705,7 +2705,7 @@ workflow watch_settled {
     repo: git.RepoSlug within policy.allowed_repos
     issue_number: Int
   }
-  limits { max_active_wall: 10m, max_wall: 20m }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
   monitor by_call {
     watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
     mode: on_diff
@@ -3180,6 +3180,7 @@ workflow explicit_fs_ok {
   limits {
     max_active_wall: 30m
     max_wall: 45m
+    max_cost_usd: 1
   }
 
   step codebase = call git.snapshot_repo@1(
@@ -3275,7 +3276,7 @@ workflow explicit_fs_ok {
     // 3. Bidirectional E0407: agent declares filesystem_access: read_only while context omits filesystem
     let missing_fs_ctx = r#"afl 1
 workflow missing_fs {
-  limits { max_active_wall: 10m, max_wall: 20m }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
   agent a {
     provider: env.p
     timeout: 5m
@@ -3328,7 +3329,7 @@ workflow missing_fs {
     // 8. Unused writable agent declaration (read_only: false + filesystem_access: read_write) -> E0901
     let unused_rw_agent = r#"afl 1
 workflow unused_rw {
-  limits { max_active_wall: 10m, max_wall: 20m }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
   agent writer {
     provider: env.p
     timeout: 5m
@@ -3350,7 +3351,7 @@ workflow verified_cap {
     repo: git.RepoSlug within policy.allowed_repos
     branch: git.Branch = "main"
   }
-  limits { max_active_wall: 20m, max_wall: 30m }
+  limits { max_active_wall: 20m, max_wall: 30m, max_cost_usd: 1 }
   step snap = call git.snapshot_repo@1(repo: in.repo, branch: in.branch, timeout: 2m)
   agent rev {
     provider: env.p
