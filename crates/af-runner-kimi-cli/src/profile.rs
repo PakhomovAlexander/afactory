@@ -384,13 +384,12 @@ impl ProfileBudget {
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
-                let child_path = source_path.join(component(name));
                 let child = File::from(
                     fd::openat(source, name, OPEN_PROFILE, Mode::empty())
-                        .map_err(|error| io_at(&child_path, error.into()))?,
+                        .map_err(|error| io_at(source_path, error.into()))?,
                 );
                 let destination = into.map(|into| into.join(component(name)));
-                self.stage(&child, &child_path, destination.as_deref(), depth + 1)?;
+                self.stage(&child, source_path, destination.as_deref(), depth + 1)?;
             }
         } else if metadata.is_file() && metadata.len() <= self.bytes {
             let mut bounded = source.take(self.bytes + 1);
@@ -1069,6 +1068,25 @@ disabled = ["other"]
         assert!(
             err.to_string().contains(&config.display().to_string()),
             "expected unreadable path in error: {err}"
+        );
+
+        // An unreadable nested OAuth entry whose filename is an unmarked secret must not echo
+        // the nested filename; report only the trusted top-level `oauth` component.
+        let oauth = source.path().join("oauth");
+        fs::create_dir(&oauth).unwrap();
+        let secret_entry = oauth.join("hunter2");
+        fs::write(&secret_entry, "{}").unwrap();
+        fs::set_permissions(&secret_entry, fs::Permissions::from_mode(0o000)).unwrap();
+        let oauth_staged = Profile::stage(source.path());
+        fs::set_permissions(&secret_entry, fs::Permissions::from_mode(0o600)).unwrap();
+        let Err(oauth_err) = oauth_staged else {
+            panic!("expected staging unreadable oauth entry to fail");
+        };
+        assert_eq!(oauth_err.kind(), io::ErrorKind::PermissionDenied);
+        let oauth_text = oauth_err.to_string();
+        assert!(
+            oauth_text.contains(&oauth.display().to_string()) && !oauth_text.contains("hunter2"),
+            "nested oauth filename must not leak in error: {oauth_text}"
         );
     }
 }
