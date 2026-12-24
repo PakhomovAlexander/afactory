@@ -157,7 +157,10 @@ fn build_confined_command_raw(
         if !program.starts_with("/usr/") && !program.starts_with("/bin/") {
             cmd.arg("--ro-bind").arg(program).arg(program);
         }
-        cmd.arg("--chdir").arg(&workspace.cwd).arg("--").arg(program);
+        cmd.arg("--chdir")
+            .arg(&workspace.cwd)
+            .arg("--")
+            .arg(program);
         Ok(cmd)
     }
     #[cfg(not(target_os = "linux"))]
