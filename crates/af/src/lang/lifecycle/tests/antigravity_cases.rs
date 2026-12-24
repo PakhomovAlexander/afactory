@@ -55,7 +55,7 @@ for arg in "$@"; do
     prev="$arg"
 done
 [ -n "$settings_file" ] && [ -f "$settings_file" ] || exit 47
-for denied in '"read_file(*)"' '"view_file(*)"' '"grep_search(*)"' '"find_by_name(*)"' '"list_dir(*)"' '"command(*)"' '"write_file(*)"'; do
+for denied in '"read_file(*)"' '"command(*)"' '"write_file(*)"' '"mcp(*)"' '"read_url(*)"' '"execute_url(*)"'; do
     grep -Fq "$denied" "$settings_file" || exit 46
 done
 agy_home="$HOME/.gemini/antigravity-cli"
