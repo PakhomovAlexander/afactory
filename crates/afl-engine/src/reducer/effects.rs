@@ -555,12 +555,52 @@ impl Reducer<'_> {
             }
             _ => return Err(Error::Invalid("unsupported context overflow policy")),
         }
-        Ok(json!({
+        let mut ctx = json!({
             "include": include,
             "mounts": mounts,
             "max_tokens": max_tokens,
             "on_overflow": on_overflow,
-        }))
+        });
+        if let Some(fs_spec) = args.get("filesystem") {
+            let mut entries = serde_json::Map::new();
+            let raw_entries = fs_spec
+                .get("entries")
+                .and_then(Value::as_object)
+                .filter(|m| !m.is_empty())
+                .ok_or(Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: empty context.filesystem.entries",
+                ))?;
+            for (mount_path, entry) in raw_entries {
+                let source = self.eval(&entry["source"], state)?;
+                let kind = string(&entry["kind"])?;
+                let access = string(&entry["access"])?;
+                if kind == "artifact_file"
+                    && let Some(parsed) = source.as_str().and_then(ArtifactRef::parse)
+                    && matches!(
+                        parsed.media_type,
+                        "application/vnd.afl.local-tree+json" | "application/vnd.afl.fs-dir+json"
+                    )
+                {
+                    return Err(Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: generic ArtifactRef mount cannot carry structured media type",
+                    ));
+                }
+                let mut resolved = json!({
+                    "kind": kind,
+                    "source": source,
+                    "access": access,
+                });
+                if let Some(paths) = entry.get("paths") {
+                    resolved["paths"] = paths.clone();
+                }
+                entries.insert(mount_path.clone(), resolved);
+            }
+            ctx["filesystem"] = json!({
+                "cwd": fs_spec.get("cwd").cloned().unwrap_or_else(|| json!(".")),
+                "entries": entries,
+            });
+        }
+        Ok(ctx)
     }
 
     pub(super) fn decision(

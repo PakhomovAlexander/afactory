@@ -319,7 +319,6 @@ impl Subscription<'_> {
             .and_then(|ctx| ctx.get("filesystem"))
             .is_some();
         if allow_filesystem {
-            super::filesystem::probe_kernel_confinement(deadline, call.cancellation)?;
             verify_codex_code_mode_host(
                 &config.executable,
                 config.code_mode_host_digest.as_deref(),
@@ -333,14 +332,20 @@ impl Subscription<'_> {
             deadline,
             call.cancellation,
         )?;
-        let mut command = self.command(scratch.path());
-        if let Some(ws) = &workspace {
-            command
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_ATTR_NOSYSTEM", "1")
-                .current_dir(&ws.cwd);
-        }
+        let mut command = if let Some(ws) = &workspace {
+            let mut cmd = super::filesystem::build_confined_command(
+                &config.executable,
+                ws,
+                scratch.path(),
+                &config.codex_home,
+                deadline,
+                call.cancellation,
+            )?;
+            cmd.env("CODEX_HOME", &config.codex_home);
+            cmd
+        } else {
+            self.command(scratch.path())
+        };
         command
             .args([
                 "--ask-for-approval",

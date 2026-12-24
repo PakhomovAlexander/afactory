@@ -173,6 +173,63 @@ impl LocalGit<'_> {
         }
     }
 
+    fn record_origin_attestation(&self, tree_ref: &str, tree: &OverlayTree) -> Result<()> {
+        let Some(repo_slug) = tree.repo_slug.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Some(origin_issuer) = tree.origin_issuer.as_deref() else {
+            return Ok(());
+        };
+        let parsed = parse(tree_ref, TREE, MAX_TREE)?;
+        let record = serde_json::to_vec(&json!({
+            "schema": "afl/repo-origin-attestation@1",
+            "run_id": self.run,
+            "tree_ref": tree_ref,
+            "repo_slug": repo_slug,
+            "origin_issuer": origin_issuer,
+        }))
+        .map_err(refused)?;
+        let path = self
+            .state
+            .object(&self.artifacts().kind("origin"), parsed.digest)?;
+        if !path.exists() {
+            host::write_new(&path, &record)?;
+        }
+        Ok(())
+    }
+
+    fn verify_origin_attestation(
+        &self,
+        tree_ref: &str,
+        repo_slug: &str,
+        origin_issuer: &str,
+    ) -> reducer::Result<()> {
+        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+        let path = self
+            .state
+            .object(&self.artifacts().kind("origin"), parsed.digest)
+            .map_err(binding_error)?;
+        let bytes = read(&path, MAX_TREE).map_err(|_| {
+            reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks run-owned origin attestation",
+            )
+        })?;
+        let attested: Value = serde_json::from_slice(&bytes).map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: invalid origin attestation JSON")
+        })?;
+        if attested.get("schema").and_then(Value::as_str) != Some("afl/repo-origin-attestation@1")
+            || attested.get("run_id").and_then(Value::as_str) != Some(self.run)
+            || attested.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
+            || attested.get("repo_slug").and_then(Value::as_str) != Some(repo_slug)
+            || attested.get("origin_issuer").and_then(Value::as_str) != Some(origin_issuer)
+        {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin attestation mismatch",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn mount(
         &self,
         name: &str,
@@ -345,6 +402,8 @@ impl LocalGit<'_> {
             .artifacts()
             .save_tree(&tree, &diff)
             .map_err(binding_error)?;
+        self.record_origin_attestation(&tree_ref, &tree)
+            .map_err(binding_error)?;
         let patch_ref = self
             .artifacts()
             .reference("patch", PATCH, patch)
@@ -365,7 +424,7 @@ impl LocalGit<'_> {
                 "E_FILESYSTEM_MOUNT_ERROR: unsupported RepoTree descriptor schema",
             ));
         }
-        // Verify authenticated origin attestation binding repo_slug + issuer.
+        // Verify run-owned origin attestation binding exact tree_ref + repo_slug + issuer.
         let repo_slug = tree.repo_slug.as_deref().ok_or(reducer::Error::Invalid(
             "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated repo_slug origin",
         ))?;
@@ -380,9 +439,26 @@ impl LocalGit<'_> {
                 "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin_issuer does not match repo_slug",
             ));
         }
-        if tree.history_mode != "full" && tree.shallow_roots.is_empty() {
+        self.verify_origin_attestation(tree_ref, repo_slug, origin_issuer)?;
+        let history_depth: Option<usize> = if tree.history_mode == "none" {
+            Some(0)
+        } else if tree.history_mode == "full" {
+            None
+        } else if let Some(n) = tree
+            .history_mode
+            .strip_prefix("shallow:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=1024).contains(n))
+        {
+            Some(n)
+        } else {
             return Err(reducer::Error::Invalid(
-                "E_FILESYSTEM_MOUNT_ERROR: bounded RepoTree missing attested shallow_roots",
+                "E_FILESYSTEM_MOUNT_ERROR: invalid RepoTree history_mode",
+            ));
+        };
+        if history_depth == Some(0) && tree.shallow_roots != vec![tree.base_sha.clone()] {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: history=none requires shallow_roots == [base_sha]",
             ));
         }
         verify_program(&self.config.git).map_err(binding_error)?;
@@ -429,6 +505,76 @@ impl LocalGit<'_> {
             fs::write(target_dir.join(".git/shallow"), shallow_text).map_err(|_| {
                 reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: failed to write .git/shallow")
             })?;
+        }
+        // Verify declared history bound and exact permitted Git object closure before exposing.
+        let permitted_out =
+            String::from_utf8(run_git(&["rev-list", "--objects", &tree.base_sha], None)?).map_err(
+                |_| {
+                    reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 rev-list --objects output",
+                    )
+                },
+            )?;
+        let permitted_objects: BTreeSet<String> = permitted_out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(ToOwned::to_owned)
+            .collect();
+        let all_out = String::from_utf8(run_git(
+            &["cat-file", "--batch-check=%(objectname)", "--batch-all-objects"],
+            None,
+        )?)
+        .map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 batch-all-objects output")
+        })?;
+        let unpacked_objects: BTreeSet<String> = all_out
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if unpacked_objects != permitted_objects {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: unpacked pack contains unpermitted or missing Git objects outside declared closure",
+            ));
+        }
+        if let Some(depth) = history_depth {
+            let max_allowed = depth.max(1);
+            let parents_out =
+                String::from_utf8(run_git(&["rev-list", "--parents", &tree.base_sha], None)?)
+                    .map_err(|_| {
+                        reducer::Error::Invalid(
+                            "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 rev-list --parents output",
+                        )
+                    })?;
+            let mut parent_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in parents_out.lines().filter(|l| !l.is_empty()) {
+                let mut parts = line.split_whitespace();
+                if let Some(c) = parts.next() {
+                    parent_map.insert(c.to_owned(), parts.map(ToOwned::to_owned).collect());
+                }
+            }
+            let mut frontier = vec![tree.base_sha.clone()];
+            let mut seen = BTreeSet::from([tree.base_sha.clone()]);
+            let mut gens = 0usize;
+            while !frontier.is_empty() {
+                gens += 1;
+                if gens > max_allowed {
+                    return Err(reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: unpacked history exceeds declared history_mode depth",
+                    ));
+                }
+                let mut next = Vec::new();
+                for c in frontier {
+                    if let Some(ps) = parent_map.get(&c) {
+                        for p in ps {
+                            if seen.insert(p.clone()) {
+                                next.push(p.clone());
+                            }
+                        }
+                    }
+                }
+                frontier = next;
+            }
         }
         if !diff.is_empty() {
             if digest(&diff) != tree.diff_ref {
@@ -629,6 +775,8 @@ impl LocalGit<'_> {
             .artifacts()
             .save_tree(&tree, &[])
             .map_err(binding_error)?;
+        self.record_origin_attestation(&tree_ref, &tree)
+            .map_err(binding_error)?;
         Ok(json!({
             "tree_ref": tree_ref,
             "commit_sha": commit_sha,
@@ -677,6 +825,8 @@ impl LocalGit<'_> {
         let (tree_ref, empty_diff_ref) = self
             .artifacts()
             .save_tree(&tree, &[])
+            .map_err(binding_error)?;
+        self.record_origin_attestation(&tree_ref, &tree)
             .map_err(binding_error)?;
         // The public handle is an immutable descriptor. Its artifact namespace
         // supplies run ownership, and no live worktree survives this call.
@@ -736,6 +886,8 @@ impl LocalGit<'_> {
                 let (tree_ref, diff_ref) = self
                     .artifacts()
                     .save_tree(&tree, &diff)
+                    .map_err(binding_error)?;
+                self.record_origin_attestation(&tree_ref, &tree)
                     .map_err(binding_error)?;
                 Ok(json!({"commit_sha": tree.commit_sha, "tree_ref": tree_ref,
                     "diff_ref": diff_ref, "diff_digest": tree.diff_ref,

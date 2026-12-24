@@ -90,6 +90,86 @@ pub(super) fn probe_kernel_confinement(
     }
 }
 
+/// Build a kernel-confined command on Linux using `bwrap` that exposes ONLY `<attempt_root>`
+/// via a kernel read-only bind mount (`--ro-bind`), a private writable `$TMPDIR`, required
+/// system runtime paths, and the provider's isolated executable/home directory.
+/// Fails closed on unsupported platforms or when `/usr/bin/bwrap` is unavailable.
+pub(super) fn build_confined_command(
+    program: &Path,
+    workspace: &MaterializedWorkspace,
+    scratch: &Path,
+    extra_rw_dir: &Path,
+    deadline: Instant,
+    cancellation: &AtomicBool,
+) -> Result<std::process::Command, Error> {
+    probe_kernel_confinement(deadline, cancellation)?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+        cmd.env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("TMPDIR", scratch)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .args([
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--die-with-parent",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/bin",
+                "/bin",
+                "--ro-bind-try",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--ro-bind-try",
+                "/etc/ssl",
+                "/etc/ssl",
+                "--ro-bind-try",
+                "/etc/ca-certificates",
+                "/etc/ca-certificates",
+                "--ro-bind-try",
+                "/etc/resolv.conf",
+                "/etc/resolv.conf",
+                "--ro-bind-try",
+                "/etc/hosts",
+                "/etc/hosts",
+            ])
+            .arg("--ro-bind")
+            .arg(&workspace.root_path)
+            .arg(&workspace.root_path)
+            .arg("--bind")
+            .arg(scratch)
+            .arg(scratch)
+            .arg("--bind")
+            .arg(extra_rw_dir)
+            .arg(extra_rw_dir)
+            .arg("--chdir")
+            .arg(&workspace.cwd)
+            .arg("--")
+            .arg(program);
+        Ok(cmd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (program, workspace, scratch, extra_rw_dir);
+        Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: kernel confinement wrapper is not available on this OS"
+                .into(),
+        ))
+    }
+}
+
 impl MaterializedWorkspace {
     pub(super) fn verify_integrity(&self) -> Result<(), Error> {
         let current = tree_integrity_digest(&self.root_path).map_err(|_| {
