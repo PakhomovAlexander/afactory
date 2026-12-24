@@ -603,6 +603,7 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
             "@ext/issue_sync_ref@1",
             "@std/agent@1",
             "@std/exec@1",
+            "@std/fs@1",
             "@std/notify@1",
             "@std/types@1",
         ]
