@@ -931,16 +931,29 @@ fn output(
             } else {
                 fields.insert("value".into(), Value::Null);
             }
-        } else if operation == "@std/memory@1.event_log.recent@1"
-            && !strict
-            && let Some(vt) = memory_value_type
-            && let Some(Value::Array(items)) = fields.remove("entries")
-        {
-            let normalized: Vec<Value> = items
-                .into_iter()
-                .map(|item| values::normalize_permissive(item, vt))
-                .collect();
-            fields.insert("entries".into(), Value::Array(normalized));
+            if !fields.contains_key("found") {
+                let is_found = !fields.get("value").is_none_or(Value::is_null);
+                fields.insert("found".into(), Value::Bool(is_found));
+            }
+        } else if operation == "@std/memory@1.event_log.recent@1" && !strict {
+            match fields.remove("entries") {
+                Some(Value::Array(items)) => {
+                    let normalized: Vec<Value> = match memory_value_type {
+                        Some(vt) => items
+                            .into_iter()
+                            .map(|item| values::normalize_permissive(item, vt))
+                            .collect(),
+                        None => items,
+                    };
+                    fields.insert("entries".into(), Value::Array(normalized));
+                }
+                None => {
+                    fields.insert("entries".into(), Value::Array(Vec::new()));
+                }
+                Some(other) => {
+                    fields.insert("entries".into(), other);
+                }
+            }
         }
         return Ok(json!(fields));
     }

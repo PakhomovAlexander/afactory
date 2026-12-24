@@ -825,15 +825,26 @@ workflow permissive_log_parity {
             "mocks_mode": "permissive",
             "policy": {},
             "trust": {"owners": {}},
-            "cases": [{
-                "name": "bare_optional_event_log_entry_matches_some",
-                "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
-                "inputs": {},
-                "mocks": {
-                    "recent": {"entries": ["x", null], "summary": "ok"}
+            "cases": [
+                {
+                    "name": "bare_optional_event_log_entry_matches_some",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "recent": {"entries": ["x", null], "summary": "ok"}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"has_x": true}}
                 },
-                "expect": {"status": "succeeded", "outputs": {"has_x": true}}
-            }]
+                {
+                    "name": "omitted_entries_defaults_to_empty_list",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "recent": {"summary": "empty"}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"has_x": false}}
+                }
+            ]
         })
         .to_string(),
     )
@@ -842,6 +853,60 @@ workflow permissive_log_parity {
         assert!(
             report.passed,
             "permissive event_log case {}: {}",
+            report.name,
+            report.failure_summary()
+        );
+    }
+
+    // Permissive kv.get mocks that omit `found` must populate deterministic `found` so
+    // workflows reading `read.found` simulate identically to the live reducer.
+    let kv_found_source = r#"afl 1
+workflow permissive_kv_found_parity {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory kv: KeyValue<Text> { scope: run, min_trust: TaskOutput }
+  step read = call kv.get(key: "k")
+  outputs {
+    found: read.found,
+    matched: read.value == some("x")
+  }
+}
+"#;
+    let kv_found_compiled = afl_ir::compile("permissive_kv_found_parity.afl", kv_found_source).unwrap();
+    let kv_found_suite = Suite::parse(
+        &json!({
+            "schema": "afl/sim-suite@1",
+            "scenario": "permissive_kv_found_parity",
+            "mocks_mode": "permissive",
+            "policy": {},
+            "trust": {"owners": {}},
+            "cases": [
+                {
+                    "name": "omitted_found_with_value_defaults_true",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "read": {"version": 1, "value": "x"}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"found": true, "matched": true}}
+                },
+                {
+                    "name": "omitted_found_without_value_defaults_false",
+                    "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
+                    "inputs": {},
+                    "mocks": {
+                        "read": {"version": 0}
+                    },
+                    "expect": {"status": "succeeded", "outputs": {"found": false, "matched": false}}
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for report in kv_found_suite.run(&kv_found_compiled.ir, 1, false) {
+        assert!(
+            report.passed,
+            "permissive kv.get found case {}: {}",
             report.name,
             report.failure_summary()
         );

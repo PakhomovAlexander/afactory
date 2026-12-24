@@ -10,20 +10,14 @@ Safety guarantees:
      across all 5 golden AFL scripts and companion .afl.sim.json suites.
   2. --mode live-admission-probe: read-only probe of af lang pin against the machine's existing
      host admission configuration (using a disposable temp directory).
-  3. --mode live-models-research: executes Scenario 1 (01-parallel-research.afl) directly against
-     real Codex and Antigravity CLIs over the real afl-engine storage/replay codebase slice,
-     producing a real grounded performance research report without modifying any host config.
 """
 
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
-import hashlib
 import json
 import os
 import platform
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -78,14 +72,6 @@ SCENARIOS: list[GoldenScenario] = [
         policy="05-dev-issue-to-pr.policy.toml",
         title="End-to-End Simple Issue -> Green GitHub PR",
     ),
-]
-
-RESEARCH_FILES = [
-    "crates/afl-engine/src/storage/journal.rs",
-    "crates/afl-engine/src/storage/memory.rs",
-    "crates/afl-engine/src/storage/wal.rs",
-    "crates/afl-engine/src/reducer/replay.rs",
-    "crates/afl-engine/src/reducer/memory.rs",
 ]
 
 
@@ -262,183 +248,6 @@ def run_live_admission_probe(af_bin: str, suite_dir: Path) -> dict[str, Any]:
     return report
 
 
-def build_code_bundle(repo_dir: Path, git_ref: str) -> tuple[str, str, str]:
-    """Build a deterministic content-addressed source bundle from git_ref in repo_dir."""
-    sha = subprocess.check_output(
-        ["git", "rev-parse", git_ref], cwd=str(repo_dir), text=True
-    ).strip()
-    chunks: list[str] = []
-    for rel in RESEARCH_FILES:
-        content = subprocess.check_output(
-            ["git", "show", f"{git_ref}:{rel}"], cwd=str(repo_dir), text=True
-        )
-        # Trim very large files to first 350 lines so total prompt stays fast & inexpensive
-        lines = content.splitlines()
-        excerpt = "\n".join(lines[:350])
-        if len(lines) > 350:
-            excerpt += f"\n... [truncated {len(lines) - 350} lines for low-cost golden E2E] ..."
-        chunks.append(f"=== FILE: {rel} ({len(lines)} lines) ===\n{excerpt}")
-    bundle_text = "\n\n".join(chunks)
-    digest = hashlib.sha256(bundle_text.encode("utf-8")).hexdigest()
-    artifact_ref = f"artifact:sha256:{digest}@text/plain:{len(bundle_text.encode('utf-8'))}"
-    return sha, artifact_ref, bundle_text
-
-
-def invoke_codex_readonly(prompt: str, model: str, timeout: int = 180) -> dict[str, Any]:
-    codex = shutil.which("codex")
-    if not codex:
-        return {"ok": False, "provider": "codex", "error": "codex binary not found on PATH"}
-    with tempfile.TemporaryDirectory(prefix="af-golden-codex-") as tmp:
-        out_file = Path(tmp) / "last.txt"
-        cmd = [
-            codex,
-            "exec",
-            "--sandbox",
-            "read-only",
-            "--skip-git-repo-check",
-            "-m",
-            model,
-            "-o",
-            str(out_file),
-            "-",
-        ]
-        t0 = time.monotonic()
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=prompt,
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            text = out_file.read_text(encoding="utf-8").strip() if out_file.exists() else proc.stdout.strip()
-            return {
-                "ok": proc.returncode == 0 and bool(text),
-                "provider": "codex",
-                "model": model,
-                "exit_code": proc.returncode,
-                "duration_ms": int((time.monotonic() - t0) * 1000),
-                "response": text,
-                "stderr": proc.stderr[-400:] if proc.returncode != 0 else "",
-            }
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "provider": "codex", "model": model, "error": f"timeout after {timeout}s"}
-
-
-def invoke_antigravity_readonly(prompt: str, model: str, timeout: int = 180) -> dict[str, Any]:
-    agy = shutil.which("agy")
-    if not agy:
-        return {"ok": False, "provider": "antigravity", "error": "agy binary not found on PATH"}
-    with tempfile.TemporaryDirectory(prefix="af-golden-agy-") as tmp:
-        cmd = [
-            agy,
-            "--model",
-            model,
-            "--effort",
-            "low",
-            "--sandbox",
-            "--disable-slash-commands",
-            "--print-timeout",
-            f"{timeout}s",
-            "--print",
-            prompt,
-        ]
-        t0 = time.monotonic()
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=tmp,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-            text = proc.stdout.strip()
-            return {
-                "ok": proc.returncode == 0 and bool(text),
-                "provider": "antigravity",
-                "model": model,
-                "exit_code": proc.returncode,
-                "duration_ms": int((time.monotonic() - t0) * 1000),
-                "response": text,
-                "stderr": proc.stderr[-400:] if proc.returncode != 0 else "",
-            }
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "provider": "antigravity", "model": model, "error": f"timeout after {timeout}s"}
-
-
-def run_live_models_research(
-    repo_dir: Path,
-    git_ref: str,
-    codex_model: str,
-    agy_model: str,
-    bundle_file: Path | None = None,
-    base_sha: str | None = None,
-) -> dict[str, Any]:
-    if bundle_file is not None:
-        bundle = bundle_file.read_text(encoding="utf-8")
-        sha = base_sha or "unknown"
-        digest = hashlib.sha256(bundle.encode("utf-8")).hexdigest()
-        artifact_ref = f"artifact:sha256:{digest}@text/plain:{len(bundle.encode('utf-8'))}"
-    else:
-        sha, artifact_ref, bundle = build_code_bundle(repo_dir, git_ref)
-    question = (
-        "Find concrete performance improvements in AFL durable journal persistence, "
-        "SQLite memory operations, and crash-replay—focusing on hot-path allocations, "
-        "redundant JSON/JCS serialization, lock/transaction overhead, and query cost."
-    )
-    base_header = (
-        f"Repository: PakhomovAlexander/afactory @ {sha}\n"
-        f"Artifact: {artifact_ref}\n"
-        f"Question: {question}\n\n"
-        "Respond concisely in <= 180 words with 2-3 bullet points citing exact file paths and function names from the mounted code below. Do not invent symbols.\n\n"
-    )
-    p_hot = base_header + "Angle: Hot-path CPU complexity, repeated scans, and unnecessary cloning.\n\n" + bundle
-    p_mem = base_header + "Angle: Heap allocations, JSON/JCS serialization/deserialization, and hashing overhead.\n\n" + bundle
-    p_io = base_header + "Angle: SQLite transactions, WAL/fsync frequency, indexing, and lock contention.\n\n" + bundle
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        f_hot = pool.submit(invoke_codex_readonly, p_hot, codex_model)
-        f_mem = pool.submit(invoke_antigravity_readonly, p_mem, agy_model)
-        f_io = pool.submit(invoke_codex_readonly, p_io, codex_model)
-        r_hot = f_hot.result()
-        r_mem = f_mem.result()
-        r_io = f_io.result()
-
-    synth_prompt = (
-        f"You are the synthesizer for Golden E2E Scenario 1 on PakhomovAlexander/afactory @ {sha}.\n"
-        f"Question: {question}\n\n"
-        f"=== Track 1 (Codex / hot_path) ===\n{r_hot.get('response') or r_hot.get('error') or r_hot.get('stderr')}\n\n"
-        f"=== Track 2 (Antigravity / memory_ser) ===\n{r_mem.get('response') or r_mem.get('error') or r_mem.get('stderr')}\n\n"
-        f"=== Track 3 (Codex / io_conc) ===\n{r_io.get('response') or r_io.get('error') or r_io.get('stderr')}\n\n"
-        "Synthesize into a ranked Top-3 performance improvement brief (<= 220 words) citing exact files/functions and how to benchmark each."
-    )
-    # Try Antigravity synthesizer first; fall back to Codex if agy CLI flags differ
-    r_synth = invoke_antigravity_readonly(synth_prompt, agy_model)
-    if not r_synth.get("ok"):
-        r_synth_fallback = invoke_codex_readonly(synth_prompt, codex_model)
-        r_synth["fallback_codex"] = r_synth_fallback
-
-    return {
-        "mode": "live-models-research",
-        "execution_kind": "direct_provider_cli_probe",
-        "note": "Direct provider CLI probe over the research source bundle; does not execute the .afl workflow through the AFL runtime (use `af lang pin` + `af lang start` for full AFL runtime execution).",
-        "host": platform.node(),
-        "os": platform.platform(),
-        "base_sha": sha,
-        "artifact_ref": artifact_ref,
-        "scope_paths": RESEARCH_FILES,
-        "tracks": {
-            "hot_path": r_hot,
-            "memory_ser": r_mem,
-            "io_conc": r_io,
-        },
-        "synthesis": r_synth,
-    }
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="AFL Golden E2E Test Harness")
     parser.add_argument(
@@ -453,37 +262,18 @@ def main() -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=["offline", "live-admission-probe", "live-models-research"],
+        choices=["offline", "live-admission-probe"],
         default="offline",
     )
     parser.add_argument("--seeds", type=int, default=100, help="Inclusive seed count for --faults")
-    parser.add_argument(
-        "--repo-dir",
-        default=str(Path(__file__).resolve().parent.parent.parent / "afactory"),
-        help="Path to afactory git checkout for live-models-research bundle extraction",
-    )
-    parser.add_argument("--git-ref", default="origin/main", help="Git ref to read source bundle from")
-    parser.add_argument("--bundle-file", help="Optional pre-built source bundle text file")
-    parser.add_argument("--base-sha", help="Commit SHA associated with --bundle-file")
-    parser.add_argument("--codex-model", default="gpt-5.4-mini", help="Inexpensive Codex model for CLI probe")
-    parser.add_argument("--agy-model", default="gemini-4-neon-low", help="Inexpensive Antigravity model for CLI probe")
     parser.add_argument("--out", help="Optional path to write JSON report")
     args = parser.parse_args()
 
     suite_dir = Path(args.suite_dir).resolve()
     if args.mode == "offline":
         result = run_offline(args.af_bin, suite_dir, args.seeds)
-    elif args.mode == "live-admission-probe":
-        result = run_live_admission_probe(args.af_bin, suite_dir)
     else:
-        result = run_live_models_research(
-            Path(args.repo_dir).resolve(),
-            args.git_ref,
-            args.codex_model,
-            args.agy_model,
-            Path(args.bundle_file).resolve() if args.bundle_file else None,
-            args.base_sha,
-        )
+        result = run_live_admission_probe(args.af_bin, suite_dir)
 
     encoded = json.dumps(result, indent=2, ensure_ascii=False)
     if args.out:
@@ -501,20 +291,9 @@ def main() -> int:
             and s.get("simulation", {}).get("passed")
             for s in scenarios
         )
-    elif args.mode == "live-admission-probe":
+    else:
         probes = result.get("probes", [])
         ok = bool(probes) and all(p.get("exit_code") == 0 for p in probes)
-    else:
-        tracks = result.get("tracks", {})
-        synth = result.get("synthesis", {})
-        synth_ok = bool(synth.get("ok")) or bool(
-            synth.get("fallback_codex", {}).get("ok")
-        )
-        ok = (
-            bool(tracks)
-            and all(t.get("ok") for t in tracks.values())
-            and synth_ok
-        )
     return 0 if ok else 1
 
 
