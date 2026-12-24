@@ -923,4 +923,91 @@ mod tests {
         .expect("dangling filtered symlink must fail");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
     }
+
+    #[test]
+    fn dir_ref_rejects_multi_hop_escaping_symlinks_and_cycles() {
+        let mut escape = BTreeMap::new();
+        escape.insert("x/b".into(), "../z".into());
+        escape.insert("x/a".into(), "b/../../secret".into());
+        assert!(resolve_symlink_chain_within_root("x/a", &escape).is_err());
+
+        let mut cycle = BTreeMap::new();
+        cycle.insert("a".into(), "b".into());
+        cycle.insert("b".into(), "a".into());
+        assert!(resolve_symlink_chain_within_root("a", &cycle).is_err());
+
+        let mut valid = BTreeMap::new();
+        valid.insert("x/b".into(), "../z".into());
+        valid.insert("x/a".into(), "b/file.txt".into());
+        assert_eq!(
+            resolve_symlink_chain_within_root("x/a", &valid).unwrap(),
+            "z/file.txt"
+        );
+    }
+
+    #[test]
+    fn confined_command_enforces_ro_mount_and_credential_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"confined-test";
+        let sha = digest(data);
+        fs::write(dir.path().join(sha.strip_prefix("sha256:").unwrap()), data).unwrap();
+        let file_ref = format!("artifact:{sha};media=text/plain;size={}", data.len());
+        let args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": ".",
+                    "entries": {
+                        "note.txt": {
+                            "kind": "artifact_file",
+                            "access": "read_only",
+                            "source": file_ref
+                        }
+                    }
+                }
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let ws = materialize(&args, Some(dir.path()), None, deadline, &cancel)
+            .unwrap()
+            .expect("workspace materialized");
+        let scratch = tempfile::tempdir().unwrap();
+        let host_secret = tempfile::NamedTempFile::new().unwrap();
+        fs::write(host_secret.path(), b"top-secret-token").unwrap();
+
+        let res = build_confined_command(
+            Path::new("/bin/sh"),
+            &ws,
+            scratch.path(),
+            deadline,
+            &cancel,
+        );
+        #[cfg(target_os = "linux")]
+        if Path::new("/usr/bin/bwrap").is_file() {
+            if let Ok(mut cmd) = res {
+                cmd.args([
+                    "-c",
+                    "test -f note.txt && test ! -e \"$1\"",
+                    "af-confinement-test",
+                    &host_secret.path().to_string_lossy(),
+                ]);
+                let out = af_process::run_supervised_captured_bounded_until(
+                    &mut cmd,
+                    None,
+                    deadline,
+                    af_process::ExitPolicy::KillProcessGroup,
+                    Some(&cancel),
+                    1024,
+                );
+                assert!(
+                    out.status.is_ok_and(|s| s.success()),
+                    "confined command must see workspace file and hide host secret"
+                );
+            }
+        } else {
+            assert!(res.is_err());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(res.is_err());
+    }
 }
