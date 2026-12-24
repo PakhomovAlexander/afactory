@@ -1,6 +1,6 @@
 //! The issue implementer owns one patch, one check and one typed reply.
 
-use std::{fs, io::Read, path::PathBuf, time::Instant};
+use std::{io::Read, path::PathBuf, time::Instant};
 
 use af_connector::Error;
 use afl_engine::{
@@ -91,14 +91,15 @@ impl Configuration {
     }
 
     fn admit_directory(&self) -> super::Result<()> {
-        if !self.artifact_directory.is_absolute()
-            || fs::canonicalize(&self.artifact_directory).map_err(refused)?
-                != self.artifact_directory
-            || !self.artifact_directory.is_dir()
-        {
-            return Err(refused(
-                "AFL implementer requires a canonical artifact directory",
-            ));
+        crate::lang::lifecycle::host::require_canonical(
+            &self.artifact_directory,
+            "AFL implementer artifact directory",
+        )?;
+        if !self.artifact_directory.is_dir() {
+            return Err(refused(format!(
+                "AFL implementer artifact directory '{}' must be a directory",
+                self.artifact_directory.display()
+            )));
         }
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(

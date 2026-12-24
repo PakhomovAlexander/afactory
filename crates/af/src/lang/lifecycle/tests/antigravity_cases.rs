@@ -310,3 +310,39 @@ fn antigravity_failed_result_retains_reported_token_usage() {
         Some(json!({"cost_microusd": 0, "tokens": 18}))
     );
 }
+
+#[test]
+fn antigravity_exit_127_and_home_mode_surface_actionable_diagnostics() {
+    let f = Fixture::new();
+    let pin = configure(&f, "observed");
+    let shim = "#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n";
+    f.write("agy-fixture", shim);
+    let binary = f.dir.path().join("agy-fixture").canonicalize().unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host["execution"]["antigravity"]["agy_reviewer"]["executable_digest"] =
+        toml::Value::String(digest(shim.as_bytes()));
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let (_, failed) = signed_start(&f, &pin, 3);
+    let text = failed["error"].as_str().unwrap_or("");
+    assert!(
+        text.contains("exit 127") && text.contains("env: node: No such file or directory"),
+        "expected exit 127 diagnostic: {text}"
+    );
+    assert!(
+        !text.contains("InvalidResult"),
+        "must not collapse exit 127 into InvalidResult: {text}"
+    );
+
+    let f2 = Fixture::new();
+    let pin2 = configure(&f2, "observed");
+    let home = f2.dir.path().join("agy-home").canonicalize().unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, mode_err) = signed_start(&f2, &pin2, 3);
+    let mode_text = mode_err["error"].as_str().unwrap_or("");
+    assert!(
+        mode_text.contains("0755") && mode_text.contains("chmod 700"),
+        "expected mode + chmod hint: {mode_text}"
+    );
+}

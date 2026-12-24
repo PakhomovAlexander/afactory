@@ -3707,13 +3707,19 @@ fn load_specs() -> (Vec<ProviderSpec>, Option<PathBuf>, Option<String>) {
         Some(path) => match read_registry(path) {
             Ok(Some(text)) => match parse_registry(&text, path) {
                 Ok(specs) => (specs, None),
-                Err(_) => (
-                    Vec::new(),
-                    Some(format!(
-                        "provider registry {} is invalid; expected version {REGISTRY_VERSION} and [[providers]] entries with id, kind, and auth_dir",
-                        path.display()
-                    )),
-                ),
+                Err(error) => {
+                    let detail = if error.contains(&path.display().to_string()) {
+                        error
+                    } else {
+                        format!("provider registry {} is invalid: {error}", path.display())
+                    };
+                    (
+                        Vec::new(),
+                        Some(format!(
+                            "{detail}; run `af provider detect --apply` or `af provider setup` to register providers"
+                        )),
+                    )
+                }
             },
             Ok(None) => (Vec::new(), None),
             Err(error) => (Vec::new(), Some(error)),
@@ -3998,11 +4004,20 @@ fn parse_registry(text: &str, path: &Path) -> Result<Vec<ProviderSpec>, String> 
         &["version", "providers"],
         "registry",
     )?;
-    if root.get("version").and_then(toml::Value::as_integer) != Some(REGISTRY_VERSION) {
-        return Err(format!(
-            "provider registry {} must declare version = {REGISTRY_VERSION}",
-            path.display()
-        ));
+    match root.get("version") {
+        Some(toml::Value::Integer(version)) if *version == REGISTRY_VERSION => {}
+        Some(other) => {
+            return Err(format!(
+                "provider registry {} declares version = {other}, expected version = {REGISTRY_VERSION}",
+                path.display()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "provider registry {} must declare version = {REGISTRY_VERSION}",
+                path.display()
+            ));
+        }
     }
     let entries = match root.get("providers") {
         Some(value) => value
@@ -8180,5 +8195,20 @@ auth_dir = "{}"
         while drain_available(&mut input, &mut captured, &mut exceeded).unwrap() && !exceeded {}
         assert_eq!(captured.len(), MAX_PROBE_OUTPUT);
         assert!(exceeded);
+    }
+
+    #[test]
+    fn parse_registry_and_load_specs_report_version_mismatch_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.toml");
+        let text = "version = 5\nproviders = []\n";
+        let Err(err) = parse_registry(text, &path) else {
+            panic!("expected v5 registry to fail closed");
+        };
+        assert!(
+            err.contains("declares version = 5")
+                && err.contains(&format!("expected version = {REGISTRY_VERSION}")),
+            "unexpected parse_registry error: {err}"
+        );
     }
 }

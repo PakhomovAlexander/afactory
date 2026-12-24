@@ -171,11 +171,8 @@ struct CallbackGateway {
 
 impl CallbackGateway {
     fn open(&self) -> Result<rusqlite::Connection> {
-        if !self.database.is_absolute()
-            || fs::canonicalize(&self.database).map_err(refused)? != self.database
-            || self.max_clock_width_ms == 0
-            || self.max_total_stored_bytes == 0
-        {
+        host::require_canonical(&self.database, "AFL callback gateway database")?;
+        if self.max_clock_width_ms == 0 || self.max_total_stored_bytes == 0 {
             return Err(refused("invalid AFL callback gateway declaration"));
         }
         #[cfg(not(test))]
@@ -477,22 +474,31 @@ fn is_bench_harness_op(operation: &str) -> bool {
 }
 
 pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -> Result<()> {
-    if !executable.is_absolute() || fs::canonicalize(executable).map_err(refused)? != executable {
-        return Err(refused(
-            "AFL connector requires a canonical executable path",
-        ));
-    }
+    host::require_canonical(executable, "AFL connector executable")?;
     #[cfg(not(test))]
     host::check_root_directories(executable)?;
     let mut file = open_regular(executable)?;
     let metadata = file.metadata().map_err(refused)?;
-    if metadata.mode() & 0o022 != 0
-        || metadata.mode() & 0o111 == 0
-        || (!cfg!(test) && metadata.uid() != 0)
-    {
-        return Err(refused(
-            "AFL connector requires a host-controlled executable",
-        ));
+    if !cfg!(test) && metadata.uid() != 0 {
+        return Err(refused(format!(
+            "AFL connector requires a host-controlled executable: '{}' is owned by uid {}, expected uid 0",
+            executable.display(),
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(refused(format!(
+            "AFL connector requires a host-controlled executable: '{}' has mode {:04o} (group/world writable)",
+            executable.display(),
+            metadata.mode() & 0o7777
+        )));
+    }
+    if metadata.mode() & 0o111 == 0 {
+        return Err(refused(format!(
+            "AFL connector requires a host-controlled executable: '{}' has mode {:04o} (not executable)",
+            executable.display(),
+            metadata.mode() & 0o7777
+        )));
     }
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];

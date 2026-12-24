@@ -244,16 +244,52 @@ impl WorkerArgs {
 }
 
 pub(super) fn check_serving_directory(work_dir: &std::path::Path) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(work_dir).map_err(|error| error.to_string())?;
-    if !metadata.is_dir()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-        || std::fs::canonicalize(work_dir).map_err(|error| error.to_string())? != work_dir
-    {
-        return Err(
-            "worker serving requires a private canonical work directory owned by the service user"
-                .into(),
-        );
+    if !work_dir.is_absolute() {
+        return Err(format!(
+            "worker serving work directory '{}' must be an absolute path",
+            work_dir.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(work_dir).map_err(|error| {
+        format!(
+            "worker serving work directory '{}' cannot be canonicalized: {error}",
+            work_dir.display()
+        )
+    })?;
+    if canonical != work_dir {
+        return Err(format!(
+            "worker serving work directory '{}' is not canonical; use '{}'",
+            work_dir.display(),
+            canonical.display()
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(work_dir).map_err(|error| {
+        format!(
+            "worker serving work directory '{}' cannot be inspected: {error}",
+            work_dir.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "worker serving work directory '{}' must be a real directory",
+            work_dir.display()
+        ));
+    }
+    let euid = nix::unistd::geteuid().as_raw();
+    if metadata.uid() != euid {
+        return Err(format!(
+            "worker serving work directory '{}' is owned by uid {}, expected uid {euid}",
+            work_dir.display(),
+            metadata.uid()
+        ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(format!(
+            "worker serving work directory '{}' has mode {:04o} (group/world accessible); run: chmod 700 '{}'",
+            work_dir.display(),
+            metadata.mode() & 0o7777,
+            work_dir.display()
+        ));
     }
     Ok(())
 }
