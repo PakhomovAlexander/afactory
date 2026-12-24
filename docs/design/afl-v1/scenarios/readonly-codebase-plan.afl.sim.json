@@ -1,0 +1,83 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "readonly-codebase-plan.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": ["PakhomovAlexander/afactory"]
+  },
+  "trust": {
+    "owners": {
+      "maintainers": ["principal:owner@afactory.example"]
+    }
+  },
+  "cases": [
+    {
+      "name": "planner_and_evaluator_receive_identical_repo_tree_and_cwd",
+      "run_meta": {
+        "started_by": "principal:owner@afactory.example",
+        "start_time": "2026-12-24T10:00:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "branch": "main",
+        "research_report_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:128",
+        "planning_brief": "Draft an implementation plan for explicit filesystem dataflow."
+      },
+      "mocks": {
+        "codebase": {
+          "latency_ms": 500,
+          "tree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.local-tree+json:512",
+          "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "git_tree_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "draft": {
+          "latency_ms": 1000,
+          "expect_filesystem": {
+            "cwd": "repo",
+            "entries": {
+              "repo": {
+                "kind": "repo_tree",
+                "access": "read_only",
+                "source": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.local-tree+json:512"
+              },
+              "docs/ci_research_report.md": {
+                "kind": "artifact_file",
+                "access": "read_only",
+                "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:128"
+              }
+            }
+          },
+          "blockers": 0,
+          "summary": "Verified codebase at aaaa... and drafted explicit filesystem plan."
+        },
+        "verdict": {
+          "latency_ms": 1000,
+          "expect_filesystem": {
+            "cwd": "repo",
+            "entries": {
+              "repo": {
+                "kind": "repo_tree",
+                "access": "read_only",
+                "source": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.local-tree+json:512"
+              },
+              "docs/ci_research_report.md": {
+                "kind": "artifact_file",
+                "access": "read_only",
+                "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:128"
+              }
+            }
+          },
+          "accepted": true,
+          "reason": "Plan verified against identical RepoTree snapshot."
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "accepted": true
+        }
+      }
+    }
+  ]
+}

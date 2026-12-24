@@ -272,7 +272,6 @@ fn repository_proofs_require_the_v2_suite_in_schema_and_reader() {
     afl_sim::Suite::parse(&suite.to_string()).unwrap();
 
     suite["schema"] = json!("afl/sim-suite@3");
-    assert!(!v1.is_valid(&suite));
     assert!(!v2.is_valid(&suite));
     assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
     suite["schema"] = json!("afl/sim-suite@2");

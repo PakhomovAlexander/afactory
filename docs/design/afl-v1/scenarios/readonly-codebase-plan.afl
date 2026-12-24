@@ -1,0 +1,61 @@
+afl 1
+import "@af/git@1" as git
+
+workflow readonly_codebase_plan {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    branch: git.Branch = "main"
+    research_report_ref: ArtifactRef
+    planning_brief: Text
+  }
+
+  limits {
+    max_wall: 60m
+    max_active_wall: 50m
+    max_cost_usd: 1
+  }
+
+  step codebase = call git.snapshot_repo@1(
+    repo: in.repo
+    branch: in.branch
+    history: "shallow:64"
+    timeout: 2m
+  )
+
+  agent neon_planner {
+    provider: env.agy_neon
+    timeout: 8m
+    read_only: true
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  agent astra_evaluator {
+    provider: env.codex_astra
+    timeout: 8m
+    read_only: true
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/EvalVerdict"
+  }
+
+  context plan_ctx {
+    include: [in.planning_brief]
+    filesystem: {
+      cwd: "repo"
+      entries: {
+        "repo": { source: codebase.tree_ref, access: read_only }
+        "docs/ci_research_report.md": { source: in.research_report_ref, access: read_only }
+      }
+    }
+    max_tokens: 48000
+    on_overflow: truncate_tail
+  }
+
+  step draft = agent.run(agent: neon_planner, context: plan_ctx)
+  step verdict = agent.run(agent: astra_evaluator, context: plan_ctx, input: { plan: draft })
+
+  outputs {
+    commit_sha: codebase.commit_sha
+    accepted: verdict.accepted
+  }
+}
