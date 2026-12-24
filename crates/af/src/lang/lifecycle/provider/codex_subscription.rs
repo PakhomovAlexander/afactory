@@ -317,8 +317,7 @@ impl Subscription<'_> {
             .and_then(|ctx| ctx.get("filesystem"))
             .is_some();
         if allow_filesystem {
-            verify_codex_code_mode_host(&config.executable)
-                .map_err(Error::AgentDiagnostic)?;
+            verify_codex_code_mode_host(&config.executable).map_err(Error::AgentDiagnostic)?;
         }
         let workspace = super::filesystem::materialize(
             arguments,
