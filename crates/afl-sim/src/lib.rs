@@ -292,17 +292,6 @@ pub struct CaseReport {
 impl Suite {
     pub fn parse(source: &str) -> Result<Self> {
         let suite: Self = serde_json::from_str(source).map_err(|e| fail("E0801", e.to_string()))?;
-        if matches!(suite.schema, SuiteSchema::V1)
-            && suite
-                .cases
-                .iter()
-                .any(|case| case.cumulative_diff_proofs.is_some())
-        {
-            return Err(fail(
-                "E0801",
-                "cumulative_diff_proofs requires afl/sim-suite@2",
-            ));
-        }
         for case in &suite.cases {
             if let Some(fixtures) = &case.cumulative_diff_proofs {
                 engine::cumulative_diff::validate_fixtures(fixtures)?;

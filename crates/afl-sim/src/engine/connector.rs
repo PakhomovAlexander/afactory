@@ -681,7 +681,13 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
             .get("context")
             .and_then(|context| context.get("filesystem"))
             .and_then(Value::as_object);
-        if actual != Some(expected) {
+        let matches = actual.is_some_and(|actual| {
+            actual.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|(key, value)| actual.get(key) == Some(value))
+        });
+        if !matches {
             return Err(fail(
                 "E0805",
                 format!("{frame}: expect_filesystem differs from evaluated filesystem"),

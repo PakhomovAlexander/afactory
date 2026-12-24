@@ -730,23 +730,25 @@ impl<'a> Execution<'a> {
                     for (mount_path, entry) in object(&fs["entries"]) {
                         let source = self.value(&entry["source"], scope, path)?;
                         let kind = text(&entry["kind"]);
-                        if kind == "artifact_file"
-                            && let Some(parsed) = source
+                        if kind == "artifact_file" {
+                            if let Some(parsed) = source
                                 .as_str()
                                 .and_then(afl_ir::value::ArtifactRef::parse)
-                            && matches!(
-                                parsed.media_type.as_str(),
-                                "application/vnd.afl.local-tree+json"
-                                    | "application/vnd.afl.fs-dir+json"
-                            )
-                        {
-                            return Err(fail(
-                                "E_FILESYSTEM_MOUNT_ERROR",
-                                format!(
-                                    "{frame}: generic ArtifactRef mount `{mount_path}` cannot carry structured media type `{}`",
-                                    parsed.media_type
-                                ),
-                            ));
+                            {
+                                if matches!(
+                                    parsed.media_type.as_str(),
+                                    "application/vnd.afl.local-tree+json"
+                                        | "application/vnd.afl.fs-dir+json"
+                                ) {
+                                    return Err(Stop::Invalid(fail(
+                                        "E_FILESYSTEM_MOUNT_ERROR",
+                                        format!(
+                                            "{frame}: generic ArtifactRef mount `{mount_path}` cannot carry structured media type `{}`",
+                                            parsed.media_type
+                                        ),
+                                    )));
+                                }
+                            }
                         }
                         let mut resolved = json!({
                             "kind": kind,
