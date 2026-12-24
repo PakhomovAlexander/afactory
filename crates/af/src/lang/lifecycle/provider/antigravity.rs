@@ -339,13 +339,27 @@ impl Antigravity<'_> {
         }))?;
         stdin_bytes.push(b'\n');
 
+        let workspace = super::filesystem::materialize(
+            arguments,
+            config.artifact_directory.as_deref(),
+            self.local_git.as_ref(),
+            deadline,
+            call,
+        )?;
+        let work_dir = workspace
+            .as_ref()
+            .map(|w| w.cwd.as_path())
+            .unwrap_or_else(|| scratch.path());
         let mut command = Command::new(&config.executable);
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &home_dir)
             .env("TMPDIR", scratch.path())
-            .current_dir(scratch.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .current_dir(work_dir)
             .args([
                 "--input-format",
                 "stream-json",
@@ -372,6 +386,9 @@ impl Antigravity<'_> {
             config.max_stream_bytes,
         );
         let transcript = Transcript::parse(&capture.stdout, &config.model, allow_filesystem);
+        if let Some(ws) = &workspace {
+            ws.verify_integrity()?;
+        }
         remove_transcripts(
             &config.antigravity_home,
             transcript.conversation_id.as_deref(),
@@ -692,7 +709,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":120,"output_tokens":30,"thinking_tokens":10,"total_tokens":160}}}"#,
             "\n"
         );
-        let parsed = Transcript::parse(stream.as_bytes(), "gemini-4-neon-high");
+        let parsed = Transcript::parse(stream.as_bytes(), "gemini-4-neon-high", false);
         assert!(!parsed.invalid && parsed.completed);
         assert_eq!(parsed.conversation_id.as_deref(), Some("conv-1"));
         assert_eq!(parsed.usage, Some((120, 40)));
@@ -707,7 +724,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(substituted.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(substituted.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         let trailing = concat!(
             r#"{"event":"init","conversation_id":"conv-3","init":{"model":"gemini-4-neon-high"}}"#,
@@ -717,13 +734,13 @@ mod tests {
             r#"{"event":"step_update","step_update":{"step":2}}"#,
             "\n"
         );
-        let parsed_trailing = Transcript::parse(trailing.as_bytes(), "gemini-4-neon-high");
+        let parsed_trailing = Transcript::parse(trailing.as_bytes(), "gemini-4-neon-high", false);
         assert!(parsed_trailing.invalid);
         assert_eq!(parsed_trailing.usage, Some((10, 5)));
 
         // Missing init, missing model, and empty model must all be rejected.
         let missing_init = r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#;
-        assert!(Transcript::parse(missing_init.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(missing_init.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         let missing_model = concat!(
             r#"{"event":"init","conversation_id":"conv-4","init":{}}"#,
@@ -731,7 +748,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(missing_model.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(missing_model.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         let empty_model = concat!(
             r#"{"event":"init","conversation_id":"conv-5","init":{"model":""}}"#,
@@ -739,7 +756,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(empty_model.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(empty_model.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         // Failed result with valid nonzero usage must retain reported usage for accounting.
         let failed_with_usage = concat!(
@@ -748,7 +765,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"ERROR","error":"quota exceeded","usage":{"input_tokens":42,"output_tokens":8,"total_tokens":50}}}"#,
             "\n"
         );
-        let parsed_failed = Transcript::parse(failed_with_usage.as_bytes(), "gemini-4-neon-high");
+        let parsed_failed = Transcript::parse(failed_with_usage.as_bytes(), "gemini-4-neon-high", false);
         assert!(parsed_failed.invalid);
         assert!(!parsed_failed.usage_ambiguous);
         assert_eq!(parsed_failed.usage, Some((42, 8)));

@@ -320,7 +320,21 @@ impl Subscription<'_> {
             verify_codex_code_mode_host(&config.executable)
                 .map_err(|msg| Error::AgentDiagnostic(msg))?;
         }
+        let workspace = super::filesystem::materialize(
+            arguments,
+            config.artifact_directory.as_deref(),
+            self.local_git.as_ref(),
+            deadline,
+            call,
+        )?;
         let mut command = self.command(scratch.path());
+        if let Some(ws) = &workspace {
+            command
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .current_dir(&ws.cwd);
+        }
         command
             .args([
                 "--ask-for-approval",
@@ -400,6 +414,9 @@ impl Subscription<'_> {
             config.max_stream_bytes,
         );
         let transcript = Transcript::parse(&capture.stdout, allow_filesystem);
+        if let Some(ws) = &workspace {
+            ws.verify_integrity()?;
+        }
         let usage = transcript.usage.and_then(|(input, output)| {
             Some(Allowance {
                 cost_microusd: 0,
@@ -755,7 +772,7 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"item.updated","item":{"type":"reasoning","text":"trailing"}}"#,
         "\n"
     );
-    let parsed = Transcript::parse(trailing.as_bytes());
+    let parsed = Transcript::parse(trailing.as_bytes(), false);
     assert!(parsed.invalid);
 
     // Pre-turn startup diagnostics (e.g. disabled code-mode host) before turn.started are allowed,
@@ -772,7 +789,7 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
         "\n"
     );
-    let parsed_notice = Transcript::parse(pre_turn_notice.as_bytes());
+    let parsed_notice = Transcript::parse(pre_turn_notice.as_bytes(), false);
     assert!(!parsed_notice.invalid && parsed_notice.completed);
     assert_eq!(parsed_notice.usage, Some((10, 5)));
 
@@ -784,5 +801,5 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
         "\n"
     );
-    assert!(Transcript::parse(mid_turn_error.as_bytes()).invalid);
+    assert!(Transcript::parse(mid_turn_error.as_bytes(), false).invalid);
 }

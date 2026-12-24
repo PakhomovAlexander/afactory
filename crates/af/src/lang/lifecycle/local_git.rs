@@ -337,6 +337,130 @@ impl LocalGit<'_> {
         Ok((tree_ref, patch_ref))
     }
 
+    pub(super) fn materialize_repo_tree(
+        &self,
+        tree_ref: &str,
+        target_dir: &Path,
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> reducer::Result<()> {
+        let (tree, _diff, pack, _overlay) = self.load_tree(tree_ref)?;
+        verify_program(&self.config.git).map_err(binding_error)?;
+        fs::create_dir_all(target_dir).map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir")
+        })?;
+        let run_git = |args: &[&str], stdin_bytes: Option<&[u8]>| -> reducer::Result<Vec<u8>> {
+            let mut cmd = std::process::Command::new(&self.config.git);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .current_dir(target_dir)
+                .args(args);
+            let out = af_process::run_supervised_captured_bounded_until(
+                &mut cmd,
+                stdin_bytes.map(|b| b.to_vec()),
+                deadline,
+                af_process::ExitPolicy::KillProcessGroup,
+                Some(call.cancellation),
+                MAX_PACK,
+            );
+            if !out.status.is_ok_and(|s| s.success()) || out.truncation.is_truncated() {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: sanitized git materialization command failed",
+                ));
+            }
+            Ok(out.stdout)
+        };
+        run_git(&["init", "--quiet"], None)?;
+        run_git(&["unpack-objects", "--strict"], Some(&pack))?;
+        let resolved_tree = String::from_utf8(run_git(
+            &["rev-parse", "--verify", &format!("{}^{{tree}}", tree.commit_sha)],
+            None,
+        )?)
+        .map_err(|_| reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 tree sha"))?;
+        if resolved_tree.trim() != tree.git_tree_sha {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: commit_sha does not resolve to declared git_tree_sha",
+            ));
+        }
+        // Pre-extraction tree inspection: reject gitlinks, escaping symlinks, .git collisions,
+        // and intra-tree case-folded collisions.
+        let ls_tree = run_git(&["ls-tree", "-r", "-z", &tree.git_tree_sha], None)?;
+        let mut folded_seen = BTreeSet::new();
+        for record in ls_tree.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: malformed ls-tree entry",
+                ));
+            };
+            let meta = std::str::from_utf8(&record[..tab]).map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 ls-tree metadata")
+            })?;
+            let rel_path = std::str::from_utf8(&record[tab + 1..]).map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 tree path")
+            })?;
+            let mode = meta.split_whitespace().next().unwrap_or("");
+            if mode == "160000" {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: gitlink/submodule rejected in RepoTree",
+                ));
+            }
+            if rel_path
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case(".git") || seg == ".." || seg == ".")
+            {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: unsafe path or .git collision in RepoTree",
+                ));
+            }
+            if !folded_seen.insert(rel_path.to_lowercase()) {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision in RepoTree",
+                ));
+            }
+            if mode == "120000" {
+                let obj_sha = meta.split_whitespace().nth(2).unwrap_or("");
+                let target_bytes = run_git(&["cat-file", "blob", obj_sha], None)?;
+                let target = std::str::from_utf8(&target_bytes).map_err(|_| {
+                    reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 symlink target")
+                })?;
+                if target.starts_with('/') {
+                    return Err(reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: absolute symlink rejected in RepoTree",
+                    ));
+                }
+                let mut parts: Vec<&str> = rel_path.split('/').collect();
+                parts.pop();
+                for seg in target.split('/') {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            if parts.pop().is_none() {
+                                return Err(reducer::Error::Invalid(
+                                    "E_FILESYSTEM_MOUNT_ERROR: escaping symlink rejected in RepoTree",
+                                ));
+                            }
+                        }
+                        normal => parts.push(normal),
+                    }
+                }
+            }
+        }
+        run_git(&["checkout", "--quiet", "--detach", &tree.commit_sha], None)?;
+        // Delete any hooks and synthesize minimal .git/config exclusively from trusted constants.
+        let hooks_dir = target_dir.join(".git/hooks");
+        if hooks_dir.is_dir() {
+            let _ = fs::remove_dir_all(&hooks_dir);
+        }
+        let minimal_config = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tpager = cat\n[protocol \"file\"]\n\tallow = never\n[submodule]\n\trecurse = false\n";
+        fs::write(target_dir.join(".git/config"), minimal_config).map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: failed to synthesize .git/config")
+        })?;
+        Ok(())
+    }
+
     fn snapshot_repo(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
         let repository = &self.config.repository;
         canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;

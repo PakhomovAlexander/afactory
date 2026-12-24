@@ -35,7 +35,8 @@ fn fail(code: &'static str, message: impl Into<String>) -> Failure {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Suite {
-    schema: SuiteSchema,
+    #[serde(rename = "schema")]
+    _schema: SuiteSchema,
     pub scenario: String,
     mocks_mode: Mode,
     policy: Object,
