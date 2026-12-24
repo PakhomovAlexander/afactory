@@ -312,6 +312,14 @@ impl Subscription<'_> {
             .into());
         }
 
+        let allow_filesystem = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("filesystem"))
+            .is_some();
+        if allow_filesystem {
+            verify_codex_code_mode_host(&config.executable)
+                .map_err(|msg| Error::AgentDiagnostic(msg))?;
+        }
         let mut command = self.command(scratch.path());
         command
             .args([
@@ -340,7 +348,11 @@ impl Subscription<'_> {
                 "-c",
                 "features.memories=false",
                 "-c",
-                "features.shell_tool=false",
+                if allow_filesystem {
+                    "features.shell_tool=true"
+                } else {
+                    "features.shell_tool=false"
+                },
                 "-c",
                 "features.shell_snapshot=false",
                 "-c",
@@ -352,9 +364,17 @@ impl Subscription<'_> {
                 "-c",
                 "features.view_image=false",
                 "-c",
-                "features.code_mode=false",
+                if allow_filesystem {
+                    "features.code_mode=true"
+                } else {
+                    "features.code_mode=false"
+                },
                 "-c",
-                "features.code_mode_host=false",
+                if allow_filesystem {
+                    "features.code_mode_host=true"
+                } else {
+                    "features.code_mode_host=false"
+                },
                 "exec",
                 "--json",
                 "--ephemeral",
@@ -379,7 +399,7 @@ impl Subscription<'_> {
             Some(call.cancellation),
             config.max_stream_bytes,
         );
-        let transcript = Transcript::parse(&capture.stdout);
+        let transcript = Transcript::parse(&capture.stdout, allow_filesystem);
         let usage = transcript.usage.and_then(|(input, output)| {
             Some(Allowance {
                 cost_microusd: 0,
@@ -485,6 +505,43 @@ impl Adapter for Subscription<'_> {
     }
 }
 
+fn verify_codex_code_mode_host(codex_executable: &std::path::Path) -> std::result::Result<(), String> {
+    let dir = codex_executable.parent().ok_or_else(|| {
+        "E_HELPER_BINARY_MISSING: codex executable has no parent directory".to_owned()
+    })?;
+    let helper = dir.join("codex-code-mode-host");
+    let meta = std::fs::symlink_metadata(&helper).map_err(|_| {
+        format!(
+            "E_HELPER_BINARY_MISSING: required helper `{}` is absent",
+            helper.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "E_HELPER_BINARY_INVALID: `{}` must be a regular file (not a symlink/dir)",
+            helper.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: `{}` is not executable",
+                helper.display()
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: `{}` must not be writable by group or other",
+                helper.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Transcript {
     started: bool,
@@ -495,7 +552,7 @@ struct Transcript {
 }
 
 impl Transcript {
-    fn parse(stdout: &[u8]) -> Self {
+    fn parse(stdout: &[u8], allow_filesystem: bool) -> Self {
         let mut turn = Self::default();
         for line in stdout
             .split(|byte| *byte == b'\n')
@@ -524,6 +581,10 @@ impl Transcript {
                     Some("item.started" | "item.updated" | "item.completed"),
                     Some("reasoning" | "agent_message"),
                 ) if !turn.completed => {}
+                (
+                    Some("item.started" | "item.updated" | "item.completed"),
+                    Some("command_execution" | "code_mode_execution"),
+                ) if allow_filesystem && !turn.completed => {}
                 (Some("item.completed"), Some("error"))
                     if !turn.started && !turn.completed && turn.reply.is_none() => {}
                 (Some("thread.started"), _) if !turn.started && !turn.completed => {}

@@ -294,28 +294,40 @@ impl Antigravity<'_> {
         let home_dir = resolve_attempt_home(&config.antigravity_home, scratch.path())
             .ok_or(Error::ConfinementUnavailable)?;
         let settings_path = scratch.path().join("settings.json");
-        let settings_json = json!({
-            "permissions": {
-                "allow": [],
-                "deny": [
-                    "command(*)",
-                    "read_file(*)",
-                    "write_file(*)",
-                    "mcp(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                    "view_file(*)",
-                    "view_file_outline(*)",
-                    "view_code_item(*)",
-                    "find_by_name(*)",
-                    "grep_search(*)",
-                    "list_dir(*)",
-                    "list_resources(*)",
-                    "read_resource(*)",
-                    "search_web(*)"
-                ]
-            }
-        });
+        let allow_filesystem = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("filesystem"))
+            .is_some();
+        let settings_json = if allow_filesystem {
+            json!({
+                "permissions": {
+                    "allow": [
+                        "read_file(*)",
+                        "command(*)"
+                    ],
+                    "deny": [
+                        "write_file(*)",
+                        "mcp(*)",
+                        "read_url(*)",
+                        "execute_url(*)"
+                    ]
+                }
+            })
+        } else {
+            json!({
+                "permissions": {
+                    "allow": [],
+                    "deny": [
+                        "command(*)",
+                        "read_file(*)",
+                        "write_file(*)",
+                        "mcp(*)",
+                        "read_url(*)",
+                        "execute_url(*)"
+                    ]
+                }
+            })
+        };
         fs::write(&settings_path, settings_json.to_string())
             .map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");
@@ -359,7 +371,7 @@ impl Antigravity<'_> {
             Some(call.cancellation),
             config.max_stream_bytes,
         );
-        let transcript = Transcript::parse(&capture.stdout, &config.model);
+        let transcript = Transcript::parse(&capture.stdout, &config.model, allow_filesystem);
         remove_transcripts(
             &config.antigravity_home,
             transcript.conversation_id.as_deref(),
@@ -528,7 +540,7 @@ struct Transcript {
 }
 
 impl Transcript {
-    fn parse(stdout: &[u8], expected_model: &str) -> Self {
+    fn parse(stdout: &[u8], expected_model: &str, allow_filesystem: bool) -> Self {
         let mut turn = Self::default();
         for line in stdout
             .split(|byte| *byte == b'\n')
@@ -561,11 +573,27 @@ impl Transcript {
                     }
                 }
                 Some("step_update") if !turn.completed => {
-                    if let Some(step) = event.get("step_update")
-                        && (step.get("tool_call").is_some_and(|v| !v.is_null())
-                            || step.get("tool_name").is_some_and(|v| !v.is_null()))
-                    {
-                        turn.invalid = true;
+                    if let Some(step) = event.get("step_update") {
+                        let tool_name = step
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                step.get("tool_call")
+                                    .and_then(|tc| tc.get("name"))
+                                    .and_then(Value::as_str)
+                            });
+                        let has_tool = step.get("tool_call").is_some_and(|v| !v.is_null())
+                            || step.get("tool_name").is_some_and(|v| !v.is_null());
+                        if has_tool {
+                            let permitted = allow_filesystem
+                                && matches!(
+                                    tool_name,
+                                    Some("read_file" | "run_command" | "finish")
+                                );
+                            if !permitted {
+                                turn.invalid = true;
+                            }
+                        }
                     }
                 }
                 Some("result") if !turn.completed => {

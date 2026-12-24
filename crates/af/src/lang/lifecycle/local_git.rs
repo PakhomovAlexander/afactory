@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use super::{Result, State, digest, digest_name, host, open_regular, refused};
 
+pub(super) const SNAPSHOT: &str = "@af/git@1.snapshot_repo@1";
 pub(super) const CHECKOUT: &str = "@af/git@1.checkout_worktree@1";
 pub(super) const SEAL: &str = "@af/git@1.seal_snapshot@1";
 pub(super) const RELEASE: &str = "@af/git@1.release_worktree@1";
@@ -43,7 +44,7 @@ struct CheckoutDescriptor<'a> {
 }
 
 pub(super) fn handles(operation: &str) -> bool {
-    matches!(operation, CHECKOUT | SEAL | RELEASE | CHECK)
+    matches!(operation, SNAPSHOT | CHECKOUT | SEAL | RELEASE | CHECK)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,6 +118,39 @@ pub(super) struct SourceBinding<'a> {
 impl LocalGit<'_> {
     pub(super) fn authorize(&self, call: &Call<'_>) -> reducer::Result<()> {
         match call.operation {
+            SNAPSHOT => {
+                if let Some(branch) = call.arguments.get("branch").and_then(Value::as_str) {
+                    if !self.config.branches.contains(branch) {
+                        return Err(reducer::Error::Invalid(
+                            "local Git branch is not admitted for snapshot_repo",
+                        ));
+                    }
+                } else if let Some(sha) = call.arguments.get("commit_sha").and_then(Value::as_str) {
+                    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(reducer::Error::Invalid(
+                            "snapshot_repo commit_sha must be a 40-char hex SHA-1",
+                        ));
+                    }
+                } else {
+                    return Err(reducer::Error::Invalid(
+                        "snapshot_repo requires branch or commit_sha",
+                    ));
+                }
+                if let Some(history) = call.arguments.get("history").and_then(Value::as_str) {
+                    let ok = history == "none"
+                        || history == "full"
+                        || history
+                            .strip_prefix("shallow:")
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .is_some_and(|n| (1..=1024).contains(&n));
+                    if !ok {
+                        return Err(reducer::Error::Invalid(
+                            "E_INVALID_INPUT: snapshot_repo history must be none, full, or shallow:N (1..=1024)",
+                        ));
+                    }
+                }
+                Ok(())
+            }
             CHECKOUT if self.config.branches.contains(field(call, "branch")?) => Ok(()),
             SEAL | RELEASE => Ok(()),
             CHECK if self.config.profiles.contains_key(field(call, "profile")?) => Ok(()),
@@ -303,6 +337,53 @@ impl LocalGit<'_> {
         Ok((tree_ref, patch_ref))
     }
 
+    fn snapshot_repo(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
+        let repository = &self.config.repository;
+        canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
+        let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
+        let target_ref = call
+            .arguments
+            .get("branch")
+            .and_then(Value::as_str)
+            .or_else(|| call.arguments.get("commit_sha").and_then(Value::as_str))
+            .ok_or(reducer::Error::Invalid(
+                "snapshot_repo requires branch or commit_sha",
+            ))?;
+        let (commit_sha, git_tree_sha, pack) = source
+            .capture_branch_pack(
+                &self.config.git,
+                target_ref,
+                MAX_PACK,
+                deadline,
+                call.cancellation,
+            )
+            .map_err(|error| {
+                reducer::Error::Reference(format!("local Git snapshot_repo capture: {error}"))
+            })?;
+        if commit_sha.len() != 40 || git_tree_sha.len() != 40 {
+            return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
+        }
+        let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
+        let tree = OverlayTree {
+            schema: "afl-local-tree/1".into(),
+            base_tree_ref: pack_id,
+            base_sha: commit_sha.clone(),
+            commit_sha: commit_sha.clone(),
+            git_tree_sha: git_tree_sha.clone(),
+            diff_ref: digest(&[]),
+            changed_paths: Vec::new(),
+        };
+        let (tree_ref, _) = self
+            .artifacts()
+            .save_tree(&tree, &[])
+            .map_err(binding_error)?;
+        Ok(json!({
+            "tree_ref": tree_ref,
+            "commit_sha": commit_sha,
+            "git_tree_sha": git_tree_sha,
+        }))
+    }
+
     fn checkout(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
         let repository = &self.config.repository;
         canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
@@ -359,6 +440,10 @@ impl LocalGit<'_> {
             .ok_or(reducer::Error::Deadline)?;
         // Validate any patch and the run-owned input references before opening an overlay.
         match call.operation {
+            SNAPSHOT => {
+                verify_program(&self.config.git).map_err(binding_error)?;
+                self.snapshot_repo(call, deadline)
+            }
             CHECKOUT => {
                 verify_program(&self.config.git).map_err(binding_error)?;
                 self.checkout(call, deadline)
