@@ -342,7 +342,7 @@ impl LocalGit<'_> {
         tree_ref: &str,
         target_dir: &Path,
         deadline: Instant,
-        call: &Call<'_>,
+        cancellation: &std::sync::atomic::AtomicBool,
     ) -> reducer::Result<()> {
         let (tree, _diff, pack, _overlay) = self.load_tree(tree_ref)?;
         verify_program(&self.config.git).map_err(binding_error)?;
@@ -363,7 +363,7 @@ impl LocalGit<'_> {
                 stdin_bytes.map(|b| b.to_vec()),
                 deadline,
                 af_process::ExitPolicy::KillProcessGroup,
-                Some(call.cancellation),
+                Some(cancellation),
                 MAX_PACK,
             );
             if !out.status.is_ok_and(|s| s.success()) || out.truncation.is_truncated() {

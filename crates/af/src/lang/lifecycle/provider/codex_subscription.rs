@@ -325,7 +325,7 @@ impl Subscription<'_> {
             config.artifact_directory.as_deref(),
             self.local_git.as_ref(),
             deadline,
-            call,
+            call.cancellation,
         )?;
         let mut command = self.command(scratch.path());
         if let Some(ws) = &workspace {

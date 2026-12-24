@@ -5,11 +5,11 @@ use std::{
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::atomic::AtomicBool,
     time::Instant,
 };
 
 use af_connector::Error;
-use afl_engine::reducer::execution::Call;
 use afl_ir::value::ArtifactRef;
 use serde::Deserialize;
 use serde_json::Value;
@@ -71,7 +71,7 @@ pub(super) fn materialize(
     artifact_directory: Option<&Path>,
     local_git: Option<&LocalGit<'_>>,
     deadline: Instant,
-    call: &Call<'_>,
+    cancellation: &AtomicBool,
 ) -> Result<Option<MaterializedWorkspace>, Error> {
     let Some(fs_obj) = arguments
         .get("context")
@@ -155,7 +155,7 @@ pub(super) fn materialize(
                         "E_FILESYSTEM_MOUNT_ERROR: local_git adapter required for repo_tree mount".into(),
                     )
                 })?;
-                git.materialize_repo_tree(source_str, &target, deadline, call)
+                git.materialize_repo_tree(source_str, &target, deadline, cancellation)
                     .map_err(|err| {
                         Error::AgentDiagnostic(format!("E_FILESYSTEM_MOUNT_ERROR: {err:?}"))
                     })?;
@@ -492,15 +492,8 @@ mod tests {
                 }
             }
         });
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let call = Call {
-            frame: "test",
-            operation: "@std/agent@1.run@1",
-            arguments: &args,
-            timeout: std::time::Duration::from_secs(30),
-            cancellation: &cancel,
-        };
-        let err = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &call)
+        let cancel = AtomicBool::new(false);
+        let err = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &cancel)
             .err()
             .expect("must reject RepoTree media type on generic artifact_file");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
@@ -542,15 +535,8 @@ mod tests {
                 }
             }
         });
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let call = Call {
-            frame: "test",
-            operation: "@std/agent@1.run@1",
-            arguments: &args,
-            timeout: std::time::Duration::from_secs(30),
-            cancellation: &cancel,
-        };
-        let ws = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &call)
+        let cancel = AtomicBool::new(false);
+        let ws = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &cancel)
             .unwrap()
             .expect("workspace materialized");
         assert!(ws.cwd.join("docs/a.md").is_file());
@@ -573,7 +559,7 @@ mod tests {
                 }
             }
         });
-        let err = materialize(&bad_args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &call)
+        let err = materialize(&bad_args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &cancel)
             .err()
             .expect("dangling filtered symlink must fail");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));

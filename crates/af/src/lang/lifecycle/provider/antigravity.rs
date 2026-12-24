@@ -344,7 +344,7 @@ impl Antigravity<'_> {
             config.artifact_directory.as_deref(),
             self.local_git.as_ref(),
             deadline,
-            call,
+            call.cancellation,
         )?;
         let work_dir = workspace
             .as_ref()
