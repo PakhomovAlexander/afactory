@@ -161,7 +161,7 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
                 json!({"$uri": normalize_uri(value.as_str().ok_or("expected decision URI")?)?}),
             );
         }
-        "ArtifactRef" => "$artifact_ref",
+        "ArtifactRef" | "@af/git@1.RepoTree" | "@std/fs@1.DirRef" => "$artifact_ref",
         "ManifestRef" => {
             let fields = value.as_object().ok_or("expected manifest reference")?;
             if fields.len() != 4 {

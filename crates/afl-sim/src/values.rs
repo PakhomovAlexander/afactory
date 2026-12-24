@@ -42,6 +42,14 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
                 .as_str()
                 .and_then(afl_ir::value::ArtifactRef::parse)
                 .is_some(),
+            "@af/git@1.RepoTree" => value
+                .as_str()
+                .and_then(afl_ir::value::ArtifactRef::parse)
+                .is_some_and(|r| r.media_type == "application/vnd.afl.local-tree+json"),
+            "@std/fs@1.DirRef" => value
+                .as_str()
+                .and_then(afl_ir::value::ArtifactRef::parse)
+                .is_some_and(|r| r.media_type == "application/vnd.afl.fs-dir+json"),
             "Uri" | "@std/types@1.Url" => {
                 value.as_str().is_some_and(|s| url::Url::parse(s).is_ok())
             }

@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use afl_lang::{Span, ast::*};
 use serde_json::{Value as Json, json};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::authority::{DecisionRequest, list};
 use crate::catalog::{self, AGENT};
@@ -27,6 +28,7 @@ const AGENT_PROPS: &[&str] = &[
     "role",
     "placement",
     "read_only",
+    "filesystem_access",
     "tools",
     "memory",
     "result_schema",
@@ -71,6 +73,53 @@ fn parse_execution_mode(expr: &Expression<'_>) -> Result<Option<&'static str>> {
             "execution_mode must be \"sync\" or \"suspend_wait\"",
         )),
     }
+}
+
+fn parse_filesystem_access(expr: &Expression<'_>) -> Result<&'static str> {
+    match name_value(expr)? {
+        "none" => Ok("none"),
+        "read_only" => Ok("read_only"),
+        "read_write" => Ok("read_write"),
+        _ => Err(error(
+            "E0201",
+            expr.span,
+            "filesystem_access must be none, read_only, or read_write",
+        )),
+    }
+}
+
+fn validate_nfc_relative_posix_path(path: &str, span: Span) -> Result<()> {
+    if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+        return Err(error(
+            "E0201",
+            span,
+            format!("filesystem path `{path}` must be a non-empty relative POSIX path without leading or trailing `/`"),
+        ));
+    }
+    if path.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(error(
+            "E0201",
+            span,
+            format!("filesystem path `{path}` contains NUL or control characters"),
+        ));
+    }
+    if !path.is_nfc() {
+        return Err(error(
+            "E0201",
+            span,
+            format!("filesystem path `{path}` must be NFC-normalized"),
+        ));
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(error(
+                "E0201",
+                span,
+                format!("filesystem path `{path}` must not contain empty, `.`, or `..` segments"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -465,6 +514,34 @@ impl<'s> Compiler<'s> {
                 span,
                 "credentialed repo requires VerifiedOp or within policy.allowed_repos",
             ));
+        }
+        if package == catalog::GIT && name == "snapshot_repo" && version == "1" {
+            let has_branch = args.contains_key("branch");
+            let has_commit = args.contains_key("commit_sha");
+            if has_branch == has_commit {
+                return Err(error(
+                    "E0201",
+                    span,
+                    "git.snapshot_repo@1 requires exactly one of `branch` or `commit_sha`",
+                ));
+            }
+            if let Some(history_expr) = props.get("history")
+                && let Some(history) = string(history_expr)
+            {
+                let valid = history == "none"
+                    || history == "full"
+                    || history
+                        .strip_prefix("shallow:")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|n| (1..=1024).contains(&n));
+                if !valid {
+                    return Err(error(
+                        "E0201",
+                        history_expr.span,
+                        "git.snapshot_repo@1 `history` must be \"none\", \"full\", or \"shallow:N\" (1..=1024)",
+                    ));
+                }
+            }
         }
         if op.observation
             && package == catalog::BENCH
@@ -1225,6 +1302,35 @@ impl<'s> Compiler<'s> {
         if let Some(schema) = props.get("result_schema") {
             result_schema(schema)?;
         }
+        let read_only = props
+            .get("read_only")
+            .map(|expr| match expr.kind {
+                ExpressionKind::Literal(Literal::Bool(value)) => Ok(value),
+                _ => Err(error(
+                    "E0201",
+                    expr.span,
+                    "read_only must be a Boolean literal",
+                )),
+            })
+            .transpose()?
+            .unwrap_or(false);
+        if let Some(fs_expr) = props.get("filesystem_access") {
+            let mode = parse_filesystem_access(fs_expr)?;
+            if read_only && mode == "read_write" {
+                return Err(error(
+                    "E0201",
+                    fs_expr.span,
+                    "read_only: true conflicts with filesystem_access: read_write",
+                ));
+            }
+            if mode == "read_write" {
+                return Err(error(
+                    "E0901",
+                    fs_expr.span,
+                    "filesystem_access: read_write is deferred beyond Phase 1",
+                ));
+            }
+        }
         Ok(props)
     }
 
@@ -1367,6 +1473,20 @@ impl<'s> Compiler<'s> {
             }
             tools.push(id);
         }
+        let fs_access_expr = props.get("filesystem_access").copied();
+        let fs_access = fs_access_expr
+            .map(parse_filesystem_access)
+            .transpose()?
+            .unwrap_or("none");
+        if read_only && fs_access == "read_write" {
+            return Err(error(
+                "E0201",
+                fs_access_expr.map_or(span, |e| e.span),
+                "read_only: true conflicts with filesystem_access: read_write",
+            ));
+        }
+        let mut ctx_has_filesystem = false;
+        let mut ctx_has_read_write = false;
         let mut args = BTreeMap::new();
         let provider_expr = required(&props, "provider", span, "E0201")?;
         args.insert(
@@ -1374,7 +1494,38 @@ impl<'s> Compiler<'s> {
             self.expected_expr(scope, provider_expr, &Type::scalar("Provider"))?,
         );
         if let Some(expr) = props.get("context") {
-            args.insert("context", self.expected_expr(scope, expr, &Type::Context)?);
+            let ctx_val = self.expected_expr(scope, expr, &Type::Context)?;
+            ctx_has_filesystem = ctx_val.context_has_filesystem;
+            ctx_has_read_write = ctx_val.context_has_read_write;
+            args.insert("context", ctx_val);
+        }
+        if (read_only || fs_access == "read_only") && ctx_has_read_write {
+            return Err(error(
+                "E0201",
+                span,
+                "read_only agent cannot mount a read_write context.filesystem entry",
+            ));
+        }
+        if fs_access == "none" && ctx_has_filesystem {
+            return Err(error(
+                "E0407",
+                span,
+                "agent with filesystem_access: none cannot use a context with filesystem; set filesystem_access: read_only or remove context.filesystem",
+            ));
+        }
+        if fs_access != "none" && !ctx_has_filesystem {
+            return Err(error(
+                "E0407",
+                span,
+                "agent with filesystem_access requires a context declaring filesystem",
+            ));
+        }
+        if fs_access == "read_write" || ctx_has_read_write {
+            return Err(error(
+                "E0901",
+                fs_access_expr.map_or(span, |e| e.span),
+                "writable filesystem_access/entry is deferred beyond Phase 1",
+            ));
         }
         for key in ["model", "role"] {
             if let Some(expr) = props.get(key) {
@@ -1407,6 +1558,9 @@ impl<'s> Compiler<'s> {
             "timing": timing, "pc_entry": scope.pc, "completion": completion, "result_type": schema,
             "read_only": read_only, "tools": tools,
         });
+        if fs_access != "none" {
+            operands["filesystem_access"] = json!(fs_access);
+        }
         if !agent_memories.is_empty() {
             operands["memory"] = json!(agent_memories);
         }
@@ -1427,7 +1581,10 @@ impl<'s> Compiler<'s> {
         span: Span,
     ) -> Result<Value> {
         let props = properties(props)?;
-        only(&props, &["include", "mounts", "max_tokens", "on_overflow"])?;
+        only(
+            &props,
+            &["include", "mounts", "filesystem", "max_tokens", "on_overflow"],
+        )?;
         let mut include = Vec::new();
         for expr in list(props.get("include").copied(), span, "E0201")? {
             let value = self.expr(scope, expr)?;
@@ -1452,6 +1609,184 @@ impl<'s> Compiler<'s> {
         } else {
             Value::record(BTreeMap::new())
         };
+        let mut fs_trust = Trust::Top;
+        let mut fs_has_filesystem = false;
+        let mut fs_has_read_write = false;
+        let filesystem_json = if let Some(fs_expr) = props.get("filesystem") {
+            let ExpressionKind::Record(fs_items) = &fs_expr.kind else {
+                return Err(error("E0201", fs_expr.span, "filesystem must be a record"));
+            };
+            let fs_props = properties(fs_items)?;
+            only(&fs_props, &["cwd", "entries"])?;
+            let entries_expr = required(&fs_props, "entries", fs_expr.span, "E0201")?;
+            let ExpressionKind::Record(entry_items) = &entries_expr.kind else {
+                return Err(error(
+                    "E0201",
+                    entries_expr.span,
+                    "filesystem.entries must be a record",
+                ));
+            };
+            if entry_items.is_empty() {
+                return Err(error(
+                    "E0201",
+                    entries_expr.span,
+                    "filesystem.entries must not be empty",
+                ));
+            }
+            let mut entries_json = serde_json::Map::new();
+            let mut folded_paths: Vec<(Vec<String>, String)> = Vec::new();
+            let mut dir_mounts: BTreeSet<String> = BTreeSet::new();
+            for item in entry_items {
+                let raw_key = item.kind.name.kind;
+                let key = if raw_key.starts_with('"') {
+                    crate::compiler::decode(raw_key, item.kind.name.span)?
+                } else {
+                    raw_key.to_owned()
+                };
+                validate_nfc_relative_posix_path(&key, item.kind.name.span)?;
+                let folded: Vec<String> = key.split('/').map(|s| s.to_lowercase()).collect();
+                for (prev_folded, prev_key) in &folded_paths {
+                    let overlap = (prev_folded.len() <= folded.len()
+                        && folded[..prev_folded.len()] == prev_folded[..])
+                        || (folded.len() <= prev_folded.len()
+                            && prev_folded[..folded.len()] == folded[..]);
+                    if overlap {
+                        return Err(error(
+                            "E0201",
+                            item.kind.name.span,
+                            format!(
+                                "filesystem mount `{key}` collides or overlaps (case-folded) with `{prev_key}`"
+                            ),
+                        ));
+                    }
+                }
+                folded_paths.push((folded, key.clone()));
+                let ExpressionKind::Record(e_items) = &item.kind.value.kind else {
+                    return Err(error(
+                        "E0201",
+                        item.kind.value.span,
+                        "filesystem entry must be a record `{ source, access, paths? }`",
+                    ));
+                };
+                let e_props = properties(e_items)?;
+                only(&e_props, &["source", "access", "paths"])?;
+                let src_expr = required(&e_props, "source", item.kind.value.span, "E0201")?;
+                let src_val = self.expr(scope, src_expr)?;
+                let mount_kind = match &src_val.ty {
+                    Type::Scalar(s) if s == catalog::REPO_TREE => {
+                        dir_mounts.insert(key.clone());
+                        "repo_tree"
+                    }
+                    Type::Scalar(s) if s == catalog::DIR_REF => {
+                        dir_mounts.insert(key.clone());
+                        "dir_ref"
+                    }
+                    Type::Scalar(s) if s == "ArtifactRef" => "artifact_file",
+                    _ => {
+                        return Err(error(
+                            "E0201",
+                            src_expr.span,
+                            "filesystem entry source must be @af/git@1.RepoTree, @std/fs@1.DirRef, or ArtifactRef",
+                        ));
+                    }
+                };
+                let access_expr = required(&e_props, "access", item.kind.value.span, "E0201")?;
+                let access = match name_value(access_expr)? {
+                    "read_only" => "read_only",
+                    "read_write" => {
+                        fs_has_read_write = true;
+                        "read_write"
+                    }
+                    _ => {
+                        return Err(error(
+                            "E0201",
+                            access_expr.span,
+                            "filesystem entry access must be read_only or read_write",
+                        ));
+                    }
+                };
+                let paths_json = if let Some(paths_expr) = e_props.get("paths") {
+                    if mount_kind == "repo_tree" {
+                        return Err(error(
+                            "E0201",
+                            paths_expr.span,
+                            "`paths` filter is not supported on @af/git@1.RepoTree in Phase 1",
+                        ));
+                    }
+                    if mount_kind != "dir_ref" {
+                        return Err(error(
+                            "E0201",
+                            paths_expr.span,
+                            "`paths` filter is only valid on @std/fs@1.DirRef entries",
+                        ));
+                    }
+                    let items = list(Some(*paths_expr), paths_expr.span, "E0201")?;
+                    if items.is_empty() {
+                        return Err(error(
+                            "E0201",
+                            paths_expr.span,
+                            "filesystem entry `paths` filter must not be empty",
+                        ));
+                    }
+                    let mut parsed_paths = Vec::with_capacity(items.len());
+                    for p in items {
+                        let text = string(p).ok_or_else(|| {
+                            error(
+                                "E0201",
+                                p.span,
+                                "filesystem entry `paths` items must be string literals",
+                            )
+                        })?;
+                        validate_nfc_relative_posix_path(&text, p.span)?;
+                        parsed_paths.push(text);
+                    }
+                    Some(parsed_paths)
+                } else {
+                    None
+                };
+                fs_trust = fs_trust.meet(src_val.trust);
+                let mut entry_obj = json!({
+                    "kind": mount_kind,
+                    "source": src_val,
+                    "access": access,
+                });
+                if let Some(p) = paths_json {
+                    entry_obj["paths"] = json!(p);
+                }
+                entries_json.insert(key, entry_obj);
+            }
+            let logical_cwd = if let Some(cwd_expr) = fs_props.get("cwd") {
+                let cwd = string(cwd_expr).ok_or_else(|| {
+                    error("E0201", cwd_expr.span, "filesystem.cwd must be a string literal")
+                })?;
+                validate_nfc_relative_posix_path(&cwd, cwd_expr.span)?;
+                let in_dir_mount = dir_mounts.iter().any(|dir| {
+                    cwd == *dir
+                        || cwd
+                            .strip_prefix(dir.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                });
+                if !in_dir_mount {
+                    return Err(error(
+                        "E0201",
+                        cwd_expr.span,
+                        format!(
+                            "filesystem.cwd `{cwd}` must equal or lie within a mounted directory entry in exact NFC spelling"
+                        ),
+                    ));
+                }
+                cwd
+            } else {
+                ".".to_owned()
+            };
+            fs_has_filesystem = true;
+            Some(json!({
+                "cwd": logical_cwd,
+                "entries": entries_json,
+            }))
+        } else {
+            None
+        };
         let max_tokens = required(&props, "max_tokens", span, "E0701")?;
         let max_tokens = integer(max_tokens).filter(|n| *n > 0).ok_or_else(|| {
             error(
@@ -1471,9 +1806,23 @@ impl<'s> Compiler<'s> {
         }
         let trust = include
             .iter()
-            .fold(mounts.trust, |trust, value| trust.meet(value.trust));
-        self.emit(path, "context", json!({"include": include, "mounts": mounts, "max_tokens": max_tokens, "on_overflow": overflow_mode}), span)?;
-        Ok(Value::new(Type::Context, trust.meet(scope.pc), Json::Null).reference(path))
+            .fold(mounts.trust.meet(fs_trust), |trust, value| {
+                trust.meet(value.trust)
+            });
+        let mut operands = json!({
+            "include": include,
+            "mounts": mounts,
+            "max_tokens": max_tokens,
+            "on_overflow": overflow_mode,
+        });
+        if let Some(fs) = filesystem_json {
+            operands["filesystem"] = fs;
+        }
+        self.emit(path, "context", operands, span)?;
+        let mut val = Value::new(Type::Context, trust.meet(scope.pc), Json::Null).reference(path);
+        val.context_has_filesystem = fs_has_filesystem;
+        val.context_has_read_write = fs_has_read_write;
+        Ok(val)
     }
 
     fn subflow(

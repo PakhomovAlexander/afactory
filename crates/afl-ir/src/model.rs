@@ -73,7 +73,9 @@ impl Type {
             }
             (Type::Scalar(a), Type::Scalar(b))
                 if (a == "Uri" && b == "@std/types@1.Url")
-                    || (a == "Text" && b == "Identifier") =>
+                    || (a == "Text" && b == "Identifier")
+                    || (a == "ArtifactRef"
+                        && matches!(b.as_str(), "@af/git@1.RepoTree" | "@std/fs@1.DirRef")) =>
             {
                 true
             }
@@ -183,6 +185,10 @@ pub struct Value {
     pub(crate) key_provenance: KeyProvenance,
     #[serde(skip)]
     pub(crate) escaped_entry_handle: bool,
+    #[serde(skip)]
+    pub(crate) context_has_filesystem: bool,
+    #[serde(skip)]
+    pub(crate) context_has_read_write: bool,
 }
 
 impl Value {
@@ -199,6 +205,8 @@ impl Value {
             traps: false,
             key_provenance: KeyProvenance::None,
             escaped_entry_handle: false,
+            context_has_filesystem: false,
+            context_has_read_write: false,
         }
     }
 
@@ -512,8 +520,8 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@4" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@4 in identity mode".into());
+        if self.schema != "afl/ir@5" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@5 in identity mode".into());
         }
         if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])
