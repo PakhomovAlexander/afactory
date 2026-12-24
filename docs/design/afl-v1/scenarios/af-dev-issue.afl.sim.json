@@ -61,7 +61,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001003",
           "worktree_ref": "artifact:sha256:4d8a471aabda5c41976af1e73a0022dab8aba9abd74850794b048f1e899c64c5@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:d4e3d39dfe4e281dc41f05be6d7eec6e4acfe62b72f4804320e1de5ce94cbdc5@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:d4e3d39dfe4e281dc41f05be6d7eec6e4acfe62b72f4804320e1de5ce94cbdc5@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -70,7 +70,7 @@
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:1111111111111111111111111111111111111111",
-          "tree_ref": "artifact:sha256:a6452439ce852925b9c3eb553f96cc1efffc989856ba4344d013aa34044d3df0@application/vnd.af.tree:4096",
+          "tree_ref": "artifact:sha256:a6452439ce852925b9c3eb553f96cc1efffc989856ba4344d013aa34044d3df0@application/vnd.afl.local-tree+json:4096",
           "diff_ref": "artifact:sha256:61ce3703d8ec56ceb2a64390605c334693bf3f345686fed1153849c018668643@text/x-patch:3200",
           "diff_digest": "sha256:6e7aa8ca041dc3358b05156ee127c3bcaec7f0a1a883a6e67dea63ed4f2a63a5",
           "changed_paths": [
@@ -99,7 +99,7 @@
         },
         "dev_loop@1/snap": {
           "commit_sha": "sha1:2222222222222222222222222222222222222222",
-          "tree_ref": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.af.tree:4200",
+          "tree_ref": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.afl.local-tree+json:4200",
           "diff_ref": "artifact:sha256:685e3b8faf7f8d619e445516429b4d2b456b05261d6c81c3ba3e69cbde98b8d3@text/x-patch:7000",
           "diff_digest": "sha256:afdab0280624e374f1b349ce39cade27dd63553b69b7714f785a7fdfe84a2bdc",
           "changed_paths": [
@@ -109,7 +109,7 @@
         },
         "dev_loop@1/checks": {
           "expect_input": {
-            "tree_ref": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.af.tree:4200",
+            "tree_ref": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.afl.local-tree+json:4200",
             "profile": "task"
           },
           "passed": true,
@@ -130,7 +130,7 @@
         },
         "evaluation": {
           "expect_mounts": {
-            "candidate_tree": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.af.tree:4200",
+            "candidate_tree": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.afl.local-tree+json:4200",
             "candidate_diff": "artifact:sha256:685e3b8faf7f8d619e445516429b4d2b456b05261d6c81c3ba3e69cbde98b8d3@text/x-patch:7000"
           },
           "verdict": "pass",
@@ -198,7 +198,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001004",
           "worktree_ref": "artifact:sha256:4f719b8d2a5ee51f7f9f57e74c2df9c6143b2d045b7134315b7fbb4138aa214b@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:9d36b74204892b7df14543a1893d4000ca1276f08e1d7c0ef5cc6d2d39dce878@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:9d36b74204892b7df14543a1893d4000ca1276f08e1d7c0ef5cc6d2d39dce878@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -207,7 +207,7 @@
         },
         "dev_loop@*/snap": {
           "commit_sha": "sha1:3333333333333333333333333333333333333333",
-          "tree_ref": "artifact:sha256:aada6a2f2d1432b12f9ddbb2b41b22f52fdb5468356459b147e881d758d2b7c4@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:aada6a2f2d1432b12f9ddbb2b41b22f52fdb5468356459b147e881d758d2b7c4@application/vnd.afl.local-tree+json:1024",
           "diff_ref": "artifact:sha256:c0e020dda8a9e32dfdb7c8526d5c62bf64350a23af970e312c624f197c429b63@text/x-patch:900",
           "diff_digest": "sha256:6baf4a5bb67acb0941f67748a431fbfe952366fd6a44e8fd024f9ee75a69b0d2",
           "changed_paths": [
@@ -267,7 +267,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001005",
           "worktree_ref": "artifact:sha256:048a2f8bc9520fdd1f3f1971bed59d6c4c86c41a9725f4e4fba18aaea9fc610e@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:adf9dbeaf13f121a14a0399896cb9dbcee481d12aee752406e64d5bde22bdd48@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:adf9dbeaf13f121a14a0399896cb9dbcee481d12aee752406e64d5bde22bdd48@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -276,7 +276,7 @@
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:4444444444444444444444444444444444444444",
-          "tree_ref": "artifact:sha256:669fb3aed98000439b66ad8cb4ac7f67d573353b1a7d4ffe4738ae40460a7251@application/vnd.af.tree:1500",
+          "tree_ref": "artifact:sha256:669fb3aed98000439b66ad8cb4ac7f67d573353b1a7d4ffe4738ae40460a7251@application/vnd.afl.local-tree+json:1500",
           "diff_ref": "artifact:sha256:15191b4a6270f45f4bf20d801afa02b0da01f19267a1a29649204fa1b893270d@text/x-patch:1500",
           "diff_digest": "sha256:cc064fbce74547c65d61968be438aea21eaebb64c9c1b5421bbdc163a24cd4e2",
           "changed_paths": [
@@ -363,7 +363,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001006",
           "worktree_ref": "artifact:sha256:f7e84e7a3996ff6f4e9228c7b522be960386d58f35b0e564878c65cc8805170e@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:0fa74fb2ff69d4269ad8347f17a70b0e99dd87e97e4c81f3cae3c0961b1e5b67@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:0fa74fb2ff69d4269ad8347f17a70b0e99dd87e97e4c81f3cae3c0961b1e5b67@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -372,7 +372,7 @@
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:dc28c62696478c98271ec8855ec14641c5ff0c1b",
-          "tree_ref": "artifact:sha256:33484f1cf79f76e2475e0f2aea98ce076bcee9116a0d78699c7b876e22f4d95d@application/vnd.af.tree:100",
+          "tree_ref": "artifact:sha256:33484f1cf79f76e2475e0f2aea98ce076bcee9116a0d78699c7b876e22f4d95d@application/vnd.afl.local-tree+json:100",
           "diff_ref": "artifact:sha256:64b2ddc17cb416275c0c364800b55cd89c02a177bdefcbcea71de09545f02158@text/x-patch:100",
           "diff_digest": "sha256:9a97364413bf48216f98999f8c8fd4723a2a2b6355790a6dc2fcc156868a143c",
           "changed_paths": [
@@ -401,7 +401,7 @@
         },
         "dev_loop@1/snap": {
           "commit_sha": "sha1:55fbcfee72b46ca67986faa55144a181e565ed28",
-          "tree_ref": "artifact:sha256:3f984e23e7f40b8dbc224de3a4bc645749e205125773a870148eeada9472d72d@application/vnd.af.tree:100",
+          "tree_ref": "artifact:sha256:3f984e23e7f40b8dbc224de3a4bc645749e205125773a870148eeada9472d72d@application/vnd.afl.local-tree+json:100",
           "diff_ref": "artifact:sha256:ed2a66bc8b8fcf2b26b90f78b674e07d33596683a1f09e88f18231d7f7b9ebde@text/x-patch:200",
           "diff_digest": "sha256:d6194d8ab1aa94bb0db1517b001d08ed89a9a007baa4349dae71577b84d9897d",
           "changed_paths": [
@@ -431,7 +431,7 @@
         },
         "dev_loop@2/snap": {
           "commit_sha": "sha1:7f6b289285b21e7a29d9ce6fbff74d72e15470f5",
-          "tree_ref": "artifact:sha256:e360d529891c6fc90e35fe341392ea99c7fc4d5608a7cb0c5b68639ea1f6ca87@application/vnd.af.tree:200",
+          "tree_ref": "artifact:sha256:e360d529891c6fc90e35fe341392ea99c7fc4d5608a7cb0c5b68639ea1f6ca87@application/vnd.afl.local-tree+json:200",
           "diff_ref": "artifact:sha256:dfa3ef2256ff276f2d46d3e88a65ab4d3d6bb71b95b8c5ba04fee056ce67cb17@text/x-patch:400",
           "diff_digest": "sha256:d4fdf752570937fb3a54d6f2df7e3ea4f9ed123f8b2198c9d2911214a41a0cee",
           "changed_paths": [
@@ -551,7 +551,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001008",
           "worktree_ref": "artifact:sha256:1d59c01f51ffe073bcc9f646d03d1df46105f5355bf0d543592ec8abe047e0ff@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:e8223475ad254e3310fd005a540b1e59aacf9616dd5fbba94473ce6decee9643@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:e8223475ad254e3310fd005a540b1e59aacf9616dd5fbba94473ce6decee9643@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -560,7 +560,7 @@
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:8888888888888888888888888888888888888888",
-          "tree_ref": "artifact:sha256:fce07b6131d00da046fdaf4f8a49d08ea808ba1f1a84d466583842c975a9e67d@application/vnd.af.tree:200",
+          "tree_ref": "artifact:sha256:fce07b6131d00da046fdaf4f8a49d08ea808ba1f1a84d466583842c975a9e67d@application/vnd.afl.local-tree+json:200",
           "diff_ref": "artifact:sha256:6eb4b68e387f0cb8cf685a3190cb8301520ad886c7bb6d24158a8e9d528d4b7d@text/x-patch:200",
           "diff_digest": "sha256:e1990718c3d58423511a1c7c8efc58e74b82a8303aa687a772d8c1ef4517ed6a",
           "changed_paths": [
@@ -632,7 +632,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001009",
           "worktree_ref": "artifact:sha256:a772e10b75841f4cce166c8ae6d701aa670929dad5dc9e9b787da29e97972faa@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:a23aa6a2dadd9b83ba39576af2146488e3945c96f50d8ed343df41368c45e583@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:a23aa6a2dadd9b83ba39576af2146488e3945c96f50d8ed343df41368c45e583@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -641,7 +641,7 @@
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:9999999999999999999999999999999999991009",
-          "tree_ref": "artifact:sha256:d3bca03add8490ddf4ae20bfb90a49effa79b2eb996956884e344be1b0398647@application/vnd.af.tree:1200",
+          "tree_ref": "artifact:sha256:d3bca03add8490ddf4ae20bfb90a49effa79b2eb996956884e344be1b0398647@application/vnd.afl.local-tree+json:1200",
           "diff_ref": "artifact:sha256:4835564dd05cb024a940ac3e3f0dd40145b8c9938731dbffc32c7514ae3ebae8@text/x-patch:800",
           "diff_digest": "sha256:b14910c07b8aae30e86296b6886200faf3b272e176870834423768b2be7db859",
           "changed_paths": [
@@ -731,7 +731,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001010",
           "worktree_ref": "artifact:sha256:d397630b94dcb4ef7ade2c9bf4841105484800745c68e03295c2dc4f04730808@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:5ef24f507b716b6a5ed229b4725ba7ab6fdcddd28550c887689890da9a965a52@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:5ef24f507b716b6a5ed229b4725ba7ab6fdcddd28550c887689890da9a965a52@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -740,7 +740,7 @@
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:aaaa1010aaaa1010aaaa1010aaaa1010aaaa1010",
-          "tree_ref": "artifact:sha256:eb1c175a54637e1619bf1b256f242f85fde60796ee99976f6bfe9ad52b292785@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:eb1c175a54637e1619bf1b256f242f85fde60796ee99976f6bfe9ad52b292785@application/vnd.afl.local-tree+json:1024",
           "diff_ref": "artifact:sha256:3b2516bed5734c5f60da1563cd71c08e7ef919e676bcf49d3cb60d0b55f0bfe7@text/x-patch:600",
           "diff_digest": "sha256:9b412a198b698abb5b615f180623bb70e8265b3884c4370806c8aaec23a07dd0",
           "changed_paths": [
@@ -844,7 +844,7 @@
         "worktree": {
           "base_sha": "sha1:0000000000000000000000000000000000001012",
           "worktree_ref": "artifact:sha256:4d8a471aabda5c41976af1e73a0022dab8aba9abd74850794b048f1e899c64c5@application/vnd.af.worktree:1024",
-          "tree_ref": "artifact:sha256:d4e3d39dfe4e281dc41f05be6d7eec6e4acfe62b72f4804320e1de5ce94cbdc5@application/vnd.af.tree:1024",
+          "tree_ref": "artifact:sha256:d4e3d39dfe4e281dc41f05be6d7eec6e4acfe62b72f4804320e1de5ce94cbdc5@application/vnd.afl.local-tree+json:1024",
           "empty_diff_ref": "artifact:sha256:a409d10fae4dcc861fbe66eed0932e80527c0b348ee078f31a42fafd32a7f1d2@text/x-patch:0",
           "empty_diff_digest": "sha256:22587618da98d97a1697497b2e027346ff1429e3802e04dcb70b59f85068a965"
         },
@@ -853,7 +853,7 @@
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:4444444444444444444444444444444444441012",
-          "tree_ref": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.af.tree:4200",
+          "tree_ref": "artifact:sha256:39595567ed1ac22117b161c5af3f5416c613d1905f9bad65ad77bfb93cc2fdbd@application/vnd.afl.local-tree+json:4200",
           "diff_ref": "artifact:sha256:685e3b8faf7f8d619e445516429b4d2b456b05261d6c81c3ba3e69cbde98b8d3@text/x-patch:7000",
           "diff_digest": "sha256:afdab0280624e374f1b349ce39cade27dd63553b69b7714f785a7fdfe84a2bdc",
           "changed_paths": [

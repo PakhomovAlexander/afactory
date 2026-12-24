@@ -262,11 +262,9 @@ fn repository_proofs_require_the_v2_suite_in_schema_and_reader() {
     assert!(!v2.is_valid(&legacy));
     assert!(afl_sim::Suite::parse(&legacy.to_string()).is_err());
 
-    for proofs in [json!({}), Value::Null] {
-        suite["cases"][0]["cumulative_diff_proofs"] = proofs;
-        assert!(!v2.is_valid(&suite));
-        assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
-    }
+    suite["cases"][0]["cumulative_diff_proofs"] = Value::Null;
+    assert!(!v2.is_valid(&suite));
+    assert!(afl_sim::Suite::parse(&suite.to_string()).is_err());
     suite["cases"][0]["cumulative_diff_proofs"] = json!({});
     valid(&v2, &suite);
     afl_sim::Suite::parse(&suite.to_string()).unwrap();
