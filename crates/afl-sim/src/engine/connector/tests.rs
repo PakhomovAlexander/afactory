@@ -661,16 +661,12 @@ workflow optional_parity {
     // and records whose sole field is named `some`) into the runtime Optional representation
     // so `== some(...)` matches the live reducer.
     let nested_source = r#"afl 1
-schema SomeRecord {
-  some: Text
-}
-
 workflow permissive_kv_parity {
   limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
   memory kv: KeyValue<Text, Text> { scope: run, min_trust: TaskOutput }
   memory nested_kv: KeyValue<Text, Optional<Text>> { scope: run, min_trust: TaskOutput }
-  memory rec_kv: KeyValue<Text, SomeRecord> { scope: run, min_trust: TaskOutput }
-  memory opt_rec_kv: KeyValue<Text, Optional<SomeRecord>> { scope: run, min_trust: TaskOutput }
+  memory rec_kv: KeyValue<Text, { some: Text }> { scope: run, min_trust: TaskOutput }
+  memory opt_rec_kv: KeyValue<Text, Optional<{ some: Text }>> { scope: run, min_trust: TaskOutput }
   step read_plain = call kv.get(key: "k")
   step read_nested = call nested_kv.get(key: "nk")
   step read_rec = call rec_kv.get(key: "rk")
