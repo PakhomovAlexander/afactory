@@ -871,7 +871,8 @@ workflow permissive_kv_found_parity {
   }
 }
 "#;
-    let kv_found_compiled = afl_ir::compile("permissive_kv_found_parity.afl", kv_found_source).unwrap();
+    let kv_found_compiled =
+        afl_ir::compile("permissive_kv_found_parity.afl", kv_found_source).unwrap();
     let kv_found_suite = Suite::parse(
         &json!({
             "schema": "afl/sim-suite@1",
