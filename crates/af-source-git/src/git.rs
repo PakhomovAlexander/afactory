@@ -582,6 +582,144 @@ impl Repo {
         self.capture_commit_objects((origin, base), limit, cancellation, true)
     }
 
+    /// Capture an exact branch or commit snapshot honoring the requested history mode
+    /// (`"none"`, `"shallow:<N>"`, or `"full"`). Returns `(commit_sha, git_tree_sha, shallow_roots, pack)`.
+    pub fn capture_repo_snapshot(
+        mut self,
+        git: &Path,
+        branch: Option<&str>,
+        commit_sha: Option<&str>,
+        history_depth: Option<usize>,
+        limit: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(String, String, Vec<String>, Vec<u8>), GitError> {
+        self.program = git.to_owned();
+        self.deadline = Some(deadline);
+        let commit = match (branch, commit_sha) {
+            (Some(b), None) => {
+                let mut resolve = self.command();
+                resolve
+                    .args(["show-ref", "--verify", "--hash", "--"])
+                    .arg(format!("refs/heads/{b}"));
+                parse_object_id(
+                    &self.capture_pack_command(&mut resolve, None, "show-ref", limit, cancellation)?,
+                    "show-ref",
+                )?
+            }
+            (None, Some(sha)) => {
+                if !matches!(sha.len(), 40 | 64)
+                    || !sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(GitError::MalformedTreeDiff {
+                        detail: "expected a full Git commit ID".into(),
+                    });
+                }
+                sha.to_owned()
+            }
+            _ => {
+                return Err(GitError::MalformedTreeDiff {
+                    detail: "snapshot_repo requires exactly one of branch or commit_sha".into(),
+                });
+            }
+        };
+        let objects = self.object_repository()?;
+        let command = || {
+            let mut command = self.command();
+            command
+                .current_dir(objects.git_dir())
+                .arg("--git-dir")
+                .arg(objects.git_dir())
+                .envs(objects.environment());
+            command
+        };
+        let mut show = command();
+        show.args([
+            "show",
+            "--no-patch",
+            "--no-notes",
+            "--no-show-signature",
+            "--format=%H%n%T",
+            &format!("{commit}^{{commit}}"),
+            "--",
+        ]);
+        let output = self.capture_pack_command(&mut show, None, "show", limit, cancellation)?;
+        let mut lines = output.split(|byte| *byte == b'\n');
+        if parse_object_id(lines.next().unwrap_or_default(), "show")? != commit {
+            return Err(GitError::MalformedTreeDiff {
+                detail: "object does not identify an exact commit".into(),
+            });
+        }
+        let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+
+        let shallow_roots = match history_depth {
+            Some(0) => {
+                // history = "none": stop ancestry at the selected commit itself.
+                vec![commit.clone()]
+            }
+            Some(depth) => {
+                // history = "shallow:<depth>": walk up to `depth` generations across all parents
+                // and mark commits at generation `depth` (whose parents exceed the bound) as shallow roots.
+                let mut current_gen = vec![commit.clone()];
+                let mut visited = std::collections::BTreeSet::from([commit.clone()]);
+                let mut boundaries = std::collections::BTreeSet::new();
+                for gen in 1..=depth {
+                    if current_gen.is_empty() {
+                        break;
+                    }
+                    if gen == depth {
+                        // Commits at the exact depth limit are shallow boundaries.
+                        for c in &current_gen {
+                            boundaries.insert(c.clone());
+                        }
+                        break;
+                    }
+                    let mut next_gen = Vec::new();
+                    for c in &current_gen {
+                        let mut rev = command();
+                        rev.args(["rev-list", "--parents", "-n", "1", c]);
+                        let out =
+                            self.capture_pack_command(&mut rev, None, "rev-list", limit, cancellation)?;
+                        let text = std::str::from_utf8(&out).map_err(|_| {
+                            GitError::MalformedTreeDiff {
+                                detail: "non-UTF8 rev-list output".into(),
+                            }
+                        })?;
+                        for parent in text.split_whitespace().skip(1) {
+                            if visited.insert(parent.to_owned()) {
+                                next_gen.push(parent.to_owned());
+                            }
+                        }
+                    }
+                    current_gen = next_gen;
+                }
+                boundaries.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+
+        if !shallow_roots.is_empty() {
+            let mut shallow_text = String::new();
+            for root in &shallow_roots {
+                shallow_text.push_str(root);
+                shallow_text.push('\n');
+            }
+            fs::write(objects.git_dir().join("shallow"), shallow_text).map_err(GitError::Io)?;
+        }
+        let mut pack = command();
+        pack.args(["pack-objects", "--stdout", "--revs"]);
+        let bytes = self.capture_pack_command(
+            &mut pack,
+            Some(format!("{commit}\n").into_bytes()),
+            "pack-objects",
+            limit,
+            cancellation,
+        )?;
+        Ok((commit, tree, shallow_roots, bytes))
+    }
+
     fn capture_commit_objects(
         &self,
         (origin, base): (&str, &str),

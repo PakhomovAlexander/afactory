@@ -29,6 +29,69 @@ pub(super) struct MaterializedWorkspace {
     expected_digest: String,
 }
 
+/// Fail-closed pre-dispatch probe verifying kernel-enforced, credential-free,
+/// network-denied execution namespace availability on this host.
+pub(super) fn probe_kernel_confinement(
+    deadline: Instant,
+    cancellation: &AtomicBool,
+) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap = Path::new("/usr/bin/bwrap");
+        if !bwrap.is_file() {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
+                    .into(),
+            ));
+        }
+        let mut cmd = std::process::Command::new(bwrap);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "--unshare-all",
+                "--unshare-net",
+                "--die-with-parent",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/bin",
+                "/bin",
+                "--ro-bind-try",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--",
+                "/bin/true",
+            ]);
+        let out = af_process::run_supervised_captured_bounded_until(
+            &mut cmd,
+            None,
+            deadline,
+            af_process::ExitPolicy::KillProcessGroup,
+            Some(cancellation),
+            1024,
+        );
+        if !out.status.is_ok_and(|s| s.success()) {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: Linux bwrap kernel confinement admission probe failed"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (deadline, cancellation);
+        Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: kernel confinement admission probe is not verified on this OS"
+                .into(),
+        ))
+    }
+}
+
 impl MaterializedWorkspace {
     pub(super) fn verify_integrity(&self) -> Result<(), Error> {
         let current = tree_integrity_digest(&self.root_path).map_err(|_| {
@@ -49,7 +112,6 @@ impl MaterializedWorkspace {
 #[serde(deny_unknown_fields)]
 struct DirDescriptor {
     schema: String,
-    #[allow(dead_code)]
     root_digest: String,
     entries: Vec<DirEntry>,
 }
@@ -59,7 +121,6 @@ struct DirDescriptor {
 struct DirEntry {
     path: String,
     kind: String,
-    #[allow(dead_code)]
     mode: String,
     sha256: Option<String>,
     size: Option<u64>,
@@ -278,6 +339,78 @@ fn materialize_dir_ref(
     artifact_directory: Option<&Path>,
     target_root: &Path,
 ) -> Result<(), Error> {
+    // Validate root_digest format and verify canonical digest over all entries before extraction.
+    let expected_hex = descriptor
+        .root_digest
+        .strip_prefix("sha256:")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: invalid DirRef root_digest format".into(),
+            )
+        })?;
+    let mut root_hasher = Sha256::new();
+    let mut prev_path: Option<&str> = None;
+    for entry in &descriptor.entries {
+        validate_relative_mount_path(&entry.path)?;
+        if let Some(prev) = prev_path
+            && entry.path.as_str() <= prev
+        {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: DirRef entries must be strictly sorted and unique"
+                    .into(),
+            ));
+        }
+        prev_path = Some(entry.path.as_str());
+        match entry.kind.as_str() {
+            "file" => {
+                if !matches!(entry.mode.as_str(), "0644" | "0755") {
+                    return Err(Error::AgentDiagnostic(format!(
+                        "E_FILESYSTEM_MOUNT_ERROR: unsupported DirRef file mode `{}`",
+                        entry.mode
+                    )));
+                }
+            }
+            "symlink" => {
+                if !matches!(entry.mode.as_str(), "0777" | "120000") {
+                    return Err(Error::AgentDiagnostic(format!(
+                        "E_FILESYSTEM_MOUNT_ERROR: unsupported DirRef symlink mode `{}`",
+                        entry.mode
+                    )));
+                }
+            }
+            other => {
+                return Err(Error::AgentDiagnostic(format!(
+                    "E_FILESYSTEM_MOUNT_ERROR: unsupported dir_ref entry kind `{other}`"
+                )));
+            }
+        }
+        root_hasher.update(entry.path.as_bytes());
+        root_hasher.update([0]);
+        root_hasher.update(entry.kind.as_bytes());
+        root_hasher.update([0]);
+        root_hasher.update(entry.mode.as_bytes());
+        root_hasher.update([0]);
+        if let Some(sha) = &entry.sha256 {
+            root_hasher.update(sha.as_bytes());
+        }
+        root_hasher.update([0]);
+        if let Some(size) = entry.size {
+            root_hasher.update(size.to_le_bytes());
+        }
+        root_hasher.update([0]);
+        if let Some(target) = &entry.target {
+            root_hasher.update(target.as_bytes());
+        }
+        root_hasher.update([0xff]);
+    }
+    let computed_root = format!("{:x}", root_hasher.finalize());
+    if computed_root != expected_hex {
+        return Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: DirRef root_digest mismatch".into(),
+        ));
+    }
+
     fs::create_dir_all(target_root).map_err(|_| {
         Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to create dir_ref root".into())
     })?;
@@ -285,7 +418,6 @@ fn materialize_dir_ref(
     let mut folded_seen = BTreeSet::new();
     let mut selected = Vec::new();
     for entry in &descriptor.entries {
-        validate_relative_mount_path(&entry.path)?;
         let matches_filter = match filters {
             None => true,
             Some(list) => list.iter().any(|f| {
@@ -345,6 +477,16 @@ fn materialize_dir_ref(
                         "E_FILESYSTEM_MOUNT_ERROR: failed writing dir_ref file".into(),
                     )
                 })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perm = if entry.mode == "0755" { 0o755 } else { 0o644 };
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(perm)).map_err(|_| {
+                        Error::AgentDiagnostic(
+                            "E_FILESYSTEM_MOUNT_ERROR: failed setting dir_ref file mode".into(),
+                        )
+                    })?;
+                }
             }
             "symlink" => {
                 let target = entry.target.as_deref().ok_or_else(|| {
@@ -525,12 +667,69 @@ mod tests {
             content,
         )
         .unwrap();
+        let entries = vec![
+            DirEntry {
+                path: "docs/a.md".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(cd.clone()),
+                size: Some(content.len() as u64),
+                target: None,
+            },
+            DirEntry {
+                path: "docs/link.md".into(),
+                kind: "symlink".into(),
+                mode: "0777".into(),
+                sha256: None,
+                size: None,
+                target: Some("a.md".into()),
+            },
+            DirEntry {
+                path: "docs/run.sh".into(),
+                kind: "file".into(),
+                mode: "0755".into(),
+                sha256: Some(cd.clone()),
+                size: Some(content.len() as u64),
+                target: None,
+            },
+            DirEntry {
+                path: "secret.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(cd.clone()),
+                size: Some(content.len() as u64),
+                target: None,
+            },
+        ];
+        let mut h = Sha256::new();
+        for e in &entries {
+            h.update(e.path.as_bytes());
+            h.update([0]);
+            h.update(e.kind.as_bytes());
+            h.update([0]);
+            h.update(e.mode.as_bytes());
+            h.update([0]);
+            if let Some(sha) = &e.sha256 {
+                h.update(sha.as_bytes());
+            }
+            h.update([0]);
+            if let Some(size) = e.size {
+                h.update(size.to_le_bytes());
+            }
+            h.update([0]);
+            if let Some(target) = &e.target {
+                h.update(target.as_bytes());
+            }
+            h.update([0xff]);
+        }
+        let root_digest = format!("sha256:{:x}", h.finalize());
         let desc = json!({
             "schema": "afl/fs-dir@1",
-            "root_digest": cd,
+            "root_digest": root_digest,
             "entries": [
                 { "path": "docs/a.md", "kind": "file", "mode": "0644", "sha256": cd, "size": content.len() },
                 { "path": "docs/link.md", "kind": "symlink", "mode": "0777", "target": "a.md" },
+                { "path": "docs/run.sh", "kind": "file", "mode": "0755", "sha256": cd, "size": content.len() },
                 { "path": "secret.txt", "kind": "file", "mode": "0644", "sha256": cd, "size": content.len() }
             ]
         });

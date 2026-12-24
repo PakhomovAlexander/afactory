@@ -119,22 +119,28 @@ impl LocalGit<'_> {
     pub(super) fn authorize(&self, call: &Call<'_>) -> reducer::Result<()> {
         match call.operation {
             SNAPSHOT => {
-                if let Some(branch) = call.arguments.get("branch").and_then(Value::as_str) {
-                    if !self.config.branches.contains(branch) {
+                let branch = call.arguments.get("branch").and_then(Value::as_str);
+                let sha = call.arguments.get("commit_sha").and_then(Value::as_str);
+                match (branch, sha) {
+                    (Some(b), None) => {
+                        if !self.config.branches.contains(b) {
+                            return Err(reducer::Error::Invalid(
+                                "local Git branch is not admitted for snapshot_repo",
+                            ));
+                        }
+                    }
+                    (None, Some(s)) => {
+                        if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(reducer::Error::Invalid(
+                                "snapshot_repo commit_sha must be a 40-char hex SHA-1",
+                            ));
+                        }
+                    }
+                    _ => {
                         return Err(reducer::Error::Invalid(
-                            "local Git branch is not admitted for snapshot_repo",
+                            "snapshot_repo requires exactly one of branch or commit_sha",
                         ));
                     }
-                } else if let Some(sha) = call.arguments.get("commit_sha").and_then(Value::as_str) {
-                    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(reducer::Error::Invalid(
-                            "snapshot_repo commit_sha must be a 40-char hex SHA-1",
-                        ));
-                    }
-                } else {
-                    return Err(reducer::Error::Invalid(
-                        "snapshot_repo requires branch or commit_sha",
-                    ));
                 }
                 if let Some(history) = call.arguments.get("history").and_then(Value::as_str) {
                     let ok = history == "none"
@@ -319,13 +325,17 @@ impl LocalGit<'_> {
         }
         let (parent, diff, pack, overlay) = self.load_tree(tree_ref)?;
         verify_program(&self.config.git).map_err(binding_error)?;
-        let (tree, diff) = overlay.snapshot(
+        let (mut tree, diff) = overlay.snapshot(
             pack,
             Some((&parent, &diff)),
             Some(patch),
             deadline,
             call.cancellation,
         )?;
+        tree.history_mode = parent.history_mode.clone();
+        tree.shallow_roots = parent.shallow_roots.clone();
+        tree.repo_slug = parent.repo_slug.clone();
+        tree.origin_issuer = parent.origin_issuer.clone();
         if tree.git_tree_sha == parent.git_tree_sha {
             return Err(reducer::Error::Invalid(
                 "AFL implementer patch changes no files",
@@ -349,7 +359,29 @@ impl LocalGit<'_> {
         deadline: Instant,
         cancellation: &std::sync::atomic::AtomicBool,
     ) -> reducer::Result<()> {
-        let (tree, _diff, pack, _overlay) = self.load_tree(tree_ref)?;
+        let (tree, diff, pack, _overlay) = self.load_tree(tree_ref)?;
+        if tree.schema != "afl/repo-tree@2" {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: unsupported RepoTree descriptor schema",
+            ));
+        }
+        // Verify authenticated origin attestation binding repo_slug + issuer.
+        let repo_slug = tree.repo_slug.as_deref().ok_or(reducer::Error::Invalid(
+            "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated repo_slug origin",
+        ))?;
+        let origin_issuer = tree.origin_issuer.as_deref().ok_or(reducer::Error::Invalid(
+            "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated origin_issuer",
+        ))?;
+        if repo_slug.is_empty() || origin_issuer != format!("local-git:{repo_slug}") {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin_issuer does not match repo_slug",
+            ));
+        }
+        if tree.history_mode != "full" && tree.shallow_roots.is_empty() {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: bounded RepoTree missing attested shallow_roots",
+            ));
+        }
         verify_program(&self.config.git).map_err(binding_error)?;
         fs::create_dir_all(target_dir).map_err(|_| {
             reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir")
@@ -380,19 +412,75 @@ impl LocalGit<'_> {
         };
         run_git(&["init", "--quiet"], None)?;
         run_git(&["unpack-objects", "--strict"], Some(&pack))?;
-        let resolved_tree = String::from_utf8(run_git(
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("{}^{{tree}}", tree.commit_sha),
-            ],
-            None,
-        )?)
-        .map_err(|_| reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 tree sha"))?;
-        if resolved_tree.trim() != tree.git_tree_sha {
-            return Err(reducer::Error::Invalid(
-                "E_FILESYSTEM_MOUNT_ERROR: commit_sha does not resolve to declared git_tree_sha",
-            ));
+        if !tree.shallow_roots.is_empty() {
+            let mut shallow_text = String::new();
+            for root in &tree.shallow_roots {
+                if !matches!(root.len(), 40 | 64) || !root.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: invalid shallow root commit SHA",
+                    ));
+                }
+                shallow_text.push_str(root);
+                shallow_text.push('\n');
+            }
+            fs::write(target_dir.join(".git/shallow"), shallow_text).map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: failed to write .git/shallow")
+            })?;
+        }
+        if !diff.is_empty() {
+            if digest(&diff) != tree.diff_ref {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: RepoTree diff digest mismatch",
+                ));
+            }
+            // Reconstruct sealed candidate tree by applying verified diff on base_sha.
+            run_git(&["checkout", "--quiet", "--detach", &tree.base_sha], None)?;
+            run_git(&["apply", "--index", "--check"], Some(&diff))?;
+            run_git(&["apply", "--index"], Some(&diff))?;
+            let written_tree = String::from_utf8(run_git(&["write-tree"], None)?).map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 write-tree output")
+            })?;
+            if written_tree.trim() != tree.git_tree_sha {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: reconstructed sealed tree does not match declared git_tree_sha",
+                ));
+            }
+            let changed_out =
+                String::from_utf8(run_git(&["diff", "--cached", "--name-only"], None)?).map_err(
+                    |_| {
+                        reducer::Error::Invalid(
+                            "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 diff --name-only output",
+                        )
+                    },
+                )?;
+            let mut actual_changed: Vec<String> = changed_out
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            actual_changed.sort();
+            let mut declared_changed = tree.changed_paths.clone();
+            declared_changed.sort();
+            if actual_changed != declared_changed {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: reconstructed changed_paths diverge from descriptor",
+                ));
+            }
+        } else {
+            let resolved_tree = String::from_utf8(run_git(
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{tree}}", tree.commit_sha),
+                ],
+                None,
+            )?)
+            .map_err(|_| reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 tree sha"))?;
+            if resolved_tree.trim() != tree.git_tree_sha {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: commit_sha does not resolve to declared git_tree_sha",
+                ));
+            }
         }
         // Pre-extraction tree inspection: reject gitlinks, escaping symlinks, .git collisions,
         // and intra-tree case-folded collisions.
@@ -457,7 +545,9 @@ impl LocalGit<'_> {
                 }
             }
         }
-        run_git(&["checkout", "--quiet", "--detach", &tree.commit_sha], None)?;
+        if diff.is_empty() {
+            run_git(&["checkout", "--quiet", "--detach", &tree.commit_sha], None)?;
+        }
         // Delete any hooks and synthesize minimal .git/config exclusively from trusted constants.
         let hooks_dir = target_dir.join(".git/hooks");
         if hooks_dir.is_dir() {
@@ -474,18 +564,40 @@ impl LocalGit<'_> {
         let repository = &self.config.repository;
         canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
         let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
-        let target_ref = call
+        let branch = call.arguments.get("branch").and_then(Value::as_str);
+        let req_commit = call.arguments.get("commit_sha").and_then(Value::as_str);
+        let history_mode = call
             .arguments
-            .get("branch")
+            .get("history")
             .and_then(Value::as_str)
-            .or_else(|| call.arguments.get("commit_sha").and_then(Value::as_str))
-            .ok_or(reducer::Error::Invalid(
-                "snapshot_repo requires branch or commit_sha",
-            ))?;
-        let (commit_sha, git_tree_sha, pack) = source
-            .capture_branch_pack(
+            .unwrap_or("shallow:64");
+        let history_depth = if history_mode == "none" {
+            Some(0usize)
+        } else if history_mode == "full" {
+            None
+        } else if let Some(n) = history_mode
+            .strip_prefix("shallow:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=1024).contains(n))
+        {
+            Some(n)
+        } else {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo history must be none, full, or shallow:N (1..=1024)",
+            ));
+        };
+        let repo_slug = call
+            .arguments
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let origin_issuer = repo_slug.as_deref().map(|r| format!("local-git:{r}"));
+        let (commit_sha, git_tree_sha, shallow_roots, pack) = source
+            .capture_repo_snapshot(
                 &self.config.git,
-                target_ref,
+                branch,
+                req_commit,
+                history_depth,
                 MAX_PACK,
                 deadline,
                 call.cancellation,
@@ -505,6 +617,10 @@ impl LocalGit<'_> {
             git_tree_sha: git_tree_sha.clone(),
             diff_ref: digest(&[]),
             changed_paths: Vec::new(),
+            history_mode: history_mode.to_owned(),
+            shallow_roots,
+            repo_slug,
+            origin_issuer,
         };
         let (tree_ref, _) = self
             .artifacts()
@@ -536,6 +652,12 @@ impl LocalGit<'_> {
             return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
         }
         let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
+        let repo_slug = call
+            .arguments
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let origin_issuer = repo_slug.as_deref().map(|r| format!("local-git:{r}"));
         let tree = OverlayTree {
             schema: "afl/repo-tree@2".into(),
             base_tree_ref: pack_id,
@@ -544,6 +666,10 @@ impl LocalGit<'_> {
             git_tree_sha,
             diff_ref: digest(&[]),
             changed_paths: Vec::new(),
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug,
+            origin_issuer,
         };
         let (tree_ref, empty_diff_ref) = self
             .artifacts()
@@ -593,13 +719,17 @@ impl LocalGit<'_> {
                     ));
                 }
                 verify_program(&self.config.git).map_err(binding_error)?;
-                let (tree, diff) = overlay.snapshot(
+                let (mut tree, diff) = overlay.snapshot(
                     pack,
                     Some((&parent, &diff)),
                     Some(&patch),
                     deadline,
                     call.cancellation,
                 )?;
+                tree.history_mode = parent.history_mode.clone();
+                tree.shallow_roots = parent.shallow_roots.clone();
+                tree.repo_slug = parent.repo_slug.clone();
+                tree.origin_issuer = parent.origin_issuer.clone();
                 let (tree_ref, diff_ref) = self
                     .artifacts()
                     .save_tree(&tree, &diff)

@@ -75,6 +75,10 @@ struct PatchArgs {
     patch_ref: String,
 }
 
+fn default_history_mode() -> String {
+    "full".to_owned()
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayTree {
@@ -85,6 +89,14 @@ pub struct OverlayTree {
     pub git_tree_sha: String,
     pub diff_ref: String,
     pub changed_paths: Vec<String>,
+    #[serde(default = "default_history_mode")]
+    pub history_mode: String,
+    #[serde(default)]
+    pub shallow_roots: Vec<String>,
+    #[serde(default)]
+    pub repo_slug: Option<String>,
+    #[serde(default)]
+    pub origin_issuer: Option<String>,
 }
 
 struct Candidate {
@@ -734,6 +746,10 @@ impl Repository<'_> {
             git_tree_sha,
             diff_ref: digest(&diff),
             changed_paths,
+            history_mode: default_history_mode(),
+            shallow_roots: Vec::new(),
+            repo_slug: None,
+            origin_issuer: None,
         };
         let tree_bytes = serde_json::to_vec(&tree).map_err(|_| Error::InvalidResult)?;
         Ok(Candidate {

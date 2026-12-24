@@ -212,6 +212,10 @@ impl BenchmarkTree {
             git_tree_sha: self.tree.clone(),
             diff_ref: digest(&self.canonical_diff),
             changed_paths: self.changed_paths.clone(),
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: None,
+            origin_issuer: None,
         }
     }
 

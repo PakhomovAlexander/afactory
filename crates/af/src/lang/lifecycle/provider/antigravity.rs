@@ -305,36 +305,26 @@ impl Antigravity<'_> {
             .get("context")
             .and_then(|ctx| ctx.get("filesystem"))
             .is_some();
-        let settings_json = if allow_filesystem {
-            json!({
-                "permissions": {
-                    "allow": [
-                        "read_file(*)",
-                        "command(*)"
-                    ],
-                    "deny": [
-                        "write_file(*)",
-                        "mcp(*)",
-                        "read_url(*)",
-                        "execute_url(*)"
-                    ]
-                }
-            })
-        } else {
-            json!({
-                "permissions": {
-                    "allow": [],
-                    "deny": [
-                        "command(*)",
-                        "read_file(*)",
-                        "write_file(*)",
-                        "mcp(*)",
-                        "read_url(*)",
-                        "execute_url(*)"
-                    ]
-                }
-            })
-        };
+        if allow_filesystem {
+            super::filesystem::probe_kernel_confinement(deadline, call.cancellation)?;
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: Antigravity filesystem turns require a verified credential-free, network-denied two-tier tool confinement boundary; fail-closed without POSIX fallback".into(),
+            )
+            .into());
+        }
+        let settings_json = json!({
+            "permissions": {
+                "allow": [],
+                "deny": [
+                    "command(*)",
+                    "read_file(*)",
+                    "write_file(*)",
+                    "mcp(*)",
+                    "read_url(*)",
+                    "execute_url(*)"
+                ]
+            }
+        });
         fs::write(&settings_path, settings_json.to_string())
             .map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");

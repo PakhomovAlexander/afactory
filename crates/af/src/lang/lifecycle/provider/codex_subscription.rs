@@ -58,6 +58,8 @@ pub(in crate::lang::lifecycle) struct Configuration {
     max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_implementer: Option<implementer::Configuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_mode_host_digest: Option<String>,
 }
 
 impl Configuration {
@@ -317,7 +319,12 @@ impl Subscription<'_> {
             .and_then(|ctx| ctx.get("filesystem"))
             .is_some();
         if allow_filesystem {
-            verify_codex_code_mode_host(&config.executable).map_err(Error::AgentDiagnostic)?;
+            super::filesystem::probe_kernel_confinement(deadline, call.cancellation)?;
+            verify_codex_code_mode_host(
+                &config.executable,
+                config.code_mode_host_digest.as_deref(),
+            )
+            .map_err(Error::AgentDiagnostic)?;
         }
         let workspace = super::filesystem::materialize(
             arguments,
@@ -523,10 +530,48 @@ impl Adapter for Subscription<'_> {
 
 fn verify_codex_code_mode_host(
     codex_executable: &std::path::Path,
+    admitted_digest: Option<&str>,
 ) -> std::result::Result<(), String> {
-    let dir = codex_executable.parent().ok_or_else(|| {
-        "E_HELPER_BINARY_MISSING: codex executable has no parent directory".to_owned()
+    let expected_digest = admitted_digest
+        .filter(|d| {
+            d.strip_prefix("sha256:")
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .ok_or_else(|| {
+            "E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"
+                .to_owned()
+        })?;
+    let canonical_codex = std::fs::canonicalize(codex_executable).map_err(|_| {
+        format!(
+            "E_HELPER_BINARY_INVALID: cannot canonicalize codex executable `{}`",
+            codex_executable.display()
+        )
     })?;
+    let dir = canonical_codex.parent().ok_or_else(|| {
+        "E_HELPER_BINARY_MISSING: codex executable has no canonical parent directory".to_owned()
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir_meta = std::fs::metadata(dir).map_err(|_| {
+            format!(
+                "E_HELPER_BINARY_INVALID: cannot stat canonical parent `{}`",
+                dir.display()
+            )
+        })?;
+        if dir_meta.uid() != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: canonical parent `{}` must be root-owned",
+                dir.display()
+            ));
+        }
+        if dir_meta.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: canonical parent `{}` must not be group/world writable",
+                dir.display()
+            ));
+        }
+    }
     let helper = dir.join("codex-code-mode-host");
     let meta = std::fs::symlink_metadata(&helper).map_err(|_| {
         format!(
@@ -542,7 +587,13 @@ fn verify_codex_code_mode_host(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: `{}` must be root-owned",
+                helper.display()
+            ));
+        }
         let mode = meta.permissions().mode();
         if mode & 0o111 == 0 {
             return Err(format!(
@@ -556,6 +607,18 @@ fn verify_codex_code_mode_host(
                 helper.display()
             ));
         }
+    }
+    let bytes = std::fs::read(&helper).map_err(|_| {
+        format!(
+            "E_HELPER_BINARY_INVALID: failed reading `{}` for digest verification",
+            helper.display()
+        )
+    })?;
+    if super::digest(&bytes) != expected_digest {
+        return Err(format!(
+            "E_HELPER_BINARY_INVALID: `{}` SHA-256 digest does not match admitted digest",
+            helper.display()
+        ));
     }
     Ok(())
 }
