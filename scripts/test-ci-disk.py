@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """CI disk provisioning tests: fake privilege commands, real filesystem safety checks."""
 import contextlib
+import fcntl
 import importlib.util
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -24,6 +27,7 @@ class CiDisk(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+        self.slots_root = self.root / 'worker-slots'
         self.env = dict(GITHUB_ACTIONS='true', RUNNER_OS='Linux',
                         RUNNER_ENVIRONMENT='github-hosted', ImageOS='ubuntu24')
         for name in ('GITHUB_WORKSPACE', 'RUNNER_TEMP', 'HOME', 'RUNNER_TOOL_CACHE'):
@@ -37,14 +41,18 @@ class CiDisk(unittest.TestCase):
             path.mkdir()
             (path / 'payload').write_text('SDK')
 
-    def prepare(self, free=41 * disk.GIB, command=None):
+    def prepare(self, free=41 * disk.GIB, command=None, *,
+                inodes=1_000_000, tmpfs_free=8 * disk.GIB, archive_mode=False, env=None):
+        target_env = self.env if env is None else env
         with (patch.object(disk.platform, 'system', return_value='Linux'),
               patch.object(disk, 'UNUSED_SDKS', self.sdks),
               patch.object(disk.subprocess, 'run', side_effect=command) as run,
               patch.object(disk.shutil, 'disk_usage') as usage,
+              patch.object(disk, 'free_inodes', return_value=inodes),
+              patch.object(disk, 'tmpfs_free_bytes', return_value=tmpfs_free),
               contextlib.redirect_stdout(io.StringIO()) as output):
             usage.return_value.free = free
-            disk.prepare(self.env)
+            disk.prepare(target_env, archive_mode=archive_mode, slots_root=self.slots_root)
         return run, output.getvalue()
 
     def test_only_fixed_unused_sdk_payloads_are_eligible(self):
@@ -103,8 +111,10 @@ class CiDisk(unittest.TestCase):
               patch.object(disk, 'UNUSED_SDKS', self.sdks),
               patch.object(disk.subprocess, 'run', side_effect=command) as run,
               patch.object(disk.shutil, 'disk_usage', side_effect=usage),
+              patch.object(disk, 'free_inodes', return_value=1_000_000),
+              patch.object(disk, 'tmpfs_free_bytes', return_value=8 * disk.GIB),
               contextlib.redirect_stdout(io.StringIO()) as output):
-            disk.prepare(self.env)
+            disk.prepare(self.env, slots_root=self.slots_root)
         text = output.getvalue()
         self.assertEqual([call.args[0] for call in run.call_args_list], [
             ['df', '-h', '--', '/', self.env['GITHUB_WORKSPACE'], self.env['RUNNER_TEMP']],
@@ -133,8 +143,10 @@ class CiDisk(unittest.TestCase):
               patch.object(disk, 'UNUSED_SDKS', self.sdks),
               patch.object(disk.subprocess, 'run', side_effect=command) as run,
               patch.object(disk.shutil, 'disk_usage', side_effect=usage),
+              patch.object(disk, 'free_inodes', return_value=1_000_000),
+              patch.object(disk, 'tmpfs_free_bytes', return_value=8 * disk.GIB),
               contextlib.redirect_stdout(io.StringIO()) as output):
-            disk.prepare(self.env)
+            disk.prepare(self.env, slots_root=self.slots_root)
         self.assertEqual([Path(p) for p in removed], list(self.sdks[:2]))
         self.assertIn('stopping SDK cleanup', output.getvalue())
         self.assertEqual(len(run.call_args_list), 4)  # df + 2 sudo + df
@@ -148,8 +160,10 @@ class CiDisk(unittest.TestCase):
                   *[SimpleNamespace(free=20 * disk.GIB)] * 3,
                   *[SimpleNamespace(free=41 * disk.GIB)] * 3,
               ]),
+              patch.object(disk, 'free_inodes', return_value=1_000_000),
+              patch.object(disk, 'tmpfs_free_bytes', return_value=8 * disk.GIB),
               contextlib.redirect_stdout(io.StringIO()) as output):
-            disk.prepare(self.env)
+            disk.prepare(self.env, slots_root=self.slots_root)
         self.assertEqual(len(run.call_args_list), 2)  # Only df, never sudo.
         self.assertTrue(all(call.args[0][0] == 'df' for call in run.call_args_list))
         self.assertNotIn('skipping SDK cleanup', output.getvalue())
@@ -159,6 +173,113 @@ class CiDisk(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '40 GiB free before build'):
             self.prepare(free=40 * disk.GIB - 1)
         self.prepare(free=40 * disk.GIB)
+
+    def test_archive_mode_requires_additional_4_gib_reserve(self):
+        with self.assertRaisesRegex(ValueError, '44 GiB'):
+            self.prepare(free=44 * disk.GIB - 1, archive_mode=True)
+        self.prepare(free=44 * disk.GIB, archive_mode=True)
+        env_archive = dict(self.env, AF_ARCHIVE_MODE='1')
+        with self.assertRaisesRegex(ValueError, '44 GiB'):
+            self.prepare(free=43 * disk.GIB, env=env_archive)
+        self.prepare(free=44 * disk.GIB, env=env_archive)
+
+    def test_insufficient_inodes_triggers_cleanup_and_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, 'insufficient_inodes'):
+            self.prepare(free=50 * disk.GIB, inodes=disk.REQUIRED_FREE_INODES - 1)
+        self.prepare(free=50 * disk.GIB, inodes=disk.REQUIRED_FREE_INODES)
+
+    def test_insufficient_tmpfs_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, 'insufficient_tmpfs'):
+            self.prepare(free=50 * disk.GIB, tmpfs_free=4 * disk.GIB - 1)
+        self.prepare(free=50 * disk.GIB, tmpfs_free=4 * disk.GIB)
+
+    def test_check_only_verifies_bytes_inodes_tmpfs_without_sudo(self):
+        with (patch.object(disk.shutil, 'disk_usage', return_value=SimpleNamespace(free=50 * disk.GIB)),
+              patch.object(disk, 'free_inodes', return_value=600_000),
+              patch.object(disk, 'tmpfs_free_bytes', return_value=6 * disk.GIB),
+              patch.object(disk.subprocess, 'run') as run):
+            disk.prepare({}, check_only=True)
+            run.assert_not_called()
+        with (patch.object(disk.shutil, 'disk_usage', return_value=SimpleNamespace(free=50 * disk.GIB)),
+              patch.object(disk, 'free_inodes', return_value=499_999),
+              patch.object(disk, 'tmpfs_free_bytes', return_value=6 * disk.GIB)):
+            with self.assertRaisesRegex(ValueError, 'insufficient_inodes'):
+                disk.prepare({}, check_only=True)
+
+    def test_reclaim_skips_live_locked_slot_and_reclaims_crashed_slot(self):
+        slots = self.root / 'slots'
+        slots.mkdir(mode=0o700)
+        live_slot = slots / 'slot-0'
+        live_slot.mkdir(mode=0o700)
+        (live_slot / 'active-scratch.tmp').write_text('in-use')
+        live_lock = live_slot / '.af-slot.lock'
+        live_lock.write_text('{"pid": 1}\n')
+
+        crashed_slot = slots / 'slot-1'
+        crashed_slot.mkdir(mode=0o700)
+        (crashed_slot / 'stale-scratch.tmp').write_text('orphan')
+        crashed_lock = crashed_slot / '.af-slot.lock'
+        crashed_lock.write_text('{"pid": 999999}\n')
+
+        # Spawn a real child holding fcntl.flock on slot-0/.af-slot.lock.
+        ready = self.root / 'locked.ready'
+        release = self.root / 'locked.release'
+        holder_code = (
+            'import fcntl, os, pathlib, sys, time\n'
+            'fd = os.open(sys.argv[1], os.O_RDWR)\n'
+            'fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n'
+            'pathlib.Path(sys.argv[2]).write_text("locked")\n'
+            'while not pathlib.Path(sys.argv[3]).exists(): time.sleep(0.02)\n'
+        )
+        holder = subprocess.Popen(
+            [sys.executable, '-I', '-c', holder_code, str(live_lock), str(ready), str(release)]
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), 'holder failed to acquire lock')
+
+            report = disk.reclaim_unlocked_worker_slots(slots)
+            self.assertEqual(report['errors'], [])
+            self.assertEqual(report['skipped_live'], [str(live_slot)])
+            self.assertEqual(report['reclaimed'], [str(crashed_slot)])
+            # Live slot and its scratch MUST survive completely untouched.
+            self.assertTrue((live_slot / 'active-scratch.tmp').exists())
+            self.assertFalse(crashed_slot.exists())
+
+            # Hard-kill holder (simulated crash): kernel releases flock; reclaim now cleans slot-0.
+            holder.kill()
+            holder.wait(timeout=5)
+            report2 = disk.reclaim_unlocked_worker_slots(slots)
+            self.assertEqual(report2['errors'], [])
+            self.assertEqual(report2['reclaimed'], [str(live_slot)])
+            self.assertFalse(live_slot.exists())
+        finally:
+            release.touch()
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=5)
+
+    def test_reclaim_refuses_symlink_lock_and_symlink_root(self):
+        target_dir = self.root / 'real-dir'
+        target_dir.mkdir()
+        link_root = self.root / 'link-slots'
+        link_root.symlink_to(target_dir, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'symlink'):
+            disk.reclaim_unlocked_worker_slots(link_root)
+
+        slots = self.root / 'safe-slots'
+        slots.mkdir(mode=0o700)
+        slot0 = slots / 'slot-0'
+        slot0.mkdir(mode=0o700)
+        outside = self.root / 'outside.txt'
+        outside.write_text('keep')
+        (slot0 / '.af-slot.lock').symlink_to(outside)
+        report = disk.reclaim_unlocked_worker_slots(slots)
+        self.assertTrue(report['errors'])
+        self.assertTrue(outside.exists())
+        self.assertTrue(slot0.exists())
 
     def test_each_filesystem_must_have_headroom(self):
         with (patch.object(disk, 'diagnostics', return_value={
@@ -200,7 +321,7 @@ class CiDisk(unittest.TestCase):
                       patch.object(disk, 'UNUSED_SDKS', self.sdks),
                       patch.object(disk.subprocess, 'run') as run,
                       self.assertRaisesRegex(ValueError, 'symlink')):
-                    disk.prepare(self.env)
+                    disk.prepare(self.env, slots_root=self.slots_root)
                 run.assert_not_called()
             link.unlink()
 
@@ -227,7 +348,7 @@ class CiDisk(unittest.TestCase):
             self.prepare(free=20 * disk.GIB, command=command)
         self.assertEqual([call[0] for call in calls], ['df', 'sudo', 'df'])
 
-    def test_only_rust_validation_jobs_prepare_before_build_or_cache_restore(self):
+    def test_rust_validation_and_release_build_jobs_prepare_disk_before_build_or_cache(self):
         workflow = (ROOT / '.github/workflows/validate.yml').read_text()
         jobs = {}
         for line in workflow.splitlines():
@@ -242,10 +363,19 @@ class CiDisk(unittest.TestCase):
             if 'scripts/ci-disk.py' in body:
                 prepared.add(name)
                 self.assertIn("if: runner.os == 'Linux' && runner.environment == 'github-hosted'", body)
-                self.assertLess(body.index('scripts/ci-disk.py'), body.index('rustup toolchain install'))
-                self.assertLess(body.index('scripts/ci-disk.py'), body.index('./.github/actions/cargo-cache'))
-        self.assertEqual(prepared, {'base', 'classes', 'container-probes'})
+                if 'rustup toolchain install' in body:
+                    self.assertLess(body.index('scripts/ci-disk.py'), body.index('rustup toolchain install'))
+                if './.github/actions/cargo-cache' in body:
+                    self.assertLess(body.index('scripts/ci-disk.py'), body.index('./.github/actions/cargo-cache'))
+        self.assertEqual(prepared, {'base', 'classes', 'container-probes', 'telemetry-runtime-smoke'})
         self.assertNotIn('ci-disk.py', (ROOT / 'scripts/verify.sh').read_text())
+
+        release_wf = (ROOT / '.github/workflows/release.yml').read_text()
+        build_job = release_wf.split('\n  build:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        self.assertIn('scripts/ci-disk.py', build_job)
+        self.assertIn("if: runner.os == 'Linux' && runner.environment == 'github-hosted'", build_job)
+        self.assertLess(build_job.index('scripts/ci-disk.py'), build_job.index('rustup toolchain install'))
+        self.assertLess(build_job.index('scripts/ci-disk.py'), build_job.index('./.github/actions/cargo-cache'))
 
 
 if __name__ == '__main__':
