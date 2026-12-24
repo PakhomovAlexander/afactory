@@ -575,9 +575,8 @@ impl Reducer<'_> {
                 let kind = string(&entry["kind"])?;
                 let access = string(&entry["access"])?;
                 if kind == "artifact_file"
-                    && let Some(parsed) = source
-                        .as_str()
-                        .and_then(afl_ir::value::ArtifactRef::parse)
+                    && let Some(parsed) =
+                        source.as_str().and_then(afl_ir::value::ArtifactRef::parse)
                     && matches!(
                         parsed.media_type,
                         "application/vnd.afl.local-tree+json" | "application/vnd.afl.fs-dir+json"
