@@ -1,0 +1,191 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "01-parallel-research.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": ["PakhomovAlexander/afactory"]
+  },
+  "trust": {
+    "owners": {
+      "maintainers": ["principal:pakhomovalexander@afactory.example"]
+    }
+  },
+  "cases": [
+    {
+      "name": "grounded_parallel_research_with_all_three_tracks",
+      "run_meta": {
+        "started_by": "principal:pakhomovalexander@afactory.example",
+        "start_time": "2026-12-22T18:00:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "base_branch": "main",
+        "focus_issue": 1439,
+        "question": "Find concrete performance improvements in AFL durable journal persistence, SQLite memory operations, and crash-replay.",
+        "scope_paths": "crates/afl-engine/src/storage/journal.rs, crates/afl-engine/src/storage/memory.rs, crates/afl-engine/src/storage/wal.rs, crates/afl-engine/src/reducer/replay.rs, crates/afl-engine/src/reducer/memory.rs",
+        "code_bundle": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/plain:1024"
+      },
+      "mocks": {
+        "worktree": {
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
+          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "panel/hot_path": {
+          "blockers": 0,
+          "summary": "journal.rs: replay_events clones JSON payloads per row; switch to borrowed slices."
+        },
+        "panel/memory_ser": {
+          "blockers": 0,
+          "summary": "storage/memory.rs: canonical JCS serialization allocates a fresh Vec per append_entry."
+        },
+        "panel/io_conc": {
+          "blockers": 0,
+          "summary": "storage/wal.rs: batch checkpoint writes to reduce fsync frequency under parallel fan-out."
+        },
+        "aggregated": {
+          "blocker_count": 0
+        },
+        "synthesis": {
+          "expect_input": {
+            "input": {
+              "blocker_count": 0,
+              "optional_io_concurrency": {
+                "some": {
+                  "blockers": 0,
+                  "summary": "storage/wal.rs: batch checkpoint writes to reduce fsync frequency under parallel fan-out."
+                }
+              }
+            }
+          },
+          "accepted": true,
+          "reason": "1. Batch WAL checkpoints (storage/wal.rs). 2. Avoid payload clones in replay_events (storage/journal.rs). 3. Reuse JCS buffers (storage/memory.rs)."
+        },
+        "rm_wt": {
+          "released": true
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
+          "blocker_count": 0,
+          "io_concurrency_report": {
+            "some": {
+              "blockers": 0,
+              "summary": "storage/wal.rs: batch checkpoint writes to reduce fsync frequency under parallel fan-out."
+            }
+          },
+          "research_grounded": true
+        }
+      }
+    },
+    {
+      "name": "optional_io_concurrency_track_times_out_within_grace",
+      "run_meta": {
+        "started_by": "principal:pakhomovalexander@afactory.example",
+        "start_time": "2026-12-22T18:05:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "base_branch": "main",
+        "focus_issue": 1439,
+        "question": "Find concrete performance improvements in AFL durable journal persistence.",
+        "scope_paths": "crates/afl-engine/src/storage/journal.rs",
+        "code_bundle": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/plain:1024"
+      },
+      "mocks": {
+        "worktree": {
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
+          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "panel/hot_path": {
+          "blockers": 0,
+          "summary": "journal.rs: replay_events clones JSON payloads per row."
+        },
+        "panel/memory_ser": {
+          "blockers": 0,
+          "summary": "storage/memory.rs: canonical JCS serialization allocates per append."
+        },
+        "panel/io_conc": {
+          "error": "timeout"
+        },
+        "aggregated": {
+          "blocker_count": 0
+        },
+        "synthesis": {
+          "accepted": true,
+          "reason": "Two required tracks grounded in journal.rs and storage/memory.rs; optional io_conc timed out gracefully."
+        },
+        "rm_wt": {
+          "released": true
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "blocker_count": 0,
+          "io_concurrency_report": null,
+          "research_grounded": true
+        }
+      }
+    },
+    {
+      "name": "ungrounded_synthesis_reports_false",
+      "run_meta": {
+        "started_by": "principal:pakhomovalexander@afactory.example",
+        "start_time": "2026-12-22T18:10:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "base_branch": "main",
+        "focus_issue": 1439,
+        "question": "Find performance issues.",
+        "scope_paths": "crates/afl-engine/src/storage/journal.rs",
+        "code_bundle": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/plain:1024"
+      },
+      "mocks": {
+        "worktree": {
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
+          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "panel/hot_path": {
+          "blockers": 0,
+          "summary": "No file contents visible."
+        },
+        "panel/memory_ser": {
+          "blockers": 0,
+          "summary": "No file contents visible."
+        },
+        "panel/io_conc": {
+          "blockers": 0,
+          "summary": "No file contents visible."
+        },
+        "aggregated": {
+          "blocker_count": 0
+        },
+        "synthesis": {
+          "accepted": false,
+          "reason": "Researchers lacked mounted source evidence; findings are not grounded."
+        },
+        "rm_wt": {
+          "released": true
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "research_grounded": false
+        }
+      }
+    }
+  ]
+}

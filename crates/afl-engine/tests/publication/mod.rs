@@ -876,7 +876,7 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             &publication,
             &mut service,
             false,
-            60_000,
+            120_000,
         );
         let key = prepared.key().unwrap();
         let observed = Rc::new(Cell::new(NOW + 10));
@@ -893,8 +893,8 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
                         bound.set(NOW + 21);
                     }
                     (BeforePushDelay, 2) | (BeforePrDelay, 4) => {
-                        observed.set(NOW + 6_010);
-                        bound.set(NOW + 6_020);
+                        observed.set(NOW + 91_010);
+                        bound.set(NOW + 91_020);
                     }
                     _ => {}
                 }
@@ -916,8 +916,8 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             sign: &|bytes| {
                 sign_attempts.set(sign_attempts.get() + 1);
                 if matches!(interruption, SigningDelay) {
-                    observed.set(NOW + 6_010);
-                    bound.set(NOW + 6_020);
+                    observed.set(NOW + 91_010);
+                    bound.set(NOW + 91_020);
                 }
                 Ok(proof(ADMIN, &setup.fixture.admin, bytes).signature)
             },
@@ -1101,6 +1101,73 @@ fn publication_merge_rechecks_opening_revocation_and_dispatch_age() {
             setup.subject.base_sha
         );
         assert_eq!(service.pr(), pr);
+    }
+}
+
+#[test]
+fn publication_open_allows_git_push_latency_and_enforces_open_dispatch_age() {
+    for (advance_ms, expect_ok) in [(10_000_i64, true), (90_000_i64, false)] {
+        let directory = tempdir().unwrap();
+        let setup = setup(directory.path());
+        let path = directory.path().join("store");
+        let mut store = Store::create(&path).unwrap();
+        let mut service = setup.service();
+        let frame = FrameKey::new("fk1:open").unwrap();
+        let gate = FrameKey::new("fk1:gate").unwrap();
+        let publication = setup.open(&frame, &gate);
+        let (prepared, signed) = approve_publication(
+            &setup,
+            &mut store,
+            &publication,
+            &mut service,
+            false,
+            180_000,
+        );
+        let key = prepared.key().unwrap();
+        let calls = Cell::new(0_u32);
+        let sample = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            // Samples 0..=3 occur through the initial dispatch observation (`sampled`);
+            // samples 4..=5 occur during reservation; samples >= 6 occur inside
+            // `post_mutation` after `git push` completes.
+            let now_ms = if n >= 6 { NOW + advance_ms } else { NOW };
+            Ok(LiveAdmission {
+                trust: &setup.trust,
+                revoked: BTreeSet::new(),
+                now_ms,
+                observed_utc_ms: now_ms,
+            })
+        };
+        let publisher = Publisher {
+            pin: &setup.pin(),
+            login: BOT,
+            public_key: &pubkey(&setup.fixture.admin),
+            sign: &|bytes| Ok(proof(ADMIN, &setup.fixture.admin, bytes).signature),
+        };
+        let result = publication.publish(
+            &mut store,
+            Approval {
+                key: &key,
+                choice: "open_pr",
+                signed: &signed,
+            },
+            &setup.admission(),
+            Some(&publisher),
+            &mut GitHub::new(REPO, &mut service),
+            &PublicationTiming::new(&sample, None),
+        );
+        if expect_ok {
+            assert!(
+                result.is_ok(),
+                "advance_ms={advance_ms} should succeed, got {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(PublicationError::Deadline)),
+                "advance_ms={advance_ms} should fail with Deadline, got {result:?}"
+            );
+        }
     }
 }
 
@@ -1997,7 +2064,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
         let key = prepared.key().unwrap();
         let run = key.run_id;
         let decision = |choice: &str, nonce: &str| {
-            serde_json::to_vec(&json!({"schema":"afl/structural-checkpoint@5",
+            serde_json::to_vec(&json!({"schema":"afl/structural-checkpoint@6",
                 "control":{"transition":"bind","value":{"choice":choice,"$nonce":nonce}}}))
             .unwrap()
         };
@@ -2023,7 +2090,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
         .unwrap();
         let proof = store.checkpoint(&run, &dispatch).unwrap().unwrap();
         let checkpoint = json!({
-            "schema":"afl/structural-checkpoint@5",
+            "schema":"afl/structural-checkpoint@6",
             "control":{"transition":"bind","value":(Receipt::Open { number: 42 }).call_result(REPO)}
         });
         if matches!(
@@ -2035,7 +2102,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
                     &run,
                     &frame,
                     &format!(
-                        r#"{{"schema":"afl/structural-checkpoint@5","control":{}}}"#,
+                        r#"{{"schema":"afl/structural-checkpoint@6","control":{}}}"#,
                         checkpoint["control"]
                     )
                     .into_bytes(),

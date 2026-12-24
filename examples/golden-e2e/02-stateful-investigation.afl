@@ -1,0 +1,185 @@
+afl 1
+
+import "@af/git@1" as git
+
+defaults @af/git@1 {
+  timeout: 3m
+  retries: 1
+}
+
+agent template stateful_analyst {
+  read_only: true
+  timeout: 10m
+  result_schema: "@std/agent@1/ReviewReport"
+}
+
+// Golden E2E Scenario 2: Live Stateful Investigation across rounds and runs.
+// Exercises: KeyValue (run + entity scopes), cas_put optimistic concurrency,
+// EventLog (append_entry with frame_key, recent), revise loop, multi-provider
+// Codex + Antigravity analysts, and cross-run Store persistence (v0 -> v2 -> v4).
+workflow golden_stateful_investigation {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos = "PakhomovAlexander/afactory"
+    base_branch: git.Branch = "main"
+    focus_issue: Int<1..999999> = 426
+    topic: Identifier within policy.allowed_metrics
+    code_bundle: ArtifactRef
+  }
+
+  policy {
+    org_ns: Text
+    max_rounds: Int<1..2>
+  }
+
+  limits {
+    max_active_wall: 2h
+    max_wall: 3h
+    max_cost_usd: 5
+    on_budget_threshold: { percent: 85, action: notify }
+  }
+
+  memory run_kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+
+  memory entity_kv : KeyValue<Text, Text> {
+    scope: entity((policy.org_ns, in.topic))
+    min_trust: Untrusted
+    retention: 30d
+  }
+
+  memory findings_log : EventLog<Text> {
+    scope: entity((policy.org_ns, in.topic))
+    min_trust: Untrusted
+    retention: 90d
+  }
+
+  agent runtime_analyst from stateful_analyst {
+    provider: env.codex_fast
+    model: "gpt-6.1-terra"
+    memory: [run_kv, entity_kv, findings_log]
+    role: "Inspect the mounted AFL codebase slice and prior durable memory entries. On round 0 identify top runtime/storage risks; on round 1 build on prior recorded findings and identify remaining untested failure paths. Keep summary concise (<400 chars)."
+  }
+
+  agent engine_analyst from stateful_analyst {
+    provider: env.antigravity_reviewer
+    model: "gemini-4-neon-low"
+    memory: [run_kv, entity_kv, findings_log]
+    role: "Inspect the mounted AFL codebase slice alongside prior durable memory entries. On round 0 audit state transitions and parallel barriers; on round 1 audit crash-resume and idempotency edge cases. Keep summary concise (<400 chars)."
+  }
+
+  agent state_evaluator {
+    read_only: true
+    provider: env.antigravity_eval
+    model: "gemini-4-neon-low"
+    memory: [entity_kv, findings_log]
+    timeout: 10m
+    role: "Evaluate the accumulated durable findings log and entity state across rounds. Return accepted=true if concrete, non-duplicate codebase findings were recorded across rounds, and summarize the highest-priority issues in reason."
+    result_schema: "@std/agent@1/EvalVerdict"
+  }
+
+  step worktree = call git.checkout_worktree@1(
+    repo: in.repo
+    branch: in.base_branch
+    issue_number: in.focus_issue
+  )
+
+  cleanup(on: always) {
+    step rm_wt = call git.release_worktree@1(worktree_ref: worktree.worktree_ref, timeout: 2m)
+  }
+
+  step initial_kv = call entity_kv.get(key: "phase", timeout: 1m)
+  step initial_log = call findings_log.recent(limit: 10, timeout: 1m)
+
+  step loop = revise(
+    initial: {
+      round: 0
+      prior_version: initial_kv.version
+      cas_committed: false
+      last_summary: initial_log.summary
+    }
+    max_iterations: policy.max_rounds
+    on_exhaust: emit_state
+  ) state {
+    step prev_kv = call entity_kv.get(key: "phase", timeout: 1m)
+    step recent_log = call findings_log.recent(limit: 15, timeout: 1m)
+
+    context round_ctx {
+      include: [worktree.base_sha, recent_log.summary, state.last_summary]
+      mounts: {
+        code_slice: in.code_bundle
+      }
+      max_tokens: 36000
+      on_overflow: truncate_tail
+    }
+
+    step analysts = parallel(max_concurrency: 2, fail_fast: false) {
+      runtime: agent.run(agent: runtime_analyst, context: round_ctx, input: { round: state.round, version: prev_kv.version })
+      engine: agent.run(agent: engine_analyst, context: round_ctx, input: { round: state.round, version: prev_kv.version })
+    }
+
+    step par_kv = parallel(max_concurrency: 2, fail_fast: true) {
+      r_put: call run_kv.put(key: frame_key(), value: analysts.runtime.summary, timeout: 1m)
+      e_put: call run_kv.put(key: frame_key(), value: analysts.engine.summary, timeout: 1m)
+    }
+
+    step par_log = parallel(max_concurrency: 2, fail_fast: true) {
+      r_log: call findings_log.append_entry(idempotency_key: frame_key(), entry: analysts.runtime.summary, timeout: 1m)
+      e_log: call findings_log.append_entry(idempotency_key: frame_key(), entry: analysts.engine.summary, timeout: 1m)
+    }
+
+    step advance_phase = call entity_kv.cas_put(
+      idempotency_key: frame_key()
+      key: "phase"
+      expected_version: prev_kv.version
+      value: analysts.runtime.summary
+      timeout: 1m
+    )
+
+    branch state.round == 0 {
+      true => {
+        continue {
+          round: state.round + 1
+          prior_version: advance_phase.version
+          cas_committed: advance_phase.committed
+          last_summary: analysts.engine.summary
+        }
+      }
+      else => {
+        break {
+          round: state.round + 1
+          prior_version: advance_phase.version
+          cas_committed: advance_phase.committed
+          last_summary: analysts.engine.summary
+        }
+      }
+    }
+  }
+
+  step final_kv = call entity_kv.get(key: "phase", timeout: 1m)
+  step final_log = call findings_log.recent(limit: 20, timeout: 1m)
+
+  context eval_ctx {
+    include: [worktree.base_sha, final_log.summary, loop.last_summary]
+    max_tokens: 24000
+    on_overflow: truncate_tail
+  }
+
+  step verdict = agent.run(
+    agent: state_evaluator
+    context: eval_ctx
+    input: { rounds: loop.round, entity_version: final_kv.version, cas_committed: loop.cas_committed }
+  )
+
+  outputs {
+    base_sha: worktree.base_sha
+    rounds_used: loop.round
+    initial_version: initial_kv.version
+    final_version: final_kv.version
+    cas_committed: loop.cas_committed
+    log_summary: final_log.summary
+    accepted: verdict.accepted
+    reason: verdict.reason
+  }
+}

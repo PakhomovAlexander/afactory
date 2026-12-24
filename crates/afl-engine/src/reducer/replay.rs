@@ -27,10 +27,10 @@ pub struct SourceExecution<'a> {
 }
 
 pub(super) struct BindingReplay<'a> {
-    source: &'a SourceExecution<'a>,
-    store: &'a Store,
-    effects: &'a [RunEffectRecord],
-    target: &'a EffectRequest,
+    pub(super) source: &'a SourceExecution<'a>,
+    pub(super) store: &'a Store,
+    pub(super) effects: &'a [RunEffectRecord],
+    pub(super) target: &'a EffectRequest,
     pub(super) cleanups: RefCell<Vec<(String, State)>>,
     pub(super) hooks: RefCell<Vec<(String, State)>>,
 }
@@ -108,7 +108,7 @@ impl Reducer<'_> {
         replay: &BindingReplay<'_>,
         ops: &[Step<'_>],
         step: Step<'_>,
-        state: &State,
+        state: &mut State,
         frame: &FrameKey,
     ) -> Result<Option<Control>> {
         let target = replay.target.frame.as_str();
@@ -150,7 +150,7 @@ impl Reducer<'_> {
                     self.call_state(ops, step, &mut state.clone(), &mut None)?;
                 } else if matches!(
                     step.opcode,
-                    "branch" | "match" | "subflow" | "parallel" | "revise" | "for_each"
+                    "branch" | "match" | "subflow" | "parallel" | "revise" | "for" | "for_each"
                 ) {
                     return Ok(None);
                 }
@@ -162,6 +162,7 @@ impl Reducer<'_> {
             .checkpoint(&replay.source.binding.run.run_id, frame)?
         {
             let checkpoint = Checkpoint::decode(&bytes)?;
+            state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(Some(checkpoint.control));
         }
 
@@ -239,5 +240,175 @@ impl Reducer<'_> {
             }
         }
         self.check_replayed_consumer(step, &nested, source, effect)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        approval::encoding::{canonical, hash},
+        reducer::execution::{AdmittedExecution, ExecutionPolicy},
+        storage::{ConsumerBinding, EffectKey, Store},
+    };
+    use serde_json::json;
+
+    #[test]
+    fn binding_replay_descends_into_completed_for_fold() {
+        let source_afl = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow fold_replay {
+  inputs {
+    items: List<Text>
+    owner: Principal within policy.allowed_recipients
+  }
+  policy {
+    allowed_recipients: List<Principal>
+  }
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  step total = for item in in.items acc count: Int = 0 with (max_items: 4) {
+    step ping = call notify.send@1(
+      recipient: in.owner
+      message: item
+      timeout: 30s
+      retries: 0
+    )
+    emit count + 1
+  }
+  outputs { total: total }
+}
+"#;
+        let compiled = afl_ir::compile("fold_replay.afl", source_afl).unwrap();
+        let ir = compiled.ir;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("fold_replay.sqlite")).unwrap();
+        let inputs = json!({"items": ["a", "b"], "owner": "principal:owner@example.com"});
+        let policy_val = json!({"allowed_recipients": ["principal:owner@example.com"]});
+        let empty = json!({});
+        let operation = "@std/notify@1.send@1";
+        let adapter_digest = hash(b"notify-adapter");
+        let policy: ExecutionPolicy = serde_json::from_value(json!({
+            "origin": {"boot_id": "boot", "boot_ms": 0, "utc_lower_ms": 1_700_000_000_000i64, "utc_upper_ms": 1_700_000_000_000i64},
+            "max_slew_ppm": 100500,
+            "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+            "operations": {
+                operation: {
+                    "adapter_digest": adapter_digest,
+                    "authority_instance_id": "notify-adapter",
+                    "kind": "local",
+                    "ceiling": {"cost_microusd": 0, "tokens": 0}
+                }
+            },
+            "providers": {}
+        }))
+        .unwrap();
+        let run = approval::RunContext {
+            pin_digest: hash(b"pin"),
+            trust_digest: hash(b"trust"),
+            trust_serial: 1,
+            workflow: "fold_replay".into(),
+            run_id: "run-fold-replay".into(),
+            repository: "local/example".into(),
+            inputs_digest: hash(&canonical(&inputs).unwrap()),
+            on_behalf_of: "principal:owner@example.com".into(),
+            started_by: "principal:owner@example.com".into(),
+        };
+        let header = crate::storage::RunHeader {
+            pin_digest: run.pin_digest.clone(),
+            bytes: b"fold-replay-header".to_vec(),
+        };
+        store.record_run(&run.run_id, &header).unwrap();
+
+        let fold_cp = serde_json::to_vec(&Checkpoint {
+            schema: crate::reducer::CHECKPOINT_SCHEMA.into(),
+            control: Control::Bind(json!(2)),
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+            exit_bench_roots: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+        store
+            .record_checkpoint(&run.run_id, &FrameKey::new("fk1:total").unwrap(), &fold_cp)
+            .unwrap();
+        let iter0_cp = serde_json::to_vec(&Checkpoint {
+            schema: crate::reducer::CHECKPOINT_SCHEMA.into(),
+            control: Control::Bind(json!({})),
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+            exit_bench_roots: std::collections::BTreeMap::new(),
+        })
+        .unwrap();
+        store
+            .record_checkpoint(
+                &run.run_id,
+                &FrameKey::new("fk1:total@0/ping").unwrap(),
+                &iter0_cp,
+            )
+            .unwrap();
+
+        let target_frame = FrameKey::new("fk1:total@1/ping").unwrap();
+        let effect_id = crate::reducer::effects::operation_effect_id(
+            &run.pin_digest,
+            &run.run_id,
+            &target_frame,
+            operation,
+        )
+        .unwrap();
+        let binding = json!({
+            "business_args": {
+                "message": "b",
+                "recipient": {"$principal": "principal:owner@example.com"},
+            },
+            "consumer_frame": target_frame.as_str(),
+            "git": null,
+            "repository": "local/example",
+            "workflow": "fold_replay",
+        });
+        let target = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "notify-adapter".into(),
+                effect_id: effect_id.clone(),
+            },
+            run_id: run.run_id.clone(),
+            frame: target_frame,
+            idempotency_key: effect_id,
+            consumer: ConsumerBinding {
+                op_id: operation.into(),
+                args_jcs: canonical(&binding).unwrap(),
+            },
+        };
+        let owners = OwnerGroups::default();
+        let source_exec = SourceExecution {
+            binding: AdmittedExecution {
+                run: &run,
+                inputs: &inputs,
+                policy: &policy_val,
+                env: &empty,
+                execution: &policy,
+            },
+            owners: &owners,
+            inputs_bytes: None,
+        };
+        let mut state = Program::bind_ir(&ir, &inputs, &policy_val, &empty).unwrap();
+        state.bind_actor(&run, &owners).unwrap();
+        let ops = ir.opcodes.iter().map(Step::from).collect::<Vec<_>>();
+        let reducer = Reducer {
+            replay: Some(BindingReplay {
+                source: &source_exec,
+                store: &store,
+                effects: &[],
+                target: &target,
+                cleanups: RefCell::new(Vec::new()),
+                hooks: RefCell::new(Vec::new()),
+            }),
+        };
+        let res = reducer.block(&ops, "", &mut state, &mut None);
+        assert!(
+            matches!(res, Err(Error::Invalid(REACHED_CALL))),
+            "expected binding replay to descend into completed for fold and reach target call, got: {res:?}"
+        );
     }
 }

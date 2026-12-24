@@ -21,6 +21,184 @@ pub(crate) fn principal(value: &str) -> bool {
 
 pub(crate) use afl_ir::value::is_digest as digest;
 
+pub(crate) fn unwrap_some(value: &Value) -> Option<&Value> {
+    value
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.get("some"))
+}
+
+/// Normalizes a value already validated in permissive mode into the runtime
+/// representation (canonical `Optional` `{"some": inner}` / `null`, millisecond
+/// `Timestamp` scalars, and tagged `union` arms), recursively handling nested
+/// optionals, lists, tuples, records, schemas, and unions.
+///
+/// Deterministic ambiguity rule for `Optional<T>`: if the candidate is a
+/// single-key `{"some": inner}` object whose `inner` matches `T` under
+/// permissive typing, treat it as an explicit wrapper; otherwise treat the
+/// candidate itself as a bare `T` (for example a record whose sole field is
+/// named `some`) and wrap it in `{"some": ...}`.
+pub(crate) fn normalize_permissive(value: Value, ty: &Value) -> Value {
+    let spec = &ty["value"];
+    match ty["kind"].as_str().unwrap_or("") {
+        "scalar" if spec.as_str() == Some("Timestamp") => {
+            if let Some(text) = value.as_str()
+                && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text)
+            {
+                return json!(dt.timestamp_millis());
+            }
+            value
+        }
+        "optional" => {
+            if value.is_null() {
+                Value::Null
+            } else if let Some(inner) = unwrap_some(&value)
+                && typed(inner, spec, false)
+            {
+                json!({ "some": normalize_permissive(inner.clone(), spec) })
+            } else {
+                json!({ "some": normalize_permissive(value, spec) })
+            }
+        }
+        "list" => match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| normalize_permissive(item, spec))
+                    .collect(),
+            ),
+            other => other,
+        },
+        "tuple" => match (value, spec.as_array()) {
+            (Value::Array(items), Some(types)) if items.len() == types.len() => Value::Array(
+                items
+                    .into_iter()
+                    .zip(types)
+                    .map(|(item, t)| normalize_permissive(item, t))
+                    .collect(),
+            ),
+            (other, _) => other,
+        },
+        "record" | "schema" => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            match (value, fields.as_object()) {
+                (Value::Object(mut obj), Some(field_types)) => {
+                    for (key, field_ty) in field_types {
+                        if let Some(field_val) = obj.remove(key) {
+                            obj.insert(key.clone(), normalize_permissive(field_val, field_ty));
+                        }
+                    }
+                    Value::Object(obj)
+                }
+                (other, _) => other,
+            }
+        }
+        "union" => {
+            if let Some(variants) = spec.as_array()
+                && let Some((arm, inner)) = union_arm(&value, variants, false)
+            {
+                return afl_ir::binding::tagged(arm, normalize_permissive(inner.clone(), arm));
+            }
+            value
+        }
+        _ => value,
+    }
+}
+
+/// Validates and decodes an external workflow or policy input into the internal runtime
+/// representation, matching `afl-engine::reducer::decode_input`: external `Optional<T>`
+/// inputs supply a bare `T` (wrapped into `{"some": inner}`) or `null`.
+pub(crate) fn decode_input(value: &Value, ty: &Value) -> Result<Value> {
+    let spec = &ty["value"];
+    match ty["kind"].as_str().unwrap_or("") {
+        "scalar" | "empty" => typed(value, ty, true)
+            .then(|| value.clone())
+            .ok_or_else(|| fail("E0803", "invalid input value")),
+        "list" => value
+            .as_array()
+            .ok_or_else(|| fail("E0803", "invalid input list"))?
+            .iter()
+            .map(|item| decode_input(item, spec))
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array),
+        "optional" => {
+            if value.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(json!({ "some": decode_input(value, spec)? }))
+            }
+        }
+        "tuple" => {
+            let types = spec.as_array().expect("compiled tuple");
+            let items = value
+                .as_array()
+                .filter(|items| items.len() == types.len())
+                .ok_or_else(|| fail("E0803", "invalid input tuple"))?;
+            types
+                .iter()
+                .zip(items)
+                .map(|(t, v)| decode_input(v, t))
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Array)
+        }
+        "record" | "schema" => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            let fields = fields.as_object().expect("compiled record");
+            let obj = value
+                .as_object()
+                .filter(|obj| {
+                    obj.len() == fields.len() && fields.keys().all(|k| obj.contains_key(k))
+                })
+                .ok_or_else(|| fail("E0803", "invalid input record"))?;
+            fields
+                .iter()
+                .map(|(k, t)| Ok((k.clone(), decode_input(&obj[k], t)?)))
+                .collect::<Result<serde_json::Map<_, _>>>()
+                .map(Value::Object)
+        }
+        "union" => {
+            let variants = spec.as_array().expect("compiled union");
+            if let Some(tag) = value.get("type")
+                && let Some(inner) = value.get("value")
+                && value.as_object().is_some_and(|obj| obj.len() == 2)
+            {
+                if let Some(arm) = variants.iter().find(|arm| *arm == tag) {
+                    return Ok(json!({ "type": arm, "value": decode_input(inner, arm)? }));
+                }
+                if tag.get("kind").is_some() {
+                    return Err(fail("E0803", "invalid input union tag"));
+                }
+            }
+            let mut matching = variants
+                .iter()
+                .filter_map(|arm| decode_input(value, arm).ok().map(|decoded| (arm, decoded)));
+            let first = matching
+                .next()
+                .ok_or_else(|| fail("E0803", "invalid input union value"))?;
+            if first.0["kind"] == "scalar" && first.0["value"] == "Text" {
+                return Ok(first.1);
+            }
+            let Some(second) = matching.next() else {
+                return Ok(first.1);
+            };
+            std::iter::once(second)
+                .chain(matching)
+                .find(|(arm, _)| arm["kind"] == "scalar" && arm["value"] == "Text")
+                .map(|(_, decoded)| decoded)
+                .ok_or_else(|| fail("E0803", "ambiguous input union value"))
+        }
+        _ => Err(fail("E0803", "unsupported input type")),
+    }
+}
+
 pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     let spec = &ty["value"];
     match ty["kind"].as_str().unwrap_or("") {
@@ -68,7 +246,11 @@ pub(crate) fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
         "list" => value
             .as_array()
             .is_some_and(|items| items.iter().all(|item| typed(item, spec, strict))),
-        "optional" => value.is_null() || typed(value, spec, strict),
+        "optional" => {
+            value.is_null()
+                || unwrap_some(value).is_some_and(|inner| typed(inner, spec, strict))
+                || (!strict && typed(value, spec, strict))
+        }
         "tuple" => spec
             .as_array()
             .zip(value.as_array())
@@ -165,7 +347,13 @@ pub(crate) fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value>
                 normalize(value.clone(), arm, from)?,
             ))
         }
-        Some("optional") if !value.is_null() => normalize(value, spec, source),
+        Some("optional") if !value.is_null() => {
+            if let Some(inner) = unwrap_some(&value) {
+                Ok(json!({ "some": normalize(inner.clone(), spec, source)? }))
+            } else {
+                normalize(value, spec, source)
+            }
+        }
         Some("list" | "tuple") => {
             let Value::Array(items) = value else {
                 return Ok(value);
@@ -295,7 +483,7 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
             .ok_or_else(|| fail("E0803", format!("missing settlement observation {name}")));
     }
     if let Some(value) = expr.get("some") {
-        return eval(value, scope, frame);
+        return Ok(json!({ "some": eval(value, scope, frame)? }));
     }
     if expr["frame_key"] == true {
         return Ok(json!(format!("fk1:{frame}")));
@@ -426,7 +614,10 @@ pub(crate) fn arm_matches(
 
 pub(crate) fn arm_scope(guard: &Value, subject: &Value, path: &str, scope: &Object) -> Object {
     let mut scope = scope.clone();
-    if let Some(name) = guard["bind"].as_str().or_else(|| guard["some"].as_str()) {
+    if let Some(name) = guard["some"].as_str() {
+        let bound = unwrap_some(subject).unwrap_or(subject);
+        scope.insert(format!("{path}/{name}"), bound.clone());
+    } else if let Some(name) = guard["bind"].as_str() {
         scope.insert(format!("{path}/{name}"), subject.clone());
     }
     scope

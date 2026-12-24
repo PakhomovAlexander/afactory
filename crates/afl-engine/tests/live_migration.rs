@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const POSITIONAL_CHECKPOINT: &[u8] =
-    br#"["afl/structural-checkpoint@5",{"transition":"bind","value":"replayed"}]"#;
+    br#"["afl/structural-checkpoint@6",{"transition":"bind","value":"replayed"}]"#;
 
 const FETCH: &str = "@std/exec@1.run@1";
 const REPO: &str = "local/example";
@@ -308,7 +308,7 @@ fn fetch_effect(run_id: &str, header: &RunHeader, ir: &Ir, cmd: &str) -> EffectR
 
 fn fetch_checkpoint(value: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
-        "schema": "afl/structural-checkpoint@5",
+        "schema": "afl/structural-checkpoint@6",
         "control": {"transition": "bind", "value": value}
     }))
     .unwrap()
@@ -575,7 +575,7 @@ fn abort_unfences_source_run_and_allows_subsequent_retry_with_bumped_epoch() {
     store
         .record_reconciliation(&eff, &EffectState::Completed(b"\"done\"".to_vec()))
         .unwrap();
-    let fetch_checkpoint = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"done"}}"#;
+    let fetch_checkpoint = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":"done"}}"#;
     store
         .record_checkpoint(&eff.run_id, &eff.frame, fetch_checkpoint)
         .unwrap();
@@ -1108,9 +1108,9 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
     let valid = fetch_checkpoint("replayed");
     let different = fetch_checkpoint("different");
     let mut old: serde_json::Value = serde_json::from_slice(&valid).unwrap();
-    old["schema"] = json!("afl/structural-checkpoint@4");
+    old["schema"] = json!("afl/structural-checkpoint@5");
     let old = serde_json::to_vec(&old).unwrap();
-    let null_outbox = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"},"deferred_writes":null}"#;
+    let null_outbox = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":"replayed"},"deferred_writes":null}"#;
     let replayed = br#""replayed""#.as_slice();
     for (case, checkpoint, durable_result, execute) in [
         ("outside-prefix", Some(valid.as_slice()), replayed),
@@ -1301,7 +1301,7 @@ fn cutover_validates_non_call_prefix_checkpoints_before_publishing() {
     let frame = FrameKey::new("fk1:fetch").unwrap();
     let valid = fetch_checkpoint("replayed");
     let mut old: Value = serde_json::from_slice(&valid).unwrap();
-    old["schema"] = json!("afl/structural-checkpoint@4");
+    old["schema"] = json!("afl/structural-checkpoint@5");
     let old = serde_json::to_vec(&old).unwrap();
     for (case, bytes) in [
         ("current", valid.as_slice()),
@@ -1310,7 +1310,7 @@ fn cutover_validates_non_call_prefix_checkpoints_before_publishing() {
         ("malformed", b"not JSON"),
         (
             "missing control",
-            br#"{"schema":"afl/structural-checkpoint@5"}"#,
+            br#"{"schema":"afl/structural-checkpoint@6"}"#,
         ),
     ] {
         let (_dir, mut store) = make_store();
@@ -2096,7 +2096,7 @@ signature = "ed25519:{signature}"
     let eval_frame = FrameKey::new("fk1:eval_gate").unwrap();
     let result_value = json!({ "accepted": false, "reason": "needs work" });
     let checkpoint_bytes = serde_json::to_vec(&json!({
-        "schema": "afl/structural-checkpoint@5",
+        "schema": "afl/structural-checkpoint@6",
         "control": { "transition": "bind", "value": result_value }
     }))
     .unwrap();

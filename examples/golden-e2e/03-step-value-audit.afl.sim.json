@@ -1,0 +1,87 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "03-step-value-audit.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": ["PakhomovAlexander/afactory"]
+  },
+  "trust": {
+    "owners": {
+      "maintainers": ["principal:pakhomovalexander@afactory.example"]
+    }
+  },
+  "cases": [
+    {
+      "name": "accepts_verified_finding_and_filters_rejected_items",
+      "run_meta": {
+        "started_by": "principal:pakhomovalexander@afactory.example",
+        "start_time": "2026-12-22T18:00:00Z"
+      },
+      "inputs": {
+        "session_id": "golden-audit-001",
+        "product_goal": "Keep only high-signal, evidence-backed AFL improvements.",
+        "steps": [
+          ["u1", "step-1", "Observed panic in afl-sim scaffold on memory ops", "crates/afl-sim/src/engine.rs:1316 panics when result_type is null on @std/memory@1 calls."],
+          ["u2", "step-2", "Renamed local variable", "Cosmetic rename with no behavioral change."],
+          ["u3", "step-3", "Claimed 10x speedup without benchmark", "No profiler output or timing measurement provided."]
+        ]
+      },
+      "mocks": {
+        "assessments@0/first": {
+          "accepted": true,
+          "reason": "Concrete crash bug in afl-sim scaffold() at engine.rs:1316; handle null result_type for @std/memory@1."
+        },
+        "assessments@0/second/gate": {
+          "accepted": true,
+          "reason": "Confirmed: reproducible panic on af lang test --scaffold-mocks for KV/EventLog workflows."
+        },
+        "assessments@1/first": {
+          "accepted": false,
+          "reason": "Cosmetic rename only; no user or operator value."
+        },
+        "assessments@2/first": {
+          "accepted": true,
+          "reason": "Potential optimization, needs benchmark."
+        },
+        "assessments@2/second/gate": {
+          "accepted": false,
+          "reason": "Unsupported performance claim without baseline measurement."
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "session_id": "golden-audit-001",
+          "accepted_findings": "\nu1 [step-1]: Confirmed: reproducible panic on af lang test --scaffold-mocks for KV/EventLog workflows.\n"
+        }
+      }
+    },
+    {
+      "name": "all_findings_rejected_produces_empty_shortlist",
+      "run_meta": {
+        "started_by": "principal:pakhomovalexander@afactory.example",
+        "start_time": "2026-12-22T18:05:00Z"
+      },
+      "inputs": {
+        "session_id": "golden-audit-002",
+        "product_goal": "Reject low-signal noise.",
+        "steps": [
+          ["u1", "step-1", "No-op log tweak", "No user impact."]
+        ]
+      },
+      "mocks": {
+        "assessments@0/first": {
+          "accepted": false,
+          "reason": "No material improvement."
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "session_id": "golden-audit-002",
+          "accepted_findings": ""
+        }
+      }
+    }
+  ]
+}

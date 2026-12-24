@@ -147,6 +147,7 @@ struct Mock {
     expect_filesystem: Option<Object>,
     latency_ms: Option<u64>,
     present: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     value: Option<Value>,
     decision: Option<String>,
     signers: Option<Vec<String>>,
@@ -156,6 +157,12 @@ struct Mock {
     settled_observations: Option<BTreeMap<String, bool>>,
     #[serde(flatten)]
     fields: Object,
+}
+
+fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]

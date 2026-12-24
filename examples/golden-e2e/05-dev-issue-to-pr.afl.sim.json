@@ -1,0 +1,190 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "05-dev-issue-to-pr.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": ["PakhomovAlexander/afactory"],
+    "trusted_issue_authors": ["principal:pakhomovalexander@afactory.example"],
+    "max_dev_rounds": 2
+  },
+  "trust": {
+    "owners": {
+      "maintainers": [
+        "principal:pakhomovalexander@afactory.example",
+        "principal:golden-approver@afactory.example"
+      ],
+      "ci_owners": ["principal:ci-owner@afactory.example"]
+    }
+  },
+  "cases": [
+    {
+      "name": "repairs_once_passes_antigravity_eval_and_opens_pr",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-22T18:00:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "issue_number": 1474,
+        "base_branch": "main"
+      },
+      "mocks": {
+        "issue": {
+          "title": "Simple golden issue: handle yank error message in TUI",
+          "author": "principal:pakhomovalexander@afactory.example",
+          "editors": ["principal:pakhomovalexander@afactory.example"],
+          "requirements_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:256"
+        },
+        "worktree": {
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
+          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "dev_loop@0/candidate": {
+          "patch_ref": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@text/x-patch:128"
+        },
+        "dev_loop@0/snap": {
+          "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.af.tree:256",
+          "diff_ref": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@text/x-patch:128",
+          "diff_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "changed_paths": ["crates/af/src/tui/mod.rs"]
+        },
+        "dev_loop@0/checks": {
+          "passed": false,
+          "summary": "1 unit test failed: missing Err branch coverage",
+          "checks_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+        },
+        "dev_loop@0/reviews/bugs": { "blockers": 1, "summary": "Add unit test for Err branch." },
+        "dev_loop@0/reviews/correctness": { "blockers": 0, "summary": "Error propagation looks good." },
+        "dev_loop@0/gate": { "passed": false, "feedback": "Fix failing test and cover Err branch." },
+        "dev_loop@1/candidate": {
+          "patch_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256"
+        },
+        "dev_loop@1/snap": {
+          "commit_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.af.tree:256",
+          "diff_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256",
+          "diff_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+          "changed_paths": ["crates/af/src/tui/mod.rs"]
+        },
+        "dev_loop@1/checks": {
+          "passed": true,
+          "summary": "All focused TUI tests passed",
+          "checks_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "dev_loop@1/reviews/bugs": { "blockers": 0, "summary": "Clean." },
+        "dev_loop@1/reviews/correctness": { "blockers": 0, "summary": "Clean." },
+        "dev_loop@1/gate": { "passed": true, "feedback": "Green checks and zero blockers." },
+        "evaluation": { "accepted": true, "reason": "All issue requirements satisfied with regression test." },
+        "eval_gate": {
+          "accepted": true,
+          "reason": "Verified",
+          "touches_protected_paths": false,
+          "pr_body": "Fixes #1474\n<!-- af-task-report:v1 -->",
+          "evidence_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "notify_owner/alert": { "sent": true },
+        "pr_pub/approve_pr": {
+          "decision": "open_pr",
+          "signers": ["principal:golden-approver@afactory.example"]
+        },
+        "pr_pub/opened_pr": {
+          "pr_url": "https://github.com/PakhomovAlexander/afactory/pull/9999"
+        },
+        "rm_wt": { "released": true }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "commit_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "rounds_used": 2,
+          "pr_url": "https://github.com/PakhomovAlexander/afactory/pull/9999"
+        }
+      }
+    },
+    {
+      "name": "rejects_untrusted_issue_author_fail_closed",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-22T18:05:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "issue_number": 1475,
+        "base_branch": "main"
+      },
+      "mocks": {
+        "issue": {
+          "title": "External untrusted issue",
+          "author": "principal:external-attacker@example.com",
+          "editors": ["principal:external-attacker@example.com"],
+          "requirements_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:256"
+        }
+      },
+      "expect": {
+        "status": "cancelled"
+      }
+    },
+    {
+      "name": "starter_self_approval_excluded_and_expires",
+      "run_meta": {
+        "started_by": "principal:golden-approver@afactory.example",
+        "start_time": "2026-12-22T18:10:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "issue_number": 1476,
+        "base_branch": "main"
+      },
+      "mocks": {
+        "issue": {
+          "title": "Self-approval test",
+          "author": "principal:pakhomovalexander@afactory.example",
+          "editors": ["principal:pakhomovalexander@afactory.example"],
+          "requirements_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:256"
+        },
+        "worktree": {
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
+          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "dev_loop@0/candidate": {
+          "patch_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256"
+        },
+        "dev_loop@0/snap": {
+          "commit_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.af.tree:256",
+          "diff_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256",
+          "diff_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
+          "changed_paths": ["crates/af/src/tui/mod.rs"]
+        },
+        "dev_loop@0/checks": {
+          "passed": true,
+          "summary": "All tests passed",
+          "checks_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "dev_loop@0/reviews/bugs": { "blockers": 0, "summary": "Clean." },
+        "dev_loop@0/reviews/correctness": { "blockers": 0, "summary": "Clean." },
+        "dev_loop@0/gate": { "passed": true, "feedback": "Green." },
+        "evaluation": { "accepted": true, "reason": "Verified." },
+        "eval_gate": {
+          "accepted": true,
+          "reason": "Verified",
+          "touches_protected_paths": false,
+          "pr_body": "Fixes #1476\n<!-- af-task-report:v1 -->",
+          "evidence_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "rm_wt": { "released": true }
+      },
+      "expect": {
+        "status": "escalated",
+        "reason": "decide_unsatisfiable_escalated"
+      }
+    }
+  ]
+}
