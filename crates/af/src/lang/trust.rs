@@ -28,6 +28,8 @@ struct Host {
     _actors: BTreeMap<String, String>,
     #[serde(default, rename = "require_inputs_signature")]
     _require_inputs_signature: bool,
+    #[serde(default, rename = "execution")]
+    _execution: Option<toml::Value>,
 }
 
 #[derive(Debug, clap::Args, Default)]
