@@ -19,7 +19,9 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
-## [0.16.0-rc.12] - 2026-12-24
+## [0.16.0-rc.12] - 2026-12-24 [YANKED]
+
+Never tagged or published (`resolve-release.sh` rejected the merge commit due to `merge_source_conflict` after PR #1490 landed on `main`); superseded by `0.16.0-rc.13`.
 
 <!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
 
