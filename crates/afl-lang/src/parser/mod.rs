@@ -325,12 +325,8 @@ impl<'s> Parser<'s> {
         value: impl FnOnce(&mut Self, &Name<'s>) -> Result<Expression<'s>>,
     ) -> Result<Property<'s>> {
         let start = self.start();
-        let name = if self.at(String) {
-            let token = self.bump();
-            Node {
-                span: token.span,
-                kind: self.slice(token.span),
-            }
+        let name = if self.at(crate::TokenKind::String) {
+            self.take_name()
         } else {
             self.member()?
         };
