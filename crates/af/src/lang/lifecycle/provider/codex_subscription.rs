@@ -704,7 +704,6 @@ pub(super) fn bounded_subscription_attempts(
 }
 
 const NATIVE_CODEX_HINT: &str = "If `executable` is a Node/npm wrapper (`#!/usr/bin/env node`), point host admission at the native `codex` binary.";
-const MAX_EXEC_STDERR_BYTES: usize = 256;
 
 fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     let mut file = crate::lang::lifecycle::open_regular(executable)?;
@@ -737,36 +736,74 @@ fn check_shebang_resolvable(executable: &Path) -> Result<()> {
             .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
     });
     if !resolvable {
+        let safe_cmd = if is_safe_exec_token(cmd) {
+            format!("`{cmd}`")
+        } else {
+            "the requested interpreter".to_owned()
+        };
         return Err(refused(format!(
-            "AFL Codex subscription executable '{}' uses `#!{}` but `{cmd}` is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
+            "AFL Codex subscription executable '{}' uses a `/usr/bin/env` shebang, but {safe_cmd} is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
             executable.display(),
-            crate::terminal_text(shebang),
         )));
     }
     Ok(())
 }
 
-pub(super) fn format_exec_stderr(stderr: &[u8]) -> Option<String> {
-    if stderr.is_empty() {
+fn is_safe_exec_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        && !af_telemetry::redact::looks_like_credential(token)
+        && !af_telemetry::redact::carries_auth_material(token.as_bytes())
+}
+
+fn safe_exec_stderr_reason(stderr: &[u8]) -> Option<String> {
+    if stderr.is_empty() || af_telemetry::redact::carries_auth_material(stderr) {
         return None;
     }
-    if af_telemetry::redact::carries_auth_material(stderr) {
-        return Some("[redacted]".into());
-    }
     let text = String::from_utf8_lossy(stderr);
+    if text
+        .lines()
+        .any(af_telemetry::redact::looks_like_credential)
+    {
+        return None;
+    }
     let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let sanitized = crate::terminal_text(line);
-    if af_telemetry::redact::carries_auth_material(sanitized.as_bytes()) {
-        return Some("[redacted]".into());
+    if let Some(rest) = line.strip_prefix("env:") {
+        let rest = rest.trim();
+        if let Some((raw_cmd, detail)) = rest.split_once(':') {
+            let cmd = raw_cmd.trim().trim_matches(|c| matches!(c, '\'' | '"'));
+            let detail = detail.trim();
+            if is_safe_exec_token(cmd) {
+                if detail.eq_ignore_ascii_case("No such file or directory") {
+                    return Some(format!("missing interpreter `{cmd}`"));
+                }
+                if detail.eq_ignore_ascii_case("Permission denied") {
+                    return Some(format!(
+                        "interpreter `{cmd}` is not executable (permission denied)"
+                    ));
+                }
+            }
+        }
     }
-    if sanitized.len() <= MAX_EXEC_STDERR_BYTES {
-        return Some(sanitized);
+    if line.ends_with(": command not found") || line.ends_with(": not found") {
+        return Some("command or interpreter not found".into());
     }
-    let mut end = MAX_EXEC_STDERR_BYTES.saturating_sub(3);
-    while end > 0 && !sanitized.is_char_boundary(end) {
-        end -= 1;
+    if line.contains("bad interpreter") {
+        return Some("bad script interpreter".into());
     }
-    Some(format!("{}...", &sanitized[..end]))
+    if line == "Permission denied" || line.ends_with(": Permission denied") {
+        return Some("permission denied".into());
+    }
+    if line == "Exec format error" || line.ends_with(": Exec format error") {
+        return Some("exec format error".into());
+    }
+    if line == "No such file or directory" || line.ends_with(": No such file or directory") {
+        return Some("no such file or directory".into());
+    }
+    None
 }
 
 fn format_exec_exit_diagnostic(
@@ -779,9 +816,9 @@ fn format_exec_exit_diagnostic(
     let mut message = format!(
         "{provider} {step} failed to execute under restricted PATH=/usr/bin:/bin (exit {code})"
     );
-    if let Some(excerpt) = format_exec_stderr(stderr) {
+    if let Some(reason) = safe_exec_stderr_reason(stderr) {
         message.push_str(": ");
-        message.push_str(&excerpt);
+        message.push_str(&reason);
     }
     if let Some(hint) = hint {
         message.push_str(". ");

@@ -327,12 +327,38 @@ fn antigravity_exit_127_and_home_mode_surface_actionable_diagnostics() {
     let (_, failed) = signed_start(&f, &pin, 3);
     let text = failed["error"].as_str().unwrap_or("");
     assert!(
-        text.contains("exit 127") && text.contains("env: node: No such file or directory"),
-        "expected exit 127 diagnostic: {text}"
+        text.contains("exit 127") && text.contains("missing interpreter `node`"),
+        "expected exit 127 safe diagnostic: {text}"
     );
     assert!(
         !text.contains("InvalidResult"),
         "must not collapse exit 127 into InvalidResult: {text}"
+    );
+
+    let f_secret = Fixture::new();
+    let pin_secret = configure(&f_secret, "observed");
+    let secret_shim = "#!/bin/sh\necho 'API_KEY=hunter2' >&2\nexit 126\n";
+    f_secret.write("agy-fixture", secret_shim);
+    let binary_secret = f_secret
+        .dir
+        .path()
+        .join("agy-fixture")
+        .canonicalize()
+        .unwrap();
+    fs::set_permissions(&binary_secret, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host_secret: toml::Value =
+        toml::from_str(&fs::read_to_string(f_secret.dir.path().join("host.toml")).unwrap())
+            .unwrap();
+    host_secret["execution"]["antigravity"]["agy_reviewer"]["executable_digest"] =
+        toml::Value::String(digest(secret_shim.as_bytes()));
+    f_secret.write("host.toml", &toml::to_string(&host_secret).unwrap());
+    let (_, secret_failed) = signed_start(&f_secret, &pin_secret, 3);
+    let secret_text = secret_failed["error"].as_str().unwrap_or("");
+    assert!(
+        secret_text.contains("exit 126")
+            && !secret_text.contains("API_KEY")
+            && !secret_text.contains("hunter2"),
+        "must withhold stderr credentials on exit 126: {secret_text}"
     );
 
     let f2 = Fixture::new();

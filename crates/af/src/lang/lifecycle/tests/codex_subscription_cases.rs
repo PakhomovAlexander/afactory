@@ -738,8 +738,8 @@ fn codex_login_exit_127_and_shebang_diagnostics_are_distinct_from_auth() {
     let text = failed["error"].as_str().unwrap_or("");
     assert!(text.contains("exit 127"), "expected exit 127: {text}");
     assert!(
-        text.contains("env: node: No such file or directory"),
-        "expected stderr excerpt: {text}"
+        text.contains("missing interpreter `node`"),
+        "expected safe interpreter diagnostic: {text}"
     );
     assert!(
         text.contains("native `codex` binary"),
@@ -750,25 +750,42 @@ fn codex_login_exit_127_and_shebang_diagnostics_are_distinct_from_auth() {
         "must not misdiagnose exit 127 as sign-in failure: {text}"
     );
 
-    // 2. Auth-like secret on exit-127 stderr is redacted fail-closed.
-    let f2 = Fixture::new();
-    let pin2 = configure(&f2, "observed");
-    let secret_stderr = "#!/bin/sh\necho 'Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >&2\nexit 127\n";
-    f2.write("codex-fixture", secret_stderr);
-    let binary2 = f2.dir.path().join("codex-fixture").canonicalize().unwrap();
-    fs::set_permissions(&binary2, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut host2: toml::Value =
-        toml::from_str(&fs::read_to_string(f2.dir.path().join("host.toml")).unwrap()).unwrap();
-    host2["execution"]["codex_subscriptions"]["personal"]["executable_digest"] =
-        toml::Value::String(digest(secret_stderr.as_bytes()));
-    f2.write("host.toml", &toml::to_string(&host2).unwrap());
-    let (_, failed2) = signed_start(&f2, &pin2, 3);
-    let text2 = failed2["error"].as_str().unwrap_or("");
-    assert!(text2.contains("[redacted]"), "expected redaction: {text2}");
-    assert!(
-        !text2.contains("sk-ant-api03"),
-        "leaked auth material: {text2}"
-    );
+    // 2. Recognized auth material, secret assignments, and unlabelled secrets on exit-126/127 stderr are all withheld.
+    for (exit_code, stderr_line, forbidden) in [
+        (
+            127,
+            "Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "sk-ant-api03",
+        ),
+        (126, "API_KEY=hunter2", "hunter2"),
+        (
+            127,
+            "unlabelled-secret-payload-9f8e7d6c5b4a",
+            "unlabelled-secret-payload-9f8e7d6c5b4a",
+        ),
+    ] {
+        let f2 = Fixture::new();
+        let pin2 = configure(&f2, "observed");
+        let script = format!("#!/bin/sh\necho '{stderr_line}' >&2\nexit {exit_code}\n");
+        f2.write("codex-fixture", &script);
+        let binary2 = f2.dir.path().join("codex-fixture").canonicalize().unwrap();
+        fs::set_permissions(&binary2, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host2: toml::Value =
+            toml::from_str(&fs::read_to_string(f2.dir.path().join("host.toml")).unwrap()).unwrap();
+        host2["execution"]["codex_subscriptions"]["personal"]["executable_digest"] =
+            toml::Value::String(digest(script.as_bytes()));
+        f2.write("host.toml", &toml::to_string(&host2).unwrap());
+        let (_, failed2) = signed_start(&f2, &pin2, 3);
+        let text2 = failed2["error"].as_str().unwrap_or("");
+        assert!(
+            text2.contains(&format!("exit {exit_code}")),
+            "expected exit {exit_code}: {text2}"
+        );
+        assert!(
+            !text2.contains(forbidden) && !text2.contains("API_KEY"),
+            "leaked stderr secret ({forbidden}): {text2}"
+        );
+    }
 
     // 3. Unresolvable `#!/usr/bin/env <missing>` shebang is refused at installation check.
     let f3 = Fixture::new();
