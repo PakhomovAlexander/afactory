@@ -44,7 +44,7 @@ fn make_store() -> (tempfile::TempDir, Store) {
 
 fn sample_ir(workflow_id: &str, step1_arg: &str, step2_arg: &str) -> Ir {
     let raw = json!({
-        "schema": "afl/ir@4",
+        "schema": "afl/ir@5",
         "afl_version": 1,
         "workflow_id": workflow_id,
         "inputs": [
@@ -1660,7 +1660,7 @@ fn cutover_preserves_prefix_grant_and_send_limit_across_migration() {
 fn fenced_source_refuses_grant_and_obligation_mutations_and_cutover_copies_obligations() {
     let (_dir, mut store) = make_store();
     let raw = json!({
-        "schema": "afl/ir@4",
+        "schema": "afl/ir@5",
         "afl_version": 1,
         "workflow_id": "obl_wf",
         "inputs": [
@@ -1830,7 +1830,7 @@ fn dynamic_cost_ceiling_cannot_be_widened_and_fails_closed_without_bindings() {
     let (_dir, mut store) = make_store();
     let make_budget_ir = |limits_operands: Value| -> Ir {
         let raw = json!({
-            "schema": "afl/ir@4",
+            "schema": "afl/ir@5",
             "afl_version": 1,
             "workflow_id": "budget_wf",
             "inputs": [
@@ -1974,7 +1974,7 @@ fn dynamic_cost_ceiling_cannot_be_widened_and_fails_closed_without_bindings() {
 fn second_migration_accepts_inherited_verification_checkpoint() {
     let (_dir, mut store) = make_store();
     let raw = json!({
-        "schema": "afl/ir@4",
+        "schema": "afl/ir@5",
         "afl_version": 1,
         "workflow_id": "verify_chain_wf",
         "inputs": [

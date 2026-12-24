@@ -1682,7 +1682,9 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
                 }
                 Bindable::Text(sha)
             }
-            "ArtifactRef" => Bindable::ArtifactRef(text()?),
+            "ArtifactRef" | "@af/git@1.RepoTree" | "@std/fs@1.DirRef" => {
+                Bindable::ArtifactRef(text()?)
+            }
             "Uri" | "@std/types@1.Url" => Bindable::Uri(text()?),
             "@af/git@1.RepoSlug" => {
                 let repo = text()?;

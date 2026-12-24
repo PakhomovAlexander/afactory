@@ -1017,7 +1017,7 @@ mod tests {
     #[test]
     fn inferred_restart_includes_the_decision_that_triggered_a_completed_hook() {
         let ir: Ir = serde_json::from_value(json!({
-            "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "issue",
+            "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "issue",
             "inputs": [], "outputs": [], "edges": [], "ir_digest": "", "opt_mode": "none",
             "opcodes": [
                 {"path": "notify_owner", "op": "hook", "operands": {

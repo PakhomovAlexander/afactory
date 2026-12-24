@@ -820,7 +820,7 @@ native_deps_cas = []
         refuses(
             lang(portable.path(), &[verb, "quick.ir.json"]),
             1,
-            "expected afl/ir@4",
+            "expected afl/ir@5",
         );
     }
     for (document, message) in [
@@ -2289,7 +2289,7 @@ fn check_and_validate_accept_identity_ir_and_refuse_tampered_or_open_documents()
     rehash_ir(&mut old_ir);
     assert!(!validator("afl-compilation-v5.json").is_valid(&old_ir));
     write(&old_ir);
-    refused_by_both("expected afl/ir@4");
+    refused_by_both("expected afl/ir@5");
 
     let duplicate = serde_json::to_string(&compilation).unwrap().replacen(
         r#""op":"call""#,
