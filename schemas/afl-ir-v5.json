@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/ir@4"
+      "const": "afl/ir@5"
     },
     "afl_version": {
       "const": 1

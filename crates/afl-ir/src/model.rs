@@ -639,7 +639,7 @@ mod identity_schema_tests {
 
     #[test]
     fn opcode_enum_matches_identity_reader() {
-        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v4.json"))
+        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v5.json"))
             .expect("identity IR schema parses");
         let variants = schema["$defs"]["Opcode"]["properties"]["op"]["enum"]
             .as_array()
