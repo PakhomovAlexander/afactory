@@ -1595,10 +1595,10 @@ workflow shared_outer_frame_key {
 }
 
 #[test]
-fn ir_schema_v4_emitted_and_prior_versions_refused() {
+fn ir_schema_v5_emitted_and_prior_versions_refused() {
     let artifact = verify(
         r#"afl 1
-workflow simple_v4 {
+workflow simple_v5 {
   limits {
     max_active_wall: 1h
     max_wall: 2h
@@ -1607,29 +1607,29 @@ workflow simple_v4 {
 }
 "#,
     );
-    assert_eq!(artifact.ir.schema, "afl/ir@4");
+    assert_eq!(artifact.ir.schema, "afl/ir@5");
     let current_json = serde_json::to_string(&artifact.ir).unwrap();
-    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@4 parses cleanly");
+    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@5 parses cleanly");
 
-    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3"] {
+    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3", "afl/ir@4"] {
         let mut old_value: serde_json::Value = serde_json::from_str(&current_json).unwrap();
         old_value["schema"] = serde_json::json!(legacy);
         let old_json = serde_json::to_string(&old_value).unwrap();
         let err =
             afl_ir::Ir::parse_identity(&old_json).expect_err(&format!("{legacy} must be refused"));
         assert!(
-            err.contains("afl/ir@4"),
+            err.contains("afl/ir@5"),
             "unexpected refusal error for {legacy}: {err}"
         );
     }
 }
 
 #[test]
-fn monitor_grant_round_trips_in_ir_v4_and_v3_is_refused() {
+fn monitor_grant_round_trips_in_ir_v5_and_v4_is_refused() {
     let artifact = verify(include_str!(
         "../../afl-lang/tests/fixtures/podcast-episode.afl"
     ));
-    assert_eq!(artifact.ir.schema, "afl/ir@4");
+    assert_eq!(artifact.ir.schema, "afl/ir@5");
     let current = serde_json::to_value(&artifact.ir).unwrap();
     let parsed = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
     assert_eq!(serde_json::to_value(&parsed).unwrap(), current);
@@ -1637,9 +1637,9 @@ fn monitor_grant_round_trips_in_ir_v4_and_v3_is_refused() {
     assert_eq!(monitor.operands["grant"]["name"], "reminder_grant");
 
     let mut old = parsed;
-    old.schema = "afl/ir@3".into();
+    old.schema = "afl/ir@4".into();
     let error = old.check_identity().unwrap_err();
-    assert!(error.contains("expected afl/ir@4"), "{error}");
+    assert!(error.contains("expected afl/ir@5"), "{error}");
 }
 
 #[test]
@@ -2529,7 +2529,7 @@ workflow watch_issue {
 }
 "#;
     let compiled = verify(on_diff_external_until);
-    assert_eq!(compiled.ir.schema, "afl/ir@4");
+    assert_eq!(compiled.ir.schema, "afl/ir@5");
     let mon = compiled
         .ir
         .opcodes
@@ -3159,4 +3159,226 @@ workflow suspend_and_hooks {
         ),
         "E0701",
     );
+}
+
+
+#[test]
+fn explicit_filesystem_dataflow_phase1_conformance() {
+    // 1. Valid snapshot_repo@1 + context.filesystem (explicit cwd + omitted cwd -> ".") + filesystem_access: read_only
+    let valid = r#"afl 1
+import "@af/git@1" as git
+import "@std/fs@1" as fs
+
+workflow explicit_fs_ok {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    branch: git.Branch = "main"
+    report_ref: ArtifactRef
+    docs: fs.DirRef
+    brief: Text
+  }
+  limits {
+    max_active_wall: 30m
+    max_wall: 45m
+  }
+
+  step codebase = call git.snapshot_repo@1(
+    repo: in.repo
+    branch: in.branch
+    history: "shallow:64"
+    timeout: 2m
+  )
+
+  agent planner {
+    provider: env.agy_neon
+    timeout: 8m
+    read_only: true
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  context plan_ctx {
+    include: [in.brief]
+    filesystem: {
+      cwd: "repo"
+      entries: {
+        "repo": { source: codebase.tree_ref, access: read_only }
+        "docs": { source: in.docs, access: read_only, paths: ["guide/intro.md"] }
+        "report.md": { source: in.report_ref, access: read_only }
+      }
+    }
+    max_tokens: 48000
+    on_overflow: truncate_tail
+  }
+
+  context root_ctx {
+    include: []
+    filesystem: {
+      entries: {
+        "repo": { source: codebase.tree_ref, access: read_only }
+      }
+    }
+    max_tokens: 16000
+    on_overflow: fail
+  }
+
+  step draft = agent.run(agent: planner, context: plan_ctx)
+  step check = agent.run(agent: planner, context: root_ctx)
+
+  outputs {
+    commit_sha: codebase.commit_sha
+    blockers: draft.blockers
+    check_blockers: check.blockers
+  }
+}
+"#;
+    let compiled = verify(valid);
+    assert_eq!(compiled.ir.schema, "afl/ir@5");
+    let plan_ctx = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "context" && op.path == "plan_ctx")
+        .expect("plan_ctx opcode");
+    assert_eq!(plan_ctx.operands["filesystem"]["cwd"], "repo");
+    assert_eq!(
+        plan_ctx.operands["filesystem"]["entries"]["repo"]["kind"],
+        "repo_tree"
+    );
+    assert_eq!(
+        plan_ctx.operands["filesystem"]["entries"]["docs"]["kind"],
+        "dir_ref"
+    );
+    assert_eq!(
+        plan_ctx.operands["filesystem"]["entries"]["report.md"]["kind"],
+        "artifact_file"
+    );
+    let root_ctx = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "context" && op.path == "root_ctx")
+        .expect("root_ctx opcode");
+    assert_eq!(root_ctx.operands["filesystem"]["cwd"], ".");
+    let draft_call = compiled
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.path == "draft")
+        .expect("draft call");
+    assert_eq!(draft_call.operands["filesystem_access"], "read_only");
+    assert_eq!(draft_call.operands["completion"], "Untrusted");
+
+    // 2. Bidirectional E0407: agent omits filesystem_access while context has filesystem
+    reject(&valid.replace("filesystem_access: read_only", ""), "E0407");
+
+    // 3. Bidirectional E0407: agent declares filesystem_access: read_only while context omits filesystem
+    let missing_fs_ctx = r#"afl 1
+workflow missing_fs {
+  limits { max_active_wall: 10m, max_wall: 20m }
+  agent a {
+    provider: env.p
+    timeout: 5m
+    read_only: true
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context c { include: ["hi"], max_tokens: 1000, on_overflow: fail }
+  step s = agent.run(agent: a, context: c)
+  outputs { ok: s.blockers }
+}
+"#;
+    reject(missing_fs_ctx, "E0407");
+
+    // 4. Case-folded ancestor/descendant prefix collision (Repo + repo/sub in BOTH orders) -> E0201
+    let overlap_1 = valid.replace(
+        r#""docs": { source: in.docs, access: read_only, paths: ["guide/intro.md"] }"#,
+        r#""Repo/sub": { source: in.docs, access: read_only }"#,
+    );
+    reject(&overlap_1, "E0201");
+    let overlap_2 = valid.replace(
+        r#""repo": { source: codebase.tree_ref, access: read_only }
+        "docs": { source: in.docs, access: read_only, paths: ["guide/intro.md"] }"#,
+        r#""Repo/sub": { source: in.docs, access: read_only }
+        "repo": { source: codebase.tree_ref, access: read_only }"#,
+    );
+    reject(&overlap_2, "E0201");
+
+    // 5. Exact NFC cwd spelling: "Repo" does not match mounted "repo" -> E0201
+    reject(&valid.replace(r#"cwd: "repo""#, r#"cwd: "Repo""#), "E0201");
+
+    // 6. paths on RepoTree -> E0201
+    reject(
+        &valid.replace(
+            r#""repo": { source: codebase.tree_ref, access: read_only }"#,
+            r#""repo": { source: codebase.tree_ref, access: read_only, paths: ["src"] }"#,
+        ),
+        "E0201",
+    );
+
+    // 7. Contradictory read_only: true + filesystem_access: read_write -> E0201 BEFORE E0901
+    reject(
+        &valid.replace(
+            "filesystem_access: read_only",
+            "filesystem_access: read_write",
+        ),
+        "E0201",
+    );
+
+    // 8. Unused writable agent declaration (read_only: false + filesystem_access: read_write) -> E0901
+    let unused_rw_agent = r#"afl 1
+workflow unused_rw {
+  limits { max_active_wall: 10m, max_wall: 20m }
+  agent writer {
+    provider: env.p
+    timeout: 5m
+    read_only: false
+    filesystem_access: read_write
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  outputs { ok: true }
+}
+"#;
+    reject(unused_rw_agent, "E0901");
+
+    // 9. Exclusively VerifiedOp mount still caps agent output at TaskOutput (never VerifiedOp)
+    let verified_mount_only = r#"afl 1
+import "@af/git@1" as git
+
+workflow verified_cap {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    branch: git.Branch = "main"
+  }
+  limits { max_active_wall: 20m, max_wall: 30m }
+  step snap = call git.snapshot_repo@1(repo: in.repo, branch: in.branch, timeout: 2m)
+  agent rev {
+    provider: env.p
+    timeout: 5m
+    read_only: true
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: []
+    filesystem: {
+      entries: {
+        "repo": { source: snap.tree_ref, access: read_only }
+      }
+    }
+    max_tokens: 16000
+    on_overflow: fail
+  }
+  step r = agent.run(agent: rev, context: ctx)
+  outputs { blockers: r.blockers }
+}
+"#;
+    let capped = verify(verified_mount_only);
+    let r_call = capped
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.path == "r")
+        .expect("r call");
+    assert_eq!(r_call.operands["completion"], "TaskOutput");
 }

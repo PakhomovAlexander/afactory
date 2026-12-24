@@ -724,7 +724,46 @@ impl<'a> Execution<'a> {
                     .iter()
                     .map(|v| self.value(v, scope, path))
                     .collect::<Result<Vec<_>>>()?;
-                json!({"include": include, "mounts": self.value(&args["mounts"], scope, path)?})
+                let mut ctx = json!({"include": include, "mounts": self.value(&args["mounts"], scope, path)?});
+                if let Some(fs) = args.get("filesystem") {
+                    let mut entries = Object::new();
+                    for (mount_path, entry) in object(&fs["entries"]) {
+                        let source = self.value(&entry["source"], scope, path)?;
+                        let kind = text(&entry["kind"]);
+                        if kind == "artifact_file"
+                            && let Some(parsed) = source
+                                .as_str()
+                                .and_then(afl_ir::value::ArtifactRef::parse)
+                            && matches!(
+                                parsed.media_type.as_str(),
+                                "application/vnd.afl.local-tree+json"
+                                    | "application/vnd.afl.fs-dir+json"
+                            )
+                        {
+                            return Err(fail(
+                                "E_FILESYSTEM_MOUNT_ERROR",
+                                format!(
+                                    "{frame}: generic ArtifactRef mount `{mount_path}` cannot carry structured media type `{}`",
+                                    parsed.media_type
+                                ),
+                            ));
+                        }
+                        let mut resolved = json!({
+                            "kind": kind,
+                            "source": source,
+                            "access": entry["access"],
+                        });
+                        if let Some(paths) = entry.get("paths") {
+                            resolved["paths"] = paths.clone();
+                        }
+                        entries.insert(mount_path.clone(), resolved);
+                    }
+                    ctx["filesystem"] = json!({
+                        "cwd": fs["cwd"],
+                        "entries": entries,
+                    });
+                }
+                ctx
             }
             "let" => self.value(args, scope, path)?,
             "require" => {

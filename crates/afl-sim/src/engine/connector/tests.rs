@@ -176,7 +176,7 @@ fn failed_agent(error: &str, wall: u64, active: u64, attempts: u64, expect: &str
     // Supply the executor with a narrowed envelope to exercise runtime limits
     // independently of the compiler's worst-case admission check.
     let ir: Ir = serde_json::from_value(json!({
-        "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "retry",
+        "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "retry",
         "ir_digest": "", "inputs": [], "outputs": [], "edges": [], "opt_mode": "none",
         "opcodes": [
             {"path":"$limits", "op":"limits", "operands": {
@@ -192,7 +192,7 @@ fn failed_agent(error: &str, wall: u64, active: u64, attempts: u64, expect: &str
     }))
     .unwrap();
     let suite = Suite::parse(&json!({
-        "schema": "afl/sim-suite@1", "scenario": "retry", "mocks_mode": "strict",
+        "schema": "afl/sim-suite@2", "scenario": "retry", "mocks_mode": "strict",
         "policy": {}, "trust": {"owners": {}},
         "cases": [{
             "name": "agent failure",
@@ -323,7 +323,7 @@ workflow dynamic_budget_sim {
     let compiled = afl_ir::compile("dynamic_budget_sim.afl", source).unwrap();
     let suite = Suite::parse(
         &json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "dynamic_budget_sim",
             "mocks_mode": "strict",
             "policy": {},

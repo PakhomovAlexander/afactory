@@ -676,6 +676,18 @@ fn validate_call(mock: &Mock, frame: &str, args: &Object, optional: bool) -> Res
             ));
         }
     }
+    if let Some(expected) = &mock.expect_filesystem {
+        let actual = args
+            .get("context")
+            .and_then(|context| context.get("filesystem"))
+            .and_then(Value::as_object);
+        if actual != Some(expected) {
+            return Err(fail(
+                "E0805",
+                format!("{frame}: expect_filesystem differs from evaluated filesystem"),
+            ));
+        }
+    }
     Ok(())
 }
 

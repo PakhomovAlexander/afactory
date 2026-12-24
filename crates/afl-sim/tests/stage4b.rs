@@ -159,7 +159,7 @@ fn bench_attestation_and_evaluate_delta_simulator_cases() {
         json!("sha1:1111111111111111111111111111111111111111");
 
     let suite = json!({
-        "schema": "afl/sim-suite@1",
+        "schema": "afl/sim-suite@2",
         "scenario": "bench_stage4b.afl",
         "mocks_mode": "strict",
         "policy": {
@@ -317,7 +317,7 @@ fn triage_untrusted_jcs_promotion_and_tamper_rejection_simulator_cases() {
         "target_release_at": 1_797_768_000_000_i64
     });
     let suite = json!({
-        "schema": "afl/sim-suite@1",
+        "schema": "afl/sim-suite@2",
         "scenario": "triage_stage4b.afl",
         "mocks_mode": "strict",
         "policy": {},

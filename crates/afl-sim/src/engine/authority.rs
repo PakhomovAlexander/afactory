@@ -161,6 +161,7 @@ impl Execution<'_> {
         if !mock.fields.is_empty()
             || mock.expect_input.is_some()
             || mock.expect_mounts.is_some()
+            || mock.expect_filesystem.is_some()
             || mock.present.is_some()
             || mock.value.is_some()
             || mock.error.is_some()

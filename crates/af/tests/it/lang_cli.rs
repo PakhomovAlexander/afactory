@@ -427,7 +427,7 @@ fn check_and_compile_quickstart_are_offline() {
     valid(&validator("afl-compilation-v5.json"), &compile);
     valid(&validator("afl-ir-v4.json"), &compile["ir"]);
     valid(&validator("afl-sourcemap-v1.json"), &compile["source_map"]);
-    assert_eq!(compile["ir"]["schema"], "afl/ir@4");
+    assert_eq!(compile["ir"]["schema"], "afl/ir@5");
     assert_eq!(
         compile["source_map"]["source_digest"],
         check["source_digest"]
@@ -1713,7 +1713,7 @@ workflow timeout {
         );
         std::fs::write(dir.path().join("timeout.afl"), source).unwrap();
         let mut suite = serde_json::json!({
-            "schema": "afl/sim-suite@1", "scenario": "timeout.afl", "mocks_mode": "strict",
+            "schema": "afl/sim-suite@2", "scenario": "timeout.afl", "mocks_mode": "strict",
             "policy": {}, "trust": {"owners": {}},
             "cases": [{
                 "name": "late connector", "inputs": {},
@@ -1895,7 +1895,7 @@ workflow optional_deadline {{
             mocks["panel/tag"]["commit_sha"] = json!(commit_sha);
         }
         let suite = json!({
-            "schema": "afl/sim-suite@1", "scenario": "optional.afl", "mocks_mode": "strict",
+            "schema": "afl/sim-suite@2", "scenario": "optional.afl", "mocks_mode": "strict",
             "policy": {}, "trust": {"owners": {}},
             "cases": [{
                 "name": "optional deadline", "inputs": {},

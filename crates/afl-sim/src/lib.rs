@@ -45,8 +45,6 @@ pub struct Suite {
 
 #[derive(Deserialize)]
 enum SuiteSchema {
-    #[serde(rename = "afl/sim-suite@1")]
-    V1,
     #[serde(rename = "afl/sim-suite@2")]
     V2,
 }
@@ -145,6 +143,7 @@ enum AttestationStatus {
 struct Mock {
     expect_input: Option<Object>,
     expect_mounts: Option<Object>,
+    expect_filesystem: Option<Object>,
     latency_ms: Option<u64>,
     present: Option<bool>,
     value: Option<Value>,
@@ -595,7 +594,7 @@ workflow watch_event {
     fn simulate_monitor(source: &str, mocks: Value, expect: Value) -> CaseReport {
         let suite = Suite::parse(
             &serde_json::json!({
-                "schema": "afl/sim-suite@1", "scenario": "watch_event", "mocks_mode": "strict",
+                "schema": "afl/sim-suite@2", "scenario": "watch_event", "mocks_mode": "strict",
                 "policy": {}, "trust": {"owners": {}},
                 "cases": [{
                     "name": "monitor", "inputs": {}, "mocks": mocks, "expect": expect,
