@@ -3,12 +3,17 @@
   "id": "AFLIP-2026-12-23-explicit-filesystem-dataflow",
   "title": "Explicit filesystem and Git repository dataflow in AFL",
   "kind": "language",
-  "status": "draft",
+  "status": "review",
   "steward": "Antigravity (draft author)",
-  "next_action": "Run formal AFLIP design review on control-01 (independent Terra + Kimi challenges and Astra final evaluation via the active design Pipeline), incorporate all blockers and important findings into proposal.md, re-verify exact subject_sha256, then implement Phases 1-4 on control-01 with security-sensitive host changes and final merge gated on owner approval.",
+  "next_action": "Phase 0 formal design review passed with zero_blockers: true (Antigravity 0, Terra 0, Astra 0; zero pi-personal per owner-directive-20261224-explicit-filesystem-antigravity-no-pi). Implement Phases 1-4 autonomously on Linux pool workers, pausing before HOST-01..HOST-03 / GOV-01 host mutations and before final merge.",
   "requires": [],
   "supersedes": [],
-  "review": null,
+  "review": {
+    "subject_sha256": "sha256:1766958e26daab93e7ff2e2d0924a670c3aa58fc9206e92c79bd15bfe20022f7",
+    "terra": "afl-run:task-609:run-exec-34e7c8c4cee658508b38cfed95ff773a3443a908a1fdcf61f0cb2f449d762715#terra_challenge(gpt-6.1-terra,blockers=0)",
+    "kimi": "afl-run:task-609:run-exec-34e7c8c4cee658508b38cfed95ff773a3443a908a1fdcf61f0cb2f449d762715#antigravity_challenge(gemini-4-neon-medium,blockers=0,substitutes-kimi-per-owner-directive-20261224-explicit-filesystem-antigravity-no-pi)",
+    "evaluation": "afl-run:task-609:run-exec-34e7c8c4cee658508b38cfed95ff773a3443a908a1fdcf61f0cb2f449d762715#astra_evaluation(gpt-6.3-astra,blockers=0,verdict=READY_FOR_PHASE_1_CODING)"
+  },
   "decision": null,
   "availability": []
 }
