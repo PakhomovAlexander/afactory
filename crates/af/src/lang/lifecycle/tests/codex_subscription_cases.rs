@@ -719,3 +719,130 @@ protected_paths = []
         "{failed}"
     );
 }
+
+#[test]
+fn codex_login_exit_127_and_shebang_diagnostics_are_distinct_from_auth() {
+    // 1. Login status exit 127 surfaces bounded stderr + native binary hint (not ChatGPT sign-in).
+    let f = Fixture::new();
+    let pin = configure(&f, "observed");
+    let shim_login = "#!/bin/sh\necho 'env: node: No such file or directory' >&2\nexit 127\n";
+    f.write("codex-fixture", shim_login);
+    let binary = f.dir.path().join("codex-fixture").canonicalize().unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host["execution"]["codex_subscriptions"]["personal"]["executable_digest"] =
+        toml::Value::String(digest(shim_login.as_bytes()));
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let (_, failed) = signed_start(&f, &pin, 3);
+    let text = failed["error"].as_str().unwrap_or("");
+    assert!(text.contains("exit 127"), "expected exit 127: {text}");
+    assert!(
+        text.contains("missing interpreter `node`"),
+        "expected safe interpreter diagnostic: {text}"
+    );
+    assert!(
+        text.contains("native `codex` binary"),
+        "expected native binary hint: {text}"
+    );
+    assert!(
+        !text.contains("ChatGPT sign-in"),
+        "must not misdiagnose exit 127 as sign-in failure: {text}"
+    );
+
+    // 2. Recognized auth material, secret assignments, unlabelled secrets, and unmarked secrets in
+    // the env command position on exit-126/127 stderr are all withheld.
+    for (exit_code, stderr_line, forbidden) in [
+        (
+            127,
+            "Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "sk-ant-api03",
+        ),
+        (126, "API_KEY=hunter2", "hunter2"),
+        (
+            127,
+            "unlabelled-secret-payload-9f8e7d6c5b4a",
+            "unlabelled-secret-payload-9f8e7d6c5b4a",
+        ),
+        (127, "env: hunter2: No such file or directory", "hunter2"),
+    ] {
+        let f2 = Fixture::new();
+        let pin2 = configure(&f2, "observed");
+        let script = format!("#!/bin/sh\necho '{stderr_line}' >&2\nexit {exit_code}\n");
+        f2.write("codex-fixture", &script);
+        let binary2 = f2.dir.path().join("codex-fixture").canonicalize().unwrap();
+        fs::set_permissions(&binary2, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut host2: toml::Value =
+            toml::from_str(&fs::read_to_string(f2.dir.path().join("host.toml")).unwrap()).unwrap();
+        host2["execution"]["codex_subscriptions"]["personal"]["executable_digest"] =
+            toml::Value::String(digest(script.as_bytes()));
+        f2.write("host.toml", &toml::to_string(&host2).unwrap());
+        let (_, failed2) = signed_start(&f2, &pin2, 3);
+        let text2 = failed2["error"].as_str().unwrap_or("");
+        assert!(
+            text2.contains(&format!("exit {exit_code}")),
+            "expected exit {exit_code}: {text2}"
+        );
+        assert!(
+            !text2.contains(forbidden) && !text2.contains("API_KEY"),
+            "leaked stderr secret ({forbidden}): {text2}"
+        );
+    }
+
+    // 3. Unresolvable `#!/usr/bin/env <missing>` shebang is refused at installation check.
+    let f3 = Fixture::new();
+    let pin3 = configure(&f3, "observed");
+    let missing_interp = "#!/usr/bin/env nonexistent_afl_node_interp_999\nconsole.log('hi');\n";
+    f3.write("codex-fixture", missing_interp);
+    let binary3 = f3.dir.path().join("codex-fixture").canonicalize().unwrap();
+    fs::set_permissions(&binary3, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host3: toml::Value =
+        toml::from_str(&fs::read_to_string(f3.dir.path().join("host.toml")).unwrap()).unwrap();
+    host3["execution"]["codex_subscriptions"]["personal"]["executable_digest"] =
+        toml::Value::String(digest(missing_interp.as_bytes()));
+    f3.write("host.toml", &toml::to_string(&host3).unwrap());
+    let (_, failed3) = signed_start(&f3, &pin3, 3);
+    let text3 = failed3["error"].as_str().unwrap_or("");
+    assert!(
+        text3.contains("`/usr/bin/env` shebang")
+            && text3.contains("PATH=/usr/bin:/bin")
+            && !text3.contains("nonexistent_afl_node_interp_999"),
+        "expected shebang diagnostic without echoing unknown token: {text3}"
+    );
+}
+
+#[test]
+fn codex_home_mode_and_non_canonical_path_diagnostics_are_actionable() {
+    let f = Fixture::new();
+    let pin = configure(&f, "observed");
+    let home = f.dir.path().join("codex-home").canonicalize().unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, mode_err) = signed_start(&f, &pin, 3);
+    let mode_text = mode_err["error"].as_str().unwrap_or("");
+    assert!(
+        mode_text.contains("0755") && mode_text.contains("chmod 700"),
+        "expected mode + chmod hint: {mode_text}"
+    );
+
+    // Non-canonical symlink path prints the exact canonical target.
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = f.dir.path().join("codex-home-link");
+    std::os::unix::fs::symlink(&home, &link).unwrap();
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host["execution"]["codex_subscriptions"]["personal"]["codex_home"] =
+        toml::Value::String(link.display().to_string());
+    // Also verify lifecycle::host::Host accepts simulation_repositories without deny_unknown_fields refusal.
+    host.as_table_mut().unwrap().insert(
+        "simulation_repositories".into(),
+        toml::Value::Array(Vec::new()),
+    );
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let (_, canon_err) = signed_start(&f, &pin, 3);
+    let canon_text = canon_err["error"].as_str().unwrap_or("");
+    assert!(
+        canon_text.contains("is not canonical; use")
+            && canon_text.contains(&home.display().to_string()),
+        "expected canonical path hint: {canon_text}"
+    );
+}

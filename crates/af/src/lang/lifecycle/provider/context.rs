@@ -16,13 +16,12 @@ use super::{LocalGit, digest, refused};
 use crate::lang::lifecycle::open_regular;
 
 pub(super) fn check_artifact_directory(directory: &Path) -> super::Result<()> {
-    if !directory.is_absolute()
-        || std::fs::canonicalize(directory).map_err(refused)? != *directory
-        || !directory.is_dir()
-    {
-        return Err(refused(
-            "AFL inference requires a canonical artifact directory",
-        ));
+    crate::lang::lifecycle::host::require_canonical(directory, "AFL inference artifact directory")?;
+    if !directory.is_dir() {
+        return Err(refused(format!(
+            "AFL inference artifact directory '{}' must be a directory",
+            directory.display()
+        )));
     }
     #[cfg(not(test))]
     crate::lang::lifecycle::host::check_root_directories(&directory.join("artifact"))?;

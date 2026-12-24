@@ -28,6 +28,10 @@ struct Host {
     _actors: BTreeMap<String, String>,
     #[serde(default, rename = "require_inputs_signature")]
     _require_inputs_signature: bool,
+    #[serde(default, rename = "execution")]
+    _execution: Option<toml::Table>,
+    #[serde(default, rename = "cluster")]
+    _cluster: Option<toml::Table>,
 }
 
 #[derive(Debug, clap::Args, Default)]
@@ -94,14 +98,42 @@ fn load_host() -> Result<Host, String> {
     for directory in path.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(directory)
             .map_err(|error| format!("cannot inspect {}: {error}", directory.display()))?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err("host admission requires root-controlled directories".into());
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(format!(
+                "host admission requires root-controlled directories; '{}' is not a real directory",
+                directory.display()
+            ));
+        }
+        if metadata.uid() != 0 {
+            return Err(format!(
+                "host admission requires root-controlled directories; '{}' is owned by uid {}, expected uid 0",
+                directory.display(),
+                metadata.uid()
+            ));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(format!(
+                "host admission requires root-controlled directories; '{}' has mode {:04o} (group/world writable)",
+                directory.display(),
+                metadata.mode() & 0o7777
+            ));
         }
     }
     let file = open(&path)?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-        return Err("host admission requires a root-controlled regular file".into());
+    if metadata.uid() != 0 {
+        return Err(format!(
+            "host admission requires a root-controlled regular file; '{}' is owned by uid {}, expected uid 0",
+            path.display(),
+            metadata.uid()
+        ));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "host admission requires a root-controlled regular file; '{}' has mode {:04o} (group/world writable)",
+            path.display(),
+            metadata.mode() & 0o7777
+        ));
     }
     let text = read_text(file, &path)?;
     toml::from_str(&text).map_err(|error| format!("invalid {HOST_ADMISSION}: {error}"))

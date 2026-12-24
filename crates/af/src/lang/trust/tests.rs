@@ -113,3 +113,35 @@ fn offline_trust_uses_machine_anchor_and_refuses_owner_override() {
         "an owner-supplied anchor cannot override machine admission",
     );
 }
+
+#[test]
+fn offline_trust_accepts_host_admission_with_execution_and_cluster_sections() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let fixture = TrustFixture::new();
+    let host = root.join("host.toml");
+    let body = format!(
+        "{}\n[execution.clock]\nmax_slew_ppm = 100\nutc_error_ms = 20\n\n[cluster]\nmode = \"standalone\"\n",
+        fixture.host("", &fixture.admin)
+    );
+    std::fs::write(&host, body).unwrap();
+    std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
+    std::fs::write(root.join("trust.toml"), fixture.sign(&fixture.body())).unwrap();
+    std::fs::write(
+        root.join("policy.toml"),
+        "schema = \"afl/policy@9\"\nallowed_repos = ['example/test-only']\n",
+    )
+    .unwrap();
+    success(run_cli(
+        root,
+        &host,
+        &[
+            "check",
+            "quick.afl",
+            "--trust",
+            "trust.toml",
+            "--policy",
+            "policy.toml",
+        ],
+    ));
+}

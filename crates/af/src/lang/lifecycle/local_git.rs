@@ -665,10 +665,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn canonical(path: &Path) -> Result<()> {
-    if !path.is_absolute() || fs::canonicalize(path).map_err(refused)? != path {
-        return Err(refused("AFL local Git mapping requires a canonical path"));
-    }
-    Ok(())
+    host::require_canonical(path, "AFL local Git path")
 }
 
 pub(super) fn verify_program(program: &Path) -> Result<()> {
@@ -676,11 +673,26 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
     #[cfg(not(test))]
     host::check_root_directories(program)?;
     let metadata = open_regular(program)?.metadata().map_err(refused)?;
-    if metadata.mode() & 0o022 != 0
-        || metadata.mode() & 0o111 == 0
-        || (!cfg!(test) && metadata.uid() != 0)
-    {
-        return Err(refused("AFL local executable must be host-controlled"));
+    if !cfg!(test) && metadata.uid() != 0 {
+        return Err(refused(format!(
+            "AFL local executable must be host-controlled: '{}' is owned by uid {}, expected uid 0",
+            program.display(),
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(refused(format!(
+            "AFL local executable must be host-controlled: '{}' has mode {:04o} (group/world writable)",
+            program.display(),
+            metadata.mode() & 0o7777
+        )));
+    }
+    if metadata.mode() & 0o111 == 0 {
+        return Err(refused(format!(
+            "AFL local executable must be host-controlled: '{}' has mode {:04o} (not executable)",
+            program.display(),
+            metadata.mode() & 0o7777
+        )));
     }
     Ok(())
 }

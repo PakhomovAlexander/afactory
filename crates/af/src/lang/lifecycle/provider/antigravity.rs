@@ -2,7 +2,6 @@
 
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -23,8 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    AGENT, LoadedPin, LocalGit, Result, codex_subscription::bounded_subscription_attempts, context,
-    digest, implementer, messages, refused,
+    AGENT, LoadedPin, LocalGit, Result,
+    codex_subscription::{bounded_subscription_attempts, exec_turn_failure_diagnostic},
+    context, digest, implementer, messages, refused,
 };
 use crate::lang::{
     config::Provider,
@@ -179,19 +179,10 @@ impl Configuration {
 
     fn verify_installation(&self) -> Result<()> {
         verify_executable_file(&self.executable, &self.executable_digest)?;
-        #[cfg(not(test))]
-        crate::lang::lifecycle::host::check_root_directories(&self.antigravity_home)?;
-        let metadata = fs::symlink_metadata(&self.antigravity_home).map_err(refused)?;
-        if !self.antigravity_home.is_absolute()
-            || self.antigravity_home.canonicalize().map_err(refused)? != self.antigravity_home
-            || !metadata.is_dir()
-            || metadata.mode() & 0o077 != 0
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-        {
-            return Err(refused(
-                "AFL Antigravity requires an account-owned private Antigravity home",
-            ));
-        }
+        crate::lang::lifecycle::host::require_private_user_dir(
+            &self.antigravity_home,
+            "AFL Antigravity home",
+        )?;
         Ok(())
     }
 }
@@ -378,7 +369,7 @@ impl Antigravity<'_> {
                 tokens: input.checked_add(output)?,
             })
         });
-        let clean_turn = capture.status.is_ok_and(|exit| exit.success())
+        let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
             && !capture.truncation.is_truncated()
             && !transcript.invalid
             && transcript.init_seen
@@ -388,6 +379,20 @@ impl Antigravity<'_> {
             .then_some(usage)
             .flatten();
         let result = (|| {
+            if !clean_turn
+                && !transcript.init_seen
+                && !transcript.completed
+                && transcript.reply.is_none()
+                && transcript.usage.is_none()
+                && let Some(diagnostic) = exec_turn_failure_diagnostic(
+                    "Antigravity",
+                    &capture.status,
+                    &capture.stderr,
+                    None,
+                )
+            {
+                return Err(Error::AgentDiagnostic(diagnostic).into());
+            }
             if !clean_turn
                 || transcript.usage.is_some_and(|(input, output)| {
                     input > config.max_input_tokens

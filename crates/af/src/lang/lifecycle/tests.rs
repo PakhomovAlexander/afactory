@@ -3598,9 +3598,17 @@ credential_ref = "fixture://afl"
         let Err(error) = harness.connector() else {
             panic!("AFL accepted a group-writable harness");
         };
-        assert_eq!(
-            error.message,
-            "AFL connector requires a host-controlled executable"
+        assert!(
+            error
+                .message
+                .contains("AFL connector requires a host-controlled executable"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("0775"),
+            "expected mode in error: {}",
+            error.message
         );
     }
 

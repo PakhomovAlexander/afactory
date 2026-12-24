@@ -358,18 +358,23 @@ impl Configuration {
 fn check_host_file(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    if !path.is_absolute() || std::fs::canonicalize(path).map_err(refused)? != path {
-        return Err(refused(
-            "AFL provider authority requires canonical file paths",
-        ));
-    }
+    super::host::require_canonical(path, "AFL provider authority file")?;
     #[cfg(not(test))]
     super::host::check_root_directories(path)?;
     let metadata = super::open_regular(path)?.metadata().map_err(refused)?;
-    if metadata.mode() & 0o027 != 0 || (!cfg!(test) && metadata.uid() != 0) {
-        return Err(refused(
-            "AFL provider authority requires host-controlled private files",
-        ));
+    if !cfg!(test) && metadata.uid() != 0 {
+        return Err(refused(format!(
+            "AFL provider authority requires host-controlled private files: '{}' is owned by uid {}, expected uid 0",
+            path.display(),
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o027 != 0 {
+        return Err(refused(format!(
+            "AFL provider authority requires host-controlled private files: '{}' has mode {:04o} (group writable or world accessible)",
+            path.display(),
+            metadata.mode() & 0o7777
+        )));
     }
     Ok(())
 }

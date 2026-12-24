@@ -40,7 +40,8 @@ impl Profile {
         }
         // Strip trailing separators and dots so NOFOLLOW applies to the final directory entry.
         let source_path: PathBuf = auth_dir.components().collect();
-        let source = open_directory(fd::CWD, &source_path)?;
+        let source =
+            open_directory(fd::CWD, &source_path).map_err(|error| io_at(&source_path, error))?;
         let home = tempfile::Builder::new().prefix("af-kimi-").tempdir()?;
         let destination = home.path().join(AUTH_DIR);
         fs::create_dir(&destination)?;
@@ -53,24 +54,30 @@ impl Profile {
             .into_iter()
             .chain(AUTH_DIRECTORIES.iter().copied())
         {
+            let entry_path = source_path.join(name);
             let file = match fd::openat(&source, name, OPEN_PROFILE, Mode::empty()) {
                 Ok(file) => file,
                 Err(rustix::io::Errno::NOENT) => continue,
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(io_at(&entry_path, error.into())),
             };
             let file = File::from(file);
             let directory = AUTH_DIRECTORIES.contains(&name);
-            if file.metadata()?.is_dir() != directory {
+            if file
+                .metadata()
+                .map_err(|error| io_at(&entry_path, error))?
+                .is_dir()
+                != directory
+            {
                 return Err(invalid("Kimi profile entry has the wrong type"));
             }
             let staged = destination.join(name);
             if name == "oauth" {
                 // Apply the same entry checks without copying the live credentials.
-                budget.stage(&file, None, 0)?;
+                budget.stage(&file, &entry_path, None, 0)?;
                 symlink(source_path.join("oauth"), staged)?;
                 oauth = Some(file);
             } else {
-                budget.stage(&file, Some(&staged), 0)?;
+                budget.stage(&file, &entry_path, Some(&staged), 0)?;
             }
         }
         let profile = Self {
@@ -351,26 +358,38 @@ struct ProfileBudget {
 }
 
 impl ProfileBudget {
-    fn stage(&mut self, source: &File, into: Option<&Path>, depth: usize) -> io::Result<()> {
+    fn stage(
+        &mut self,
+        source: &File,
+        source_path: &Path,
+        into: Option<&Path>,
+        depth: usize,
+    ) -> io::Result<()> {
         if self.entries == 0 || depth > MAX_PROFILE_DEPTH {
             return Err(invalid("Kimi profile exceeds its entry bound"));
         }
         self.entries -= 1;
-        let metadata = source.metadata()?;
+        let metadata = source
+            .metadata()
+            .map_err(|error| io_at(source_path, error))?;
         if metadata.is_dir() {
             if let Some(into) = into {
                 fs::create_dir(into)?;
             }
-            let entries = Dir::read_from(source)?;
+            let entries =
+                Dir::read_from(source).map_err(|error| io_at(source_path, error.into()))?;
             for entry in entries {
-                let entry = entry?;
+                let entry = entry.map_err(|error| io_at(source_path, error.into()))?;
                 let name = entry.file_name();
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
-                let child = File::from(fd::openat(source, name, OPEN_PROFILE, Mode::empty())?);
+                let child = File::from(
+                    fd::openat(source, name, OPEN_PROFILE, Mode::empty())
+                        .map_err(|error| io_at(source_path, error.into()))?,
+                );
                 let destination = into.map(|into| into.join(component(name)));
-                self.stage(&child, destination.as_deref(), depth + 1)?;
+                self.stage(&child, source_path, destination.as_deref(), depth + 1)?;
             }
         } else if metadata.is_file() && metadata.len() <= self.bytes {
             let mut bounded = source.take(self.bytes + 1);
@@ -380,9 +399,11 @@ impl ProfileBudget {
                     .create_new(true)
                     .mode(0o600)
                     .open(into)?;
-                io::copy(&mut bounded, &mut destination)?
+                io::copy(&mut bounded, &mut destination)
+                    .map_err(|error| io_at(source_path, error))?
             } else {
-                io::copy(&mut bounded, &mut io::sink())?
+                io::copy(&mut bounded, &mut io::sink())
+                    .map_err(|error| io_at(source_path, error))?
             };
             self.bytes = self
                 .bytes
@@ -393,6 +414,10 @@ impl ProfileBudget {
         }
         Ok(())
     }
+}
+
+fn io_at(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -1020,5 +1045,48 @@ disabled = ["other"]
             assert!(Profile::stage(source.path()).is_err());
             fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[test]
+    fn staging_permission_denied_names_failing_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = tempfile::tempdir().unwrap();
+        let config = source.path().join("config.toml");
+        fs::write(&config, "[providers]\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&config).is_ok() {
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+        let staged = Profile::stage(source.path());
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let Err(err) = staged else {
+            panic!("expected staging unreadable config.toml to fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains(&config.display().to_string()),
+            "expected unreadable path in error: {err}"
+        );
+
+        // An unreadable nested OAuth entry whose filename is an unmarked secret must not echo
+        // the nested filename; report only the trusted top-level `oauth` component.
+        let oauth = source.path().join("oauth");
+        fs::create_dir(&oauth).unwrap();
+        let secret_entry = oauth.join("hunter2");
+        fs::write(&secret_entry, "{}").unwrap();
+        fs::set_permissions(&secret_entry, fs::Permissions::from_mode(0o000)).unwrap();
+        let oauth_staged = Profile::stage(source.path());
+        fs::set_permissions(&secret_entry, fs::Permissions::from_mode(0o600)).unwrap();
+        let Err(oauth_err) = oauth_staged else {
+            panic!("expected staging unreadable oauth entry to fail");
+        };
+        assert_eq!(oauth_err.kind(), io::ErrorKind::PermissionDenied);
+        let oauth_text = oauth_err.to_string();
+        assert!(
+            oauth_text.contains(&oauth.display().to_string()) && !oauth_text.contains("hunter2"),
+            "nested oauth filename must not leak in error: {oauth_text}"
+        );
     }
 }

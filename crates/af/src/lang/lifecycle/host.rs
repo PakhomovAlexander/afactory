@@ -32,6 +32,8 @@ pub(super) struct Host {
     pub(super) require_inputs_signature: bool,
     pub(super) execution: Option<super::execution::Configuration>,
     pub(super) cluster: Option<super::cluster_slot::Configuration>,
+    #[serde(default, rename = "simulation_repositories")]
+    _simulation_repositories: Vec<afl_ir::trust::RepositoryCapture>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -115,7 +117,10 @@ impl Host {
 
 pub(super) fn root_file(path: &Path) -> Result<File> {
     if !path.is_absolute() {
-        return Err(refused("AFL host admission requires an absolute path"));
+        return Err(refused(format!(
+            "AFL host admission requires an absolute path; got '{}'",
+            path.display()
+        )));
     }
     check_root_directories(path)?;
     let file = OpenOptions::new()
@@ -124,20 +129,115 @@ pub(super) fn root_file(path: &Path) -> Result<File> {
         .open(path)
         .map_err(refused)?;
     let metadata = file.metadata().map_err(refused)?;
-    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-        return Err(refused(
-            "host admission requires a root-controlled regular file",
-        ));
+    if !metadata.is_file() {
+        return Err(refused(format!(
+            "host admission requires a root-controlled regular file; '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.uid() != 0 {
+        return Err(refused(format!(
+            "host admission requires a root-controlled regular file; '{}' is owned by uid {}, expected uid 0",
+            path.display(),
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(refused(format!(
+            "host admission requires a root-controlled regular file; '{}' has mode {:04o} (group/world writable)",
+            path.display(),
+            metadata.mode() & 0o7777
+        )));
     }
     Ok(file)
 }
 
+pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(refused(format!(
+            "{label} '{}' must be an absolute path",
+            path.display()
+        )));
+    }
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        refused(format!(
+            "{label} '{}' cannot be canonicalized: {error}",
+            path.display()
+        ))
+    })?;
+    if canonical != path {
+        return Err(refused(format!(
+            "{label} '{}' is not canonical; use '{}'",
+            path.display(),
+            canonical.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn check_root_directories(path: &Path) -> Result<()> {
     for directory in path.ancestors().skip(1) {
-        let metadata = fs::symlink_metadata(directory).map_err(refused)?;
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(refused("AFL requires root-controlled directories"));
+        let metadata = fs::symlink_metadata(directory).map_err(|error| {
+            refused(format!(
+                "AFL cannot inspect ancestor directory '{}': {error}",
+                directory.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(refused(format!(
+                "AFL requires root-controlled directories; '{}' is not a real directory",
+                directory.display()
+            )));
         }
+        if metadata.uid() != 0 {
+            return Err(refused(format!(
+                "AFL requires root-controlled directories; '{}' is owned by uid {}, expected uid 0",
+                directory.display(),
+                metadata.uid()
+            )));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(refused(format!(
+                "AFL requires root-controlled directories; '{}' has mode {:04o} (group/world writable)",
+                directory.display(),
+                metadata.mode() & 0o7777
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn require_private_user_dir(path: &Path, label: &str) -> Result<()> {
+    require_canonical(path, label)?;
+    #[cfg(not(test))]
+    check_root_directories(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        refused(format!(
+            "{label} '{}' cannot be inspected: {error}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(refused(format!(
+            "{label} '{}' must be a real directory",
+            path.display()
+        )));
+    }
+    let euid = nix::unistd::geteuid().as_raw();
+    if metadata.uid() != euid {
+        return Err(refused(format!(
+            "{label} '{}' is owned by uid {}, expected uid {euid}",
+            path.display(),
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        return Err(refused(format!(
+            "{label} '{}' has mode {:04o} (group/world accessible); run: chmod 700 '{}'",
+            path.display(),
+            metadata.mode() & 0o7777,
+            path.display()
+        )));
     }
     Ok(())
 }
