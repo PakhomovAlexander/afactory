@@ -50,9 +50,11 @@
           "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
+          "entries": [],
           "summary": "baseline=840us"
         },
         "search@0/recent_notes": {
+          "entries": [],
           "summary": "Prior lock contention in slot allocator"
         },
         "search@0/proposal": {
@@ -85,9 +87,11 @@
           "seq": 1
         },
         "search@1/recent_metrics": {
+          "entries": [],
           "summary": "best=690us"
         },
         "search@1/recent_notes": {
+          "entries": [],
           "summary": "Shard slot queue by owner hash"
         },
         "search@1/proposal": {
@@ -176,9 +180,11 @@
           "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
+          "entries": [],
           "summary": "baseline=840us"
         },
         "search@0/recent_notes": {
+          "entries": [],
           "summary": "ok"
         },
         "search@0/proposal": {
@@ -221,9 +227,11 @@
           "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
+          "entries": [],
           "summary": "baseline=840us"
         },
         "search@0/recent_notes": {
+          "entries": [],
           "summary": "none"
         },
         "search@0/proposal": {
@@ -262,9 +270,11 @@
           "seq": 1
         },
         "search@1/recent_metrics": {
+          "entries": [],
           "summary": "best=690us"
         },
         "search@1/recent_notes": {
+          "entries": [],
           "summary": "Batch slot dequeue"
         },
         "search@1/proposal": {
@@ -371,9 +381,11 @@
           "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
+          "entries": [],
           "summary": "baseline=840us"
         },
         "search@0/recent_notes": {
+          "entries": [],
           "summary": "Prior lock contention in slot allocator"
         },
         "search@0/proposal": {
@@ -407,9 +419,11 @@
           "seq": 1
         },
         "search@1/recent_metrics": {
+          "entries": [],
           "summary": "best=690us"
         },
         "search@1/recent_notes": {
+          "entries": [],
           "summary": "Shard slot queue by owner hash"
         },
         "search@1/proposal": {
@@ -500,9 +514,11 @@
           "harness_integrity_digest": "sha256:e229a589494801a9818b901c49bc6e193b2cc51a00879107258c7214cceb48b5"
         },
         "search@0/recent_metrics": {
+          "entries": [],
           "summary": "baseline=840us"
         },
         "search@0/recent_notes": {
+          "entries": [],
           "summary": "Prior lock contention in slot allocator"
         },
         "search@0/proposal": {
@@ -536,9 +552,11 @@
           "seq": 1
         },
         "search@1/recent_metrics": {
+          "entries": [],
           "summary": "best=690us"
         },
         "search@1/recent_notes": {
+          "entries": [],
           "summary": "Shard slot queue by owner hash"
         },
         "search@1/proposal": {

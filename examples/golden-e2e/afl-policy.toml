@@ -1,0 +1,6 @@
+schema = "afl/policy@9"
+
+allowed_repos = ["PakhomovAlexander/afactory"]
+allowed_metrics = ["afl_v016_runtime_audit", "afl_storage_perf_audit"]
+trusted_issue_authors = ["principal:pakhomovalexander@afactory.example"]
+org_ns = "org:afactory-golden"

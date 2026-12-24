@@ -1,0 +1,86 @@
+{
+  "schema": "afl/sim-suite@1",
+  "scenario": "04-pr-review-gate.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": ["PakhomovAlexander/afactory"]
+  },
+  "trust": {
+    "owners": {
+      "maintainers": ["principal:pakhomovalexander@afactory.example"]
+    }
+  },
+  "cases": [
+    {
+      "name": "clean_pr_with_all_three_reviewers",
+      "run_meta": {
+        "started_by": "principal:pakhomovalexander@afactory.example",
+        "start_time": "2026-12-22T18:00:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "pr_number": 1464,
+        "head_sha": "sha1:45f0e398d0000000000000000000000000000001"
+      },
+      "mocks": {
+        "snap": {
+          "title": "fix(afl-engine): support tuple and record/schema workflow inputs and bindings",
+          "changed_files_summary": "crates/afl-engine/src/reducer/mod.rs",
+          "diff_ref": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@text/x-patch:512",
+          "base_branch": "main",
+          "base_sha": "sha1:d6b3bd15e0000000000000000000000000000001",
+          "diff_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "contributors": ["principal:contrib@afactory.example"],
+          "touches_protected_paths": false
+        },
+        "panel/correctness": { "blockers": 0, "summary": "Tuple input indexing and schema checks are sound." },
+        "panel/security": { "blockers": 0, "summary": "No trust-lattice bypasses introduced." },
+        "panel/ergonomics": { "blockers": 0, "summary": "Clear error messages and good unit tests." },
+        "summary": { "blocker_count": 0 }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "blocker_count": 0,
+          "touches_protected_paths": false
+        }
+      }
+    },
+    {
+      "name": "pr_with_security_blocker_and_protected_path",
+      "run_meta": {
+        "started_by": "principal:pakhomovalexander@afactory.example",
+        "start_time": "2026-12-22T18:05:00Z"
+      },
+      "inputs": {
+        "repo": "PakhomovAlexander/afactory",
+        "pr_number": 1465,
+        "head_sha": "sha1:fb2619f2f0000000000000000000000000000002"
+      },
+      "mocks": {
+        "snap": {
+          "title": "Update CI workflow",
+          "changed_files_summary": ".github/workflows/ci.yml",
+          "diff_ref": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@text/x-patch:256",
+          "base_branch": "main",
+          "base_sha": "sha1:d6b3bd15e0000000000000000000000000000001",
+          "diff_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "contributors": ["principal:contrib@afactory.example"],
+          "touches_protected_paths": true
+        },
+        "panel/correctness": { "blockers": 0, "summary": "Workflow YAML parses cleanly." },
+        "panel/security": { "blockers": 1, "summary": "Blocker: .github/workflows/ci.yml grants write-all permissions." },
+        "panel/ergonomics": { "error": "timeout" },
+        "summary": { "blocker_count": 1 }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "blocker_count": 1,
+          "touches_protected_paths": true,
+          "ergonomics_report": null
+        }
+      }
+    }
+  ]
+}

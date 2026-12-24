@@ -1,0 +1,98 @@
+afl 1
+
+import "@af/git@1" as git
+import "@af/review@1" as rev
+
+defaults @af/git@1 {
+  timeout: 2m
+  retries: 2
+}
+
+defaults @af/review@1 {
+  timeout: 5m
+  retries: 0
+}
+
+agent template pr_reviewer {
+  read_only: true
+  timeout: 10m
+  result_schema: "@std/agent@1/ReviewReport"
+}
+
+// Golden E2E Scenario 4: Diverse Multi-Provider PR Review Gate over a real AFactory PR.
+// Exercises: git.fetch_pr@1 (read-only), parallel multi-provider panel (Codex + Antigravity)
+// with optional(grace), deterministic rev.summarize_reviews@1, and exact SHA/diff binding.
+workflow golden_pr_review_gate {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos = "PakhomovAlexander/afactory"
+    pr_number: Int<1..999999>
+    head_sha: git.Sha
+  }
+
+  limits {
+    max_active_wall: 45m
+    max_wall: 1h
+    max_cost_usd: 3
+    on_budget_threshold: { percent: 85, action: notify }
+  }
+
+  agent correctness_reviewer from pr_reviewer {
+    provider: env.codex_fast
+    model: "gpt-6.1-terra"
+    role: "Review the PR diff for correctness, concurrency bugs, error handling, and broken invariants. Report concrete file paths and blockers in summary."
+  }
+
+  agent security_reviewer from pr_reviewer {
+    provider: env.antigravity_reviewer
+    model: "gemini-4-neon-low"
+    role: "Review the PR diff for security, trust-boundary, RBAC, and fail-closed contract violations. Report concrete file paths and blockers in summary."
+  }
+
+  agent ergonomics_reviewer from pr_reviewer {
+    provider: env.codex_fast
+    model: "gpt-6.1-terra"
+    role: "Review the PR diff for edge cases, diagnostics clarity, and test coverage gaps. Set blockers=0 unless a release blocker is found."
+  }
+
+  step snap = call git.fetch_pr@1(
+    repo: in.repo
+    pr_number: in.pr_number
+    head_sha: in.head_sha
+  )
+
+  context review_ctx {
+    include: [snap.title, snap.changed_files_summary]
+    mounts: {
+      diff_patch: snap.diff_ref
+    }
+    max_tokens: 48000
+    on_overflow: truncate_tail
+  }
+
+  step panel = parallel(max_concurrency: 3, fail_fast: false) {
+    correctness: agent.run(agent: correctness_reviewer, context: review_ctx, input: { focus: "correctness" })
+    security: agent.run(agent: security_reviewer, context: review_ctx, input: { focus: "security" })
+    ergonomics: optional(grace: 60s) agent.run(
+      agent: ergonomics_reviewer
+      context: review_ctx
+      input: { focus: "ergonomics" }
+    )
+  }
+
+  step summary = call rev.summarize_reviews@1(
+    findings: [panel.correctness, panel.security]
+    optional_findings: panel.ergonomics
+    diff_digest: snap.diff_digest
+  )
+
+  outputs {
+    base_sha: snap.base_sha
+    head_sha: in.head_sha
+    diff_digest: snap.diff_digest
+    touches_protected_paths: snap.touches_protected_paths
+    blocker_count: summary.blocker_count
+    correctness_summary: panel.correctness.summary
+    security_summary: panel.security.summary
+    ergonomics_report: panel.ergonomics
+  }
+}

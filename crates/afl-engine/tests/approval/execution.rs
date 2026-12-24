@@ -3653,7 +3653,7 @@ fn cutover_checks_completed_decision_hook_trigger_scope_and_operation() {
             for (path, value) in finished.into_iter().take(if epoch < 2 { 3 } else { 2 }) {
                 let frame = FrameKey::new(format!("fk1:loop@{epoch}/{path}")).unwrap();
                 let bytes = serde_json::to_vec(&json!({
-                    "schema": "afl/structural-checkpoint@5",
+                    "schema": "afl/structural-checkpoint@6",
                     "control": {"transition": "bind", "value": value}
                 }))
                 .unwrap();
@@ -3756,7 +3756,7 @@ fn cutover_checks_completed_decision_hook_trigger_scope_and_operation() {
         let completed = EffectState::Completed(canonicalize(&value).unwrap());
         store.record_reconciliation(&effect, &completed).unwrap();
         let checkpoint = format!(
-            r#"{{"schema":"afl/structural-checkpoint@5","control":{{"transition":"bind","value":{value}}}}}"#
+            r#"{{"schema":"afl/structural-checkpoint@6","control":{{"transition":"bind","value":{value}}}}}"#
         ).into_bytes();
         if !matches!(
             case,
@@ -3765,7 +3765,7 @@ fn cutover_checks_completed_decision_hook_trigger_scope_and_operation() {
             let saved: &[u8] = match case {
                 "malformed-checkpoint" => b"true",
                 "different-checkpoint-result" =>
-                    br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":false}}"#,
+                    br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":false}}"#,
                 _ => &checkpoint,
             };
             store

@@ -485,6 +485,7 @@ fn effect_checkpoint(step: Step<'_>, value: Value) -> Result<Vec<u8>> {
         deferred_writes: None,
         drain_hooks: Vec::new(),
         obligations: Vec::new(),
+        exit_bench_roots: std::collections::BTreeMap::new(),
     })?)
 }
 
@@ -2119,12 +2120,12 @@ mod tests {
         let checkpoint = call_checkpoint(&opcode, result).unwrap();
         check_call_checkpoint(&checkpoint, &checkpoint).unwrap();
         assert!(check_call_checkpoint(b"true", &checkpoint).is_err());
-        let left = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"z":0,"a":true}}}"#;
-        let right = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
+        let left = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":{"z":0,"a":true}}}"#;
+        let right = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
         check_call_checkpoint(left, right).unwrap();
-        let obsolete = br#"{"schema":"afl/structural-checkpoint@4","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
+        let obsolete = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"a":true,"z":0}}}"#;
         assert!(check_call_checkpoint(obsolete, right).is_err());
-        let float = br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":{"a":true,"z":0.0}}}"#;
+        let float = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":{"a":true,"z":0.0}}}"#;
         assert!(check_call_checkpoint(float, right).is_err());
         let different = call_checkpoint(&opcode, json!(false)).unwrap();
         assert!(check_call_checkpoint(&different, &checkpoint).is_err());

@@ -273,11 +273,18 @@ impl Antigravity<'_> {
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = self.config;
-        let prompt = messages(arguments, false)?
+        let raw_prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
             .collect::<Vec<_>>()
             .join("\n\n");
+        let prompt = if config.implementer.is_none() {
+            format!(
+                "All required context and source files are already included in this prompt. Tools and filesystem access are disabled for this turn; do not invoke any tool. Respond directly with a single JSON object matching the required output schema.\n\n{raw_prompt}"
+            )
+        } else {
+            raw_prompt
+        };
         let active_schema = schema_override.unwrap_or(&config.result_schema);
         let schema = serde_json::to_vec(active_schema)?;
         if prompt.len().saturating_add(schema.len()) > request_limit
@@ -394,7 +401,9 @@ impl Antigravity<'_> {
             if reply.len() > config.max_result_bytes {
                 return Err(Error::InvalidResult.into());
             }
-            let value: Value = serde_json::from_str(&reply).map_err(|_| Error::InvalidResult)?;
+            let reply_json = strip_markdown_json_fence(&reply);
+            let value: Value =
+                serde_json::from_str(reply_json).map_err(|_| Error::InvalidResult)?;
             if af_telemetry::redact::carries_auth_material(reply.as_bytes())
                 || value_carries_auth_material(&value)
             {
@@ -530,6 +539,7 @@ struct Transcript {
 impl Transcript {
     fn parse(stdout: &[u8], expected_model: &str) -> Self {
         let mut turn = Self::default();
+        let mut pending_tool_steps = std::collections::BTreeSet::new();
         for line in stdout
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -565,7 +575,24 @@ impl Transcript {
                         && (step.get("tool_call").is_some_and(|v| !v.is_null())
                             || step.get("tool_name").is_some_and(|v| !v.is_null()))
                     {
-                        turn.invalid = true;
+                        let step_index = step.get("step_index").and_then(Value::as_u64);
+                        let state = step.get("state").and_then(Value::as_str);
+                        let denied = state == Some("ERROR")
+                            && step
+                                .pointer("/tool_info/error/message")
+                                .and_then(Value::as_str)
+                                .is_some_and(|msg| msg.contains("Permission denied"));
+                        match (step_index, state, denied) {
+                            (Some(idx), Some("ACTIVE"), _) => {
+                                pending_tool_steps.insert(idx);
+                            }
+                            (Some(idx), Some("ERROR"), true) => {
+                                pending_tool_steps.remove(&idx);
+                            }
+                            _ => {
+                                turn.invalid = true;
+                            }
+                        }
                     }
                 }
                 Some("result") if !turn.completed => {
@@ -621,11 +648,23 @@ impl Transcript {
                 }
             }
         }
-        if !turn.init_seen || !turn.model_verified {
+        if !turn.init_seen || !turn.model_verified || !pending_tool_steps.is_empty() {
             turn.invalid = true;
         }
         turn
     }
+}
+
+fn strip_markdown_json_fence(reply: &str) -> &str {
+    let trimmed = reply.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        && let Some(body) = rest.strip_suffix("```")
+    {
+        return body.trim();
+    }
+    trimmed
 }
 
 fn parse_usage(value: Option<&Value>) -> Option<(u64, u64)> {
@@ -724,5 +763,42 @@ mod tests {
         assert!(parsed_failed.invalid);
         assert!(!parsed_failed.usage_ambiguous);
         assert_eq!(parsed_failed.usage, Some((42, 8)));
+    }
+
+    #[test]
+    fn transcript_allows_permission_denied_tool_attempts_and_rejects_executed_tools() {
+        let denied_then_ok = concat!(
+            r#"{"event":"init","conversation_id":"conv-7","init":{"model":"gemini-4-neon-low"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"error":{"type":"TOOL_ERROR","message":"permission check failed: Permission denied for read_file."}}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n"
+        );
+        let parsed = Transcript::parse(denied_then_ok.as_bytes(), "gemini-4-neon-low");
+        assert!(!parsed.invalid);
+        assert_eq!(
+            parsed.reply.as_deref(),
+            Some(r#"{"blockers":0,"summary":"ok"}"#)
+        );
+
+        let executed_tool = concat!(
+            r#"{"event":"init","conversation_id":"conv-8","init":{"model":"gemini-4-neon-low"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n"
+        );
+        assert!(Transcript::parse(executed_tool.as_bytes(), "gemini-4-neon-low").invalid);
+
+        assert_eq!(
+            strip_markdown_json_fence("```json\n{\"blockers\":0,\"summary\":\"ok\"}\n```"),
+            "{\"blockers\":0,\"summary\":\"ok\"}"
+        );
     }
 }

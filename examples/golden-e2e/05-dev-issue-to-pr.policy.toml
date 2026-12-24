@@ -1,0 +1,5 @@
+schema = "afl/policy@9"
+
+allowed_repos = ["PakhomovAlexander/afactory"]
+trusted_issue_authors = ["principal:pakhomovalexander@afactory.example"]
+max_dev_rounds = 2

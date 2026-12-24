@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-structural-checkpoint:5",
+  "$id": "urn:af:schema:afl-structural-checkpoint:6",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9,7 +9,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/structural-checkpoint@5"
+      "const": "afl/structural-checkpoint@6"
     },
     "control": {
       "oneOf": [
@@ -245,6 +245,12 @@
             "$ref": "#/$defs/captured_state"
           }
         }
+      }
+    },
+    "exit_bench_roots": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
       }
     }
   },
