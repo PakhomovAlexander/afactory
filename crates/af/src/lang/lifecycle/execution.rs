@@ -2379,6 +2379,7 @@ impl BoundExecution {
             }
             Some(local_git::LocalGit {
                 config: repository,
+                repository: &run.repository,
                 state,
                 run: &run.run_id,
             })
@@ -5301,6 +5302,7 @@ tokens = 0
         .unwrap();
         let local = local_git::LocalGit {
             config: &config,
+            repository: "local/example",
             state: &state,
             run: &effect_req.run_id,
         };

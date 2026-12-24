@@ -104,6 +104,7 @@ impl Configuration {
 #[derive(Clone, Copy)]
 pub(super) struct LocalGit<'a> {
     pub(super) config: &'a Configuration,
+    pub(super) repository: &'a str,
     pub(super) state: &'a State,
     pub(super) run: &'a str,
 }
@@ -119,6 +120,13 @@ impl LocalGit<'_> {
     pub(super) fn authorize(&self, call: &Call<'_>) -> reducer::Result<()> {
         match call.operation {
             SNAPSHOT => {
+                if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+                    && req_repo != self.repository
+                {
+                    return Err(reducer::Error::Invalid(
+                        "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+                    ));
+                }
                 let branch = call.arguments.get("branch").and_then(Value::as_str);
                 let sha = call.arguments.get("commit_sha").and_then(Value::as_str);
                 match (branch, sha) {
@@ -222,6 +230,8 @@ impl LocalGit<'_> {
             || attested.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
             || attested.get("repo_slug").and_then(Value::as_str) != Some(repo_slug)
             || attested.get("origin_issuer").and_then(Value::as_str) != Some(origin_issuer)
+            || repo_slug != self.repository
+            || origin_issuer != format!("local-git:{}", self.repository)
         {
             return Err(reducer::Error::Invalid(
                 "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin attestation mismatch",
@@ -732,12 +742,15 @@ impl LocalGit<'_> {
                 "E_INVALID_INPUT: snapshot_repo history must be none, full, or shallow:N (1..=1024)",
             ));
         };
-        let repo_slug = call
-            .arguments
-            .get("repo")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let origin_issuer = repo_slug.as_deref().map(|r| format!("local-git:{r}"));
+        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+            && req_repo != self.repository
+        {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+            ));
+        }
+        let repo_slug = Some(self.repository.to_owned());
+        let origin_issuer = Some(format!("local-git:{}", self.repository));
         let (commit_sha, git_tree_sha, shallow_roots, pack) = source
             .capture_repo_snapshot(
                 &self.config.git,
@@ -799,12 +812,15 @@ impl LocalGit<'_> {
             return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
         }
         let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
-        let repo_slug = call
-            .arguments
-            .get("repo")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let origin_issuer = repo_slug.as_deref().map(|r| format!("local-git:{r}"));
+        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+            && req_repo != self.repository
+        {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+            ));
+        }
+        let repo_slug = Some(self.repository.to_owned());
+        let origin_issuer = Some(format!("local-git:{}", self.repository));
         let tree = OverlayTree {
             schema: "afl/repo-tree@2".into(),
             base_tree_ref: pack_id,

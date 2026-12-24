@@ -1700,6 +1700,7 @@ workflow local_git_fixture {
         repository: "local/example",
         local_git: Some(LocalGit {
             config: &git_config,
+            repository: "local/example",
             state: &state,
             run: &run,
         }),
