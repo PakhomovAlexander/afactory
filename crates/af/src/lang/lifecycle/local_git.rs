@@ -599,8 +599,7 @@ impl LocalGit<'_> {
         let (commit_sha, git_tree_sha, shallow_roots, pack) = source
             .capture_repo_snapshot(
                 &self.config.git,
-                branch,
-                req_commit,
+                (branch, req_commit),
                 history_depth,
                 MAX_PACK,
                 deadline,

@@ -587,13 +587,13 @@ impl Repo {
     pub fn capture_repo_snapshot(
         mut self,
         git: &Path,
-        branch: Option<&str>,
-        commit_sha: Option<&str>,
+        selector: (Option<&str>, Option<&str>),
         history_depth: Option<usize>,
         limit: usize,
         deadline: Instant,
         cancellation: &AtomicBool,
     ) -> Result<(String, String, Vec<String>, Vec<u8>), GitError> {
+        let (branch, commit_sha) = selector;
         self.program = git.to_owned();
         self.deadline = Some(deadline);
         let commit = match (branch, commit_sha) {
