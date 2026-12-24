@@ -728,7 +728,7 @@ workflow permissive_kv_parity {
     });
     let kv_operands = json!({
         "operation": "@std/memory@1.kv.get@1",
-        "result_type": { "kind": "record", "value": {} }
+        "result_type": null
     });
     let empty_args = crate::Object::new();
 
