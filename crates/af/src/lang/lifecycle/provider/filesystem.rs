@@ -975,13 +975,8 @@ mod tests {
         let host_secret = tempfile::NamedTempFile::new().unwrap();
         fs::write(host_secret.path(), b"top-secret-token").unwrap();
 
-        let res = build_confined_command(
-            Path::new("/bin/sh"),
-            &ws,
-            scratch.path(),
-            deadline,
-            &cancel,
-        );
+        let res =
+            build_confined_command(Path::new("/bin/sh"), &ws, scratch.path(), deadline, &cancel);
         #[cfg(target_os = "linux")]
         if Path::new("/usr/bin/bwrap").is_file() {
             if let Ok(mut cmd) = res {
