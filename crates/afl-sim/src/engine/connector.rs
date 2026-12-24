@@ -831,15 +831,19 @@ fn output(
                 // Validate populated `value` against `Optional<value_type>`. In strict mode,
                 // require the runtime's outer `{"some": inner}` wrapper so nested `Optional`
                 // values (e.g. `{"some": {"some": "x"}}`, `{"some": null}`) cannot silently drop
-                // an optional layer.
+                // an optional layer. In permissive mode, check both wrapped and bare
+                // interpretations against `value_type` so a bare record whose sole field is
+                // named `some` is not misclassified as an invalid wrapper.
                 let value_matches = |v: &Value| -> bool {
                     if v.is_null() {
                         return false;
                     }
-                    if let Some(inner) = values::unwrap_some(v) {
-                        return memory_value_type.is_none_or(|vt| values::typed(inner, vt, strict));
-                    }
-                    !strict && memory_value_type.is_none_or(|vt| values::typed(v, vt, strict))
+                    let wrapped_ok = values::unwrap_some(v).is_some_and(|inner| {
+                        memory_value_type.is_none_or(|vt| values::typed(inner, vt, strict))
+                    });
+                    let bare_ok =
+                        !strict && memory_value_type.is_none_or(|vt| values::typed(v, vt, strict));
+                    wrapped_ok || bare_ok
                 };
                 let found_ok = match fields.get("found") {
                     Some(Value::Bool(true)) => fields.get("value").is_some_and(value_matches),
@@ -904,7 +908,19 @@ fn output(
                 let normalized = if val.is_null() {
                     Value::Null
                 } else {
-                    let inner = values::unwrap_some(&val).cloned().unwrap_or(val);
+                    // Deterministic ambiguity rule: treat `{"some": inner}` as an explicit
+                    // outer `Optional` wrapper only when `inner` matches `value_type`;
+                    // otherwise treat `val` as a bare `value_type` (e.g. a record with sole
+                    // field `some`).
+                    let inner = match values::unwrap_some(&val) {
+                        Some(inner)
+                            if memory_value_type
+                                .is_none_or(|vt| values::typed(inner, vt, false)) =>
+                        {
+                            inner.clone()
+                        }
+                        _ => val,
+                    };
                     let normalized_inner = match memory_value_type {
                         Some(vt) => values::normalize_permissive(inner, vt),
                         None => inner,

@@ -31,14 +31,22 @@ pub(crate) fn unwrap_some(value: &Value) -> Option<&Value> {
 /// Normalizes a value already validated in permissive mode into the runtime
 /// `Optional` representation (`{"some": inner}` / `null`), recursively handling
 /// nested optionals, lists, tuples, records, schemas, and unions.
+///
+/// Deterministic ambiguity rule for `Optional<T>`: if the candidate is a
+/// single-key `{"some": inner}` object whose `inner` matches `T` under
+/// permissive typing, treat it as an explicit wrapper; otherwise treat the
+/// candidate itself as a bare `T` (for example a record whose sole field is
+/// named `some`) and wrap it in `{"some": ...}`.
 pub(crate) fn normalize_permissive(value: Value, ty: &Value) -> Value {
     let spec = &ty["value"];
     match ty["kind"].as_str().unwrap_or("") {
         "optional" => {
             if value.is_null() {
                 Value::Null
-            } else if let Some(inner) = unwrap_some(&value).cloned() {
-                json!({ "some": normalize_permissive(inner, spec) })
+            } else if let Some(inner) = unwrap_some(&value)
+                && typed(inner, spec, false)
+            {
+                json!({ "some": normalize_permissive(inner.clone(), spec) })
             } else {
                 json!({ "some": normalize_permissive(value, spec) })
             }

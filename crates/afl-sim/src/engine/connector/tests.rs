@@ -657,19 +657,30 @@ workflow optional_parity {
         );
     }
 
-    // Permissive mode must normalize bare kv.get values (including nested Optional<Text>)
-    // into the runtime Optional representation so `== some(...)` matches the live reducer.
+    // Permissive mode must normalize bare kv.get values (including nested Optional<Text>
+    // and records whose sole field is named `some`) into the runtime Optional representation
+    // so `== some(...)` matches the live reducer.
     let nested_source = r#"afl 1
+schema SomeRecord {
+  some: Text
+}
+
 workflow permissive_kv_parity {
   limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
   memory kv: KeyValue<Text, Text> { scope: run, min_trust: TaskOutput }
   memory nested_kv: KeyValue<Text, Optional<Text>> { scope: run, min_trust: TaskOutput }
+  memory rec_kv: KeyValue<Text, SomeRecord> { scope: run, min_trust: TaskOutput }
+  memory opt_rec_kv: KeyValue<Text, Optional<SomeRecord>> { scope: run, min_trust: TaskOutput }
   step read_plain = call kv.get(key: "k")
   step read_nested = call nested_kv.get(key: "nk")
+  step read_rec = call rec_kv.get(key: "rk")
+  step read_opt_rec = call opt_rec_kv.get(key: "ork")
   outputs {
     plain_matches: read_plain.value == some("x")
     nested_matches: read_nested.value == some(some("y"))
     nested_some_none: read_nested.value == some(none)
+    rec_matches: read_rec.value == some({ some: "r" })
+    opt_rec_matches: read_opt_rec.value == some(some({ some: "z" }))
   }
 }
 "#;
@@ -683,24 +694,28 @@ workflow permissive_kv_parity {
             "trust": {"owners": {}},
             "cases": [
                 {
-                    "name": "bare_plain_and_nested_values_normalize_to_some",
+                    "name": "bare_plain_nested_and_some_field_record_normalize",
                     "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
                     "inputs": {},
                     "mocks": {
                         "read_plain": {"found": true, "value": "x", "version": 1},
-                        "read_nested": {"found": true, "value": "y", "version": 2}
+                        "read_nested": {"found": true, "value": "y", "version": 2},
+                        "read_rec": {"found": true, "value": {"some": "r"}, "version": 3},
+                        "read_opt_rec": {"found": true, "value": {"some": "z"}, "version": 4}
                     },
-                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": true, "nested_some_none": false}}
+                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": true, "nested_some_none": false, "rec_matches": true, "opt_rec_matches": true}}
                 },
                 {
-                    "name": "outer_wrapped_inner_null_normalizes_to_some_none",
+                    "name": "outer_wrapped_inner_null_and_wrapped_some_record",
                     "run_meta": {"started_by": "principal:tester", "start_time": "2026-01-01T00:00:00Z"},
                     "inputs": {},
                     "mocks": {
                         "read_plain": {"found": true, "value": {"some": "x"}, "version": 1},
-                        "read_nested": {"found": true, "value": {"some": null}, "version": 3}
+                        "read_nested": {"found": true, "value": {"some": null}, "version": 3},
+                        "read_rec": {"found": true, "value": {"some": {"some": "r"}}, "version": 4},
+                        "read_opt_rec": {"found": true, "value": {"some": {"some": "z"}}, "version": 5}
                     },
-                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": false, "nested_some_none": true}}
+                    "expect": {"status": "succeeded", "outputs": {"plain_matches": true, "nested_matches": false, "nested_some_none": true, "rec_matches": true, "opt_rec_matches": true}}
                 }
             ]
         })
