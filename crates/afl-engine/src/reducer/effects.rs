@@ -548,19 +548,8 @@ impl Reducer<'_> {
             .filter(|n| *n > 0)
             .ok_or(Error::Invalid("context max_tokens"))?;
         let on_overflow = string(&args["on_overflow"])?;
-        match on_overflow {
-            "fail" => {}
-            "truncate_tail" => {
-                include = truncate_include_tail(include, max_tokens)?;
-            }
-            _ => return Err(Error::Invalid("unsupported context overflow policy")),
-        }
-        let mut ctx = json!({
-            "include": include,
-            "mounts": mounts,
-            "max_tokens": max_tokens,
-            "on_overflow": on_overflow,
-        });
+        let mut filesystem = None;
+        let mut header_tokens = 0u64;
         if let Some(fs_spec) = args.get("filesystem") {
             let mut entries = serde_json::Map::new();
             let raw_entries = fs_spec
@@ -570,6 +559,14 @@ impl Reducer<'_> {
                 .ok_or(Error::Invalid(
                     "E_FILESYSTEM_MOUNT_ERROR: empty context.filesystem.entries",
                 ))?;
+            let cwd = fs_spec.get("cwd").and_then(Value::as_str).unwrap_or(".");
+            let mut header_lines = vec![
+                "[AF WORKSPACE]".to_owned(),
+                "workspace_root: \".\"".to_owned(),
+                format!("cwd: {cwd:?}"),
+                "mode: read_only".to_owned(),
+                "entries:".to_owned(),
+            ];
             for (mount_path, entry) in raw_entries {
                 let source = self.eval(&entry["source"], state)?;
                 let kind = string(&entry["kind"])?;
@@ -586,6 +583,10 @@ impl Reducer<'_> {
                         "E_FILESYSTEM_MOUNT_ERROR: generic ArtifactRef mount cannot carry structured media type",
                     ));
                 }
+                let src_str = source.as_str().unwrap_or("");
+                header_lines.push(format!(
+                    "  - {mount_path}: kind={kind} access={access} ref={src_str}"
+                ));
                 let mut resolved = json!({
                     "kind": kind,
                     "source": source,
@@ -596,10 +597,45 @@ impl Reducer<'_> {
                 }
                 entries.insert(mount_path.clone(), resolved);
             }
-            ctx["filesystem"] = json!({
+            header_tokens = context_item_tokens(&Value::String(header_lines.join("\n")))?;
+            if header_tokens > max_tokens {
+                return Err(Error::Invalid(
+                    "E_TOKEN_CEILING_EXCEEDED: pinned workspace header exceeds context max_tokens",
+                ));
+            }
+            filesystem = Some(json!({
                 "cwd": fs_spec.get("cwd").cloned().unwrap_or_else(|| json!(".")),
                 "entries": entries,
-            });
+            }));
+        }
+        let remaining_tokens = max_tokens.saturating_sub(header_tokens);
+        match on_overflow {
+            "fail" => {
+                if header_tokens > 0 {
+                    let mut used = 0u64;
+                    for item in &include {
+                        used = used.saturating_add(context_item_tokens(item)?);
+                    }
+                    if used > remaining_tokens {
+                        return Err(Error::Invalid(
+                            "E_TOKEN_CEILING_EXCEEDED: context exceeds max_tokens with pinned workspace header",
+                        ));
+                    }
+                }
+            }
+            "truncate_tail" => {
+                include = truncate_include_tail(include, remaining_tokens)?;
+            }
+            _ => return Err(Error::Invalid("unsupported context overflow policy")),
+        }
+        let mut ctx = json!({
+            "include": include,
+            "mounts": mounts,
+            "max_tokens": max_tokens,
+            "on_overflow": on_overflow,
+        });
+        if let Some(fs_val) = filesystem {
+            ctx["filesystem"] = fs_val;
         }
         Ok(ctx)
     }

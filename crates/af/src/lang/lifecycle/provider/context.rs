@@ -63,7 +63,21 @@ pub(super) fn prepare(
                 ));
             }
         }
-        include.push(json!(lines.join("\n")));
+        let header = lines.join("\n");
+        if let Some(max_tokens) = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("max_tokens"))
+            .and_then(Value::as_u64)
+        {
+            let header_tokens = (header.len() as u64).div_ceil(4);
+            if header_tokens > max_tokens {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: pinned workspace header exceeds context max_tokens"
+                        .into(),
+                ));
+            }
+        }
+        include.push(json!(header));
     }
     if let Some(role) = arguments.get("role") {
         include.push(json!(format!(
