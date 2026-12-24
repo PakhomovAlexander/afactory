@@ -2,14 +2,15 @@
 
 use std::{
     fs,
+    io::Read,
     os::unix::fs::MetadataExt,
-    path::PathBuf,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
     time::{Duration, Instant},
 };
 
 use af_connector::Error;
-use af_process::{ExitPolicy, run_supervised_captured_bounded_until};
+use af_process::{ExitPolicy, SupervisedError, run_supervised_captured_bounded_until};
 use afl_engine::{
     approval::{RunContext, VerifiedTrust},
     pool::CODEX_SUBSCRIPTION_BACKEND,
@@ -185,19 +186,11 @@ impl Configuration {
 
     fn verify_installation(&self) -> Result<()> {
         verify_executable_file(&self.executable, &self.executable_digest)?;
-        #[cfg(not(test))]
-        crate::lang::lifecycle::host::check_root_directories(&self.codex_home)?;
-        let metadata = fs::symlink_metadata(&self.codex_home).map_err(refused)?;
-        if !self.codex_home.is_absolute()
-            || self.codex_home.canonicalize().map_err(refused)? != self.codex_home
-            || !metadata.is_dir()
-            || metadata.mode() & 0o077 != 0
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-        {
-            return Err(refused(
-                "AFL Codex subscription requires an account-owned private Codex home",
-            ));
-        }
+        check_shebang_resolvable(&self.executable)?;
+        crate::lang::lifecycle::host::require_private_user_dir(
+            &self.codex_home,
+            "AFL Codex subscription home",
+        )?;
         Ok(())
     }
 }
@@ -303,8 +296,22 @@ impl Subscription<'_> {
             Some(call.cancellation),
             1024,
         );
+        if let Some(diagnostic) = exec_failure_diagnostic(
+            "Codex",
+            "login status",
+            &login.status,
+            &login.stderr,
+            Some(NATIVE_CODEX_HINT),
+        ) {
+            return Err(Error::AgentDiagnostic(diagnostic).into());
+        }
+        if login.truncation.is_truncated() {
+            return Err(Error::AgentDiagnostic(
+                "Codex login status output exceeded the capture limit".into(),
+            )
+            .into());
+        }
         if !login.status.is_ok_and(|exit| exit.success())
-            || login.truncation.is_truncated()
             || ![&login.stdout, &login.stderr].iter().any(|bytes| {
                 std::str::from_utf8(bytes)
                     .is_ok_and(|text| text.trim() == "Logged in using ChatGPT")
@@ -451,12 +458,25 @@ impl Subscription<'_> {
                 tokens: input.checked_add(output)?,
             })
         });
-        let clean_turn = capture.status.is_ok_and(|exit| exit.success())
+        let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
             && !capture.truncation.is_truncated()
             && !transcript.invalid
             && transcript.completed;
         let confirmed_usage = clean_turn.then_some(usage).flatten();
         let result = (|| {
+            if !clean_turn
+                && !transcript.completed
+                && transcript.reply.is_none()
+                && transcript.usage.is_none()
+                && let Some(diagnostic) = exec_turn_failure_diagnostic(
+                    "Codex",
+                    &capture.status,
+                    &capture.stderr,
+                    Some(NATIVE_CODEX_HINT),
+                )
+            {
+                return Err(Error::AgentDiagnostic(diagnostic).into());
+            }
             if !clean_turn
                 || transcript.usage.is_some_and(|(input, output)| {
                     input > config.max_input_tokens
@@ -847,6 +867,184 @@ pub(super) fn bounded_subscription_attempts(
     Ok(total)
 }
 
+const NATIVE_CODEX_HINT: &str = "If `executable` is a Node/npm wrapper (`#!/usr/bin/env node`), point host admission at the native `codex` binary.";
+const KNOWN_INTERPRETERS: &[&str] = &[
+    "node", "python", "python3", "sh", "bash", "zsh", "ruby", "perl", "bun", "deno", "tsx", "npx",
+    "codex", "agy",
+];
+
+fn known_interpreter(token: &str) -> Option<&'static str> {
+    KNOWN_INTERPRETERS
+        .iter()
+        .copied()
+        .find(|&name| name == token)
+}
+
+fn check_shebang_resolvable(executable: &Path) -> Result<()> {
+    let mut file = crate::lang::lifecycle::open_regular(executable)?;
+    let mut header = [0u8; 128];
+    let len = file.read(&mut header).map_err(refused)?;
+    let bytes = &header[..len];
+    let Some(rest) = bytes.strip_prefix(b"#!") else {
+        return Ok(());
+    };
+    let line_end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+    let shebang = std::str::from_utf8(&rest[..line_end])
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .trim();
+    let mut tokens = shebang.split_whitespace();
+    let Some(interpreter) = tokens.next() else {
+        return Ok(());
+    };
+    if !matches!(interpreter, "/usr/bin/env" | "/bin/env") {
+        return Ok(());
+    }
+    // Only precheck the unambiguous single-argument `#!/usr/bin/env <cmd>` form; leave
+    // option-bearing forms (such as `-S -u VAR sh`) to runtime execution diagnostics.
+    let Some(cmd) = tokens.next() else {
+        return Ok(());
+    };
+    if cmd.starts_with('-') || cmd.contains('=') || cmd.contains('/') || tokens.next().is_some() {
+        return Ok(());
+    }
+    let resolvable = ["/usr/bin", "/bin"].iter().any(|dir| {
+        fs::metadata(Path::new(dir).join(cmd))
+            .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+    });
+    if !resolvable {
+        let safe_cmd = match known_interpreter(cmd) {
+            Some(known) => format!("`{known}`"),
+            None => "the requested interpreter".to_owned(),
+        };
+        return Err(refused(format!(
+            "AFL Codex subscription executable '{}' uses a `/usr/bin/env` shebang, but {safe_cmd} is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
+            executable.display(),
+        )));
+    }
+    Ok(())
+}
+
+fn safe_exec_stderr_reason(stderr: &[u8]) -> Option<String> {
+    if stderr.is_empty() || af_telemetry::redact::carries_auth_material(stderr) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    if text
+        .lines()
+        .any(af_telemetry::redact::looks_like_credential)
+    {
+        return None;
+    }
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if let Some(rest) = line.strip_prefix("env:") {
+        let rest = rest.trim();
+        if let Some((raw_cmd, detail)) = rest.split_once(':') {
+            let cmd = raw_cmd.trim().trim_matches(|c| matches!(c, '\'' | '"'));
+            let detail = detail.trim();
+            if detail.eq_ignore_ascii_case("No such file or directory") {
+                return Some(match known_interpreter(cmd) {
+                    Some(known) => format!("missing interpreter `{known}`"),
+                    None => "missing interpreter".into(),
+                });
+            }
+            if detail.eq_ignore_ascii_case("Permission denied") {
+                return Some(match known_interpreter(cmd) {
+                    Some(known) => {
+                        format!("interpreter `{known}` is not executable (permission denied)")
+                    }
+                    None => "interpreter is not executable (permission denied)".into(),
+                });
+            }
+        }
+    }
+    if line.ends_with(": command not found") || line.ends_with(": not found") {
+        return Some("command or interpreter not found".into());
+    }
+    if line.contains("bad interpreter") {
+        return Some("bad script interpreter".into());
+    }
+    if line == "Permission denied" || line.ends_with(": Permission denied") {
+        return Some("permission denied".into());
+    }
+    if line == "Exec format error" || line.ends_with(": Exec format error") {
+        return Some("exec format error".into());
+    }
+    if line == "No such file or directory" || line.ends_with(": No such file or directory") {
+        return Some("no such file or directory".into());
+    }
+    None
+}
+
+fn format_exec_exit_diagnostic(
+    provider: &str,
+    step: &str,
+    code: i32,
+    stderr: &[u8],
+    hint: Option<&str>,
+) -> String {
+    let mut message = format!(
+        "{provider} {step} failed to execute under restricted PATH=/usr/bin:/bin (exit {code})"
+    );
+    if let Some(reason) = safe_exec_stderr_reason(stderr) {
+        message.push_str(": ");
+        message.push_str(&reason);
+    }
+    if let Some(hint) = hint {
+        message.push_str(". ");
+        message.push_str(hint);
+    }
+    message
+}
+
+fn exec_failure_diagnostic(
+    provider: &str,
+    step: &str,
+    status: &std::result::Result<ExitStatus, SupervisedError>,
+    stderr: &[u8],
+    hint: Option<&str>,
+) -> Option<String> {
+    match status {
+        Err(SupervisedError::TimedOut { .. }) => Some(format!("{provider} {step} timed out")),
+        Err(SupervisedError::Cancelled) => Some(format!("{provider} {step} was cancelled")),
+        Err(SupervisedError::Spawn(err)) => Some(format!(
+            "{provider} executable failed to start during {step}: {}",
+            crate::terminal_text(&err.to_string())
+        )),
+        Err(err) => Some(format!(
+            "{provider} {step} supervision failed: {}",
+            crate::terminal_text(&err.to_string())
+        )),
+        Ok(exit) => match exit.code() {
+            Some(code @ (126 | 127)) => Some(format_exec_exit_diagnostic(
+                provider, step, code, stderr, hint,
+            )),
+            _ => None,
+        },
+    }
+}
+
+pub(super) fn exec_turn_failure_diagnostic(
+    provider: &str,
+    status: &std::result::Result<ExitStatus, SupervisedError>,
+    stderr: &[u8],
+    hint: Option<&str>,
+) -> Option<String> {
+    match status {
+        Err(SupervisedError::Spawn(err)) => Some(format!(
+            "{provider} executable failed to start: {}",
+            crate::terminal_text(&err.to_string())
+        )),
+        Ok(exit) => match exit.code() {
+            Some(code @ (126 | 127)) => Some(format_exec_exit_diagnostic(
+                provider, "turn", code, stderr, hint,
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn transcript_rejects_item_events_after_turn_completed() {
@@ -888,4 +1086,17 @@ fn transcript_rejects_item_events_after_turn_completed() {
         "\n"
     );
     assert!(Transcript::parse(mid_turn_error.as_bytes(), false).invalid);
+}
+
+#[cfg(test)]
+#[test]
+fn shebang_precheck_skips_ambiguous_env_option_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("env-opts");
+    fs::write(&script, "#!/usr/bin/env -S -u SOME_VARIABLE sh\nexit 0\n").unwrap();
+    assert!(check_shebang_resolvable(&script).is_ok());
+
+    let missing = dir.path().join("env-missing");
+    fs::write(&missing, "#!/usr/bin/env nonexistent_afl_interp_999\n").unwrap();
+    assert!(check_shebang_resolvable(&missing).is_err());
 }

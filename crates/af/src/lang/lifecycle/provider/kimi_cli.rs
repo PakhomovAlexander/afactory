@@ -97,11 +97,7 @@ impl Configuration {
     }
 
     fn profile(&self) -> super::Result<Profile> {
-        if !self.profile.is_absolute()
-            || fs::canonicalize(&self.profile).map_err(refused)? != self.profile
-        {
-            return Err(refused("AFL Kimi CLI requires a canonical private profile"));
-        }
+        crate::lang::lifecycle::host::require_canonical(&self.profile, "AFL Kimi CLI profile")?;
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(&self.profile.join("config.toml"))?;
         super::check_host_file(&self.profile.join("config.toml"))?;
@@ -111,17 +107,27 @@ impl Configuration {
     fn verify_entrypoint(&self) -> super::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        if !self.entrypoint.is_absolute()
-            || fs::canonicalize(&self.entrypoint).map_err(refused)? != self.entrypoint
-        {
-            return Err(refused("AFL Kimi CLI requires a canonical Node entrypoint"));
-        }
+        crate::lang::lifecycle::host::require_canonical(
+            &self.entrypoint,
+            "AFL Kimi CLI Node entrypoint",
+        )?;
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(&self.entrypoint)?;
         let file = open_regular(&self.entrypoint)?;
         let metadata = file.metadata().map_err(refused)?;
-        if metadata.mode() & 0o022 != 0 || (!cfg!(test) && metadata.uid() != 0) {
-            return Err(refused("AFL Kimi CLI entrypoint must be host-controlled"));
+        if !cfg!(test) && metadata.uid() != 0 {
+            return Err(refused(format!(
+                "AFL Kimi CLI entrypoint must be host-controlled: '{}' is owned by uid {}, expected uid 0",
+                self.entrypoint.display(),
+                metadata.uid()
+            )));
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return Err(refused(format!(
+                "AFL Kimi CLI entrypoint must be host-controlled: '{}' has mode {:04o} (group/world writable)",
+                self.entrypoint.display(),
+                metadata.mode() & 0o7777
+            )));
         }
         let (_, actual) = bounded_digest(file, 64 * 1024 * 1024)?;
         if actual != self.entrypoint_digest {
