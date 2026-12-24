@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [gnu, musl]
+        recipe: [gnu, musl, ci-linux]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,9 +34,18 @@ jobs:
             -t "$image" scripts/performance/images
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
           docker run --rm --network none "$image" rustc --version | grep '^rustc 1.88.0 '
-          if [ "$RECIPE" = musl ]; then
+          if [ "$RECIPE" = musl ] || [ "$RECIPE" = ci-linux ]; then
             test "$(docker run --rm --network none "$image" zig version)" = 0.15.2
             docker run --rm --network none "$image" cargo-zigbuild --version | grep '0.23.4'
+          fi
+          if [ "$RECIPE" = ci-linux ]; then
+            docker run --rm --network none "$image" cargo-nextest --version | grep '0.9.132'
+            docker run --rm --network none "$image" sccache --version | grep '0.19.0'
+            docker run --rm --network none "$image" minisign -v
+            docker run --rm --network none "$image" bwrap --version
+            docker run --rm --network none "$image" ssh -V
+            docker run --rm --network none "$image" test -x /usr/sbin/sshd
+            docker run --rm --network none "$image" qemu-aarch64-static --version
           fi
           echo "PERF_IMAGE=$image" >> "$GITHUB_ENV"
       - name: Publish the verified image

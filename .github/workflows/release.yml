@@ -27,6 +27,10 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: 1.88.0
+  CARGO_INCREMENTAL: 0
+  SCCACHE_GHA_ENABLED: "false"
+  AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}
+  AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}
 
 jobs:
   resolve:
@@ -95,6 +99,25 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target "$TARGET"
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        with:
+          version: v0.19.0
+          disable_annotations: true
+      - uses: ./.github/actions/sccache-cache
+        id: sccache-cache
+        with:
+          scope: release-${{ matrix.target }}
+          profile: release
+      - name: Probe optional compiler cache
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        shell: bash
+        run: |
+          if ! sccache rustc -vV; then
+            rustc -vV
+            echo '::warning::sccache probe failed. Using rustc without a compiler cache.'
+            echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
+          fi
       - uses: ./.github/actions/cargo-cache
         id: cargo-cache
         with:
@@ -166,6 +189,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Save sccache cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/sccache-cache
+        with:
+          mode: save
+          scope: release-${{ matrix.target }}
+          profile: release
+          primary-key: ${{ steps.sccache-cache.outputs.primary-key }}
+          matched-key: ${{ steps.sccache-cache.outputs.matched-key }}
       - name: Save Cargo cache
         if: always() && !cancelled()
         uses: ./.github/actions/cargo-cache
@@ -202,9 +234,13 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Install signature verifier
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
       - name: Restore original signed publication bytes
         id: bundle
         env:
@@ -220,8 +256,7 @@ jobs:
           set -euo pipefail
           [[ -f crates/af/keys/release.pub ]] || { echo "crates/af/keys/release.pub is missing; see crates/af/keys/README.md"; exit 1; }
           [[ -n "$MINISIGN_SECRET_KEY" ]] || { echo "the MINISIGN_SECRET_KEY secret is not set; see crates/af/keys/README.md"; exit 1; }
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          minisign -v >/dev/null
           python3 - <<'PYPROVENANCE'
           import json, os
           from pathlib import Path
@@ -320,8 +355,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
       - name: Open the pin-only PR for CI and human merge
         shell: bash
         env:

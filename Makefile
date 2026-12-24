@@ -136,6 +136,9 @@ endif
 # digest against the staged policy and any installed guarded measure (ADR-0185).
 preflight-check: aflip-check
 	$(CI_STEP) --stage preflight ci-disk python3 scripts/test-ci-disk.py
+	$(CI_STEP) --stage preflight ci-rustc-wrapper python3 scripts/test-ci-rustc-wrapper.py
+	$(CI_STEP) --stage preflight cargo-mirror python3 scripts/test-cargo-mirror.py
+	$(CI_STEP) --stage preflight ci-cache-gc python3 scripts/test-ci-cache-gc.py
 	$(CI_STEP) --stage preflight adr-catalog python3 scripts/test-adr.py
 	$(CI_STEP) --stage preflight task-preflight python3 scripts/test-task-preflight.py
 	$(CI_STEP) --stage preflight prereqs python3 scripts/test-prereqs.py
