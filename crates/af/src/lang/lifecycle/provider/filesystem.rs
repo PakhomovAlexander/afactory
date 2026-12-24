@@ -260,7 +260,7 @@ fn read_artifact(
         .ok_or_else(|| {
             Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: invalid artifact digest".into())
         })?;
-    let mut file = open_regular(&dir.join(hex)).map_err(|_| {
+    let file = open_regular(&dir.join(hex)).map_err(|_| {
         Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: artifact blob missing".into())
     })?;
     let mut bytes = Vec::new();
@@ -423,16 +423,16 @@ fn tree_integrity_digest(root: &Path) -> std::io::Result<String> {
     let mut items = Vec::new();
     collect_entries(root, root, &mut items)?;
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hasher = Sha256::new();
+    let mut buf = Vec::new();
     for (rel, kind, payload) in items {
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(kind.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(&payload);
-        hasher.update(b"\n");
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(kind.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&payload);
+        buf.push(b'\n');
     }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
+    Ok(digest(&buf))
 }
 
 fn collect_entries(
