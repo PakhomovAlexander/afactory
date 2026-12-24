@@ -525,7 +525,7 @@ impl Repository<'_> {
 
     fn restore(&self, tree: &OverlayTree, diff: &[u8]) -> Result<(), Error> {
         let scope = &self.run.overlay.scope;
-        if tree.schema != "afl-local-tree/1"
+        if tree.schema != "afl/repo-tree@2"
             || tree.base_tree_ref != scope.base_tree_ref
             || tree.base_sha != scope.base_sha
             || tree.diff_ref != digest(diff)
@@ -727,7 +727,7 @@ impl Repository<'_> {
             (commit_sha, diff)
         };
         let tree = OverlayTree {
-            schema: "afl-local-tree/1".into(),
+            schema: "afl/repo-tree@2".into(),
             base_tree_ref: self.run.overlay.scope.base_tree_ref.clone(),
             base_sha: base_sha.clone(),
             commit_sha,

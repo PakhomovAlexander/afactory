@@ -211,6 +211,11 @@ impl LocalGit<'_> {
                 .map_err(binding_error)?,
         )
         .map_err(|error| binding_error(refused(error)))?;
+        if tree.schema != "afl/repo-tree@2" {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: unsupported RepoTree descriptor schema (expected afl/repo-tree@2)",
+            ));
+        }
         let diff = artifacts
             .get("diff", &tree.diff_ref, MAX_DIFF)
             .map_err(binding_error)?;
@@ -489,7 +494,7 @@ impl LocalGit<'_> {
         }
         let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
         let tree = OverlayTree {
-            schema: "afl-local-tree/1".into(),
+            schema: "afl/repo-tree@2".into(),
             base_tree_ref: pack_id,
             base_sha: commit_sha.clone(),
             commit_sha: commit_sha.clone(),
@@ -528,7 +533,7 @@ impl LocalGit<'_> {
         }
         let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
         let tree = OverlayTree {
-            schema: "afl-local-tree/1".into(),
+            schema: "afl/repo-tree@2".into(),
             base_tree_ref: pack_id,
             base_sha: base.clone(),
             commit_sha: base.clone(),

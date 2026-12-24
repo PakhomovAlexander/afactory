@@ -205,7 +205,7 @@ impl BenchmarkTree {
     /// Describe the immutable candidate prepared for measurement.
     pub fn snapshot(&self) -> OverlayTree {
         OverlayTree {
-            schema: "afl-local-tree/1".into(),
+            schema: "afl/repo-tree@2".into(),
             base_tree_ref: self.overlay.scope.base_tree_ref.clone(),
             base_sha: self.overlay.scope.base_sha.clone(),
             commit_sha: self.commit.clone(),
