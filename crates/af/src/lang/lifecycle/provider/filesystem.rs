@@ -85,7 +85,9 @@ pub(super) fn materialize(
         .and_then(Value::as_object)
         .filter(|m| !m.is_empty())
         .ok_or_else(|| {
-            Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: empty context.filesystem.entries".into())
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: empty context.filesystem.entries".into(),
+            )
         })?;
     let root = tempfile::tempdir().map_err(|_| {
         Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to create attempt root".into())
@@ -94,29 +96,20 @@ pub(super) fn materialize(
 
     for (mount_path, entry) in entries {
         validate_relative_mount_path(mount_path)?;
-        let kind = entry
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: missing entry kind".into())
-            })?;
-        let access = entry
-            .get("access")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: missing entry access".into())
-            })?;
+        let kind = entry.get("kind").and_then(Value::as_str).ok_or_else(|| {
+            Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: missing entry kind".into())
+        })?;
+        let access = entry.get("access").and_then(Value::as_str).ok_or_else(|| {
+            Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: missing entry access".into())
+        })?;
         if access != "read_only" {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: only read_only mounts are supported in Phase 1".into(),
             ));
         }
-        let source_str = entry
-            .get("source")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: missing entry source".into())
-            })?;
+        let source_str = entry.get("source").and_then(Value::as_str).ok_or_else(|| {
+            Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: missing entry source".into())
+        })?;
         let reference = ArtifactRef::parse(source_str).ok_or_else(|| {
             Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: invalid ArtifactRef".into())
         })?;
@@ -152,7 +145,8 @@ pub(super) fn materialize(
                 }
                 let git = local_git.ok_or_else(|| {
                     Error::AgentDiagnostic(
-                        "E_FILESYSTEM_MOUNT_ERROR: local_git adapter required for repo_tree mount".into(),
+                        "E_FILESYSTEM_MOUNT_ERROR: local_git adapter required for repo_tree mount"
+                            .into(),
                     )
                 })?;
                 git.materialize_repo_tree(source_str, &target, deadline, cancellation)
@@ -169,7 +163,9 @@ pub(super) fn materialize(
                 }
                 let raw = read_artifact(artifact_directory, &reference)?;
                 let descriptor: DirDescriptor = serde_json::from_slice(&raw).map_err(|_| {
-                    Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: invalid afl/fs-dir@1 JSON".into())
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: invalid afl/fs-dir@1 JSON".into(),
+                    )
                 })?;
                 if descriptor.schema != "afl/fs-dir@1" {
                     return Err(Error::AgentDiagnostic(format!(
@@ -215,7 +211,9 @@ pub(super) fn materialize(
 
     #[cfg(unix)]
     make_tree_readonly(&root_path).map_err(|_| {
-        Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to set read-only permissions".into())
+        Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: failed to set read-only permissions".into(),
+        )
     })?;
 
     let expected_digest = tree_integrity_digest(&root_path).map_err(|_| {
@@ -246,10 +244,7 @@ fn validate_relative_mount_path(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_artifact(
-    directory: Option<&Path>,
-    reference: &ArtifactRef<'_>,
-) -> Result<Vec<u8>, Error> {
+fn read_artifact(directory: Option<&Path>, reference: &ArtifactRef<'_>) -> Result<Vec<u8>, Error> {
     let dir = directory.ok_or_else(|| {
         Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: no artifact directory configured".into())
     })?;
@@ -322,16 +317,22 @@ fn materialize_dir_ref(
         let dest = target_root.join(&entry.path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|_| {
-                Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed creating dir_ref parent".into())
+                Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: failed creating dir_ref parent".into(),
+                )
             })?;
         }
         match entry.kind.as_str() {
             "file" => {
                 let sha = entry.sha256.as_deref().ok_or_else(|| {
-                    Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: dir_ref file missing sha256".into())
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: dir_ref file missing sha256".into(),
+                    )
                 })?;
                 let size = entry.size.ok_or_else(|| {
-                    Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: dir_ref file missing size".into())
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: dir_ref file missing size".into(),
+                    )
                 })?;
                 let reference = ArtifactRef {
                     digest: sha,
@@ -340,21 +341,28 @@ fn materialize_dir_ref(
                 };
                 let bytes = read_artifact(artifact_directory, &reference)?;
                 fs::write(&dest, bytes).map_err(|_| {
-                    Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed writing dir_ref file".into())
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: failed writing dir_ref file".into(),
+                    )
                 })?;
             }
             "symlink" => {
                 let target = entry.target.as_deref().ok_or_else(|| {
-                    Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: symlink missing target".into())
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: symlink missing target".into(),
+                    )
                 })?;
                 if target.starts_with('/') {
                     return Err(Error::AgentDiagnostic(
                         "E_FILESYSTEM_MOUNT_ERROR: absolute symlink rejected".into(),
                     ));
                 }
-                let resolved = resolve_relative_within_root(&entry.path, target).ok_or_else(|| {
-                    Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: escaping symlink rejected".into())
-                })?;
+                let resolved =
+                    resolve_relative_within_root(&entry.path, target).ok_or_else(|| {
+                        Error::AgentDiagnostic(
+                            "E_FILESYSTEM_MOUNT_ERROR: escaping symlink rejected".into(),
+                        )
+                    })?;
                 if !selected_paths.contains(resolved.as_str()) {
                     return Err(Error::AgentDiagnostic(
                         "E_FILESYSTEM_MOUNT_ERROR: symlink target omitted or dangling".into(),
@@ -362,7 +370,9 @@ fn materialize_dir_ref(
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(target, &dest).map_err(|_| {
-                    Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed creating symlink".into())
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: failed creating symlink".into(),
+                    )
                 })?;
             }
             other => {
@@ -493,9 +503,15 @@ mod tests {
             }
         });
         let cancel = AtomicBool::new(false);
-        let err = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &cancel)
-            .err()
-            .expect("must reject RepoTree media type on generic artifact_file");
+        let err = materialize(
+            &args,
+            Some(dir.path()),
+            None,
+            Instant::now() + std::time::Duration::from_secs(30),
+            &cancel,
+        )
+        .err()
+        .expect("must reject RepoTree media type on generic artifact_file");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
     }
 
@@ -504,7 +520,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let content = b"hello world\n";
         let cd = digest(content);
-        fs::write(dir.path().join(cd.strip_prefix("sha256:").unwrap()), content).unwrap();
+        fs::write(
+            dir.path().join(cd.strip_prefix("sha256:").unwrap()),
+            content,
+        )
+        .unwrap();
         let desc = json!({
             "schema": "afl/fs-dir@1",
             "root_digest": cd,
@@ -516,7 +536,11 @@ mod tests {
         });
         let desc_bytes = serde_json::to_vec(&desc).unwrap();
         let dd = digest(&desc_bytes);
-        fs::write(dir.path().join(dd.strip_prefix("sha256:").unwrap()), &desc_bytes).unwrap();
+        fs::write(
+            dir.path().join(dd.strip_prefix("sha256:").unwrap()),
+            &desc_bytes,
+        )
+        .unwrap();
         let dir_ref = format!("artifact:{dd}@{DIR_REF_MEDIA}:{}", desc_bytes.len());
 
         // Valid filtered DirRef materialization + post-exit integrity check
@@ -536,12 +560,19 @@ mod tests {
             }
         });
         let cancel = AtomicBool::new(false);
-        let ws = materialize(&args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &cancel)
-            .unwrap()
-            .expect("workspace materialized");
+        let ws = materialize(
+            &args,
+            Some(dir.path()),
+            None,
+            Instant::now() + std::time::Duration::from_secs(30),
+            &cancel,
+        )
+        .unwrap()
+        .expect("workspace materialized");
         assert!(ws.cwd.join("docs/a.md").is_file());
         assert!(!ws.cwd.join("secret.txt").exists());
-        ws.verify_integrity().expect("unmodified workspace verifies");
+        ws.verify_integrity()
+            .expect("unmodified workspace verifies");
 
         // Filter that selects symlink without its target must fail closed
         let bad_args = json!({
@@ -559,9 +590,15 @@ mod tests {
                 }
             }
         });
-        let err = materialize(&bad_args, Some(dir.path()), None, Instant::now() + std::time::Duration::from_secs(30), &cancel)
-            .err()
-            .expect("dangling filtered symlink must fail");
+        let err = materialize(
+            &bad_args,
+            Some(dir.path()),
+            None,
+            Instant::now() + std::time::Duration::from_secs(30),
+            &cancel,
+        )
+        .err()
+        .expect("dangling filtered symlink must fail");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
     }
 }

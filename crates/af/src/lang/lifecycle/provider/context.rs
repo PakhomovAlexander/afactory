@@ -59,7 +59,9 @@ pub(super) fn prepare(
                     .and_then(Value::as_str)
                     .unwrap_or("read_only");
                 let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
-                lines.push(format!("  - {path}: kind={kind} access={access} ref={source}"));
+                lines.push(format!(
+                    "  - {path}: kind={kind} access={access} ref={source}"
+                ));
             }
         }
         include.push(json!(lines.join("\n")));

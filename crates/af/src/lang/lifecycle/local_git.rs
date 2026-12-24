@@ -381,7 +381,11 @@ impl LocalGit<'_> {
         run_git(&["init", "--quiet"], None)?;
         run_git(&["unpack-objects", "--strict"], Some(&pack))?;
         let resolved_tree = String::from_utf8(run_git(
-            &["rev-parse", "--verify", &format!("{}^{{tree}}", tree.commit_sha)],
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{}^{{tree}}", tree.commit_sha),
+            ],
             None,
         )?)
         .map_err(|_| reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 tree sha"))?;

@@ -731,9 +731,8 @@ impl<'a> Execution<'a> {
                         let source = self.value(&entry["source"], scope, path)?;
                         let kind = text(&entry["kind"]);
                         if kind == "artifact_file" {
-                            if let Some(parsed) = source
-                                .as_str()
-                                .and_then(afl_ir::value::ArtifactRef::parse)
+                            if let Some(parsed) =
+                                source.as_str().and_then(afl_ir::value::ArtifactRef::parse)
                             {
                                 if matches!(
                                     parsed.media_type,

@@ -591,10 +591,8 @@ impl Transcript {
                 }
                 Some("step_update") if !turn.completed => {
                     if let Some(step) = event.get("step_update") {
-                        let tool_name = step
-                            .get("tool_name")
-                            .and_then(Value::as_str)
-                            .or_else(|| {
+                        let tool_name =
+                            step.get("tool_name").and_then(Value::as_str).or_else(|| {
                                 step.get("tool_call")
                                     .and_then(|tc| tc.get("name"))
                                     .and_then(Value::as_str)
@@ -765,7 +763,8 @@ mod tests {
             r#"{"event":"result","result":{"status":"ERROR","error":"quota exceeded","usage":{"input_tokens":42,"output_tokens":8,"total_tokens":50}}}"#,
             "\n"
         );
-        let parsed_failed = Transcript::parse(failed_with_usage.as_bytes(), "gemini-4-neon-high", false);
+        let parsed_failed =
+            Transcript::parse(failed_with_usage.as_bytes(), "gemini-4-neon-high", false);
         assert!(parsed_failed.invalid);
         assert!(!parsed_failed.usage_ambiguous);
         assert_eq!(parsed_failed.usage, Some((42, 8)));

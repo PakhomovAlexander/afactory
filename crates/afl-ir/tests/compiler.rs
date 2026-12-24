@@ -3161,7 +3161,6 @@ workflow suspend_and_hooks {
     );
 }
 
-
 #[test]
 fn explicit_filesystem_dataflow_phase1_conformance() {
     // 1. Valid snapshot_repo@1 + context.filesystem (explicit cwd + omitted cwd -> ".") + filesystem_access: read_only

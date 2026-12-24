@@ -92,7 +92,9 @@ fn validate_nfc_relative_posix_path(path: &str, span: Span) -> Result<()> {
         return Err(error(
             "E0201",
             span,
-            format!("filesystem path `{path}` must be a non-empty relative POSIX path without leading or trailing `/`"),
+            format!(
+                "filesystem path `{path}` must be a non-empty relative POSIX path without leading or trailing `/`"
+            ),
         ));
     }
     if path.chars().any(|c| c == '\0' || c.is_control()) {
@@ -1582,7 +1584,13 @@ impl<'s> Compiler<'s> {
         let props = properties(props)?;
         only(
             &props,
-            &["include", "mounts", "filesystem", "max_tokens", "on_overflow"],
+            &[
+                "include",
+                "mounts",
+                "filesystem",
+                "max_tokens",
+                "on_overflow",
+            ],
         )?;
         let mut include = Vec::new();
         for expr in list(props.get("include").copied(), span, "E0201")? {
@@ -1756,7 +1764,11 @@ impl<'s> Compiler<'s> {
             }
             let logical_cwd = if let Some(cwd_expr) = fs_props.get("cwd") {
                 let cwd = string(cwd_expr).ok_or_else(|| {
-                    error("E0201", cwd_expr.span, "filesystem.cwd must be a string literal")
+                    error(
+                        "E0201",
+                        cwd_expr.span,
+                        "filesystem.cwd must be a string literal",
+                    )
                 })?;
                 validate_nfc_relative_posix_path(&cwd, cwd_expr.span)?;
                 let in_dir_mount = dir_mounts.iter().any(|dir| {

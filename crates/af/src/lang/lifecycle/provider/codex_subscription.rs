@@ -522,7 +522,9 @@ impl Adapter for Subscription<'_> {
     }
 }
 
-fn verify_codex_code_mode_host(codex_executable: &std::path::Path) -> std::result::Result<(), String> {
+fn verify_codex_code_mode_host(
+    codex_executable: &std::path::Path,
+) -> std::result::Result<(), String> {
     let dir = codex_executable.parent().ok_or_else(|| {
         "E_HELPER_BINARY_MISSING: codex executable has no parent directory".to_owned()
     })?;
