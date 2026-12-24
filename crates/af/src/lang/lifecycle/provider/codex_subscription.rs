@@ -60,6 +60,8 @@ pub(in crate::lang::lifecycle) struct Configuration {
     codex_implementer: Option<implementer::Configuration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_mode_host_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confined_transport: Option<PathBuf>,
 }
 
 impl Configuration {
@@ -292,7 +294,7 @@ impl Subscription<'_> {
         let scratch =
             tempfile::tempdir_in(&config.codex_home).map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");
-        fs::write(&schema_path, schema).map_err(|_| Error::ConfinementUnavailable)?;
+        fs::write(&schema_path, &schema).map_err(|_| Error::ConfinementUnavailable)?;
         let login = run_supervised_captured_bounded_until(
             self.command(scratch.path()).args(["login", "status"]),
             None,
@@ -332,17 +334,35 @@ impl Subscription<'_> {
             deadline,
             call.cancellation,
         )?;
-        if workspace.is_some() {
-            // Fail closed: the monolithic Codex CLI requires CODEX_HOME credentials and
-            // outbound provider network in the same process as agent tool execution. Until a
-            // separated host-managed provider transport is wired, refuse to expose provider
-            // credentials or the host network namespace to a filesystem-enabled agent turn.
-            return Err(Error::AgentDiagnostic(
-                "E_FILESYSTEM_MOUNT_ERROR: codex_subscription requires a separated host-managed provider transport for filesystem_access: read_only; refusing to expose CODEX_HOME or host network to agent execution".into(),
-            )
-            .into());
-        }
-        let mut command = self.command(scratch.path());
+        let _confined_scratch;
+        let (mut command, active_schema_path) = if let Some(ws) = &workspace {
+            let transport = config.confined_transport.as_deref().ok_or_else(|| {
+                Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: codex_subscription requires an admitted separated confined_transport for filesystem_access: read_only; refusing to expose CODEX_HOME or host network to agent execution".into(),
+                )
+            })?;
+            super::super::local_git::verify_program(transport).map_err(|_| {
+                Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: codex_subscription confined_transport must be a canonical host-controlled executable".into(),
+                )
+            })?;
+            let isolated_scratch =
+                tempfile::tempdir().map_err(|_| Error::ConfinementUnavailable)?;
+            let isolated_schema = isolated_scratch.path().join("schema.json");
+            fs::write(&isolated_schema, &schema).map_err(|_| Error::ConfinementUnavailable)?;
+            let cmd = super::filesystem::build_confined_command(
+                transport,
+                ws,
+                isolated_scratch.path(),
+                deadline,
+                call.cancellation,
+            )?;
+            _confined_scratch = Some(isolated_scratch);
+            (cmd, isolated_schema)
+        } else {
+            _confined_scratch = None;
+            (self.command(scratch.path()), schema_path)
+        };
         command
             .args([
                 "--ask-for-approval",
@@ -411,7 +431,7 @@ impl Subscription<'_> {
             .arg("-c")
             .arg(format!("model_reasoning_effort={:?}", config.effort))
             .arg("--output-schema")
-            .arg(schema_path)
+            .arg(&active_schema_path)
             .arg("-");
         let capture = run_supervised_captured_bounded_until(
             &mut command,

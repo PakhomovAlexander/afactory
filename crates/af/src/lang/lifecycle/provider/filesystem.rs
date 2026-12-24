@@ -31,7 +31,6 @@ pub(super) struct MaterializedWorkspace {
 
 /// Fail-closed pre-dispatch probe verifying kernel-enforced, credential-free,
 /// network-denied execution namespace availability using the exact dispatch wrapper.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn probe_kernel_confinement(
     workspace: &MaterializedWorkspace,
     scratch: &Path,
@@ -96,7 +95,6 @@ pub(super) fn probe_kernel_confinement(
 /// `<attempt_root>` via a kernel read-only bind mount (`--ro-bind`), a private writable
 /// `$TMPDIR`, and minimal system runtime binaries/libs. Zero provider homes, auth sockets,
 /// or network namespaces are shared with the confined process or its descendants.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_confined_command(
     program: &Path,
     workspace: &MaterializedWorkspace,
@@ -108,7 +106,6 @@ pub(super) fn build_confined_command(
     build_confined_command_raw(program, workspace, scratch)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn build_confined_command_raw(
     program: &Path,
     workspace: &MaterializedWorkspace,
@@ -154,6 +151,9 @@ fn build_confined_command_raw(
             .arg("--ro-bind")
             .arg(&workspace.root_path)
             .arg(&workspace.root_path)
+            .arg("--ro-bind")
+            .arg(program)
+            .arg(program)
             .arg("--bind")
             .arg(scratch)
             .arg(scratch)
@@ -502,16 +502,27 @@ fn materialize_dir_ref(
     let mut selected_paths = BTreeSet::new();
     let mut folded_seen = BTreeSet::new();
     let mut selected = Vec::new();
+    let mut matched_filters = filters.map(|list| vec![false; list.len()]);
     for entry in &descriptor.entries {
         let matches_filter = match filters {
             None => true,
-            Some(list) => list.iter().any(|f| {
-                entry.path == *f
-                    || entry
-                        .path
-                        .strip_prefix(f)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }),
+            Some(list) => {
+                let mut matched_any = false;
+                for (idx, f) in list.iter().enumerate() {
+                    let hit = entry.path == *f
+                        || entry
+                            .path
+                            .strip_prefix(f)
+                            .is_some_and(|rest| rest.starts_with('/'));
+                    if hit {
+                        matched_any = true;
+                        if let Some(flags) = matched_filters.as_mut() {
+                            flags[idx] = true;
+                        }
+                    }
+                }
+                matched_any
+            }
         };
         if !matches_filter {
             continue;
@@ -525,9 +536,12 @@ fn materialize_dir_ref(
         selected_paths.insert(entry.path.as_str());
         selected.push(entry);
     }
-    if filters.is_some() && selected.is_empty() {
+    if let Some(flags) = matched_filters
+        && (selected.is_empty() || flags.iter().any(|matched| !*matched))
+    {
         return Err(Error::AgentDiagnostic(
-            "E_FILESYSTEM_MOUNT_ERROR: dir_ref paths filter matched zero entries".into(),
+            "E_FILESYSTEM_MOUNT_ERROR: one or more dir_ref paths filters matched zero entries"
+                .into(),
         ));
     }
     // Pre-extraction multi-hop symlink graph validation across all selected entries.
@@ -922,6 +936,33 @@ mod tests {
         .err()
         .expect("dangling filtered symlink must fail");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
+
+        // Partially unmatched filter list must fail closed
+        let partial_args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": "bundle",
+                    "entries": {
+                        "bundle": {
+                            "kind": "dir_ref",
+                            "access": "read_only",
+                            "source": dir_ref,
+                            "paths": ["docs", "missing"]
+                        }
+                    }
+                }
+            }
+        });
+        let partial_err = materialize(
+            &partial_args,
+            Some(dir.path()),
+            None,
+            Instant::now() + std::time::Duration::from_secs(30),
+            &cancel,
+        )
+        .err()
+        .expect("partially unmatched filter must fail closed");
+        assert!(format!("{partial_err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
     }
 
     #[test]

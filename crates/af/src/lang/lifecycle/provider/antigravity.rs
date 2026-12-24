@@ -56,6 +56,8 @@ pub(in crate::lang::lifecycle) struct Configuration {
     max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     implementer: Option<implementer::Configuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confined_transport: Option<PathBuf>,
 }
 
 impl Configuration {
@@ -338,7 +340,7 @@ impl Antigravity<'_> {
         fs::write(&settings_path, settings_json.to_string())
             .map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");
-        fs::write(&schema_path, schema).map_err(|_| Error::ConfinementUnavailable)?;
+        fs::write(&schema_path, &schema).map_err(|_| Error::ConfinementUnavailable)?;
 
         let mut stdin_bytes = serde_json::to_vec(&json!({
             "event": "user",
@@ -353,26 +355,47 @@ impl Antigravity<'_> {
             deadline,
             call.cancellation,
         )?;
-        if workspace.is_some() {
-            // Fail closed: the monolithic Antigravity CLI requires its authenticated home and
-            // outbound provider network in the same process as native tools and shell commands.
-            // Until a separated host-managed provider transport is wired, refuse to expose
-            // provider credentials or the host network namespace to a filesystem-enabled turn.
-            return Err(Error::AgentDiagnostic(
-                "E_FILESYSTEM_MOUNT_ERROR: antigravity requires a separated host-managed provider transport for filesystem_access: read_only; refusing to expose provider home or host network to agent execution".into(),
-            )
-            .into());
-        }
-        let mut command = Command::new(&config.executable);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home_dir)
-            .env("TMPDIR", scratch.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .current_dir(scratch.path());
+        let _confined_scratch;
+        let (mut command, active_schema_path, active_settings_path) = if let Some(ws) = &workspace {
+            let transport = config.confined_transport.as_deref().ok_or_else(|| {
+                Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: antigravity requires an admitted separated confined_transport for filesystem_access: read_only; refusing to expose provider home or host network to agent execution".into(),
+                )
+            })?;
+            super::super::local_git::verify_program(transport).map_err(|_| {
+                Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: antigravity confined_transport must be a canonical host-controlled executable".into(),
+                )
+            })?;
+            let isolated_scratch =
+                tempfile::tempdir().map_err(|_| Error::ConfinementUnavailable)?;
+            let isolated_settings = isolated_scratch.path().join("settings.json");
+            fs::write(&isolated_settings, settings_json.to_string())
+                .map_err(|_| Error::ConfinementUnavailable)?;
+            let isolated_schema = isolated_scratch.path().join("schema.json");
+            fs::write(&isolated_schema, &schema).map_err(|_| Error::ConfinementUnavailable)?;
+            let cmd = super::filesystem::build_confined_command(
+                transport,
+                ws,
+                isolated_scratch.path(),
+                deadline,
+                call.cancellation,
+            )?;
+            _confined_scratch = Some(isolated_scratch);
+            (cmd, isolated_schema, isolated_settings)
+        } else {
+            _confined_scratch = None;
+            let mut cmd = Command::new(&config.executable);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &home_dir)
+                .env("TMPDIR", scratch.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .current_dir(scratch.path());
+            (cmd, schema_path, settings_path)
+        };
         command
             .args([
                 "--input-format",
@@ -386,10 +409,10 @@ impl Antigravity<'_> {
             .arg("--effort")
             .arg(&config.effort)
             .arg("--json-schema")
-            .arg(&schema_path)
+            .arg(&active_schema_path)
             .arg("--sandbox")
             .arg("--settings")
-            .arg(&settings_path);
+            .arg(&active_settings_path);
 
         let capture = run_supervised_captured_bounded_until(
             &mut command,

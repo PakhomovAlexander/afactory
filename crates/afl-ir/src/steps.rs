@@ -87,6 +87,48 @@ fn parse_filesystem_access(expr: &Expression<'_>) -> Result<&'static str> {
     }
 }
 
+fn unicode_case_fold(input: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = String::with_capacity(input.len());
+    for ch in input.nfc() {
+        match ch {
+            '\u{00DF}' | '\u{1E9E}' => out.push_str("ss"),
+            '\u{0130}' => out.push_str("i\u{0307}"),
+            '\u{0149}' => out.push_str("\u{02BC}n"),
+            '\u{017F}' => out.push('s'),
+            '\u{00B5}' => out.push('\u{03BC}'),
+            '\u{03C2}' => out.push('\u{03C3}'),
+            '\u{0390}' => out.push_str("\u{03B9}\u{0308}\u{0301}"),
+            '\u{03B0}' => out.push_str("\u{03C5}\u{0308}\u{0301}"),
+            '\u{01F0}' => out.push_str("j\u{030C}"),
+            '\u{FB00}' => out.push_str("ff"),
+            '\u{FB01}' => out.push_str("fi"),
+            '\u{FB02}' => out.push_str("fl"),
+            '\u{FB03}' => out.push_str("ffi"),
+            '\u{FB04}' => out.push_str("ffl"),
+            '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+            other => {
+                for lower in other.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out.nfc().collect()
+}
+
+#[cfg(test)]
+mod case_fold_tests {
+    use super::unicode_case_fold;
+
+    #[test]
+    fn folds_expanding_unicode_case_collisions() {
+        assert_eq!(unicode_case_fold("Straße"), unicode_case_fold("STRASSE"));
+        assert_eq!(unicode_case_fold("STRAẞE"), unicode_case_fold("strasse"));
+        assert_eq!(unicode_case_fold("ﬁle"), unicode_case_fold("FILE"));
+    }
+}
+
 fn validate_nfc_relative_posix_path(path: &str, span: Span) -> Result<()> {
     if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
         return Err(error(
@@ -1651,7 +1693,7 @@ impl<'s> Compiler<'s> {
                     raw_key.to_owned()
                 };
                 validate_nfc_relative_posix_path(&key, item.kind.name.span)?;
-                let folded: Vec<String> = key.split('/').map(|s| s.to_lowercase()).collect();
+                let folded: Vec<String> = key.split('/').map(unicode_case_fold).collect();
                 for (prev_folded, prev_key) in &folded_paths {
                     let overlap = (prev_folded.len() <= folded.len()
                         && folded[..prev_folded.len()] == prev_folded[..])
