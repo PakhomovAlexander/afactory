@@ -951,7 +951,7 @@ mod tests {
         let data = b"confined-test";
         let sha = digest(data);
         fs::write(dir.path().join(sha.strip_prefix("sha256:").unwrap()), data).unwrap();
-        let file_ref = format!("artifact:{sha};media=text/plain;size={}", data.len());
+        let file_ref = format!("artifact:{sha}@text/plain:{}", data.len());
         let args = json!({
             "context": {
                 "filesystem": {
