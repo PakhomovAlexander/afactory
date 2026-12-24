@@ -147,6 +147,7 @@ def directory_evidence_digest(directory, *, exclude_names=('receipt.json',), req
         entries.append((rel, path))
     if require_non_empty and not entries:
         raise LedgerError(f'evidence directory contains no evidence files besides receipt.json: {root}')
+    entries.sort(key=lambda item: item[0])
     for rel, path in entries:
         data = path.read_bytes()
         hasher.update(f'{rel}\0{len(data)}\0'.encode('utf-8'))
@@ -645,8 +646,12 @@ def resolve_producer_attempt(
 def _safe_zip_members(bundle, max_total_bytes):
     total = 0
     names = []
+    seen = set()
     for info in bundle.infolist():
         name = info.filename
+        if name in seen:
+            raise LedgerError(f'duplicate ZIP member path: {name!r}')
+        seen.add(name)
         if name.startswith('/') or '\\' in name or '..' in Path(name).parts:
             raise LedgerError(f'unsafe ZIP member path: {name!r}')
         # Reject Unix symlinks inside ZIP archives (mode 0o120000).
@@ -1407,8 +1412,7 @@ def _is_regressive_snapshot(current_state, live_snapshot):
             any_lower = True
         elif live_pair > cur_pair:
             any_higher = True
-    pr_changed = current_state.get('pr_state') != live_snapshot.get('pr_state')
-    return any_lower and not any_higher and not pr_changed
+    return any_lower
 
 
 def reconcile_candidate(

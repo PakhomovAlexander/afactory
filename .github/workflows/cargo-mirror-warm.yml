@@ -199,8 +199,7 @@ jobs:
             --targets "$TARGETS"
           key_file="$RUNNER_TEMP/ci-mirror.key"
           trap 'rm -f "$key_file"' EXIT
-          umask 077
-          printf '%s\n' "$CI_MIRROR_MINISIGN_SECRET_KEY" > "$key_file"
+          (umask 077 && printf '%s\n' "$CI_MIRROR_MINISIGN_SECRET_KEY" > "$key_file")
           python3 -I scripts/cargo-mirror.py sign \
             --bundle-dir "$bundle_dir" \
             --secret-key "$key_file" \

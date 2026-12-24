@@ -3304,7 +3304,7 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
             self.assertIn(event_type, reconcile)
         self.assertIn("cron: '*/5 * * * *'", reconcile)
         self.assertIn('cancel-in-progress: false', reconcile)
-        self.assertIn('github.event.workflow_run.pull_requests[0].head.sha', reconcile)
+        self.assertIn('group: reconcile-checks-controller', reconcile)
         self.assertIn('persist-credentials: false', reconcile)
         self.assertIn('--check-needs-verification', reconcile)
         self.assertIn("if: steps.preflight.outputs.needs_verification == 'true'", reconcile)
@@ -4420,6 +4420,63 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         )
         self.assertTrue(is_auth)
         self.assertEqual(recovered_state, res_post_edit['state'])
+
+
+
+    def _load_attempt_ledger_mod(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('attempt_ledger_mod', Path(__file__).resolve().parent / 'attempt-ledger.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_regressive_snapshot_blocks_simultaneous_advance_and_sibling_regression(self):
+        attempt_ledger = self._load_attempt_ledger_mod()
+        cur = {
+            'workflows': {
+                'CI': {'run_id': 100, 'run_attempt': 2},
+                'PR report': {'run_id': 200, 'run_attempt': 2},
+            },
+            'pr_state': {'state': 'open', 'draft': False},
+        }
+        # CI advances while PR report regresses
+        live_mixed = {
+            'workflows': {
+                'CI': {'run_id': 100, 'run_attempt': 3},
+                'PR report': {'run_id': 200, 'run_attempt': 1},
+            },
+            'pr_state': {'state': 'open', 'draft': False},
+        }
+        self.assertTrue(attempt_ledger._is_regressive_snapshot(cur, live_mixed))
+        # PR metadata changes while CI regresses
+        live_pr_changed = {
+            'workflows': {
+                'CI': {'run_id': 100, 'run_attempt': 1},
+                'PR report': {'run_id': 200, 'run_attempt': 2},
+            },
+            'pr_state': {'state': 'open', 'draft': True},
+        }
+        self.assertTrue(attempt_ledger._is_regressive_snapshot(cur, live_pr_changed))
+
+    def test_directory_and_zip_evidence_digest_match_with_prefix_siblings(self):
+        import io, zipfile
+        attempt_ledger = self._load_attempt_ledger_mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'diagnostics').mkdir()
+            (root / 'diagnostics' / 'a.txt').write_text('nested\n')
+            (root / 'diagnostics.json').write_text('{"ok":true}\n')
+            (root / 'diagnostics-extra.txt').write_text('extra\n')
+            dir_dig = attempt_ledger.directory_evidence_digest(root)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w') as zf:
+                zf.writestr('diagnostics/a.txt', 'nested\n')
+                zf.writestr('diagnostics.json', '{"ok":true}\n')
+                zf.writestr('diagnostics-extra.txt', 'extra\n')
+                zf.writestr('receipt.json', '{}')
+            with zipfile.ZipFile(io.BytesIO(buf.getvalue()), 'r') as zf:
+                zip_dig = attempt_ledger.zip_evidence_digest(zf, 'receipt.json')
+            self.assertEqual(dir_dig, zip_dig)
 
 
 class StrictFlakesAndOfflineIsolation(unittest.TestCase):

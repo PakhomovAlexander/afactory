@@ -378,8 +378,8 @@ jobs:
           mode: save
           primary-key: ${{ steps.cargo-cache.outputs.primary-key }}
           matched-key: ${{ steps.cargo-cache.outputs.matched-key }}
-      - name: Retain class evidence even on failure
-        if: always()
+      - name: Retain immutable class validation receipt
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validation-receipt-${{ runner.os }}-${{ matrix.class }}-0-${{ github.run_id }}-${{ github.run_attempt }}
@@ -387,6 +387,16 @@ jobs:
             target/class-evidence/
             target/class-metrics.jsonl
           if-no-files-found: error
+      - name: Retain class failure diagnostics
+        if: '!success()'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-class-${{ runner.os }}-${{ matrix.class }}-0-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/class-evidence/
+            !target/class-evidence/receipt.json
+            target/class-metrics.jsonl
+          if-no-files-found: ignore
 
   container-probes:
     needs: resolve
