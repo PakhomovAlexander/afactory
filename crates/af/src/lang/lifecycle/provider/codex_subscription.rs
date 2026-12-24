@@ -332,20 +332,17 @@ impl Subscription<'_> {
             deadline,
             call.cancellation,
         )?;
-        let mut command = if let Some(ws) = &workspace {
-            let mut cmd = super::filesystem::build_confined_command(
-                &config.executable,
-                ws,
-                scratch.path(),
-                &config.codex_home,
-                deadline,
-                call.cancellation,
-            )?;
-            cmd.env("CODEX_HOME", &config.codex_home);
-            cmd
-        } else {
-            self.command(scratch.path())
-        };
+        if workspace.is_some() {
+            // Fail closed: the monolithic Codex CLI requires CODEX_HOME credentials and
+            // outbound provider network in the same process as agent tool execution. Until a
+            // separated host-managed provider transport is wired, refuse to expose provider
+            // credentials or the host network namespace to a filesystem-enabled agent turn.
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: codex_subscription requires a separated host-managed provider transport for filesystem_access: read_only; refusing to expose CODEX_HOME or host network to agent execution".into(),
+            )
+            .into());
+        }
+        let mut command = self.command(scratch.path());
         command
             .args([
                 "--ask-for-approval",

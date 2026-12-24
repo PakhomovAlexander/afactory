@@ -353,29 +353,26 @@ impl Antigravity<'_> {
             deadline,
             call.cancellation,
         )?;
-        let mut command = if let Some(ws) = &workspace {
-            let mut cmd = super::filesystem::build_confined_command(
-                &config.executable,
-                ws,
-                scratch.path(),
-                &home_dir,
-                deadline,
-                call.cancellation,
-            )?;
-            cmd.env("HOME", &home_dir);
-            cmd
-        } else {
-            let mut cmd = Command::new(&config.executable);
-            cmd.env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &home_dir)
-                .env("TMPDIR", scratch.path())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_ATTR_NOSYSTEM", "1")
-                .current_dir(scratch.path());
-            cmd
-        };
+        if workspace.is_some() {
+            // Fail closed: the monolithic Antigravity CLI requires its authenticated home and
+            // outbound provider network in the same process as native tools and shell commands.
+            // Until a separated host-managed provider transport is wired, refuse to expose
+            // provider credentials or the host network namespace to a filesystem-enabled turn.
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: antigravity requires a separated host-managed provider transport for filesystem_access: read_only; refusing to expose provider home or host network to agent execution".into(),
+            )
+            .into());
+        }
+        let mut command = Command::new(&config.executable);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home_dir)
+            .env("TMPDIR", scratch.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .current_dir(scratch.path());
         command
             .args([
                 "--input-format",

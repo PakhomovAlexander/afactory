@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, Read},
     os::unix::fs::MetadataExt,
@@ -585,10 +585,11 @@ impl LocalGit<'_> {
                     "E_FILESYSTEM_MOUNT_ERROR: RepoTree diff digest mismatch",
                 ));
             }
-            // Reconstruct sealed candidate tree by applying verified diff on base_sha.
-            run_git(&["checkout", "--quiet", "--detach", &tree.base_sha], None)?;
-            run_git(&["apply", "--index", "--check"], Some(&diff))?;
-            run_git(&["apply", "--index"], Some(&diff))?;
+            // Reconstruct sealed candidate tree purely in the Git index (zero working-tree
+            // extraction) so the complete resulting tree is inspected before any file is written.
+            run_git(&["read-tree", &tree.base_sha], None)?;
+            run_git(&["apply", "--cached", "--check"], Some(&diff))?;
+            run_git(&["apply", "--cached"], Some(&diff))?;
             let written_tree =
                 String::from_utf8(run_git(&["write-tree"], None)?).map_err(|_| {
                     reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 write-tree output")
@@ -635,10 +636,12 @@ impl LocalGit<'_> {
                 ));
             }
         }
-        // Pre-extraction tree inspection: reject gitlinks, escaping symlinks, .git collisions,
-        // and intra-tree case-folded collisions.
+        // Pre-extraction tree inspection: reject gitlinks, escaping multi-hop symlinks,
+        // symlink cycles, .git collisions, and intra-tree case-folded collisions BEFORE
+        // any file is checked out or extracted to disk.
         let ls_tree = run_git(&["ls-tree", "-r", "-z", &tree.git_tree_sha], None)?;
         let mut folded_seen = BTreeSet::new();
+        let mut symlinks = BTreeMap::new();
         for record in ls_tree.split(|b| *b == 0).filter(|r| !r.is_empty()) {
             let Some(tab) = record.iter().position(|b| *b == b'\t') else {
                 return Err(reducer::Error::Invalid(
@@ -676,30 +679,20 @@ impl LocalGit<'_> {
                 let target = std::str::from_utf8(&target_bytes).map_err(|_| {
                     reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 symlink target")
                 })?;
-                if target.starts_with('/') {
+                if target.is_empty() || target.starts_with('/') || target.contains('\0') {
                     return Err(reducer::Error::Invalid(
-                        "E_FILESYSTEM_MOUNT_ERROR: absolute symlink rejected in RepoTree",
+                        "E_FILESYSTEM_MOUNT_ERROR: unsafe or absolute symlink rejected in RepoTree",
                     ));
                 }
-                let mut parts: Vec<&str> = rel_path.split('/').collect();
-                parts.pop();
-                for seg in target.split('/') {
-                    match seg {
-                        "" | "." => {}
-                        ".." => {
-                            if parts.pop().is_none() {
-                                return Err(reducer::Error::Invalid(
-                                    "E_FILESYSTEM_MOUNT_ERROR: escaping symlink rejected in RepoTree",
-                                ));
-                            }
-                        }
-                        normal => parts.push(normal),
-                    }
-                }
+                symlinks.insert(rel_path.to_owned(), target.to_owned());
             }
         }
+        validate_symlink_graph(&symlinks).map_err(reducer::Error::Invalid)?;
         if diff.is_empty() {
             run_git(&["checkout", "--quiet", "--detach", &tree.commit_sha], None)?;
+        } else {
+            run_git(&["update-ref", "--no-deref", "HEAD", &tree.base_sha], None)?;
+            run_git(&["checkout-index", "-a", "-f"], None)?;
         }
         // Delete any hooks and synthesize minimal .git/config exclusively from trusted constants.
         let hooks_dir = target_dir.join(".git/hooks");
@@ -1189,4 +1182,78 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
         return Err(refused("AFL local executable must be host-controlled"));
     }
     Ok(())
+}
+
+/// Resolve every symlink in the tree component-by-component through the complete in-memory
+/// symlink graph, rejecting any multi-hop escape above mount root, cycle, hop-limit overflow,
+/// or unsafe intermediate target before any checkout or extraction occurs.
+fn validate_symlink_graph(symlinks: &BTreeMap<String, String>) -> std::result::Result<(), &'static str> {
+    const MAX_HOPS: usize = 40;
+    for link_path in symlinks.keys() {
+        let mut resolved: Vec<String> = Vec::new();
+        let mut pending: VecDeque<String> = link_path.split('/').map(ToOwned::to_owned).collect();
+        let mut hops = 0usize;
+        while let Some(seg) = pending.pop_front() {
+            match seg.as_str() {
+                "" | "." => {}
+                ".." => {
+                    if resolved.pop().is_none() {
+                        return Err(
+                            "E_FILESYSTEM_MOUNT_ERROR: escaping symlink chain rejected in RepoTree",
+                        );
+                    }
+                }
+                normal => {
+                    resolved.push(normal.to_owned());
+                    let candidate = resolved.join("/");
+                    if let Some(target) = symlinks.get(&candidate) {
+                        hops += 1;
+                        if hops > MAX_HOPS {
+                            return Err(
+                                "E_FILESYSTEM_MOUNT_ERROR: symlink cycle or hop limit exceeded in RepoTree",
+                            );
+                        }
+                        if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+                            return Err(
+                                "E_FILESYSTEM_MOUNT_ERROR: unsafe symlink target rejected in RepoTree",
+                            );
+                        }
+                        resolved.pop();
+                        for part in target.split('/').rev() {
+                            pending.push_front(part.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod symlink_graph_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_multi_hop_escaping_symlinks_and_cycles() {
+        let mut escape_1 = BTreeMap::new();
+        escape_1.insert("x/b".into(), "../z".into());
+        escape_1.insert("x/a".into(), "b/../../secret".into());
+        assert!(validate_symlink_graph(&escape_1).is_err());
+
+        let mut escape_2 = BTreeMap::new();
+        escape_2.insert("d/l".into(), "..".into());
+        escape_2.insert("a".into(), "d/l/../../etc/passwd".into());
+        assert!(validate_symlink_graph(&escape_2).is_err());
+
+        let mut cycle = BTreeMap::new();
+        cycle.insert("a".into(), "b".into());
+        cycle.insert("b".into(), "a".into());
+        assert!(validate_symlink_graph(&cycle).is_err());
+
+        let mut safe_multi_hop = BTreeMap::new();
+        safe_multi_hop.insert("x/b".into(), "../z".into());
+        safe_multi_hop.insert("x/a".into(), "b/file.txt".into());
+        assert!(validate_symlink_graph(&safe_multi_hop).is_ok());
+    }
 }

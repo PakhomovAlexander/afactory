@@ -1,7 +1,7 @@
 //! Ephemeral read-only filesystem materialization for `context.filesystem`.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -30,42 +30,20 @@ pub(super) struct MaterializedWorkspace {
 }
 
 /// Fail-closed pre-dispatch probe verifying kernel-enforced, credential-free,
-/// network-denied execution namespace availability on this host.
+/// network-denied execution namespace availability using the exact dispatch wrapper.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn probe_kernel_confinement(
+    workspace: &MaterializedWorkspace,
+    scratch: &Path,
     deadline: Instant,
     cancellation: &AtomicBool,
 ) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     {
-        let bwrap = Path::new("/usr/bin/bwrap");
-        if !bwrap.is_file() {
-            return Err(Error::AgentDiagnostic(
-                "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
-                    .into(),
-            ));
-        }
-        let mut cmd = std::process::Command::new(bwrap);
-        cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
-            "--unshare-all",
-            "--unshare-net",
-            "--die-with-parent",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--",
-            "/bin/true",
-        ]);
+        // 1. Positive probe: confined command executes inside the exact workspace namespace.
+        let mut ok_cmd = build_confined_command_raw(Path::new("/bin/true"), workspace, scratch)?;
         let out = af_process::run_supervised_captured_bounded_until(
-            &mut cmd,
+            &mut ok_cmd,
             None,
             deadline,
             af_process::ExitPolicy::KillProcessGroup,
@@ -78,11 +56,35 @@ pub(super) fn probe_kernel_confinement(
                     .into(),
             ));
         }
+
+        // 2. Negative write probe: writing inside the kernel read-only mount MUST fail.
+        let probe_file = workspace.root_path.join(".af-ro-probe");
+        let mut ro_cmd = build_confined_command_raw(Path::new("/bin/sh"), workspace, scratch)?;
+        ro_cmd.args([
+            "-c",
+            "touch \"$1\" 2>/dev/null && exit 0 || exit 1",
+            "af-ro-probe",
+            &probe_file.to_string_lossy(),
+        ]);
+        let ro_out = af_process::run_supervised_captured_bounded_until(
+            &mut ro_cmd,
+            None,
+            deadline,
+            af_process::ExitPolicy::KillProcessGroup,
+            Some(cancellation),
+            1024,
+        );
+        if ro_out.status.is_ok_and(|s| s.success()) {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: read-only bind mount accepted a write during probe"
+                    .into(),
+            ));
+        }
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (deadline, cancellation);
+        let _ = (workspace, scratch, deadline, cancellation);
         Err(Error::AgentDiagnostic(
             "E_FILESYSTEM_MOUNT_ERROR: kernel confinement admission probe is not verified on this OS"
                 .into(),
@@ -90,31 +92,47 @@ pub(super) fn probe_kernel_confinement(
     }
 }
 
-/// Build a kernel-confined command on Linux using `bwrap` that exposes ONLY `<attempt_root>`
-/// via a kernel read-only bind mount (`--ro-bind`), a private writable `$TMPDIR`, required
-/// system runtime paths, and the provider's isolated executable/home directory.
-/// Fails closed on unsupported platforms or when `/usr/bin/bwrap` is unavailable.
+/// Build a strictly credential-free, network-denied Linux `bwrap` command that exposes ONLY
+/// `<attempt_root>` via a kernel read-only bind mount (`--ro-bind`), a private writable
+/// `$TMPDIR`, and minimal system runtime binaries/libs. Zero provider homes, auth sockets,
+/// or network namespaces are shared with the confined process or its descendants.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn build_confined_command(
     program: &Path,
     workspace: &MaterializedWorkspace,
     scratch: &Path,
-    extra_rw_dir: &Path,
     deadline: Instant,
     cancellation: &AtomicBool,
 ) -> Result<std::process::Command, Error> {
-    probe_kernel_confinement(deadline, cancellation)?;
+    probe_kernel_confinement(workspace, scratch, deadline, cancellation)?;
+    build_confined_command_raw(program, workspace, scratch)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_confined_command_raw(
+    program: &Path,
+    workspace: &MaterializedWorkspace,
+    scratch: &Path,
+) -> Result<std::process::Command, Error> {
     #[cfg(target_os = "linux")]
     {
-        let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+        let bwrap = Path::new("/usr/bin/bwrap");
+        if !bwrap.is_file() {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
+                    .into(),
+            ));
+        }
+        let mut cmd = std::process::Command::new(bwrap);
         cmd.env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", scratch)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .args([
-                "--unshare-pid",
-                "--unshare-ipc",
+                "--unshare-all",
+                "--unshare-net",
                 "--die-with-parent",
                 "--proc",
                 "/proc",
@@ -132,18 +150,6 @@ pub(super) fn build_confined_command(
                 "--ro-bind-try",
                 "/lib64",
                 "/lib64",
-                "--ro-bind-try",
-                "/etc/ssl",
-                "/etc/ssl",
-                "--ro-bind-try",
-                "/etc/ca-certificates",
-                "/etc/ca-certificates",
-                "--ro-bind-try",
-                "/etc/resolv.conf",
-                "/etc/resolv.conf",
-                "--ro-bind-try",
-                "/etc/hosts",
-                "/etc/hosts",
             ])
             .arg("--ro-bind")
             .arg(&workspace.root_path)
@@ -151,9 +157,6 @@ pub(super) fn build_confined_command(
             .arg("--bind")
             .arg(scratch)
             .arg(scratch)
-            .arg("--bind")
-            .arg(extra_rw_dir)
-            .arg(extra_rw_dir)
             .arg("--chdir")
             .arg(&workspace.cwd)
             .arg("--")
@@ -162,7 +165,7 @@ pub(super) fn build_confined_command(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (program, workspace, scratch, extra_rw_dir);
+        let _ = (program, workspace, scratch);
         Err(Error::AgentDiagnostic(
             "E_FILESYSTEM_MOUNT_ERROR: kernel confinement wrapper is not available on this OS"
                 .into(),
@@ -527,6 +530,29 @@ fn materialize_dir_ref(
             "E_FILESYSTEM_MOUNT_ERROR: dir_ref paths filter matched zero entries".into(),
         ));
     }
+    // Pre-extraction multi-hop symlink graph validation across all selected entries.
+    let mut selected_symlinks = BTreeMap::new();
+    for entry in &selected {
+        if entry.kind == "symlink" {
+            let target = entry.target.as_deref().ok_or_else(|| {
+                Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: symlink missing target".into())
+            })?;
+            if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+                return Err(Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: unsafe or absolute symlink rejected".into(),
+                ));
+            }
+            selected_symlinks.insert(entry.path.clone(), target.to_owned());
+        }
+    }
+    for link_path in selected_symlinks.keys() {
+        let resolved = resolve_symlink_chain_within_root(link_path, &selected_symlinks)?;
+        if !selected_paths.contains(resolved.as_str()) {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: symlink target omitted or dangling".into(),
+            ));
+        }
+    }
     for entry in selected {
         let dest = target_root.join(&entry.path);
         if let Some(parent) = dest.parent() {
@@ -576,22 +602,6 @@ fn materialize_dir_ref(
                         "E_FILESYSTEM_MOUNT_ERROR: symlink missing target".into(),
                     )
                 })?;
-                if target.starts_with('/') {
-                    return Err(Error::AgentDiagnostic(
-                        "E_FILESYSTEM_MOUNT_ERROR: absolute symlink rejected".into(),
-                    ));
-                }
-                let resolved =
-                    resolve_relative_within_root(&entry.path, target).ok_or_else(|| {
-                        Error::AgentDiagnostic(
-                            "E_FILESYSTEM_MOUNT_ERROR: escaping symlink rejected".into(),
-                        )
-                    })?;
-                if !selected_paths.contains(resolved.as_str()) {
-                    return Err(Error::AgentDiagnostic(
-                        "E_FILESYSTEM_MOUNT_ERROR: symlink target omitted or dangling".into(),
-                    ));
-                }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(target, &dest).map_err(|_| {
                     Error::AgentDiagnostic(
@@ -609,23 +619,53 @@ fn materialize_dir_ref(
     Ok(())
 }
 
-fn resolve_relative_within_root(link_path: &str, target: &str) -> Option<String> {
-    let mut parts: Vec<&str> = link_path.split('/').collect();
-    parts.pop(); // remove filename
-    for seg in target.split('/') {
-        match seg {
+fn resolve_symlink_chain_within_root(
+    link_path: &str,
+    symlinks: &BTreeMap<String, String>,
+) -> Result<String, Error> {
+    const MAX_HOPS: usize = 40;
+    let mut resolved: Vec<String> = Vec::new();
+    let mut pending: VecDeque<String> = link_path.split('/').map(ToOwned::to_owned).collect();
+    let mut hops = 0usize;
+    while let Some(seg) = pending.pop_front() {
+        match seg.as_str() {
             "" | "." => {}
             ".." => {
-                parts.pop()?;
+                if resolved.pop().is_none() {
+                    return Err(Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: escaping multi-hop symlink rejected".into(),
+                    ));
+                }
             }
-            normal => parts.push(normal),
+            normal => {
+                resolved.push(normal.to_owned());
+                let candidate = resolved.join("/");
+                if let Some(target) = symlinks.get(&candidate) {
+                    hops += 1;
+                    if hops > MAX_HOPS {
+                        return Err(Error::AgentDiagnostic(
+                            "E_FILESYSTEM_MOUNT_ERROR: symlink cycle or hop limit exceeded".into(),
+                        ));
+                    }
+                    if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+                        return Err(Error::AgentDiagnostic(
+                            "E_FILESYSTEM_MOUNT_ERROR: unsafe symlink target rejected".into(),
+                        ));
+                    }
+                    resolved.pop();
+                    for part in target.split('/').rev() {
+                        pending.push_front(part.to_owned());
+                    }
+                }
+            }
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
+    if resolved.is_empty() {
+        return Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: symlink resolves to mount root".into(),
+        ));
     }
+    Ok(resolved.join("/"))
 }
 
 #[cfg(unix)]
