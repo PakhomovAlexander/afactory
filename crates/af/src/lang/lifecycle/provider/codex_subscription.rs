@@ -704,6 +704,17 @@ pub(super) fn bounded_subscription_attempts(
 }
 
 const NATIVE_CODEX_HINT: &str = "If `executable` is a Node/npm wrapper (`#!/usr/bin/env node`), point host admission at the native `codex` binary.";
+const KNOWN_INTERPRETERS: &[&str] = &[
+    "node", "python", "python3", "sh", "bash", "zsh", "ruby", "perl", "bun", "deno", "tsx", "npx",
+    "codex", "agy",
+];
+
+fn known_interpreter(token: &str) -> Option<&'static str> {
+    KNOWN_INTERPRETERS
+        .iter()
+        .copied()
+        .find(|&name| name == token)
+}
 
 fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     let mut file = crate::lang::lifecycle::open_regular(executable)?;
@@ -736,10 +747,9 @@ fn check_shebang_resolvable(executable: &Path) -> Result<()> {
             .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
     });
     if !resolvable {
-        let safe_cmd = if is_safe_exec_token(cmd) {
-            format!("`{cmd}`")
-        } else {
-            "the requested interpreter".to_owned()
+        let safe_cmd = match known_interpreter(cmd) {
+            Some(known) => format!("`{known}`"),
+            None => "the requested interpreter".to_owned(),
         };
         return Err(refused(format!(
             "AFL Codex subscription executable '{}' uses a `/usr/bin/env` shebang, but {safe_cmd} is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
@@ -747,16 +757,6 @@ fn check_shebang_resolvable(executable: &Path) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn is_safe_exec_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 64
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        && !af_telemetry::redact::looks_like_credential(token)
-        && !af_telemetry::redact::carries_auth_material(token.as_bytes())
 }
 
 fn safe_exec_stderr_reason(stderr: &[u8]) -> Option<String> {
@@ -776,15 +776,19 @@ fn safe_exec_stderr_reason(stderr: &[u8]) -> Option<String> {
         if let Some((raw_cmd, detail)) = rest.split_once(':') {
             let cmd = raw_cmd.trim().trim_matches(|c| matches!(c, '\'' | '"'));
             let detail = detail.trim();
-            if is_safe_exec_token(cmd) {
-                if detail.eq_ignore_ascii_case("No such file or directory") {
-                    return Some(format!("missing interpreter `{cmd}`"));
-                }
-                if detail.eq_ignore_ascii_case("Permission denied") {
-                    return Some(format!(
-                        "interpreter `{cmd}` is not executable (permission denied)"
-                    ));
-                }
+            if detail.eq_ignore_ascii_case("No such file or directory") {
+                return Some(match known_interpreter(cmd) {
+                    Some(known) => format!("missing interpreter `{known}`"),
+                    None => "missing interpreter".into(),
+                });
+            }
+            if detail.eq_ignore_ascii_case("Permission denied") {
+                return Some(match known_interpreter(cmd) {
+                    Some(known) => {
+                        format!("interpreter `{known}` is not executable (permission denied)")
+                    }
+                    None => "interpreter is not executable (permission denied)".into(),
+                });
             }
         }
     }

@@ -750,7 +750,8 @@ fn codex_login_exit_127_and_shebang_diagnostics_are_distinct_from_auth() {
         "must not misdiagnose exit 127 as sign-in failure: {text}"
     );
 
-    // 2. Recognized auth material, secret assignments, and unlabelled secrets on exit-126/127 stderr are all withheld.
+    // 2. Recognized auth material, secret assignments, unlabelled secrets, and unmarked secrets in
+    // the env command position on exit-126/127 stderr are all withheld.
     for (exit_code, stderr_line, forbidden) in [
         (
             127,
@@ -763,6 +764,7 @@ fn codex_login_exit_127_and_shebang_diagnostics_are_distinct_from_auth() {
             "unlabelled-secret-payload-9f8e7d6c5b4a",
             "unlabelled-secret-payload-9f8e7d6c5b4a",
         ),
+        (127, "env: hunter2: No such file or directory", "hunter2"),
     ] {
         let f2 = Fixture::new();
         let pin2 = configure(&f2, "observed");
@@ -802,8 +804,10 @@ fn codex_login_exit_127_and_shebang_diagnostics_are_distinct_from_auth() {
     let (_, failed3) = signed_start(&f3, &pin3, 3);
     let text3 = failed3["error"].as_str().unwrap_or("");
     assert!(
-        text3.contains("nonexistent_afl_node_interp_999") && text3.contains("PATH=/usr/bin:/bin"),
-        "expected shebang diagnostic: {text3}"
+        text3.contains("`/usr/bin/env` shebang")
+            && text3.contains("PATH=/usr/bin:/bin")
+            && !text3.contains("nonexistent_afl_node_interp_999"),
+        "expected shebang diagnostic without echoing unknown token: {text3}"
     );
 }
 

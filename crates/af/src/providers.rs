@@ -3707,7 +3707,7 @@ fn load_specs() -> (Vec<ProviderSpec>, Option<PathBuf>, Option<String>) {
         Some(path) => match read_registry(path) {
             Ok(Some(text)) => match parse_registry(&text, path) {
                 Ok(specs) => (specs, None),
-                Err(error) => (Vec::new(), Some(invalid_registry_warning(path, error))),
+                Err(_) => (Vec::new(), Some(classify_registry_warning(&text, path))),
             },
             Ok(None) => (Vec::new(), None),
             Err(error) => (Vec::new(), Some(error)),
@@ -3727,24 +3727,64 @@ fn load_specs() -> (Vec<ProviderSpec>, Option<PathBuf>, Option<String>) {
     (specs, registry, warning)
 }
 
-fn invalid_registry_warning(path: &Path, error: String) -> String {
-    let path_str = path.display().to_string();
-    let without_path = error.replace(&path_str, "<path>");
-    let detail = if af_telemetry::redact::carries_auth_material(without_path.as_bytes())
-        || without_path
-            .lines()
-            .any(af_telemetry::redact::looks_like_credential)
-    {
-        format!(
-            "provider registry {path_str} is invalid; expected version {REGISTRY_VERSION} and [[providers]] entries with id, kind, and auth_dir"
-        )
-    } else if error.contains(&path_str) {
-        error
-    } else {
-        format!("provider registry {path_str} is invalid: {error}")
+fn classify_registry_warning(text: &str, path: &Path) -> String {
+    const REMEDIATION: &str =
+        "run `af provider detect --apply` or `af provider setup` to register providers";
+    let root: toml::Table = match text.parse() {
+        Ok(root) => root,
+        Err(error) => {
+            let start = error.span().map_or(0, |span| span.start.min(text.len()));
+            let line = text.as_bytes()[..start]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1;
+            return format!(
+                "provider registry {} has invalid TOML at line {line}; {REMEDIATION}",
+                path.display()
+            );
+        }
     };
+    if root
+        .keys()
+        .any(|key| !matches!(key.as_str(), "version" | "providers"))
+    {
+        return format!(
+            "provider registry {} contains an unknown top-level field; expected version = {REGISTRY_VERSION} and [[providers]] entries; {REMEDIATION}",
+            path.display()
+        );
+    }
+    match root.get("version") {
+        Some(toml::Value::Integer(version)) if *version == REGISTRY_VERSION => {}
+        Some(toml::Value::Integer(version)) => {
+            return format!(
+                "provider registry {} declares version = {version}, expected version = {REGISTRY_VERSION}; {REMEDIATION}",
+                path.display()
+            );
+        }
+        Some(other) => {
+            return format!(
+                "provider registry {} declares non-integer version ({}), expected version = {REGISTRY_VERSION}; {REMEDIATION}",
+                path.display(),
+                other.type_str()
+            );
+        }
+        None => {
+            return format!(
+                "provider registry {} is missing version = {REGISTRY_VERSION}; {REMEDIATION}",
+                path.display()
+            );
+        }
+    }
+    if root.get("providers").is_some_and(|value| !value.is_array()) {
+        return format!(
+            "provider registry {} `providers` must be an array of tables; {REMEDIATION}",
+            path.display()
+        );
+    }
     format!(
-        "{detail}; run `af provider detect --apply` or `af provider setup` to register providers"
+        "provider registry {} has invalid [[providers]] entries; expected id, kind, and valid auth_dir; {REMEDIATION}",
+        path.display()
     )
 }
 
@@ -4168,16 +4208,7 @@ fn reject_unknown<'a>(
     allowed: &[&str],
     label: &str,
 ) -> Result<(), String> {
-    if let Some(field) = actual.into_iter().find(|field| !allowed.contains(field)) {
-        let safe_field = field.len() <= 32
-            && field
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            && !af_telemetry::redact::looks_like_credential(field)
-            && !af_telemetry::redact::carries_auth_material(field.as_bytes());
-        if safe_field {
-            return Err(format!("{label} contains unknown field `{field}`"));
-        }
+    if actual.into_iter().any(|field| !allowed.contains(&field)) {
         return Err(format!("{label} contains an unknown field"));
     }
     Ok(())
@@ -8255,6 +8286,12 @@ auth_dir = "{}"
                 && err.contains(&format!("expected version = {REGISTRY_VERSION}")),
             "unexpected parse_registry error: {err}"
         );
+        let v5_warning = classify_registry_warning(text, &path);
+        assert!(
+            v5_warning.contains("declares version = 5")
+                && v5_warning.contains("af provider detect --apply"),
+            "unexpected v5 warning: {v5_warning}"
+        );
 
         let non_int = "version = \"secret_version_hunter2\"\nproviders = []\n";
         let Err(non_int_err) = parse_registry(non_int, &path) else {
@@ -8265,12 +8302,16 @@ auth_dir = "{}"
                 && !non_int_err.contains("secret_version_hunter2"),
             "non-integer version error leaked value: {non_int_err}"
         );
+        let non_int_warning = classify_registry_warning(non_int, &path);
+        assert!(
+            non_int_warning.contains("non-integer version (string)")
+                && !non_int_warning.contains("secret_version_hunter2"),
+            "non-integer version warning leaked value: {non_int_warning}"
+        );
 
         let malformed = "version = 6\napi_key = \"hunter2\" trailing\n";
-        let Err(malformed_err) = parse_registry(malformed, &path) else {
-            panic!("expected malformed TOML to fail closed");
-        };
-        let warning = invalid_registry_warning(&path, malformed_err);
+        assert!(parse_registry(malformed, &path).is_err());
+        let warning = classify_registry_warning(malformed, &path);
         assert!(
             warning.contains("line 2")
                 && warning.contains("af provider detect --apply")
@@ -8279,12 +8320,20 @@ auth_dir = "{}"
             "malformed TOML warning leaked source line: {warning}"
         );
 
-        let fallback = invalid_registry_warning(&path, "API_KEY=hunter2".into());
+        // Unmarked secret used as an unknown field name must never be echoed.
+        let unknown_key = "version = 6\nhunter2 = 1\n";
+        let Err(unknown_err) = parse_registry(unknown_key, &path) else {
+            panic!("expected unknown top-level field to fail closed");
+        };
         assert!(
-            fallback.contains("is invalid; expected version")
-                && !fallback.contains("hunter2")
-                && !fallback.contains("API_KEY"),
-            "credential fallback failed: {fallback}"
+            unknown_err.contains("unknown field") && !unknown_err.contains("hunter2"),
+            "unknown field parse error leaked field name: {unknown_err}"
+        );
+        let unknown_warning = classify_registry_warning(unknown_key, &path);
+        assert!(
+            unknown_warning.contains("unknown top-level field")
+                && !unknown_warning.contains("hunter2"),
+            "unknown field warning leaked field name: {unknown_warning}"
         );
     }
 }
