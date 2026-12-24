@@ -603,7 +603,13 @@ impl Repo {
                     .args(["show-ref", "--verify", "--hash", "--"])
                     .arg(format!("refs/heads/{b}"));
                 parse_object_id(
-                    &self.capture_pack_command(&mut resolve, None, "show-ref", limit, cancellation)?,
+                    &self.capture_pack_command(
+                        &mut resolve,
+                        None,
+                        "show-ref",
+                        limit,
+                        cancellation,
+                    )?,
                     "show-ref",
                 )?
             }
@@ -680,13 +686,17 @@ impl Repo {
                     for c in &current_gen {
                         let mut rev = command();
                         rev.args(["rev-list", "--parents", "-n", "1", c]);
-                        let out =
-                            self.capture_pack_command(&mut rev, None, "rev-list", limit, cancellation)?;
-                        let text = std::str::from_utf8(&out).map_err(|_| {
-                            GitError::MalformedTreeDiff {
+                        let out = self.capture_pack_command(
+                            &mut rev,
+                            None,
+                            "rev-list",
+                            limit,
+                            cancellation,
+                        )?;
+                        let text =
+                            std::str::from_utf8(&out).map_err(|_| GitError::MalformedTreeDiff {
                                 detail: "non-UTF8 rev-list output".into(),
-                            }
-                        })?;
+                            })?;
                         for parent in text.split_whitespace().skip(1) {
                             if visited.insert(parent.to_owned()) {
                                 next_gen.push(parent.to_owned());

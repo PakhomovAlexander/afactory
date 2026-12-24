@@ -601,10 +601,7 @@ impl Transcript {
                                     .and_then(Value::as_str)
                             });
                         let permitted = allow_filesystem
-                            && matches!(
-                                tool_name,
-                                Some("read_file" | "run_command" | "finish")
-                            );
+                            && matches!(tool_name, Some("read_file" | "run_command" | "finish"));
                         if !permitted {
                             let step_index = step.get("step_index").and_then(Value::as_u64);
                             let state = step.get("state").and_then(Value::as_str);

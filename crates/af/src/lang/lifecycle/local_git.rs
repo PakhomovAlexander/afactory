@@ -369,9 +369,12 @@ impl LocalGit<'_> {
         let repo_slug = tree.repo_slug.as_deref().ok_or(reducer::Error::Invalid(
             "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated repo_slug origin",
         ))?;
-        let origin_issuer = tree.origin_issuer.as_deref().ok_or(reducer::Error::Invalid(
-            "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated origin_issuer",
-        ))?;
+        let origin_issuer = tree
+            .origin_issuer
+            .as_deref()
+            .ok_or(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated origin_issuer",
+            ))?;
         if repo_slug.is_empty() || origin_issuer != format!("local-git:{repo_slug}") {
             return Err(reducer::Error::Invalid(
                 "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin_issuer does not match repo_slug",
@@ -437,9 +440,10 @@ impl LocalGit<'_> {
             run_git(&["checkout", "--quiet", "--detach", &tree.base_sha], None)?;
             run_git(&["apply", "--index", "--check"], Some(&diff))?;
             run_git(&["apply", "--index"], Some(&diff))?;
-            let written_tree = String::from_utf8(run_git(&["write-tree"], None)?).map_err(|_| {
-                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 write-tree output")
-            })?;
+            let written_tree =
+                String::from_utf8(run_git(&["write-tree"], None)?).map_err(|_| {
+                    reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 write-tree output")
+                })?;
             if written_tree.trim() != tree.git_tree_sha {
                 return Err(reducer::Error::Invalid(
                     "E_FILESYSTEM_MOUNT_ERROR: reconstructed sealed tree does not match declared git_tree_sha",
