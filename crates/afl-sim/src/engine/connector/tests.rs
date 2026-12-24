@@ -925,10 +925,10 @@ workflow memory_timestamp_parity {
   step read = call kv.get(key: "ts")
   step recent = call log.recent(limit: 5)
   step log_matched = for entry in recent.entries acc ok: Bool = false with (max_items: 5) {
-    emit ok || entry == target
+    emit ok || entry == inputs.target
   }
   outputs {
-    kv_matched: read.value == some(target),
+    kv_matched: read.value == some(inputs.target),
     log_matched: log_matched
   }
 }
