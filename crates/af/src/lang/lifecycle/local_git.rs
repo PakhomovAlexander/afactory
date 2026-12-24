@@ -507,21 +507,24 @@ impl LocalGit<'_> {
             })?;
         }
         // Verify declared history bound and exact permitted Git object closure before exposing.
-        let permitted_out =
-            String::from_utf8(run_git(&["rev-list", "--objects", &tree.base_sha], None)?).map_err(
-                |_| {
-                    reducer::Error::Invalid(
-                        "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 rev-list --objects output",
-                    )
-                },
-            )?;
+        let permitted_out = String::from_utf8(run_git(
+            &["rev-list", "--objects", &tree.base_sha],
+            None,
+        )?)
+        .map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 rev-list --objects output")
+        })?;
         let permitted_objects: BTreeSet<String> = permitted_out
             .lines()
             .filter_map(|l| l.split_whitespace().next())
             .map(ToOwned::to_owned)
             .collect();
         let all_out = String::from_utf8(run_git(
-            &["cat-file", "--batch-check=%(objectname)", "--batch-all-objects"],
+            &[
+                "cat-file",
+                "--batch-check=%(objectname)",
+                "--batch-all-objects",
+            ],
             None,
         )?)
         .map_err(|_| {
