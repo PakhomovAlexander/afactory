@@ -50,11 +50,13 @@
         },
         "synthesis": {
           "expect_input": {
-            "blocker_count": 0,
-            "optional_io_concurrency": {
-              "some": {
-                "blockers": 0,
-                "summary": "storage/wal.rs: batch checkpoint writes to reduce fsync frequency under parallel fan-out."
+            "input": {
+              "blocker_count": 0,
+              "optional_io_concurrency": {
+                "some": {
+                  "blockers": 0,
+                  "summary": "storage/wal.rs: batch checkpoint writes to reduce fsync frequency under parallel fan-out."
+                }
               }
             }
           },
