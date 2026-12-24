@@ -45,27 +45,25 @@ pub(super) fn probe_kernel_confinement(
             ));
         }
         let mut cmd = std::process::Command::new(bwrap);
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .args([
-                "--unshare-all",
-                "--unshare-net",
-                "--die-with-parent",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/bin",
-                "/bin",
-                "--ro-bind-try",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-                "--",
-                "/bin/true",
-            ]);
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
+            "--unshare-all",
+            "--unshare-net",
+            "--die-with-parent",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--",
+            "/bin/true",
+        ]);
         let out = af_process::run_supervised_captured_bounded_until(
             &mut cmd,
             None,

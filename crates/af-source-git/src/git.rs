@@ -665,11 +665,11 @@ impl Repo {
                 let mut current_gen = vec![commit.clone()];
                 let mut visited = std::collections::BTreeSet::from([commit.clone()]);
                 let mut boundaries = std::collections::BTreeSet::new();
-                for gen in 1..=depth {
+                for generation in 1..=depth {
                     if current_gen.is_empty() {
                         break;
                     }
-                    if gen == depth {
+                    if generation == depth {
                         // Commits at the exact depth limit are shallow boundaries.
                         for c in &current_gen {
                             boundaries.insert(c.clone());
