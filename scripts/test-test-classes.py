@@ -4479,6 +4479,29 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
             self.assertEqual(dir_dig, zip_dig)
 
 
+    def test_pr_report_self_refresh_intermediate_in_progress_does_not_deadlock(self):
+        al = self._load_attempt_ledger_mod()
+        pr = {'state': 'open', 'draft': False, 'base_ref': 'main', 'labels_sha256': 'l1', 'body_core_sha256': 'c1', 'body_sha256': 'h1'}
+        s1 = {'head_sha': 'a'*40, 'generation_digest': 'g1', 'required_workflows': ['CI', 'PR report'], 'pr_state': dict(pr), 'workflows': {'CI': {'run_id': 100, 'run_attempt': 1, 'status': 'in_progress', 'conclusion': None, 'updated_at': '2026-12-24T10:00:00Z'}, 'PR report': {'run_id': 200, 'run_attempt': 1, 'status': 'in_progress', 'conclusion': None, 'updated_at': '2026-12-24T10:00:00Z'}}}
+        r1 = al.reconcile_candidate(None, s1, now='2026-12-24T10:00:05Z')
+        s2 = {**s1, 'generation_digest': 'g2', 'pr_state': {**pr, 'body_sha256': 'h2'}}
+        r2 = al.reconcile_candidate(r1['state'], s2, now='2026-12-24T10:00:10Z')
+        self.assertNotIn('PR report', r2['state'].get('awaiting_workflows', {}))
+        s3 = {**s2, 'workflows': {'CI': {'run_id': 100, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success', 'updated_at': '2026-12-24T10:01:00Z'}, 'PR report': {'run_id': 200, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success', 'updated_at': '2026-12-24T10:01:00Z'}}}
+        r3 = al.reconcile_candidate(r2['state'], s3, now='2026-12-24T10:01:05Z', ledger_verdict={'schema': al.LEDGER_VERDICT_SCHEMA, 'status': 'verified', 'candidate_sha': 'a'*40, 'run_id': 100, 'current_attempt': 1})
+        self.assertEqual(r3['state']['verdict_conclusion'], 'success')
+
+    def test_safe_zip_members_rejects_noncanonical_dot_prefix(self):
+        import io, zipfile
+        al = self._load_attempt_ledger_mod()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('./af-tests.tar.zst', 'evil')
+        with zipfile.ZipFile(io.BytesIO(buf.getvalue()), 'r') as zf:
+            with self.assertRaises(al.LedgerError):
+                al._safe_zip_members(zf, 1024 * 1024)
+
+
 class StrictFlakesAndOfflineIsolation(unittest.TestCase):
     sha = 'a' * 40
     held = 'af::it cli_surface::usage_errors_name_only_the_failing_command'

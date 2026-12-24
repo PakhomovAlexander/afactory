@@ -649,11 +649,13 @@ def _safe_zip_members(bundle, max_total_bytes):
     seen = set()
     for info in bundle.infolist():
         name = info.filename
-        if name in seen:
-            raise LedgerError(f'duplicate ZIP member path: {name!r}')
-        seen.add(name)
-        if name.startswith('/') or '\\' in name or '..' in Path(name).parts:
+        raw_parts = name.rstrip('/').split('/') if name else []
+        if not name or name.startswith('/') or '\\' in name or '//' in name or any(seg in ('', '.', '..') for seg in raw_parts):
             raise LedgerError(f'unsafe ZIP member path: {name!r}')
+        canon = '/'.join(raw_parts)
+        if canon in seen:
+            raise LedgerError(f'duplicate ZIP member path: {name!r}')
+        seen.add(canon)
         # Reject Unix symlinks inside ZIP archives (mode 0o120000).
         if (info.external_attr >> 16) & 0o170000 == 0o120000:
             raise LedgerError(f'refusing symlink in ZIP archive: {name!r}')
@@ -1579,8 +1581,10 @@ def reconcile_candidate(
                 and old_pr_wf.get('status') != 'completed'
                 and (int(old_pr_wf['run_id']), int(old_pr_wf['run_attempt']))
                 == (int(new_pr_wf['run_id']), int(new_pr_wf['run_attempt']))
-                and new_pr_wf.get('status') == 'completed'
-                and new_pr_wf.get('conclusion') == 'success'
+                and (
+                    new_pr_wf.get('status') != 'completed'
+                    or new_pr_wf.get('conclusion') == 'success'
+                )
             )
             if not self_refreshed:
                 _require_advance('PR report')
@@ -1803,12 +1807,14 @@ def publish_verdict_with_recheck(
                 now=now,
                 heartbeat_ttl_seconds=heartbeat_ttl_seconds,
             )
-            if refreshed['state']['verdict_conclusion'] == 'success':
-                # Never auto-promote a newer generation without fresh ledger verification.
-                refreshed['state']['verdict_status'] = 'in_progress'
-                refreshed['state']['verdict_conclusion'] = None
-                refreshed['state']['reason'] = 'generation_changed_before_publish'
-                refreshed['reason'] = 'generation_changed_before_publish'
+            if refreshed['action'] != 'publish':
+                return {**refreshed, 'action': 'aborted_stale_success_publish', 'reason': 'generation_changed_before_publish'}
+            rs = dict(refreshed['state'])
+            if rs['verdict_conclusion'] == 'success' or rs.get('reason') == 'attempt_ledger_unverified':
+                rs['verdict_status'] = 'in_progress'
+                rs['verdict_conclusion'] = None
+                rs['reason'] = 'generation_changed_before_publish'
+                refreshed = {**refreshed, 'state': rs, 'reason': 'generation_changed_before_publish'}
             publish_fn(refreshed['state'], refreshed['diagnostics'])
             return {
                 **refreshed,

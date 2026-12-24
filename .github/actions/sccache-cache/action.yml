@@ -275,6 +275,11 @@ runs:
           echo "has_cache=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
+        if [ -z "$PRIMARY_KEY" ]; then
+          echo "sccache primary-key unavailable; skipping cache save."
+          echo "has_cache=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         expected_trust_prefix="sccache-v3-${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}-${TRUST_SCOPE}-"
         case "$PRIMARY_KEY" in
           "$expected_trust_prefix"*) ;;
