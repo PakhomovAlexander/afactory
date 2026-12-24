@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use afl_lang::{Span, ast::*};
 use serde_json::{Value as Json, json};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::authority::{DecisionRequest, list};
 use crate::catalog::{self, AGENT};
@@ -103,7 +102,7 @@ fn validate_nfc_relative_posix_path(path: &str, span: Span) -> Result<()> {
             format!("filesystem path `{path}` contains NUL or control characters"),
         ));
     }
-    if !path.is_nfc() {
+    if !unicode_normalization::is_nfc(path) {
         return Err(error(
             "E0201",
             span,
