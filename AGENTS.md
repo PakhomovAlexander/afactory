@@ -84,6 +84,27 @@ review corpora belong in consuming repositories, not here.
   replays ([ADR-0145](docs/adr/0145-read-only-what-this-release-writes-and-version-every-changed-shape.md)). Self-management still installs and dispatches to pinned
   releases from 0.8.0 on, and verifies their bytes and signatures.
 
+## AFL and Afactory first
+
+- All reviews must go through AFL (`af lang`) wherever the pinned release and admitted host trust
+  support the required review evidence. Where acceptance, continuation, or the `ADR-0142` PR report
+  gate requires native Review Kernel receipts (`FindingSet@1` Ledgers, `af review continue`, or
+  `af task report`), use committed native `af review` / `af task` Pipelines (`af.pipeline/6` in
+  `.af/task-catalog.toml`). Never run ad-hoc review harnesses, custom reviewer services, or
+  standalone Python scripts in place of AFL or Afactory review workflows.
+- Everything that can be done through Afactory (`af`) and AFL as a language must be done through
+  them instead of custom services and custom Python scripts. Express multi-agent workflows,
+  implementation, review, repair, and verification flows in AFL (`af lang`) or committed native
+  `af task` / `af review` Pipelines (`af.pipeline/6`), and express cross-Task orchestration,
+  loops, and scheduled repeatable automation in AFL where supported or native `af scenario` /
+  `af ant` (`ADR-0274`), rather than building bespoke daemons, controllers, or custom Python glue.
+- When Afactory or AFL lacks a capability needed for a workflow, do not normalize a custom service
+  or Python workaround: record immediate gaps encountered during an active Task as a private
+  Project backlog Report (`af backlog record`, keeping the active Task scoped to its captured
+  requirements), propose standalone non-AFL Afactory design changes through
+  [`docs/adr/README.md`](docs/adr/README.md), and propose changes to AFL's observable behavior
+  through the [AFL Improvement Proposal registry](docs/aflip/README.md).
+
 ## Building
 
 - Build in the checkout's own `target/`, the default. Never set `CARGO_TARGET_DIR` to a path

@@ -117,7 +117,7 @@
   },
   {
    "path": ".config/devrec/.devrec/fragments/contract-families-afl-structural-replay.json",
-   "sha256": "sha256:0d3afff879d47aff72919946b28facbfc26724119e19d141df399f39fea132ab",
+   "sha256": "sha256:e89357e54e7a751c66e77be9c7056cac8a61ed479a515db94be28d8d07234906",
    "size": 939
   },
   {
@@ -4622,12 +4622,12 @@
   },
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:a3a21b6b75ca2dee9e0c01d2f9c298d5d3b8a5b8e48c80d1a6eeaaf6ccd74996",
+   "sha256": "sha256:2bf00742de4d167f4dbc72b29b1970c71a721459baa86c680a5ce62a2cde4e1c",
    "size": 77752
   },
   {
    "path": "Cargo.toml",
-   "sha256": "sha256:9c4f76e2af24b951f9903c3524fc54b954409f4cdb6f8d8a2ad3f0430abdbc13",
+   "sha256": "sha256:a393dbd666e0175ecd1834e884bd86706875d844b2550ad201b6976a981e7722",
    "size": 3220
   },
   {
@@ -9096,7 +9096,7 @@
    "size": 9295
   }
  ],
- "harness_digest": "sha256:48390f39c157f81fc7432a7b1d23a2b90ae6b0a0c62bcfb9533c8a6dc9e18657",
+ "harness_digest": "sha256:4e6fc07eb40d9628b2db52842ba8c4d4d3f3c776f54615f454558498c43424ac",
  "inner_metric": "pending",
  "inner_metric_reason": "the selected inner metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",
