@@ -363,10 +363,14 @@ impl Subscription<'_> {
                     turn_idx += 1;
                     let turn_schema_path =
                         scratch.path().join(format!("turn-schema-{turn_idx}.json"));
-                    let turn_schema_bytes = serde_json::to_vec(turn_schema)
-                        .map_err(|_| super::confined_transport::HostTurnError::from(Error::InvalidDeclaration))?;
-                    fs::write(&turn_schema_path, &turn_schema_bytes)
-                        .map_err(|_| super::confined_transport::HostTurnError::from(Error::ConfinementUnavailable))?;
+                    let turn_schema_bytes = serde_json::to_vec(turn_schema).map_err(|_| {
+                        super::confined_transport::HostTurnError::from(Error::InvalidDeclaration)
+                    })?;
+                    fs::write(&turn_schema_path, &turn_schema_bytes).map_err(|_| {
+                        super::confined_transport::HostTurnError::from(
+                            Error::ConfinementUnavailable,
+                        )
+                    })?;
                     let mut host_cmd = self.command(scratch.path());
                     host_cmd
                         .args([
@@ -439,8 +443,9 @@ impl Subscription<'_> {
                         && !capture.truncation.is_truncated()
                         && !transcript.invalid
                         && transcript.completed;
-                    let confirmed_turn_usage =
-                        (!capture.truncation.is_truncated()).then_some(transcript.usage).flatten();
+                    let confirmed_turn_usage = (!capture.truncation.is_truncated())
+                        .then_some(transcript.usage)
+                        .flatten();
                     if !clean_turn {
                         let error = if let Some(diagnostic) = exec_turn_failure_diagnostic(
                             "Codex",
@@ -457,11 +462,12 @@ impl Subscription<'_> {
                             observed_usage: confirmed_turn_usage,
                         });
                     }
-                    let (input_tokens, output_tokens) =
-                        transcript.usage.ok_or_else(|| super::confined_transport::HostTurnError {
+                    let (input_tokens, output_tokens) = transcript.usage.ok_or_else(|| {
+                        super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,
                             observed_usage: None,
-                        })?;
+                        }
+                    })?;
                     if input_tokens > remaining_input || output_tokens > remaining_output {
                         return Err(super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,

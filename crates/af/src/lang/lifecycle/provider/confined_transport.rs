@@ -785,7 +785,9 @@ fn validate_readonly_tool(program: &str, args: &[String]) -> Result<PathBuf, Str
                         | "-fprintf"
                         | "-fls"
                 ) {
-                    return Err(format!("find action `{arg}` is forbidden in read-only mode"));
+                    return Err(format!(
+                        "find action `{arg}` is forbidden in read-only mode"
+                    ));
                 }
             }
             resolve_system_tool("find")
@@ -804,7 +806,9 @@ fn resolve_system_tool(name: &str) -> Result<PathBuf, String> {
             return Ok(candidate);
         }
     }
-    Err(format!("read-only tool `{name}` is not installed in confined namespace"))
+    Err(format!(
+        "read-only tool `{name}` is not installed in confined namespace"
+    ))
 }
 
 fn execute_worker_action(root: &Path, action: &WorkerAction) -> Result<String, String> {
@@ -988,8 +992,8 @@ fn call_host_transport(
     reader
         .read_line(&mut line)
         .map_err(|e| format!("read transport response: {e}"))?;
-    let resp: TransportResponse = serde_json::from_str(line.trim())
-        .map_err(|e| format!("decode transport response: {e}"))?;
+    let resp: TransportResponse =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode transport response: {e}"))?;
     if !resp.ok {
         return Err(resp
             .error

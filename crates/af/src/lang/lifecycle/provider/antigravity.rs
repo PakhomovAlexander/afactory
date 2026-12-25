@@ -384,15 +384,21 @@ impl Antigravity<'_> {
                     turn_idx += 1;
                     let turn_schema_path =
                         scratch.path().join(format!("turn-schema-{turn_idx}.json"));
-                    let turn_schema_bytes = serde_json::to_vec(turn_schema)
-                        .map_err(|_| super::confined_transport::HostTurnError::from(Error::InvalidDeclaration))?;
-                    fs::write(&turn_schema_path, &turn_schema_bytes)
-                        .map_err(|_| super::confined_transport::HostTurnError::from(Error::ConfinementUnavailable))?;
+                    let turn_schema_bytes = serde_json::to_vec(turn_schema).map_err(|_| {
+                        super::confined_transport::HostTurnError::from(Error::InvalidDeclaration)
+                    })?;
+                    fs::write(&turn_schema_path, &turn_schema_bytes).map_err(|_| {
+                        super::confined_transport::HostTurnError::from(
+                            Error::ConfinementUnavailable,
+                        )
+                    })?;
                     let mut turn_stdin = serde_json::to_vec(&json!({
                         "event": "user",
                         "message": { "content": turn_prompt }
                     }))
-                    .map_err(|_| super::confined_transport::HostTurnError::from(Error::InvalidDeclaration))?;
+                    .map_err(|_| {
+                        super::confined_transport::HostTurnError::from(Error::InvalidDeclaration)
+                    })?;
                     turn_stdin.push(b'\n');
 
                     let mut host_cmd = Command::new(&config.executable);
@@ -461,11 +467,12 @@ impl Antigravity<'_> {
                             observed_usage: confirmed_turn_usage,
                         });
                     }
-                    let (input_tokens, output_tokens) =
-                        transcript.usage.ok_or_else(|| super::confined_transport::HostTurnError {
+                    let (input_tokens, output_tokens) = transcript.usage.ok_or_else(|| {
+                        super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,
                             observed_usage: None,
-                        })?;
+                        }
+                    })?;
                     if input_tokens > remaining_input || output_tokens > remaining_output {
                         return Err(super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,
