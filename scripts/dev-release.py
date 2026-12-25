@@ -851,21 +851,21 @@ class Controller:
         spec.loader.exec_module(ledger)
         return ledger
 
-    def validation_plan_artifact(self, selected):
+    def _resolve_validation_plan_artifact(self, selected):
         artifacts = self.pages('actions/runs/%s/artifacts' % selected['id'], 'artifacts')
         attempt = selected['run_attempt']
         if attempt == 1:
             name = 'validation-plan-%s-%s' % (selected['id'], attempt)
             matches = [a for a in artifacts if a.get('name') == name]
             if not matches:
-                return None
+                return None, None
             if len(matches) != 1 or matches[0].get('expired'):
                 raise Refusal('checks_rejected: ambiguous or expired validation plan')
             artifact = matches[0]
-            origin = artifact.get('workflow_run', {})
+            origin = artifact.get('workflow_run') or {}
             if origin.get('id') != selected['id'] or origin.get('head_sha') != selected['head_sha']:
                 raise Refusal('checks_rejected: foreign validation plan origin')
-            return artifact
+            return artifact, 1
         ledger = self._attempt_ledger()
         jobs_by_attempt = {
             a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
@@ -882,16 +882,34 @@ class Controller:
             )
         except ledger.LedgerError as error:
             if 'missing producer artifact' in str(error):
-                return None
+                return None, None
             raise Refusal('checks_rejected: ' + str(error)) from error
-        for artifact in artifacts:
-            if artifact.get('id') == prov['artifact_id']:
-                return artifact
-        return None
+        artifact_id = prov.get('artifact_id')
+        producer_attempt = prov.get('producer_attempt')
+        artifact_name = prov.get('artifact_name')
+        if (type(artifact_id) is not int or artifact_id < 1
+                or type(producer_attempt) is not int or not (1 <= producer_attempt <= attempt)
+                or artifact_name != ledger.plan_artifact_name(selected['id'], producer_attempt)):
+            raise Refusal('checks_rejected: invalid validation plan provenance')
+        matches = [
+            a for a in artifacts
+            if a.get('id') == artifact_id and a.get('name') == artifact_name
+        ]
+        if len(matches) != 1 or matches[0].get('expired'):
+            raise Refusal('checks_rejected: ambiguous or expired validation plan')
+        artifact = matches[0]
+        origin = artifact.get('workflow_run') or {}
+        if origin.get('id') != selected['id'] or origin.get('head_sha') != selected['head_sha']:
+            raise Refusal('checks_rejected: foreign validation plan origin')
+        return artifact, producer_attempt
+
+    def validation_plan_artifact(self, selected):
+        artifact, _ = self._resolve_validation_plan_artifact(selected)
+        return artifact
 
     def validation_plan(self, selected):
         """Read the digest-verified resolver output of this exact run attempt."""
-        artifact = self.validation_plan_artifact(selected)
+        artifact, resolve_attempt = self._resolve_validation_plan_artifact(selected)
         if artifact is None:
             return None
         archive = subprocess.run(['gh', 'api', 'repos/' + self.args.repo +
@@ -921,7 +939,7 @@ class Controller:
                 or [x.get('sha') for x in commit.get('parents', [])] != [p['source'], self.state['candidate']]
                 or commit.get('tree', {}).get('sha') != self.state['candidate_tree']):
             raise Refusal('checks_rejected: tested merge source/base/tree differs')
-        return plan, artifact, resolver
+        return plan, artifact, resolver, resolve_attempt
 
     def latest_pr_run(self, pr, workflow):
         p = self.state['plan']
@@ -960,7 +978,7 @@ class Controller:
             return None
         evidence = self.validation_plan(selected)
         if evidence is not None:
-            plan, artifact, resolver = evidence
+            plan, artifact, resolver, resolve_attempt = evidence
             expected = resolver.resolve(['release:' + p['profile']], 'release_pr', plan['sha'], p['version'])
             if plan['profile'] != expected['profile'] or plan['selected'] != expected['selected']:
                 return None # An older opened event may be fast, even cancelled by labeling.
@@ -970,12 +988,16 @@ class Controller:
             raise Refusal('checks_rejected: release CI ' + str(selected.get('conclusion')))
         if evidence is None:
             return None
-        required = {'validation / resolve', 'validation / lint'}
-        for os_name in ('ubuntu-latest', 'macos-latest'):
-            required.update('validation / %s (%s)' % (job, os_name)
-                            for job in ('base', 'check', *('class ' + c for c in plan['selected'])))
+        base_jobs = {'validation / base (%s)' % os_name for os_name in ('ubuntu-latest', 'macos-latest')}
+        class_jobs = {
+            'validation / class %s (%s)' % (c, os_name)
+            for os_name in ('ubuntu-latest', 'macos-latest')
+            for c in plan['selected']
+        }
+        check_jobs = {'validation / check (%s)' % os_name for os_name in ('ubuntu-latest', 'macos-latest')}
         hosted = resolver.catalog()['hosted_checks']
-        required.update('validation / ' + job for job in hosted)
+        hosted_jobs = {'validation / ' + job for job in hosted}
+        required = {'validation / resolve', 'validation / lint'} | base_jobs | class_jobs | check_jobs | hosted_jobs
         if attempt == 1:
             jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
             names = [j['name'] for j in jobs]
@@ -988,26 +1010,32 @@ class Controller:
                 a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
                 for a in range(1, attempt + 1)
             }
-            for listing_attempt, raw_jobs in jobs_by_attempt.items():
-                for job in raw_jobs:
-                    raw_att = job.get('run_attempt', listing_attempt)
-                    if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
-                            or type(raw_att) is not int or raw_att < 1 or raw_att > listing_attempt):
-                        raise Refusal('checks_rejected: foreign CI job identity/attempt')
+            upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | class_jobs | hosted_jobs))
+            causal_dependencies = {
+                name: ('validation / resolve',)
+                for name in base_jobs | class_jobs | hosted_jobs
+            }
+            for name in {'validation / lint'} | check_jobs:
+                causal_dependencies[name] = upstream_of_gates
+            placeholder_expansions = {
+                'validation / base': base_jobs,
+                'validation / classes': class_jobs,
+                'validation / check': check_jobs,
+            }
             try:
-                normalized = ledger._collect_normalized_jobs(jobs_by_attempt, attempt)
+                effective = ledger.resolve_effective_jobs(
+                    jobs_by_attempt,
+                    current_attempt=attempt,
+                    required_jobs=required,
+                    run_id=selected['id'],
+                    expected_head_sha=selected['head_sha'],
+                    producer_attempts={'validation / resolve': resolve_attempt},
+                    causal_dependencies=causal_dependencies,
+                    placeholder_expansions=placeholder_expansions,
+                )
             except ledger.LedgerError as error:
                 raise Refusal('checks_rejected: ' + str(error)) from error
-            by_name = {}
-            for job_att, job in normalized:
-                prev = by_name.get(job['name'])
-                if prev is None or job_att > prev[0]:
-                    by_name[job['name']] = (job_att, [job])
-                elif job_att == prev[0]:
-                    prev[1].append(job)
-            if set(by_name) != required or any(len(items) != 1 for _, items in by_name.values()):
-                raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
-            latest_jobs = [(job_att, items[0]) for _, (job_att, items) in sorted(by_name.items())]
+            latest_jobs = [effective[name] for name in sorted(effective)]
             jobs = [job for _, job in latest_jobs]
         needs = {job: {'result': 'success'} for job in ('resolve', 'base', 'classes')}
         needs['resolve']['outputs'] = {'plan': json.dumps(plan)}

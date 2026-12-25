@@ -3875,6 +3875,318 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         self.assertEqual(nb_verdict['cells']['Linux:lint:0']['latest_attempt'], 2)
         self.assertEqual(nb_verdict['cells']['Linux:check (ubuntu-latest):0']['latest_attempt'], 1)
 
+    def test_resolve_effective_jobs_causality_placeholders_and_dev_release_artifact_checks(self):
+        al = self.al
+        run_id = 701
+        sha = self.CANDIDATE_SHA
+
+        def job(jid, att, name, concl='success', status='completed', head_sha=sha, rid=run_id):
+            return {
+                'id': jid, 'run_attempt': att, 'name': name,
+                'status': status, 'conclusion': concl,
+                'head_sha': head_sha, 'run_id': rid,
+            }
+
+        base_jobs = {'validation / base (ubuntu-latest)', 'validation / base (macos-latest)'}
+        class_jobs = {
+            'validation / class functional (ubuntu-latest)',
+            'validation / class functional (macos-latest)',
+        }
+        check_jobs = {'validation / check (ubuntu-latest)', 'validation / check (macos-latest)'}
+        required = {'validation / resolve', 'validation / lint'} | base_jobs | class_jobs | check_jobs
+        upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | class_jobs))
+        causal_deps = {name: ('validation / resolve',) for name in base_jobs | class_jobs}
+        for name in {'validation / lint'} | check_jobs:
+            causal_deps[name] = upstream_of_gates
+        placeholders = {
+            'validation / base': base_jobs,
+            'validation / classes': class_jobs,
+            'validation / check': check_jobs,
+        }
+
+        # 1. Partial rerun after base failure on attempt 1 with unexpanded skipped `validation / classes`
+        #    placeholder on attempt 1, expanded into concrete class jobs on attempt 2 -> ACCEPTED.
+        partial_jobs = {
+            1: [
+                job(1, 1, 'validation / resolve', 'success'),
+                job(2, 1, 'validation / base (ubuntu-latest)', 'failure'),
+                job(3, 1, 'validation / base (macos-latest)', 'success'),
+                job(4, 1, 'validation / classes', 'skipped'),
+                job(5, 1, 'validation / lint', 'skipped'),
+                job(6, 1, 'validation / check (ubuntu-latest)', 'skipped'),
+                job(7, 1, 'validation / check (macos-latest)', 'skipped'),
+            ],
+            2: [
+                job(1, 1, 'validation / resolve', 'success'),
+                job(22, 2, 'validation / base (ubuntu-latest)', 'success'),
+                job(3, 1, 'validation / base (macos-latest)', 'success'),
+                job(24, 2, 'validation / class functional (ubuntu-latest)', 'success'),
+                job(25, 2, 'validation / class functional (macos-latest)', 'success'),
+                job(26, 2, 'validation / lint', 'success'),
+                job(27, 2, 'validation / check (ubuntu-latest)', 'success'),
+                job(28, 2, 'validation / check (macos-latest)', 'success'),
+            ],
+        }
+        effective = al.resolve_effective_jobs(
+            partial_jobs,
+            current_attempt=2,
+            required_jobs=required,
+            run_id=run_id,
+            expected_head_sha=sha,
+            producer_attempts={'validation / resolve': 1},
+            causal_dependencies=causal_deps,
+            placeholder_expansions=placeholders,
+        )
+        self.assertEqual(effective['validation / resolve'][0], 1)
+        self.assertEqual(effective['validation / base (ubuntu-latest)'][0], 2)
+        self.assertEqual(effective['validation / base (macos-latest)'][0], 1)
+        self.assertEqual(effective['validation / class functional (ubuntu-latest)'][0], 2)
+        self.assertEqual(effective['validation / lint'][0], 2)
+
+        # 2. If a job succeeded on attempt 1 and was skipped on attempt 2, its latest effective
+        #    conclusion MUST be 'skipped' (never inherit attempt-1 'success').
+        att2_skip = {
+            1: [
+                job(1, 1, 'validation / resolve', 'success'),
+                job(2, 1, 'validation / base (ubuntu-latest)', 'success'),
+                job(3, 1, 'validation / base (macos-latest)', 'success'),
+                job(4, 1, 'validation / class functional (ubuntu-latest)', 'success'),
+                job(5, 1, 'validation / class functional (macos-latest)', 'failure'),
+                job(6, 1, 'validation / lint', 'skipped'),
+                job(7, 1, 'validation / check (ubuntu-latest)', 'skipped'),
+                job(8, 1, 'validation / check (macos-latest)', 'skipped'),
+            ],
+            2: [
+                job(24, 2, 'validation / class functional (ubuntu-latest)', 'skipped'),
+                job(25, 2, 'validation / class functional (macos-latest)', 'success'),
+                job(26, 2, 'validation / lint', 'success'),
+                job(27, 2, 'validation / check (ubuntu-latest)', 'success'),
+                job(28, 2, 'validation / check (macos-latest)', 'success'),
+            ],
+        }
+        eff_skip = al.resolve_effective_jobs(
+            att2_skip,
+            current_attempt=2,
+            required_jobs=required,
+            run_id=run_id,
+            expected_head_sha=sha,
+            producer_attempts={'validation / resolve': 1},
+            causal_dependencies=causal_deps,
+            placeholder_expansions=placeholders,
+        )
+        self.assertEqual(eff_skip['validation / class functional (ubuntu-latest)'][0], 2)
+        self.assertEqual(eff_skip['validation / class functional (ubuntu-latest)'][1]['conclusion'], 'skipped')
+
+        # 3. Causality bound: if `resolve` reran on attempt 2, a downstream job missing from attempt 2
+        #    cannot reuse stale attempt-1 success.
+        stale_after_resolve = {
+            1: [
+                job(1, 1, 'validation / resolve', 'success'),
+                job(2, 1, 'validation / base (ubuntu-latest)', 'success'),
+                job(3, 1, 'validation / base (macos-latest)', 'success'),
+                job(4, 1, 'validation / class functional (ubuntu-latest)', 'success'),
+                job(5, 1, 'validation / class functional (macos-latest)', 'success'),
+                job(6, 1, 'validation / lint', 'success'),
+                job(7, 1, 'validation / check (ubuntu-latest)', 'success'),
+                job(8, 1, 'validation / check (macos-latest)', 'success'),
+            ],
+            2: [
+                job(21, 2, 'validation / resolve', 'success'),
+                job(22, 2, 'validation / base (ubuntu-latest)', 'success'),
+                job(23, 2, 'validation / base (macos-latest)', 'success'),
+                # validation / class functional (ubuntu-latest) omitted on attempt 2!
+                job(25, 2, 'validation / class functional (macos-latest)', 'success'),
+                job(26, 2, 'validation / lint', 'success'),
+                job(27, 2, 'validation / check (ubuntu-latest)', 'success'),
+                job(28, 2, 'validation / check (macos-latest)', 'success'),
+            ],
+        }
+        with self.assertRaisesRegex(al.LedgerError, 'stale downstream job'):
+            al.resolve_effective_jobs(
+                stale_after_resolve,
+                current_attempt=2,
+                required_jobs=required,
+                run_id=run_id,
+                expected_head_sha=sha,
+                producer_attempts={'validation / resolve': 2},
+                causal_dependencies=causal_deps,
+                placeholder_expansions=placeholders,
+            )
+
+        # 4. Causality bound: if `base` reran on attempt 2, downstream `validation / check` or
+        #    `validation / lint` cannot reuse stale attempt-1 success.
+        stale_after_base = {
+            1: list(stale_after_resolve[1]),
+            2: [
+                job(22, 2, 'validation / base (ubuntu-latest)', 'success'),
+                job(26, 2, 'validation / lint', 'success'),
+                job(27, 2, 'validation / check (ubuntu-latest)', 'success'),
+                # validation / check (macos-latest) omitted on attempt 2!
+            ],
+        }
+        with self.assertRaisesRegex(al.LedgerError, 'stale downstream job'):
+            al.resolve_effective_jobs(
+                stale_after_base,
+                current_attempt=2,
+                required_jobs=required,
+                run_id=run_id,
+                expected_head_sha=sha,
+                producer_attempts={'validation / resolve': 1},
+                causal_dependencies=causal_deps,
+                placeholder_expansions=placeholders,
+            )
+
+        # 5. Foreign extra job (even skipped on attempt 1) is NEVER ignored as a placeholder.
+        foreign_extra = {
+            1: partial_jobs[1] + [job(99, 1, 'validation / unknown-extra', 'skipped')],
+            2: partial_jobs[2],
+        }
+        with self.assertRaisesRegex(al.LedgerError, 'unexpected job'):
+            al.resolve_effective_jobs(
+                foreign_extra,
+                current_attempt=2,
+                required_jobs=required,
+                run_id=run_id,
+                expected_head_sha=sha,
+                producer_attempts={'validation / resolve': 1},
+                causal_dependencies=causal_deps,
+                placeholder_expansions=placeholders,
+            )
+
+        # 6. Defensive re-verification in dev-release.py:_resolve_validation_plan_artifact on attempt > 1:
+        #    rejects None/invalid artifact_id, expired artifact, or foreign workflow_run origin even if
+        #    resolve_producer_attempt were mocked/bypassed.
+        dr_spec = importlib.util.spec_from_file_location('dev_release_mod', ROOT / 'scripts/dev-release.py')
+        dr = importlib.util.module_from_spec(dr_spec)
+        dr_spec.loader.exec_module(dr)
+
+        selected = {'id': run_id, 'run_attempt': 2, 'head_sha': sha}
+        plan_name = al.plan_artifact_name(run_id, 2)
+        valid_art = {
+            'id': 9001, 'name': plan_name, 'expired': False,
+            'digest': 'sha256:' + 'a' * 64,
+            'workflow_run': {'id': run_id, 'head_sha': sha},
+        }
+
+        class FakeLedger:
+            LedgerError = al.LedgerError
+            plan_artifact_name = staticmethod(al.plan_artifact_name)
+
+            def __init__(self, prov):
+                self._prov = prov
+
+            def resolve_producer_attempt(self, *args, **kwargs):
+                return self._prov
+
+        def make_release(artifacts_list, prov):
+            rel = object.__new__(dr.Controller)
+            rel.pages = lambda endpoint, key: (
+                artifacts_list if key == 'artifacts' else [job(21, 2, 'validation / resolve', 'success')]
+            )
+            rel._attempt_ledger = lambda: FakeLedger(prov)
+            return rel
+
+        good_prov = {'artifact_id': 9001, 'producer_attempt': 2, 'artifact_name': plan_name}
+        art_out, prod_att = make_release([valid_art], good_prov)._resolve_validation_plan_artifact(selected)
+        self.assertEqual(art_out['id'], 9001)
+        self.assertEqual(prod_att, 2)
+
+        for bad_arts, bad_prov, pattern in (
+            ([valid_art], {'artifact_id': None, 'producer_attempt': 2, 'artifact_name': plan_name}, 'invalid validation plan provenance'),
+            ([{**valid_art, 'expired': True}], good_prov, 'ambiguous or expired'),
+            ([{**valid_art, 'workflow_run': {'id': run_id + 1, 'head_sha': sha}}], good_prov, 'foreign validation plan origin'),
+            ([{**valid_art, 'workflow_run': {'id': run_id, 'head_sha': 'f' * 40}}], good_prov, 'foreign validation plan origin'),
+        ):
+            with self.assertRaisesRegex(dr.Refusal, pattern):
+                make_release(bad_arts, bad_prov)._resolve_validation_plan_artifact(selected)
+
+        # 7. End-to-end Controller.pr_checks on attempt == 2 exercises producer causality,
+        #    superseded `validation / classes` placeholder handling, and attempt-2 skip rejection.
+        rel_plan = tc.resolve(['release:fast'], 'release_pr', self.SOURCE_SHA, '0.15.1-rc.4')
+        hosted = tc.catalog()['hosted_checks']
+        all_required = {'validation / resolve', 'validation / lint'}
+        for os_name in ('ubuntu-latest', 'macos-latest'):
+            all_required.update(
+                f'validation / {j} ({os_name})'
+                for j in ('base', 'check', *(f'class {c}' for c in rel_plan['selected']))
+            )
+        all_required.update(f'validation / {h}' for h in hosted)
+
+        def expected_concl(name):
+            local = name.removeprefix('validation / ')
+            return 'skipped' if local in hosted and hosted[local] not in rel_plan['selected'] else 'success'
+
+        def run_pr_checks(jobs_by_att, resolve_att):
+            ctrl = object.__new__(dr.Controller)
+            ctrl.args = dr.argparse.Namespace(repo='o/r')
+            ctrl.state = {'plan': {'source': self.SOURCE_SHA, 'version': '0.15.1-rc.4', 'profile': 'fast',
+                                   'policy': {'pr_validation': {'workflow': 'ci.yml'}}}}
+            sel = {
+                'id': run_id, 'run_attempt': 2, 'head_sha': sha, 'workflow_id': 1,
+                'path': '.github/workflows/ci.yml', 'event': 'pull_request',
+                'head_branch': 'release/v0.15.1-rc.4', 'pull_requests': [],
+                'status': 'completed', 'conclusion': 'success',
+            }
+            ctrl.validation_policy = lambda source, policy: {'id': 1}
+            ctrl.latest_pr_run = lambda pr, wf: sel
+            ctrl.validation_plan = lambda s: (rel_plan, valid_art, tc, resolve_att)
+            ctrl.api = lambda ep: sel
+            ctrl.pages = lambda ep, key: jobs_by_att[int(ep.split('/attempts/')[1].split('/')[0])]
+            fake_proc = subprocess.CompletedProcess(['gh'], 0, stdout='[]', stderr='')
+            orig_run = dr.subprocess.run
+            dr.subprocess.run = lambda *a, **kw: fake_proc
+            try:
+                return ctrl.pr_checks({'number': 1})
+            finally:
+                dr.subprocess.run = orig_run
+
+        # 7a. Partial rerun: attempt 1 had failed base + unexpanded skipped `validation / classes`;
+        #     attempt 2 reran base + expanded concrete classes + lint/check -> accepted.
+        att1_partial = [
+            job(1, 1, 'validation / resolve', 'success'),
+            job(2, 1, 'validation / base (ubuntu-latest)', 'failure'),
+            job(3, 1, 'validation / base (macos-latest)', 'success'),
+            job(4, 1, 'validation / classes', 'skipped'),
+            job(5, 1, 'validation / lint', 'skipped'),
+            job(6, 1, 'validation / check (ubuntu-latest)', 'skipped'),
+            job(7, 1, 'validation / check (macos-latest)', 'skipped'),
+            *[job(10 + idx, 1, f'validation / {h}', expected_concl(f'validation / {h}'))
+              for idx, h in enumerate(sorted(hosted))],
+        ]
+        att2_partial = [
+            job(1, 1, 'validation / resolve', 'success'),
+            job(22, 2, 'validation / base (ubuntu-latest)', 'success'),
+            job(3, 1, 'validation / base (macos-latest)', 'success'),
+            job(25, 2, 'validation / lint', 'success'),
+            job(26, 2, 'validation / check (ubuntu-latest)', 'success'),
+            job(27, 2, 'validation / check (macos-latest)', 'success'),
+            *[job(100 + idx, 2, name, 'success')
+              for idx, name in enumerate(sorted(n for n in all_required if n.startswith('validation / class ')))],
+        ]
+        res_ok = run_pr_checks({1: att1_partial, 2: att2_partial}, resolve_att=1)
+        self.assertIsNotNone(res_ok)
+        self.assertEqual(res_ok[0]['attempt'], 2)
+
+        # 7b. Stale attempt-1 class job after `resolve` reran on attempt 2 -> refused.
+        att1_full = [job(1 + idx, 1, name, expected_concl(name)) for idx, name in enumerate(sorted(all_required))]
+        att2_missing_one = [
+            job(200 + idx, 2, name, expected_concl(name))
+            for idx, name in enumerate(sorted(all_required))
+            if name != 'validation / class functional (ubuntu-latest)'
+        ]
+        with self.assertRaisesRegex(dr.Refusal, 'stale downstream job'):
+            run_pr_checks({1: att1_full, 2: att2_missing_one}, resolve_att=2)
+
+        # 7c. Job succeeded on attempt 1 and was skipped on attempt 2 -> refused (no stale inheritance).
+        att2_skipped_class = [
+            job(300, 2, 'validation / class functional (ubuntu-latest)', 'skipped'),
+            job(301, 2, 'validation / lint', 'success'),
+            job(302, 2, 'validation / check (ubuntu-latest)', 'success'),
+            job(303, 2, 'validation / check (macos-latest)', 'success'),
+        ]
+        with self.assertRaisesRegex(dr.Refusal, 'rejected or skipped release validation'):
+            run_pr_checks({1: att1_full, 2: att2_skipped_class}, resolve_att=1)
+
     def test_provenance_binding_resolve_job_and_recomputed_digests(self):
         al = self.al
         plan = tc.resolve(['test:functional'], 'pr', self.SOURCE_SHA)

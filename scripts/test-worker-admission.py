@@ -476,6 +476,121 @@ class LongLivedSupervisorAndUnifiedLock(unittest.TestCase):
         self.assertEqual(proc.returncode, 75, out + err)
         self.assertIn('insufficient_ram', err)
 
+    def test_reclaim_stale_slots_never_deletes_concurrently_acquired_lockless_slot(self):
+        self.slots.mkdir(mode=0o700, exist_ok=True)
+        # 1. Empty old lockless slot is reclaimed atomically via rmdir.
+        empty_slot = self.slots / 'slot-0'
+        empty_slot.mkdir(mode=0o700)
+        # 2. Non-empty old lockless slot is reclaimed via O_CREAT|O_EXCL + flock.
+        junk_slot = self.slots / 'slot-1'
+        junk_slot.mkdir(mode=0o700)
+        (junk_slot / 'leftover').write_text('stale')
+        # 3. Old lockless slot concurrently acquired by a live SlotLease right as reclaim inspects it
+        #    MUST be skipped as live and MUST NEVER be renamed or deleted.
+        race_slot = self.slots / 'slot-2'
+        race_slot.mkdir(mode=0o700)
+
+        live_lease = None
+        real_rmdir = wa.os.rmdir
+
+        def rmdir_with_concurrent_acquire(path, *args, **kwargs):
+            nonlocal live_lease
+            if not kwargs.get('dir_fd') and Path(path) == race_slot and live_lease is None:
+                live_lease = wa.SlotLease._try_acquire_slot(
+                    self.slots,
+                    2,
+                    job_id='race-worker',
+                    ram_reserved_gib=4.5,
+                    usable_ram_gib=16.0,
+                    vcpus=4,
+                    cargo_build_jobs=4,
+                    max_link_slots=2,
+                    capabilities={},
+                    lease_ttl_seconds=60.0,
+                )
+                assert live_lease is not None
+            return real_rmdir(path, *args, **kwargs)
+
+        try:
+            with patch.object(wa.os, 'rmdir', side_effect=rmdir_with_concurrent_acquire):
+                res = wa.reclaim_stale_slots(self.slots, uninitialized_grace_seconds=0.0)
+            self.assertEqual(res['errors'], [])
+            self.assertIn(str(empty_slot), res['reclaimed'])
+            self.assertIn(str(junk_slot), res['reclaimed'])
+            self.assertEqual(res['skipped_live'], [str(race_slot)])
+            self.assertFalse(empty_slot.exists())
+            self.assertFalse(junk_slot.exists())
+            self.assertTrue(race_slot.is_dir())
+            self.assertTrue((race_slot / '.af-slot.lock').is_file())
+            self.assertIsNotNone(live_lease)
+            # Live lease must still hold the exclusive flock on slot-2.
+            probe_fd = os.open(race_slot / '.af-slot.lock', os.O_RDONLY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(probe_fd)
+        finally:
+            if live_lease is not None:
+                live_lease.release()
+
+    def test_try_acquire_slot_retries_on_st_nlink_zero_and_rejects_hardlink(self):
+        self.slots.mkdir(mode=0o700, exist_ok=True)
+        real_fstat = wa.os.fstat
+        calls = {'count': 0}
+
+        def fstat_unlink_once(fd):
+            st = real_fstat(fd)
+            calls['count'] += 1
+            if calls['count'] == 1:
+                lock_path = self.slots / 'slot-0' / '.af-slot.lock'
+                lock_path.unlink()
+                return real_fstat(fd)  # st_nlink == 0 after concurrent unlink
+            return st
+
+        with patch.object(wa.os, 'fstat', side_effect=fstat_unlink_once):
+            lease = wa.SlotLease._try_acquire_slot(
+                self.slots,
+                0,
+                job_id='retry-worker',
+                ram_reserved_gib=4.5,
+                usable_ram_gib=16.0,
+                vcpus=4,
+                cargo_build_jobs=4,
+                max_link_slots=2,
+                capabilities={},
+                lease_ttl_seconds=60.0,
+            )
+        try:
+            self.assertIsNotNone(lease)
+            self.assertEqual(calls['count'], 2)
+            self.assertTrue((self.slots / 'slot-0' / '.af-slot.lock').is_file())
+        finally:
+            if lease is not None:
+                lease.release()
+
+        # Hardlink (st_nlink > 1) must still fail closed with coordination_unavailable.
+        hard_slot = self.slots / 'slot-1'
+        hard_slot.mkdir(mode=0o700)
+        hard_lock = hard_slot / '.af-slot.lock'
+        hard_lock.write_text('x')
+        hard_alias = self.root / 'hardlink-alias'
+        os.link(hard_lock, hard_alias)
+        with self.assertRaises(wa.AdmissionError) as ctx:
+            wa.SlotLease._try_acquire_slot(
+                self.slots,
+                1,
+                job_id='hardlink-worker',
+                ram_reserved_gib=4.5,
+                usable_ram_gib=16.0,
+                vcpus=4,
+                cargo_build_jobs=4,
+                max_link_slots=2,
+                capabilities={},
+                lease_ttl_seconds=60.0,
+            )
+        self.assertEqual(ctx.exception.reason, 'coordination_unavailable')
+
 
 class PortableLinkerSemaphore(unittest.TestCase):
     def setUp(self):
@@ -592,6 +707,39 @@ class PortableLinkerSemaphore(unittest.TestCase):
         proc = _spawn_patched_linker(['-o', 'out'], host_ram_gib=8.0, env=env)
         out, err = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 17, out + err)
+
+    def test_linker_wrapper_metrics_round_trip_through_ci_release_slo(self):
+        slo = _load('ci_release_slo', ROOT / 'scripts' / 'ci-release-slo.py')
+        metrics_file = self.root / 'round-trip-linker-metrics.jsonl'
+        fake_cc = self.root / 'fake-rust-lld'
+        fake_cc.write_text('#!/bin/sh\nsleep 0.02\nexit 0\n')
+        fake_cc.chmod(0o755)
+        env = dict(
+            os.environ,
+            AF_WORKER_USABLE_RAM_GIB='8.4',
+            AF_LINKER_SLOT_DIR=str(self.slot_dir / 'rt'),
+            AF_LINKER_METRICS=str(metrics_file),
+            AF_REAL_LINKER=str(fake_cc),
+        )
+        for args in (['-o', 'out'], ['--exec', '--', str(fake_cc), '-o', 'out']):
+            proc = _spawn_patched_linker(args, host_ram_gib=8.4, env=env)
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, out + err)
+
+        records = [json.loads(line) for line in metrics_file.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(records), 2)
+        for rec in records:
+            self.assertEqual(rec['schema'], 'af.linker-metric/1')
+            self.assertEqual(rec['label'], 'fake-rust-lld')
+            self.assertIsInstance(rec['elapsed_seconds'], (int, float))
+            self.assertEqual(rec['elapsed_seconds'], rec['link_seconds'])
+            self.assertGreaterEqual(rec['elapsed_seconds'], 0.0)
+
+        parsed = slo.parse_ci_step_jsonl([str(metrics_file)])
+        self.assertEqual(parsed['record_count'], 2)
+        self.assertEqual(parsed['phase_record_counts']['linking'], 2)
+        self.assertIsNotNone(parsed['phase_totals_seconds']['linking'])
+        self.assertGreater(parsed['phase_totals_seconds']['linking'], 0.0)
 
 
 class UmaskAndVerifyIntegration(unittest.TestCase):

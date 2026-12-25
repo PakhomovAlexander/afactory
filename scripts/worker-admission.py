@@ -564,11 +564,14 @@ class SlotLease:
                 flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
                 fd = os.open(lock_path, flags, 0o600)
                 held = os.fstat(fd)
-                if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
+                if not stat.S_ISREG(held.st_mode) or held.st_nlink > 1:
                     raise AdmissionError(
                         'coordination_unavailable',
                         f'unsafe slot lock file {lock_path}',
                     )
+                if held.st_nlink == 0:
+                    # Lock file was concurrently unlinked by reclaim; retry cleanly.
+                    continue
                 if held.st_uid != os.geteuid():
                     return None
                 if stat.S_IMODE(held.st_mode) & 0o022:
@@ -729,26 +732,47 @@ def reclaim_stale_slots(
             continue
 
         lock_path = entry / SLOT_LOCK_NAME
+        created_for_reclaim = False
         if not os.path.lexists(lock_path):
-            if now - info.st_mtime < uninitialized_grace_seconds:
+            min_age = max(uninitialized_grace_seconds, max_age_seconds)
+            if now - info.st_mtime < min_age:
                 result['skipped_recent'].append(str(entry))
                 continue
+            # Never rename+rmtree an unlocked slot directory. Remove provably empty
+            # directories atomically via rmdir; if non-empty (stale files or a concurrent
+            # worker creating .af-slot.lock), acquire flock on .af-slot.lock before renaming.
             try:
-                reclaim_dir = slots_root / f'.reclaim-{name}-{os.getpid()}-{time.time_ns()}'
-                os.rename(entry, reclaim_dir)
-                shutil.rmtree(reclaim_dir)
+                os.rmdir(entry)
                 result['reclaimed'].append(str(entry))
+                continue
+            except FileNotFoundError:
+                continue
             except OSError as error:
-                result['errors'].append(f'{entry}: {error}')
-            continue
+                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    result['errors'].append(f'{entry}: {error}')
+                    continue
+                created_for_reclaim = True
 
         fd = None
         try:
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
-            fd = os.open(lock_path, flags)
+            cloexec = getattr(os, 'O_CLOEXEC', 0)
+            if created_for_reclaim:
+                try:
+                    fd = os.open(
+                        lock_path,
+                        os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | cloexec,
+                        0o600,
+                    )
+                except FileExistsError:
+                    created_for_reclaim = False
+                    fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec)
+            else:
+                fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec)
             held = os.fstat(fd)
             if not stat.S_ISREG(held.st_mode):
                 result['errors'].append(f'{lock_path}: not a regular file')
+                continue
+            if held.st_nlink == 0:
                 continue
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -758,14 +782,16 @@ def reclaim_stale_slots(
                     continue
                 result['errors'].append(f'{lock_path}: {error}')
                 continue
-            # Confirm the lock path still names our locked inode before moving.
+            # Confirm the lock path and slot directory still name our locked inodes before moving.
             try:
                 named = os.lstat(lock_path)
+                cur_dir = os.lstat(entry)
             except FileNotFoundError:
                 continue
-            if (named.st_dev, named.st_ino) != (held.st_dev, held.st_ino):
+            if ((named.st_dev, named.st_ino) != (held.st_dev, held.st_ino)
+                    or (cur_dir.st_dev, cur_dir.st_ino) != (info.st_dev, info.st_ino)):
                 continue
-            if max_age_seconds > 0 and (now - held.st_mtime) < max_age_seconds:
+            if not created_for_reclaim and max_age_seconds > 0 and (now - held.st_mtime) < max_age_seconds:
                 result['skipped_recent'].append(str(entry))
                 continue
             # Atomically move out of active namespace while STILL holding flock.

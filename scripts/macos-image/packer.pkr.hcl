@@ -34,6 +34,24 @@ variable "rust_toolchain" {
   description = "Exact Rust toolchain channel matching rust-toolchain.toml"
 }
 
+variable "rustup_version" {
+  type        = string
+  description = "Exact pinned rustup release version (e.g. 1.28.2)"
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.rustup_version))
+    error_message = "rustup_version must pin an exact semver release."
+  }
+}
+
+variable "rustup_init_sha256" {
+  type        = string
+  description = "Exact SHA-256 of rustup-init for aarch64-apple-darwin from static.rust-lang.org"
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.rustup_init_sha256))
+    error_message = "rustup_init_sha256 must be a 64-character lowercase hex SHA-256 digest."
+  }
+}
+
 variable "nextest_version" {
   type        = string
   default     = "0.9.132"
@@ -129,6 +147,8 @@ build {
   provisioner "shell" {
     environment_vars = [
       "RUST_TOOLCHAIN=${var.rust_toolchain}",
+      "RUSTUP_VERSION=${var.rustup_version}",
+      "RUSTUP_INIT_SHA256=${var.rustup_init_sha256}",
       "NEXTEST_VERSION=${var.nextest_version}",
       "NEXTEST_SHA256=${var.nextest_sha256}",
       "SCCACHE_VERSION=${var.sccache_version}",
@@ -144,8 +164,10 @@ build {
     output     = "macos-release-manifest.json"
     strip_path = true
     custom_data = {
-      rust_toolchain    = var.rust_toolchain
-      nextest_version   = var.nextest_version
+      rust_toolchain     = var.rust_toolchain
+      rustup_version     = var.rustup_version
+      rustup_init_sha256 = var.rustup_init_sha256
+      nextest_version    = var.nextest_version
       nextest_sha256    = var.nextest_sha256
       sccache_version   = var.sccache_version
       python_version    = var.python_version

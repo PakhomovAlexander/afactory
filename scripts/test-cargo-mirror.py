@@ -692,6 +692,10 @@ fi
         prov = MACOS_PROVISION.read_text(encoding="utf-8")
         self.assertIn("@sha256:[0-9a-f]{64}$", hcl)
         self.assertIn(f'default     = "{toolchain}"', hcl)
+        self.assertIn('variable "rustup_version"', hcl)
+        self.assertIn('variable "rustup_init_sha256"', hcl)
+        self.assertIn('"RUSTUP_VERSION=${var.rustup_version}"', hcl)
+        self.assertIn('"RUSTUP_INIT_SHA256=${var.rustup_init_sha256}"', hcl)
         self.assertIn(f'default     = "{nextest_ver}"', hcl)
         self.assertIn(macos_nextest_sha, hcl)
         self.assertIn('default     = "0.19.0"', hcl)
@@ -704,6 +708,19 @@ fi
         self.assertIn(macos_nextest_sha, prov)
         self.assertIn("PYTHON_PKG_SHA256", prov)
         self.assertIn("MINISIGN_SHA256", prov)
+        self.assertIn("RUSTUP_VERSION", prov)
+        self.assertIn("RUSTUP_INIT_SHA256", prov)
+        self.assertIn("https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-apple-darwin/", prov)
+        self.assertNotIn("sh.rustup.rs", prov)
+        self.assertIsNone(
+            re.search(r"curl\b.*\|\s*(?:ba)?sh\b", prov, re.DOTALL),
+            "macOS provisioner must not pipe curl output into a shell",
+        )
+        self.assertLess(
+            prov.index('export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"'),
+            prov.index("if ! command -v rustup"),
+            "PATH must include $HOME/.cargo/bin before checking command -v rustup",
+        )
         self.assertIsNone(
             re.search(r"^\s*brew\s+install\b", prov, re.M),
             "macOS provisioner must not use unpinned brew install",
@@ -712,6 +729,28 @@ fi
         # Verify provision.sh syntax with bash -n.
         proc = subprocess.run(["bash", "-n", str(MACOS_PROVISION)], capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Verify provision.sh fails closed when RUSTUP_VERSION or RUSTUP_INIT_SHA256 is missing/invalid.
+        base_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHON_VERSION": "3.13.3",
+            "PYTHON_PKG_SHA256": "a" * 64,
+            "MINISIGN_VERSION": "0.12",
+            "MINISIGN_SHA256": "b" * 64,
+        }
+        missing_rustup = subprocess.run(
+            ["bash", str(MACOS_PROVISION)], env=base_env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(missing_rustup.returncode, 0)
+        self.assertIn("RUSTUP_VERSION", missing_rustup.stderr)
+
+        missing_sha = subprocess.run(
+            ["bash", str(MACOS_PROVISION)],
+            env={**base_env, "RUSTUP_VERSION": "1.28.2"},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(missing_sha.returncode, 0)
+        self.assertIn("RUSTUP_INIT_SHA256", missing_sha.stderr)
 
 
 if __name__ == "__main__":

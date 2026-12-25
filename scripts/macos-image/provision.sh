@@ -7,6 +7,8 @@
 set -euo pipefail
 
 : "${RUST_TOOLCHAIN:=1.88.0}"
+: "${RUSTUP_VERSION:?RUSTUP_VERSION must pin an exact rustup release}"
+: "${RUSTUP_INIT_SHA256:?RUSTUP_INIT_SHA256 must supply the 64-hex SHA-256 of rustup-init for aarch64-apple-darwin}"
 : "${NEXTEST_VERSION:=0.9.132}"
 : "${NEXTEST_SHA256:=6ce5c844ae3cdac3f6f42fd86bf71a8bf99aecd76bab9f6743c808223d31fad1}"
 : "${SCCACHE_VERSION:=0.19.0}"
@@ -24,6 +26,24 @@ case "$PYTHON_VERSION" in
   3.13.*) ;;
   *) echo "PYTHON_VERSION must be a pinned 3.13.x release, got '$PYTHON_VERSION'" >&2; exit 1 ;;
 esac
+
+case "$RUSTUP_VERSION" in
+  *[!0-9.]*|""|.*|*.)
+    echo "RUSTUP_VERSION must be a pinned numeric release, got '$RUSTUP_VERSION'" >&2
+    exit 1
+    ;;
+esac
+
+case "$RUSTUP_INIT_SHA256" in
+  *[!0-9a-f]*)
+    echo "RUSTUP_INIT_SHA256 must be a 64-hex lowercase SHA-256 digest" >&2
+    exit 1
+    ;;
+esac
+if [ "${#RUSTUP_INIT_SHA256}" -ne 64 ]; then
+  echo "RUSTUP_INIT_SHA256 must be a 64-hex lowercase SHA-256 digest" >&2
+  exit 1
+fi
 
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
@@ -55,12 +75,17 @@ minisign_bin="$(find "${stage}/minisign-extract" -type f -name minisign | head -
 test -n "$minisign_bin"
 sudo install -m 0755 "$minisign_bin" /usr/local/bin/minisign
 
-# 4. Install rustup (if absent) and exact pinned Rust toolchain.
-if ! command -v rustup >/dev/null 2>&1; then
-  curl --proto '=https' --tlsv1.2 --fail --silent --show-error https://sh.rustup.rs \
-    | sh -s -- -y --default-toolchain none --profile minimal
-fi
+# 4. Install rustup (if absent) from SHA-256 verified rustup-init and exact pinned Rust toolchain.
 export PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH"
+if ! command -v rustup >/dev/null 2>&1; then
+  rustup_init="rustup-init"
+  curl --proto '=https' --tlsv1.2 --fail --retry 3 --max-time 180 \
+    "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-apple-darwin/${rustup_init}" \
+    --output "${stage}/${rustup_init}"
+  (cd "$stage" && printf '%s  %s\n' "$RUSTUP_INIT_SHA256" "$rustup_init" | shasum -a 256 -c -)
+  chmod 0755 "${stage}/${rustup_init}"
+  "${stage}/${rustup_init}" -y --default-toolchain none --profile minimal --no-modify-path
+fi
 rustup toolchain install "$RUST_TOOLCHAIN" \
   --profile minimal \
   --component clippy,rustfmt \

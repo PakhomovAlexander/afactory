@@ -512,6 +512,128 @@ def _collect_normalized_jobs(jobs_by_attempt, current_attempt):
     return normalized
 
 
+def resolve_effective_jobs(
+    jobs_by_attempt,
+    *,
+    current_attempt,
+    required_jobs,
+    run_id=None,
+    expected_head_sha=None,
+    producer_attempts=None,
+    causal_dependencies=None,
+    placeholder_expansions=None,
+):
+    """Resolve authoritative cross-attempt jobs for a workflow run.
+
+    Enforces:
+    - Complete attempt listings 1..=current_attempt with validated job run_id/head_sha/run_attempt.
+    - Latest-attempt selection per job name (including skipped/failed jobs so an attempt-N skip or
+      failure can never inherit an earlier attempt's success), failing closed on same-attempt duplicates.
+    - Superseded unexpanded matrix placeholders (e.g. `validation / classes`) are ignored ONLY when
+      explicitly declared in `placeholder_expansions`, strictly prior to `current_attempt`, completed
+      with conclusion `'skipped'`, unambiguous, and strictly older than every expanded target job.
+    - Producer causality: every job in `producer_attempts` must resolve at its exact expected attempt,
+      and every downstream job in `causal_dependencies` must resolve at an attempt >= every upstream
+      job's effective attempt.
+
+    Returns a dict mapping each required job name to `(job_attempt, job)`.
+    """
+    _require_pos_int(current_attempt, 'current_attempt')
+    if run_id is not None:
+        _require_pos_int(run_id, 'run_id')
+    if expected_head_sha is not None and (
+        not isinstance(expected_head_sha, str) or not SHA_RE.fullmatch(expected_head_sha)
+    ):
+        raise LedgerError(f'invalid expected_head_sha: {expected_head_sha!r}')
+
+    required_set = set(required_jobs)
+    if not required_set:
+        raise LedgerError('required_jobs must not be empty')
+
+    attempts = _require_complete_attempts(jobs_by_attempt, current_attempt)
+    for listing_attempt in range(1, current_attempt + 1):
+        for job in attempts[listing_attempt]:
+            if not isinstance(job, dict):
+                raise LedgerError(f'job entry in attempt {listing_attempt} must be an object')
+            raw_att = job.get('run_attempt', listing_attempt)
+            if type(raw_att) is not int or raw_att < 1 or raw_att > listing_attempt:
+                raise LedgerError('foreign CI job identity/attempt')
+            if run_id is not None and job.get('run_id') != run_id:
+                raise LedgerError('foreign CI job identity/attempt')
+            if expected_head_sha is not None and job.get('head_sha') != expected_head_sha:
+                raise LedgerError('foreign CI job identity/attempt')
+
+    normalized = _collect_normalized_jobs(attempts, current_attempt)
+    by_name = {}
+    for job_att, job in normalized:
+        name = job.get('name')
+        if not isinstance(name, str) or not name.strip():
+            raise LedgerError('incomplete or ambiguous release CI jobs: invalid job name')
+        prev = by_name.get(name)
+        if prev is None or job_att > prev[0]:
+            by_name[name] = (job_att, [job])
+        elif job_att == prev[0]:
+            prev[1].append(job)
+
+    for name, (job_att, items) in sorted(by_name.items()):
+        if len(items) != 1:
+            raise LedgerError(
+                f'incomplete or ambiguous release CI jobs: duplicate job {name!r} at attempt {job_att}'
+            )
+
+    missing = sorted(required_set - set(by_name))
+    if missing:
+        raise LedgerError(f'incomplete or ambiguous release CI jobs: missing {missing}')
+
+    placeholders = placeholder_expansions or {}
+    extra = sorted(set(by_name) - required_set)
+    for name in extra:
+        job_att, [job] = by_name[name]
+        targets = set(placeholders.get(name) or ())
+        superseded = (
+            bool(targets)
+            and targets <= required_set
+            and job_att < current_attempt
+            and job.get('status') == 'completed'
+            and job.get('conclusion') == 'skipped'
+            and all(by_name[target][0] > job_att for target in targets)
+        )
+        if not superseded:
+            raise LedgerError(
+                f'incomplete or ambiguous release CI jobs: unexpected job {name!r} at attempt {job_att}'
+            )
+
+    effective = {name: (by_name[name][0], by_name[name][1][0]) for name in required_set}
+
+    for producer_name, expected_att in sorted((producer_attempts or {}).items()):
+        _require_pos_int(expected_att, f'producer_attempts[{producer_name!r}]')
+        if producer_name not in effective:
+            raise LedgerError(f'missing producer job {producer_name!r} in effective jobs')
+        actual_att = effective[producer_name][0]
+        if actual_att != expected_att:
+            raise LedgerError(
+                f'producer job {producer_name!r} attempt {actual_att} != expected producer attempt {expected_att}'
+            )
+
+    for downstream_name, upstreams in sorted((causal_dependencies or {}).items()):
+        if downstream_name not in effective:
+            raise LedgerError(f'unknown downstream job {downstream_name!r} in causal_dependencies')
+        downstream_att = effective[downstream_name][0]
+        for upstream_name in upstreams:
+            if upstream_name not in effective:
+                raise LedgerError(
+                    f'unknown upstream job {upstream_name!r} for {downstream_name!r} in causal_dependencies'
+                )
+            upstream_att = effective[upstream_name][0]
+            if downstream_att < upstream_att:
+                raise LedgerError(
+                    f'stale downstream job {downstream_name!r} at attempt {downstream_att} '
+                    f'predates upstream {upstream_name!r} at attempt {upstream_att}'
+                )
+
+    return effective
+
+
 def resolve_current_job(jobs, *, run_attempt, platform, kind, shard_id='0', runner_name=None):
     """Identify the currently executing job's numeric id and full name within run_attempt."""
     _require_pos_int(run_attempt, 'run_attempt')

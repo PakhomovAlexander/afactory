@@ -37,6 +37,7 @@ LINK_RAM_FRACTION = 0.60
 LINK_PER_SLOT_GIB = 2.5
 DEFAULT_WAIT_TIMEOUT_SECONDS = 600.0
 POLL_SECONDS = 0.05
+LINKER_METRIC_SCHEMA = 'af.linker-metric/1'
 
 
 class LinkerAdmissionError(Exception):
@@ -401,18 +402,22 @@ def run_wrapped(argv: list[str], env: dict | None = None) -> int:
         print(f'ci-linker-wrapper: cannot execute {cmd[0]}: {error}', file=sys.stderr)
         exit_code = 126
     finally:
-        link_seconds = time.monotonic() - link_start
+        link_seconds = round(time.monotonic() - link_start, 4)
+        wait_seconds = round(waited, 4)
         try:
             os.close(fd)
         except OSError:
             pass
         _record_linker_metrics(mapping, {
+            'schema': LINKER_METRIC_SCHEMA,
+            'label': Path(cmd[0]).name,
             'stage': 'link',
             'mode': mode,
             'slot_id': slot_id,
             'max_slots': max_slots,
-            'wait_seconds': round(waited, 4),
-            'link_seconds': round(link_seconds, 4),
+            'wait_seconds': wait_seconds,
+            'link_seconds': link_seconds,
+            'elapsed_seconds': link_seconds,
             'exit_code': exit_code,
         })
 
