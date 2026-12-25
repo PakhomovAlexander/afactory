@@ -404,6 +404,30 @@ def probe_capabilities(required: tuple[str, ...] = DEFAULT_REQUIRED_CAPABILITIES
     return results
 
 
+def _linux_unmapped_root_overflow_uid() -> int | None:
+    """Return kernel overflowuid when inside a Linux user namespace without a UID-0 mapping."""
+    if sys.platform != 'linux':
+        return None
+    try:
+        uid_map = Path('/proc/self/uid_map').read_text(encoding='utf-8')
+    except OSError:
+        return None
+    for line in uid_map.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            inside, _outside, length = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if inside <= 0 < inside + length:
+            return None
+    try:
+        return int(Path('/proc/sys/kernel/overflowuid').read_text(encoding='utf-8').strip())
+    except (OSError, ValueError):
+        return 65534
+
+
 def _verify_directory_safety(directory: Path, *, require_root: bool) -> None:
     try:
         info = os.lstat(directory)
@@ -416,10 +440,12 @@ def _verify_directory_safety(directory: Path, *, require_root: bool) -> None:
         raise AdmissionError('coordination_unavailable', f'{directory} is not a real directory')
     mode = stat.S_IMODE(info.st_mode)
     if require_root and info.st_uid != 0:
-        raise AdmissionError(
-            'coordination_unavailable',
-            f'system temp directory {directory} is owned by uid {info.st_uid}, expected root',
-        )
+        overflow_uid = _linux_unmapped_root_overflow_uid()
+        if overflow_uid is None or info.st_uid != overflow_uid:
+            raise AdmissionError(
+                'coordination_unavailable',
+                f'system temp directory {directory} is owned by uid {info.st_uid}, expected root',
+            )
     if (mode & stat.S_IWOTH) and not (mode & stat.S_ISVTX):
         raise AdmissionError(
             'coordination_unavailable',
@@ -451,7 +477,11 @@ def verified_slots_root(slots_dir: Path | None = None) -> Path:
         ) from error
     _verify_directory_safety(root, require_root=False)
     info = os.lstat(root)
-    if info.st_uid not in (0, os.geteuid()):
+    allowed_uids = {0, os.geteuid()}
+    overflow_uid = _linux_unmapped_root_overflow_uid()
+    if overflow_uid is not None and (stat.S_IMODE(info.st_mode) & stat.S_ISVTX):
+        allowed_uids.add(overflow_uid)
+    if info.st_uid not in allowed_uids:
         raise AdmissionError(
             'coordination_unavailable',
             f'slots root {root} is owned by unexpected uid {info.st_uid}',
@@ -950,6 +980,104 @@ def _resolve_exec_argv(command: list[str], gate_owner: Path | None, use_gate_own
     return [sys.executable, str(gate_owner), *command]
 
 
+def _pgroup_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _supervise_process_group(
+    leader: subprocess.Popen,
+    cancelled: list[int],
+    *,
+    drain_seconds: float = DRAIN_SECONDS,
+    term_seconds: float = TERM_SECONDS,
+    kill_seconds: float = KILL_SECONDS,
+    poll_seconds: float = POLL_SECONDS,
+) -> int:
+    """Supervise `leader` and every member of its process group `leader.pid`.
+
+    Used on non-Linux platforms (macOS/BSD) where PR_SET_CHILD_SUBREAPER is unavailable.
+    Never returns — and thus never releases the slot lease — while any member of process
+    group `leader.pid` survives, enforcing the same drain -> SIGTERM -> SIGKILL teardown
+    lifecycle as Linux.
+    """
+    pgid = leader.pid
+
+    def _signal_group(sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if leader.poll() is None:
+                try:
+                    leader.send_signal(sig)
+                except ProcessLookupError:
+                    pass
+
+    leader_code: int | None = None
+    drain_until: float | None = None
+    stopping: int | None = None
+    kill_at: float | None = None
+    stop_until: float | None = None
+    failed = False
+
+    try:
+        while True:
+            if leader_code is None:
+                polled = leader.poll()
+                if polled is not None:
+                    leader_code = polled
+            done = leader_code is not None
+            group_alive = _pgroup_alive(pgid)
+            now = time.monotonic()
+
+            if cancelled and stopping is None:
+                stopping = cancelled[0]
+            if done and drain_until is None:
+                drain_until = now + drain_seconds
+            if done and not group_alive:
+                break
+            if stopping is None and drain_until is not None and now >= drain_until:
+                print(
+                    'worker-admission: live descendants exceeded the normal drain bound',
+                    file=sys.stderr, flush=True,
+                )
+                failed = True
+                stopping = signal.SIGTERM
+            if stopping is not None:
+                if kill_at is None:
+                    _signal_group(stopping)
+                    kill_at = now + term_seconds
+                    stop_until = kill_at + kill_seconds
+                if now >= kill_at:
+                    _signal_group(signal.SIGKILL)
+                if stop_until is not None and now >= stop_until:
+                    raise TimeoutError('supervised children did not exit after termination')
+            time.sleep(poll_seconds)
+
+        if cancelled:
+            return -cancelled[0]
+        return 125 if failed and leader_code == 0 else leader_code
+    finally:
+        if leader.poll() is None or _pgroup_alive(pgid):
+            print('worker-admission: emergency teardown after supervision failure', file=sys.stderr)
+            until = stop_until if stop_until is not None else time.monotonic() + kill_seconds
+            while True:
+                _signal_group(signal.SIGKILL)
+                if leader.poll() is not None and not _pgroup_alive(pgid):
+                    break
+                if time.monotonic() >= until:
+                    print('worker-admission: child cleanup unconfirmed', file=sys.stderr)
+                    break
+                time.sleep(poll_seconds)
+
+
 def supervise_command(
     command: list[str],
     *,
@@ -1002,37 +1130,7 @@ def supervise_command(
     lease.start_heartbeat(heartbeat_seconds)
 
     if sys.platform != 'linux':
-        stopping = None
-        kill_at = None
-
-        def _signal_group(sig: int) -> None:
-            try:
-                os.killpg(leader.pid, sig)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                try:
-                    leader.send_signal(sig)
-                except ProcessLookupError:
-                    pass
-
-        try:
-            while True:
-                code = leader.poll()
-                if code is not None:
-                    return -cancelled[0] if cancelled else code
-                now = time.monotonic()
-                if cancelled and stopping is None:
-                    stopping = cancelled[0]
-                    _signal_group(stopping)
-                    kill_at = now + TERM_SECONDS
-                if kill_at is not None and now >= kill_at:
-                    _signal_group(signal.SIGKILL)
-                time.sleep(POLL_SECONDS)
-        finally:
-            if leader.poll() is None:
-                _signal_group(signal.SIGKILL)
-                leader.wait()
+        return _supervise_process_group(leader, cancelled)
 
     drain_until = None
     stopping = None

@@ -38,8 +38,27 @@ case "$enable_sccache" in
     ;;
 esac
 
-state_dir="${AF_SCCACHE_STATE_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
-mkdir -p "$state_dir" 2>/dev/null || true
+if [ -n "${AF_SCCACHE_STATE_DIR:-}" ]; then
+  state_dir="$AF_SCCACHE_STATE_DIR"
+  mkdir -p "$state_dir" 2>/dev/null || true
+elif [ -n "${RUNNER_TEMP:-}" ]; then
+  state_dir="$RUNNER_TEMP"
+  mkdir -p "$state_dir" 2>/dev/null || true
+else
+  # Never store predictable state/lock/metrics files directly in world-writable /tmp.
+  base_tmp="${TMPDIR:-/tmp}"
+  candidate="${base_tmp%/}/af-sccache-state-$(id -u)"
+  if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
+    mkdir -m 0700 "$candidate" 2>/dev/null || true
+  fi
+  if [ -d "$candidate" ] && [ ! -L "$candidate" ] && [ -O "$candidate" ]; then
+    chmod 0700 "$candidate" 2>/dev/null || true
+    state_dir="$candidate"
+  else
+    state_dir="$(mktemp -d "${base_tmp%/}/af-sccache-state.XXXXXX")"
+    chmod 0700 "$state_dir" 2>/dev/null || true
+  fi
+fi
 
 circuit_file="$state_dir/sccache-circuit-open"
 counter_file="$state_dir/sccache-infra-failures"
@@ -102,7 +121,7 @@ record_infra_failure() {
   if command -v python3 >/dev/null 2>&1; then
     local opened_count=""
     opened_count="$(python3 -I - "$lock_file" "$counter_file" "$circuit_file" "$metrics_file" "$threshold" "$reason" <<'PY'
-import fcntl, json, os, pathlib, sys
+import fcntl, json, os, pathlib, sys, tempfile
 
 lock_path, counter_path, circuit_path, metrics_path, threshold, reason = (
     pathlib.Path(sys.argv[1]),
@@ -114,12 +133,31 @@ lock_path, counter_path, circuit_path, metrics_path, threshold, reason = (
 )
 
 def atomic_write(dst: pathlib.Path, content: str) -> None:
-    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.tmp.",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(content)
+        os.replace(tmp_name, dst)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 lock_path.parent.mkdir(parents=True, exist_ok=True)
-with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+with os.fdopen(lock_fd, "r+", encoding="utf-8") as lock_fh:
     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
     try:
         count = 0
@@ -173,14 +211,18 @@ PY
     esac
   fi
   new_count=$((count + 1))
-  printf '%s\n' "$new_count" > "$counter_file.tmp.$$"
-  mv -f "$counter_file.tmp.$$" "$counter_file"
+  local tmp_file
+  tmp_file="$(mktemp "$state_dir/.sccache-counter.XXXXXX")"
+  printf '%s\n' "$new_count" > "$tmp_file"
+  mv -f "$tmp_file" "$counter_file"
   if [ "$new_count" -ge "$threshold" ] && [ ! -f "$circuit_file" ]; then
-    printf 'failures=%s\nthreshold=%s\nreason=%s\n' "$new_count" "$threshold" "$reason" > "$circuit_file.tmp.$$"
-    mv -f "$circuit_file.tmp.$$" "$circuit_file"
+    tmp_file="$(mktemp "$state_dir/.sccache-circuit.XXXXXX")"
+    printf 'failures=%s\nthreshold=%s\nreason=%s\n' "$new_count" "$threshold" "$reason" > "$tmp_file"
+    mv -f "$tmp_file" "$circuit_file"
+    tmp_file="$(mktemp "$state_dir/.sccache-metrics.XXXXXX")"
     printf '{"schema":"af.ci-cache/1","sccache_circuit_open":true,"sccache_consecutive_infra_failures":%s,"sccache_circuit_threshold":%s,"sccache_circuit_reason":"%s"}\n' \
-      "$new_count" "$threshold" "$reason" > "$metrics_file.tmp.$$"
-    mv -f "$metrics_file.tmp.$$" "$metrics_file"
+      "$new_count" "$threshold" "$reason" > "$tmp_file"
+    mv -f "$tmp_file" "$metrics_file"
     echo "[ci-rustc-wrapper] sccache circuit breaker opened after $new_count consecutive infrastructure failures (reason: $reason); falling back to direct compiler" >&2
   fi
   if [ "$locked" -eq 1 ]; then
@@ -200,16 +242,34 @@ reset_infra_failures() {
   fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -I - "$lock_file" "$counter_file" <<'PY' 2>/dev/null && return 0
-import fcntl, os, pathlib, sys
+import fcntl, os, pathlib, sys, tempfile
 
 lock_path, counter_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 lock_path.parent.mkdir(parents=True, exist_ok=True)
-with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+with os.fdopen(lock_fd, "r+", encoding="utf-8") as lock_fh:
     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
     try:
-        tmp = counter_path.with_name(f"{counter_path.name}.tmp.{os.getpid()}")
-        tmp.write_text("0\n", encoding="utf-8")
-        os.replace(tmp, counter_path)
+        tmp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(counter_path.parent),
+                prefix=f".{counter_path.name}.tmp.",
+                delete=False,
+            ) as fh:
+                tmp_name = fh.name
+                fh.write("0\n")
+            os.replace(tmp_name, counter_path)
+            tmp_name = None
+        finally:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
     finally:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 PY
@@ -218,8 +278,10 @@ PY
   if acquire_fallback_lock; then
     locked=1
   fi
-  printf '0\n' > "$counter_file.tmp.$$"
-  mv -f "$counter_file.tmp.$$" "$counter_file"
+  local tmp_file
+  tmp_file="$(mktemp "$state_dir/.sccache-counter.XXXXXX")"
+  printf '0\n' > "$tmp_file"
+  mv -f "$tmp_file" "$counter_file"
   if [ "$locked" -eq 1 ]; then
     release_fallback_lock
   fi
@@ -227,11 +289,17 @@ PY
 
 is_compiler_diagnostic() {
   local file="$1"
-  # Recognize structured rustc / clippy diagnostic markers (both human and
+  # Recognize structured rustc / clippy ERROR diagnostics (both human and
   # Cargo --error-format=json lines) so source-level compile errors containing
   # infra-like strings (e.g., "HTTP 503" or "Connection refused") are never
-  # misclassified as sccache infra failures.
-  if grep -Eq '(^error\[E[0-9]+\]:|^[[:space:]]+--> [^:]+:[0-9]+:[0-9]+|^error: aborting due to |^error: could not compile |^For more information about this error, try `rustc --explain|^\{"\$message_type":"diagnostic")' "$file" 2>/dev/null; then
+  # misclassified as sccache infra failures, while warning-only diagnostics
+  # preceding an sccache error do NOT suppress fallback or circuit-breaker accounting.
+  if grep -Eq '(^error\[E[0-9]+\]:|^error: aborting due to |^error: could not compile |^For more information about this error, try `rustc --explain)' "$file" 2>/dev/null; then
+    return 0
+  fi
+  if grep -E '^\{"' "$file" 2>/dev/null \
+    | grep -E '"\$message_type"[[:space:]]*:[[:space:]]*"diagnostic"' \
+    | grep -Eq '"level"[[:space:]]*:[[:space:]]*"error([":[:space:]]|$)'; then
     return 0
   fi
   return 1
@@ -287,18 +355,17 @@ if [ "$timeout_secs" -gt 0 ]; then
   if command -v timeout >/dev/null 2>&1; then
     timeout -k 2 "$timeout_secs" "$sccache_bin" "$@" 2>"$stderr_file"
     rc=$?
-    if [ "$rc" -eq 124 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
       timed_out=1
     fi
   elif command -v gtimeout >/dev/null 2>&1; then
     gtimeout -k 2 "$timeout_secs" "$sccache_bin" "$@" 2>"$stderr_file"
     rc=$?
-    if [ "$rc" -eq 124 ]; then
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
       timed_out=1
     fi
   else
     timeout_marker="$(mktemp "$state_dir/sccache-timeout.XXXXXX")"
-    rm -f "$timeout_marker"
     "$sccache_bin" "$@" 2>"$stderr_file" &
     child_pid=$!
     (
@@ -306,7 +373,7 @@ if [ "$timeout_secs" -gt 0 ]; then
       sleep_pid=$!
       trap 'kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT
       wait "$sleep_pid" 2>/dev/null || exit 0
-      : > "$timeout_marker"
+      printf '1\n' > "$timeout_marker"
       kill -TERM "$child_pid" 2>/dev/null || true
       sleep 2
       kill -KILL "$child_pid" 2>/dev/null || true
@@ -316,7 +383,7 @@ if [ "$timeout_secs" -gt 0 ]; then
     rc=$?
     kill -TERM "$watchdog_pid" 2>/dev/null || true
     wait "$watchdog_pid" 2>/dev/null || true
-    if [ -f "$timeout_marker" ]; then
+    if [ -s "$timeout_marker" ]; then
       timed_out=1
       rc=124
     fi

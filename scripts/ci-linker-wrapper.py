@@ -175,6 +175,30 @@ def compute_max_link_slots(usable_ram_gib: float, requested_max: int | None = No
     return ram_slots
 
 
+def _linux_unmapped_root_overflow_uid() -> int | None:
+    """Return kernel overflowuid when inside a Linux user namespace without a UID-0 mapping."""
+    if sys.platform != 'linux':
+        return None
+    try:
+        uid_map = Path('/proc/self/uid_map').read_text(encoding='utf-8')
+    except OSError:
+        return None
+    for line in uid_map.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            inside, _outside, length = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if inside <= 0 < inside + length:
+            return None
+    try:
+        return int(Path('/proc/sys/kernel/overflowuid').read_text(encoding='utf-8').strip())
+    except (OSError, ValueError):
+        return 65534
+
+
 def _verify_dir_safety(directory: Path, *, require_root: bool) -> None:
     try:
         info = os.lstat(directory)
@@ -184,10 +208,12 @@ def _verify_dir_safety(directory: Path, *, require_root: bool) -> None:
         raise LinkerAdmissionError('coordination_unavailable', f'{directory} is not a directory')
     mode = stat.S_IMODE(info.st_mode)
     if require_root and info.st_uid != 0:
-        raise LinkerAdmissionError(
-            'coordination_unavailable',
-            f'system temp directory {directory} is owned by uid {info.st_uid}, expected root',
-        )
+        overflow_uid = _linux_unmapped_root_overflow_uid()
+        if overflow_uid is None or info.st_uid != overflow_uid:
+            raise LinkerAdmissionError(
+                'coordination_unavailable',
+                f'system temp directory {directory} is owned by uid {info.st_uid}, expected root',
+            )
     if (mode & stat.S_IWOTH) and not (mode & stat.S_ISVTX):
         raise LinkerAdmissionError(
             'coordination_unavailable',
@@ -239,7 +265,11 @@ def resolve_linker_slot_dir(env: dict | None = None) -> Path:
             pass
         _verify_dir_safety(slots_root, require_root=False)
         root_info = os.lstat(slots_root)
-        if root_info.st_uid not in (0, os.geteuid()):
+        allowed_uids = {0, os.geteuid()}
+        overflow_uid = _linux_unmapped_root_overflow_uid()
+        if overflow_uid is not None and (stat.S_IMODE(root_info.st_mode) & stat.S_ISVTX):
+            allowed_uids.add(overflow_uid)
+        if root_info.st_uid not in allowed_uids:
             raise LinkerAdmissionError(
                 'coordination_unavailable',
                 f'slots root {slots_root} owned by unexpected uid {root_info.st_uid}',
@@ -333,6 +363,61 @@ def acquire_linker_slot(
         time.sleep(POLL_SECONDS)
 
 
+def _inherited_held_slot(env: dict, slot_dir: Path) -> int | None:
+    """Return the inherited slot_id if an active ancestor already holds a flock in `slot_dir`.
+
+    Prevents `--exec` (e.g. `cargo zigbuild`) from deadlocking when a child build script
+    or proc-macro invokes `ci-linker-wrapper.sh` while `max_slots == 1` or slots are full.
+    Verifies the lock file is genuinely held by the live recorded PID so stale or forged
+    environment variables cannot bypass admission.
+    """
+    held_dir = env.get('AF_LINKER_SLOT_HELD_DIR', '').strip()
+    held_id_raw = env.get('AF_LINKER_SLOT_HELD_ID', '').strip()
+    held_pid_raw = env.get('AF_LINKER_SLOT_HELD_PID', '').strip()
+    if not (held_dir and held_id_raw and held_pid_raw):
+        return None
+    try:
+        resolved = str(slot_dir.resolve())
+        if held_dir != resolved:
+            return None
+        held_id = int(held_id_raw)
+        held_pid = int(held_pid_raw)
+        if held_id < 0 or held_pid <= 0 or held_pid == os.getpid():
+            return None
+        os.kill(held_pid, 0)
+    except (OSError, ValueError):
+        return None
+
+    lock_path = slot_dir / f'link-slot-{held_id}.lock'
+    flags = os.O_RDWR | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    probe_fd = None
+    try:
+        probe_fd = os.open(lock_path, flags)
+        info = os.fstat(probe_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            return None
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Lock was NOT held by the ancestor; do not treat as re-entrant.
+            return None
+        except OSError as error:
+            if error.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                return None
+        raw = os.pread(probe_fd, 4096, 0).decode('utf-8', errors='replace')
+        meta = json.loads(raw)
+        if meta.get('pid') == held_pid and meta.get('slot_id') == held_id:
+            return held_id
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    finally:
+        if probe_fd is not None:
+            try:
+                os.close(probe_fd)
+            except OSError:
+                pass
+    return None
+
+
 def _record_linker_metrics(env: dict, record: dict) -> None:
     metrics_path = env.get('AF_LINKER_METRICS', '').strip()
     if not metrics_path:
@@ -387,13 +472,24 @@ def run_wrapped(argv: list[str], env: dict | None = None) -> int:
         except ValueError:
             timeout_seconds = DEFAULT_WAIT_TIMEOUT_SECONDS
 
-    slot_id, fd, _lock_path, waited = acquire_linker_slot(
-        slot_dir, max_slots, timeout_seconds=timeout_seconds,
-    )
+    inherited_slot = _inherited_held_slot(mapping, slot_dir)
+    fd: int | None = None
+    reentrant = inherited_slot is not None
+    child_env = dict(mapping)
+    if reentrant:
+        slot_id = inherited_slot
+        waited = 0.0
+    else:
+        slot_id, fd, _lock_path, waited = acquire_linker_slot(
+            slot_dir, max_slots, timeout_seconds=timeout_seconds,
+        )
+        child_env['AF_LINKER_SLOT_HELD_DIR'] = str(slot_dir.resolve())
+        child_env['AF_LINKER_SLOT_HELD_ID'] = str(slot_id)
+        child_env['AF_LINKER_SLOT_HELD_PID'] = str(os.getpid())
     link_start = time.monotonic()
     exit_code = 1
     try:
-        completed = subprocess.run(cmd, env=mapping, check=False)
+        completed = subprocess.run(cmd, env=child_env, check=False)
         exit_code = completed.returncode
     except FileNotFoundError as error:
         print(f'ci-linker-wrapper: cannot execute {cmd[0]}: {error}', file=sys.stderr)
@@ -404,11 +500,12 @@ def run_wrapped(argv: list[str], env: dict | None = None) -> int:
     finally:
         link_seconds = round(time.monotonic() - link_start, 4)
         wait_seconds = round(waited, 4)
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        _record_linker_metrics(mapping, {
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        metric = {
             'schema': LINKER_METRIC_SCHEMA,
             'label': Path(cmd[0]).name,
             'stage': 'link',
@@ -419,7 +516,10 @@ def run_wrapped(argv: list[str], env: dict | None = None) -> int:
             'link_seconds': link_seconds,
             'elapsed_seconds': link_seconds,
             'exit_code': exit_code,
-        })
+        }
+        if reentrant:
+            metric['reentrant'] = True
+        _record_linker_metrics(mapping, metric)
 
     if exit_code < 0:
         sig = -exit_code

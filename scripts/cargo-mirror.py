@@ -290,8 +290,13 @@ def verify_bundle(
         _validate_relpath(rel)
         if rel in expected_hashes:
             raise MirrorError(f"duplicate path in {BUNDLE_SUMS_NAME}: {rel}")
-        if rel != MANIFEST_NAME and not rel.startswith("cargo/"):
-            raise MirrorError(f"unexpected path outside cargo/ in {BUNDLE_SUMS_NAME}: {rel}")
+        if rel != MANIFEST_NAME and not any(
+            rel.startswith(f"cargo/{sub}/") for sub in CARGO_SUBDIRS
+        ):
+            raise MirrorError(
+                f"unexpected path outside allowed cargo subdirs ({', '.join(CARGO_SUBDIRS)}) "
+                f"in {BUNDLE_SUMS_NAME}: {rel}"
+            )
         expected_hashes[rel] = digest
 
     if MANIFEST_NAME not in expected_hashes:
@@ -342,15 +347,34 @@ def verify_bundle(
 
     # 5. Optional clean restoration into target CARGO_HOME.
     if install_into is not None:
+        if install_into.is_symlink():
+            raise MirrorError(f"refusing to install offline mirror into symlink: {install_into}")
         install_into.mkdir(parents=True, exist_ok=True)
+        if install_into.is_symlink() or not install_into.is_dir():
+            raise MirrorError(f"install target is not a real directory: {install_into}")
+
+        def _guard_no_symlinks(rel_path: str) -> None:
+            cur = install_into
+            for part in Path(rel_path).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise MirrorError(f"refusing symlink in install target: {cur}")
+
         for subdir in (*CARGO_SUBDIRS, "registry/src", "git/checkouts"):
+            _guard_no_symlinks(subdir)
             dst_sub = install_into / subdir
             if dst_sub.exists():
-                shutil.rmtree(dst_sub)
+                if dst_sub.is_dir():
+                    shutil.rmtree(dst_sub)
+                else:
+                    dst_sub.unlink()
         for rel in sorted(cargo_files):
             inner = rel[len("cargo/"):]
+            _guard_no_symlinks(inner)
             dst = install_into / inner
             dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_symlink():
+                raise MirrorError(f"refusing symlink destination in install target: {dst}")
             shutil.copyfile(bundle_dir / rel, dst)
 
     return {

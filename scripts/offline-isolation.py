@@ -10,11 +10,15 @@ This wrapper enforces kernel-level outbound network isolation and fails closed i
 cannot be established:
 
 - Linux: uses an existing kernel-verified loopback-only network namespace (such as Docker
-  `--network=none`), or wraps execution in `unshare -rn` with loopback brought up.
+  `--network=none`), or enters `CLONE_NEWUSER | CLONE_NEWNET` with an identity non-root
+  UID/GID mapping (`<uid> <uid> 1`), brings up `lo` via ioctl before `execvpe()` so the
+  kernel drops all capabilities on exec and preserves non-root UID/EACCES semantics.
 - macOS: wraps execution in `sandbox-exec` with a narrow Seatbelt profile that denies remote
   outbound IP connections while permitting localhost loopback.
 """
 import argparse
+import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -34,7 +38,9 @@ MACOS_SBPL_PROFILE = (
     '(deny network-outbound (remote ip "*:*"))'
     '(allow network-outbound (remote ip "localhost:*"))'
 )
-# Linux netdevice ioctl constants for bringing loopback up without iproute2.
+# Linux namespace and netdevice ioctl constants for non-root isolation without iproute2.
+_CLONE_NEWUSER = 0x10000000
+_CLONE_NEWNET = 0x40000000
 _SIOCGIFFLAGS = 0x8913
 _SIOCSIFFLAGS = 0x8914
 _IFF_UP = 0x1
@@ -107,16 +113,8 @@ def check_loopback_bind():
         sock.close()
 
 
-def bring_up_loopback_linux(which=shutil.which):
-    """Bring up `lo` inside a freshly created Linux network namespace."""
-    ip_bin = which('ip')
-    if ip_bin:
-        result = subprocess.run([ip_bin, 'link', 'set', 'lo', 'up'],
-                                capture_output=True, text=True, timeout=10)
-        if result.returncode != 0:
-            raise OfflineIsolationError(
-                f'ip link set lo up failed (exit {result.returncode}): {result.stderr.strip()}')
-        return
+def _bring_up_loopback_ioctl():
+    """Bring up `lo` in-process via ioctl while pre-exec CAP_NET_ADMIN is still held."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         ifreq = struct.pack('16sH14x', b'lo', 0)
@@ -130,12 +128,82 @@ def bring_up_loopback_linux(which=shutil.which):
         sock.close()
 
 
-def probe_unshare(unshare_bin):
-    """Probe whether `unshare -rn` is permitted by the kernel on this host."""
+def bring_up_loopback_linux(which=shutil.which):
+    """Bring up `lo` inside a freshly created Linux network namespace."""
+    ip_bin = which('ip')
+    if ip_bin:
+        result = subprocess.run([ip_bin, 'link', 'set', 'lo', 'up'],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode != 0:
+            raise OfflineIsolationError(
+                f'ip link set lo up failed (exit {result.returncode}): {result.stderr.strip()}')
+        return
+    _bring_up_loopback_ioctl()
+
+
+def enter_linux_offline_netns():
+    """Enter an isolated loopback-only Linux network namespace without elevating to UID 0.
+
+    Maps the caller's real UID/GID identically (`<uid> <uid> 1`, `<gid> <gid> 1`) inside a
+    fresh user + network namespace and brings up `lo` via ioctl BEFORE `execvpe()` so the
+    kernel automatically drops all capabilities across exec and preserves non-root UID and
+    filesystem permission-denial (`EACCES`) semantics for wrapped test suites.
+    """
+    uid = os.getuid()
+    gid = os.getgid()
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    used_userns = False
+    if uid == 0:
+        # Already real root: prefer CLONE_NEWNET alone so host UID mappings stay intact.
+        if libc.unshare(_CLONE_NEWNET) != 0:
+            err = ctypes.get_errno()
+            if err in (errno.EPERM, errno.EACCES):
+                if libc.unshare(_CLONE_NEWUSER | _CLONE_NEWNET) != 0:
+                    err2 = ctypes.get_errno()
+                    raise OfflineIsolationError(
+                        f'unshare(CLONE_NEWUSER|CLONE_NEWNET) failed: {os.strerror(err2)}'
+                    )
+                used_userns = True
+            else:
+                raise OfflineIsolationError(f'unshare(CLONE_NEWNET) failed: {os.strerror(err)}')
+    else:
+        if libc.unshare(_CLONE_NEWUSER | _CLONE_NEWNET) != 0:
+            err = ctypes.get_errno()
+            raise OfflineIsolationError(
+                f'unshare(CLONE_NEWUSER|CLONE_NEWNET) failed: {os.strerror(err)}'
+            )
+        used_userns = True
+
+    if used_userns:
+        try:
+            Path('/proc/self/setgroups').write_bytes(b'deny')
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise OfflineIsolationError(f'failed writing /proc/self/setgroups: {error}') from error
+        try:
+            Path('/proc/self/uid_map').write_bytes(f'{uid} {uid} 1\n'.encode('ascii'))
+            Path('/proc/self/gid_map').write_bytes(f'{gid} {gid} 1\n'.encode('ascii'))
+        except OSError as error:
+            raise OfflineIsolationError(
+                f'failed writing identity uid/gid map in user namespace: {error}'
+            ) from error
+
+    _bring_up_loopback_ioctl()
+    isolated, detail = is_linux_loopback_only_netns()
+    if not isolated:
+        raise OfflineIsolationError(f'network namespace isolation check failed after unshare: {detail}')
+
+
+def probe_unshare(_unshare_bin=None):
+    """Probe whether non-root `CLONE_NEWUSER | CLONE_NEWNET` isolation works on this host."""
     probe_cmd = ['/usr/bin/true'] if Path('/usr/bin/true').is_file() else [sys.executable, '-c', 'pass']
     try:
-        result = subprocess.run([unshare_bin, '-rn', '--', *probe_cmd],
-                                capture_output=True, text=True, timeout=10)
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), '--_exec-in-netns', '--', *probe_cmd],
+            capture_output=True, text=True, timeout=10,
+        )
     except OSError as error:
         return False, str(error)
     if result.returncode != 0:
@@ -177,32 +245,20 @@ def resolve_isolation(command, *, platform=None, which=shutil.which, proc_net=Pa
                 'env': env,
                 'detail': netns_detail,
             }
-        unshare_bin = which('unshare')
-        if not unshare_bin:
-            raise OfflineIsolationError(
-                f'offline isolation unavailable on Linux: unshare(1) not found and {netns_detail}; '
-                'install util-linux or execute inside a Docker --network=none container')
         probe = probe_unshare_fn or probe_unshare
-        ok, probe_detail = probe(unshare_bin)
+        ok, probe_detail = probe(which('unshare') or 'libc.unshare')
         if not ok:
             raise OfflineIsolationError(
-                f'offline isolation unavailable on Linux: `unshare -rn` failed ({probe_detail}) '
+                f'offline isolation unavailable on Linux: unshare(CLONE_NEWUSER|CLONE_NEWNET) failed ({probe_detail}) '
                 f'and {netns_detail}; enable unprivileged user namespaces or execute inside a '
                 'Docker --network=none container')
-        ip_bin = which('ip')
-        bash_bin = which('bash')
-        if ip_bin and bash_bin:
-            wrapped = [unshare_bin, '-rn', '--', bash_bin, '-c',
-                       'ip link set lo up && exec "$@"', '--', *command]
-        else:
-            wrapped = [unshare_bin, '-rn', '--', sys.executable, str(SCRIPT_PATH),
-                       '--_exec-in-netns', '--', *command]
+        wrapped = [sys.executable, str(SCRIPT_PATH), '--_exec-in-netns', '--', *command]
         return {
             'backend': 'linux-unshare',
             'platform': 'linux',
             'argv': wrapped,
             'env': env,
-            'detail': 'isolated via unshare -rn with loopback enabled',
+            'detail': 'isolated via non-root CLONE_NEWUSER|CLONE_NEWNET with loopback enabled',
         }
 
     if plat == 'darwin':
@@ -254,7 +310,7 @@ def main(argv=None):
         if args._exec_in_netns:
             if not command:
                 raise OfflineIsolationError('missing command for --_exec-in-netns')
-            bring_up_loopback_linux()
+            enter_linux_offline_netns()
             env = dict(os.environ, AF_SELF_OFFLINE='1', AF_OFFLINE_ISOLATION='1')
             os.execvpe(command[0], command, env)
 

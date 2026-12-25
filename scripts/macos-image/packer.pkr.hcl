@@ -72,6 +72,19 @@ variable "sccache_version" {
   type        = string
   default     = "0.19.0"
   description = "Exact sccache version matching validate.yml"
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.sccache_version))
+    error_message = "sccache_version must pin an exact semver release."
+  }
+}
+
+variable "sccache_sha256" {
+  type        = string
+  description = "Exact SHA-256 of sccache-v<sccache_version>-aarch64-apple-darwin.tar.gz from mozilla/sccache releases"
+  validation {
+    condition     = can(regex("^[0-9a-f]{64}$", var.sccache_sha256))
+    error_message = "sccache_sha256 must be a 64-character lowercase hex SHA-256 digest."
+  }
 }
 
 variable "python_version" {
@@ -152,6 +165,7 @@ build {
       "NEXTEST_VERSION=${var.nextest_version}",
       "NEXTEST_SHA256=${var.nextest_sha256}",
       "SCCACHE_VERSION=${var.sccache_version}",
+      "SCCACHE_SHA256=${var.sccache_sha256}",
       "PYTHON_VERSION=${var.python_version}",
       "PYTHON_PKG_SHA256=${var.python_pkg_sha256}",
       "MINISIGN_VERSION=${var.minisign_version}",
@@ -170,6 +184,7 @@ build {
       nextest_version    = var.nextest_version
       nextest_sha256    = var.nextest_sha256
       sccache_version   = var.sccache_version
+      sccache_sha256    = var.sccache_sha256
       python_version    = var.python_version
       python_pkg_sha256 = var.python_pkg_sha256
       minisign_version  = var.minisign_version

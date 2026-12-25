@@ -12,10 +12,29 @@ set -euo pipefail
 : "${NEXTEST_VERSION:=0.9.132}"
 : "${NEXTEST_SHA256:=6ce5c844ae3cdac3f6f42fd86bf71a8bf99aecd76bab9f6743c808223d31fad1}"
 : "${SCCACHE_VERSION:=0.19.0}"
+: "${SCCACHE_SHA256:?SCCACHE_SHA256 must supply the 64-hex SHA-256 of sccache-v\${SCCACHE_VERSION}-aarch64-apple-darwin.tar.gz}"
 : "${PYTHON_VERSION:?PYTHON_VERSION must pin an exact 3.13.x release}"
 : "${PYTHON_PKG_SHA256:?PYTHON_PKG_SHA256 must supply the 64-hex SHA-256 of python-\${PYTHON_VERSION}-macos11.pkg}"
 : "${MINISIGN_VERSION:?MINISIGN_VERSION must pin an exact minisign release}"
 : "${MINISIGN_SHA256:?MINISIGN_SHA256 must supply the 64-hex SHA-256 of minisign-\${MINISIGN_VERSION}-macos.zip}"
+
+case "$SCCACHE_VERSION" in
+  *[!0-9.]*|""|.*|*.)
+    echo "SCCACHE_VERSION must be a pinned numeric semver release, got '$SCCACHE_VERSION'" >&2
+    exit 1
+    ;;
+esac
+
+case "$SCCACHE_SHA256" in
+  *[!0-9a-f]*)
+    echo "SCCACHE_SHA256 must be a 64-hex lowercase SHA-256 digest" >&2
+    exit 1
+    ;;
+esac
+if [ "${#SCCACHE_SHA256}" -ne 64 ]; then
+  echo "SCCACHE_SHA256 must be a 64-hex lowercase SHA-256 digest" >&2
+  exit 1
+fi
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "provision.sh must run inside a macOS VM" >&2
@@ -101,9 +120,15 @@ curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --max-time 180 \
 tar -xzf "${stage}/${archive}" -C "$stage" cargo-nextest
 sudo install -m 0755 "${stage}/cargo-nextest" /usr/local/bin/cargo-nextest
 
-# 6. Install pinned sccache and expose outside CARGO_HOME.
-cargo install --locked sccache --version "$SCCACHE_VERSION"
-sudo install -m 0755 "$HOME/.cargo/bin/sccache" /usr/local/bin/sccache
+# 6. Install exact pinned sccache release archive verified by SHA-256.
+sccache_dir="sccache-v${SCCACHE_VERSION}-aarch64-apple-darwin"
+sccache_archive="${sccache_dir}.tar.gz"
+curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --max-time 180 \
+  "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${sccache_archive}" \
+  --output "${stage}/${sccache_archive}"
+(cd "$stage" && printf '%s  %s\n' "$SCCACHE_SHA256" "$sccache_archive" | shasum -a 256 -c -)
+tar -xzf "${stage}/${sccache_archive}" -C "$stage" "${sccache_dir}/sccache"
+sudo install -m 0755 "${stage}/${sccache_dir}/sccache" /usr/local/bin/sccache
 
 # 7. Clean temporary caches so the base VM image carries zero credentials or bloat.
 rm -rf "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.cache/sccache"
@@ -113,7 +138,7 @@ rustc --version | grep "^rustc ${RUST_TOOLCHAIN} "
 cargo clippy --version
 cargo fmt --version
 /usr/local/bin/cargo-nextest --version | grep "${NEXTEST_VERSION}"
-/usr/local/bin/sccache --version | grep "${SCCACHE_VERSION}"
+/usr/local/bin/sccache --version | grep -E "^sccache ${SCCACHE_VERSION//./\\.}([[:space:]]|$)"
 /usr/local/bin/minisign -v | grep "minisign ${MINISIGN_VERSION}"
 /usr/local/bin/python3 --version | grep "^Python ${PYTHON_VERSION}$"
 echo "macos-release base image verification: PASS"

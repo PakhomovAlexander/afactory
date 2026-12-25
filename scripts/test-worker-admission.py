@@ -741,6 +741,64 @@ class PortableLinkerSemaphore(unittest.TestCase):
         self.assertIsNotNone(parsed['phase_totals_seconds']['linking'])
         self.assertGreater(parsed['phase_totals_seconds']['linking'], 0.0)
 
+    def test_linker_wrapper_exec_reentrant_host_link_does_not_deadlock(self):
+        metrics_file = self.root / 'reentrant-linker-metrics.jsonl'
+        slot_dir = self.slot_dir / 'reentrant'
+        fake_cc = self.root / 'fake-host-cc'
+        fake_cc.write_text('#!/bin/sh\nexit 0\n')
+        fake_cc.chmod(0o755)
+        nested_builder = self.root / 'fake-zigbuild'
+        nested_builder.write_text(
+            f'#!/bin/sh\nset -eu\nexec "{LINKER_SH_PATH}" -o host-build-script\n'
+        )
+        nested_builder.chmod(0o755)
+        env = dict(
+            os.environ,
+            AF_WORKER_USABLE_RAM_GIB='6.0',
+            AF_LINKER_MAX_SLOTS='1',
+            AF_LINKER_WAIT_TIMEOUT='2.0',
+            AF_LINKER_SLOT_DIR=str(slot_dir),
+            AF_LINKER_METRICS=str(metrics_file),
+            AF_REAL_LINKER=str(fake_cc),
+        )
+        # Outer --exec holds the sole linker slot; nested host linker must reuse it without deadlocking.
+        proc = _spawn_patched_linker(['--exec', '--', str(nested_builder)], host_ram_gib=6.0, env=env)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, out + err)
+
+        records = [json.loads(line) for line in metrics_file.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(records), 2)
+        inner = next(r for r in records if r['mode'] == 'linker')
+        outer = next(r for r in records if r['mode'] == 'exec')
+        self.assertTrue(inner.get('reentrant'))
+        self.assertEqual(inner['slot_id'], outer['slot_id'])
+        self.assertEqual(inner['wait_seconds'], 0.0)
+
+        # Forged/stale AF_LINKER_SLOT_HELD_* (when no ancestor holds that slot) must NOT bypass admission.
+        ready = self.root / 'holder-ready'
+        blocker = self.root / 'hold-slot'
+        blocker.write_text(f'#!/bin/sh\n: > "{ready}"\nsleep 1.0\nexit 0\n')
+        blocker.chmod(0o755)
+        holder = _spawn_patched_linker(['--exec', '--', str(blocker)], host_ram_gib=6.0, env=env)
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.is_file(), 'holder never acquired slot')
+            forged_env = dict(
+                env,
+                AF_LINKER_WAIT_TIMEOUT='0.15',
+                AF_LINKER_SLOT_HELD_DIR=str(slot_dir.resolve()),
+                AF_LINKER_SLOT_HELD_ID='0',
+                AF_LINKER_SLOT_HELD_PID=str(os.getpid()),  # not the actual flock holder pid
+            )
+            forged = _spawn_patched_linker(['-o', 'forged'], host_ram_gib=6.0, env=forged_env)
+            f_out, f_err = forged.communicate(timeout=10)
+            self.assertEqual(forged.returncode, 75, f_out + f_err)
+            self.assertIn('linker_slot_timeout', f_err)
+        finally:
+            holder.communicate(timeout=10)
+
 
 class UmaskAndVerifyIntegration(unittest.TestCase):
     def test_umask_matrix_0077_0022_0002_in_sandbox_runner(self):
@@ -843,6 +901,168 @@ class UmaskAndVerifyIntegration(unittest.TestCase):
         self.assertIn('scripts/worker-admission.py supervise', release)
         self.assertIn('scripts/ci-linker-wrapper.py --exec --', release)
         self.assertIn('CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$PWD/scripts/ci-linker-wrapper.sh"', release)
+
+
+class ProcessGroupSupervisionAndUsernsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='af-pgroup-sup-')
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def _spawn_leader_with_child(self, *, child_ignores_term: bool, leader_exits_immediately: bool):
+        pid_file = self.root / f'child-{time.monotonic_ns()}.pid'
+        child_code = (
+            'import os, pathlib, signal, time\n'
+            + ('signal.signal(signal.SIGTERM, signal.SIG_IGN)\n' if child_ignores_term else '')
+            + f'pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n'
+            'time.sleep(30)\n'
+        )
+        leader_code = (
+            'import subprocess, sys, time\n'
+            f'subprocess.Popen([sys.executable, "-c", {child_code!r}])\n'
+            + ('sys.exit(0)\n' if leader_exits_immediately else 'time.sleep(30)\n')
+        )
+        leader = subprocess.Popen(
+            [sys.executable, '-c', leader_code],
+            process_group=0,
+        )
+        child_pid = _until(
+            lambda: int(pid_file.read_text().strip()) if pid_file.is_file() and pid_file.read_text().strip() else None,
+            timeout=5.0,
+        )
+        self.assertIsNotNone(child_pid, 'child process never started')
+        return leader, child_pid
+
+    def test_pgroup_supervision_waits_for_sigterm_ignoring_child_after_leader_exits(self):
+        leader, child_pid = self._spawn_leader_with_child(
+            child_ignores_term=True,
+            leader_exits_immediately=False,
+        )
+        cancelled: list[int] = []
+
+        def _trigger_cancel():
+            time.sleep(0.05)
+            cancelled.append(signal.SIGTERM)
+
+        t = threading.Thread(target=_trigger_cancel, daemon=True)
+        t.start()
+        start = time.monotonic()
+        try:
+            code = wa._supervise_process_group(
+                leader,
+                cancelled,
+                drain_seconds=0.1,
+                term_seconds=0.25,
+                kill_seconds=2.0,
+                poll_seconds=0.02,
+            )
+            elapsed = time.monotonic() - start
+        finally:
+            try:
+                os.killpg(leader.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if leader.poll() is None:
+                leader.wait(timeout=5)
+        t.join(timeout=2)
+
+        self.assertEqual(code, -signal.SIGTERM)
+        self.assertGreaterEqual(elapsed, 0.20, 'must not return early when leader dies before child')
+        self.assertFalse(_proc_alive(child_pid), 'SIGTERM-ignoring child survived PGID teardown')
+        self.assertFalse(wa._pgroup_alive(leader.pid), 'process group still alive after return')
+
+    def test_pgroup_supervision_reaps_lingering_orphan_after_normal_leader_exit(self):
+        leader, child_pid = self._spawn_leader_with_child(
+            child_ignores_term=True,
+            leader_exits_immediately=True,
+        )
+        try:
+            code = wa._supervise_process_group(
+                leader,
+                [],
+                drain_seconds=0.15,
+                term_seconds=0.15,
+                kill_seconds=2.0,
+                poll_seconds=0.02,
+            )
+        finally:
+            try:
+                os.killpg(leader.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if leader.poll() is None:
+                leader.wait(timeout=5)
+
+        self.assertEqual(code, 125)
+        self.assertFalse(_proc_alive(child_pid), 'lingering orphan child survived normal-exit drain')
+        self.assertFalse(wa._pgroup_alive(leader.pid), 'process group still alive after return')
+
+    def test_pgroup_supervision_finally_kills_group_even_when_leader_already_exited(self):
+        leader, child_pid = self._spawn_leader_with_child(
+            child_ignores_term=True,
+            leader_exits_immediately=True,
+        )
+        _until(lambda: leader.poll() is not None, timeout=5.0)
+        self.assertIsNotNone(leader.poll(), 'leader should already have exited')
+        self.assertTrue(_proc_alive(child_pid))
+
+        real_sleep = time.sleep
+        calls = {'n': 0}
+
+        def _boom_once(secs):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise RuntimeError('simulated supervision interruption')
+            real_sleep(secs)
+
+        try:
+            with patch.object(wa.time, 'sleep', side_effect=_boom_once):
+                with self.assertRaisesRegex(RuntimeError, 'simulated supervision interruption'):
+                    wa._supervise_process_group(
+                        leader,
+                        [],
+                        drain_seconds=5.0,
+                        term_seconds=5.0,
+                        kill_seconds=2.0,
+                        poll_seconds=0.02,
+                    )
+        finally:
+            try:
+                os.killpg(leader.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if leader.poll() is None:
+                leader.wait(timeout=5)
+
+        self.assertFalse(_proc_alive(child_pid), 'finally block must SIGKILL surviving PGID members even after leader exit')
+        self.assertFalse(wa._pgroup_alive(leader.pid))
+
+    def test_verify_directory_safety_userns_overflowuid_guard(self):
+        fake_stat_sticky_65534 = os.stat_result((stat.S_IFDIR | 0o1777, 0, 0, 1, 65534, 65534, 0, 0, 0, 0))
+        fake_stat_nosticky_65534 = os.stat_result((stat.S_IFDIR | 0o0777, 0, 0, 1, 65534, 65534, 0, 0, 0, 0))
+        fake_stat_other_uid = os.stat_result((stat.S_IFDIR | 0o1777, 0, 0, 1, 1000, 1000, 0, 0, 0, 0))
+
+        # Outside userns (overflow helper returns None): 65534 is rejected.
+        with patch.object(wa.os, 'lstat', return_value=fake_stat_sticky_65534), \
+                patch.object(wa, '_linux_unmapped_root_overflow_uid', return_value=None):
+            with self.assertRaises(wa.AdmissionError):
+                wa._verify_directory_safety(Path('/tmp'), require_root=True)
+
+        # Inside unmapped-root userns (overflow helper returns 65534): sticky 65534 is accepted,
+        # non-sticky 65534 and non-overflow UID 1000 are still rejected.
+        with patch.object(wa.os, 'lstat', return_value=fake_stat_sticky_65534), \
+                patch.object(wa, '_linux_unmapped_root_overflow_uid', return_value=65534):
+            wa._verify_directory_safety(Path('/tmp'), require_root=True)
+
+        with patch.object(wa.os, 'lstat', return_value=fake_stat_nosticky_65534), \
+                patch.object(wa, '_linux_unmapped_root_overflow_uid', return_value=65534):
+            with self.assertRaises(wa.AdmissionError):
+                wa._verify_directory_safety(Path('/tmp'), require_root=True)
+
+        with patch.object(wa.os, 'lstat', return_value=fake_stat_other_uid), \
+                patch.object(wa, '_linux_unmapped_root_overflow_uid', return_value=65534):
+            with self.assertRaises(wa.AdmissionError):
+                wa._verify_directory_safety(Path('/tmp'), require_root=True)
 
 
 if __name__ == '__main__':

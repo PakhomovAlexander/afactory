@@ -98,6 +98,27 @@ case "$mode" in
     sleep 10
     exit 0
     ;;
+  hang_ignore_term)
+    trap '' TERM
+    sleep 10
+    exit 0
+    ;;
+  warning_then_infra_503)
+    cat >&2 <<'EOF'
+warning: unused variable: `x`
+ --> src/lib.rs:4:9
+  |
+4 |     let x = 1;
+  |         ^ help: if this is intentional, prefix it with an underscore: `_x`
+sccache: error: HTTP status server error (503 Service Unavailable)
+EOF
+    exit 2
+    ;;
+  json_warning_then_infra_503)
+    printf '%s\\n' '{{"$message_type":"diagnostic","message":"unused variable: `x`","code":{{"code":"unused_variables","explanation":null}},"level":"warning","spans":[]}}' >&2
+    echo "sccache: error: HTTP status server error (503 Service Unavailable)" >&2
+    exit 2
+    ;;
   rustc_type_error)
     cat >&2 <<'EOF'
 error[E0308]: mismatched types
@@ -339,6 +360,78 @@ esac
         metrics = json.loads(self.metrics_file.read_text(encoding="utf-8"))
         self.assertTrue(metrics["sccache_circuit_open"])
         self.assertEqual(self._count_lines(self.rustc_log), workers)
+
+    def test_warnings_preceding_sccache_error_still_trigger_fallback_and_breaker(self) -> None:
+        # Both human-formatted warnings (` --> file:line:col`) and Cargo JSON warnings
+        # (`"$message_type":"diagnostic"` with `"level":"warning"`) followed by an sccache
+        # infra error must NOT be misclassified as fatal compiler errors.
+        r1 = self._run_wrapper(env_overrides={"FAKE_SCCACHE_MODE": "warning_then_infra_503"})
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual((self.state_dir / "sccache-infra-failures").read_text().strip(), "1")
+        self.assertEqual(self._count_lines(self.rustc_log), 1)
+
+        r2 = self._run_wrapper(env_overrides={"FAKE_SCCACHE_MODE": "json_warning_then_infra_503"})
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual((self.state_dir / "sccache-infra-failures").read_text().strip(), "2")
+        self.assertEqual(self._count_lines(self.rustc_log), 2)
+
+    def test_opt_in_timeout_sigkill_escalation_still_stops_server_before_fallback(self) -> None:
+        # When sccache ignores SIGTERM and `timeout -k 2` escalates to SIGKILL (rc=137),
+        # the wrapper must still treat it as timed out and stop the sccache server before
+        # running direct rustc.
+        proc = self._run_wrapper(
+            env_overrides={
+                "FAKE_SCCACHE_MODE": "hang_ignore_term",
+                "AF_SCCACHE_TIMEOUT_SECS": "1",
+                "AF_SCCACHE_CIRCUIT_THRESHOLD": "1",
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.event_log.read_text(encoding="utf-8").splitlines(),
+            ["sccache", "stop-server", "rustc"],
+        )
+        metrics = json.loads(self.metrics_file.read_text(encoding="utf-8"))
+        self.assertEqual(metrics["sccache_circuit_reason"], "timeout")
+
+    def test_fallback_tmp_state_dir_is_private_and_refuses_planted_symlink(self) -> None:
+        fake_tmp = self.tmp / "world-tmp"
+        fake_tmp.mkdir()
+        proc = self._run_wrapper(
+            env_overrides={
+                "AF_SCCACHE_STATE_DIR": None,
+                "AF_SCCACHE_METRICS_FILE": None,
+                "RUNNER_TEMP": None,
+                "TMPDIR": str(fake_tmp),
+                "FAKE_SCCACHE_MODE": "infra_503",
+            }
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Predictable files must NOT be created directly in TMPDIR.
+        self.assertFalse((fake_tmp / "sccache-infra-failures").exists())
+        private_dir = fake_tmp / f"af-sccache-state-{os.geteuid()}"
+        self.assertTrue(private_dir.is_dir())
+        self.assertFalse(private_dir.is_symlink())
+        self.assertEqual(stat.S_IMODE(private_dir.stat().st_mode), 0o700)
+        self.assertEqual((private_dir / "sccache-infra-failures").read_text().strip(), "1")
+
+        # If the expected user-scoped path is a planted symlink, refuse to follow it.
+        fake_tmp2 = self.tmp / "world-tmp-sym"
+        fake_tmp2.mkdir()
+        victim = self.tmp / "victim-dir"
+        victim.mkdir()
+        (fake_tmp2 / f"af-sccache-state-{os.geteuid()}").symlink_to(victim)
+        proc2 = self._run_wrapper(
+            env_overrides={
+                "AF_SCCACHE_STATE_DIR": None,
+                "AF_SCCACHE_METRICS_FILE": None,
+                "RUNNER_TEMP": None,
+                "TMPDIR": str(fake_tmp2),
+                "FAKE_SCCACHE_MODE": "infra_503",
+            }
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertEqual(list(victim.iterdir()), [], "wrapper must never write through a planted state_dir symlink")
 
 
 if __name__ == "__main__":

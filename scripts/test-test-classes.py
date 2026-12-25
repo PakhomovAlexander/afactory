@@ -5070,7 +5070,7 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proc_net = Path(tmp) / 'proc_net'
             proc_net.mkdir()
-            # 1. Linux host with eth0 + working unshare -> wraps in unshare -rn + lo up.
+            # 1. Linux host with eth0 + working unshare -> wraps in non-root --_exec-in-netns.
             (proc_net / 'dev').write_text(
                 'Inter-|   Receive | Transmit\n'
                 ' face |bytes packets|bytes packets\n'
@@ -5086,16 +5086,16 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
                 probe_unshare_fn=lambda _bin: (True, 'ok'),
             )
             self.assertEqual(plan['backend'], 'linux-unshare')
-            self.assertEqual(plan['argv'][:6], [
-                '/usr/bin/unshare', '-rn', '--', '/usr/bin/bash', '-c',
-                'ip link set lo up && exec "$@"',
+            self.assertEqual(plan['argv'][:4], [
+                sys.executable, str(iso.SCRIPT_PATH), '--_exec-in-netns', '--',
             ])
-            self.assertEqual(plan['argv'][6:], ['--', 'cargo', 'nextest', 'run'])
+            self.assertEqual(plan['argv'][4:], ['cargo', 'nextest', 'run'])
+            self.assertNotIn('-rn', plan['argv'])
             self.assertEqual(plan['env']['AF_SELF_OFFLINE'], '1')
             self.assertEqual(plan['env']['AF_OFFLINE_ISOLATION'], '1')
 
             # 2. Linux host with eth0 + failing unshare -> FAILS CLOSED (never silent env fallback).
-            with self.assertRaisesRegex(iso.OfflineIsolationError, 'unshare -rn.*failed'):
+            with self.assertRaisesRegex(iso.OfflineIsolationError, 'unshare.*failed'):
                 iso.resolve_isolation(
                     ['cargo', 'nextest', 'run'],
                     platform='linux',
@@ -5150,14 +5150,40 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             self.assertEqual(iso.main(['--check', '--', '/usr/bin/true']), 2)
 
         # 6. End-to-end execution check on the current host when isolation is available:
-        # loopback bind must succeed, outbound TCP connect to a non-loopback IP must fail.
+        # loopback bind must succeed, outbound TCP connect to a non-loopback IP must fail,
+        # non-root UID/capabilities/EACCES semantics must be preserved, and worker-admission's
+        # /tmp ownership verification must still succeed under the user namespace.
         check = subprocess.run([sys.executable, str(ROOT / 'scripts/offline-isolation.py'), '--check'],
                                capture_output=True, text=True)
         if check.returncode == 0:
+            host_uid = os.getuid()
+            host_euid = os.geteuid()
             probe_code = (
-                'import os, socket, sys\n'
+                'import importlib.util, os, pathlib, socket, sys, tempfile\n'
                 'assert os.environ.get("AF_SELF_OFFLINE") == "1"\n'
                 'assert os.environ.get("AF_OFFLINE_ISOLATION") == "1"\n'
+                f'assert os.getuid() == {host_uid}, f"uid changed: {{os.getuid()}}"\n'
+                f'assert os.geteuid() == {host_euid}, f"euid changed: {{os.geteuid()}}"\n'
+                'if sys.platform.startswith("linux") and os.geteuid() != 0:\n'
+                '    status = pathlib.Path("/proc/self/status").read_text(encoding="utf-8")\n'
+                '    caps = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)\n'
+                '    assert caps["CapEff"].strip() == "0000000000000000", f"CapEff leaked: {caps[\'CapEff\']}"\n'
+                '    with tempfile.NamedTemporaryFile(delete=False) as tf:\n'
+                '        p = tf.name\n'
+                '    try:\n'
+                '        os.chmod(p, 0)\n'
+                '        try:\n'
+                '            open(p, "rb").read()\n'
+                '            raise AssertionError("chmod 000 succeeded; CAP_DAC_OVERRIDE leaked")\n'
+                '        except PermissionError:\n'
+                '            pass\n'
+                '    finally:\n'
+                '        os.chmod(p, 0o600)\n'
+                '        os.unlink(p)\n'
+                f'    spec = importlib.util.spec_from_file_location("wa", {str(ROOT / "scripts/worker-admission.py")!r})\n'
+                '    wa = importlib.util.module_from_spec(spec)\n'
+                '    spec.loader.exec_module(wa)\n'
+                '    wa._verify_directory_safety(pathlib.Path(os.path.realpath("/tmp")), require_root=True)\n'
                 's = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
                 's.bind(("127.0.0.1", 0))\n'
                 's.close()\n'

@@ -260,6 +260,101 @@ class CargoMirrorCliTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("OS mismatch", r.stderr)
 
+    def test_verify_rejects_signed_paths_outside_cargo_subdirs_and_install_symlinks(self) -> None:
+        import hashlib
+        import json
+
+        # Build a valid bundle, then inject & re-sign paths outside CARGO_SUBDIRS
+        # (cargo/config.toml and cargo/bin/rustc) to prove verify enforces CARGO_SUBDIRS.
+        for forbidden_rel in ("cargo/config.toml", "cargo/bin/rustc"):
+            with self.subTest(forbidden_rel=forbidden_rel):
+                bad_bundle = self.tmp / f"bad-{forbidden_rel.replace('/', '_')}"
+                r1 = self._run_mirror(
+                    "build-manifest",
+                    "--cargo-home", str(self.cargo_home),
+                    "--bundle-dir", str(bad_bundle),
+                    "--root", str(self.repo),
+                    "--os", "Linux",
+                    "--arch", "X64",
+                )
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                injected = bad_bundle / forbidden_rel
+                injected.parent.mkdir(parents=True, exist_ok=True)
+                injected.write_text("[build]\nrustc-wrapper = \"/bin/evil\"\n", encoding="utf-8")
+                manifest_path = bad_bundle / "cargo-mirror-manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["file_count"] += 1
+                manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+                sum_lines = []
+                for fpath in sorted(p for p in bad_bundle.rglob("*") if p.is_file()):
+                    rel = fpath.relative_to(bad_bundle).as_posix()
+                    if rel in ("cargo-bundle.sha256", "cargo-bundle.sha256.minisig"):
+                        continue
+                    digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                    sum_lines.append(f"{digest}  {rel}")
+                sum_lines.sort(key=lambda line: line.split("  ", 1)[1])
+                (bad_bundle / "cargo-bundle.sha256").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+
+                r_sign = self._run_mirror(
+                    "sign",
+                    "--bundle-dir", str(bad_bundle),
+                    "--secret-key", str(self.sec),
+                    "--pubkey", str(self.pub),
+                )
+                self.assertEqual(r_sign.returncode, 0, r_sign.stderr)
+
+                target_home = self.tmp / f"target-{forbidden_rel.replace('/', '_')}"
+                r_ver = self._run_mirror(
+                    "verify",
+                    "--bundle-dir", str(bad_bundle),
+                    "--pubkey", str(self.pub),
+                    "--root", str(self.repo),
+                    "--install-into", str(target_home),
+                )
+                self.assertNotEqual(r_ver.returncode, 0)
+                self.assertIn("outside allowed cargo subdirs", r_ver.stderr)
+                self.assertFalse((target_home / forbidden_rel.removeprefix("cargo/")).exists())
+
+        # Verify --install-into refuses symlinks at install_into, ancestor dirs, live subdir, and broken subdir.
+        self._build_and_sign()
+        outside = self.tmp / "outside-target"
+        outside.mkdir()
+
+        # (a) install_into itself is a symlink
+        sym_root = self.tmp / "sym-cargo-home"
+        sym_root.symlink_to(outside)
+        r = self._run_mirror(
+            "verify", "--bundle-dir", str(self.bundle), "--pubkey", str(self.pub),
+            "--root", str(self.repo), "--install-into", str(sym_root),
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symlink", r.stderr)
+
+        # (b) intermediate ancestor directory (registry) is a symlink
+        sym_ancestor = self.tmp / "sym-ancestor-home"
+        sym_ancestor.mkdir()
+        (sym_ancestor / "registry").symlink_to(outside)
+        r = self._run_mirror(
+            "verify", "--bundle-dir", str(self.bundle), "--pubkey", str(self.pub),
+            "--root", str(self.repo), "--install-into", str(sym_ancestor),
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symlink", r.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+        # (c) managed subdir is a broken symlink (exists() == False, is_symlink() == True)
+        broken_home = self.tmp / "broken-symlink-home"
+        (broken_home / "registry").mkdir(parents=True)
+        (broken_home / "registry" / "cache").symlink_to(self.tmp / "does-not-exist-yet")
+        r = self._run_mirror(
+            "verify", "--bundle-dir", str(self.bundle), "--pubkey", str(self.pub),
+            "--root", str(self.repo), "--install-into", str(broken_home),
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symlink", r.stderr)
+        self.assertFalse((self.tmp / "does-not-exist-yet").exists())
+
 
 class CargoActionWorkflowAndImageContractTest(unittest.TestCase):
     def test_cargo_cache_action_declares_kind_matches_warmer_key_and_enforces_mirror_modes(self) -> None:
@@ -699,6 +794,9 @@ fi
         self.assertIn(f'default     = "{nextest_ver}"', hcl)
         self.assertIn(macos_nextest_sha, hcl)
         self.assertIn('default     = "0.19.0"', hcl)
+        self.assertIn('variable "sccache_sha256"', hcl)
+        self.assertIn('"SCCACHE_SHA256=${var.sccache_sha256}"', hcl)
+        self.assertIn('sccache_sha256    = var.sccache_sha256', hcl)
         self.assertIn('variable "python_version"', hcl)
         self.assertIn('variable "python_pkg_sha256"', hcl)
         self.assertIn('variable "minisign_version"', hcl)
@@ -706,6 +804,9 @@ fi
         self.assertIn("xcode-select -p", prov)
         self.assertIn("minisign -v", prov)
         self.assertIn(macos_nextest_sha, prov)
+        self.assertIn("SCCACHE_SHA256", prov)
+        self.assertIn("https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${sccache_archive}", prov)
+        self.assertNotIn("cargo install --locked sccache", prov)
         self.assertIn("PYTHON_PKG_SHA256", prov)
         self.assertIn("MINISIGN_SHA256", prov)
         self.assertIn("RUSTUP_VERSION", prov)
@@ -730,7 +831,8 @@ fi
         proc = subprocess.run(["bash", "-n", str(MACOS_PROVISION)], capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Verify provision.sh fails closed when RUSTUP_VERSION or RUSTUP_INIT_SHA256 is missing/invalid.
+        # Verify provision.sh fails closed when RUSTUP_VERSION, RUSTUP_INIT_SHA256,
+        # SCCACHE_SHA256, or SCCACHE_VERSION is missing/invalid.
         base_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHON_VERSION": "3.13.3",
@@ -751,6 +853,31 @@ fi
         )
         self.assertNotEqual(missing_sha.returncode, 0)
         self.assertIn("RUSTUP_INIT_SHA256", missing_sha.stderr)
+
+        with_rustup = {**base_env, "RUSTUP_VERSION": "1.28.2", "RUSTUP_INIT_SHA256": "c" * 64}
+        missing_sccache_sha = subprocess.run(
+            ["bash", str(MACOS_PROVISION)],
+            env=with_rustup,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(missing_sccache_sha.returncode, 0)
+        self.assertIn("SCCACHE_SHA256", missing_sccache_sha.stderr)
+
+        bad_sccache_sha = subprocess.run(
+            ["bash", str(MACOS_PROVISION)],
+            env={**with_rustup, "SCCACHE_SHA256": "not-a-sha256"},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(bad_sccache_sha.returncode, 0)
+        self.assertIn("SCCACHE_SHA256", bad_sccache_sha.stderr)
+
+        floating_sccache_ver = subprocess.run(
+            ["bash", str(MACOS_PROVISION)],
+            env={**with_rustup, "SCCACHE_SHA256": "d" * 64, "SCCACHE_VERSION": "^0.19.0"},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(floating_sccache_ver.returncode, 0)
+        self.assertIn("SCCACHE_VERSION", floating_sccache_ver.stderr)
 
 
 if __name__ == "__main__":
