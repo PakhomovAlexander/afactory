@@ -248,7 +248,17 @@ where
 {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
-    let setup = (|| -> Result<(PathBuf, bool, tempfile::TempDir, PathBuf, PathBuf, String, UnixListener), Error> {
+    struct TransportSetup {
+        program: PathBuf,
+        is_custom: bool,
+        isolated_scratch: tempfile::TempDir,
+        isolated_schema: PathBuf,
+        socket_path: PathBuf,
+        token: String,
+        listener: UnixListener,
+    }
+
+    let setup = (|| -> Result<TransportSetup, Error> {
         let (program, is_custom) = resolve_transport_program(transport_program)?;
         let isolated_scratch = tempfile::tempdir().map_err(|_| Error::ConfinementUnavailable)?;
         let isolated_schema = isolated_scratch.path().join("schema.json");
@@ -274,7 +284,7 @@ where
                 "E_FILESYSTEM_MOUNT_ERROR: failed to configure confined transport socket".into(),
             )
         })?;
-        Ok((
+        Ok(TransportSetup {
             program,
             is_custom,
             isolated_scratch,
@@ -282,19 +292,26 @@ where
             socket_path,
             token,
             listener,
-        ))
+        })
     })();
 
-    let (program, is_custom, isolated_scratch, isolated_schema, socket_path, token, listener) =
-        match setup {
-            Ok(v) => v,
-            Err(err) => {
-                return ConfinedOutcome {
-                    result: Err(err),
-                    observed_usage: None,
-                };
-            }
-        };
+    let TransportSetup {
+        program,
+        is_custom,
+        isolated_scratch,
+        isolated_schema,
+        socket_path,
+        token,
+        listener,
+    } = match setup {
+        Ok(v) => v,
+        Err(err) => {
+            return ConfinedOutcome {
+                result: Err(err),
+                observed_usage: None,
+            };
+        }
+    };
 
     let mut command = match build_confined_command(
         &program,

@@ -467,24 +467,22 @@ impl Antigravity<'_> {
                             observed_usage: confirmed_turn_usage,
                         });
                     }
-                    let (input_tokens, output_tokens) = transcript.usage.ok_or_else(|| {
-                        super::confined_transport::HostTurnError {
+                    let (input_tokens, output_tokens) =
+                        transcript.usage.ok_or(super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,
                             observed_usage: None,
-                        }
-                    })?;
+                        })?;
                     if input_tokens > remaining_input || output_tokens > remaining_output {
                         return Err(super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,
                             observed_usage: Some((input_tokens, output_tokens)),
                         });
                     }
-                    let reply = transcript.reply.ok_or_else(|| {
-                        super::confined_transport::HostTurnError {
+                    let reply =
+                        transcript.reply.ok_or(super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,
                             observed_usage: Some((input_tokens, output_tokens)),
-                        }
-                    })?;
+                        })?;
                     let reply_json = strip_markdown_json_fence(&reply).to_string();
                     Ok(super::confined_transport::HostTurnResult {
                         reply: reply_json,
