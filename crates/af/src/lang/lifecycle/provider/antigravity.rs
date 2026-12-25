@@ -262,6 +262,7 @@ impl Antigravity<'_> {
         call: &Call<'_>,
         arguments: &Value,
         deadline: Instant,
+        input_limit: u64,
         request_limit: usize,
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
@@ -364,9 +365,7 @@ impl Antigravity<'_> {
             fs::write(&host_deny_settings_path, host_deny_settings.to_string())
                 .map_err(|_| Error::ConfinementUnavailable)?;
             let target_schema = schema_override.unwrap_or(&config.result_schema);
-            let max_req = config
-                .max_request_bytes
-                .unwrap_or(af_connector::protocol::MAX_FRAME_BYTES - 1024);
+            let max_req = request_limit.min(af_connector::protocol::MAX_FRAME_BYTES - 1024);
             let mut turn_idx = 0_usize;
             let outcome = super::confined_transport::run_confined_with_host_transport(
                 "antigravity",
@@ -375,7 +374,8 @@ impl Antigravity<'_> {
                 &prompt,
                 target_schema,
                 max_req,
-                config.max_input_tokens,
+                input_limit,
+                config.max_output_tokens,
                 config.max_output_tokens,
                 config.max_stream_bytes,
                 deadline,
@@ -663,7 +663,14 @@ impl Adapter for Antigravity<'_> {
                 deadline,
                 request_limit,
                 |arguments, schema| {
-                    self.run_cli_turn(call, &arguments, deadline, request_limit, schema)
+                    self.run_cli_turn(
+                        call,
+                        &arguments,
+                        deadline,
+                        input_limit,
+                        request_limit,
+                        schema,
+                    )
                 },
             );
         }
@@ -674,7 +681,7 @@ impl Adapter for Antigravity<'_> {
             request_limit,
             self.local_git.as_ref(),
         )?;
-        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+        self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
     }
 }
 

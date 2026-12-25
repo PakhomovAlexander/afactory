@@ -43,6 +43,7 @@ use super::filesystem::{MaterializedWorkspace, build_confined_command};
 pub(super) const ENV_SOCKET: &str = "AF_CONFINED_TRANSPORT_SOCKET";
 pub(super) const ENV_TOKEN: &str = "AF_CONFINED_TRANSPORT_TOKEN";
 pub(super) const ENV_WORKSPACE_ROOT: &str = "AF_CONFINED_WORKSPACE_ROOT";
+pub(super) const ENV_WORKSPACE_CWD: &str = "AF_CONFINED_WORKSPACE_CWD";
 pub(super) const ENV_PROVIDER: &str = "AF_CONFINED_PROVIDER";
 
 const SOCKET_FILENAME: &str = "af-transport.sock";
@@ -55,7 +56,9 @@ const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 const MAX_SEARCH_FILES: usize = 1024;
 const MAX_TOOL_WALL: Duration = Duration::from_secs(15);
 const MAX_TOOL_ARGS: usize = 32;
-const MIN_OUTPUT_TOKENS_PER_TURN: u64 = 1;
+/// Worst-case fixed framing tokens added by provider CLIs (system headers,
+/// JSON schema wrapper, and role delimiters) on each inference dispatch.
+const PROVIDER_FRAMING_INPUT_OVERHEAD_TOKENS: u64 = 1024;
 
 #[derive(Debug, Clone)]
 pub(super) struct HostTurnResult {
@@ -159,13 +162,14 @@ impl UsageTracker {
     }
 }
 
-/// Conservative upper-bound estimate of prompt + schema input tokens used for
-/// pre-dispatch allowance reservation before each host inference call.
-fn estimate_request_input_tokens(prompt: &str, schema: &Value) -> u64 {
-    let schema_bytes = serde_json::to_vec(schema).map_or(0, |v| v.len());
+/// Conservative guaranteed upper bound on input tokens for a single host
+/// inference dispatch: worst-case 1 token per UTF-8 byte of prompt + schema,
+/// plus fixed provider framing overhead.
+fn conservative_input_token_upper_bound(prompt: &str, schema: &Value) -> (usize, u64) {
+    let schema_bytes = serde_json::to_vec(schema).map_or(usize::MAX, |v| v.len());
     let total_bytes = prompt.len().saturating_add(schema_bytes);
-    // Conservative ~3 bytes/token + fixed protocol framing overhead.
-    (total_bytes as u64).div_ceil(3).saturating_add(64)
+    let upper_tokens = (total_bytes as u64).saturating_add(PROVIDER_FRAMING_INPUT_OVERHEAD_TOKENS);
+    (total_bytes, upper_tokens)
 }
 
 fn generate_ephemeral_token() -> Result<String, Error> {
@@ -238,6 +242,7 @@ pub(super) fn run_confined_with_host_transport<F>(
     max_request_bytes: usize,
     max_input_tokens: u64,
     max_output_tokens: u64,
+    per_turn_output_upper_bound: u64,
     max_stream_bytes: usize,
     deadline: Instant,
     cancellation: &AtomicBool,
@@ -332,6 +337,7 @@ where
         .env(ENV_SOCKET, &socket_path)
         .env(ENV_TOKEN, &token)
         .env(ENV_WORKSPACE_ROOT, &workspace.root_path)
+        .env(ENV_WORKSPACE_CWD, &workspace.cwd)
         .env(ENV_PROVIDER, provider_name);
     if !is_custom {
         command.args(["lang", "internal-confined-worker"]);
@@ -370,9 +376,11 @@ where
                             &mut stream,
                             &expected_token,
                             max_frame_bytes,
+                            max_request_bytes,
                             &mut tracker,
                             max_input_tokens,
                             max_output_tokens,
+                            per_turn_output_upper_bound,
                             &mut host_turn,
                             &mut fatal_error,
                         );
@@ -469,6 +477,7 @@ pub(super) fn run_confined_with_host_transport<F>(
     _max_request_bytes: usize,
     _max_input_tokens: u64,
     _max_output_tokens: u64,
+    _per_turn_output_upper_bound: u64,
     _max_stream_bytes: usize,
     _deadline: Instant,
     _cancellation: &AtomicBool,
@@ -492,9 +501,11 @@ fn handle_transport_connection<F>(
     stream: &mut std::os::unix::net::UnixStream,
     expected_token: &str,
     max_frame_bytes: usize,
+    max_request_bytes: usize,
     tracker: &mut UsageTracker,
     max_input_tokens: u64,
     max_output_tokens: u64,
+    per_turn_output_upper_bound: u64,
     host_turn: &mut F,
     fatal_error: &mut Option<Error>,
 ) -> TransportResponse
@@ -537,19 +548,32 @@ where
         };
     }
 
-    // Pre-dispatch remaining allowance reservation: refuse BEFORE calling the
-    // provider if the expanded request cannot fit in the remaining input or
-    // output budget.
+    // Pre-dispatch remaining allowance reservation: fail closed BEFORE calling
+    // the provider if the worst-case input bound (1 token/byte + framing) or
+    // worst-case single-turn output bound cannot fit in the remaining Attempt
+    // reservation.
+    if per_turn_output_upper_bound == 0 {
+        *fatal_error = Some(Error::InvalidDeclaration);
+        return TransportResponse {
+            ok: false,
+            reply: None,
+            error: Some("invalid zero per-turn output upper bound".into()),
+        };
+    }
     let remaining_input = max_input_tokens.saturating_sub(tracker.input_tokens);
     let remaining_output = max_output_tokens.saturating_sub(tracker.output_tokens);
-    let estimated_input = estimate_request_input_tokens(&req.prompt, &req.schema);
-    if estimated_input > remaining_input || remaining_output < MIN_OUTPUT_TOKENS_PER_TURN {
+    let (request_bytes, input_upper_bound) =
+        conservative_input_token_upper_bound(&req.prompt, &req.schema);
+    if request_bytes > max_request_bytes
+        || input_upper_bound > remaining_input
+        || remaining_output < per_turn_output_upper_bound
+    {
         *fatal_error = Some(Error::InvalidResult);
         return TransportResponse {
             ok: false,
             reply: None,
             error: Some(format!(
-                "pre-dispatch token allowance exhausted (estimated_input={estimated_input}, remaining_input={remaining_input}, remaining_output={remaining_output})"
+                "pre-dispatch token allowance exhausted (request_bytes={request_bytes}, max_request_bytes={max_request_bytes}, input_upper_bound={input_upper_bound}, remaining_input={remaining_input}, per_turn_output_upper_bound={per_turn_output_upper_bound}, remaining_output={remaining_output})"
             )),
         };
     }
@@ -684,10 +708,17 @@ fn step_envelope_schema(final_schema: &Value) -> Value {
     })
 }
 
-fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+fn resolve_confined_path(root: &Path, base_cwd: &Path, rel: &str) -> Result<PathBuf, String> {
+    let canonical_root =
+        fs::canonicalize(root).map_err(|_| "invalid workspace root".to_string())?;
+    let canonical_base =
+        fs::canonicalize(base_cwd).map_err(|_| "invalid workspace cwd".to_string())?;
+    if !canonical_base.starts_with(&canonical_root) {
+        return Err("workspace cwd outside confined workspace is forbidden".into());
+    }
     let trimmed = rel.trim();
     let candidate = if trimmed.is_empty() || trimmed == "." {
-        root.to_path_buf()
+        canonical_base
     } else {
         let rel_path = Path::new(trimmed);
         if rel_path.is_absolute() {
@@ -701,10 +732,8 @@ fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
                 return Err("path traversal outside confined workspace is forbidden".into());
             }
         }
-        root.join(rel_path)
+        canonical_base.join(rel_path)
     };
-    let canonical_root =
-        fs::canonicalize(root).map_err(|_| "invalid workspace root".to_string())?;
     let canonical_target =
         fs::canonicalize(&candidate).map_err(|_| format!("path not found: {trimmed}"))?;
     if !canonical_target.starts_with(&canonical_root) {
@@ -828,10 +857,14 @@ fn resolve_system_tool(name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-fn execute_worker_action(root: &Path, action: &WorkerAction) -> Result<String, String> {
+fn execute_worker_action(
+    root: &Path,
+    default_cwd: &Path,
+    action: &WorkerAction,
+) -> Result<String, String> {
     match action {
         WorkerAction::ListDir { path } => {
-            let target = resolve_confined_path(root, path)?;
+            let target = resolve_confined_path(root, default_cwd, path)?;
             let mut entries = Vec::new();
             let rd = fs::read_dir(&target).map_err(|e| format!("read_dir failed: {e}"))?;
             for entry in rd {
@@ -856,7 +889,7 @@ fn execute_worker_action(root: &Path, action: &WorkerAction) -> Result<String, S
             offset_lines,
             max_lines,
         } => {
-            let target = resolve_confined_path(root, path)?;
+            let target = resolve_confined_path(root, default_cwd, path)?;
             let meta = fs::metadata(&target).map_err(|e| format!("metadata failed: {e}"))?;
             if !meta.is_file() {
                 return Err("target is not a regular file".into());
@@ -882,7 +915,7 @@ fn execute_worker_action(root: &Path, action: &WorkerAction) -> Result<String, S
             }
             let canonical_root =
                 fs::canonicalize(root).map_err(|_| "invalid workspace root".to_string())?;
-            let target = resolve_confined_path(root, path)?;
+            let target = resolve_confined_path(root, default_cwd, path)?;
             let limit = (*max_matches).clamp(1, MAX_SEARCH_MATCHES);
             let mut matches = Vec::new();
             let mut stack = vec![target];
@@ -930,8 +963,8 @@ fn execute_worker_action(root: &Path, action: &WorkerAction) -> Result<String, S
         WorkerAction::RunTool { program, args, cwd } => {
             let exe = validate_readonly_tool(program, args)?;
             let workdir = match cwd.as_deref() {
-                Some(rel) => resolve_confined_path(root, rel)?,
-                None => fs::canonicalize(root).map_err(|_| "invalid workspace root".to_string())?,
+                Some(rel) => resolve_confined_path(root, default_cwd, rel)?,
+                None => resolve_confined_path(root, default_cwd, ".")?,
             };
             let mut cmd = Command::new(&exe);
             cmd.env_clear()
@@ -1039,6 +1072,16 @@ pub(crate) fn run_internal_confined_worker(schema_path: &Path, _provider: &str) 
                 std::env::var_os(ENV_WORKSPACE_ROOT)
                     .ok_or_else(|| format!("missing {ENV_WORKSPACE_ROOT}"))?,
             );
+            let workspace_cwd = std::env::var_os(ENV_WORKSPACE_CWD)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace_root.clone());
+            let canonical_root = fs::canonicalize(&workspace_root)
+                .map_err(|_| "invalid confined workspace root".to_string())?;
+            let canonical_cwd = fs::canonicalize(&workspace_cwd)
+                .map_err(|_| "invalid confined workspace cwd".to_string())?;
+            if !canonical_cwd.starts_with(&canonical_root) {
+                return Err("confined workspace cwd escapes workspace root".into());
+            }
             let raw_schema = fs::read_to_string(schema_path)
                 .map_err(|e| format!("failed to read schema: {e}"))?;
             let final_schema: Value = serde_json::from_str(&raw_schema)
@@ -1079,10 +1122,11 @@ pub(crate) fn run_internal_confined_worker(schema_path: &Path, _provider: &str) 
                             .map_err(|e| format!("serialize final result: {e}"));
                     }
                     other => {
-                        let output = match execute_worker_action(&workspace_root, &other) {
-                            Ok(text) => text,
-                            Err(err) => format!("TOOL_ERROR: {err}"),
-                        };
+                        let output =
+                            match execute_worker_action(&canonical_root, &canonical_cwd, &other) {
+                                Ok(text) => text,
+                                Err(err) => format!("TOOL_ERROR: {err}"),
+                            };
                         transcript.push_str(&format!("\n[STEP {} RESULT]\n{}\n", step + 1, output));
                     }
                 }
@@ -1215,6 +1259,7 @@ print(ok_resp["reply"])
             "initial prompt",
             &schema,
             65536,
+            4096,
             1000,
             1000,
             65536,
@@ -1222,7 +1267,7 @@ print(ok_resp["reply"])
             &cancel,
             |turn_prompt, _turn_schema, rem_in, rem_out| {
                 assert!(turn_prompt.contains("hello-from-ro-mount"));
-                assert_eq!(rem_in, 1000);
+                assert_eq!(rem_in, 4096);
                 assert_eq!(rem_out, 1000);
                 Ok(HostTurnResult {
                     reply: json!({"seen": "hello-from-ro-mount"}).to_string(),
@@ -1288,7 +1333,8 @@ print('{"seen":"ok"}')
             "initial",
             &schema,
             65536,
-            250,
+            4096,
+            100,
             100,
             65536,
             deadline,
@@ -1302,7 +1348,7 @@ print('{"seen":"ok"}')
                 })
             },
         );
-        // Second turn requires ~170 estimated input tokens but only 50 remain -> refused pre-dispatch!
+        // Second turn requires per_turn_output_upper_bound=100 but only 60 output tokens remain -> refused pre-dispatch!
         assert_eq!(calls, 1, "second host turn must be blocked pre-dispatch");
         assert!(outcome.result.is_err());
         assert_eq!(
@@ -1315,22 +1361,37 @@ print('{"seen":"ok"}')
     }
 
     #[test]
-    fn readonly_tool_allowlist_permits_git_log_and_find_and_blocks_mutations() {
+    fn readonly_tool_allowlist_and_declared_cwd_confinement() {
         let (_art_dir, ws) = make_test_workspace();
+        let docs_cwd = ws.root_path.join("docs");
         let ok_find = execute_worker_action(
             &ws.root_path,
+            &docs_cwd,
             &WorkerAction::RunTool {
                 program: "find".into(),
                 args: vec![".".into(), "-name".into(), "notes.txt".into()],
                 cwd: None,
             },
         )
-        .expect("read-only find should succeed");
-        assert!(ok_find.contains("notes.txt"));
+        .expect("read-only find in declared cwd should succeed");
+        assert!(ok_find.contains("./notes.txt"));
+
+        let ok_read = execute_worker_action(
+            &ws.root_path,
+            &docs_cwd,
+            &WorkerAction::ReadFile {
+                path: "notes.txt".into(),
+                offset_lines: 0,
+                max_lines: 10,
+            },
+        )
+        .expect("relative read_file in declared cwd should succeed");
+        assert!(ok_read.contains("hello-from-ro-mount"));
 
         assert!(
             execute_worker_action(
                 &ws.root_path,
+                &docs_cwd,
                 &WorkerAction::RunTool {
                     program: "find".into(),
                     args: vec![".".into(), "-delete".into()],
@@ -1342,6 +1403,7 @@ print('{"seen":"ok"}')
         assert!(
             execute_worker_action(
                 &ws.root_path,
+                &docs_cwd,
                 &WorkerAction::RunTool {
                     program: "git".into(),
                     args: vec!["push".into()],
@@ -1353,6 +1415,7 @@ print('{"seen":"ok"}')
         assert!(
             execute_worker_action(
                 &ws.root_path,
+                &docs_cwd,
                 &WorkerAction::RunTool {
                     program: "git".into(),
                     args: vec!["status".into(), "-c".into(), "core.editor=evil".into()],
