@@ -772,10 +772,8 @@ mod tests {
             hex_lower(&h.finalize())
         };
         let art_dir = tempfile::tempdir().unwrap();
-        let art_sub = art_dir.path().join("artifact");
-        fs::create_dir_all(&art_sub).unwrap();
         fs::write(
-            art_sub.join(&digest_bytes),
+            art_dir.path().join(&digest_bytes),
             b"hello-from-ro-mount\nline-two\n",
         )
         .unwrap();
