@@ -71,6 +71,8 @@ pub(super) struct Configuration {
     #[serde(default)]
     antigravity: BTreeMap<String, provider::antigravity::Configuration>,
     #[serde(default)]
+    claude_subscriptions: BTreeMap<String, provider::claude_subscription::Configuration>,
+    #[serde(default)]
     local_repositories: BTreeMap<String, local_git::Configuration>,
     #[serde(default)]
     github_publication: BTreeMap<String, publication::Configuration>,
@@ -2116,6 +2118,22 @@ impl BoundExecution {
                             config.local_repositories.get(&run.repository),
                         )?,
                     );
+                } else if pin.environment.provider(id).is_some_and(|provider| {
+                    provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
+                }) {
+                    let route = config
+                        .claude_subscriptions
+                        .get(id)
+                        .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
+                    providers.insert(
+                        id.into(),
+                        route.declaration(
+                            id,
+                            run,
+                            pin,
+                            config.local_repositories.get(&run.repository),
+                        )?,
+                    );
                 } else if let Some(provider) = config
                     .providers
                     .get(id)
@@ -2435,6 +2453,7 @@ impl BoundExecution {
             .collect::<Result<_>>()?;
         let mut subscriptions = BTreeMap::new();
         let mut antigravity = BTreeMap::new();
+        let mut claude_subscriptions = BTreeMap::new();
         let mut api_providers = BTreeMap::new();
         for (id, pinned) in &self.policy.providers {
             if pin.environment.provider(id).is_some_and(|provider| {
@@ -2475,6 +2494,26 @@ impl BoundExecution {
                     return Err(refused("AFL Antigravity route differs from the signed run"));
                 }
                 antigravity.insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
+            } else if pin.environment.provider(id).is_some_and(|provider| {
+                provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
+            }) {
+                let route = config
+                    .claude_subscriptions
+                    .get(id)
+                    .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
+                let live = route.declaration(
+                    id,
+                    run,
+                    pin,
+                    config.local_repositories.get(&run.repository),
+                )?;
+                if &live != pinned {
+                    return Err(refused(
+                        "AFL Claude subscription route differs from the signed run",
+                    ));
+                }
+                claude_subscriptions
+                    .insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
             } else {
                 let repository = config.local_repositories.get(&run.repository);
                 let config = config
@@ -2531,6 +2570,7 @@ impl BoundExecution {
             providers: api_providers,
             subscriptions,
             antigravity,
+            claude_subscriptions,
             publication,
             clock_contracts,
             settlement_sources: &self.settlement_sources,
@@ -2563,6 +2603,13 @@ pub(super) struct Runtime<'a> {
     subscriptions:
         BTreeMap<&'a str, (provider::codex_subscription::Subscription<'a>, OperationPin)>,
     antigravity: BTreeMap<&'a str, (provider::antigravity::Antigravity<'a>, OperationPin)>,
+    claude_subscriptions: BTreeMap<
+        &'a str,
+        (
+            provider::claude_subscription::ClaudeSubscription<'a>,
+            OperationPin,
+        ),
+    >,
     publication: Option<publication::GitHubPublication<'a>>,
     clock_contracts: BTreeMap<&'a str, ClockContract>,
     settlement_sources: &'a BTreeMap<String, PathBuf>,
@@ -2793,6 +2840,9 @@ impl Host for Runtime<'_> {
             if let Some((adapter, declaration)) = self.antigravity.get(id) {
                 return Ok((adapter, declaration));
             }
+            if let Some((adapter, declaration)) = self.claude_subscriptions.get(id) {
+                return Ok((adapter, declaration));
+            }
             let (adapter, declaration) = self
                 .providers
                 .get(id)
@@ -2830,6 +2880,9 @@ impl Host for Runtime<'_> {
                 return adapter.authorize(self.trust, run, call);
             }
             if let Some((adapter, _)) = self.antigravity.get(id) {
+                return adapter.authorize(self.trust, run, call);
+            }
+            if let Some((adapter, _)) = self.claude_subscriptions.get(id) {
                 return adapter.authorize(self.trust, run, call);
             }
             let (adapter, _) = self
@@ -6878,6 +6931,7 @@ int main(int argc, char **argv) {
             providers: BTreeMap::new(),
             codex_subscriptions: BTreeMap::new(),
             antigravity: BTreeMap::new(),
+            claude_subscriptions: BTreeMap::new(),
             local_repositories: BTreeMap::new(),
             github_publication: BTreeMap::new(),
             bench_harness: None,
@@ -6973,6 +7027,7 @@ protected_paths = []
             providers: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             antigravity: BTreeMap::new(),
+            claude_subscriptions: BTreeMap::new(),
             publication: None,
             bench_harness: None,
             clock_contracts: BTreeMap::from([(watch_op, contract)]),

@@ -62,11 +62,21 @@
             }
           },
           {
+            "if": {"properties": {"backend": {"const": "claude-subscription"}}},
+            "then": {
+              "properties": {
+                "endpoint": {"const": "claude-cli"},
+                "max_attempt_cost_usd": {"const": 0},
+                "budget_enforcement": {"const": "soft_per_attempt"}
+              }
+            }
+          },
+          {
             "if": {
               "not": {
                 "properties": {
                   "backend": {
-                    "enum": ["codex-subscription", "antigravity"]
+                    "enum": ["codex-subscription", "antigravity", "claude-subscription"]
                   }
                 }
               }

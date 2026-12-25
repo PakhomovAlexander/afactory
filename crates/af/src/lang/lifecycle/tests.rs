@@ -17,6 +17,9 @@ mod codex_subscription_cases;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod antigravity_cases;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod claude_subscription_cases;
+
 const STARTER: &str = "principal:starter";
 const APPROVER: &str = "principal:approver";
 const SIMPLE: &str = r#"afl 1

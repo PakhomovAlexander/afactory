@@ -36,6 +36,7 @@ use super::{
 use crate::lang::config::{BudgetEnforcement, Provider};
 
 pub(super) mod antigravity;
+pub(super) mod claude_subscription;
 mod codex;
 pub(super) mod codex_subscription;
 mod context;

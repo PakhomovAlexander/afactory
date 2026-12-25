@@ -138,7 +138,7 @@ impl Configuration {
             ));
         }
         let adapter_digest = if let Some(implementer) = &self.implementer {
-            implementer.admit_antigravity(settings)?;
+            implementer.admit_model(settings)?;
             let repository =
                 repository.ok_or_else(|| refused("missing AFL implementer repository"))?;
             digest(
@@ -501,7 +501,7 @@ fn is_safe_conversation_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn value_carries_auth_material(value: &Value) -> bool {
+pub(super) fn value_carries_auth_material(value: &Value) -> bool {
     match value {
         Value::String(text) => af_telemetry::redact::carries_auth_material(text.as_bytes()),
         Value::Array(items) => items.iter().any(value_carries_auth_material),

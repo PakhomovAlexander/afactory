@@ -83,9 +83,9 @@ impl Configuration {
         self.admit_directory()
     }
 
-    pub(super) fn admit_antigravity(&self, settings: &Provider) -> super::Result<()> {
+    pub(super) fn admit_model(&self, settings: &Provider) -> super::Result<()> {
         if settings.model.is_empty() {
-            return Err(refused("invalid AFL Antigravity implementer declaration"));
+            return Err(refused("invalid AFL implementer declaration"));
         }
         self.admit_directory()
     }
@@ -356,6 +356,9 @@ fn check_action_schema(tree_ref: &str) -> Value {
     })
 }
 
+/// Add one turn to what the attempt is known to have used. A later turn without counters leaves
+/// the earlier sum in place. That releases nothing: a failed attempt is charged the larger of its
+/// reservation and this sum, and an attempt completes only if every turn reported its usage.
 fn collect_turn_usage(
     total: &mut Option<Allowance>,
     outcome: reducer::Result<(Value, Option<Allowance>)>,
