@@ -184,8 +184,13 @@ where
         )
     })?;
 
-    let mut command =
-        build_confined_command(&program, workspace, isolated_scratch.path(), deadline, cancellation)?;
+    let mut command = build_confined_command(
+        &program,
+        workspace,
+        isolated_scratch.path(),
+        deadline,
+        cancellation,
+    )?;
     command
         .env(ENV_SOCKET, &socket_path)
         .env(ENV_TOKEN, &token)
@@ -275,7 +280,8 @@ where
 
     workspace.verify_integrity()?;
     let (input_tokens, output_tokens, turns) = host_outcome?;
-    if !capture.status.as_ref().is_ok_and(|exit| exit.success()) || capture.truncation.is_truncated()
+    if !capture.status.as_ref().is_ok_and(|exit| exit.success())
+        || capture.truncation.is_truncated()
     {
         let stderr = String::from_utf8_lossy(&capture.stderr).trim().to_string();
         if !stderr.is_empty() && !af_telemetry::redact::carries_auth_material(stderr.as_bytes()) {
@@ -505,7 +511,8 @@ fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
         }
         root.join(rel_path)
     };
-    let canonical_root = fs::canonicalize(root).map_err(|_| "invalid workspace root".to_string())?;
+    let canonical_root =
+        fs::canonicalize(root).map_err(|_| "invalid workspace root".to_string())?;
     let canonical_target =
         fs::canonicalize(&candidate).map_err(|_| format!("path not found: {trimmed}"))?;
     if !canonical_target.starts_with(&canonical_root) {
@@ -656,8 +663,8 @@ fn call_host_transport(
     reader
         .read_line(&mut line)
         .map_err(|e| format!("read transport response: {e}"))?;
-    let resp: TransportResponse = serde_json::from_str(line.trim())
-        .map_err(|e| format!("decode transport response: {e}"))?;
+    let resp: TransportResponse =
+        serde_json::from_str(line.trim()).map_err(|e| format!("decode transport response: {e}"))?;
     if !resp.ok {
         return Err(resp
             .error
@@ -679,11 +686,9 @@ pub(crate) fn run_internal_confined_worker(schema_path: &Path, _provider: &str) 
     {
         let result = (|| -> Result<String, String> {
             let socket_path = PathBuf::from(
-                std::env::var_os(ENV_SOCKET)
-                    .ok_or_else(|| format!("missing {ENV_SOCKET}"))?,
+                std::env::var_os(ENV_SOCKET).ok_or_else(|| format!("missing {ENV_SOCKET}"))?,
             );
-            let token =
-                std::env::var(ENV_TOKEN).map_err(|_| format!("missing {ENV_TOKEN}"))?;
+            let token = std::env::var(ENV_TOKEN).map_err(|_| format!("missing {ENV_TOKEN}"))?;
             let workspace_root = PathBuf::from(
                 std::env::var_os(ENV_WORKSPACE_ROOT)
                     .ok_or_else(|| format!("missing {ENV_WORKSPACE_ROOT}"))?,
@@ -730,11 +735,7 @@ pub(crate) fn run_internal_confined_worker(schema_path: &Path, _provider: &str) 
                             Ok(text) => text,
                             Err(err) => format!("TOOL_ERROR: {err}"),
                         };
-                        transcript.push_str(&format!(
-                            "\n[STEP {} RESULT]\n{}\n",
-                            step + 1,
-                            output
-                        ));
+                        transcript.push_str(&format!("\n[STEP {} RESULT]\n{}\n", step + 1, output));
                     }
                 }
             }
