@@ -368,7 +368,7 @@ impl Antigravity<'_> {
                 .max_request_bytes
                 .unwrap_or(af_connector::protocol::MAX_FRAME_BYTES - 1024);
             let mut turn_idx = 0_usize;
-            let exec = super::confined_transport::run_confined_with_host_transport(
+            let outcome = super::confined_transport::run_confined_with_host_transport(
                 "antigravity",
                 config.confined_transport.as_deref(),
                 ws,
@@ -380,19 +380,19 @@ impl Antigravity<'_> {
                 config.max_stream_bytes,
                 deadline,
                 call.cancellation,
-                |turn_prompt, turn_schema| {
+                |turn_prompt, turn_schema, remaining_input, remaining_output| {
                     turn_idx += 1;
                     let turn_schema_path =
                         scratch.path().join(format!("turn-schema-{turn_idx}.json"));
-                    let turn_schema_bytes =
-                        serde_json::to_vec(turn_schema).map_err(|_| Error::InvalidDeclaration)?;
+                    let turn_schema_bytes = serde_json::to_vec(turn_schema)
+                        .map_err(|_| super::confined_transport::HostTurnError::from(Error::InvalidDeclaration))?;
                     fs::write(&turn_schema_path, &turn_schema_bytes)
-                        .map_err(|_| Error::ConfinementUnavailable)?;
+                        .map_err(|_| super::confined_transport::HostTurnError::from(Error::ConfinementUnavailable))?;
                     let mut turn_stdin = serde_json::to_vec(&json!({
                         "event": "user",
                         "message": { "content": turn_prompt }
                     }))
-                    .map_err(|_| Error::InvalidDeclaration)?;
+                    .map_err(|_| super::confined_transport::HostTurnError::from(Error::InvalidDeclaration))?;
                     turn_stdin.push(b'\n');
 
                     let mut host_cmd = Command::new(&config.executable);
@@ -441,20 +441,43 @@ impl Antigravity<'_> {
                         && transcript.init_seen
                         && transcript.model_verified
                         && transcript.completed;
+                    let confirmed_turn_usage = (!capture.truncation.is_truncated()
+                        && !transcript.usage_ambiguous)
+                        .then_some(transcript.usage)
+                        .flatten();
                     if !clean_turn {
-                        if let Some(diagnostic) = exec_turn_failure_diagnostic(
+                        let error = if let Some(diagnostic) = exec_turn_failure_diagnostic(
                             "Antigravity",
                             &capture.status,
                             &capture.stderr,
                             None,
                         ) {
-                            return Err(Error::AgentDiagnostic(diagnostic));
-                        }
-                        return Err(Error::InvalidResult);
+                            Error::AgentDiagnostic(diagnostic)
+                        } else {
+                            Error::InvalidResult
+                        };
+                        return Err(super::confined_transport::HostTurnError {
+                            error,
+                            observed_usage: confirmed_turn_usage,
+                        });
                     }
                     let (input_tokens, output_tokens) =
-                        transcript.usage.ok_or(Error::InvalidResult)?;
-                    let reply = transcript.reply.ok_or(Error::InvalidResult)?;
+                        transcript.usage.ok_or_else(|| super::confined_transport::HostTurnError {
+                            error: Error::InvalidResult,
+                            observed_usage: None,
+                        })?;
+                    if input_tokens > remaining_input || output_tokens > remaining_output {
+                        return Err(super::confined_transport::HostTurnError {
+                            error: Error::InvalidResult,
+                            observed_usage: Some((input_tokens, output_tokens)),
+                        });
+                    }
+                    let reply = transcript.reply.ok_or_else(|| {
+                        super::confined_transport::HostTurnError {
+                            error: Error::InvalidResult,
+                            observed_usage: Some((input_tokens, output_tokens)),
+                        }
+                    })?;
                     let reply_json = strip_markdown_json_fence(&reply).to_string();
                     Ok(super::confined_transport::HostTurnResult {
                         reply: reply_json,
@@ -462,16 +485,9 @@ impl Antigravity<'_> {
                         output_tokens,
                     })
                 },
-            )?;
-            let total_tokens = exec
-                .input_tokens
-                .checked_add(exec.output_tokens)
-                .ok_or(Error::InvalidResult)?;
-            let confirmed_usage = Some(Allowance {
-                cost_microusd: 0,
-                tokens: total_tokens,
-            });
+            );
             let result = (|| {
+                let exec = outcome.result?;
                 if exec.reply.len() > config.max_result_bytes {
                     return Err(Error::InvalidResult.into());
                 }
@@ -494,7 +510,7 @@ impl Antigravity<'_> {
                 }
                 Ok(value)
             })();
-            return super::with_observed_usage(result, confirmed_usage);
+            return super::with_observed_usage(result, outcome.observed_usage);
         }
         let mut command = Command::new(&config.executable);
         command

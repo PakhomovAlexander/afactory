@@ -5,21 +5,26 @@
 //!   Runs with zero provider credentials, zero host environment, zero network,
 //!   a kernel read-only bind mount of `<attempt_root>`, and a private writable
 //!   `$TMPDIR` (`isolated_scratch`). Executes strictly read-only workspace
-//!   inspection actions (`list_dir`, `read_file`, `search_text`) inside
+//!   inspection actions — including native read-only CLI tools (`git`, `rg`,
+//!   `find`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `stat`) as well as
+//!   built-in `list_dir`/`read_file`/`search_text` — strictly inside
 //!   `AF_CONFINED_WORKSPACE_ROOT` and calls the host for LLM inference turns
 //!   exclusively over a host-owned per-attempt Unix domain socket (`AF_UNIX`)
 //!   authenticated by an ephemeral per-attempt capability token.
 //! - **Host transport server (outside `bwrap`)**:
 //!   Listens on `<isolated_scratch>/af-transport.sock` (mode `0600`), validates
-//!   the per-attempt token in constant time, enforces request size and turn
-//!   ceilings, invokes the admitted host provider in strictly tool-less,
-//!   zero-filesystem mode using host-held credentials, redacts any leaked auth
-//!   material, and tracks real host-observed token usage across all turns.
+//!   the per-attempt token in constant time, enforces request size, turn
+//!   ceilings, and **pre-dispatch remaining input/output token allowance**
+//!   before invoking the admitted host provider in strictly tool-less,
+//!   zero-filesystem mode using host-held credentials. Accumulates and
+//!   propagates observed token usage on **every** exit path (both success and
+//!   failure), preserving unknown usage as unknown.
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -29,6 +34,7 @@ use std::{
 
 use af_connector::Error;
 use af_process::{ExitPolicy, run_supervised_captured_bounded_until};
+use afl_engine::reducer::execution::Allowance;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -47,6 +53,9 @@ const MAX_SEARCH_MATCHES: usize = 100;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_SEARCH_FILE_BYTES: u64 = 512 * 1024;
 const MAX_SEARCH_FILES: usize = 1024;
+const MAX_TOOL_WALL: Duration = Duration::from_secs(15);
+const MAX_TOOL_ARGS: usize = 32;
+const MIN_OUTPUT_TOKENS_PER_TURN: u64 = 1;
 
 #[derive(Debug, Clone)]
 pub(super) struct HostTurnResult {
@@ -55,13 +64,40 @@ pub(super) struct HostTurnResult {
     pub(super) output_tokens: u64,
 }
 
+#[derive(Debug)]
+pub(super) struct HostTurnError {
+    pub(super) error: Error,
+    /// Observed `(input_tokens, output_tokens)` if the provider reported confirmed
+    /// usage before failing; `None` if usage is unknown/ambiguous.
+    pub(super) observed_usage: Option<(u64, u64)>,
+}
+
+impl From<Error> for HostTurnError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            observed_usage: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ConfinedExecution {
     pub(super) reply: String,
+    #[cfg(test)]
     pub(super) input_tokens: u64,
+    #[cfg(test)]
     pub(super) output_tokens: u64,
     #[cfg(test)]
     pub(super) turns: usize,
+}
+
+/// Outcome of a confined transport run, always carrying any host-observed usage
+/// so failed attempts never discard confirmed provider spend.
+#[derive(Debug)]
+pub(super) struct ConfinedOutcome {
+    pub(super) result: Result<ConfinedExecution, Error>,
+    pub(super) observed_usage: Option<Allowance>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,6 +116,56 @@ struct TransportResponse {
     reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+#[derive(Default)]
+struct UsageTracker {
+    input_tokens: u64,
+    output_tokens: u64,
+    turns: usize,
+    unknown: bool,
+    any_observed: bool,
+}
+
+impl UsageTracker {
+    fn record_observed(&mut self, input: u64, output: u64) -> bool {
+        let Some(next_in) = self.input_tokens.checked_add(input) else {
+            self.unknown = true;
+            return false;
+        };
+        let Some(next_out) = self.output_tokens.checked_add(output) else {
+            self.unknown = true;
+            return false;
+        };
+        self.input_tokens = next_in;
+        self.output_tokens = next_out;
+        self.any_observed = true;
+        true
+    }
+
+    fn mark_unknown(&mut self) {
+        self.unknown = true;
+    }
+
+    fn allowance(&self) -> Option<Allowance> {
+        if self.unknown || !self.any_observed {
+            return None;
+        }
+        let tokens = self.input_tokens.checked_add(self.output_tokens)?;
+        Some(Allowance {
+            cost_microusd: 0,
+            tokens,
+        })
+    }
+}
+
+/// Conservative upper-bound estimate of prompt + schema input tokens used for
+/// pre-dispatch allowance reservation before each host inference call.
+fn estimate_request_input_tokens(prompt: &str, schema: &Value) -> u64 {
+    let schema_bytes = serde_json::to_vec(schema).map_or(0, |v| v.len());
+    let total_bytes = prompt.len().saturating_add(schema_bytes);
+    // Conservative ~3 bytes/token + fixed protocol framing overhead.
+    (total_bytes as u64).div_ceil(3).saturating_add(64)
 }
 
 fn generate_ephemeral_token() -> Result<String, Error> {
@@ -138,6 +224,9 @@ fn resolve_transport_program(custom: Option<&Path>) -> Result<(PathBuf, bool), E
 
 /// Run a filesystem-enabled turn using the separated host-managed provider
 /// transport channel over a per-attempt Unix domain socket (`AF_UNIX`).
+///
+/// Always returns `ConfinedOutcome` with `observed_usage` so failed attempts
+/// still report confirmed host spend to the caller.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_confined_with_host_transport<F>(
@@ -153,45 +242,75 @@ pub(super) fn run_confined_with_host_transport<F>(
     deadline: Instant,
     cancellation: &AtomicBool,
     mut host_turn: F,
-) -> Result<ConfinedExecution, Error>
+) -> ConfinedOutcome
 where
-    F: FnMut(&str, &Value) -> Result<HostTurnResult, Error> + Send,
+    F: FnMut(&str, &Value, u64, u64) -> Result<HostTurnResult, HostTurnError> + Send,
 {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
-    let (program, is_custom) = resolve_transport_program(transport_program)?;
-    let isolated_scratch = tempfile::tempdir().map_err(|_| Error::ConfinementUnavailable)?;
-    let isolated_schema = isolated_scratch.path().join("schema.json");
-    let schema_bytes = serde_json::to_vec(schema).map_err(|_| Error::InvalidDeclaration)?;
-    fs::write(&isolated_schema, &schema_bytes).map_err(|_| Error::ConfinementUnavailable)?;
+    let setup = (|| -> Result<(PathBuf, bool, tempfile::TempDir, PathBuf, PathBuf, String, UnixListener), Error> {
+        let (program, is_custom) = resolve_transport_program(transport_program)?;
+        let isolated_scratch = tempfile::tempdir().map_err(|_| Error::ConfinementUnavailable)?;
+        let isolated_schema = isolated_scratch.path().join("schema.json");
+        let schema_bytes = serde_json::to_vec(schema).map_err(|_| Error::InvalidDeclaration)?;
+        fs::write(&isolated_schema, &schema_bytes).map_err(|_| Error::ConfinementUnavailable)?;
 
-    let socket_path = isolated_scratch.path().join(SOCKET_FILENAME);
-    let token = generate_ephemeral_token()?;
-    let listener = UnixListener::bind(&socket_path).map_err(|_| {
-        Error::AgentDiagnostic(
-            "E_FILESYSTEM_MOUNT_ERROR: failed to bind host-managed confined transport socket"
-                .into(),
-        )
-    })?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|_| {
-        Error::AgentDiagnostic(
-            "E_FILESYSTEM_MOUNT_ERROR: failed to restrict confined transport socket permissions"
-                .into(),
-        )
-    })?;
-    listener.set_nonblocking(true).map_err(|_| {
-        Error::AgentDiagnostic(
-            "E_FILESYSTEM_MOUNT_ERROR: failed to configure confined transport socket".into(),
-        )
-    })?;
+        let socket_path = isolated_scratch.path().join(SOCKET_FILENAME);
+        let token = generate_ephemeral_token()?;
+        let listener = UnixListener::bind(&socket_path).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to bind host-managed confined transport socket"
+                    .into(),
+            )
+        })?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to restrict confined transport socket permissions"
+                    .into(),
+            )
+        })?;
+        listener.set_nonblocking(true).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to configure confined transport socket".into(),
+            )
+        })?;
+        Ok((
+            program,
+            is_custom,
+            isolated_scratch,
+            isolated_schema,
+            socket_path,
+            token,
+            listener,
+        ))
+    })();
 
-    let mut command = build_confined_command(
+    let (program, is_custom, isolated_scratch, isolated_schema, socket_path, token, listener) =
+        match setup {
+            Ok(v) => v,
+            Err(err) => {
+                return ConfinedOutcome {
+                    result: Err(err),
+                    observed_usage: None,
+                };
+            }
+        };
+
+    let mut command = match build_confined_command(
         &program,
         workspace,
         isolated_scratch.path(),
         deadline,
         cancellation,
-    )?;
+    ) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            return ConfinedOutcome {
+                result: Err(err),
+                observed_usage: None,
+            };
+        }
+    };
     command
         .env(ENV_SOCKET, &socket_path)
         .env(ENV_TOKEN, &token)
@@ -211,11 +330,9 @@ where
     let expected_token = token.clone();
     let max_frame_bytes = max_request_bytes.clamp(4096, af_connector::protocol::MAX_FRAME_BYTES);
 
-    let (capture, host_outcome) = std::thread::scope(|scope| {
-        let server = scope.spawn(move || -> Result<(u64, u64, usize), Error> {
-            let mut total_input = 0_u64;
-            let mut total_output = 0_u64;
-            let mut turns = 0_usize;
+    let (capture, (tracker, host_error)) = std::thread::scope(|scope| {
+        let server = scope.spawn(move || -> (UsageTracker, Option<Error>) {
+            let mut tracker = UsageTracker::default();
             let mut fatal_error: Option<Error> = None;
 
             while !stop_flag.load(Ordering::Relaxed)
@@ -236,9 +353,7 @@ where
                             &mut stream,
                             &expected_token,
                             max_frame_bytes,
-                            &mut turns,
-                            &mut total_input,
-                            &mut total_output,
+                            &mut tracker,
                             max_input_tokens,
                             max_output_tokens,
                             &mut host_turn,
@@ -256,10 +371,7 @@ where
                     Err(_) => break,
                 }
             }
-            if let Some(err) = fatal_error {
-                return Err(err);
-            }
-            Ok((total_input, total_output, turns))
+            (tracker, fatal_error)
         });
 
         let capture = run_supervised_captured_bounded_until(
@@ -271,44 +383,62 @@ where
             max_stream_bytes,
         );
         stop_server.store(true, Ordering::Relaxed);
-        let host_outcome = server.join().unwrap_or_else(|_| {
-            Err(Error::AgentDiagnostic(
-                "E_FILESYSTEM_MOUNT_ERROR: host confined transport server panicked".into(),
-            ))
+        let server_state = server.join().unwrap_or_else(|_| {
+            let mut t = UsageTracker::default();
+            t.mark_unknown();
+            (
+                t,
+                Some(Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: host confined transport server panicked".into(),
+                )),
+            )
         });
-        (capture, host_outcome)
+        (capture, server_state)
     });
 
-    workspace.verify_integrity()?;
-    let (input_tokens, output_tokens, turns) = host_outcome?;
-    if !capture.status.as_ref().is_ok_and(|exit| exit.success())
-        || capture.truncation.is_truncated()
-    {
-        let stderr = String::from_utf8_lossy(&capture.stderr).trim().to_string();
-        if !stderr.is_empty() && !af_telemetry::redact::carries_auth_material(stderr.as_bytes()) {
-            return Err(Error::AgentDiagnostic(format!(
-                "confined workspace worker failed: {stderr}"
-            )));
+    let observed_usage = tracker.allowance();
+    let result = (|| -> Result<ConfinedExecution, Error> {
+        workspace.verify_integrity()?;
+        if let Some(err) = host_error {
+            return Err(err);
         }
-        return Err(Error::InvalidResult);
+        if !capture.status.as_ref().is_ok_and(|exit| exit.success())
+            || capture.truncation.is_truncated()
+        {
+            let stderr = String::from_utf8_lossy(&capture.stderr).trim().to_string();
+            if !stderr.is_empty() && !af_telemetry::redact::carries_auth_material(stderr.as_bytes())
+            {
+                return Err(Error::AgentDiagnostic(format!(
+                    "confined workspace worker failed: {stderr}"
+                )));
+            }
+            return Err(Error::InvalidResult);
+        }
+        if tracker.turns == 0 {
+            return Err(Error::InvalidResult);
+        }
+        let reply = String::from_utf8(capture.stdout)
+            .map_err(|_| Error::InvalidResult)?
+            .trim()
+            .to_string();
+        if reply.is_empty() || af_telemetry::redact::carries_auth_material(reply.as_bytes()) {
+            return Err(Error::InvalidResult);
+        }
+        Ok(ConfinedExecution {
+            reply,
+            #[cfg(test)]
+            input_tokens: tracker.input_tokens,
+            #[cfg(test)]
+            output_tokens: tracker.output_tokens,
+            #[cfg(test)]
+            turns: tracker.turns,
+        })
+    })();
+
+    ConfinedOutcome {
+        result,
+        observed_usage,
     }
-    if turns == 0 {
-        return Err(Error::InvalidResult);
-    }
-    let reply = String::from_utf8(capture.stdout)
-        .map_err(|_| Error::InvalidResult)?
-        .trim()
-        .to_string();
-    if reply.is_empty() || af_telemetry::redact::carries_auth_material(reply.as_bytes()) {
-        return Err(Error::InvalidResult);
-    }
-    Ok(ConfinedExecution {
-        reply,
-        input_tokens,
-        output_tokens,
-        #[cfg(test)]
-        turns,
-    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -326,13 +456,17 @@ pub(super) fn run_confined_with_host_transport<F>(
     _deadline: Instant,
     _cancellation: &AtomicBool,
     _host_turn: F,
-) -> Result<ConfinedExecution, Error>
+) -> ConfinedOutcome
 where
-    F: FnMut(&str, &Value) -> Result<HostTurnResult, Error> + Send,
+    F: FnMut(&str, &Value, u64, u64) -> Result<HostTurnResult, HostTurnError> + Send,
 {
-    Err(Error::AgentDiagnostic(
-        "E_FILESYSTEM_MOUNT_ERROR: separated confined transport is only available on Linux".into(),
-    ))
+    ConfinedOutcome {
+        result: Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: separated confined transport is only available on Linux"
+                .into(),
+        )),
+        observed_usage: None,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -341,16 +475,14 @@ fn handle_transport_connection<F>(
     stream: &mut std::os::unix::net::UnixStream,
     expected_token: &str,
     max_frame_bytes: usize,
-    turns: &mut usize,
-    total_input: &mut u64,
-    total_output: &mut u64,
+    tracker: &mut UsageTracker,
     max_input_tokens: u64,
     max_output_tokens: u64,
     host_turn: &mut F,
     fatal_error: &mut Option<Error>,
 ) -> TransportResponse
 where
-    F: FnMut(&str, &Value) -> Result<HostTurnResult, Error>,
+    F: FnMut(&str, &Value, u64, u64) -> Result<HostTurnResult, HostTurnError>,
 {
     let mut limited = stream.take((max_frame_bytes + 1) as u64);
     let mut line = String::new();
@@ -379,27 +511,45 @@ where
             error: Some("unauthorized transport token".into()),
         };
     }
-    if *turns >= MAX_HOST_TURNS {
+    if tracker.turns >= MAX_HOST_TURNS {
+        *fatal_error = Some(Error::InvalidResult);
         return TransportResponse {
             ok: false,
             reply: None,
             error: Some("confined transport turn ceiling exceeded".into()),
         };
     }
-    *turns += 1;
-    match host_turn(&req.prompt, &req.schema) {
+
+    // Pre-dispatch remaining allowance reservation: refuse BEFORE calling the
+    // provider if the expanded request cannot fit in the remaining input or
+    // output budget.
+    let remaining_input = max_input_tokens.saturating_sub(tracker.input_tokens);
+    let remaining_output = max_output_tokens.saturating_sub(tracker.output_tokens);
+    let estimated_input = estimate_request_input_tokens(&req.prompt, &req.schema);
+    if estimated_input > remaining_input || remaining_output < MIN_OUTPUT_TOKENS_PER_TURN {
+        *fatal_error = Some(Error::InvalidResult);
+        return TransportResponse {
+            ok: false,
+            reply: None,
+            error: Some(format!(
+                "pre-dispatch token allowance exhausted (estimated_input={estimated_input}, remaining_input={remaining_input}, remaining_output={remaining_output})"
+            )),
+        };
+    }
+
+    tracker.turns += 1;
+    match host_turn(&req.prompt, &req.schema, remaining_input, remaining_output) {
         Ok(turn) => {
-            let next_in = total_input.checked_add(turn.input_tokens);
-            let next_out = total_output.checked_add(turn.output_tokens);
-            let Some((in_sum, out_sum)) = next_in.zip(next_out) else {
+            if !tracker.record_observed(turn.input_tokens, turn.output_tokens) {
                 *fatal_error = Some(Error::InvalidResult);
                 return TransportResponse {
                     ok: false,
                     reply: None,
                     error: Some("token usage overflow".into()),
                 };
-            };
-            if in_sum > max_input_tokens || out_sum > max_output_tokens {
+            }
+            if tracker.input_tokens > max_input_tokens || tracker.output_tokens > max_output_tokens
+            {
                 *fatal_error = Some(Error::InvalidResult);
                 return TransportResponse {
                     ok: false,
@@ -407,8 +557,6 @@ where
                     error: Some("host token ceiling exceeded".into()),
                 };
             }
-            *total_input = in_sum;
-            *total_output = out_sum;
             if af_telemetry::redact::carries_auth_material(turn.reply.as_bytes()) {
                 *fatal_error = Some(Error::InvalidResult);
                 return TransportResponse {
@@ -423,9 +571,14 @@ where
                 error: None,
             }
         }
-        Err(err) => {
-            let msg = format!("{err:?}");
-            *fatal_error = Some(err);
+        Err(turn_err) => {
+            if let Some((in_tok, out_tok)) = turn_err.observed_usage {
+                let _ = tracker.record_observed(in_tok, out_tok);
+            } else {
+                tracker.mark_unknown();
+            }
+            let msg = format!("{:?}", turn_err.error);
+            *fatal_error = Some(turn_err.error);
             TransportResponse {
                 ok: false,
                 reply: None,
@@ -461,6 +614,16 @@ enum WorkerAction {
         #[serde(default = "default_search_matches")]
         max_matches: usize,
     },
+    /// Execute a strictly allowlisted native read-only CLI inspection tool
+    /// (`git`, `rg`, `find`, `grep`, `ls`, `cat`, `head`, `tail`, `wc`, `stat`)
+    /// inside the kernel-confined read-only workspace.
+    RunTool {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
     Final {
         result: Value,
     },
@@ -482,13 +645,23 @@ fn step_envelope_schema(final_schema: &Value) -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list_dir", "read_file", "search_text", "final"]
+                "enum": ["list_dir", "read_file", "search_text", "run_tool", "final"]
             },
             "path": { "type": "string" },
             "offset_lines": { "type": "integer", "minimum": 0 },
             "max_lines": { "type": "integer", "minimum": 1, "maximum": MAX_READ_LINES },
             "query": { "type": "string" },
             "max_matches": { "type": "integer", "minimum": 1, "maximum": MAX_SEARCH_MATCHES },
+            "program": {
+                "type": "string",
+                "enum": ["git", "rg", "find", "grep", "ls", "cat", "head", "tail", "wc", "stat"]
+            },
+            "args": {
+                "type": "array",
+                "maxItems": MAX_TOOL_ARGS,
+                "items": { "type": "string" }
+            },
+            "cwd": { "type": "string" },
             "result": final_schema
         }
     })
@@ -521,6 +694,117 @@ fn resolve_confined_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err("symlink escape outside confined workspace is forbidden".into());
     }
     Ok(canonical_target)
+}
+
+fn validate_readonly_tool(program: &str, args: &[String]) -> Result<PathBuf, String> {
+    if args.len() > MAX_TOOL_ARGS {
+        return Err(format!("too many tool arguments (max {MAX_TOOL_ARGS})"));
+    }
+    // Reject absolute path arguments and parent traversals in every tool invocation.
+    for arg in args {
+        if arg.contains('\0') {
+            return Err("NUL byte in argument is forbidden".into());
+        }
+        if !arg.starts_with('-')
+            && (Path::new(arg).is_absolute()
+                || Path::new(arg)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)))
+        {
+            return Err(format!(
+                "path argument `{arg}` must be relative to the confined workspace without `..`"
+            ));
+        }
+    }
+
+    match program {
+        "git" => {
+            let subcmd = args
+                .first()
+                .map(String::as_str)
+                .ok_or_else(|| "git requires a read-only subcommand".to_string())?;
+            const ALLOWED_GIT_SUBCMDS: &[&str] = &[
+                "status",
+                "log",
+                "show",
+                "diff",
+                "grep",
+                "ls-files",
+                "ls-tree",
+                "rev-parse",
+                "rev-list",
+                "blame",
+                "cat-file",
+                "branch",
+                "tag",
+                "describe",
+                "shortlog",
+            ];
+            if !ALLOWED_GIT_SUBCMDS.contains(&subcmd) {
+                return Err(format!(
+                    "git subcommand `{subcmd}` is not in the read-only allowlist"
+                ));
+            }
+            for arg in &args[1..] {
+                if matches!(
+                    arg.as_str(),
+                    "-d" | "-D" | "-f" | "--delete" | "--force" | "-c" | "--config-env"
+                ) || arg.starts_with("--git-dir")
+                    || arg.starts_with("--work-tree")
+                    || arg.starts_with("--exec-path")
+                    || arg.starts_with("-c=")
+                {
+                    return Err(format!("git flag `{arg}` is forbidden in read-only mode"));
+                }
+            }
+            resolve_system_tool("git")
+        }
+        "rg" => {
+            for arg in args {
+                if matches!(arg.as_str(), "--pre" | "--pre-glob" | "--hostname-bin")
+                    || arg.starts_with("--pre=")
+                    || arg.starts_with("--pre-glob=")
+                    || arg.starts_with("--hostname-bin=")
+                {
+                    return Err(format!("rg flag `{arg}` is forbidden in read-only mode"));
+                }
+            }
+            resolve_system_tool("rg")
+        }
+        "find" => {
+            for arg in args {
+                if matches!(
+                    arg.as_str(),
+                    "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-delete"
+                        | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
+                        | "-fls"
+                ) {
+                    return Err(format!("find action `{arg}` is forbidden in read-only mode"));
+                }
+            }
+            resolve_system_tool("find")
+        }
+        "grep" | "ls" | "cat" | "head" | "tail" | "wc" | "stat" => resolve_system_tool(program),
+        other => Err(format!(
+            "tool `{other}` is not in the confined read-only tool allowlist"
+        )),
+    }
+}
+
+fn resolve_system_tool(name: &str) -> Result<PathBuf, String> {
+    for dir in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("read-only tool `{name}` is not installed in confined namespace"))
 }
 
 fn execute_worker_action(root: &Path, action: &WorkerAction) -> Result<String, String> {
@@ -622,6 +906,45 @@ fn execute_worker_action(root: &Path, action: &WorkerAction) -> Result<String, S
             }
             Ok(truncate_utf8(&matches.join("\n"), MAX_TOOL_OUTPUT_BYTES))
         }
+        WorkerAction::RunTool { program, args, cwd } => {
+            let exe = validate_readonly_tool(program, args)?;
+            let workdir = match cwd.as_deref() {
+                Some(rel) => resolve_confined_path(root, rel)?,
+                None => fs::canonicalize(root).map_err(|_| "invalid workspace root".to_string())?,
+            };
+            let mut cmd = Command::new(&exe);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .current_dir(&workdir)
+                .args(args);
+            let capture = run_supervised_captured_bounded_until(
+                &mut cmd,
+                None,
+                Instant::now() + MAX_TOOL_WALL,
+                ExitPolicy::KillProcessGroup,
+                None,
+                MAX_TOOL_OUTPUT_BYTES,
+            );
+            let stdout = String::from_utf8_lossy(&capture.stdout);
+            let stderr = String::from_utf8_lossy(&capture.stderr);
+            let status_code = capture
+                .status
+                .as_ref()
+                .ok()
+                .and_then(|s| s.code())
+                .unwrap_or(-1);
+            let mut out = format!("exit_code: {status_code}\n{stdout}");
+            if !stderr.trim().is_empty() {
+                out.push_str("\n[stderr]\n");
+                out.push_str(&stderr);
+            }
+            Ok(truncate_utf8(&out, MAX_TOOL_OUTPUT_BYTES))
+        }
         WorkerAction::Final { .. } => Ok(String::new()),
     }
 }
@@ -665,8 +988,8 @@ fn call_host_transport(
     reader
         .read_line(&mut line)
         .map_err(|e| format!("read transport response: {e}"))?;
-    let resp: TransportResponse =
-        serde_json::from_str(line.trim()).map_err(|e| format!("decode transport response: {e}"))?;
+    let resp: TransportResponse = serde_json::from_str(line.trim())
+        .map_err(|e| format!("decode transport response: {e}"))?;
     if !resp.ok {
         return Err(resp
             .error
@@ -713,6 +1036,8 @@ pub(crate) fn run_internal_confined_worker(schema_path: &Path, _provider: &str) 
                  [CONFINED READ-ONLY WORKSPACE PROTOCOL]\n\
                  You are operating through a separated host-managed transport over a read-only mounted workspace.\n\
                  Respond ONLY with a single JSON object matching the step schema:\n\
+                 - {{\"action\":\"run_tool\",\"program\":\"git\",\"args\":[\"log\",\"-n\",\"5\"],\"cwd\":\"repo\"}}\n\
+                 - {{\"action\":\"run_tool\",\"program\":\"rg|find|grep|ls|cat|head|tail|wc|stat\",\"args\":[...],\"cwd\":\".\"}}\n\
                  - {{\"action\":\"list_dir\",\"path\":\"<relative-path>\"}}\n\
                  - {{\"action\":\"read_file\",\"path\":\"<relative-path>\",\"offset_lines\":0,\"max_lines\":200}}\n\
                  - {{\"action\":\"search_text\",\"path\":\"<relative-path>\",\"query\":\"<substring>\",\"max_matches\":50}}\n\
@@ -762,12 +1087,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    #[test]
-    fn host_transport_bridges_bwrap_workspace_without_credentials_or_network() {
-        let root_dir = tempfile::tempdir().unwrap();
-        let artifact_file = root_dir.path().join("notes.txt");
-        fs::write(&artifact_file, "hello-from-ro-mount\nline-two\n").unwrap();
-
+    fn make_test_workspace() -> (tempfile::TempDir, MaterializedWorkspace) {
         let digest_bytes = {
             use sha2::{Digest, Sha256};
             let mut h = Sha256::new();
@@ -805,11 +1125,15 @@ mod tests {
         )
         .unwrap()
         .expect("workspace materialized");
+        (art_dir, ws)
+    }
 
-        // Build a small shell script acting as a custom confined_transport inside bwrap
-        // that proves: (1) zero CODEX_HOME/HOME credentials, (2) read-only workspace mount
-        // readable and unwritable, (3) authenticated AF_UNIX transport succeeds and wrong
-        // token is rejected.
+    #[test]
+    fn host_transport_bridges_bwrap_workspace_without_credentials_or_network() {
+        let (_art_dir, ws) = make_test_workspace();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+
         let helper_dir = tempfile::tempdir().unwrap();
         let helper = helper_dir.path().join("mock-confined-transport.py");
         fs::write(
@@ -863,7 +1187,7 @@ print(ok_resp["reply"])
             "properties": { "seen": { "type": "string" } }
         });
 
-        let exec = run_confined_with_host_transport(
+        let outcome = run_confined_with_host_transport(
             "codex_subscription",
             Some(&canonical_helper),
             &ws,
@@ -875,23 +1199,146 @@ print(ok_resp["reply"])
             65536,
             deadline,
             &cancel,
-            |turn_prompt, _turn_schema| {
+            |turn_prompt, _turn_schema, rem_in, rem_out| {
                 assert!(turn_prompt.contains("hello-from-ro-mount"));
+                assert_eq!(rem_in, 1000);
+                assert_eq!(rem_out, 1000);
                 Ok(HostTurnResult {
                     reply: json!({"seen": "hello-from-ro-mount"}).to_string(),
                     input_tokens: 120,
                     output_tokens: 30,
                 })
             },
-        )
-        .expect("confined host transport should succeed");
-
+        );
+        let exec = outcome
+            .result
+            .expect("confined host transport should succeed");
         assert_eq!(exec.input_tokens, 120);
         assert_eq!(exec.output_tokens, 30);
         assert_eq!(exec.turns, 1);
+        assert_eq!(outcome.observed_usage.unwrap().tokens, 150);
         assert_eq!(
             serde_json::from_str::<Value>(&exec.reply).unwrap(),
             json!({"seen": "hello-from-ro-mount"})
+        );
+    }
+
+    #[test]
+    fn host_transport_refuses_second_turn_pre_dispatch_and_preserves_observed_usage() {
+        let (_art_dir, ws) = make_test_workspace();
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        let helper_dir = tempfile::tempdir().unwrap();
+        let helper = helper_dir.path().join("two-turn-helper.py");
+        fs::write(
+            &helper,
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+sock_path = os.environ["AF_CONFINED_TRANSPORT_SOCKET"]
+token = os.environ["AF_CONFINED_TRANSPORT_TOKEN"]
+
+for i in range(2):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall((json.dumps({"token": token, "prompt": "x" * 300, "schema": {"type": "object"}}) + "\n").encode())
+    resp = json.loads(s.recv(65536).decode())
+    s.close()
+    if not resp["ok"]:
+        sys.exit(2)
+print('{"seen":"ok"}')
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let canonical_helper = fs::canonicalize(&helper).unwrap();
+        let schema = json!({"type": "object"});
+        let mut calls = 0_usize;
+
+        let outcome = run_confined_with_host_transport(
+            "codex_subscription",
+            Some(&canonical_helper),
+            &ws,
+            "initial",
+            &schema,
+            65536,
+            250,
+            100,
+            65536,
+            deadline,
+            &cancel,
+            |_prompt, _schema, _rem_in, _rem_out| {
+                calls += 1;
+                Ok(HostTurnResult {
+                    reply: "{}".into(),
+                    input_tokens: 200,
+                    output_tokens: 40,
+                })
+            },
+        );
+        // Second turn requires ~170 estimated input tokens but only 50 remain -> refused pre-dispatch!
+        assert_eq!(calls, 1, "second host turn must be blocked pre-dispatch");
+        assert!(outcome.result.is_err());
+        assert_eq!(
+            outcome
+                .observed_usage
+                .expect("failed attempt must preserve turn-1 observed usage")
+                .tokens,
+            240
+        );
+    }
+
+    #[test]
+    fn readonly_tool_allowlist_permits_git_log_and_find_and_blocks_mutations() {
+        let (_art_dir, ws) = make_test_workspace();
+        let ok_find = execute_worker_action(
+            &ws.root_path,
+            &WorkerAction::RunTool {
+                program: "find".into(),
+                args: vec![".".into(), "-name".into(), "notes.txt".into()],
+                cwd: None,
+            },
+        )
+        .expect("read-only find should succeed");
+        assert!(ok_find.contains("notes.txt"));
+
+        assert!(
+            execute_worker_action(
+                &ws.root_path,
+                &WorkerAction::RunTool {
+                    program: "find".into(),
+                    args: vec![".".into(), "-delete".into()],
+                    cwd: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            execute_worker_action(
+                &ws.root_path,
+                &WorkerAction::RunTool {
+                    program: "git".into(),
+                    args: vec!["push".into()],
+                    cwd: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            execute_worker_action(
+                &ws.root_path,
+                &WorkerAction::RunTool {
+                    program: "git".into(),
+                    args: vec!["status".into(), "-c".into(), "core.editor=evil".into()],
+                    cwd: None,
+                },
+            )
+            .is_err()
         );
     }
 
