@@ -463,10 +463,12 @@ impl Subscription<'_> {
                         });
                     }
                     let (input_tokens, output_tokens) =
-                        transcript.usage.ok_or(super::confined_transport::HostTurnError {
-                            error: Error::InvalidResult,
-                            observed_usage: None,
-                        })?;
+                        transcript
+                            .usage
+                            .ok_or(super::confined_transport::HostTurnError {
+                                error: Error::InvalidResult,
+                                observed_usage: None,
+                            })?;
                     if input_tokens > remaining_input || output_tokens > remaining_output {
                         return Err(super::confined_transport::HostTurnError {
                             error: Error::InvalidResult,
@@ -474,10 +476,12 @@ impl Subscription<'_> {
                         });
                     }
                     let reply =
-                        transcript.reply.ok_or(super::confined_transport::HostTurnError {
-                            error: Error::InvalidResult,
-                            observed_usage: Some((input_tokens, output_tokens)),
-                        })?;
+                        transcript
+                            .reply
+                            .ok_or(super::confined_transport::HostTurnError {
+                                error: Error::InvalidResult,
+                                observed_usage: Some((input_tokens, output_tokens)),
+                            })?;
                     Ok(super::confined_transport::HostTurnResult {
                         reply,
                         input_tokens,
