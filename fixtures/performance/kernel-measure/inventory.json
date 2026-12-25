@@ -4622,12 +4622,12 @@
   },
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:2bf00742de4d167f4dbc72b29b1970c71a721459baa86c680a5ce62a2cde4e1c",
+   "sha256": "sha256:2a5b0dd0e419d8ed2901f223d30c20f27e6eb642698fd2daa1deb711a07fc60b",
    "size": 77752
   },
   {
    "path": "Cargo.toml",
-   "sha256": "sha256:a393dbd666e0175ecd1834e884bd86706875d844b2550ad201b6976a981e7722",
+   "sha256": "sha256:a16090e6bdbdabc76d26c66afd130408a1df0d0d75e4ae44735941f3d7ec1ac3",
    "size": 3220
   },
   {
@@ -9096,7 +9096,7 @@
    "size": 9295
   }
  ],
- "harness_digest": "sha256:4e6fc07eb40d9628b2db52842ba8c4d4d3f3c776f54615f454558498c43424ac",
+ "harness_digest": "sha256:ddf8d61484095d3493154f04ea6003e866d8e270fc070bcc202a255a39d4dbe4",
  "inner_metric": "pending",
  "inner_metric_reason": "the selected inner metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",
