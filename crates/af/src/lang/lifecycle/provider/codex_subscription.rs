@@ -341,35 +341,156 @@ impl Subscription<'_> {
             deadline,
             call.cancellation,
         )?;
-        let _confined_scratch;
-        let (mut command, active_schema_path) = if let Some(ws) = &workspace {
-            let transport = config.confined_transport.as_deref().ok_or_else(|| {
-                Error::AgentDiagnostic(
-                    "E_FILESYSTEM_MOUNT_ERROR: codex_subscription requires an admitted separated confined_transport for filesystem_access: read_only; refusing to expose CODEX_HOME or host network to agent execution".into(),
-                )
-            })?;
-            super::super::local_git::verify_program(transport).map_err(|_| {
-                Error::AgentDiagnostic(
-                    "E_FILESYSTEM_MOUNT_ERROR: codex_subscription confined_transport must be a canonical host-controlled executable".into(),
-                )
-            })?;
-            let isolated_scratch =
-                tempfile::tempdir().map_err(|_| Error::ConfinementUnavailable)?;
-            let isolated_schema = isolated_scratch.path().join("schema.json");
-            fs::write(&isolated_schema, &schema).map_err(|_| Error::ConfinementUnavailable)?;
-            let cmd = super::filesystem::build_confined_command(
-                transport,
+        if let Some(ws) = &workspace {
+            let target_schema = schema_override.unwrap_or(&config.result_schema);
+            let max_req = config
+                .max_request_bytes
+                .unwrap_or(af_connector::protocol::MAX_FRAME_BYTES - 1024);
+            let mut turn_idx = 0_usize;
+            let exec = super::confined_transport::run_confined_with_host_transport(
+                "codex_subscription",
+                config.confined_transport.as_deref(),
                 ws,
-                isolated_scratch.path(),
+                &prompt,
+                target_schema,
+                max_req,
+                config.max_input_tokens,
+                config.max_output_tokens,
+                config.max_stream_bytes,
                 deadline,
                 call.cancellation,
+                |turn_prompt, turn_schema| {
+                    turn_idx += 1;
+                    let turn_schema_path =
+                        scratch.path().join(format!("turn-schema-{turn_idx}.json"));
+                    let turn_schema_bytes =
+                        serde_json::to_vec(turn_schema).map_err(|_| Error::InvalidDeclaration)?;
+                    fs::write(&turn_schema_path, &turn_schema_bytes)
+                        .map_err(|_| Error::ConfinementUnavailable)?;
+                    let mut host_cmd = self.command(scratch.path());
+                    host_cmd
+                        .args([
+                            "--ask-for-approval",
+                            "never",
+                            "-c",
+                            "model_provider=\"openai\"",
+                            "-c",
+                            "web_search=\"disabled\"",
+                            "-c",
+                            "mcp_servers={}",
+                            "-c",
+                            "plugins={}",
+                            "-c",
+                            "project_doc_max_bytes=0",
+                            "-c",
+                            "analytics.enabled=false",
+                            "-c",
+                            "otel.exporter=\"none\"",
+                            "-c",
+                            "otel.metrics_exporter=\"none\"",
+                            "-c",
+                            "otel.trace_exporter=\"none\"",
+                            "-c",
+                            "features.goals=false",
+                            "-c",
+                            "features.memories=false",
+                            "-c",
+                            "features.shell_tool=false",
+                            "-c",
+                            "features.shell_snapshot=false",
+                            "-c",
+                            "features.hooks=false",
+                            "-c",
+                            "features.apps=false",
+                            "-c",
+                            "features.multi_agent=false",
+                            "-c",
+                            "features.view_image=false",
+                            "-c",
+                            "features.code_mode=false",
+                            "-c",
+                            "features.code_mode_host=false",
+                            "exec",
+                            "--json",
+                            "--ephemeral",
+                            "--ignore-user-config",
+                            "--ignore-rules",
+                            "--skip-git-repo-check",
+                            "--sandbox",
+                            "read-only",
+                            "--model",
+                        ])
+                        .arg(&config.model)
+                        .arg("-c")
+                        .arg(format!("model_reasoning_effort={:?}", config.effort))
+                        .arg("--output-schema")
+                        .arg(&turn_schema_path)
+                        .arg("-");
+                    let capture = run_supervised_captured_bounded_until(
+                        &mut host_cmd,
+                        Some(turn_prompt.as_bytes().to_vec()),
+                        deadline,
+                        ExitPolicy::KillProcessGroup,
+                        Some(call.cancellation),
+                        config.max_stream_bytes,
+                    );
+                    let transcript = Transcript::parse(&capture.stdout, false);
+                    let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
+                        && !capture.truncation.is_truncated()
+                        && !transcript.invalid
+                        && transcript.completed;
+                    if !clean_turn {
+                        if let Some(diagnostic) = exec_turn_failure_diagnostic(
+                            "Codex",
+                            &capture.status,
+                            &capture.stderr,
+                            Some(NATIVE_CODEX_HINT),
+                        ) {
+                            return Err(Error::AgentDiagnostic(diagnostic));
+                        }
+                        return Err(Error::InvalidResult);
+                    }
+                    let (input_tokens, output_tokens) =
+                        transcript.usage.ok_or(Error::InvalidResult)?;
+                    let reply = transcript.reply.ok_or(Error::InvalidResult)?;
+                    Ok(super::confined_transport::HostTurnResult {
+                        reply,
+                        input_tokens,
+                        output_tokens,
+                    })
+                },
             )?;
-            _confined_scratch = Some(isolated_scratch);
-            (cmd, isolated_schema)
-        } else {
-            _confined_scratch = None;
-            (self.command(scratch.path()), schema_path)
-        };
+            let total_tokens = exec
+                .input_tokens
+                .checked_add(exec.output_tokens)
+                .ok_or(Error::InvalidResult)?;
+            let confirmed_usage = Some(Allowance {
+                cost_microusd: 0,
+                tokens: total_tokens,
+            });
+            let result = (|| {
+                if exec.reply.len() > config.max_result_bytes
+                    || af_telemetry::redact::carries_auth_material(exec.reply.as_bytes())
+                {
+                    return Err(Error::InvalidResult.into());
+                }
+                let value: Value =
+                    serde_json::from_str(&exec.reply).map_err(|_| Error::InvalidResult)?;
+                let valid = match schema_override {
+                    Some(override_schema) => jsonschema::validator_for(override_schema)
+                        .map_err(|_| Error::InvalidDeclaration)?
+                        .is_valid(&value),
+                    None => self.schema.is_valid(&value),
+                };
+                if !valid {
+                    return Err(Error::InvalidResult.into());
+                }
+                Ok(value)
+            })();
+            return super::with_observed_usage(result, confirmed_usage);
+        }
+        let mut command = self.command(scratch.path());
+        let active_schema_path = schema_path;
         command
             .args([
                 "--ask-for-approval",

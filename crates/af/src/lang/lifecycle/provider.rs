@@ -38,6 +38,7 @@ use crate::lang::config::{BudgetEnforcement, Provider};
 pub(super) mod antigravity;
 mod codex;
 pub(super) mod codex_subscription;
+pub(super) mod confined_transport;
 mod context;
 mod filesystem;
 mod implementer;

@@ -346,47 +346,168 @@ impl Antigravity<'_> {
             deadline,
             call.cancellation,
         )?;
-        let _confined_scratch;
-        let (mut command, active_schema_path, active_settings_path) = if let Some(ws) = &workspace {
-            let transport = config.confined_transport.as_deref().ok_or_else(|| {
-                Error::AgentDiagnostic(
-                    "E_FILESYSTEM_MOUNT_ERROR: antigravity requires an admitted separated confined_transport for filesystem_access: read_only; refusing to expose provider home or host network to agent execution".into(),
-                )
-            })?;
-            super::super::local_git::verify_program(transport).map_err(|_| {
-                Error::AgentDiagnostic(
-                    "E_FILESYSTEM_MOUNT_ERROR: antigravity confined_transport must be a canonical host-controlled executable".into(),
-                )
-            })?;
-            let isolated_scratch =
-                tempfile::tempdir().map_err(|_| Error::ConfinementUnavailable)?;
-            let isolated_settings = isolated_scratch.path().join("settings.json");
-            fs::write(&isolated_settings, settings_json.to_string())
+        if let Some(ws) = &workspace {
+            let host_deny_settings_path = scratch.path().join("host-deny-settings.json");
+            let host_deny_settings = json!({
+                "permissions": {
+                    "allow": [],
+                    "deny": [
+                        "command(*)",
+                        "read_file(*)",
+                        "write_file(*)",
+                        "mcp(*)",
+                        "read_url(*)",
+                        "execute_url(*)"
+                    ]
+                }
+            });
+            fs::write(&host_deny_settings_path, host_deny_settings.to_string())
                 .map_err(|_| Error::ConfinementUnavailable)?;
-            let isolated_schema = isolated_scratch.path().join("schema.json");
-            fs::write(&isolated_schema, &schema).map_err(|_| Error::ConfinementUnavailable)?;
-            let cmd = super::filesystem::build_confined_command(
-                transport,
+            let target_schema = schema_override.unwrap_or(&config.result_schema);
+            let max_req = config
+                .max_request_bytes
+                .unwrap_or(af_connector::protocol::MAX_FRAME_BYTES - 1024);
+            let mut turn_idx = 0_usize;
+            let exec = super::confined_transport::run_confined_with_host_transport(
+                "antigravity",
+                config.confined_transport.as_deref(),
                 ws,
-                isolated_scratch.path(),
+                &prompt,
+                target_schema,
+                max_req,
+                config.max_input_tokens,
+                config.max_output_tokens,
+                config.max_stream_bytes,
                 deadline,
                 call.cancellation,
+                |turn_prompt, turn_schema| {
+                    turn_idx += 1;
+                    let turn_schema_path =
+                        scratch.path().join(format!("turn-schema-{turn_idx}.json"));
+                    let turn_schema_bytes =
+                        serde_json::to_vec(turn_schema).map_err(|_| Error::InvalidDeclaration)?;
+                    fs::write(&turn_schema_path, &turn_schema_bytes)
+                        .map_err(|_| Error::ConfinementUnavailable)?;
+                    let mut turn_stdin = serde_json::to_vec(&json!({
+                        "event": "user",
+                        "message": { "content": turn_prompt }
+                    }))
+                    .map_err(|_| Error::InvalidDeclaration)?;
+                    turn_stdin.push(b'\n');
+
+                    let mut host_cmd = Command::new(&config.executable);
+                    host_cmd
+                        .env_clear()
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("HOME", &home_dir)
+                        .env("TMPDIR", scratch.path())
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_ATTR_NOSYSTEM", "1")
+                        .current_dir(scratch.path())
+                        .args([
+                            "--input-format",
+                            "stream-json",
+                            "--output-format",
+                            "stream-json",
+                            "--disable-slash-commands",
+                            "--model",
+                        ])
+                        .arg(&config.model)
+                        .arg("--effort")
+                        .arg(&config.effort)
+                        .arg("--json-schema")
+                        .arg(&turn_schema_path)
+                        .arg("--sandbox")
+                        .arg("--settings")
+                        .arg(&host_deny_settings_path);
+
+                    let capture = run_supervised_captured_bounded_until(
+                        &mut host_cmd,
+                        Some(turn_stdin),
+                        deadline,
+                        ExitPolicy::KillProcessGroup,
+                        Some(call.cancellation),
+                        config.max_stream_bytes,
+                    );
+                    let transcript = Transcript::parse(&capture.stdout, &config.model, false);
+                    remove_transcripts(
+                        &config.antigravity_home,
+                        transcript.conversation_id.as_deref(),
+                    );
+                    let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
+                        && !capture.truncation.is_truncated()
+                        && !transcript.invalid
+                        && transcript.init_seen
+                        && transcript.model_verified
+                        && transcript.completed;
+                    if !clean_turn {
+                        if let Some(diagnostic) = exec_turn_failure_diagnostic(
+                            "Antigravity",
+                            &capture.status,
+                            &capture.stderr,
+                            None,
+                        ) {
+                            return Err(Error::AgentDiagnostic(diagnostic));
+                        }
+                        return Err(Error::InvalidResult);
+                    }
+                    let (input_tokens, output_tokens) =
+                        transcript.usage.ok_or(Error::InvalidResult)?;
+                    let reply = transcript.reply.ok_or(Error::InvalidResult)?;
+                    let reply_json = strip_markdown_json_fence(&reply).to_string();
+                    Ok(super::confined_transport::HostTurnResult {
+                        reply: reply_json,
+                        input_tokens,
+                        output_tokens,
+                    })
+                },
             )?;
-            _confined_scratch = Some(isolated_scratch);
-            (cmd, isolated_schema, isolated_settings)
-        } else {
-            _confined_scratch = None;
-            let mut cmd = Command::new(&config.executable);
-            cmd.env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &home_dir)
-                .env("TMPDIR", scratch.path())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_ATTR_NOSYSTEM", "1")
-                .current_dir(scratch.path());
-            (cmd, schema_path, settings_path)
-        };
+            let total_tokens = exec
+                .input_tokens
+                .checked_add(exec.output_tokens)
+                .ok_or(Error::InvalidResult)?;
+            let confirmed_usage = Some(Allowance {
+                cost_microusd: 0,
+                tokens: total_tokens,
+            });
+            let result = (|| {
+                if exec.reply.len() > config.max_result_bytes {
+                    return Err(Error::InvalidResult.into());
+                }
+                let reply_json = strip_markdown_json_fence(&exec.reply);
+                let value: Value =
+                    serde_json::from_str(reply_json).map_err(|_| Error::InvalidResult)?;
+                if af_telemetry::redact::carries_auth_material(exec.reply.as_bytes())
+                    || value_carries_auth_material(&value)
+                {
+                    return Err(Error::InvalidResult.into());
+                }
+                let valid = match schema_override {
+                    Some(override_schema) => jsonschema::validator_for(override_schema)
+                        .map_err(|_| Error::InvalidDeclaration)?
+                        .is_valid(&value),
+                    None => self.schema.is_valid(&value),
+                };
+                if !valid {
+                    return Err(Error::InvalidResult.into());
+                }
+                Ok(value)
+            })();
+            return super::with_observed_usage(result, confirmed_usage);
+        }
+        let mut command = Command::new(&config.executable);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home_dir)
+            .env("TMPDIR", scratch.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .current_dir(scratch.path());
+        let active_schema_path = schema_path;
+        let active_settings_path = settings_path;
         command
             .args([
                 "--input-format",

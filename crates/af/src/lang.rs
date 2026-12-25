@@ -105,6 +105,16 @@ pub(crate) enum Command {
     },
     /// Run a remote AFL pool worker server holding authoritative launch.lock
     Worker(worker::WorkerArgs),
+    /// Internal confined read-only workspace worker (spawned inside bwrap by host transport)
+    #[command(name = "internal-confined-worker", hide = true)]
+    InternalConfinedWorker {
+        /// Path to the target JSON schema file
+        #[arg(long)]
+        schema: PathBuf,
+        /// Admitted provider name
+        #[arg(long)]
+        provider: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -228,6 +238,9 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Help { construct, json } => guide::help(construct.as_deref(), *json),
         Command::Explain { code, json } => guide::explain(code, *json),
         Command::Restart(args) => lifecycle::restart(args),
+        Command::InternalConfinedWorker { schema, provider } => {
+            lifecycle::internal_confined_worker(schema, provider)
+        }
         Command::Pkg { command } => {
             let (args, feature) = match command {
                 PackageCommand::Add(args) => (args, "pkg add"),
