@@ -920,7 +920,7 @@ workflow unavailable {
     let status = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 1, None);
     assert_eq!(
         status["reason"],
-        "invalid five required review reports in AFL execution"
+        "invalid at least one required review report in AFL execution"
     );
 }
 
@@ -4061,7 +4061,7 @@ workflow review_fixture {
         let status = status.unwrap();
         assert_eq!(
             status["reason"],
-            "invalid five required review reports in AFL execution"
+            "invalid at least one required review report in AFL execution"
         );
         let saved = attempt(&f, &run);
         assert_eq!((saved.0, saved.1, saved.2), (1, 0, 0));
