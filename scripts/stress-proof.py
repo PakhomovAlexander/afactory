@@ -4,6 +4,7 @@ self-cleaning concurrent load and print each test's pass count, the load it ran 
 wall (issue #331, CONTRIBUTING.md).
 
     stress-proof.py [--runs N] [--load-workers W] [--spawn-workers S] [--test-threads T]
+                    [--cpu-limit C] [--binary BINARY_ID] [--offline]
                     [--test MODULE::NAME]... [--keep DIR]
 
 Each run is one nextest run of every selected test with the gate's own profile and scheduling
@@ -42,6 +43,7 @@ import time
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
+OFFLINE_WRAPPER = Path(__file__).resolve().parent / 'offline-isolation.py'
 # The recurring families of issue #331 (items 7 and 8), as nextest names them in `af::it`.
 FAMILIES = (
     'task_starters::heavy_starter_repair_uses_current_evidence',
@@ -85,9 +87,10 @@ class Load:
     alone, by pid. A worker that ended on its own is a load the runs no longer had: `ended()`
     names it, with its exit status and the end of its stderr, kept below `logs`."""
 
-    def __init__(self, cpu, spawn=0, logs=None, programs=None):
+    def __init__(self, cpu, spawn=0, logs=None, programs=None, affinity=None):
         self.programs = programs or [CPU_WORKER] * cpu + [SPAWN_WORKER] * spawn
         self.logs = Path(logs) if logs is not None else None
+        self.affinity = set(affinity) if affinity is not None else None
         self.workers = []
         self.stderr = []
 
@@ -97,10 +100,16 @@ class Load:
             if self.logs is not None:
                 stderr = open(self.logs / f'load-worker-{index}.stderr', 'w+b')
                 self.stderr.append(stderr)
-            self.workers.append(subprocess.Popen(
+            worker = subprocess.Popen(
                 [sys.executable, '-I', '-c', program, str(os.getpid())],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
-                start_new_session=True))
+                start_new_session=True)
+            if self.affinity is not None:
+                try:
+                    os.sched_setaffinity(worker.pid, self.affinity)
+                except ProcessLookupError:
+                    pass
+            self.workers.append(worker)
         return self
 
     def ended(self):
@@ -181,20 +190,48 @@ def interrupt_as_exit(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def filter_expression(tests):
-    return 'package(af) & binary(it) & (' + ' | '.join(f'test(={t})' for t in tests) + ')'
+def filter_expression(tests, *, binary=BINARY):
+    clause = ' | '.join(f'test(={t})' for t in tests)
+    if binary == BINARY:
+        return f'package(af) & binary(it) & ({clause})'
+    return f'binary_id(={binary}) & ({clause})'
 
 
-def nextest_command(tests, threads, config):
-    return ['cargo', 'nextest', 'run', '--locked', '--profile', 'ci', '--no-fail-fast',
-            '--test-threads', str(threads), '-E', filter_expression(tests),
-            '--tool-config-file', f'af-gate:{config}']
+def nextest_command(tests, threads, config, *, binary=BINARY, offline=False):
+    command = ['cargo', 'nextest', 'run', '--locked', '--profile', 'ci', '--no-fail-fast',
+               '--test-threads', str(threads), '-E', filter_expression(tests, binary=binary),
+               '--tool-config-file', f'af-gate:{config}']
+    if offline:
+        return [sys.executable, str(OFFLINE_WRAPPER), '--', *command]
+    return command
 
 
-def run_supervised(command, cwd):
+def cpu_affinity_set(cpu_limit):
+    """Return the exact CPU set for `--cpu-limit`, failing closed when unsupported or invalid."""
+    if cpu_limit is None:
+        return None
+    if cpu_limit < 1:
+        raise ValueError('--cpu-limit takes a whole number above 0')
+    if not (hasattr(os, 'sched_getaffinity') and hasattr(os, 'sched_setaffinity')):
+        raise ValueError('--cpu-limit requires OS CPU affinity support (Linux sched_setaffinity)')
+    available = sorted(os.sched_getaffinity(0))
+    if cpu_limit > len(available):
+        raise ValueError(f'--cpu-limit {cpu_limit} exceeds available CPUs ({len(available)})')
+    return set(available[:cpu_limit])
+
+
+def run_supervised(command, cwd, *, cpu_limit=None):
     """Run `command` in a process group of its own; when this process is interrupted, end that
     group (SIGTERM, then SIGKILL after the grace) before the leader is reaped."""
-    process = subprocess.Popen(command, cwd=cwd, start_new_session=True)
+    affinity = cpu_affinity_set(cpu_limit)
+    taskset = shutil.which('taskset') if affinity is not None else None
+    if affinity is not None and taskset:
+        launch = [taskset, '-c', ','.join(str(cpu) for cpu in sorted(affinity)), *command]
+        preexec = None
+    else:
+        launch = command
+        preexec = (lambda: os.sched_setaffinity(0, affinity)) if affinity is not None else None
+    process = subprocess.Popen(launch, cwd=cwd, start_new_session=True, preexec_fn=preexec)
     try:
         return process.wait()
     except BaseException:
@@ -212,15 +249,15 @@ def run_supervised(command, cwd):
         raise
 
 
-def outcomes(junit):
-    """{test: (passed, started, seconds, failure text)} for every `af::it` case in `junit`."""
+def outcomes(junit, *, binary=BINARY):
+    """{test: (passed, started, seconds, failure text)} for every `binary` case in `junit`."""
     try:
         root = ET.parse(junit).getroot()
     except (OSError, ET.ParseError):
         return {}
     found = {}
     for case in root.iter('testcase'):
-        if case.get('classname') != BINARY:
+        if case.get('classname') != binary:
             continue
         failure = case.find('failure')
         if failure is None:
@@ -254,16 +291,20 @@ def judged(found, tests, code):
     return found
 
 
-def one_run(index, tests, threads, keep, run=None):
+def one_run(index, tests, threads, keep, run=None, *, binary=BINARY, offline=False,
+            cpu_limit=None):
     """Run every test once; returns its outcomes, keeping the JUnit of a run with a failure."""
-    run = run or run_supervised
     with tempfile.TemporaryDirectory(prefix='stress-run-', dir=keep) as directory:
         store = Path(directory) / 'store'
         config = Path(directory) / 'store.toml'
         config.write_text('[store]\ndir = ' + json.dumps(str(store)) + '\n')
-        code = run(nextest_command(tests, threads, config), ROOT)
+        command = nextest_command(tests, threads, config, binary=binary, offline=offline)
+        if run is not None:
+            code = run(command, ROOT)
+        else:
+            code = run_supervised(command, ROOT, cpu_limit=cpu_limit)
         junit = store / 'ci' / 'junit.xml'
-        found = outcomes(junit)
+        found = outcomes(junit, binary=binary)
         missing = [test for test in tests if test not in found]
         if code != 0 or missing or not all(found[t][0] for t in found):
             kept = keep / f'run-{index}-junit.xml'
@@ -312,8 +353,14 @@ def main(arguments):
                         help='process-spawning load workers beside the tests (default 2)')
     parser.add_argument('--test-threads', type=int, default=max(4, cpus // 2),
                         help='nextest test threads, as `make test` sets them')
+    parser.add_argument('--cpu-limit', type=int, default=None,
+                        help='pin each nextest run to N CPUs via Linux CPU affinity')
+    parser.add_argument('--binary', default=BINARY, metavar='BINARY_ID',
+                        help=f'nextest binary_id to run tests from (default {BINARY})')
+    parser.add_argument('--offline', action='store_true',
+                        help='enforce OS-level outbound network isolation via offline-isolation.py')
     parser.add_argument('--test', action='append', dest='tests', metavar='MODULE::NAME',
-                        help='a test of af::it to run instead of the recurring families '
+                        help='a test of --binary to run instead of the recurring families '
                              '(repeatable)')
     parser.add_argument('--keep', type=Path, default=ROOT / 'target' / 'stress-proof',
                         help='where the JUnit of a failed run is kept')
@@ -322,7 +369,21 @@ def main(arguments):
             or options.spawn_workers < 0):
         parser.error('--runs and --test-threads take a whole number above 0, --load-workers '
                      'and --spawn-workers one of 0 or more')
+    affinity = None
+    if options.cpu_limit is not None:
+        try:
+            affinity = cpu_affinity_set(options.cpu_limit)
+        except ValueError as error:
+            parser.error(str(error))
+    if options.binary != BINARY and not options.tests:
+        parser.error('--binary requires at least one explicit --test')
     tests = options.tests or list(FAMILIES)
+    if options.offline:
+        probe = subprocess.run([sys.executable, str(OFFLINE_WRAPPER), '--check'],
+                               capture_output=True, text=True)
+        if probe.returncode != 0:
+            print(f'stress: offline isolation unavailable: {probe.stderr.strip()}', file=sys.stderr)
+            return probe.returncode
     keep = options.keep.resolve()
     keep.mkdir(parents=True, exist_ok=True)
     for signum in (signal.SIGTERM, signal.SIGHUP):
@@ -330,26 +391,30 @@ def main(arguments):
     # Build and list first, outside the measured runs and before the load starts: a name that
     # selects nothing is refused here, never counted as a failed run.
     listed = subprocess.run(['cargo', 'nextest', 'list', '--locked', '--message-format', 'oneline',
-                             '-E', filter_expression(tests)], cwd=ROOT, stdout=subprocess.PIPE,
-                            text=True)
+                             '-E', filter_expression(tests, binary=options.binary)], cwd=ROOT,
+                            stdout=subprocess.PIPE, text=True)
     if listed.returncode != 0:
         print(f'stress: the tests did not build or list (exit {listed.returncode})',
               file=sys.stderr)
         return listed.returncode
     names = {line.split(' ', 1)[1] for line in listed.stdout.splitlines()
-             if line.startswith(BINARY + ' ')}
+             if line.startswith(options.binary + ' ')}
     unknown = [test for test in tests if test not in names]
     if unknown:
-        print('stress: no such test in af::it: ' + ', '.join(unknown), file=sys.stderr)
+        print(f'stress: no such test in {options.binary}: ' + ', '.join(unknown), file=sys.stderr)
         return 2
     workers = (f'{options.load_workers} CPU and {options.spawn_workers} spawn load workers, '
                f'{options.test_threads} test threads, {cpus} CPUs')
+    if options.cpu_limit is not None:
+        workers += f', cpu-limit {options.cpu_limit}'
+    if options.offline:
+        workers += ', offline'
     print(f'stress: {len(tests)} tests, {options.runs} runs, {workers}', flush=True)
     results = []
     started = time.monotonic()
     interrupted = None
     lost = []
-    load = Load(options.load_workers, options.spawn_workers, logs=keep)
+    load = Load(options.load_workers, options.spawn_workers, logs=keep, affinity=affinity)
     with Sampler() as sampler, load:
         try:
             for index in range(1, options.runs + 1):
@@ -363,7 +428,9 @@ def main(arguments):
                 free = shutil.disk_usage(tempfile.gettempdir()).free / (1 << 30)
                 print(f'stress: run {index} of {options.runs} ({free:.1f} GiB free in '
                       f'{tempfile.gettempdir()})', flush=True)
-                results.append(one_run(index, tests, options.test_threads, keep))
+                results.append(one_run(index, tests, options.test_threads, keep,
+                                       binary=options.binary, offline=options.offline,
+                                       cpu_limit=options.cpu_limit))
                 lost = load.ended()
                 if lost:
                     results.pop()
