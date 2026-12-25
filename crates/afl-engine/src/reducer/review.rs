@@ -55,8 +55,8 @@ struct OptionalReport<'a> {
 
 fn summary(args: &Value) -> Result<Value> {
     let required = super::array(&args["findings"])?;
-    if required.len() != 5 {
-        return Err(Error::Invalid("five required review reports"));
+    if required.is_empty() {
+        return Err(Error::Invalid("at least one required review report"));
     }
     let optional = Option::<OptionalReport<'_>>::deserialize(&args["optional_findings"])?;
     let blockers = required
@@ -529,8 +529,16 @@ mod tests {
         args["optional_findings"] = Value::Null;
         args["findings"][0]["blockers"] = json!(-1);
         assert!(summary(&args).is_err());
-        args["findings"].as_array_mut().unwrap().pop();
-        assert!(summary(&args).is_err());
+        let two_reports = json!({
+            "findings": vec![json!({"blockers": 1, "summary": "track a"}), json!({"blockers": 2, "summary": "track b"})],
+            "optional_findings": {"some": {"blockers": 0, "summary": "track c"}},
+        });
+        assert_eq!(summary(&two_reports).unwrap(), json!({"blocker_count": 3}));
+        let empty = json!({
+            "findings": [],
+            "optional_findings": null,
+        });
+        assert!(summary(&empty).is_err());
     }
 
     #[test]
