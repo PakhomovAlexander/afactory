@@ -60,6 +60,7 @@ pub(super) struct ConfinedExecution {
     pub(super) reply: String,
     pub(super) input_tokens: u64,
     pub(super) output_tokens: u64,
+    #[cfg(test)]
     pub(super) turns: usize,
 }
 
@@ -305,6 +306,7 @@ where
         reply,
         input_tokens,
         output_tokens,
+        #[cfg(test)]
         turns,
     })
 }
