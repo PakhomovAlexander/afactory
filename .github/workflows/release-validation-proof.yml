@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: release-validation-proof-${{ github.event.pull_request.number || github.run_id }}
