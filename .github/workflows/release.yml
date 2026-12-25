@@ -26,6 +26,8 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: 1.88.0
+  AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}
+  AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}
 
 jobs:
   resolve:
@@ -201,9 +203,13 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Install signature verifier
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
       - name: Restore original signed publication bytes
         id: bundle
         env:
@@ -219,8 +225,7 @@ jobs:
           set -euo pipefail
           [[ -f crates/af/keys/release.pub ]] || { echo "crates/af/keys/release.pub is missing; see crates/af/keys/README.md"; exit 1; }
           [[ -n "$MINISIGN_SECRET_KEY" ]] || { echo "the MINISIGN_SECRET_KEY secret is not set; see crates/af/keys/README.md"; exit 1; }
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          minisign -v >/dev/null
           python3 - <<'PYPROVENANCE'
           import json, os
           from pathlib import Path
@@ -319,8 +324,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
       - name: Open the pin-only PR for CI and human merge
         shell: bash
         env:

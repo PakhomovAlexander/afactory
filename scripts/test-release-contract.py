@@ -711,6 +711,63 @@ else:
         self.assertEqual(policy['pr_validation']['source_files']['.github/workflows/validate.yml'],
                          hashlib.sha256(workflow.strip().encode()).hexdigest())
 
+    def test_release_publish_deduplicates_minisign_install_and_checks_presence(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        jobs = workflow_text.jobs(workflow)
+        publish_text = '\n'.join(jobs['publish'])
+        self.assertEqual(
+            publish_text.count('sudo apt-get install -y --no-install-recommends minisign'),
+            1,
+            'publish job must not install minisign twice',
+        )
+        publish_steps = workflow_text.steps(jobs['publish'])
+        install_step = next(s for s in publish_steps if 'Install signature verifier' in s[0])
+        sign_step = next(s for s in publish_steps if 'Checksum and sign' in s[0])
+        self.assertNotIn('apt-get install', '\n'.join(sign_step))
+        self.assertIn('minisign -v', '\n'.join(sign_step))
+
+        script = workflow_text.block(install_step, 'run')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / 'commands'
+            sudo = root / 'sudo'
+            sudo.write_text('#!/bin/bash\nprintf "%s\\n" "sudo $*" >> "$COMMAND_LOG"\n')
+            sudo.chmod(0o755)
+            # When minisign is absent, fallback apt-get install runs.
+            log.write_text('')
+            res_absent = subprocess.run(
+                [shutil.which('bash'), '-c', script],
+                env={'PATH': str(root), 'COMMAND_LOG': str(log)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_absent.returncode, 0, res_absent.stderr)
+            self.assertEqual(
+                log.read_text().splitlines(),
+                ['sudo apt-get update', 'sudo apt-get install -y --no-install-recommends minisign'],
+            )
+            # When minisign -v succeeds (e.g., pre-baked image), apt-get is skipped.
+            minisign_stub = root / 'minisign'
+            minisign_stub.write_text('#!/bin/bash\nprintf "minisign 0.11\\n"\n')
+            minisign_stub.chmod(0o755)
+            log.write_text('')
+            res_present = subprocess.run(
+                [shutil.which('bash'), '-c', script],
+                env={'PATH': str(root), 'COMMAND_LOG': str(log)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_present.returncode, 0, res_present.stderr)
+            self.assertEqual(log.read_text().splitlines(), [])
+
+        # Confirm release.yml cargo-cache kind input is declared and used by cargo-cache/action.yml,
+        # and repository rollback switches are wired from vars.* in release.yml.
+        self.assertIn("AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}", workflow)
+        self.assertIn("AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}", workflow)
+        build_text = '\n'.join(jobs['build'])
+        self.assertIn("kind: release-${{ matrix.target }}-${{ hashFiles('scripts/release-toolchain.txt') }}", build_text)
+        cargo_cache = (ROOT / '.github/actions/cargo-cache/action.yml').read_text()
+        self.assertIn('  kind:\n', cargo_cache)
+        self.assertIn('${{ inputs.kind }}', cargo_cache)
+
     def test_reviewed_release_validation_binds_the_current_source_files(self):
         policy = reviewed_policy()
         for path, checksum in policy['pr_validation']['source_files'].items():

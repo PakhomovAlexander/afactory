@@ -1,5 +1,8 @@
 name: Local sccache disk cache
-description: Persist local-disk sccache artifacts via actions/cache while keeping SCCACHE_GHA_ENABLED=false so cache service failures never break compilation.
+description: >-
+  Persist trust-scoped, rolling local-disk sccache artifacts via actions/cache
+  while keeping SCCACHE_GHA_ENABLED=false and enforcing bounded circuit-breaker
+  fallback and AF_ENABLE_SCCACHE rollback control.
 inputs:
   mode:
     description: Restore before compilation or save after compilation
@@ -7,6 +10,33 @@ inputs:
   scope:
     description: Per-job cache scope (for example base, class-e2e, or container-probes)
     default: shared
+  trust_scope:
+    description: >-
+      Cache trust namespace (trusted-release, untrusted-pr, or pr-shared).
+      Defaults to trusted-release on trusted main/v* tag pushes and untrusted-pr
+      on pull requests. Untrusted events are forbidden from using or writing to
+      trusted-release, and restore trusted-release caches read-only.
+    default: ''
+  enable_sccache:
+    description: Optional override for AF_ENABLE_SCCACHE rollback switch ('true' or 'false')
+    default: ''
+  profile:
+    description: Cargo build profile (for example dev, ci, or release)
+    default: dev
+  rustc_version:
+    description: Pinned rustc version (auto-detected from rust-toolchain.toml when omitted)
+    default: ''
+  flags_hash:
+    description: Short digest of compiler flags (auto-computed when omitted)
+    default: ''
+  epoch:
+    description: Rolling cache epoch (defaults to UTC ISO week YYYY-wWW)
+    default: ''
+  allow_save:
+    description: >-
+      Explicit save override ('true' or 'false'). Pull requests are read-only
+      by default and are always forbidden from writing to trusted-release.
+    default: ''
   primary-key:
     description: Exact key returned by restore
     default: ''
@@ -20,40 +50,207 @@ outputs:
   matched-key:
     value: ${{ steps.restore.outputs.cache-matched-key }}
     description: Restored sccache cache key
+  trust-scope:
+    value: ${{ steps.scope.outputs.trust_scope }}
+    description: Effective validated trust scope
+  can-save:
+    value: ${{ steps.scope.outputs.can_save }}
+    description: Whether this run is authorized to write the cache entry
 runs:
   using: composite
   steps:
-    - name: Configure local sccache directory
+    - name: Resolve trust scope, rolling epoch, and rollback state
+      id: scope
+      if: inputs.mode == 'restore' || (always() && !cancelled() && inputs.mode == 'save')
+      shell: bash
+      env:
+        INPUT_TRUST_SCOPE: ${{ inputs.trust_scope }}
+        INPUT_ENABLE_SCCACHE: ${{ inputs.enable_sccache }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_SCOPE: ${{ inputs.scope }}
+        INPUT_RUSTC_VERSION: ${{ inputs.rustc_version }}
+        INPUT_FLAGS_HASH: ${{ inputs.flags_hash }}
+        INPUT_EPOCH: ${{ inputs.epoch }}
+        INPUT_ALLOW_SAVE: ${{ inputs.allow_save }}
+        EVENT_NAME: ${{ github.event_name }}
+        GITHUB_REF_NAME_VAL: ${{ github.ref }}
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
+        LOCK_HASH: ${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+        AF_ENABLE_SCCACHE_VAL: ${{ env.AF_ENABLE_SCCACHE }}
+      run: |
+        set -euo pipefail
+
+        raw_enabled="${INPUT_ENABLE_SCCACHE:-${AF_ENABLE_SCCACHE_VAL:-true}}"
+        enabled="true"
+        case "$(printf '%s' "$raw_enabled" | tr '[:upper:]' '[:lower:]')" in
+          false|0|no|off) enabled="false" ;;
+        esac
+
+        trusted_event="false"
+        case "$EVENT_NAME" in
+          push|schedule|workflow_dispatch)
+            case "$GITHUB_REF_NAME_VAL" in
+              refs/heads/main|refs/tags/v*) trusted_event="true" ;;
+            esac
+            ;;
+        esac
+
+        trust_scope="$INPUT_TRUST_SCOPE"
+        if [ -z "$trust_scope" ]; then
+          if [ "$trusted_event" = "true" ]; then
+            trust_scope="trusted-release"
+          else
+            trust_scope="untrusted-pr"
+          fi
+        fi
+
+        case "$trust_scope" in
+          trusted-release|pr-shared|untrusted-pr) ;;
+          *)
+            echo "::error::Invalid sccache trust_scope '$trust_scope' (expected trusted-release, untrusted-pr, or pr-shared)." >&2
+            exit 1
+            ;;
+        esac
+
+        if [ "$trust_scope" = "trusted-release" ] && [ "$trusted_event" != "true" ]; then
+          echo "::error::Refusing trusted-release sccache scope on untrusted event '$EVENT_NAME' ref '$GITHUB_REF_NAME_VAL'." >&2
+          exit 1
+        fi
+
+        can_save="false"
+        if [ "$enabled" = "true" ]; then
+          if [ "$trusted_event" = "true" ]; then
+            if [ "$INPUT_ALLOW_SAVE" = "false" ]; then
+              can_save="false"
+            else
+              can_save="true"
+            fi
+          else
+            # Pull requests restore read-only by default; never allow writing to trusted-release.
+            if [ "$INPUT_ALLOW_SAVE" = "true" ] && [ "$trust_scope" != "trusted-release" ]; then
+              can_save="true"
+            else
+              can_save="false"
+            fi
+          fi
+        fi
+
+        rustc_version="$INPUT_RUSTC_VERSION"
+        if [ -z "$rustc_version" ] && [ -f rust-toolchain.toml ]; then
+          rustc_version="$(python3 -I -c '
+        import re, pathlib
+        m = re.search(r"channel\s*=\s*\"([^\"]+)\"", pathlib.Path("rust-toolchain.toml").read_text())
+        print(m.group(1) if m else "")
+        ' 2>/dev/null || true)"
+        fi
+        if [ -z "$rustc_version" ] && command -v rustc >/dev/null 2>&1; then
+          rustc_version="$(rustc --version | awk '{print $2}')"
+        fi
+        if [ -z "$rustc_version" ]; then
+          rustc_version="1.88.0"
+        fi
+
+        flags_hash="$INPUT_FLAGS_HASH"
+        if [ -z "$flags_hash" ]; then
+          flags_hash="$(python3 -I -c '
+        import hashlib, os
+        keys = sorted(k for k in os.environ if k == "RUSTFLAGS" or k == "CARGO_INCREMENTAL" or (k.startswith("CARGO_TARGET_") and k.endswith("_RUSTFLAGS")))
+        payload = "\n".join(f"{k}={os.environ[k]}" for k in keys if os.environ.get(k))
+        print(hashlib.sha256(payload.encode()).hexdigest()[:12] if payload else "default")
+        ')"
+        fi
+
+        epoch="$INPUT_EPOCH"
+        if [ -z "$epoch" ]; then
+          epoch="$(date -u +%G-w%V)"
+        fi
+
+        own_prefix="sccache-v3-${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}-${trust_scope}"
+        primary_key="${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-${epoch}"
+        scope_prefix="${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-"
+
+        if [ "$trust_scope" = "trusted-release" ]; then
+          # Trusted builds strictly isolate restore-keys to trusted-release (never read PR caches).
+          restore_keys="$(printf '%s\n%s\n%s' \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-" \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-" \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-")"
+        else
+          # Untrusted PR builds check their own namespace first, then fall back read-only
+          # to main's warm trusted-release cache (while can_save remains false by default
+          # and prepare-save strictly forbids writing any trusted-release key).
+          trusted_prefix="sccache-v3-${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}-trusted-release"
+          restore_keys="$(printf '%s\n%s\n%s\n%s\n%s' \
+            "${own_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-${epoch}" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-${LOCK_HASH}-" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-${flags_hash}-${INPUT_SCOPE}-" \
+            "${trusted_prefix}-${INPUT_PROFILE}-${rustc_version}-")"
+        fi
+
+        {
+          echo "enabled=$enabled"
+          echo "trust_scope=$trust_scope"
+          echo "can_save=$can_save"
+          echo "rustc_version=$rustc_version"
+          echo "flags_hash=$flags_hash"
+          echo "epoch=$epoch"
+          echo "primary_key=$primary_key"
+          echo "scope_prefix=$scope_prefix"
+          echo "restore_keys<<EOF_SCCACHE_RESTORE_KEYS"
+          printf '%s\n' "$restore_keys"
+          echo "EOF_SCCACHE_RESTORE_KEYS"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Configure local sccache directory and bounded circuit wrapper
       if: inputs.mode == 'restore'
       shell: bash
+      env:
+        SCCACHE_ENABLED: ${{ steps.scope.outputs.enabled }}
+        TRUST_SCOPE: ${{ steps.scope.outputs.trust_scope }}
       run: |
+        set -euo pipefail
+        if [ "$SCCACHE_ENABLED" != "true" ]; then
+          echo "AF_ENABLE_SCCACHE=false; disabling sccache and using direct rustc."
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          exit 0
+        fi
         mkdir -p "$HOME/.cache/sccache"
         {
           echo "SCCACHE_DIR=$HOME/.cache/sccache"
           echo "SCCACHE_CACHE_SIZE=2G"
           echo "SCCACHE_IDLE_TIMEOUT=0"
+          echo "SCCACHE_GHA_ENABLED=false"
+          echo "AF_SCCACHE_TRUST_SCOPE=$TRUST_SCOPE"
         } >> "$GITHUB_ENV"
-    - name: Restore local sccache cache
+        if [ -x "${GITHUB_WORKSPACE:-$PWD}/scripts/ci-rustc-wrapper.sh" ]; then
+          echo "RUSTC_WRAPPER=${GITHUB_WORKSPACE:-$PWD}/scripts/ci-rustc-wrapper.sh" >> "$GITHUB_ENV"
+        fi
+
+    - name: Restore trust-scoped local sccache cache
       id: restore
-      if: inputs.mode == 'restore'
+      if: inputs.mode == 'restore' && steps.scope.outputs.enabled == 'true'
       continue-on-error: true
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.cache/sccache
-        key: sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: |
-          sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-
-          sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-
-          sccache-v2-${{ runner.os }}-${{ runner.arch }}-
+        key: ${{ steps.scope.outputs.primary_key }}
+        restore-keys: ${{ steps.scope.outputs.restore_keys }}
+
     - name: Record sccache restore snapshot
-      if: inputs.mode == 'restore'
+      if: inputs.mode == 'restore' && steps.scope.outputs.enabled == 'true'
       shell: bash
       env:
-        SCOPE_PREFIX: sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-
+        SCOPE_PREFIX: ${{ steps.scope.outputs.scope_prefix }}
+        TRUST_PREFIX: sccache-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.trust_scope }}-
       run: |
+        set -euo pipefail
         mkdir -p "$HOME/.cache/sccache"
         (cd "$HOME/.cache/sccache" && find . -type f | LC_ALL=C sort) > "$RUNNER_TEMP/sccache-before.list"
         printf '%s\n' "$SCOPE_PREFIX" > "$RUNNER_TEMP/sccache-scope-prefix.txt"
+        printf '%s\n' "$TRUST_PREFIX" > "$RUNNER_TEMP/sccache-trust-prefix.txt"
+
     - name: Flush sccache stats and decide whether to save
       id: prepare-save
       if: always() && !cancelled() && inputs.mode == 'save' && inputs.primary-key != ''
@@ -61,7 +258,32 @@ runs:
       env:
         PRIMARY_KEY: ${{ inputs.primary-key }}
         MATCHED_KEY: ${{ inputs.matched-key }}
+        SCCACHE_ENABLED: ${{ steps.scope.outputs.enabled }}
+        CAN_SAVE: ${{ steps.scope.outputs.can_save }}
+        TRUST_SCOPE: ${{ steps.scope.outputs.trust_scope }}
+        RUNNER_OS_VAL: ${{ runner.os }}
+        RUNNER_ARCH_VAL: ${{ runner.arch }}
       run: |
+        set -euo pipefail
+        if [ "$SCCACHE_ENABLED" != "true" ] || [ "$CAN_SAVE" != "true" ]; then
+          echo "sccache save skipped (enabled=$SCCACHE_ENABLED, can_save=$CAN_SAVE, trust_scope=$TRUST_SCOPE)."
+          echo "has_cache=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ -f "$RUNNER_TEMP/sccache-circuit-open" ]; then
+          echo "sccache circuit breaker opened during job; skipping cache save."
+          echo "has_cache=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        expected_trust_prefix="sccache-v3-${RUNNER_OS_VAL}-${RUNNER_ARCH_VAL}-${TRUST_SCOPE}-"
+        case "$PRIMARY_KEY" in
+          "$expected_trust_prefix"*) ;;
+          *)
+            echo "::error::Refusing cross-scope sccache save: key '$PRIMARY_KEY' does not match '$expected_trust_prefix'." >&2
+            echo "has_cache=false" >> "$GITHUB_OUTPUT"
+            exit 1
+            ;;
+        esac
         if [ -n "${RUSTC_WRAPPER:-}" ]; then
           sccache --show-stats || true
           if [ "$PRIMARY_KEY" = "$MATCHED_KEY" ]; then
@@ -93,8 +315,9 @@ runs:
           fi
         fi
         echo "has_cache=false" >> "$GITHUB_OUTPUT"
-    - name: Save local sccache cache
-      if: always() && !cancelled() && inputs.mode == 'save' && inputs.primary-key != '' && inputs.primary-key != inputs.matched-key && steps.prepare-save.outputs.has_cache == 'true'
+
+    - name: Save trust-scoped local sccache cache
+      if: always() && !cancelled() && inputs.mode == 'save' && steps.scope.outputs.enabled == 'true' && steps.scope.outputs.can_save == 'true' && inputs.primary-key != '' && inputs.primary-key != inputs.matched-key && steps.prepare-save.outputs.has_cache == 'true'
       continue-on-error: true
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:

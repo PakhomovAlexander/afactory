@@ -1,0 +1,62 @@
+# Repository-wide Actions cache LRU garbage collection (Blocker B5).
+# Enforces an 8.5 GB global ceiling across namespaces (trusted-release 4.5 GB,
+# cargo-mirror 2.0 GB, pr-shared 2.0 GB) to preserve >=1.5 GB headroom below
+# GitHub Actions' 10 GB repository cap and prevent abrupt cliff evictions.
+name: Cache LRU GC
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_run:
+    workflows: ['Release', 'CI']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Plan LRU evictions without deleting caches
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-gc
+  cancel-in-progress: false
+
+jobs:
+  gc:
+    name: enforce 8.5 GB repo cache LRU ceiling
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.name == 'Release' ||
+        github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Enforce per-namespace and 8.5 GB global LRU budgets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--repo "$GH_REPO" --output "$RUNNER_TEMP/cache-gc-report.json")
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 -I scripts/ci-cache-gc.py "${args[@]}"
+          cat "$RUNNER_TEMP/cache-gc-report.json"
