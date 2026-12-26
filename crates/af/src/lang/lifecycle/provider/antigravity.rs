@@ -393,15 +393,9 @@ impl Antigravity<'_> {
                         }
                         continue;
                     }
-                    // Explicit minimal non-secret top-level file allowlist; race-resistant nofollow copy.
-                    if matches!(name_str.as_ref(), "config.toml" | "preferences.json") {
-                        let staged = scratch.path().join(format!("staged-agy-{name_str}"));
-                        if super::filesystem::copy_regular_file_nofollow(&src, &staged)? {
-                            let dst = ephemeral_agy.join(&name);
-                            fs::write(&dst, b"").map_err(|_| Error::ConfinementUnavailable)?;
-                            ro_bind_mappings.push((staged, dst));
-                        }
-                    }
+                    // Never copy host config.toml/preferences.json into the sandbox (they may
+                    // contain embedded provider credentials or auth headers); all required
+                    // model/effort settings are passed explicitly on the CLI.
                 }
             }
             let placeholder_token = super::filesystem::generate_attempt_broker_token()?;

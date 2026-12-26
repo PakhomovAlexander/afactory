@@ -183,6 +183,8 @@ pub(super) struct EgressAllowlistProxy {
     #[cfg(target_os = "linux")]
     stop: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
+    workers: Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>>,
+    #[cfg(target_os = "linux")]
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -192,6 +194,11 @@ impl Drop for EgressAllowlistProxy {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.workers.lock() {
+            for worker in guard.drain(..) {
+                let _ = worker.join();
+            }
         }
         let _ = fs::remove_file(&self.socket_path);
     }
@@ -377,46 +384,10 @@ struct ProxyMediationConfig {
     allowed_routes: Vec<(String, String)>,
     max_requests: usize,
     max_total_bytes: usize,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
     request_count: Arc<std::sync::atomic::AtomicUsize>,
     total_bytes: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-/// Race-resistant copy of an optional regular non-symlink profile file into attempt scratch.
-/// Returns `Ok(true)` if `src` existed as a regular non-symlink file and was copied to `dst`,
-/// `Ok(false)` if `src` did not exist, and `Err(Error::ConfinementUnavailable)` if `src` is a
-/// symlink, non-regular file, or exceeds the safety size cap.
-pub(super) fn copy_regular_file_nofollow(src: &Path, dst: &Path) -> Result<bool, Error> {
-    const MAX_PROFILE_FILE_BYTES: u64 = 4 * 1024 * 1024;
-    let meta = match fs::symlink_metadata(src) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(Error::ConfinementUnavailable),
-    };
-    if !meta.file_type().is_file() || meta.len() > MAX_PROFILE_FILE_BYTES {
-        return Err(Error::ConfinementUnavailable);
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    }
-    let file = opts.open(src).map_err(|_| Error::ConfinementUnavailable)?;
-    let fd_meta = file.metadata().map_err(|_| Error::ConfinementUnavailable)?;
-    if !fd_meta.file_type().is_file() || fd_meta.len() > MAX_PROFILE_FILE_BYTES {
-        return Err(Error::ConfinementUnavailable);
-    }
-    let mut buf = Vec::with_capacity(fd_meta.len() as usize);
-    use std::io::Read as _;
-    file.take(MAX_PROFILE_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| Error::ConfinementUnavailable)?;
-    if (buf.len() as u64) > MAX_PROFILE_FILE_BYTES {
-        return Err(Error::ConfinementUnavailable);
-    }
-    fs::write(dst, &buf).map_err(|_| Error::ConfinementUnavailable)?;
-    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -558,20 +529,31 @@ fn handle_mediated_http_request(
             Value::String(format!("Bearer {real_token}")),
         );
     }
+    let now = Instant::now();
+    if mediation.stop.load(Ordering::SeqCst) || now >= mediation.deadline {
+        let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let remaining_secs = mediation
+        .deadline
+        .saturating_duration_since(now)
+        .as_secs_f64()
+        .max(0.1);
     let req_meta = serde_json::json!({
         "host": upstream_host,
         "method": method,
         "target": norm_target,
         "headers": hdr_map,
         "max_response_bytes": remaining_response_bytes,
-        "deadline_secs": 120,
+        "deadline_secs": remaining_secs,
     });
     let meta_bytes = req_meta.to_string().into_bytes();
     let meta_len = (meta_bytes.len() as u32).to_be_bytes();
     let mut py = std::process::Command::new("/usr/bin/python3");
     py.args([
+        "-u",
         "-c",
-        r#"import http.client, json, ssl, struct, sys, time
+        r#"import http.client, json, socket, ssl, struct, sys, time
 raw = sys.stdin.buffer.read()
 if len(raw) < 4:
     sys.exit(1)
@@ -579,36 +561,47 @@ meta_len = struct.unpack("!I", raw[:4])[0]
 meta = json.loads(raw[4:4 + meta_len].decode("utf-8"))
 body = raw[4 + meta_len:]
 max_resp = int(meta.get("max_response_bytes", 0))
-deadline = time.monotonic() + float(meta.get("deadline_secs", 120))
+deadline = time.monotonic() + float(meta.get("deadline_secs", 30))
 ctx = ssl.create_default_context()
 ctx.check_hostname = True
 ctx.verify_mode = ssl.CERT_REQUIRED
-conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=30)
-conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
-resp = conn.getresponse()
-chunks = []
-total = 0
-while True:
-    if time.monotonic() > deadline:
-        conn.close()
-        sys.exit(43)
-    chunk = resp.read(65536)
-    if not chunk:
-        break
-    total += len(chunk)
-    if total > max_resp:
-        conn.close()
-        sys.exit(42)
-    chunks.append(chunk)
-data = b"".join(chunks)
-sys.stdout.buffer.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("ascii"))
-for k, v in resp.getheaders():
-    if k.lower() in ("transfer-encoding", "connection", "content-length"):
-        continue
-    sys.stdout.buffer.write(f"{k}: {v}\r\n".encode("latin-1"))
-sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode("ascii"))
-sys.stdout.buffer.write(data)
-conn.close()
+conn_timeout = max(0.1, min(30.0, deadline - time.monotonic()))
+conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=conn_timeout)
+try:
+    conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
+    resp = conn.getresponse()
+    out = sys.stdout.buffer
+    out.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("ascii"))
+    for k, v in resp.getheaders():
+        if k.lower() in ("transfer-encoding", "connection", "content-length"):
+            continue
+        out.write(f"{k}: {v}\r\n".encode("latin-1"))
+    out.write(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    out.flush()
+    total = 0
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            sys.exit(43)
+        if conn.sock is not None:
+            conn.sock.settimeout(min(rem, 1.0))
+        try:
+            chunk = resp.read1(16384) if hasattr(resp, "read1") else resp.read(16384)
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_resp:
+            sys.exit(42)
+        out.write(f"{len(chunk):x}\r\n".encode("ascii"))
+        out.write(chunk)
+        out.write(b"\r\n")
+        out.flush()
+    out.write(b"0\r\n\r\n")
+    out.flush()
+finally:
+    conn.close()
 "#,
     ])
     .stdin(std::process::Stdio::piped())
@@ -623,28 +616,70 @@ conn.close()
         let _ = stdin.write_all(&meta_bytes);
         let _ = stdin.write_all(&body);
     }
-    match child.wait_with_output() {
-        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
-            let resp_len = output.stdout.len();
-            let after_resp = mediation
-                .total_bytes
-                .fetch_add(resp_len, std::sync::atomic::Ordering::SeqCst)
-                .saturating_add(resp_len);
-            if after_resp > mediation.max_total_bytes {
-                let _ = client
-                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
-            } else {
-                let _ = client.write_all(&output.stdout);
+    let child_pid = child.id();
+    let watchdog_done = Arc::new(AtomicBool::new(false));
+    let wd_done = Arc::clone(&watchdog_done);
+    let wd_stop = Arc::clone(&mediation.stop);
+    let wd_deadline = mediation.deadline;
+    let watchdog = thread::spawn(move || {
+        while !wd_done.load(Ordering::SeqCst) {
+            if wd_stop.load(Ordering::SeqCst) || Instant::now() >= wd_deadline {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(child_pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let mut forwarded_any = false;
+    let mut exceeded_budget = false;
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 16384];
+        loop {
+            if mediation.stop.load(Ordering::SeqCst) || Instant::now() >= mediation.deadline {
+                let _ = child.kill();
+                break;
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let after = mediation
+                        .total_bytes
+                        .fetch_add(n, std::sync::atomic::Ordering::SeqCst)
+                        .saturating_add(n);
+                    if after > mediation.max_total_bytes {
+                        exceeded_budget = true;
+                        let _ = child.kill();
+                        break;
+                    }
+                    if client.write_all(&buf[..n]).is_err() {
+                        let _ = child.kill();
+                        break;
+                    }
+                    forwarded_any = true;
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    break;
+                }
             }
         }
-        Ok(output) if output.status.code() == Some(42) => {
+    }
+    let status = child.wait().ok();
+    watchdog_done.store(true, Ordering::SeqCst);
+    let _ = watchdog.join();
+    if !forwarded_any {
+        if exceeded_budget || status.and_then(|s| s.code()) == Some(42) {
             let _ =
                 client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
-        }
-        Ok(output) if output.status.code() == Some(43) => {
+        } else if Instant::now() >= mediation.deadline
+            || status.and_then(|s| s.code()) == Some(43)
+        {
             let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n");
-        }
-        _ => {
+        } else {
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
         }
     }
@@ -775,6 +810,7 @@ impl EgressAllowlistProxy {
         scratch: &Path,
         allowed_hosts: &[&str],
         mediation: Option<&CredentialMediation<'_>>,
+        deadline: Instant,
     ) -> Result<Self, Error> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
@@ -794,6 +830,7 @@ impl EgressAllowlistProxy {
                 "E_FILESYSTEM_MOUNT_ERROR: invalid outbound destination allowlist host".into(),
             ));
         }
+        let stop = Arc::new(AtomicBool::new(false));
         let mediation_cfg = mediation.map(|m| ProxyMediationConfig {
             placeholder_token: m.placeholder_token.clone(),
             real_bearer_token: m.real_bearer_token.clone(),
@@ -809,6 +846,8 @@ impl EgressAllowlistProxy {
                 .collect(),
             max_requests: m.max_requests.max(1),
             max_total_bytes: m.max_total_bytes.max(1024),
+            deadline,
+            stop: Arc::clone(&stop),
             request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             total_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
@@ -829,8 +868,10 @@ impl EgressAllowlistProxy {
                 "E_FILESYSTEM_MOUNT_ERROR: failed to configure AF egress proxy listener".into(),
             )
         })?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop_thread = Arc::clone(&stop);
+        let workers_thread = Arc::clone(&workers);
         let handle = thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -838,7 +879,13 @@ impl EgressAllowlistProxy {
                         let _ = stream.set_nonblocking(false);
                         let allowed = hosts.clone();
                         let med = mediation_cfg.clone();
-                        thread::spawn(move || handle_egress_client(stream, &allowed, med.as_ref()));
+                        let w = thread::spawn(move || {
+                            handle_egress_client(stream, &allowed, med.as_ref())
+                        });
+                        if let Ok(mut guard) = workers_thread.lock() {
+                            guard.retain(|h| !h.is_finished());
+                            guard.push(w);
+                        }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -850,6 +897,7 @@ impl EgressAllowlistProxy {
         Ok(Self {
             socket_path,
             stop,
+            workers,
             handle: Some(handle),
         })
     }
@@ -1107,6 +1155,7 @@ pub(super) fn build_native_cli_confined_command(
             scratch,
             confinement.allowed_egress_hosts,
             confinement.credential_mediation.as_ref(),
+            deadline,
         )?;
         let bridge_path = scratch.join("af-egress-bridge.py");
         fs::write(&bridge_path, EGRESS_BRIDGE_SCRIPT).map_err(|_| {
@@ -2528,20 +2577,5 @@ for bad_req in (
             .expect_err("entry beneath symlink ancestor must be rejected");
         assert!(err.to_string().contains("symlink ancestor"), "{err}");
         assert!(!target.path().join("a/file").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn copy_regular_file_nofollow_rejects_symlinks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let secret = tmp.path().join("secret.txt");
-        let link = tmp.path().join("config.toml");
-        let dst = tmp.path().join("staged.toml");
-        fs::write(&secret, b"top-secret").unwrap();
-        std::os::unix::fs::symlink(&secret, &link).unwrap();
-        assert!(copy_regular_file_nofollow(&link, &dst).is_err());
-        assert!(!dst.exists());
-        assert!(copy_regular_file_nofollow(&secret, &dst).unwrap());
-        assert_eq!(fs::read(&dst).unwrap(), b"top-secret");
     }
 }

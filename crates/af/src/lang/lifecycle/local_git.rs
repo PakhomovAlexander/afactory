@@ -206,33 +206,91 @@ impl LocalGit<'_> {
         Ok(())
     }
 
+    /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
+    /// current run's own capture or an authorized parent/sibling run's Store-recorded origin
+    /// attestation for the exact `tree_ref` and admitted `self.repository`.
+    fn resolve_attested_origin(
+        &self,
+        tree_ref: &str,
+    ) -> reducer::Result<(String, String, String)> {
+        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+        let expected_issuer = format!("local-git:{}", self.repository);
+        let validate = |bytes: &[u8], expected_run_hash: &str| -> Option<(String, String, String)> {
+            let attested: Value = serde_json::from_slice(bytes).ok()?;
+            if attested.get("schema").and_then(Value::as_str)
+                != Some("afl/repo-origin-attestation@1")
+                || attested.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
+            {
+                return None;
+            }
+            let run_id = attested.get("run_id").and_then(Value::as_str)?;
+            let run_hash = digest(run_id.as_bytes());
+            if run_hash.trim_start_matches("sha256:") != expected_run_hash {
+                return None;
+            }
+            let repo_slug = attested.get("repo_slug").and_then(Value::as_str)?;
+            let origin_issuer = attested.get("origin_issuer").and_then(Value::as_str)?;
+            if repo_slug != self.repository || origin_issuer != expected_issuer {
+                return None;
+            }
+            Some((
+                run_id.to_owned(),
+                repo_slug.to_owned(),
+                origin_issuer.to_owned(),
+            ))
+        };
+        // 1. Check current run's own origin attestation first.
+        let own_hash = digest(self.run.as_bytes());
+        let own_hash_hex = own_hash.trim_start_matches("sha256:");
+        let own_path = self
+            .state
+            .object(&self.artifacts().kind("origin"), parsed.digest)
+            .map_err(binding_error)?;
+        if let Ok(bytes) = read(&own_path, MAX_TREE)
+            && let Some(found) = validate(&bytes, own_hash_hex)
+        {
+            return Ok(found);
+        }
+        // 2. Fall back to an authorized parent/captured origin attestation in the same Store.
+        let suffix = format!(
+            "-{}",
+            digest_name(parsed.digest).map_err(binding_error)?
+        );
+        if let Ok(entries) = fs::read_dir(&self.state.0) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let Some(rest) = name_str.strip_prefix("local-origin-") else {
+                    continue;
+                };
+                let Some(run_hash_hex) = rest.strip_suffix(&suffix) else {
+                    continue;
+                };
+                if run_hash_hex.len() != 64
+                    || !run_hash_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    continue;
+                }
+                if let Ok(bytes) = read(&entry.path(), MAX_TREE)
+                    && let Some(found) = validate(&bytes, run_hash_hex)
+                {
+                    return Ok(found);
+                }
+            }
+        }
+        Err(reducer::Error::Invalid(
+            "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid origin attestation for admitted repository",
+        ))
+    }
+
     fn verify_origin_attestation(
         &self,
         tree_ref: &str,
         repo_slug: &str,
         origin_issuer: &str,
     ) -> reducer::Result<()> {
-        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
-        let path = self
-            .state
-            .object(&self.artifacts().kind("origin"), parsed.digest)
-            .map_err(binding_error)?;
-        let bytes = read(&path, MAX_TREE).map_err(|_| {
-            reducer::Error::Invalid(
-                "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks run-owned origin attestation",
-            )
-        })?;
-        let attested: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: invalid origin attestation JSON")
-        })?;
-        if attested.get("schema").and_then(Value::as_str) != Some("afl/repo-origin-attestation@1")
-            || attested.get("run_id").and_then(Value::as_str) != Some(self.run)
-            || attested.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
-            || attested.get("repo_slug").and_then(Value::as_str) != Some(repo_slug)
-            || attested.get("origin_issuer").and_then(Value::as_str) != Some(origin_issuer)
-            || repo_slug != self.repository
-            || origin_issuer != format!("local-git:{}", self.repository)
-        {
+        let (_run_id, attested_repo, attested_issuer) = self.resolve_attested_origin(tree_ref)?;
+        if attested_repo != repo_slug || attested_issuer != origin_issuer {
             return Err(reducer::Error::Invalid(
                 "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin attestation mismatch",
             ));
@@ -277,7 +335,21 @@ impl LocalGit<'_> {
         &self,
         reference: &str,
     ) -> reducer::Result<(OverlayTree, Vec<u8>, Vec<u8>, Overlay)> {
-        let artifacts = self.artifacts();
+        let owner_run = if self
+            .artifacts()
+            .read_reference("tree", TREE, reference)
+            .is_ok()
+        {
+            self.run.to_owned()
+        } else if let Ok((attested_run, _, _)) = self.resolve_attested_origin(reference) {
+            attested_run
+        } else {
+            self.run.to_owned()
+        };
+        let artifacts = LocalArtifacts {
+            state: self.state,
+            run: &owner_run,
+        };
         let tree: OverlayTree = serde_json::from_slice(
             &artifacts
                 .read_reference("tree", TREE, reference)

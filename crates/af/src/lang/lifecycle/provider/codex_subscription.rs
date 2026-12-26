@@ -383,13 +383,8 @@ impl Subscription<'_> {
             let dst_auth = attempt_codex_home.join("auth.json");
             fs::write(&dst_auth, b"").map_err(|_| Error::ConfinementUnavailable)?;
             ro_bind_mappings.push((redacted_auth_src, dst_auth));
-            let host_cfg = config.codex_home.join("config.toml");
-            let staged_cfg = scratch.path().join("staged-codex-config.toml");
-            if super::filesystem::copy_regular_file_nofollow(&host_cfg, &staged_cfg)? {
-                let dst_cfg = attempt_codex_home.join("config.toml");
-                fs::write(&dst_cfg, b"").map_err(|_| Error::ConfinementUnavailable)?;
-                ro_bind_mappings.push((staged_cfg, dst_cfg));
-            }
+            // Never copy host config.toml into the sandbox (it may contain provider HTTP auth
+            // headers or API keys); all required model/effort settings are passed on the CLI.
             let helper_path = config
                 .executable
                 .parent()
