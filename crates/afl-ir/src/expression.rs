@@ -163,7 +163,7 @@ impl<'s> Compiler<'s> {
                     )
                 })?;
                 value.expression = json!({"literal": canonical});
-            } else if !domain_literal(domain, text) {
+            } else if !valid_refined_string(domain, text) {
                 return Err(error(
                     "E0201",
                     expression.span,
@@ -173,7 +173,20 @@ impl<'s> Compiler<'s> {
             value.ty = ty.clone();
         }
         expect(&value, ty, expression.span)?;
-        Ok(Self::coerce(value, ty))
+        let mut value = Self::coerce(value, ty);
+        Self::resolve_empty_type(&mut value, ty);
+        Ok(value)
+    }
+
+    fn resolve_empty_type(value: &mut Value, ty: &Type) {
+        resolve_empty(&mut value.ty, ty);
+        if let Some(fields) = ty.fields() {
+            for (name, field) in &mut value.fields {
+                if let Some(ty) = fields.get(name) {
+                    Self::resolve_empty_type(field, ty);
+                }
+            }
+        }
     }
 
     fn coerce(mut value: Value, ty: &Type) -> Value {
@@ -644,7 +657,31 @@ fn string_domain(domain: &str) -> bool {
     matches!(domain, catalog::REPO | catalog::SHA | catalog::BRANCH)
 }
 
-fn domain_literal(domain: &str, value: &str) -> bool {
+fn resolve_empty(ty: &mut Type, declared: &Type) {
+    match (ty, declared) {
+        (ty @ Type::Empty, declared) => *ty = declared.clone(),
+        (Type::List(item), Type::List(declared))
+        | (Type::Optional(item), Type::Optional(declared)) => resolve_empty(item, declared),
+        (Type::Tuple(items), Type::Tuple(declared)) => {
+            for (item, declared) in items.iter_mut().zip(declared) {
+                resolve_empty(item, declared);
+            }
+        }
+        (Type::Record(fields) | Type::Schema(_, fields), declared) => {
+            if let Some(declared) = declared.fields() {
+                for (name, field) in fields {
+                    if let Some(declared) = declared.get(name) {
+                        resolve_empty(field, declared);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate a string against its fully qualified refinement name.
+pub fn valid_refined_string(domain: &str, value: &str) -> bool {
     let segment = |s: &str| {
         !s.is_empty()
             && s != "."
@@ -657,13 +694,90 @@ fn domain_literal(domain: &str, value: &str) -> bool {
             .split_once('/')
             .is_some_and(|(owner, repo)| segment(owner) && segment(repo)),
         catalog::BRANCH => {
-            value.split('/').all(segment) && !value.contains("..") && !value.ends_with(".lock")
+            value.split('/').all(|part| {
+                segment(part) && !part.starts_with(['.', '-']) && !part.ends_with(".lock")
+            }) && !value.contains("..")
+                && !value.ends_with('.')
         }
+        "@std/types@1.Email" => {
+            value.len() <= 254
+                && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+                && value.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty()
+                        && domain.contains('.')
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && label.chars().count() <= 63
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+                        })
+                })
+        }
+        "@std/types@1.Slug" => {
+            value.len() <= 128
+                && value.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+        }
+        "@std/types@1.DateIso" => valid_date_iso(value),
         _ => false,
     }
+}
+
+fn valid_date_iso(value: &str) -> bool {
+    if value.len() != 10
+        || !value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return false;
+    }
+    let year = value[..4].parse::<u16>().unwrap();
+    let month = value[5..7].parse::<u8>().unwrap();
+    let day = value[8..].parse::<u8>().unwrap();
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year != 0 && (1..=days).contains(&day)
 }
 
 fn stringify(ty: &Type) -> bool {
     matches!(ty, Type::Scalar(s) if matches!(s.as_str(), "Text" | "Int" | "Bool" | "Duration" |
         "Principal" | "Digest" | "Uri" | "Identifier") || s.starts_with("@std/types@1.") || string_domain(s))
+}
+
+#[cfg(test)]
+#[test]
+fn annotations_fill_only_empty_parts_of_inferred_types() {
+    let list = |item| Type::List(Box::new(item));
+    let record =
+        |items, label| Type::Record([("items".into(), items), ("label".into(), label)].into());
+    let (int, text, identifier) = (
+        Type::scalar("Int"),
+        Type::scalar("Text"),
+        Type::scalar("Identifier"),
+    );
+    for (inferred, declared, resolved) in [
+        (list(Type::Empty), list(int.clone()), list(int.clone())),
+        (
+            record(list(Type::Empty), identifier.clone()),
+            record(list(int.clone()), text.clone()),
+            record(list(int), identifier.clone()),
+        ),
+        (identifier.clone(), text, identifier),
+    ] {
+        let mut ty = inferred;
+        resolve_empty(&mut ty, &declared);
+        assert_eq!(ty, resolved);
+    }
 }

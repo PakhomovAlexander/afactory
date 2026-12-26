@@ -469,3 +469,23 @@ workflow stage5b_ok {
         program.deferred
     );
 }
+
+#[test]
+fn obligations_accept_every_exit_mode() {
+    for mode in ["always", "error", "cancel", "escalate"] {
+        for properties in [
+            format!("on: {mode}"),
+            format!("\n    on: {mode}\n  "),
+            format!("\n    on: {mode} // note\n  "),
+        ] {
+            let source = format!(
+                "afl 1\nworkflow w {{\n  obligation tidy({properties}) {{ let x = 1 }}\n  outputs {{ ok: true }}\n}}\n"
+            );
+            assert!(
+                parse(&source).is_ok(),
+                "{source}: {:?}",
+                parse(&source).err()
+            );
+        }
+    }
+}

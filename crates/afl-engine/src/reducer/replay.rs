@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use afl_ir::{Ir, OwnerGroups};
 
 use super::{
-    Checkpoint, Cleanup, Control, Error, Program, Reducer, Result, State, Step,
+    Checkpoint, Cleanup, Control, Error, Program, Reducer, Result, RunBinding, State, Step,
     execution::AdmittedExecution, record_teardown_failure,
 };
 use crate::{
@@ -63,8 +63,14 @@ impl SourceExecution<'_> {
         if approval::encoding::hash(input_bytes) != run.inputs_digest {
             return Err(Error::PinMismatch);
         }
-        let mut state = Program::bind_ir(ir, binding.inputs, binding.policy, binding.env)?;
-        state.bind_actor(run, self.owners)?;
+        let mut state = Program::bind_ir(
+            ir,
+            binding.inputs,
+            binding.policy,
+            binding.env,
+            Some(RunBinding::Admitted(run)),
+        )?;
+        state.bind_owners(self.owners)?;
         let ops = ir.opcodes.iter().map(Step::from).collect::<Vec<_>>();
         let reducer = Reducer {
             replay: Some(BindingReplay {
@@ -373,8 +379,15 @@ workflow fold_replay {
         };
         store.record_run(&run.run_id, &header).unwrap();
 
-        let mut state = Program::bind_ir(&ir, &inputs, &policy_val, &empty).unwrap();
-        state.bind_actor(&run, &OwnerGroups::default()).unwrap();
+        let mut state = Program::bind_ir(
+            &ir,
+            &inputs,
+            &policy_val,
+            &empty,
+            Some(RunBinding::Admitted(&run)),
+        )
+        .unwrap();
+        state.bind_owners(&OwnerGroups::default()).unwrap();
         if with_obligations {
             let opcode = |path: &str, op: &str, operands: serde_json::Value| {
                 serde_json::from_value::<afl_ir::Opcode>(json!({

@@ -1,10 +1,10 @@
 use std::{cell::RefCell, collections::BTreeSet};
 
 use afl_ir::{Trust, trust::EffectClass};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
-    Control, Error, Journal, Reducer, Result, State, Step, effects,
+    Control, Error, Journal, Reducer, Result, RunBinding, State, Step, effects,
     execution::{Execution, builtin_subrun},
     string,
 };
@@ -257,9 +257,10 @@ impl Reducer<'_> {
             authority_ops: authority.clone(),
             preferred_worker: None,
         };
-        let mut child_state = child
+        // Check bindings that do not need the allocated child ID before handoff.
+        child
             .program
-            .bind_with_env(inputs, &child.policy, &child.env)?;
+            .validate_bindings(inputs, &child.policy, &child.env)?;
         let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
         let requester = scope.requester.unwrap_or(&exec.run);
         let mut run = requester.clone();
@@ -317,16 +318,6 @@ impl Reducer<'_> {
                 run.run_id.clone_from(id);
                 let mut ancestors = scope.ancestors.clone();
                 ancestors.push(target.into());
-                child_state.values.insert(
-                    "run".into(),
-                    json!({
-                        "id": id, "started_by": run.started_by, "requested_by": run.on_behalf_of,
-                    }),
-                );
-                child_state.values.insert(
-                    "$owners".into(),
-                    serde_json::to_value(exec.host.trust().groups())?,
-                );
                 let child_exec = Execution {
                     run,
                     pin: exec.pin,
@@ -345,7 +336,21 @@ impl Reducer<'_> {
                 use super::Outcome;
                 let reduced = child
                     .program
-                    .reduce(store, id, child_state, None, Some(&child_exec));
+                    .bind_with_run(
+                        inputs,
+                        &child.policy,
+                        &child.env,
+                        RunBinding::Admitted(&child_exec.run),
+                    )
+                    .and_then(|mut state| {
+                        state.values.insert(
+                            "$owners".into(),
+                            serde_json::to_value(exec.host.trust().groups())?,
+                        );
+                        child
+                            .program
+                            .reduce(store, id, state, None, Some(&child_exec))
+                    });
                 // Pending effects must remain reachable through the child handoff.
                 let reduced = match reduced {
                     Err(error)

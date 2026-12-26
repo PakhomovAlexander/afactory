@@ -56,6 +56,12 @@ impl Reducer<'_> {
         }
         match kind.as_str() {
             "literal" => Ok(value.clone()),
+            "coerce" => afl_ir::runtime::normalize(
+                self.eval_with_host(&value["expression"], state, host)?,
+                &value["type"],
+                &value["from"],
+            )
+            .map_err(Error::Invalid),
             "owner_group" => {
                 let group = value.as_str().ok_or(Error::Invalid("owner group"))?;
                 state
@@ -180,10 +186,12 @@ fn binary(operator: &str, lhs: &Value, rhs: &Value) -> Result<Value> {
             }
             json!(text(lhs) + &text(rhs))
         }
-        "within_member" => json!(array(rhs)?.contains(lhs)),
-        "within_subset" => {
-            let allowed = array(rhs)?;
-            json!(array(lhs)?.iter().all(|value| allowed.contains(value)))
+        "within_member" | "within_subset" | "within_uri_prefix" => {
+            array(rhs)?;
+            if operator == "within_subset" {
+                array(lhs)?;
+            }
+            json!(afl_ir::runtime::within(lhs, rhs, operator))
         }
         _ => return Err(Error::Invalid("unsupported binary operator")),
     })

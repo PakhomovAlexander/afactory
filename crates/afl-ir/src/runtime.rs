@@ -1,0 +1,361 @@
+//! Runtime value representations shared by the simulator and durable engine.
+
+use serde_json::{Value, json};
+
+use crate::{
+    binding::tagged,
+    value::{ArtifactRef, is_digest},
+};
+
+pub fn principal(value: &str) -> bool {
+    value.strip_prefix("principal:").is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"@._+-".contains(&b))
+    })
+}
+
+pub fn unwrap_some(value: &Value) -> Option<&Value> {
+    value
+        .as_object()
+        .filter(|obj| obj.len() == 1)
+        .and_then(|obj| obj.get("some"))
+}
+
+pub fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
+    let spec = &ty["value"];
+    match ty["kind"].as_str().unwrap_or("") {
+        "scalar" => match spec.as_str().unwrap_or("") {
+            "Bool" => value.is_boolean(),
+            "Int" | "Duration" => value.as_i64().is_some(),
+            "Timestamp" => {
+                value.as_i64().is_some()
+                    || value
+                        .as_str()
+                        .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+            }
+            "Bytes" => value.as_str().is_some(),
+            "Size" => value.as_i64().is_some_and(|bytes| bytes >= 0),
+            "Text" | "Identifier" => value.is_string(),
+            "Principal" => value.as_str().is_some_and(principal),
+            "Digest" | "@af/git@1.Sha" => value.as_str().is_some_and(is_digest),
+            "ArtifactRef" => value.as_str().and_then(ArtifactRef::parse).is_some(),
+            "Uri" | "@std/types@1.Url" => {
+                value.as_str().is_some_and(|s| url::Url::parse(s).is_ok())
+            }
+            "Provider" => value.is_string(),
+            domain => value
+                .as_str()
+                .is_some_and(|text| crate::valid_refined_string(domain, text)),
+        },
+        "list" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| typed(item, spec, strict))),
+        "optional" => {
+            value.is_null()
+                || unwrap_some(value).is_some_and(|inner| typed(inner, spec, strict))
+                || (!strict && typed(value, spec, strict))
+        }
+        "tuple" => spec
+            .as_array()
+            .zip(value.as_array())
+            .is_some_and(|(types, values)| {
+                types.len() == values.len()
+                    && types.iter().zip(values).all(|(t, v)| typed(v, t, strict))
+            }),
+        "record" | "schema" => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            fields
+                .as_object()
+                .zip(value.as_object())
+                .is_some_and(|(fields, values)| {
+                    (!strict || fields.keys().all(|key| values.contains_key(key)))
+                        && values
+                            .iter()
+                            .all(|(k, v)| fields.get(k).is_some_and(|t| typed(v, t, strict)))
+                })
+        }
+        "union" => spec
+            .as_array()
+            .is_some_and(|variants| union_arm(value, variants, strict).is_some()),
+        "empty" => value.is_null(),
+        _ => false,
+    }
+}
+
+pub fn union_arm<'a>(
+    value: &'a Value,
+    variants: &'a [Value],
+    strict: bool,
+) -> Option<(&'a Value, &'a Value)> {
+    if let Some(tag) = value.get("type")
+        && let Some(inner) = value.get("value")
+        && value.as_object()?.len() == 2
+    {
+        if let Some(ty) = variants.iter().find(|ty| *ty == tag) {
+            return typed(inner, ty, strict).then_some((ty, inner));
+        }
+        if tag.get("kind").is_some() {
+            return None;
+        }
+    }
+    // Historical fixtures could use bare values. Text is the default
+    // for a bare string that also spells a more specific scalar.
+    let mut matching = variants.iter().filter(|ty| typed(value, ty, strict));
+    let first = matching.next()?;
+    if first["kind"] == "scalar" && first["value"] == "Text" {
+        return Some((first, value));
+    }
+    let Some(second) = matching.next() else {
+        return Some((first, value));
+    };
+    std::iter::once(second)
+        .chain(matching)
+        .find(|ty| ty["kind"] == "scalar" && ty["value"] == "Text")
+        .map(|ty| (ty, value))
+}
+
+fn accepts(ty: &Value, provided: &Value) -> bool {
+    let parse = |ty: &Value| serde_json::from_value::<crate::Type>(ty.clone()).ok();
+    parse(ty)
+        .zip(parse(provided))
+        .is_some_and(|(ty, provided)| ty.accepts(&provided))
+}
+
+fn coercion_arm<'a>(variants: &'a [Value], from: &Value) -> Result<&'a Value, &'static str> {
+    if let Some(arm) = variants.iter().find(|arm| *arm == from) {
+        return Ok(arm);
+    }
+    let error = "missing or invalid union alternative";
+    let mut matching = variants.iter().filter(|arm| accepts(arm, from));
+    let arm = matching.next().ok_or(error)?;
+    if matching.next().is_some() {
+        return Err(error);
+    }
+    Ok(arm)
+}
+
+pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'static str> {
+    let spec = &ty["value"];
+    let source = &from["value"];
+    match ty["kind"].as_str() {
+        Some("scalar") if spec.as_str() == Some("Timestamp") => {
+            if let Some(text) = value.as_str() {
+                let dt = chrono::DateTime::parse_from_rfc3339(text)
+                    .map_err(|_| "invalid RFC3339 timestamp")?;
+                return Ok(json!(dt.timestamp_millis()));
+            }
+            Ok(value)
+        }
+        Some("union") => {
+            let variants = spec.as_array().ok_or("compiled union")?;
+            // A value of a union type already names its member: keep it, or widen that member.
+            if from["kind"] == "union"
+                && let Some(tag) = value.get("type")
+                && let Some(inner) = value.get("value")
+                && value.as_object().is_some_and(|obj| obj.len() == 2)
+                && source.as_array().is_some_and(|arms| arms.contains(tag))
+            {
+                let arm = coercion_arm(variants, tag)?;
+                return Ok(tagged(arm, normalize(inner.clone(), arm, tag)?));
+            }
+            // `none` fits every arm by type, so an ambiguous type falls back to the value.
+            let declared = (from["kind"] != "union")
+                .then(|| coercion_arm(variants, from).ok())
+                .flatten();
+            let (arm, value) = match declared {
+                Some(arm) => (arm, &value),
+                None => union_arm(&value, variants, false)
+                    .ok_or("missing or invalid union alternative")?,
+            };
+            Ok(tagged(arm, normalize(value.clone(), arm, from)?))
+        }
+        Some("optional") if !value.is_null() => {
+            if let Some(inner) = unwrap_some(&value) {
+                Ok(json!({ "some": normalize(inner.clone(), spec, source)? }))
+            } else {
+                normalize(value, spec, source)
+            }
+        }
+        Some("list" | "tuple") => {
+            let Value::Array(items) = value else {
+                return Ok(value);
+            };
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, value)| {
+                    if ty["kind"] == "tuple" {
+                        normalize(value, &spec[i], &source[i])
+                    } else {
+                        normalize(value, spec, source)
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array)
+        }
+        Some("record" | "schema") => {
+            let Value::Object(fields) = value else {
+                return Ok(value);
+            };
+            let spec = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            let source = if from["kind"] == "schema" {
+                &source[1]
+            } else {
+                source
+            };
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = normalize(value, &spec[&key], &source[&key])?;
+                    Ok((key, value))
+                })
+                .collect::<Result<serde_json::Map<_, _>, _>>()
+                .map(Value::Object)
+        }
+        _ => Ok(value),
+    }
+}
+
+pub fn uri_within(value: &str, prefix: &str) -> bool {
+    fn clean(s: &str) -> bool {
+        let s = s.to_ascii_lowercase();
+        !["%2e", "%2f", "%5c", "\\"]
+            .iter()
+            .any(|bad| s.contains(bad))
+            && !s
+                .split(['/', '?', '#'])
+                .any(|segment| matches!(segment, "." | ".."))
+    }
+    if !clean(value) || !clean(prefix) {
+        return false;
+    }
+    let Ok(value) = url::Url::parse(value) else {
+        return false;
+    };
+    let Ok(prefix) = url::Url::parse(prefix) else {
+        return false;
+    };
+    value.scheme() == prefix.scheme()
+        && value.host().is_some()
+        && value.host() == prefix.host()
+        && value.port_or_known_default() == prefix.port_or_known_default()
+        && prefix.query().is_none()
+        && prefix.fragment().is_none()
+        && prefix.path().ends_with('/')
+        && value.path().starts_with(prefix.path())
+}
+
+pub fn within(value: &Value, allowed: &Value, kind: &str) -> bool {
+    allowed.as_array().is_some_and(|list| match kind {
+        "within_subset" => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| list.contains(item))),
+        "within_uri_prefix" => value.as_str().is_some_and(|s| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .any(|p| uri_within(s, p))
+        }),
+        _ => list.contains(value),
+    })
+}
+
+/// Decode a workflow input using the caller's scalar validation rules.
+/// An optional input supplies its inner value directly or supplies `null`.
+pub fn decode_input(
+    value: &Value,
+    ty: &Value,
+    validate_scalar: fn(&Value, &Value) -> Result<(), &'static str>,
+) -> Result<Value, &'static str> {
+    let spec = &ty["value"];
+    match ty["kind"].as_str().unwrap_or("") {
+        "scalar" => {
+            validate_scalar(value, ty)?;
+            Ok(value.clone())
+        }
+        "empty" if value.is_null() => Ok(Value::Null),
+        "empty" => Err("invalid input value"),
+        "list" => value
+            .as_array()
+            .ok_or("invalid input list")?
+            .iter()
+            .map(|item| decode_input(item, spec, validate_scalar))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        "optional" if value.is_null() => Ok(Value::Null),
+        "optional" => Ok(json!({ "some": decode_input(value, spec, validate_scalar)? })),
+        "tuple" => {
+            let types = spec.as_array().ok_or("compiled tuple")?;
+            let items = value
+                .as_array()
+                .filter(|items| items.len() == types.len())
+                .ok_or("invalid input tuple")?;
+            types
+                .iter()
+                .zip(items)
+                .map(|(t, v)| decode_input(v, t, validate_scalar))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array)
+        }
+        "record" | "schema" => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            let fields = fields.as_object().ok_or("compiled record")?;
+            let obj = value
+                .as_object()
+                .filter(|obj| {
+                    obj.len() == fields.len() && fields.keys().all(|k| obj.contains_key(k))
+                })
+                .ok_or("invalid input record")?;
+            fields
+                .iter()
+                .map(|(k, t)| Ok((k.clone(), decode_input(&obj[k], t, validate_scalar)?)))
+                .collect::<Result<serde_json::Map<_, _>, _>>()
+                .map(Value::Object)
+        }
+        "union" => {
+            let variants = spec.as_array().ok_or("compiled union")?;
+            if let Some(tag) = value.get("type")
+                && let Some(inner) = value.get("value")
+                && value.as_object().is_some_and(|obj| obj.len() == 2)
+            {
+                if let Some(arm) = variants.iter().find(|arm| *arm == tag) {
+                    return Ok(tagged(arm, decode_input(inner, arm, validate_scalar)?));
+                }
+                if tag.get("kind").is_some() {
+                    return Err("invalid input union tag");
+                }
+            }
+            let mut matching = variants.iter().filter_map(|arm| {
+                decode_input(value, arm, validate_scalar)
+                    .ok()
+                    .map(|decoded| (arm, decoded))
+            });
+            let (arm, decoded) = matching.next().ok_or("invalid input union value")?;
+            if arm["kind"] == "scalar" && arm["value"] == "Text" {
+                return Ok(tagged(arm, decoded));
+            }
+            let Some(second) = matching.next() else {
+                return Ok(tagged(arm, decoded));
+            };
+            std::iter::once(second)
+                .chain(matching)
+                .find(|(arm, _)| arm["kind"] == "scalar" && arm["value"] == "Text")
+                .map(|(arm, decoded)| tagged(arm, decoded))
+                .ok_or("ambiguous input union value")
+        }
+        _ => Err("unsupported input type"),
+    }
+}
