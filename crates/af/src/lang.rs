@@ -15,7 +15,7 @@ mod guide;
 mod lifecycle;
 pub(crate) use lifecycle::oneshot::RunArgs;
 pub(crate) use lifecycle::provider_profiles;
-pub(crate) use lifecycle::{inference_harness, journal_worker_main};
+pub(crate) use lifecycle::{admit_afl_state_dir, inference_harness, journal_worker_main};
 mod otlp;
 mod run_report;
 mod scaffold;

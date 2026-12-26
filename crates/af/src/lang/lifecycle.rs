@@ -292,29 +292,39 @@ fn read_text(path: &Path) -> Result<String> {
     text(open_regular(path)?)
 }
 
+pub(crate) fn admit_afl_state_dir(
+    state_root: &Path,
+    create: bool,
+) -> std::result::Result<PathBuf, String> {
+    let path = state_root.join("afl");
+    if create {
+        fs::create_dir_all(state_root)
+            .map_err(|error| format!("creating `{}`: {error}", state_root.display()))?;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("creating `{}`: {error}", path.display())),
+        }
+    }
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|error| format!("inspecting `{}`: {error}", path.display()))?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err("AFL state must be a private user-owned directory".to_string());
+    }
+    Ok(path)
+}
+
 struct State(PathBuf);
 
 impl State {
     fn locate(create: bool) -> Result<Self> {
-        let path = crate::xdg_state_root().map_err(refused)?.join("afl");
-        if create {
-            let parent = path.parent().expect("AFL state has a parent");
-            fs::create_dir_all(parent).map_err(refused)?;
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(refused(error)),
-            }
-        }
-        let metadata = fs::symlink_metadata(&path).map_err(refused)?;
-        if !metadata.is_dir()
-            || metadata.mode() & 0o077 != 0
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-        {
-            return Err(refused("AFL state must be a private user-owned directory"));
-        }
+        let root = crate::xdg_state_root().map_err(refused)?;
+        let path = admit_afl_state_dir(&root, create).map_err(refused)?;
         Ok(Self(path))
     }
 

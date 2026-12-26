@@ -271,13 +271,13 @@
           "description": "The eviction bound shared by every build directory of one toolchain key; 8 GiB when absent. A key above it is removed before a check and after one, whose result stands (ADR-0135).",
           "type": "integer",
           "minimum": 1,
-          "maximum": 42949672960
+          "maximum": 34359738368
         },
         "hard_max_bytes": {
-          "description": "The only bound that ends a running check, with `warm_cache_bound_exceeded` (ADR-0135): twice `max_bytes` when absent, at most 40 GiB. It may not be below `max_bytes`, which the typed policy checks.",
+          "description": "The only bound that ends a running check, with `warm_cache_bound_exceeded` (ADR-0135): twice `max_bytes` when absent, at most 32 GiB. It may not be below `max_bytes`, which the typed policy checks.",
           "type": "integer",
           "minimum": 1,
-          "maximum": 42949672960
+          "maximum": 34359738368
         },
         "clone_when_busy": {
           "description": "When another check holds the layer, build in a private copy of it (clonefile on APFS, a reflink on btrfs and XFS, else a plain copy) instead of waiting for it (ADR-0207). Absent or false, a check waits until its deadline.",

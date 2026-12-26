@@ -8,7 +8,7 @@
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -410,9 +410,21 @@ fn handle_remote_output(
 
     // Save durable local copy of the remote trace under `~/.local/state/af/afl/runs/<run_id>/`.
     if let Some(root) = state_root {
-        let local_run_dir = root.join("afl/runs").join(&trace.run_id);
-        fs::create_dir_all(&local_run_dir)
-            .map_err(|e| format!("creating `{}`: {e}", local_run_dir.display()))?;
+        let afl_dir = crate::lang::admit_afl_state_dir(root, true)?;
+        let runs_dir = afl_dir.join("runs");
+        let mut dir_builder = fs::DirBuilder::new();
+        dir_builder.mode(0o700);
+        match dir_builder.create(&runs_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("creating `{}`: {e}", runs_dir.display())),
+        }
+        let local_run_dir = runs_dir.join(&trace.run_id);
+        match dir_builder.create(&local_run_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("creating `{}`: {e}", local_run_dir.display())),
+        }
         let _ = fs::set_permissions(&local_run_dir, fs::Permissions::from_mode(0o700));
         let trace_path = local_run_dir.join("trace.json");
         fs::write(&trace_path, &pretty)
@@ -1020,6 +1032,90 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&saved_local).unwrap()).unwrap();
         assert_eq!(parsed["status"], "failed");
         assert_eq!(parsed["run_id"], run_id);
+    }
+
+    #[test]
+    fn remote_trace_creates_private_afl_state_dir_admitted_by_trace_and_rejects_non_private() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("fresh-state");
+        let run_id = format!("run-{}", "b".repeat(32));
+        let payload = serde_json::to_vec(&json!({
+            "schema": "afl/trace@1",
+            "run_id": run_id,
+            "status": "succeeded",
+            "duration_ms": 17,
+            "usage": {"tokens": 42, "unknown_usage": false, "retained_tokens": 0},
+            "outputs": {"ok": true}
+        }))
+        .unwrap();
+
+        let code = handle_remote_output(
+            "worker-x",
+            RemoteStatus {
+                success: true,
+                code: Some(0),
+                display: "exit status: 0",
+            },
+            &payload,
+            Some(&state_root),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let afl_dir = state_root.join("afl");
+        let afl_mode = fs::symlink_metadata(&afl_dir).unwrap().mode() & 0o777;
+        assert_eq!(afl_mode, 0o700, "afl state dir must be private 0700");
+        assert_eq!(
+            crate::lang::admit_afl_state_dir(&state_root, false).unwrap(),
+            afl_dir
+        );
+        let runs_mode = fs::symlink_metadata(afl_dir.join("runs")).unwrap().mode() & 0o777;
+        assert_eq!(runs_mode, 0o700);
+        let run_dir_mode = fs::symlink_metadata(afl_dir.join("runs").join(&run_id))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(run_dir_mode, 0o700);
+        let trace_mode =
+            fs::symlink_metadata(afl_dir.join("runs").join(&run_id).join("trace.json"))
+                .unwrap()
+                .mode()
+                & 0o777;
+        assert_eq!(trace_mode, 0o600);
+
+        // Existing non-private afl state dir must be refused without writing a trace.
+        let bad_root = dir.path().join("bad-state");
+        let bad_afl = bad_root.join("afl");
+        fs::create_dir_all(&bad_afl).unwrap();
+        fs::set_permissions(&bad_afl, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = handle_remote_output(
+            "worker-x",
+            RemoteStatus {
+                success: true,
+                code: Some(0),
+                display: "exit status: 0",
+            },
+            &payload,
+            Some(&bad_root),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("AFL state must be a private user-owned directory"),
+            "{err}"
+        );
+        assert!(
+            !bad_afl
+                .join("runs")
+                .join(&run_id)
+                .join("trace.json")
+                .exists()
+        );
     }
 
     #[test]
