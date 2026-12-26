@@ -1773,6 +1773,8 @@ fn publication_error(error: publication::Error) -> Error {
     match error {
         publication::Error::Deadline => Error::Deadline,
         publication::Error::Approval(error) => Error::Approval(error),
+        publication::Error::Store(error) => Error::Store(error),
+        publication::Error::Host(error) => *error,
         error => Error::Reference(error.to_string()),
     }
 }

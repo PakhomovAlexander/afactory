@@ -45,6 +45,8 @@ pub enum Error {
     Approval(#[from] approval::Error),
     #[error(transparent)]
     Store(#[from] crate::storage::Error),
+    #[error(transparent)]
+    Host(Box<crate::reducer::Error>),
     #[error("invalid publication {0}")]
     Invalid(&'static str),
     #[error("cannot read complete local Git evidence")]

@@ -2,6 +2,7 @@
 //! quiet-poll durability, external `until:` termination, and NTP slew + `err_remote` bounds.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::PermissionsExt as _,
@@ -23,7 +24,7 @@ use afl_engine::{
         },
         execution::{
             Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, Observation, OperationPin,
+            ExecutionPolicy, Host, Observation, OperationPin, PublicationAdapter, PublicationCall,
         },
     },
     storage::{EffectRequest, FrameKey, MonitorPhase, Store},
@@ -326,6 +327,7 @@ struct MonitorHost<'a> {
     settlement_unavailable: bool,
     decision_response: Mutex<Option<DecisionResponse>>,
     decision_advance_ms: u64,
+    publication_requested: Option<Cell<bool>>,
 }
 
 impl<'a> MonitorHost<'a> {
@@ -350,6 +352,7 @@ impl<'a> MonitorHost<'a> {
             settlement_unavailable: false,
             decision_response: Mutex::new(None),
             decision_advance_ms: 0,
+            publication_requested: None,
         }
     }
 
@@ -400,6 +403,9 @@ impl Host for MonitorHost<'_> {
     }
 
     fn revoked(&self) -> Result<BTreeSet<String>> {
+        if self.publication_requested.as_ref().is_some_and(Cell::get) {
+            return Err(ReduceError::HostUnavailable("revocations".into()));
+        }
         Ok(BTreeSet::new())
     }
 
@@ -425,6 +431,12 @@ impl Host for MonitorHost<'_> {
         Ok(())
     }
 
+    fn publication(&self, _: &Call<'_>) -> Option<&dyn PublicationAdapter> {
+        let requested = self.publication_requested.as_ref()?;
+        requested.set(true);
+        Some(self)
+    }
+
     fn decision(&self, _prepared: &approval::PreparedDecision) -> Result<Option<DecisionResponse>> {
         let response = self.decision_response.lock().unwrap().take();
         if response.is_some() && self.decision_advance_ms != 0 {
@@ -446,6 +458,30 @@ impl Host for MonitorHost<'_> {
             return Err(ReduceError::SettlementUnavailable(name.into()));
         }
         Ok(self.settled_targets.lock().unwrap().contains(name))
+    }
+}
+
+impl PublicationAdapter for MonitorHost<'_> {
+    fn prepare(
+        &self,
+        _: &mut Store,
+        _: &PublicationCall<'_>,
+        _: approval::DecisionSpec,
+        _: &approval::Admission<'_>,
+        _: i64,
+        _: bool,
+    ) -> Result<approval::PreparedDecision> {
+        panic!("unavailable revocations must stop publication preflight")
+    }
+
+    fn publish(
+        &self,
+        _: &mut Store,
+        _: &PublicationCall<'_>,
+        _: afl_engine::publication::Approval<'_>,
+        _: &approval::Admission<'_>,
+    ) -> Result<Value> {
+        panic!("unavailable revocations must stop publication dispatch")
     }
 }
 
@@ -488,6 +524,46 @@ workflow watch_pr {
   outputs { done: true }
 }
 "#;
+
+#[test]
+fn publication_sample_preserves_unavailable_revocations() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(dir.path(), ON_DIFF_SOURCE);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let mut store = Store::create(dir.path().join("store")).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-publication-revocations",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let mut host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("v0")), Ok(issue_payload("ready"))],
+        vec![],
+    );
+    host.publication_requested = Some(Cell::new(false));
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
+        Ok(Outcome::WaitingMonitor(_))
+    ));
+    host.advance_ms(10_000);
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
+        Err(ReduceError::HostUnavailable(source)) if source == "revocations"
+    ));
+}
 
 #[test]
 fn quiet_poll_durability_and_schedule_anchor_survive_crash_and_restart() {
@@ -1660,15 +1736,20 @@ workflow watch_pr {
 
 #[test]
 fn approval_freshness_rejects_expiry_between_raw_utc_and_conservative_utc_hi() {
-    check_approval_expiry(false);
+    check_approval_expiry(false, false);
 }
 
 #[test]
 fn decision_expiring_between_clock_samples_finishes_teardown() {
-    check_approval_expiry(true);
+    check_approval_expiry(true, false);
 }
 
-fn check_approval_expiry(cross_during_resume: bool) {
+#[test]
+fn structural_decision_expiring_during_host_response_is_cancelled() {
+    check_approval_expiry(true, true);
+}
+
+fn check_approval_expiry(cross_during_resume: bool, structural: bool) {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
     let bob = SigningKey::from_bytes(&[33; 32]);
@@ -1702,9 +1783,14 @@ allowed_ops = ["send"]
 allowed_effect_classes = ["idempotent_notify"]
 protected_paths = []
 
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+protected_paths = []
+
 [workflows.gated_tag]
 repositories = ["{REPO}"]
-allowed_ops = ["@af/git@1.tag@1", "{NOTIFY_OP}"]
+allowed_ops = ["@af/git@1.tag@1", "{NOTIFY_OP}", "@std/control@1.decide@1"]
 allow_self_approval = false
 quorum_group = "maintainers"
 minimum_quorum = 1
@@ -1767,7 +1853,13 @@ workflow gated_tag {
   outputs { done: true }
 }
 "#;
-    let program = compile_program(dir.path(), source);
+    let source = if structural {
+        let (before_tag, _) = source.split_once("  step tag =").unwrap();
+        format!("{before_tag}  outputs {{ done: true }}\n}}\n")
+    } else {
+        source.to_owned()
+    };
+    let program = compile_program(dir.path(), &source);
     let mut pin = default_pin(100_500);
     pin.operations.insert(
         "@af/git@1.tag@1".into(),
@@ -1899,6 +1991,74 @@ workflow gated_tag {
         assert!(resumed.checkpoint(run_id, &drain_frame).unwrap().is_some());
         assert!(approval::inspect_receipt(&resumed, &key).unwrap().is_none());
     }
+}
+
+#[test]
+fn unavailable_settlement_defers_monitor_teardown_until_resume() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = ON_DIFF_SOURCE
+        .replace(
+            "  monitor issue_watch {",
+            "  cleanup(on: always) {\n    let cleanup_witness = true\n  }\n  monitor issue_watch {",
+        )
+        .replace("ev.title == \"ready\"", "settled(\"ready\")");
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let path = dir.path().join("store");
+    let mut store = Store::create(&path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-settlement-unavailable",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let witness = program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.path.ends_with("/cleanup_witness"))
+        .unwrap();
+    let frame = FrameKey::new(format!("fk1:{}", witness.path)).unwrap();
+    let mut host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("v0")), Ok(issue_payload("v0"))],
+        vec![],
+    );
+    let execute = |store: &mut Store, host: &MonitorHost<'_>| {
+        program.execute(store, &run.run_id, &inputs, &policy, &pin, host)
+    };
+    host.settlement_unavailable = true;
+    assert!(matches!(
+        execute(&mut store, &host),
+        Err(ReduceError::SettlementUnavailable(name)) if name == "ready"
+    ));
+    assert!(store.checkpoint(&run.run_id, &frame).unwrap().is_none());
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    host.settlement_unavailable = false;
+    assert!(matches!(
+        execute(&mut store, &host).unwrap(),
+        Outcome::WaitingMonitor(_)
+    ));
+    host.mark_settled("ready");
+    host.advance_ms(10_000);
+    assert_eq!(
+        execute(&mut store, &host).unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    assert!(store.checkpoint(&run.run_id, &frame).unwrap().is_some());
 }
 
 #[test]

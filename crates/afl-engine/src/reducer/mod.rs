@@ -119,7 +119,7 @@ impl Error {
                 )
                 | Self::Pool(_)
                 | Self::PinMismatch
-                | Self::ObligationUnsettled(_)
+                | Self::SettlementUnavailable(_)
         )
     }
 }

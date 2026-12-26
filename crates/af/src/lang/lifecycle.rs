@@ -1107,7 +1107,7 @@ fn advance<'a>(
 }
 
 fn terminal_reducer_error(error: reducer::Error) -> Result<TerminalOutcome> {
-    if error.stops_teardown() && !matches!(error, reducer::Error::ObligationUnsettled(_)) {
+    if error.stops_teardown() {
         return Err(refused(error));
     }
     Ok(TerminalOutcome::Failed {

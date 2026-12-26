@@ -355,11 +355,7 @@ impl Reducer<'_> {
                 let reduced = match reduced {
                     Err(error)
                         if matches!(error, Error::Subrun(_))
-                            || error.stops_teardown()
-                                && !matches!(
-                                    error,
-                                    Error::Deadline | Error::ObligationUnsettled(_)
-                                ) =>
+                            || error.stops_teardown() && !matches!(error, Error::Deadline) =>
                     {
                         return Err(error);
                     }
