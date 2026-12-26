@@ -345,26 +345,64 @@ impl Antigravity<'_> {
             deadline,
             call.cancellation,
         )?;
+        let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
             let mut ro_binds = Vec::new();
             if let Some(parent) = config.executable.parent() {
                 ro_binds.push(parent);
             }
-            let rw_binds = [config.antigravity_home.as_path(), home_dir.as_path()];
-            let env_vars = [("HOME", home_dir.as_os_str())];
+            // Private per-attempt writable HOME/.gemini/antigravity-cli; persistent auth/config
+            // entries from antigravity_home are kernel --ro-bind'ed so descendants can never
+            // mutate the host profile while ephemeral session state stays in scratch.
+            let ephemeral_home = scratch.path().join("confined_home");
+            let ephemeral_agy = ephemeral_home.join(".gemini").join("antigravity-cli");
+            fs::create_dir_all(&ephemeral_agy).map_err(|_| Error::ConfinementUnavailable)?;
+            let mut ro_bind_mappings = Vec::new();
+            if let Ok(entries) = fs::read_dir(&config.antigravity_home) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if matches!(
+                        name_str.as_ref(),
+                        "conversations" | "brain" | "cache" | "logs" | "tmp"
+                    ) {
+                        continue;
+                    }
+                    let src = entry.path();
+                    let dst = ephemeral_agy.join(&name);
+                    if src.is_dir() {
+                        fs::create_dir_all(&dst).map_err(|_| Error::ConfinementUnavailable)?;
+                        ro_bind_mappings.push((src, dst));
+                    } else if src.is_file() {
+                        fs::write(&dst, b"").map_err(|_| Error::ConfinementUnavailable)?;
+                        ro_bind_mappings.push((src, dst));
+                    }
+                }
+            }
+            let rw_binds = [ephemeral_home.as_path()];
+            let env_vars = [("HOME", ephemeral_home.as_os_str())];
             let confinement = super::filesystem::NativeCliConfinement {
                 ro_binds: &ro_binds,
+                ro_bind_mappings: &ro_bind_mappings,
                 rw_binds: &rw_binds,
                 env_vars: &env_vars,
+                allowed_egress_hosts: &[
+                    "generativelanguage.googleapis.com",
+                    "cloudcode-pa.googleapis.com",
+                    "oauth2.googleapis.com",
+                    "www.googleapis.com",
+                ],
             };
-            super::filesystem::build_native_cli_confined_command(
+            let confined = super::filesystem::build_native_cli_confined_command(
                 &config.executable,
                 ws,
                 scratch.path(),
                 &confinement,
                 deadline,
                 call.cancellation,
-            )?
+            )?;
+            _confined_guard = Some(confined._egress_proxy);
+            confined.command
         } else {
             let mut cmd = Command::new(&config.executable);
             cmd.env_clear()

@@ -1798,6 +1798,7 @@ impl<'s> Compiler<'s> {
                     "kind": mount_kind,
                     "source": src_val,
                     "access": access,
+                    "source_trust": src_val.trust.as_str(),
                 });
                 if let Some(p) = paths_json {
                     entry_obj["paths"] = json!(p);
@@ -1836,6 +1837,7 @@ impl<'s> Compiler<'s> {
             Some(json!({
                 "cwd": logical_cwd,
                 "entries": entries_json,
+                "effective_trust": fs_trust.as_str(),
             }))
         } else {
             None
@@ -1862,17 +1864,20 @@ impl<'s> Compiler<'s> {
             .fold(mounts.trust.meet(fs_trust), |trust, value| {
                 trust.meet(value.trust)
             });
+        let effective_ctx_trust = trust.meet(scope.pc);
         let mut operands = json!({
             "include": include,
             "mounts": mounts,
             "max_tokens": max_tokens,
             "on_overflow": overflow_mode,
+            "effective_trust": effective_ctx_trust.as_str(),
         });
-        if let Some(fs) = filesystem_json {
+        if let Some(mut fs) = filesystem_json {
+            fs["output_trust"] = json!(effective_ctx_trust.as_str());
             operands["filesystem"] = fs;
         }
         self.emit(path, "context", operands, span)?;
-        let mut val = Value::new(Type::Context, trust.meet(scope.pc), Json::Null).reference(path);
+        let mut val = Value::new(Type::Context, effective_ctx_trust, Json::Null).reference(path);
         val.context_has_filesystem = fs_has_filesystem;
         val.context_has_read_write = fs_has_read_write;
         Ok(val)

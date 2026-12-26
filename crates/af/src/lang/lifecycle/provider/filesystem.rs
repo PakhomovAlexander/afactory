@@ -3,10 +3,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
-    io::Read,
+    io::{Read, Write},
+    net::{IpAddr, TcpStream, ToSocketAddrs},
     path::{Component, Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use af_connector::Error;
@@ -110,21 +115,369 @@ pub(super) fn build_confined_command(
 /// Build a fail-closed OS-confined Linux `bwrap` command for native subscription CLIs
 /// (`codex-cli`, `agy-cli`) executing directly inside the materialized read-only workspace.
 ///
-/// Binds ONLY:
-/// - `<attempt_root>` read-only (`--ro-bind`),
-/// - minimal system runtime paths + TLS/DNS files (never `/etc/af`, `runs.sqlite`, or sibling attempts),
-/// - private ephemeral writable `$TMPDIR` (`scratch`),
-/// - admitted provider CLI home/auth profile (`rw_binds`), and
-/// - required read-only helper/binary paths (`ro_binds`).
-///
-/// Retains `--share-net` so native subscription CLIs can reach their model API over HTTPS
-/// while CLI-level web/MCP/write tools remain disabled and `Transcript::parse` enforces
-/// default-deny allowlists as defense in depth.
+/// Enforces:
+/// - `--unshare-all --unshare-net --die-with-parent`: ZERO direct external network access
+///   for the CLI or any descendant command (direct TCP/UDP/DNS fails with `ENETUNREACH`).
+/// - AF-owned host-side `EgressAllowlistProxy` over a private Unix socket (`0600`) bridged
+///   to loopback inside the sandbox via `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, allowing ONLY
+///   `CONNECT <admitted_model_host>:443` and rejecting all non-admitted hosts, IP literals,
+///   non-443 ports, and non-global resolved IPs with `403 Forbidden`.
+/// - `<attempt_root>` kernel `--ro-bind`.
+/// - Minimal persistent CLI auth/config files kernel `--ro-bind`ed into private per-attempt
+///   ephemeral storage (`ro_bind_mappings`); persistent provider homes are NEVER bound writable.
+/// - Pre-dispatch fail-closed negative probes verifying workspace RO, persistent profile RO,
+///   direct external network block, and arbitrary-host CONNECT proxy rejection.
 pub(super) struct NativeCliConfinement<'a> {
     pub(super) ro_binds: &'a [&'a Path],
+    pub(super) ro_bind_mappings: &'a [(PathBuf, PathBuf)],
     pub(super) rw_binds: &'a [&'a Path],
     pub(super) env_vars: &'a [(&'a str, &'a std::ffi::OsStr)],
+    pub(super) allowed_egress_hosts: &'a [&'a str],
 }
+
+pub(super) struct ConfinedNativeCli {
+    pub(super) command: std::process::Command,
+    pub(super) _egress_proxy: EgressAllowlistProxy,
+}
+
+pub(super) struct EgressAllowlistProxy {
+    #[cfg(target_os = "linux")]
+    socket_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    stop: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for EgressAllowlistProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !(o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (s[0] & 0xfe00) != 0xfc00
+                && (s[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_egress_client(
+    mut client: std::os::unix::net::UnixStream,
+    allowed_hosts: &[String],
+) {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
+    let mut buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    while buf.len() < 8192 {
+        match client.read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => {
+                buf.push(byte[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    if !buf.ends_with(b"\r\n\r\n") {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let header_text = match std::str::from_utf8(&buf) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            return;
+        }
+    };
+    let Some(first_line) = header_text.lines().next() else {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let mut parts = first_line.split_whitespace();
+    let Some(method) = parts.next() else {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let Some(authority) = parts.next() else {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    if method != "CONNECT" {
+        let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let Some((raw_host, raw_port)) = authority.rsplit_once(':') else {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if raw_port != "443"
+        || host.is_empty()
+        || host.parse::<IpAddr>().is_ok()
+        || !allowed_hosts.iter().any(|allowed| allowed == &host)
+    {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let resolved = match (host.as_str(), 443u16).to_socket_addrs() {
+        Ok(addrs) => addrs.filter(|a| is_global_ip(a.ip())).collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    let Some(target_addr) = resolved.first().copied() else {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let Ok(mut upstream) = TcpStream::connect_timeout(&target_addr, Duration::from_secs(10)) else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let _ = client.set_read_timeout(None);
+    let _ = client.set_write_timeout(None);
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+    let Ok(mut client_clone) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut upstream_clone) = upstream.try_clone() else {
+        return;
+    };
+    let t1 = thread::spawn(move || {
+        let _ = std::io::copy(&mut client_clone, &mut upstream_clone);
+        let _ = upstream_clone.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut upstream, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = t1.join();
+}
+
+#[cfg(target_os = "linux")]
+impl EgressAllowlistProxy {
+    fn start(scratch: &Path, allowed_hosts: &[&str]) -> Result<Self, Error> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        if allowed_hosts.is_empty() {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: outbound destination allowlist must not be empty".into(),
+            ));
+        }
+        let hosts: Vec<String> = allowed_hosts
+            .iter()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h.parse::<IpAddr>().is_err())
+            .collect();
+        if hosts.len() != allowed_hosts.len() {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: invalid outbound destination allowlist host".into(),
+            ));
+        }
+        let socket_path = scratch.join("af-egress.sock");
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to bind AF egress allowlist proxy socket".into(),
+            )
+        })?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to restrict AF egress proxy socket mode".into(),
+            )
+        })?;
+        listener.set_nonblocking(true).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to configure AF egress proxy listener".into(),
+            )
+        })?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let allowed = hosts.clone();
+                        thread::spawn(move || handle_egress_client(stream, &allowed));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            socket_path,
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+const EGRESS_BRIDGE_SCRIPT: &str = r#"import os, signal, socket, subprocess, sys, threading
+
+sock_path = sys.argv[1]
+target = sys.argv[2:]
+
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def handle(client):
+    try:
+        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        upstream.connect(sock_path)
+    except OSError:
+        client.close()
+        return
+    t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
+    t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    client.close()
+    upstream.close()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(64)
+port = srv.getsockname()[1]
+
+def accept_loop():
+    while True:
+        try:
+            c, _ = srv.accept()
+        except OSError:
+            break
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+threading.Thread(target=accept_loop, daemon=True).start()
+
+env = os.environ.copy()
+proxy_url = f"http://127.0.0.1:{port}"
+env["HTTPS_PROXY"] = proxy_url
+env["HTTP_PROXY"] = proxy_url
+env["ALL_PROXY"] = proxy_url
+env["https_proxy"] = proxy_url
+env["http_proxy"] = proxy_url
+env["all_proxy"] = proxy_url
+env["NO_PROXY"] = ""
+env["no_proxy"] = ""
+
+proc = subprocess.Popen(target, env=env)
+def forward(sig, _frame):
+    try:
+        proc.send_signal(sig)
+    except OSError:
+        pass
+signal.signal(signal.SIGTERM, forward)
+signal.signal(signal.SIGINT, forward)
+rc = proc.wait()
+try:
+    srv.close()
+except OSError:
+    pass
+sys.exit(rc)
+"#;
+
+#[cfg(target_os = "linux")]
+const NATIVE_SANDBOX_PROBE_SCRIPT: &str = r#"import os, socket, sys
+
+ws_probe = sys.argv[1]
+egress_sock = sys.argv[2]
+ro_profiles = sys.argv[3:]
+
+# 1. Workspace RO check
+try:
+    with open(ws_probe, "w") as f:
+        f.write("x")
+    sys.exit(11)
+except OSError:
+    pass
+
+# 2. Persistent profile RO check
+for p in ro_profiles:
+    try:
+        if os.path.isdir(p):
+            with open(os.path.join(p, ".af-profile-probe"), "w") as f:
+                f.write("x")
+        else:
+            with open(p, "a") as f:
+                f.write("x")
+        sys.exit(12)
+    except OSError:
+        pass
+
+# 3. Direct external network MUST be blocked by --unshare-net
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(("1.1.1.1", 443))
+    sys.exit(13)
+except OSError:
+    pass
+finally:
+    s.close()
+
+# 4. Arbitrary destination via AF egress proxy MUST be rejected with 403
+u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+u.settimeout(3.0)
+try:
+    u.connect(egress_sock)
+    u.sendall(b"CONNECT evil.invalid:443 HTTP/1.1\r\nHost: evil.invalid:443\r\n\r\n")
+    resp = u.recv(1024)
+    if b"403" not in resp:
+        sys.exit(14)
+finally:
+    u.close()
+
+sys.exit(0)
+"#;
 
 pub(super) fn build_native_cli_confined_command(
     program: &Path,
@@ -133,10 +486,12 @@ pub(super) fn build_native_cli_confined_command(
     confinement: &NativeCliConfinement<'_>,
     deadline: Instant,
     cancellation: &AtomicBool,
-) -> Result<std::process::Command, Error> {
+) -> Result<ConfinedNativeCli, Error> {
     probe_kernel_confinement(workspace, scratch, deadline, cancellation)?;
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::PermissionsExt;
+
         let bwrap = Path::new("/usr/bin/bwrap");
         if !bwrap.is_file() {
             return Err(Error::AgentDiagnostic(
@@ -144,96 +499,168 @@ pub(super) fn build_native_cli_confined_command(
                     .into(),
             ));
         }
-        let mut cmd = std::process::Command::new(bwrap);
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("TMPDIR", scratch)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1");
-        for (key, val) in confinement.env_vars {
-            cmd.env(key, val);
+        let python3 = Path::new("/usr/bin/python3");
+        if !python3.is_file() {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: /usr/bin/python3 is unavailable for outbound egress enforcement"
+                    .into(),
+            ));
         }
-        cmd.args([
-            "--unshare-all",
-            "--share-net",
-            "--die-with-parent",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--ro-bind-try",
-            "/etc/ssl",
-            "/etc/ssl",
-            "--ro-bind-try",
-            "/etc/ca-certificates",
-            "/etc/ca-certificates",
-            "--ro-bind-try",
-            "/etc/resolv.conf",
-            "/etc/resolv.conf",
-            "--ro-bind-try",
-            "/etc/hosts",
-            "/etc/hosts",
-            "--ro-bind-try",
-            "/etc/nsswitch.conf",
-            "/etc/nsswitch.conf",
-            "--ro-bind-try",
-            "/etc/passwd",
-            "/etc/passwd",
-            "--ro-bind-try",
-            "/etc/group",
-            "/etc/group",
-        ])
-        .arg("--ro-bind")
-        .arg(&workspace.root_path)
-        .arg(&workspace.root_path);
 
-        let mut seen = BTreeSet::new();
-        seen.insert(workspace.root_path.clone());
-        for path in confinement.ro_binds {
-            if !path.starts_with("/usr/")
-                && !path.starts_with("/bin/")
-                && path.exists()
-                && seen.insert(path.to_path_buf())
-            {
-                cmd.arg("--ro-bind").arg(path).arg(path);
+        let egress_proxy = EgressAllowlistProxy::start(scratch, confinement.allowed_egress_hosts)?;
+        let bridge_path = scratch.join("af-egress-bridge.py");
+        fs::write(&bridge_path, EGRESS_BRIDGE_SCRIPT).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to stage AF egress bridge script".into(),
+            )
+        })?;
+        fs::set_permissions(&bridge_path, fs::Permissions::from_mode(0o555)).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to set AF egress bridge permissions".into(),
+            )
+        })?;
+
+        let probe_script_path = scratch.join("af-native-probe.py");
+        fs::write(&probe_script_path, NATIVE_SANDBOX_PROBE_SCRIPT).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to stage native confinement probe".into(),
+            )
+        })?;
+        fs::set_permissions(&probe_script_path, fs::Permissions::from_mode(0o555)).map_err(|_| {
+            Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: failed to set native probe permissions".into(),
+            )
+        })?;
+
+        let build_base_bwrap = || -> std::process::Command {
+            let mut cmd = std::process::Command::new(bwrap);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("TMPDIR", scratch)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1");
+            for (key, val) in confinement.env_vars {
+                cmd.env(key, val);
             }
-        }
-        let mut scratch_covered = false;
-        for path in confinement.rw_binds {
-            if path.exists() && seen.insert(path.to_path_buf()) {
-                if scratch.starts_with(path) {
-                    scratch_covered = true;
+            cmd.args([
+                "--unshare-all",
+                "--unshare-net",
+                "--die-with-parent",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/bin",
+                "/bin",
+                "--ro-bind-try",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--ro-bind-try",
+                "/etc/ssl",
+                "/etc/ssl",
+                "--ro-bind-try",
+                "/etc/ca-certificates",
+                "/etc/ca-certificates",
+                "--ro-bind-try",
+                "/etc/passwd",
+                "/etc/passwd",
+                "--ro-bind-try",
+                "/etc/group",
+                "/etc/group",
+            ])
+            .arg("--ro-bind")
+            .arg(&workspace.root_path)
+            .arg(&workspace.root_path);
+
+            let mut seen = BTreeSet::new();
+            seen.insert(workspace.root_path.clone());
+            let mut scratch_covered = false;
+            for path in confinement.rw_binds {
+                if path.exists() && seen.insert(path.to_path_buf()) {
+                    if scratch.starts_with(path) {
+                        scratch_covered = true;
+                    }
+                    cmd.arg("--bind").arg(path).arg(path);
                 }
-                cmd.arg("--bind").arg(path).arg(path);
             }
-        }
-        if !scratch_covered && seen.insert(scratch.to_path_buf()) {
-            cmd.arg("--bind").arg(scratch).arg(scratch);
-        }
-        if !program.starts_with("/usr/")
-            && !program.starts_with("/bin/")
-            && seen.insert(program.to_path_buf())
-        {
-            cmd.arg("--ro-bind").arg(program).arg(program);
-        }
-        cmd.arg("--chdir")
-            .arg(&workspace.cwd)
+            if !scratch_covered && seen.insert(scratch.to_path_buf()) {
+                cmd.arg("--bind").arg(scratch).arg(scratch);
+            }
+            for path in confinement.ro_binds {
+                if !path.starts_with("/usr/")
+                    && !path.starts_with("/bin/")
+                    && path.exists()
+                    && seen.insert(path.to_path_buf())
+                {
+                    cmd.arg("--ro-bind").arg(path).arg(path);
+                }
+            }
+            // Mount minimal persistent auth/config files read-only AFTER rw_binds so they
+            // overlay ephemeral attempt home directories with kernel EROFS protection.
+            for (src, dst) in confinement.ro_bind_mappings {
+                if src.exists() {
+                    cmd.arg("--ro-bind").arg(src).arg(dst);
+                }
+            }
+            cmd.arg("--ro-bind").arg(&bridge_path).arg(&bridge_path);
+            cmd.arg("--ro-bind")
+                .arg(&probe_script_path)
+                .arg(&probe_script_path);
+            if !program.starts_with("/usr/")
+                && !program.starts_with("/bin/")
+                && seen.insert(program.to_path_buf())
+            {
+                cmd.arg("--ro-bind").arg(program).arg(program);
+            }
+            cmd.arg("--chdir").arg(&workspace.cwd);
+            cmd
+        };
+
+        // Fail-closed negative probe for workspace RO, persistent profile RO,
+        // direct external network denial, and arbitrary-host CONNECT proxy rejection.
+        let mut probe_cmd = build_base_bwrap();
+        probe_cmd
             .arg("--")
+            .arg(python3)
+            .arg(&probe_script_path)
+            .arg(workspace.root_path.join(".af-native-ro-probe"))
+            .arg(&egress_proxy.socket_path);
+        for (_, dst) in confinement.ro_bind_mappings {
+            probe_cmd.arg(dst);
+        }
+        let probe_out = af_process::run_supervised_captured_bounded_until(
+            &mut probe_cmd,
+            None,
+            deadline,
+            af_process::ExitPolicy::KillProcessGroup,
+            Some(cancellation),
+            2048,
+        );
+        if !probe_out.status.is_ok_and(|s| s.success()) {
+            return Err(Error::AgentDiagnostic(format!(
+                "E_FILESYSTEM_MOUNT_ERROR: native CLI sandbox security probe failed (exit={:?})",
+                probe_out.status.and_then(|s| s.code())
+            )));
+        }
+
+        let mut cmd = build_base_bwrap();
+        cmd.arg("--")
+            .arg(python3)
+            .arg(&bridge_path)
+            .arg(&egress_proxy.socket_path)
             .arg(program);
-        Ok(cmd)
+        Ok(ConfinedNativeCli {
+            command: cmd,
+            _egress_proxy: egress_proxy,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1186,6 +1613,120 @@ mod tests {
                     "confined command must see workspace file and hide host secret"
                 );
             }
+        } else {
+            assert!(res.is_err());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn native_cli_confinement_blocks_arbitrary_egress_and_profile_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"native-confinement-test";
+        let sha = digest(data);
+        fs::write(dir.path().join(sha.strip_prefix("sha256:").unwrap()), data).unwrap();
+        let file_ref = format!("artifact:{sha}@text/plain:{}", data.len());
+        let args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": ".",
+                    "entries": {
+                        "note.txt": {
+                            "kind": "artifact_file",
+                            "access": "read_only",
+                            "source": file_ref
+                        }
+                    }
+                }
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let ws = materialize(&args, Some(dir.path()), None, deadline, &cancel)
+            .unwrap()
+            .expect("workspace materialized");
+        let scratch = tempfile::tempdir().unwrap();
+        let persistent_home = tempfile::tempdir().unwrap();
+        let persistent_auth = persistent_home.path().join("auth.json");
+        fs::write(&persistent_auth, b"{\"token\":\"original\"}").unwrap();
+
+        let attempt_home = scratch.path().join("attempt_home");
+        fs::create_dir_all(&attempt_home).unwrap();
+        let mapped_auth = attempt_home.join("auth.json");
+        fs::write(&mapped_auth, b"").unwrap();
+        let ro_mappings = vec![(persistent_auth.clone(), mapped_auth.clone())];
+        let rw_binds = [attempt_home.as_path()];
+        let env_vars = [("HOME", attempt_home.as_os_str())];
+        let confinement = NativeCliConfinement {
+            ro_binds: &[],
+            ro_bind_mappings: &ro_mappings,
+            rw_binds: &rw_binds,
+            env_vars: &env_vars,
+            allowed_egress_hosts: &["api.openai.com"],
+        };
+
+        let res = build_native_cli_confined_command(
+            Path::new("/usr/bin/python3"),
+            &ws,
+            scratch.path(),
+            &confinement,
+            deadline,
+            &cancel,
+        );
+        #[cfg(target_os = "linux")]
+        if Path::new("/usr/bin/bwrap").is_file() && Path::new("/usr/bin/python3").is_file() {
+            let mut confined = res.expect("native CLI confinement must initialize on Linux");
+            confined.command.args([
+                "-c",
+                r#"import os, socket, sys, urllib.parse
+# 1. Persistent profile is readable but immutable (EROFS)
+with open(sys.argv[1], "r") as f:
+    assert "original" in f.read()
+try:
+    with open(sys.argv[1], "w") as f:
+        f.write("tampered")
+    sys.exit(21)
+except OSError:
+    pass
+# 2. Direct external TCP connect is blocked by --unshare-net
+s = socket.socket()
+s.settimeout(1.0)
+try:
+    s.connect(("1.1.1.1", 443))
+    sys.exit(22)
+except OSError:
+    pass
+finally:
+    s.close()
+# 3. Arbitrary destination via HTTPS_PROXY is rejected with 403
+proxy = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+p = socket.create_connection((proxy.hostname, proxy.port), timeout=3.0)
+p.sendall(b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n")
+resp = p.recv(1024)
+p.close()
+assert b"403" in resp, resp
+"#,
+                &mapped_auth.to_string_lossy(),
+            ]);
+            let out = af_process::run_supervised_captured_bounded_until(
+                &mut confined.command,
+                None,
+                deadline,
+                af_process::ExitPolicy::KillProcessGroup,
+                Some(&cancel),
+                4096,
+            );
+            assert!(
+                out.status.is_ok_and(|s| s.success()),
+                "native CLI sandbox must enforce RO profile + egress allowlist: status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&persistent_auth).unwrap(),
+                "{\"token\":\"original\"}"
+            );
         } else {
             assert!(res.is_err());
         }

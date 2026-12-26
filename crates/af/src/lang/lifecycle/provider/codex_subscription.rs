@@ -340,20 +340,36 @@ impl Subscription<'_> {
             deadline,
             call.cancellation,
         )?;
+        let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
             let mut ro_binds = Vec::new();
             if let Some(parent) = config.executable.parent() {
                 ro_binds.push(parent);
             }
-            let rw_binds = [config.codex_home.as_path()];
+            // Private per-attempt writable CODEX_HOME; persistent auth/config files are
+            // kernel --ro-bind'ed inside so descendants can never mutate the host profile.
+            let attempt_codex_home = scratch.path().join("codex_home");
+            fs::create_dir_all(&attempt_codex_home).map_err(|_| Error::ConfinementUnavailable)?;
+            let mut ro_bind_mappings = Vec::new();
+            for name in ["auth.json", "config.toml"] {
+                let src = config.codex_home.join(name);
+                if src.is_file() {
+                    let dst = attempt_codex_home.join(name);
+                    fs::write(&dst, b"").map_err(|_| Error::ConfinementUnavailable)?;
+                    ro_bind_mappings.push((src, dst));
+                }
+            }
+            let rw_binds = [attempt_codex_home.as_path()];
             let env_vars = [
                 ("HOME", scratch.path().as_os_str()),
-                ("CODEX_HOME", config.codex_home.as_os_str()),
+                ("CODEX_HOME", attempt_codex_home.as_os_str()),
             ];
             let confinement = super::filesystem::NativeCliConfinement {
                 ro_binds: &ro_binds,
+                ro_bind_mappings: &ro_bind_mappings,
                 rw_binds: &rw_binds,
                 env_vars: &env_vars,
+                allowed_egress_hosts: &["api.openai.com", "chatgpt.com", "auth.openai.com"],
             };
             let mut confined = super::filesystem::build_native_cli_confined_command(
                 &config.executable,
@@ -363,13 +379,14 @@ impl Subscription<'_> {
                 deadline,
                 call.cancellation,
             )?;
-            confined.args([
+            confined.command.args([
                 "-c",
                 "cli_auth_credentials_store=\"file\"",
                 "-c",
                 "forced_login_method=\"chatgpt\"",
             ]);
-            confined
+            _confined_guard = Some(confined._egress_proxy);
+            confined.command
         } else {
             self.command(scratch.path())
         };

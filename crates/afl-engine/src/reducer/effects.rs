@@ -316,6 +316,12 @@ impl Reducer<'_> {
         if publication::owns_effect(&run.pin_digest, effect) {
             return check_publication_arguments(step, &frame, &arguments, effect);
         }
+        verify_filesystem_bindings(&arguments)?;
+        let recorded_bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+        if let Some(recorded_args) = recorded_bound.get("business_args") {
+            let recorded_decoded = recorded_arguments(recorded_args)?;
+            verify_filesystem_bindings(&recorded_decoded)?;
+        }
         let cancellation = AtomicBool::new(false);
         let mut call = make_call(
             source.binding.execution,
@@ -344,6 +350,72 @@ impl Reducer<'_> {
         }
         Ok(())
     }
+}
+
+fn valid_trust_label(label: &str) -> Result<&str> {
+    match label {
+        "Untrusted" | "TaskOutput" | "VerifiedOp" | "PolicyLiteral" | "HumanSigned" | "Top" => {
+            Ok(label)
+        }
+        _ => Err(Error::Invalid("filesystem trust label")),
+    }
+}
+
+fn verify_filesystem_bindings(arguments: &Value) -> Result<()> {
+    let Some(fs_val) = arguments
+        .get("context")
+        .and_then(|ctx| ctx.get("filesystem"))
+    else {
+        return Ok(());
+    };
+    let fs_obj = fs_val
+        .as_object()
+        .ok_or(Error::Invalid("filesystem binding must be an object"))?;
+    let cwd_val = fs_obj
+        .get("cwd")
+        .ok_or(Error::Invalid("filesystem binding missing cwd"))?;
+    let effective_trust = valid_trust_label(string(&fs_val["effective_trust"])?)?;
+    let output_trust = valid_trust_label(string(&fs_val["output_trust"])?)?;
+    let recorded_fs_ref = string(&fs_val["trust_evidence_ref"])?;
+    let entries = fs_obj
+        .get("entries")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or(Error::Invalid("filesystem binding missing entries"))?;
+    for entry in entries.values() {
+        let kind = string(&entry["kind"])?;
+        let source = entry
+            .get("source")
+            .ok_or(Error::Invalid("filesystem entry missing source"))?;
+        let _access = string(&entry["access"])?;
+        let source_trust = valid_trust_label(string(&entry["source_trust"])?)?;
+        let origin_attestation = entry
+            .get("origin_attestation")
+            .ok_or(Error::Invalid("filesystem entry missing origin_attestation"))?;
+        let expected_attestation = json!({
+            "kind": kind,
+            "source": source,
+            "source_trust": source_trust,
+        });
+        if origin_attestation != &expected_attestation {
+            return Err(Error::Invalid("filesystem entry origin_attestation mismatch"));
+        }
+        let recorded_entry_ref = string(&entry["trust_evidence_ref"])?;
+        let expected_entry_ref = hash(&canonical(origin_attestation)?);
+        if recorded_entry_ref != expected_entry_ref {
+            return Err(Error::Invalid("filesystem entry trust_evidence_ref mismatch"));
+        }
+    }
+    let expected_fs_ref = hash(&canonical(&json!({
+        "cwd": cwd_val,
+        "entries": entries,
+        "effective_trust": effective_trust,
+        "output_trust": output_trust,
+    }))?);
+    if recorded_fs_ref != expected_fs_ref {
+        return Err(Error::Invalid("filesystem trust_evidence_ref mismatch"));
+    }
+    Ok(())
 }
 
 fn check_publication_arguments(
@@ -571,6 +643,7 @@ impl Reducer<'_> {
                 let source = self.eval(&entry["source"], state)?;
                 let kind = string(&entry["kind"])?;
                 let access = string(&entry["access"])?;
+                let source_trust = valid_trust_label(string(&entry["source_trust"])?)?;
                 if kind == "artifact_file"
                     && let Some(parsed) =
                         source.as_str().and_then(afl_ir::value::ArtifactRef::parse)
@@ -585,12 +658,21 @@ impl Reducer<'_> {
                 }
                 let src_str = source.as_str().unwrap_or("");
                 header_lines.push(format!(
-                    "  - {mount_path}: kind={kind} access={access} ref={src_str}"
+                    "  - {mount_path}: kind={kind} access={access} trust={source_trust} ref={src_str}"
                 ));
+                let origin_attestation = json!({
+                    "kind": kind,
+                    "source": source,
+                    "source_trust": source_trust,
+                });
+                let trust_evidence_ref = hash(&canonical(&origin_attestation)?);
                 let mut resolved = json!({
                     "kind": kind,
                     "source": source,
                     "access": access,
+                    "source_trust": source_trust,
+                    "origin_attestation": origin_attestation,
+                    "trust_evidence_ref": trust_evidence_ref,
                 });
                 if let Some(paths) = entry.get("paths") {
                     resolved["paths"] = paths.clone();
@@ -603,9 +685,21 @@ impl Reducer<'_> {
                     "E_TOKEN_CEILING_EXCEEDED: pinned workspace header exceeds context max_tokens",
                 ));
             }
-            filesystem = Some(json!({
-                "cwd": fs_spec.get("cwd").cloned().unwrap_or_else(|| json!(".")),
+            let effective_trust = valid_trust_label(string(&fs_spec["effective_trust"])?)?;
+            let output_trust = valid_trust_label(string(&fs_spec["output_trust"])?)?;
+            let cwd_val = fs_spec.get("cwd").cloned().unwrap_or_else(|| json!("."));
+            let fs_trust_evidence_ref = hash(&canonical(&json!({
+                "cwd": cwd_val,
                 "entries": entries,
+                "effective_trust": effective_trust,
+                "output_trust": output_trust,
+            }))?);
+            filesystem = Some(json!({
+                "cwd": cwd_val,
+                "entries": entries,
+                "effective_trust": effective_trust,
+                "output_trust": output_trust,
+                "trust_evidence_ref": fs_trust_evidence_ref,
             }));
         }
         let remaining_tokens = max_tokens.saturating_sub(header_tokens);
@@ -2285,5 +2379,83 @@ mod git_sha_tests {
                 "{sha}"
             );
         }
+    }
+
+    #[test]
+    fn filesystem_bindings_verify_provenance_and_reject_tamper_or_legacy_shape() {
+        let origin = json!({
+            "kind": "artifact_file",
+            "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000000@text/plain:4",
+            "source_trust": "VerifiedOp",
+        });
+        let entry_ref = hash(&canonical(&origin).unwrap());
+        let entries = json!({
+            "note.txt": {
+                "kind": "artifact_file",
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000000@text/plain:4",
+                "access": "read_only",
+                "source_trust": "VerifiedOp",
+                "origin_attestation": origin,
+                "trust_evidence_ref": entry_ref,
+            }
+        });
+        let fs_ref = hash(
+            &canonical(&json!({
+                "cwd": ".",
+                "entries": entries,
+                "effective_trust": "VerifiedOp",
+                "output_trust": "VerifiedOp",
+            }))
+            .unwrap(),
+        );
+        let valid_args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": ".",
+                    "entries": entries,
+                    "effective_trust": "VerifiedOp",
+                    "output_trust": "VerifiedOp",
+                    "trust_evidence_ref": fs_ref,
+                }
+            }
+        });
+        verify_filesystem_bindings(&valid_args).expect("valid filesystem binding must pass");
+
+        // Legacy v37 shape (missing trust evidence) must be refused.
+        let legacy_args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": ".",
+                    "entries": {
+                        "note.txt": {
+                            "kind": "artifact_file",
+                            "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000000@text/plain:4",
+                            "access": "read_only",
+                        }
+                    }
+                }
+            }
+        });
+        assert!(verify_filesystem_bindings(&legacy_args).is_err());
+
+        // Tampered trust_evidence_ref must be refused.
+        let mut tampered = valid_args.clone();
+        tampered["context"]["filesystem"]["trust_evidence_ref"] = json!("sha256:tampered");
+        assert!(verify_filesystem_bindings(&tampered).is_err());
+    }
+
+    #[test]
+    fn store_v38_rejects_legacy_v37_format() {
+        assert_eq!(crate::storage::STORE_ID, "afl/store@38");
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE store_meta (format TEXT PRIMARY KEY);
+             INSERT INTO store_meta (format) VALUES ('afl/store@37');",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(crate::storage::Store::open(&db).is_err());
     }
 }

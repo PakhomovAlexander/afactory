@@ -9,7 +9,7 @@ ArtifactRef as `{"$artifact_ref":"artifact:sha256:…@text/markdown:4200"}`. The
 reference binds the content digest, media type and size in bytes. Git publication
 derives these values from the candidate tree object and cumulative binary patch.
 
-The public Store format is `afl/store@37`. Opening it validates the recorded schema and data.
+The public Store format is `afl/store@38`. Opening it validates the recorded schema and data.
 The Store refuses earlier format versions.
 
 For suspend-wait calls, the Store commits a probe attempt and its active allowance before the

@@ -32,6 +32,17 @@ impl Trust {
     pub fn satisfies(self, floor: Self) -> bool {
         self.meet(floor) == floor
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Untrusted => "Untrusted",
+            Self::TaskOutput => "TaskOutput",
+            Self::VerifiedOp => "VerifiedOp",
+            Self::PolicyLiteral => "PolicyLiteral",
+            Self::HumanSigned => "HumanSigned",
+            Self::Top => "Top",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -247,7 +247,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@37'),
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@38'),
         revision INTEGER NOT NULL CHECK (revision >= 0)
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (
