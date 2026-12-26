@@ -2807,7 +2807,7 @@ impl Host for Runtime<'_> {
             return self
                 .host
                 .publication_revocations()
-                .map_err(|error| reducer::Error::Reference(error.message));
+                .map_err(|error| reducer::Error::HostUnavailable(error.message));
         }
         Ok(self.host.revoked_principals.clone())
     }

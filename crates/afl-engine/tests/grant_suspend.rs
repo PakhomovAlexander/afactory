@@ -846,45 +846,52 @@ workflow obligation_wf {
         &["drained", "obligation_settled"]
     );
 
-    // 2. Failure path: obligation fails -> engine fails closed with ObligationUnsettled and leaves settled = false.
-    let store_fail_path = dir.path().join("store-fail.sqlite");
-    let mut store_fail = Store::create(&store_fail_path).unwrap();
-    let host_fail = MockHost::new("obligation_wf");
-    host_fail.adapter.fail_notify.store(true, Ordering::SeqCst);
-    let run_fail = admit_run(
-        &mut store_fail,
-        &host_fail.trust,
-        "run-ob-fail",
-        "obligation_wf",
-        &program.ir().ir_digest,
-    );
-    let err = program
-        .execute_admitted(
-            &mut store_fail,
-            AdmittedExecution {
-                run: &run_fail,
-                inputs: &json!({}),
-                policy: &json!({}),
-                env: &json!({}),
-                execution: &host_fail.policy,
-            },
-            &host_fail,
-        )
-        .unwrap_err();
-    assert!(
-        matches!(err, ReduceError::ObligationUnsettled(ref name) if name == "release_lock"),
-        "expected ObligationUnsettled(\"release_lock\"), got {err:?}"
-    );
-    assert_eq!(
-        store_fail
-            .obligation_settled("run-ob-fail", &FrameKey::new("fk1:release_lock").unwrap())
-            .unwrap(),
-        Some(false)
-    );
-    assert_eq!(
-        store_fail.unsettled_obligations("run-ob-fail").unwrap(),
-        vec![FrameKey::new("fk1:release_lock").unwrap()]
-    );
+    // 2. Refused before launch: the engine fails closed with ObligationUnsettled.
+    // 3. Launched without a confirmed outcome: teardown stops, so a resume can reconcile it.
+    // Both leave settled = false.
+    for (name, launched) in [("refused", false), ("unconfirmed", true)] {
+        let mut store = Store::create(dir.path().join(format!("store-{name}.sqlite"))).unwrap();
+        let host = MockHost::new("obligation_wf");
+        if launched {
+            host.adapter.fail_notify.store(true, Ordering::SeqCst);
+        } else {
+            *host.adapter.refused_message.borrow_mut() = Some("obligation_settled".into());
+        }
+        let run = admit_run(
+            &mut store,
+            &host.trust,
+            name,
+            "obligation_wf",
+            &program.ir().ir_digest,
+        );
+        let err = program
+            .execute_admitted(
+                &mut store,
+                AdmittedExecution {
+                    run: &run,
+                    inputs: &json!({}),
+                    policy: &json!({}),
+                    env: &json!({}),
+                    execution: &host.policy,
+                },
+                &host,
+            )
+            .unwrap_err();
+        if launched {
+            assert!(
+                matches!(err, ReduceError::UncertainDispatch { .. }),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, ReduceError::ObligationUnsettled(ref name) if name == "release_lock"),
+                "{err:?}"
+            );
+        }
+        let frame = FrameKey::new("fk1:release_lock").unwrap();
+        assert_eq!(store.obligation_settled(name, &frame).unwrap(), Some(false));
+        assert_eq!(store.unsettled_obligations(name).unwrap(), vec![frame]);
+    }
 }
 
 #[test]
@@ -2841,6 +2848,41 @@ fn delegated_grants_require_signed_workflow_scope_limits_group_and_targets() {
 }
 
 #[test]
+fn an_expired_unanimous_grant_decision_cancels_the_run() {
+    let dir = tempdir().unwrap();
+    let source = AUTHORITY_WORKFLOW.replace(
+        "grant(policy.owners)",
+        "grant(authority: all of policy.approvers)",
+    );
+    let program = compile(dir.path(), &source);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let host = MockHost::with_trust(make_trust(
+        "grant_authority",
+        "approvers",
+        &delegated("grant_authority", "approvers"),
+    ));
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    assert!(matches!(
+        execute_grant(&program, &mut store, &host, &run).unwrap(),
+        RunOutcome::Waiting(_)
+    ));
+    host.clock.borrow_mut().utc_upper_ms += 60_000;
+    assert_eq!(
+        execute_grant(&program, &mut store, &host, &run).unwrap(),
+        RunOutcome::Cancelled("decide_expired".into())
+    );
+    let grant = FrameKey::new("fk1:tag_grant").unwrap();
+    assert!(store.grant("run", &grant).unwrap().is_none());
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn unanimous_decision_commits_grant_and_checkpoint_with_single_receipt_use() {
     let dir = tempdir().unwrap();
     let source = AUTHORITY_WORKFLOW.replace(
@@ -3002,7 +3044,7 @@ fn compiled_parent_receipt_binds_exact_grant_and_refuses_denial_and_expiry() {
   require approve is "yes" else cancel("declined")
   step tag_grant = grant(approve)"#,
     );
-    for choice in ["changed", "no", "expired", "yes"] {
+    for choice in ["changed", "no", "expired", "unused", "yes"] {
         let dir = tempdir().unwrap();
         let program = compile(dir.path(), &source);
         let db_path = dir.path().join("store.sqlite");
@@ -3052,7 +3094,17 @@ fn compiled_parent_receipt_binds_exact_grant_and_refuses_denial_and_expiry() {
                 );
                 execute_grant(&changed, &mut store, &host, &run)
             }
-            "expired" => {
+            "expired" | "unused" => {
+                if choice == "unused" {
+                    // The run stops after the approval's checkpoint and before the grant uses it.
+                    let db = rusqlite::Connection::open(&db_path).unwrap();
+                    db.execute_batch("CREATE TRIGGER stop_grant BEFORE INSERT ON checkpoints
+                        WHEN NEW.frame_key = 'fk1:tag_grant' BEGIN SELECT RAISE(ABORT, 'stop'); END;").unwrap();
+                    assert!(execute_grant(&program, &mut store, &host, &run).is_err());
+                    db.execute_batch("DROP TRIGGER stop_grant").unwrap();
+                    let approve = FrameKey::new("fk1:approve").unwrap();
+                    assert!(store.checkpoint("run", &approve).unwrap().is_some());
+                }
                 host.clock.borrow_mut().utc_upper_ms += 60_000;
                 execute_grant(&program, &mut store, &host, &run)
             }
@@ -3060,7 +3112,11 @@ fn compiled_parent_receipt_binds_exact_grant_and_refuses_denial_and_expiry() {
         };
         let frame = FrameKey::new("fk1:tag_grant").unwrap();
         match choice {
-            "changed" | "expired" => assert!(result.is_err(), "{result:?}"),
+            "changed" => assert!(result.is_err(), "{result:?}"),
+            "expired" | "unused" => assert_eq!(
+                result.unwrap(),
+                RunOutcome::Cancelled("decide_expired".into())
+            ),
             "no" => assert!(matches!(result.unwrap(), RunOutcome::Cancelled(_))),
             _ => assert!(matches!(result.unwrap(), RunOutcome::Succeeded(_))),
         }

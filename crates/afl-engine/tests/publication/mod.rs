@@ -769,10 +769,12 @@ fn refuse_projected_expiry(after_push: bool) {
             &timing,
         )
     };
-    assert!(matches!(
-        publish(&mut store, &mut service),
-        Err(PublicationError::Approval(Error::Expired)),
-    ));
+    // Only an unused vote can still end the run as an expired decision.
+    match publish(&mut store, &mut service) {
+        Err(PublicationError::Approval(Error::Expired)) => assert!(after_push),
+        Err(PublicationError::Approval(Error::PendingExpired)) => assert!(!after_push),
+        result => panic!("unexpected publication result: {result:?}"),
+    }
     assert_eq!(elapsed.get(), 950);
     assert!(!service.pr_path().exists());
     let branches = git(
@@ -1231,7 +1233,7 @@ fn publication_signs_observed_dispatch_and_keeps_conservative_expiry_on_replay()
             Some(&publisher),
             &mut GitHub::new(REPO, &mut service),
         ),
-        Err(PublicationError::Approval(Error::Expired))
+        Err(PublicationError::Approval(Error::PendingExpired))
     ));
     assert_eq!(signatures.get(), 0);
     assert!(!service.pr_path().exists());

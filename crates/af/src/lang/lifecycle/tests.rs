@@ -2676,7 +2676,8 @@ dispatch_mode = "local"
         assert!(Path::new(&format!("/proc/{descendant}")).exists());
         let mut blocked = start(&replacement, &replacement_pin);
         let refusal = output_of(&mut blocked.0);
-        assert_eq!(blocked.0.wait().unwrap().code(), Some(1), "{refusal}");
+        // A busy pool refuses the start: the recorded run stays resumable.
+        assert_eq!(blocked.0.wait().unwrap().code(), Some(3), "{refusal}");
         assert!(refusal.contains("is already held"), "{refusal}");
         assert!(Path::new(&format!("/proc/{descendant}")).exists());
 
@@ -5787,7 +5788,11 @@ workflow unavailable {
         let run = preimage["run"]["run_id"].as_str().unwrap();
         let proof = sign(&f.starter, canonical.as_bytes());
         let start = Fixture::signed_args(&pin, &challenge, &proof);
-        for (args, subject) in [(&start[..], pin.as_str()), (&["resume", run][..], run)] {
+        // A start that recorded its run names it, so the operator can resume or cancel it.
+        for (args, subject) in [
+            (&start[..], format!("{pin}: AFL run {run}")),
+            (&["resume", run][..], run.into()),
+        ] {
             let failed = f.json(args, 3, None);
             assert_eq!(
                 failed["error"],

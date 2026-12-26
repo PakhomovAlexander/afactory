@@ -213,7 +213,7 @@ impl Host for TestHost<'_> {
             "rebooted" => clock.boot_id = "fixture-reboot".into(),
             "subrun-recover" => clock.utc_upper_ms += 12_000,
             "subrun-child-expired" => clock.utc_upper_ms += 56_000,
-            "subrun-interrupt" | "subrun-cancel-on-return" => {
+            "subrun-interrupt" | "subrun-pool-busy" | "subrun-cancel-on-return" => {
                 let db = rusqlite::Connection::open_with_flags(
                     self.dir.join("store.sqlite"),
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -236,7 +236,17 @@ impl Host for TestHost<'_> {
                         self.cancellation.store(true, Ordering::Release);
                     }
                 } else if leaf_state.is_some_and(|(state, _)| state == "reserved") {
-                    return Err(ReduceError::PinMismatch);
+                    if self.mode == "subrun-interrupt" {
+                        return Err(ReduceError::PinMismatch);
+                    }
+                    // Busy once: later clock reads must not hide a wrongly settled child.
+                    if self.checks.replace(1) == 0 {
+                        return Err(afl_engine::pool::PoolError::LaunchLockBusy {
+                            pool: "bench_pool".into(),
+                            path: "launch.lock".into(),
+                        }
+                        .into());
+                    }
                 }
             }
             _ => {}
@@ -326,6 +336,12 @@ fn subrun_resume_reaps_orphan_when_parent_expires() {
 #[test]
 fn subrun_resume_excludes_nested_suspension_from_active_time() {
     subrun_lifecycle("subrun-interrupt", "subrun-recover", Some("succeeded"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_stays_resumable_when_a_worker_pool_is_busy() {
+    subrun_lifecycle("subrun-pool-busy", "subrun-recover", Some("succeeded"));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1046,10 +1062,12 @@ workflow subrun_parent {{
         program.execute(store, &context.run_id, &inputs, &policy, &execution, host)
     };
     // Interrupt before the leaf can run and resume with a fresh coordinator.
-    assert!(matches!(
-        execute(&mut store, &host),
-        Err(ReduceError::PinMismatch)
-    ));
+    let interrupted = execute(&mut store, &host);
+    if interruption == "subrun-pool-busy" {
+        assert!(matches!(interrupted, Err(ReduceError::Pool(_))));
+    } else {
+        assert!(matches!(interrupted, Err(ReduceError::PinMismatch)));
+    }
     let child = derive_child_run_id(&context.run_id, &FrameKey::new("fk1:child").unwrap()).unwrap();
     let key = EffectKey {
         authority_instance_id: "afl/local-subrun@1".into(),

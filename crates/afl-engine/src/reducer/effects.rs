@@ -25,8 +25,8 @@ use crate::{
     migration::verify::resolve_frame,
     publication::{self, PublicationTiming},
     storage::{
-        AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey,
-        MemoryScopeKey, MigrationRecord, MonitorEpochState, Reservation, Store,
+        AttemptBudget, DecisionKey, DecisionStatus, EffectKey, EffectRequest, EffectState,
+        FrameKey, MemoryScopeKey, MigrationRecord, MonitorEpochState, Reservation, Store,
     },
 };
 
@@ -471,6 +471,7 @@ pub(crate) fn read_call_checkpoint(bytes: &[u8]) -> Result<Value> {
     if checkpoint.deferred_writes.is_none()
         && checkpoint.drain_hooks.is_empty()
         && checkpoint.obligations.is_empty()
+        && checkpoint.cleanups.is_empty()
         && let Control::Bind(value) = checkpoint.control
     {
         return Ok(value);
@@ -486,6 +487,7 @@ fn effect_checkpoint(step: Step<'_>, value: Value) -> Result<Vec<u8>> {
         drain_hooks: Vec::new(),
         obligations: Vec::new(),
         exit_bench_roots: std::collections::BTreeMap::new(),
+        cleanups: Vec::new(),
     })?)
 }
 
@@ -777,6 +779,8 @@ impl Reducer<'_> {
             return Err(Error::Waiting(key));
         };
         exec.with_admission(store, |store, admission, _| {
+            let (_, status) = approval::inspect(store, &key)?;
+            prepared.check_pending_expiry(&status, admission.now_ms)?;
             let approved =
                 prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
             if !approved {
@@ -891,7 +895,15 @@ impl Reducer<'_> {
                     .into(),
                 nonce: string(&value["$nonce"])?.into(),
             };
-            let (prepared, _) = approval::inspect(store, &key)?;
+            let (prepared, status) = approval::inspect(store, &key)?;
+            if status == DecisionStatus::Pending {
+                let now_ms = if publication.is_some() {
+                    timing.sample().map_err(publication_error)?.now_ms
+                } else {
+                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?
+                };
+                prepared.check_pending_expiry(&status, now_ms)?;
+            }
             let response = match recorded_response(store, &key)? {
                 Some(response) => Some(response),
                 None => exec.host.decision(&prepared)?,
