@@ -664,7 +664,10 @@ fn handle_mediated_http_request(
     if mediation.usage.budget_exceeded.load(Ordering::SeqCst)
         || mediation.usage.total_tokens.load(Ordering::SeqCst) >= mediation.max_tokens
     {
-        mediation.usage.budget_exceeded.store(true, Ordering::SeqCst);
+        mediation
+            .usage
+            .budget_exceeded
+            .store(true, Ordering::SeqCst);
         let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
         return;
     }
@@ -957,7 +960,10 @@ finally:
             .fetch_add(tot, Ordering::SeqCst)
             .saturating_add(tot);
         if new_tot > mediation.max_tokens {
-            mediation.usage.budget_exceeded.store(true, Ordering::SeqCst);
+            mediation
+                .usage
+                .budget_exceeded
+                .store(true, Ordering::SeqCst);
         }
         settled_from_provider = true;
     }
@@ -971,7 +977,10 @@ finally:
             .fetch_add(est_tot, Ordering::SeqCst)
             .saturating_add(est_tot);
         if new_tot > mediation.max_tokens {
-            mediation.usage.budget_exceeded.store(true, Ordering::SeqCst);
+            mediation
+                .usage
+                .budget_exceeded
+                .store(true, Ordering::SeqCst);
         }
     }
     if !forwarded_any {

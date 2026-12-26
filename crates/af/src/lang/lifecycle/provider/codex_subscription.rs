@@ -561,8 +561,10 @@ impl Subscription<'_> {
             && !capture.truncation.is_truncated()
             && !transcript.invalid
             && transcript.completed;
-        let confirmed_usage = match (clean_turn.then_some(usage).flatten(), broker_usage.total_tokens)
-        {
+        let confirmed_usage = match (
+            clean_turn.then_some(usage).flatten(),
+            broker_usage.total_tokens,
+        ) {
             (Some(u), b) => Some(Allowance {
                 cost_microusd: 0,
                 tokens: u.tokens.max(b),
