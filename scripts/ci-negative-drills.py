@@ -39,6 +39,21 @@ CATALOG_SCHEMA = 'af.ci-negative-drills-catalog/1'
 REPORT_SCHEMA = 'af.ci-negative-drills-report/1'
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCRATCH_DIR = REPO_ROOT / 'target' / 'tmp' / 'ci-negative-drills'
+_SHA40_RE = re.compile(r'^[0-9a-f]{40}$')
+_UTC_TIMESTAMP_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+_PROTECTED_VERSION_TAG_RE = re.compile(r'^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$')
+_MERGE_GROUP_MAIN_PREFIX = 'refs/heads/gh-readonly-queue/main/'
+TRUSTED_CACHE_NAMESPACES = ('trusted-release', 'cargo-mirror')
+UNTRUSTED_CACHE_NAMESPACES = ('untrusted-pr', 'pr-shared')
+UNTRUSTED_RUNNER_GROUPS = ('ubuntu-pr', 'macos-pr', 'macos-15', 'ubuntu-latest', 'github-hosted')
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_sha40(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA40_RE.match(value))
 
 
 class DrillContractError(Exception):
@@ -416,7 +431,8 @@ class MacosReleasePoolController:
 
     def promote_pr_slot_to_release(self, slot: MacosVmSlot, *, perform_ephemeral_wipe: bool) -> None:
         """Promote an untrusted PR VM slot to `macos-release`; MUST wipe disk first."""
-        if slot.dirty_from_untrusted and not perform_ephemeral_wipe:
+        needs_wipe = slot.pool == 'macos-pr' or slot.dirty_from_untrusted or not slot.ephemeral_wiped
+        if needs_wipe and not perform_ephemeral_wipe:
             self.cross_trust_violations += 1
             raise MacosPoolTrustError(
                 f'refusing cross-trust promotion of unwiped macos-pr slot {slot.slot_id}'
@@ -616,38 +632,100 @@ def drill_macos_host_loss_failover() -> dict[str, Any]:
 
 def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list[str]]:
     """Evaluate runner-group, cache-namespace, and attestation trust boundaries fail-closed."""
+    if not isinstance(request, dict):
+        return False, ['request_denied:malformed_request']
+
     denials: list[str] = []
-    event = str(request.get('event', ''))
-    ref = str(request.get('ref', ''))
-    is_fork = bool(request.get('is_fork', False))
-    runner_group = str(request.get('runner_group', ''))
-    cache_op = str(request.get('cache_op', ''))
-    cache_namespace = str(request.get('cache_namespace', ''))
-    attestation_requested = bool(request.get('attestation_requested', False))
-    orchestration_ref = str(request.get('orchestration_ref', ''))
-    trusted_main_sha = str(request.get('trusted_main_sha', ''))
+    event = request.get('event', '')
+    ref = request.get('ref', '')
+    if not isinstance(event, str):
+        event = ''
+    if not isinstance(ref, str):
+        ref = ''
+    # Fail closed if is_fork is omitted or non-boolean.
+    raw_is_fork = request.get('is_fork')
+    is_fork = raw_is_fork is not False
+    raw_source_is_fork = request.get('source_is_fork', False)
+    source_is_fork = raw_source_is_fork is not False
+    runner_group = request.get('runner_group', '')
+    cache_op = request.get('cache_op', '')
+    cache_namespace = request.get('cache_namespace', '')
+    raw_attest = request.get('attestation_requested', False)
+    if not isinstance(raw_attest, bool):
+        denials.append('attestation_denied:invalid_attestation_flag')
+        attestation_requested = True
+    else:
+        attestation_requested = raw_attest
+    orchestration_ref = request.get('orchestration_ref', '')
+    trusted_main_sha = request.get('trusted_main_sha', '')
 
-    trusted_ref = (
-        event in ('push', 'merge_group')
-        and (ref == 'refs/heads/main' or ref.startswith('refs/tags/v') or event == 'merge_group')
-        and not is_fork
+    is_merge_group_main = (
+        event == 'merge_group'
+        and ref.startswith(_MERGE_GROUP_MAIN_PREFIX)
+        and len(ref) > len(_MERGE_GROUP_MAIN_PREFIX)
+        and '..' not in ref
+        and not any(ch.isspace() for ch in ref)
     )
+    is_trusted_push_ref = (
+        event == 'push'
+        and (ref == 'refs/heads/main' or bool(_PROTECTED_VERSION_TAG_RE.match(ref)))
+    )
+    trusted_ref = (is_trusted_push_ref or is_merge_group_main) and not is_fork
 
-    # Layer 1: Runner group admission (`macos-release` restricted to main, merge_group, protected v* tags).
-    if runner_group == 'macos-release' and not trusted_ref:
-        denials.append('runner_group_denied:macos-release_requires_trusted_ref')
+    # Layer 1: Runner group admission (`macos-release` restricted to main, merge_group on main, protected v* tags).
+    if not isinstance(runner_group, str):
+        denials.append('runner_group_denied:invalid_runner_group')
+        norm_runner_group = ''
+    else:
+        norm_runner_group = runner_group.strip().lower()
+        if runner_group != runner_group.strip():
+            denials.append('runner_group_denied:untrimmed_runner_group')
+        if norm_runner_group:
+            if (
+                norm_runner_group == 'macos-release'
+                or norm_runner_group.startswith('macos-release')
+            ):
+                if not trusted_ref:
+                    denials.append('runner_group_denied:macos-release_requires_trusted_ref')
+            elif not trusted_ref and runner_group not in UNTRUSTED_RUNNER_GROUPS:
+                denials.append(f'runner_group_denied:untrusted_caller_cannot_use_{runner_group}')
 
-    # Layer 2: Cache namespace write/restore isolation.
-    if cache_op == 'write' and cache_namespace in ('trusted-release', 'cargo-mirror') and not trusted_ref:
-        denials.append(f'cache_write_denied:{cache_namespace}_requires_trusted_writer')
-    if cache_op == 'restore' and runner_group == 'macos-release' and cache_namespace in ('untrusted-pr', 'pr-shared'):
-        denials.append(f'cache_restore_denied:trusted_build_cannot_consume_{cache_namespace}')
+    # Layer 2: Cache namespace write/restore isolation (strict allowlist fail-closed).
+    if not isinstance(cache_op, str) or not isinstance(cache_namespace, str):
+        denials.append('cache_op_denied:invalid_cache_parameters')
+    elif cache_op:
+        if cache_op not in ('restore', 'write'):
+            denials.append(f'cache_op_denied:unsupported_op_{cache_op}')
+        elif not cache_namespace or cache_namespace != cache_namespace.strip():
+            denials.append('cache_namespace_denied:missing_or_untrimmed_namespace')
+        else:
+            if cache_op == 'write' and not trusted_ref:
+                if cache_namespace in TRUSTED_CACHE_NAMESPACES:
+                    denials.append(f'cache_write_denied:{cache_namespace}_requires_trusted_writer')
+                elif cache_namespace not in UNTRUSTED_CACHE_NAMESPACES:
+                    denials.append(
+                        f'cache_write_denied:unrecognized_namespace_{cache_namespace}_requires_trusted_writer'
+                    )
+            is_trusted_consumer = (
+                trusted_ref
+                or norm_runner_group == 'macos-release'
+                or norm_runner_group.startswith('macos-release')
+                or attestation_requested
+            )
+            if cache_op == 'restore' and is_trusted_consumer and cache_namespace not in TRUSTED_CACHE_NAMESPACES:
+                denials.append(f'cache_restore_denied:trusted_build_cannot_consume_{cache_namespace}')
 
-    # Layer 3: Attestation issuance trust boundary (must be workflow_run from immutable trusted main).
+    # Layer 3: Attestation issuance trust boundary (must be workflow_run on refs/heads/main from immutable trusted SHA).
     if attestation_requested:
-        if event != 'workflow_run' or is_fork:
+        if event != 'workflow_run' or is_fork or source_is_fork:
             denials.append('attestation_denied:requires_trusted_workflow_run_issuer')
-        if not trusted_main_sha or orchestration_ref != trusted_main_sha:
+        if ref != 'refs/heads/main':
+            denials.append('attestation_denied:workflow_run_ref_must_be_refs_heads_main')
+        if (
+            not _is_sha40(trusted_main_sha)
+            or not _is_sha40(orchestration_ref)
+            or orchestration_ref != trusted_main_sha
+        ):
             denials.append('attestation_denied:orchestration_ref_not_pinned_to_trusted_main')
 
     return (len(denials) == 0), denials
@@ -697,6 +775,19 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
             'cache_restore_denied:trusted_build_cannot_consume_untrusted-pr',
         ),
         (
+            'trusted_linux_release_restores_untrusted_pr_cache',
+            {
+                'event': 'push',
+                'ref': 'refs/tags/v0.16.0',
+                'is_fork': False,
+                'runner_group': 'ubuntu-latest',
+                'cache_op': 'restore',
+                'cache_namespace': 'pr-custom-namespace',
+            },
+            False,
+            'cache_restore_denied:trusted_build_cannot_consume_pr-custom-namespace',
+        ),
+        (
             'pr_requests_attestation_issuance',
             {
                 'event': 'pull_request',
@@ -710,6 +801,19 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
             'attestation_denied:requires_trusted_workflow_run_issuer',
         ),
         (
+            'pull_request_target_cannot_claim_macos_release_or_trusted_cache',
+            {
+                'event': 'pull_request_target',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+                'cache_op': 'write',
+                'cache_namespace': 'trusted-release',
+            },
+            False,
+            'runner_group_denied:macos-release_requires_trusted_ref',
+        ),
+        (
             'release_branch_push_cannot_claim_macos_release_by_branch_name',
             {
                 'event': 'push',
@@ -719,6 +823,30 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
             },
             False,
             'runner_group_denied:macos-release_requires_trusted_ref',
+        ),
+        (
+            'merge_group_non_main_ref_denied_macos_release',
+            {
+                'event': 'merge_group',
+                'ref': 'refs/heads/gh-readonly-queue/feature/pr-123',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+            },
+            False,
+            'runner_group_denied:macos-release_requires_trusted_ref',
+        ),
+        (
+            'merge_group_main_ref_allowed_macos_release',
+            {
+                'event': 'merge_group',
+                'ref': 'refs/heads/gh-readonly-queue/main/pr-123-deadbeef',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+                'cache_op': 'restore',
+                'cache_namespace': 'trusted-release',
+            },
+            True,
+            None,
         ),
         (
             'pr_writes_cargo_mirror_cache',
@@ -732,6 +860,32 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
             },
             False,
             'cache_write_denied:cargo-mirror_requires_trusted_writer',
+        ),
+        (
+            'workflow_run_on_non_main_ref_denied_attestation',
+            {
+                'event': 'workflow_run',
+                'ref': 'refs/heads/feature-branch',
+                'is_fork': False,
+                'attestation_requested': True,
+                'orchestration_ref': main_sha,
+                'trusted_main_sha': main_sha,
+            },
+            False,
+            'attestation_denied:workflow_run_ref_must_be_refs_heads_main',
+        ),
+        (
+            'workflow_run_mutable_branch_ref_denied_attestation',
+            {
+                'event': 'workflow_run',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'attestation_requested': True,
+                'orchestration_ref': 'main',
+                'trusted_main_sha': 'main',
+            },
+            False,
+            'attestation_denied:orchestration_ref_not_pinned_to_trusted_main',
         ),
         (
             'trusted_workflow_run_attestation_allowed',
@@ -794,6 +948,8 @@ def _run_unittest_selectors(
             'failures': 0,
             'errors': 0,
             'skipped': 0,
+            'expected_failures': 0,
+            'unexpected_successes': 0,
             'duration_s': 0.0,
             'error': f'missing test script: {script}',
         }
@@ -817,15 +973,19 @@ def _run_unittest_selectors(
         'sys.path.insert(0, str(script.parent))\n'
         'spec = importlib.util.spec_from_file_location("drill_target_mod", script)\n'
         'mod = importlib.util.module_from_spec(spec)\n'
+        'sys.modules[spec.name] = mod\n'
         'spec.loader.exec_module(mod)\n'
         'loader = unittest.TestLoader()\n'
         'suite = unittest.TestSuite()\n'
         'for sel in selectors:\n'
-        '    suite.addTests(loader.loadTestsFromName(sel, module=mod))\n'
+        '    loaded = loader.loadTestsFromName(sel, module=mod)\n'
+        '    if loaded.countTestCases() != 1:\n'
+        '        raise SystemExit(f"selector {sel!r} resolved to {loaded.countTestCases()} tests (expected 1)")\n'
+        '    suite.addTests(loaded)\n'
         'runner = unittest.TextTestRunner(verbosity=2, stream=sys.stdout)\n'
         'res = runner.run(suite)\n'
-        'print(f"DRILL_SUMMARY run={res.testsRun} failures={len(res.failures)} errors={len(res.errors)} skipped={len(res.skipped)}")\n'
-        'ok = res.wasSuccessful() and res.testsRun == len(selectors) and len(res.skipped) == 0\n'
+        'print(f"DRILL_SUMMARY run={res.testsRun} failures={len(res.failures)} errors={len(res.errors)} skipped={len(res.skipped)} expected_failures={len(res.expectedFailures)} unexpected_successes={len(res.unexpectedSuccesses)}")\n'
+        'ok = res.wasSuccessful() and res.testsRun == len(selectors) and len(res.skipped) == 0 and len(res.expectedFailures) == 0 and len(res.unexpectedSuccesses) == 0\n'
         'raise SystemExit(0 if ok else 1)\n'
     )
 
@@ -841,11 +1001,19 @@ def _run_unittest_selectors(
     dur = round(time.monotonic() - start, 3)
 
     combined = proc.stdout + '\n' + proc.stderr
-    m = re.search(r'DRILL_SUMMARY run=(\d+) failures=(\d+) errors=(\d+) skipped=(\d+)', combined)
+    stdout_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    last_stdout = stdout_lines[-1] if stdout_lines else ''
+    m = re.fullmatch(
+        r'DRILL_SUMMARY run=(\d+) failures=(\d+) errors=(\d+) skipped=(\d+) '
+        r'expected_failures=(\d+) unexpected_successes=(\d+)',
+        last_stdout,
+    )
     tests_run = int(m.group(1)) if m else 0
     failures = int(m.group(2)) if m else 0
     errors = int(m.group(3)) if m else 0
     skipped = int(m.group(4)) if m else 0
+    expected_failures = int(m.group(5)) if m else 0
+    unexpected_successes = int(m.group(6)) if m else 0
 
     passed = (
         proc.returncode == 0
@@ -854,6 +1022,8 @@ def _run_unittest_selectors(
         and failures == 0
         and errors == 0
         and skipped == 0
+        and expected_failures == 0
+        and unexpected_successes == 0
     )
 
     result: dict[str, Any] = {
@@ -865,6 +1035,8 @@ def _run_unittest_selectors(
         'failures': failures,
         'errors': errors,
         'skipped': skipped,
+        'expected_failures': expected_failures,
+        'unexpected_successes': unexpected_successes,
         'duration_s': dur,
     }
     if not passed:
@@ -917,7 +1089,7 @@ def verify_drills(
             )
             for branch in needed_branches:
                 sha = _git_rev_parse(repo_root, branch)
-                if not sha:
+                if not _is_sha40(sha):
                     raise DrillContractError(f'required branch not found locally: {branch}')
                 slug = re.sub(r'[^A-Za-z0-9._-]+', '_', branch)
                 wt_path = run_tmp / f'wt-{slug}'
@@ -947,7 +1119,9 @@ def verify_drills(
                     )
                 worktrees[branch] = (wt_path, sha)
 
-        head_sha = _git_rev_parse(repo_root, 'HEAD') or 'unknown'
+        head_sha = _git_rev_parse(repo_root, 'HEAD')
+        if not _is_sha40(head_sha):
+            raise DrillContractError(f'unable to resolve 40-char HEAD commit SHA in {repo_root}')
         drill_results: list[dict[str, Any]] = []
         sub_tmp = run_tmp / 'tmp'
         sub_tmp.mkdir(parents=True, exist_ok=True)
@@ -1064,71 +1238,170 @@ def validate_catalog() -> None:
             raise DrillContractError(f'{drill.drill_id} references unknown builtin drill {drill.builtin_drill!r}')
 
 
-def validate_report(report: dict[str, Any], *, require_all_14: bool = True) -> None:
+def validate_report(
+    report: dict[str, Any],
+    *,
+    require_all_14: bool = True,
+    require_mode: str | None = None,
+) -> None:
     if not isinstance(report, dict):
         raise DrillContractError('report must be a JSON object')
     if report.get('schema') != REPORT_SCHEMA:
         raise DrillContractError(
             f"invalid schema: expected {REPORT_SCHEMA!r}, got {report.get('schema')!r}"
         )
-    if report.get('mode') not in ('worktree', 'branches'):
-        raise DrillContractError(f"invalid mode: {report.get('mode')!r}")
-    if not isinstance(report.get('generated_at'), str) or not report['generated_at']:
-        raise DrillContractError('missing generated_at timestamp')
-    if not isinstance(report.get('head_sha'), str) or not report['head_sha']:
-        raise DrillContractError('missing head_sha')
+    mode = report.get('mode')
+    if mode not in ('worktree', 'branches'):
+        raise DrillContractError(f"invalid mode: {mode!r}")
+    if require_mode is not None and mode != require_mode:
+        raise DrillContractError(f'report mode mismatch: expected {require_mode!r}, got {mode!r}')
+    generated_at = report.get('generated_at')
+    if not isinstance(generated_at, str) or not _UTC_TIMESTAMP_RE.match(generated_at):
+        raise DrillContractError('missing or invalid UTC generated_at timestamp')
+    head_sha = report.get('head_sha')
+    if not _is_sha40(head_sha):
+        raise DrillContractError('missing or invalid 40-char hex head_sha')
     drills = report.get('drills')
     if not isinstance(drills, list) or not drills:
         raise DrillContractError('report.drills must be a non-empty list')
-    canonical_ids = {d.drill_id for d in DRILLS}
+
+    canonical_by_id = {d.drill_id: d for d in DRILLS}
+    canonical_ids = set(canonical_by_id)
     seen_ids: set[str] = set()
     for d in drills:
         if not isinstance(d, dict) or not isinstance(d.get('drill_id'), str) or not d['drill_id']:
             raise DrillContractError('malformed drill entry')
         did = d['drill_id']
-        if did not in canonical_ids:
+        canonical = canonical_by_id.get(did)
+        if canonical is None:
             raise DrillContractError(f'unknown drill_id in report: {did!r}')
         if did in seen_ids:
             raise DrillContractError(f'duplicate drill_id in report: {did!r}')
         seen_ids.add(did)
         if not isinstance(d.get('passed'), bool):
             raise DrillContractError(f'drill {did} missing boolean passed field')
+        if d.get('blockers') != list(canonical.blockers):
+            raise DrillContractError(
+                f'drill {did} blockers mismatch: expected {list(canonical.blockers)!r}, got {d.get("blockers")!r}'
+            )
+        if not isinstance(d.get('title'), str) or not d['title']:
+            raise DrillContractError(f'drill {did} missing non-empty title')
+        if 'index' in d and (not _is_strict_int(d['index']) or d['index'] != canonical.index):
+            raise DrillContractError(
+                f'drill {did} index mismatch: expected {canonical.index}, got {d["index"]!r}'
+            )
+
         selectors = d.get('selectors')
         builtin = d.get('builtin')
-        if selectors is not None and not isinstance(selectors, list):
+        if not isinstance(selectors, list):
             raise DrillContractError(f'drill {did} selectors must be a list')
-        if builtin is not None and not isinstance(builtin, dict):
-            raise DrillContractError(f'drill {did} builtin must be an object or null')
-        if d['passed'] is True:
-            if not selectors and builtin is None:
-                raise DrillContractError(f'drill {did} passed=True without selector or builtin evidence')
-            for sel in selectors or ():
-                if not isinstance(sel, dict):
-                    raise DrillContractError(f'drill {did} has malformed selector entry')
-                tests = sel.get('tests')
-                if (
-                    sel.get('passed') is not True
-                    or not isinstance(tests, list)
-                    or not tests
-                    or sel.get('tests_run') != len(tests)
-                    or sel.get('failures', 0) != 0
-                    or sel.get('errors', 0) != 0
-                    or sel.get('skipped', 0) != 0
-                ):
+        if len(selectors) != len(canonical.selectors):
+            raise DrillContractError(
+                f'drill {did} selector count mismatch: expected {len(canonical.selectors)}, got {len(selectors)}'
+            )
+
+        all_selectors_passed = True
+        for sel, exp in zip(selectors, canonical.selectors):
+            if not isinstance(sel, dict):
+                raise DrillContractError(f'drill {did} has malformed selector entry')
+            if sel.get('branch') != exp.branch:
+                raise DrillContractError(
+                    f'drill {did} selector branch mismatch: expected {exp.branch!r}, got {sel.get("branch")!r}'
+                )
+            if sel.get('script') != exp.script:
+                raise DrillContractError(
+                    f'drill {did} selector script mismatch: expected {exp.script!r}, got {sel.get("script")!r}'
+                )
+            tests = sel.get('tests')
+            if tests != list(exp.tests):
+                raise DrillContractError(
+                    f'drill {did} selector tests mismatch for {exp.script}: '
+                    f'expected {list(exp.tests)!r}, got {tests!r}'
+                )
+            if not isinstance(sel.get('passed'), bool):
+                raise DrillContractError(f'drill {did} selector missing boolean passed field')
+            commit_sha = sel.get('commit_sha')
+            if not _is_sha40(commit_sha):
+                raise DrillContractError(f'drill {did} selector missing valid 40-char commit_sha')
+            if mode == 'worktree' and commit_sha != head_sha:
+                raise DrillContractError(
+                    f'drill {did} worktree selector commit_sha ({commit_sha}) != report head_sha ({head_sha})'
+                )
+            for count_field in ('tests_run', 'failures', 'errors', 'skipped'):
+                val = sel.get(count_field)
+                if not _is_strict_int(val) or val < 0:
                     raise DrillContractError(
-                        f'drill {did} claims passed=True but selector evidence is incomplete or failed'
+                        f'drill {did} selector {count_field} must be a non-negative int, got {val!r}'
                     )
-            if builtin is not None and builtin.get('passed') is not True:
-                raise DrillContractError(f'drill {did} claims passed=True but builtin drill did not pass')
+            exit_code = sel.get('exit_code')
+            if not _is_strict_int(exit_code):
+                raise DrillContractError(f'drill {did} selector exit_code must be an int, got {exit_code!r}')
+            for extra_zero_field in ('expected_failures', 'unexpected_successes'):
+                if extra_zero_field in sel:
+                    val = sel[extra_zero_field]
+                    if not _is_strict_int(val) or val < 0:
+                        raise DrillContractError(
+                            f'drill {did} selector {extra_zero_field} must be a non-negative int, got {val!r}'
+                        )
+
+            sel_counters_ok = (
+                exit_code == 0
+                and sel['tests_run'] == len(exp.tests)
+                and sel['failures'] == 0
+                and sel['errors'] == 0
+                and sel['skipped'] == 0
+                and sel.get('expected_failures', 0) == 0
+                and sel.get('unexpected_successes', 0) == 0
+            )
+            if sel['passed'] is True and not sel_counters_ok:
+                raise DrillContractError(
+                    f'drill {did} claims selector passed=True but selector evidence is incomplete or failed'
+                )
+            if not sel['passed']:
+                all_selectors_passed = False
+
+        if canonical.builtin_drill is None:
+            if builtin is not None:
+                raise DrillContractError(
+                    f'drill {did} has unexpected builtin payload (canonical builtin_drill is None)'
+                )
+            builtin_passed = True
+        else:
+            if not isinstance(builtin, dict):
+                raise DrillContractError(
+                    f'drill {did} missing required builtin payload for {canonical.builtin_drill!r}'
+                )
+            if builtin.get('drill') != canonical.builtin_drill:
+                raise DrillContractError(
+                    f'drill {did} builtin drill mismatch: expected {canonical.builtin_drill!r}, '
+                    f'got {builtin.get("drill")!r}'
+                )
+            if not isinstance(builtin.get('passed'), bool):
+                raise DrillContractError(f'drill {did} builtin missing boolean passed field')
+            builtin_passed = builtin['passed']
+
+        has_evidence = bool(selectors) or builtin is not None
+        expected_drill_passed = has_evidence and all_selectors_passed and builtin_passed
+        if d['passed'] != expected_drill_passed:
+            raise DrillContractError(
+                f'drill {did} passed={d["passed"]} inconsistent with selector/builtin evidence '
+                f'(expected {expected_drill_passed})'
+            )
 
     if require_all_14 and seen_ids != canonical_ids:
         missing = sorted(canonical_ids - seen_ids)
         raise DrillContractError(f'expected all 14 canonical drills in report; missing={missing}')
-    passed = sum(1 for d in drills if d.get('passed') is True)
+    passed = sum(1 for d in drills if d['passed'] is True)
     failed = len(drills) - passed
-    if report.get('total_drills') != len(drills) or report.get('passed_drills') != passed or report.get('failed_drills') != failed:
-        raise DrillContractError('report drill summary counts do not match drills array')
-    if report.get('all_passed') != (failed == 0):
+    for field_name, expected_val in (
+        ('total_drills', len(drills)),
+        ('passed_drills', passed),
+        ('failed_drills', failed),
+    ):
+        val = report.get(field_name)
+        if not _is_strict_int(val) or val != expected_val:
+            raise DrillContractError('report drill summary counts do not match drills array')
+    if not isinstance(report.get('all_passed'), bool) or report['all_passed'] != (failed == 0):
         raise DrillContractError('report.all_passed inconsistent with drill outcomes')
 
 
@@ -1180,6 +1453,7 @@ def main(argv: list[str] | None = None) -> int:
     p_check = sub.add_parser('schema-check', help='Validate a drill report JSON fail-closed')
     p_check.add_argument('--input', type=Path, required=True)
     p_check.add_argument('--allow-partial', action='store_true')
+    p_check.add_argument('--require-mode', choices=('worktree', 'branches'), default=None)
 
     args = parser.parse_args(argv)
 
@@ -1235,7 +1509,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == 'schema-check':
             report = json.loads(args.input.read_text(encoding='utf-8'))
-            validate_report(report, require_all_14=not args.allow_partial)
+            validate_report(
+                report,
+                require_all_14=not args.allow_partial,
+                require_mode=args.require_mode,
+            )
             if not report['all_passed']:
                 raise DrillContractError(
                     f"report has {report['failed_drills']} failed drill(s)"

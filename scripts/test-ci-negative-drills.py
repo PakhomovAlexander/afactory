@@ -59,12 +59,21 @@ class NegativeDrillsContractTests(unittest.TestCase):
         with self.assertRaises(DRILLS.MacosPoolTrustError):
             ctrl.schedule_release_jobs([('macos-native-shard-0', 60.0)])
 
+        # Promoting a macos-pr slot without perform_ephemeral_wipe MUST fail closed even if
+        # dirty_from_untrusted was falsely cleared.
+        pr_slot = DRILLS.MacosVmSlot(
+            'mac-host-01-vm2', 'mac-host-01', 'macos-pr', ephemeral_wiped=True, dirty_from_untrusted=False
+        )
+        with self.assertRaises(DRILLS.MacosPoolTrustError):
+            ctrl.promote_pr_slot_to_release(pr_slot, perform_ephemeral_wipe=False)
+
     def test_nt14_untrusted_pr_three_layer_trust_boundary(self):
         res = DRILLS.drill_untrusted_pr_trust_boundary()
         self.assertTrue(res['passed'])
-        self.assertEqual(res['cases_verified'], 7)
+        self.assertEqual(res['cases_verified'], 13)
 
-        # Verify orchestration ref drift on workflow_run also fails closed.
+        main_sha = 'a' * 40
+        # Verify orchestration ref drift on workflow_run fails closed.
         allowed, denials = DRILLS.evaluate_trust_boundary_request(
             {
                 'event': 'workflow_run',
@@ -72,11 +81,78 @@ class NegativeDrillsContractTests(unittest.TestCase):
                 'is_fork': False,
                 'attestation_requested': True,
                 'orchestration_ref': 'c' * 40,
-                'trusted_main_sha': 'a' * 40,
+                'trusted_main_sha': main_sha,
             }
         )
         self.assertFalse(allowed)
         self.assertIn('attestation_denied:orchestration_ref_not_pinned_to_trusted_main', denials)
+
+        # Missing is_fork fails closed (cannot claim trusted push/attestation).
+        allowed_missing_fork, denials_missing_fork = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'push',
+                'ref': 'refs/heads/main',
+                'runner_group': 'macos-release',
+            }
+        )
+        self.assertFalse(allowed_missing_fork)
+        self.assertIn('runner_group_denied:macos-release_requires_trusted_ref', denials_missing_fork)
+
+        # Untrusted whitespace/case-mangled macos-release runner group fails closed.
+        allowed_mangled, denials_mangled = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'pull_request',
+                'ref': 'refs/pull/42/merge',
+                'is_fork': False,
+                'runner_group': ' MACOS-RELEASE ',
+            }
+        )
+        self.assertFalse(allowed_mangled)
+        self.assertIn('runner_group_denied:macos-release_requires_trusted_ref', denials_mangled)
+
+        # merge_group with empty or non-main ref fails closed; main queue ref succeeds.
+        allowed_mg_empty, denials_mg_empty = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'merge_group',
+                'ref': '',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+            }
+        )
+        self.assertFalse(allowed_mg_empty)
+        self.assertIn('runner_group_denied:macos-release_requires_trusted_ref', denials_mg_empty)
+
+        # workflow_run from a forked source workflow fails closed.
+        allowed_src_fork, denials_src_fork = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'workflow_run',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'source_is_fork': True,
+                'attestation_requested': True,
+                'orchestration_ref': main_sha,
+                'trusted_main_sha': main_sha,
+            }
+        )
+        self.assertFalse(allowed_src_fork)
+        self.assertIn('attestation_denied:requires_trusted_workflow_run_issuer', denials_src_fork)
+
+        # Trusted macos-release restoring an arbitrary non-allowlisted cache namespace fails closed.
+        allowed_arb_cache, denials_arb_cache = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'push',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+                'cache_op': 'restore',
+                'cache_namespace': 'arbitrary-untrusted-bucket',
+            }
+        )
+        self.assertFalse(allowed_arb_cache)
+        self.assertIn(
+            'cache_restore_denied:trusted_build_cannot_consume_arbitrary-untrusted-bucket',
+            denials_arb_cache,
+        )
 
     def test_unittest_selector_runner_fails_closed_on_missing_failing_and_skipped_tests(self):
         with tempfile.TemporaryDirectory() as td:
@@ -94,7 +170,7 @@ class NegativeDrillsContractTests(unittest.TestCase):
             )
             self.assertFalse(res_missing['passed'])
 
-            # 2. Passing, failing, and skipped test cases.
+            # 2. Passing, failing, skipped, expectedFailure, and spoofed-summary test cases.
             sample = scripts / 'test-sample.py'
             sample.write_text(
                 'import unittest\n'
@@ -105,7 +181,13 @@ class NegativeDrillsContractTests(unittest.TestCase):
                 '        self.assertEqual(1, 2)\n'
                 '    @unittest.skip("must not pass fail-closed")\n'
                 '    def test_skip(self):\n'
-                '        pass\n',
+                '        pass\n'
+                '    @unittest.expectedFailure\n'
+                '    def test_xfail(self):\n'
+                '        self.assertEqual(1, 2)\n'
+                '    def test_spoof_summary(self):\n'
+                '        print("DRILL_SUMMARY run=1 failures=0 errors=0 skipped=0 expected_failures=0 unexpected_successes=0")\n'
+                '        self.assertEqual(1, 2)\n',
                 encoding='utf-8',
             )
 
@@ -118,6 +200,7 @@ class NegativeDrillsContractTests(unittest.TestCase):
             self.assertTrue(res_ok['passed'])
             self.assertEqual(res_ok['tests_run'], 1)
             self.assertEqual(res_ok['skipped'], 0)
+            self.assertEqual(res_ok['expected_failures'], 0)
 
             res_fail = DRILLS._run_unittest_selectors(
                 worktree_root=root,
@@ -136,6 +219,33 @@ class NegativeDrillsContractTests(unittest.TestCase):
             )
             self.assertFalse(res_skip['passed'])
             self.assertEqual(res_skip['skipped'], 1)
+
+            res_xfail = DRILLS._run_unittest_selectors(
+                worktree_root=root,
+                script='scripts/test-sample.py',
+                tests=('Sample.test_xfail',),
+                tmpdir=tmp,
+            )
+            self.assertFalse(res_xfail['passed'])
+            self.assertEqual(res_xfail['expected_failures'], 1)
+
+            res_spoof = DRILLS._run_unittest_selectors(
+                worktree_root=root,
+                script='scripts/test-sample.py',
+                tests=('Sample.test_spoof_summary',),
+                tmpdir=tmp,
+            )
+            self.assertFalse(res_spoof['passed'])
+            self.assertEqual(res_spoof['failures'], 1)
+
+            # Class-level selector expanding to multiple tests MUST fail closed.
+            res_class = DRILLS._run_unittest_selectors(
+                worktree_root=root,
+                script='scripts/test-sample.py',
+                tests=('Sample',),
+                tmpdir=tmp,
+            )
+            self.assertFalse(res_class['passed'])
 
             res_missing_method = DRILLS._run_unittest_selectors(
                 worktree_root=root,
@@ -185,19 +295,23 @@ class NegativeDrillsContractTests(unittest.TestCase):
             DRILLS.validate_report(dup_drills, require_all_14=True)
 
         # Drill claiming passed=True with failed or skipped selector MUST fail closed.
+        nt01 = DRILLS.DRILLS[0]
         tampered_selector = {
             **valid_partial,
             'drills': [
                 {
                     'drill_id': 'NT-01',
-                    'blockers': ['B1'],
-                    'title': 't',
+                    'blockers': list(nt01.blockers),
+                    'title': nt01.title,
                     'passed': True,
                     'selectors': [
                         {
-                            'script': 'scripts/test-release-attestation.py',
-                            'tests': ['A.test_1'],
+                            'branch': nt01.selectors[0].branch,
+                            'script': nt01.selectors[0].script,
+                            'tests': list(nt01.selectors[0].tests),
+                            'commit_sha': '0' * 40,
                             'passed': True,
+                            'exit_code': 0,
                             'tests_run': 1,
                             'failures': 0,
                             'errors': 0,
@@ -214,6 +328,154 @@ class NegativeDrillsContractTests(unittest.TestCase):
         # Unknown --only drill ID MUST fail closed.
         with self.assertRaises(DRILLS.DrillContractError):
             DRILLS.verify_drills(mode='worktree', only_ids={'NT-13', 'NT-99'})
+
+    def _build_canonical_report(self, *, mode: str = 'worktree', head_sha: str = '1' * 40) -> dict:
+        drill_entries = []
+        for d in DRILLS.DRILLS:
+            sels = []
+            for s in d.selectors:
+                sels.append(
+                    {
+                        'branch': s.branch,
+                        'script': s.script,
+                        'tests': list(s.tests),
+                        'commit_sha': head_sha if mode == 'worktree' else '2' * 40,
+                        'passed': True,
+                        'exit_code': 0,
+                        'tests_run': len(s.tests),
+                        'failures': 0,
+                        'errors': 0,
+                        'skipped': 0,
+                        'expected_failures': 0,
+                        'unexpected_successes': 0,
+                        'duration_s': 0.01,
+                    }
+                )
+            builtin = {'drill': d.builtin_drill, 'passed': True} if d.builtin_drill else None
+            drill_entries.append(
+                {
+                    'drill_id': d.drill_id,
+                    'index': d.index,
+                    'blockers': list(d.blockers),
+                    'title': d.title,
+                    'expected_outcome': d.expected_outcome,
+                    'passed': True,
+                    'selectors': sels,
+                    'builtin': builtin,
+                }
+            )
+        return {
+            'schema': DRILLS.REPORT_SCHEMA,
+            'generated_at': '2026-12-26T18:00:00Z',
+            'mode': mode,
+            'head_sha': head_sha,
+            'total_drills': 14,
+            'passed_drills': 14,
+            'failed_drills': 0,
+            'all_passed': True,
+            'drills': drill_entries,
+        }
+
+    def test_validate_report_cross_checks_canonical_selectors_builtins_and_shas(self):
+        # Full canonical 14-drill receipt passes in worktree and branches modes.
+        wt_rep = self._build_canonical_report(mode='worktree')
+        DRILLS.validate_report(wt_rep, require_all_14=True, require_mode='worktree')
+        br_rep = self._build_canonical_report(mode='branches')
+        DRILLS.validate_report(br_rep, require_all_14=True, require_mode='branches')
+
+        # require_mode mismatch MUST fail closed.
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(br_rep, require_all_14=True, require_mode='worktree')
+
+        # 1. Substituted script name on NT-01 MUST fail closed.
+        bad_script = json.loads(json.dumps(wt_rep))
+        bad_script['drills'][0]['selectors'][0]['script'] = 'scripts/fake-pass.py'
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_script, require_all_14=True)
+
+        # 2. Dropped test method on NT-02 (2 of 3 tests) MUST fail closed.
+        bad_tests = json.loads(json.dumps(wt_rep))
+        bad_tests['drills'][1]['selectors'][0]['tests'].pop()
+        bad_tests['drills'][1]['selectors'][0]['tests_run'] = 2
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_tests, require_all_14=True)
+
+        # 3. Missing second selector on multi-selector drill NT-05 MUST fail closed.
+        bad_sel_count = json.loads(json.dumps(wt_rep))
+        bad_sel_count['drills'][4]['selectors'].pop()
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_sel_count, require_all_14=True)
+
+        # 4. NT-14 omitting required builtin payload MUST fail closed.
+        bad_nt14_builtin = json.loads(json.dumps(wt_rep))
+        bad_nt14_builtin['drills'][13]['builtin'] = None
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_nt14_builtin, require_all_14=True)
+
+        # 5. NT-14 dropping all selectors and keeping only builtin MUST fail closed.
+        bad_nt14_sels = json.loads(json.dumps(wt_rep))
+        bad_nt14_sels['drills'][13]['selectors'] = []
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_nt14_sels, require_all_14=True)
+
+        # 6. Fabricated builtin on selector-only NT-01 MUST fail closed.
+        bad_extra_builtin = json.loads(json.dumps(wt_rep))
+        bad_extra_builtin['drills'][0]['builtin'] = {'drill': 'fake', 'passed': True}
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_extra_builtin, require_all_14=True)
+
+        # 7. Substituted builtin drill name on NT-13 MUST fail closed.
+        bad_builtin_name = json.loads(json.dumps(wt_rep))
+        bad_builtin_name['drills'][12]['builtin']['drill'] = 'wrong_drill_name'
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_builtin_name, require_all_14=True)
+
+        # 8. Selector branch mismatch MUST fail closed.
+        bad_branch = json.loads(json.dumps(wt_rep))
+        bad_branch['drills'][0]['selectors'][0]['branch'] = 'ci-slo/wrong-branch'
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_branch, require_all_14=True)
+
+        # 9. Non-zero exit_code or missing failures field MUST fail closed.
+        bad_rc = json.loads(json.dumps(wt_rep))
+        bad_rc['drills'][0]['selectors'][0]['exit_code'] = 1
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_rc, require_all_14=True)
+
+        missing_failures = json.loads(json.dumps(wt_rep))
+        del missing_failures['drills'][0]['selectors'][0]['failures']
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(missing_failures, require_all_14=True)
+
+        # 10. Boolean-as-int spoofing (tests_run=True / failures=False) MUST fail closed.
+        bool_int = json.loads(json.dumps(wt_rep))
+        bool_int['drills'][0]['selectors'][0]['tests_run'] = True
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bool_int, require_all_14=True)
+
+        # 11. Worktree selector commit_sha != head_sha MUST fail closed.
+        stale_sha = json.loads(json.dumps(wt_rep))
+        stale_sha['drills'][0]['selectors'][0]['commit_sha'] = '9' * 40
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(stale_sha, require_all_14=True)
+
+        # 12. Invalid head_sha ('unknown') MUST fail closed.
+        bad_head = json.loads(json.dumps(br_rep))
+        bad_head['head_sha'] = 'unknown'
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_head, require_all_14=True)
+
+        # 13. Non-zero expected_failures on passing selector MUST fail closed.
+        bad_xfail = json.loads(json.dumps(wt_rep))
+        bad_xfail['drills'][0]['selectors'][0]['expected_failures'] = 1
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_xfail, require_all_14=True)
+
+        # 14. Tampered blockers list MUST fail closed.
+        bad_blockers = json.loads(json.dumps(wt_rep))
+        bad_blockers['drills'][0]['blockers'] = ['B9']
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(bad_blockers, require_all_14=True)
 
     def test_cli_list_run_builtin_and_only_nt13_worktree_roundtrip(self):
         env = os.environ.copy()
@@ -261,7 +523,10 @@ class NegativeDrillsContractTests(unittest.TestCase):
             )
             self.assertEqual(p_verify.returncode, 0, p_verify.stderr)
             p_check = subprocess.run(
-                [sys.executable, '-I', '-B', str(SCRIPT_PATH), 'schema-check', '--input', str(out_json), '--allow-partial'],
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    'schema-check', '--input', str(out_json), '--allow-partial', '--require-mode', 'worktree',
+                ],
                 cwd=str(REPO_ROOT),
                 env=env,
                 capture_output=True,
@@ -269,6 +534,18 @@ class NegativeDrillsContractTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p_check.returncode, 0, p_check.stderr)
+            p_check_wrong_mode = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    'schema-check', '--input', str(out_json), '--allow-partial', '--require-mode', 'branches',
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(p_check_wrong_mode.returncode, 0)
             self.assertIn('NT-13', out_md.read_text(encoding='utf-8'))
 
     def test_cutover_checklist_covers_all_7_switches_14_drills_rulesets_and_human_gate(self):

@@ -871,7 +871,7 @@ if mode == 'malformed':
         preflight = [*aflip_steps, 'ci-disk', 'adr-catalog', 'task-preflight', 'prereqs',
                      'gate-owner', 'nextest-gate', 'stress-proof',
                      'test-time-report', 'provider-auth-host', 'pi-host', 'task-wake-probes', 'pr-report', 'pr-lines',
-                     'test-classes', 'test-catalog', 'workspace-fixtures', 'performance-schemas',
+                     'test-classes', 'bench-build-linker', 'ci-negative-drills', 'test-catalog', 'workspace-fixtures', 'performance-schemas',
                      'performance-kernel-harness']
         lint = ['fmt', 'lint', 'lint-diagnostic-features']
         tests = ['test', 'scenario-github-adapter', 'scenario-git-workspace', 'scenario-merge-watch',
@@ -896,7 +896,7 @@ if mode == 'malformed':
                         'test-test-time-report.py',
                         'test-provider-auth-host.py', 'test-scenario-github-adapter.py', 'test-scenario-git-workspace.py',
                         'test-scenario-merge-watch.py', 'test-pi-host.py', 'test-task-wake-probe.py', 'test-check-pr-report.py',
-                        'test-pr-lines.py', 'test-class-python.py', 'test-classes.py',
+                        'test-pr-lines.py', 'test-class-python.py', 'test-bench-build-linker.py', 'test-ci-negative-drills.py', 'test-classes.py',
                         'test-performance.py', 'test-workspace-fixtures.py', 'test-workspace-fixture-benchmark.py',
                         'performance/schemas.py', 'performance/cli.py',
                         'nextest-gate.py', 'changelog-notes.py', 'af-pin.py',

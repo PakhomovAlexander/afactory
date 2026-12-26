@@ -310,6 +310,30 @@ class BenchBuildLinkerTests(unittest.TestCase):
         self.assertFalse(gate_unmatched['switch_recommended'])
         self.assertIn('missing measured mold cell', ' '.join(gate_unmatched['reasons']))
 
+        # Incomplete baseline: rust-lld failed on release-lto -> MUST reject switch.
+        rel_lld_failed = {
+            'linker': 'rust-lld',
+            'profile': 'release-lto',
+            'threads': 2,
+            'status': 'failed',
+            'reason': 'baseline failure',
+        }
+        gate_bad_base = BENCH.evaluate_production_switch_gate([base_lld, good_mold, rel_lld_failed])
+        self.assertFalse(gate_bad_base['switch_recommended'])
+        self.assertIn('baseline rust-lld', ' '.join(gate_bad_base['reasons']))
+
+        # Zero or missing peak_maxrss_kib on mold MUST fail closed (cannot bypass B6 ceiling).
+        zero_rss_mold = {**good_mold, 'peak_maxrss_kib': 0}
+        gate_zero_rss = BENCH.evaluate_production_switch_gate([base_lld, zero_rss_mold])
+        self.assertFalse(gate_zero_rss['switch_recommended'])
+        self.assertIn('peak_maxrss_kib', ' '.join(gate_zero_rss['reasons']))
+
+        # Unverified fresh relink on mold MUST fail closed.
+        stale_mold = {**good_mold, 'fresh_link_verified': False}
+        gate_stale = BENCH.evaluate_production_switch_gate([base_lld, stale_mold])
+        self.assertFalse(gate_stale['switch_recommended'])
+        self.assertIn('fresh relink', ' '.join(gate_stale['reasons']))
+
     def test_inspect_debuginfo_fidelity_fallback_and_missing_binary(self):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / 'no-such-bin'
@@ -341,6 +365,25 @@ class BenchBuildLinkerTests(unittest.TestCase):
             self.assertFalse(res_no_line['fidelity_ok'])
             self.assertFalse(res_no_line['has_debug_line'])
             self.assertTrue(res_no_line['has_debug_info'])
+
+            # Mach-O __debug_line / __debug_info sections parsed via objdump MUST match.
+            fake_macho = Path(td) / 'fake-macho'
+            fake_macho.write_bytes(b'\xcf\xfa\xed\xfe')
+            fake_objdump_proc = mock.Mock(
+                returncode=0,
+                stdout='  0 __debug_line  00001000 00000000\n  1 __debug_info  00002000 00001000\n',
+            )
+            with (
+                mock.patch.object(
+                    BENCH.shutil,
+                    'which',
+                    side_effect=lambda name: '/usr/bin/objdump' if name == 'objdump' else None,
+                ),
+                mock.patch.object(BENCH.subprocess, 'run', return_value=fake_objdump_proc),
+            ):
+                res_macho = BENCH.inspect_debuginfo_fidelity(fake_macho, expected_debug=True)
+            self.assertTrue(res_macho['fidelity_ok'])
+            self.assertEqual(res_macho['tool'], 'objdump')
 
     def test_build_linker_rustflags_and_schema_check_fail_closed(self):
         info = {'linker': 'rust-lld', 'fuse_ld_arg': 'lld'}
@@ -376,6 +419,58 @@ class BenchBuildLinkerTests(unittest.TestCase):
                     },
                 }
             )
+        # Forged production_switch_gate contradicting linker.results MUST fail closed.
+        forged_gate_report = {
+            'schema': BENCH.SCHEMA,
+            'generated_at': '2026-12-23T00:00:00Z',
+            'linker': {
+                'results': [
+                    {
+                        'linker': 'rust-lld',
+                        'profile': 'debug-test',
+                        'threads': 2,
+                        'status': 'measured',
+                        'median_wall_s': 10.0,
+                        'peak_maxrss_kib': 500_000,
+                        'binary_bytes': 10_000_000,
+                        'debuginfo': {'fidelity_ok': True},
+                        'reproducible': True,
+                        'sha256_digests': ['a' * 64, 'a' * 64],
+                        'fresh_link_verified': True,
+                    },
+                    {
+                        'linker': 'mold',
+                        'profile': 'debug-test',
+                        'threads': 2,
+                        'status': 'measured',
+                        'median_wall_s': 9.8,
+                        'peak_maxrss_kib': 500_000,
+                        'binary_bytes': 10_000_000,
+                        'debuginfo': {'fidelity_ok': True},
+                        'reproducible': True,
+                        'sha256_digests': ['b' * 64, 'b' * 64],
+                        'fresh_link_verified': True,
+                    },
+                ],
+                'production_switch_gate': {
+                    'switch_recommended': True,
+                    'target_linker': 'mold',
+                },
+            },
+        }
+        with self.assertRaises(BENCH.BenchmarkContractError):
+            BENCH.validate_report(forged_gate_report)
+
+        # Forged reproducible=True contradicting differing sha256_digests MUST fail closed.
+        forged_repro_report = json.loads(json.dumps(forged_gate_report))
+        forged_repro_report['linker']['production_switch_gate'] = {
+            'switch_recommended': False,
+            'target_linker': 'rust-lld',
+        }
+        BENCH.validate_report(forged_repro_report)
+        forged_repro_report['linker']['results'][1]['sha256_digests'] = ['b' * 64, 'c' * 64]
+        with self.assertRaises(BENCH.BenchmarkContractError):
+            BENCH.validate_report(forged_repro_report)
 
     def test_cli_roundtrip_graph_timings_parse_only_and_linker_probe(self):
         with tempfile.TemporaryDirectory() as td:
@@ -663,6 +758,7 @@ class BenchBuildLinkerTests(unittest.TestCase):
                 def _runner(cmd, *, cwd, env):
                     calls.append(list(cmd))
                     self.assertIn('--message-format=json', cmd)
+                    self.assertNotIn('CARGO_ENCODED_RUSTFLAGS', env)
                     cell = Path(env['CARGO_TARGET_DIR'])
                     is_debug = 'test' in cmd
                     prof_dir = cell / ('debug' if is_debug else 'release')
@@ -799,9 +895,11 @@ class BenchBuildLinkerTests(unittest.TestCase):
 
                 return _runner, calls
 
-            # 1. Happy path: debug-test + release-lto both verify fresh links and pass.
+            # 1. Happy path: debug-test + release-lto both verify fresh links and pass,
+            # even when ambient CARGO_ENCODED_RUSTFLAGS is set in the environment.
             runner_ok, calls_ok = _make_fake_runner()
             with (
+                mock.patch.dict(os.environ, {'CARGO_ENCODED_RUSTFLAGS': '-C\x1fopt-level=0'}),
                 mock.patch.object(BENCH, 'discover_linker', return_value=fake_lld_info),
                 mock.patch.object(BENCH, '_run_with_maxrss', side_effect=runner_ok),
                 mock.patch.object(

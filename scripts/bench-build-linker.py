@@ -55,6 +55,11 @@ CONCURRENCY_DATA_PREFIX_RE = re.compile(r'const\s+CONCURRENCY_DATA\s*=\s*')
 
 SUPPORTED_LINKERS = ('rust-lld', 'mold')
 SUPPORTED_PROFILES = ('debug-test', 'release-lto')
+_UTC_TIMESTAMP_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 class BenchmarkContractError(Exception):
@@ -774,7 +779,7 @@ def inspect_debuginfo_fidelity(binary_path: Path, *, expected_debug: bool = True
         )
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
-                m = re.search(r'\s(\.[A-Za-z0-9_.\-]+)\s', line)
+                m = re.search(r'\s((?:\.|__)[A-Za-z0-9_.\-]+)\s', line)
                 if m and m.group(1).startswith(('.debug', '.zdebug', '__debug')):
                     sections.append(m.group(1))
     elif objdump:
@@ -787,7 +792,7 @@ def inspect_debuginfo_fidelity(binary_path: Path, *, expected_debug: bool = True
         )
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
-                m = re.search(r'\s(\.[A-Za-z0-9_.\-]+)\s', line)
+                m = re.search(r'\s((?:\.|__)[A-Za-z0-9_.\-]+)\s', line)
                 if m and m.group(1).startswith(('.debug', '.zdebug', '__debug')):
                     sections.append(m.group(1))
     else:
@@ -844,7 +849,8 @@ def evaluate_production_switch_gate(
     max_rss_ceiling_kib: int = LINK_MAX_RSS_CEILING_KIB,
 ) -> dict[str, Any]:
     """Evaluate whether switching default Linux linker from rust-lld to mold is justified."""
-    lld_cells = [r for r in results if r.get('linker') == 'rust-lld' and r.get('status') == 'measured']
+    lld_all = [r for r in results if r.get('linker') == 'rust-lld']
+    lld_cells = [r for r in lld_all if r.get('status') == 'measured']
     mold_all = [r for r in results if r.get('linker') == 'mold']
     mold_cells = [r for r in mold_all if r.get('status') == 'measured']
 
@@ -866,11 +872,23 @@ def evaluate_production_switch_gate(
     by_key_lld = {(r['profile'], r['threads']): r for r in lld_cells}
     by_key_mold = {(r['profile'], r['threads']): r for r in mold_cells}
 
-    for mc in mold_all:
-        if mc.get('status') == 'failed':
+    for lc in lld_all:
+        if lc.get('status') != 'measured':
             blockers.append(
-                f"mold ({mc.get('profile')}, threads={mc.get('threads')}) failed: "
-                f"{mc.get('reason', 'build/link error')}"
+                f"baseline rust-lld ({lc.get('profile')}, threads={lc.get('threads')}) "
+                f"status={lc.get('status')!r}: {lc.get('reason', 'incomplete baseline')}"
+            )
+        elif lc.get('fresh_link_verified') is False:
+            blockers.append(
+                f"baseline rust-lld ({lc.get('profile')}, threads={lc.get('threads')}) "
+                'did not verify fresh relink'
+            )
+
+    for mc in mold_all:
+        if mc.get('status') != 'measured':
+            blockers.append(
+                f"mold ({mc.get('profile')}, threads={mc.get('threads')}) "
+                f"{mc.get('status')}: {mc.get('reason', 'build/link error')}"
             )
 
     for key in sorted(by_key_lld):
@@ -881,36 +899,56 @@ def evaluate_production_switch_gate(
 
     for mc in mold_cells:
         key = (mc['profile'], mc['threads'])
-        if not mc.get('reproducible', False):
+        if mc.get('fresh_link_verified') is False:
+            blockers.append(
+                f"mold ({mc['profile']}, threads={mc['threads']}) did not verify fresh relink"
+            )
+        if mc.get('reproducible') is not True:
             blockers.append(f"mold ({mc['profile']}, threads={mc['threads']}) failed reproducibility check")
-        if not mc.get('debuginfo', {}).get('fidelity_ok', False):
+        if not isinstance(mc.get('debuginfo'), dict) or mc['debuginfo'].get('fidelity_ok') is not True:
             blockers.append(f"mold ({mc['profile']}, threads={mc['threads']}) failed debuginfo/line-table fidelity")
-        if int(mc.get('peak_maxrss_kib', 0)) > max_rss_ceiling_kib:
+        rss_val = mc.get('peak_maxrss_kib')
+        if not _is_strict_int(rss_val) or rss_val <= 0:
+            blockers.append(
+                f"mold ({mc['profile']}, threads={mc['threads']}) reported invalid peak_maxrss_kib ({rss_val!r})"
+            )
+        elif rss_val > max_rss_ceiling_kib:
             blockers.append(
                 f"mold ({mc['profile']}, threads={mc['threads']}) exceeded B6 RSS ceiling "
-                f"({mc['peak_maxrss_kib']} > {max_rss_ceiling_kib} KiB)"
+                f"({rss_val} > {max_rss_ceiling_kib} KiB)"
             )
-        if float(mc.get('median_wall_s', 0)) <= 0:
+        mold_wall = mc.get('median_wall_s')
+        if isinstance(mold_wall, bool) or not isinstance(mold_wall, (int, float)) or float(mold_wall) <= 0:
             blockers.append(
                 f"mold ({mc['profile']}, threads={mc['threads']}) reported non-positive median_wall_s"
             )
             continue
         lc = by_key_lld.get(key)
-        if lc and float(lc.get('median_wall_s', 0)) > 0:
-            speedup = round(lc['median_wall_s'] / mc['median_wall_s'], 3)
-            comparisons.append(
-                {
-                    'profile': mc['profile'],
-                    'threads': mc['threads'],
-                    'lld_median_wall_s': lc['median_wall_s'],
-                    'mold_median_wall_s': mc['median_wall_s'],
-                    'speedup_ratio': speedup,
-                    'lld_maxrss_kib': lc['peak_maxrss_kib'],
-                    'mold_maxrss_kib': mc['peak_maxrss_kib'],
-                    'lld_binary_bytes': lc['binary_bytes'],
-                    'mold_binary_bytes': mc['binary_bytes'],
-                }
+        if lc is None:
+            blockers.append(
+                f"missing measured baseline rust-lld cell for mold ({key[0]}, threads={key[1]})"
             )
+            continue
+        lld_wall = lc.get('median_wall_s')
+        if isinstance(lld_wall, bool) or not isinstance(lld_wall, (int, float)) or float(lld_wall) <= 0:
+            blockers.append(
+                f"baseline rust-lld ({key[0]}, threads={key[1]}) reported non-positive median_wall_s"
+            )
+            continue
+        speedup = round(float(lld_wall) / float(mold_wall), 3)
+        comparisons.append(
+            {
+                'profile': mc['profile'],
+                'threads': mc['threads'],
+                'lld_median_wall_s': lld_wall,
+                'mold_median_wall_s': mold_wall,
+                'speedup_ratio': speedup,
+                'lld_maxrss_kib': lc.get('peak_maxrss_kib'),
+                'mold_maxrss_kib': rss_val,
+                'lld_binary_bytes': lc.get('binary_bytes'),
+                'mold_binary_bytes': mc.get('binary_bytes'),
+            }
+        )
 
     if blockers:
         return {
@@ -1310,6 +1348,7 @@ def run_linker_benchmarks(
                     )
                 )
                 env = os.environ.copy()
+                env.pop('CARGO_ENCODED_RUSTFLAGS', None)
                 env['CARGO_TARGET_DIR'] = str(cell_target)
                 env['RUSTFLAGS'] = rustflags
                 env['PATH'] = f"{shim_dir}:{env.get('PATH', '')}"
@@ -1474,8 +1513,9 @@ def validate_report(report: dict[str, Any]) -> None:
         raise BenchmarkContractError('report must be a JSON object')
     if report.get('schema') != SCHEMA:
         raise BenchmarkContractError(f"invalid schema: expected {SCHEMA!r}, got {report.get('schema')!r}")
-    if not isinstance(report.get('generated_at'), str) or not report['generated_at']:
-        raise BenchmarkContractError('missing generated_at timestamp')
+    generated_at = report.get('generated_at')
+    if not isinstance(generated_at, str) or not _UTC_TIMESTAMP_RE.match(generated_at):
+        raise BenchmarkContractError('missing or invalid UTC generated_at timestamp')
 
     sections_present = [k for k in ('graph', 'timings', 'linker') if report.get(k) is not None]
     if not sections_present:
@@ -1483,7 +1523,9 @@ def validate_report(report: dict[str, Any]) -> None:
 
     if report.get('graph') is not None:
         g = report['graph']
-        if not isinstance(g.get('workspace_crate_count'), int) or g['workspace_crate_count'] < 1:
+        if not isinstance(g, dict):
+            raise BenchmarkContractError('graph must be a JSON object')
+        if not _is_strict_int(g.get('workspace_crate_count')) or g['workspace_crate_count'] < 1:
             raise BenchmarkContractError('graph.workspace_crate_count must be >= 1')
         if not isinstance(g.get('top_blast_radius'), list):
             raise BenchmarkContractError('graph.top_blast_radius must be a list')
@@ -1494,7 +1536,7 @@ def validate_report(report: dict[str, Any]) -> None:
         t = report['timings']
         if not isinstance(t, dict):
             raise BenchmarkContractError('timings must be a JSON object')
-        if not isinstance(t.get('unit_count'), int) or isinstance(t.get('unit_count'), bool) or t['unit_count'] < 1:
+        if not _is_strict_int(t.get('unit_count')) or t['unit_count'] < 1:
             raise BenchmarkContractError('timings.unit_count must be >= 1')
         if not isinstance(t.get('critical_path'), list) or not t['critical_path']:
             raise BenchmarkContractError('timings.critical_path must be non-empty')
@@ -1514,6 +1556,12 @@ def validate_report(report: dict[str, Any]) -> None:
         for cell in lk['results']:
             if not isinstance(cell, dict):
                 raise BenchmarkContractError('linker result cell must be an object')
+            if cell.get('linker') not in SUPPORTED_LINKERS:
+                raise BenchmarkContractError(f"invalid linker cell linker: {cell.get('linker')!r}")
+            if cell.get('profile') not in SUPPORTED_PROFILES:
+                raise BenchmarkContractError(f"invalid linker cell profile: {cell.get('profile')!r}")
+            if not _is_strict_int(cell.get('threads')) or cell['threads'] < 1:
+                raise BenchmarkContractError(f"invalid linker cell threads: {cell.get('threads')!r}")
             if cell.get('status') not in ('measured', 'probed', 'unavailable', 'failed'):
                 raise BenchmarkContractError(f"invalid linker cell status: {cell.get('status')!r}")
             if cell['status'] == 'measured':
@@ -1522,14 +1570,35 @@ def validate_report(report: dict[str, Any]) -> None:
                         raise BenchmarkContractError(f'measured linker cell missing required field {req!r}')
                 if isinstance(cell['median_wall_s'], bool) or not isinstance(cell['median_wall_s'], (int, float)) or cell['median_wall_s'] <= 0:
                     raise BenchmarkContractError('measured linker cell median_wall_s must be > 0')
-                if isinstance(cell['peak_maxrss_kib'], bool) or not isinstance(cell['peak_maxrss_kib'], int) or cell['peak_maxrss_kib'] < 0:
-                    raise BenchmarkContractError('measured linker cell peak_maxrss_kib must be int >= 0')
-                if isinstance(cell['binary_bytes'], bool) or not isinstance(cell['binary_bytes'], int) or cell['binary_bytes'] <= 0:
+                if not _is_strict_int(cell['peak_maxrss_kib']) or cell['peak_maxrss_kib'] <= 0:
+                    raise BenchmarkContractError('measured linker cell peak_maxrss_kib must be int > 0')
+                if not _is_strict_int(cell['binary_bytes']) or cell['binary_bytes'] <= 0:
                     raise BenchmarkContractError('measured linker cell binary_bytes must be int > 0')
                 if not isinstance(cell['reproducible'], bool):
                     raise BenchmarkContractError('measured linker cell reproducible must be bool')
                 if not isinstance(cell['debuginfo'], dict) or not isinstance(cell['debuginfo'].get('fidelity_ok'), bool):
                     raise BenchmarkContractError('measured linker cell debuginfo.fidelity_ok must be bool')
+                if 'fresh_link_verified' in cell and cell['fresh_link_verified'] is not True:
+                    raise BenchmarkContractError('measured linker cell fresh_link_verified must be True')
+                if 'sha256_digests' in cell:
+                    digests = cell['sha256_digests']
+                    if not isinstance(digests, list) or len(digests) < 2 or not all(isinstance(d, str) and d for d in digests):
+                        raise BenchmarkContractError('measured linker cell sha256_digests must contain >= 2 digests')
+                    expected_repro = len(set(digests)) == 1
+                    if cell['reproducible'] != expected_repro:
+                        raise BenchmarkContractError('measured linker cell reproducible flag contradicts sha256_digests')
+
+        expected_gate = evaluate_production_switch_gate(lk['results'])
+        if gate['switch_recommended'] != expected_gate['switch_recommended']:
+            raise BenchmarkContractError(
+                'linker.production_switch_gate.switch_recommended contradicts linker.results '
+                f"(reported {gate['switch_recommended']}, computed {expected_gate['switch_recommended']})"
+            )
+        if gate.get('target_linker') != expected_gate['target_linker']:
+            raise BenchmarkContractError(
+                'linker.production_switch_gate.target_linker contradicts linker.results '
+                f"(reported {gate.get('target_linker')!r}, computed {expected_gate['target_linker']!r})"
+            )
 
 
 def render_markdown(report: dict[str, Any]) -> str:
