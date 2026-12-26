@@ -160,7 +160,7 @@ def warn(message):
         pass
 
 
-def report(junit, stale):
+def report(junit, stale, write_summary=True):
     """Print the slow-test summary of the run that just ended. It never changes the run's
     exit status: a missing, earlier or unreadable JUnit is a warning."""
     try:
@@ -173,7 +173,7 @@ def report(junit, stale):
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or f'exit {result.returncode}')
         print(result.stdout, end='', flush=True)
-        summary = os.environ.get('GITHUB_STEP_SUMMARY')
+        summary = os.environ.get('GITHUB_STEP_SUMMARY') if write_summary else None
         if summary:
             with Path(summary).open('a') as stream:
                 stream.write(result.stdout)
@@ -229,7 +229,7 @@ def settle(junit, shared, lock):
     return not published
 
 
-def run_nextest(command, reports, named, junit, announce):
+def run_nextest(command, reports, named, junit, announce, nested=False):
     """Run nextest with a store in a private run directory under `reports` (or `named`), so
     concurrent runs never read or clear each other's JUnit, and print its summary; `announce`
     names the store first. Returns the exit status, the run directory and the run's JUnit."""
@@ -248,7 +248,7 @@ def run_nextest(command, reports, named, junit, announce):
             print(f'nextest gate reports: {run / "store"}', flush=True)
         invocation = command + ['--tool-config-file', f'af-gate:{config}']
         env = child_env()
-        if os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1':
+        if not nested and os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1':
             from gate_test_evidence import record
             selected = filtered = filtered_binaries = None
             with subprocess.Popen(invocation, stderr=subprocess.PIPE, env=env) as process:
@@ -274,7 +274,7 @@ def run_nextest(command, reports, named, junit, announce):
             code = subprocess.call(invocation, env=env)
     finally:
         config.unlink(missing_ok=True)
-    report(junit, stale)
+    report(junit, stale, write_summary=not nested)
     return code, run, junit
 
 
@@ -387,7 +387,7 @@ def run_supervised(command, seconds, env=None):
         return None
 
 
-def isolated_runner(arguments, run):
+def isolated_runner(arguments, run, nested=False):
     """`run_one` for `rerun_alone`: one nextest run of exactly `test`, one thread, with its own
     report store below `run`. It passed only if nextest exited 0 and recorded exactly that one
     test, passing."""
@@ -410,7 +410,7 @@ def isolated_runner(arguments, run):
         finally:
             config.unlink(missing_ok=True)
         cases = failed_tests(store / junit)
-        if os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1':
+        if not nested and os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1':
             from gate_test_evidence import record
             record(invocation, code, store / junit, selected=1)
         try:
@@ -441,16 +441,18 @@ def report_tests(threads, failed, flaky, rerun):
         warn(f'cannot append the test run to {path}: {error}')
 
 
-def settle_failures(code, arguments, run, junit, diagnostics_dir=None):
+def settle_failures(code, arguments, run, junit, diagnostics_dir=None, nested=False):
     """The gate's status once the tests that failed in parallel (exit `code`) ran again alone,
     with what it printed and reported."""
     threads = test_threads(arguments)
     if code == 0:
-        report_tests(threads, [], [], 'not_needed')
+        if not nested:
+            report_tests(threads, [], [], 'not_needed')
         return 0
     failed = failed_tests(junit) if code == TESTS_FAILED else None
     if not failed:
-        report_tests(threads, [], [], 'not_run')
+        if not nested:
+            report_tests(threads, [], [], 'not_run')
         return code
     if len(failed) > RERUN_MAX_TESTS:
         print(f'isolation rerun: {len(failed)} tests failed, more than the {RERUN_MAX_TESTS} '
@@ -458,7 +460,7 @@ def settle_failures(code, arguments, run, junit, diagnostics_dir=None):
     else:
         print(f'isolation rerun: {len(failed)} failed in the parallel run; each runs again '
               f'alone', flush=True)
-    flaky, again, rerun = rerun_alone(failed, isolated_runner(arguments, run))
+    flaky, again, rerun = rerun_alone(failed, isolated_runner(arguments, run, nested=nested))
     target_diag = diagnostics_dir
     if target_diag is None:
         env_diag = os.environ.get(DIAGNOSTICS_DIR_ENV, '').strip()
@@ -472,17 +474,19 @@ def settle_failures(code, arguments, run, junit, diagnostics_dir=None):
     if rerun == 'over_bound' and len(failed) <= RERUN_MAX_TESTS:
         print(f'isolation rerun: stopped at its {RERUN_MAX_SECONDS // 60}-minute bound',
               flush=True)
-    report_tests(threads, again, flaky, rerun)
+    if not nested:
+        report_tests(threads, again, flaky, rerun)
     return 0 if not again else code
 
 
-def repeat_runs(repeat, command, reports, named_run, junit_name, announce):
+def repeat_runs(repeat, command, reports, named_run, junit_name, announce, nested=False):
     """Run nextest `repeat` times in a row, each a whole run with its own store, stopping at the
     first that fails. Returns the status, the last run directory and its JUnit."""
     for index in range(1, repeat + 1):
         print(f'repeat: run {index} of {repeat}', flush=True)
         directory = Path(named_run) / f'repeat-{index}' if named_run else None
-        code, run, junit = run_nextest(command, reports, directory, junit_name, announce)
+        code, run, junit = run_nextest(command, reports, directory, junit_name, announce,
+                                       nested=nested)
         if code != 0:
             failed = failed_tests(junit) or []
             names = ', '.join(test_name(test) for test in failed) or f'exit {code}'
@@ -504,17 +508,20 @@ def main():
     if nested_dir is not None:
         # Nested synthetic fixture invocation inside an outer gate/class run: keep every
         # JUnit artifact strictly inside `out/nested-fixtures/` and never touch the outer
-        # workspace's shared `target/nextest/<profile>/junit.xml` or inherited gate target.
+        # workspace's shared `target/nextest/<profile>/junit.xml`, inherited gate target,
+        # or outer gate report/summary/focused-evidence streams.
         # Remove passing nested run directories immediately so they do not accumulate; retain
         # failing nested runs for inspection until the next `run_class` cleans `out/nested-fixtures/`.
         if repeat:
-            code, run, _ = repeat_runs(repeat, command, nested_dir, None, junit, False)
+            code, run, _ = repeat_runs(repeat, command, nested_dir, None, junit, False, nested=True)
             if code == 0:
                 shutil.rmtree(run, ignore_errors=True)
             return code
-        code, run, junit = run_nextest(command, nested_dir, None, junit, announce=False)
+        code, run, junit = run_nextest(command, nested_dir, None, junit, announce=False,
+                                       nested=True)
         code = settle_failures(code, arguments, run, junit,
-                               diagnostics_dir=run / 'diagnostics' / 'first-failure')
+                               diagnostics_dir=run / 'diagnostics' / 'first-failure',
+                               nested=True)
         if code == 0:
             shutil.rmtree(run, ignore_errors=True)
         return code

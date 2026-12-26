@@ -234,13 +234,21 @@ def check_nested_fixture_and_diagnostics_isolation():
             'HOME': str(root),
             'TMPDIR': str(root),
         }
-        # 1. Nested synthetic fixture run (even when outer AF_GATE_NEXTEST_TARGET / RUN are in env)
+        # 1. Nested synthetic fixture run (even when outer AF_GATE_NEXTEST_TARGET / RUN and
+        # outer report/summary/focused-evidence env vars are inherited)
+        outer_gate_report = root / 'outer-gate-test-report.jsonl'
+        outer_check_report = root / 'outer-check-report.jsonl'
+        outer_summary = root / 'outer-step-summary.md'
         nested_env = dict(
             base_env,
             AF_GATE_OUTER_ACTIVE='1',
             AF_NESTED_FIXTURE_JUNIT_DIR=str(nested),
             AF_GATE_NEXTEST_TARGET=str(root / 'outer-target'),
             AF_GATE_NEXTEST_RUN=str(outer_run),
+            AF_GATE_TEST_REPORT=str(outer_gate_report),
+            AF_CHECK_REPORT=str(outer_check_report),
+            AF_FOCUSED_TEST_EVIDENCE='1',
+            GITHUB_STEP_SUMMARY=str(outer_summary),
             FIXTURE_MODE='nested_fail',
         )
         res = subprocess.run(
@@ -253,6 +261,10 @@ def check_nested_fixture_and_diagnostics_isolation():
         assert nested_xmls, 'nested synthetic fixture JUnit must be isolated under out/nested-fixtures/'
         assert outer_shared.read_text() == '<testsuites><testsuite name="outer"/></testsuites>'
         assert outer_run_junit.read_text() == '<testsuites><testsuite name="outer-run"/></testsuites>'
+        assert not outer_gate_report.exists(), 'nested fixture must not pollute AF_GATE_TEST_REPORT'
+        assert not outer_check_report.exists(), 'nested fixture must not pollute AF_CHECK_REPORT'
+        assert not outer_summary.exists(), 'nested fixture must not pollute GITHUB_STEP_SUMMARY'
+        assert 'test evidence ' not in res.stdout, res.stdout
 
         # 1b. Passing nested synthetic fixture run cleans up its private run directory under
         # out/nested-fixtures/ so passing runs do not accumulate across a long suite.

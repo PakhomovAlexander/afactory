@@ -2817,13 +2817,7 @@ class JUnitIsolation(unittest.TestCase):
 
             isolated_env = {
                 k: v for k, v in os.environ.items()
-                if k not in (
-                    'AF_GATE_OUTER_ACTIVE',
-                    'AF_NESTED_FIXTURE_JUNIT_DIR',
-                    'AF_GATE_DIAGNOSTICS_DIR',
-                    'AF_GATE_NEXTEST_TARGET',
-                    'GITHUB_STEP_SUMMARY',
-                )
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
             }
             isolated_env.update({
                 'AF_GATE_NEXTEST_RUN': str(nextest_run),
@@ -2831,6 +2825,7 @@ class JUnitIsolation(unittest.TestCase):
                 'GITHUB_RUN_ATTEMPT': '2',
                 'AF_TEST_SHARD_ID': '0',
             })
+            before_env = dict(os.environ)
             with mock.patch.dict(os.environ, isolated_env, clear=True), \
                     mock.patch.object(tc, 'audit_source', return_value=None), \
                     mock.patch.object(tc, 'partition', return_value=inventory), \
@@ -2840,6 +2835,7 @@ class JUnitIsolation(unittest.TestCase):
                 self.assertNotIn('AF_GATE_OUTER_ACTIVE', os.environ)
                 self.assertNotIn('AF_NESTED_FIXTURE_JUNIT_DIR', os.environ)
                 self.assertNotIn('AF_GATE_DIAGNOSTICS_DIR', os.environ)
+            self.assertEqual(dict(os.environ), before_env)
 
             # Scoped env applied to children and cleaned up afterwards.
             self.assertEqual(nested_invoked, ['gate-owner'])
@@ -2993,7 +2989,7 @@ class JUnitIsolation(unittest.TestCase):
 
             outer_env = {
                 k: v for k, v in os.environ.items()
-                if k not in ('AF_GATE_NEXTEST_TARGET', 'GITHUB_STEP_SUMMARY')
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
             }
             outer_env.update({
                 'AF_GATE_OUTER_ACTIVE': '1',
@@ -3004,6 +3000,7 @@ class JUnitIsolation(unittest.TestCase):
                 'GITHUB_RUN_ATTEMPT': '1',
                 'AF_TEST_SHARD_ID': '0',
             })
+            before_env = dict(os.environ)
             with mock.patch.dict(os.environ, outer_env, clear=True), \
                     mock.patch.object(tc, 'audit_source', return_value=None), \
                     mock.patch.object(tc, 'partition', return_value=inventory), \
@@ -3027,12 +3024,51 @@ class JUnitIsolation(unittest.TestCase):
                 self.assertEqual(os.environ.get('AF_GATE_OUTER_ACTIVE'), '1')
                 self.assertEqual(os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'), str(outer_nested))
                 self.assertEqual(os.environ.get('AF_GATE_DIAGNOSTICS_DIR'), str(outer_diag))
+            self.assertEqual(dict(os.environ), before_env)
 
             self.assertEqual(seen_env['gate-owner'], ('1', str(out / 'nested-fixtures'), str(outer_diag)))
             self.assertEqual(
                 seen_env['rust-uix'],
                 (None, str(out / 'nested-fixtures'), str(out / 'diagnostics' / 'first-failure')),
             )
+
+    def test_junit_isolation_does_not_pollute_outer_gate_reports_or_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            outer_report = root / 'outer-test-report.jsonl'
+            outer_check = root / 'outer-check-report.jsonl'
+            outer_summary = root / 'outer-step-summary.md'
+            outer_nested = root / 'outer-nested-fixtures'
+            outer_diag = root / 'outer-diagnostics'
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            env.update({
+                'AF_GATE_OUTER_ACTIVE': '1',
+                'AF_NESTED_FIXTURE_JUNIT_DIR': str(outer_nested),
+                'AF_GATE_DIAGNOSTICS_DIR': str(outer_diag),
+                'AF_GATE_TEST_REPORT': str(outer_report),
+                'AF_CHECK_REPORT': str(outer_check),
+                'AF_FOCUSED_TEST_EVIDENCE': '1',
+                'GITHUB_STEP_SUMMARY': str(outer_summary),
+            })
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / 'scripts/test-test-classes.py'),
+                    'JUnitIsolation.test_run_class_preserves_three_arg_call_isolates_nested_fixture_and_report_cli_verifies_sidecar',
+                    'JUnitIsolation.test_run_class_restores_preexisting_outer_gate_env_without_mutation',
+                ],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('Ran 2 tests', res.stderr)
+            self.assertFalse(outer_report.exists(), 'nested test polluted outer AF_GATE_TEST_REPORT')
+            self.assertFalse(outer_check.exists(), 'nested test polluted outer AF_CHECK_REPORT')
+            self.assertFalse(outer_summary.exists(), 'nested test polluted outer GITHUB_STEP_SUMMARY')
+            self.assertFalse(outer_nested.exists(), 'test leaked nested JUnit into ambient outer dir')
+            self.assertFalse(outer_diag.exists(), 'test leaked diagnostics into ambient outer dir')
 
 
 if __name__ == '__main__':
