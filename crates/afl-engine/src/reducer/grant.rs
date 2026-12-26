@@ -282,6 +282,21 @@ impl Reducer<'_> {
         else {
             return Err(Error::Invalid("grant execution journal"));
         };
+        // Ask the host first: its answer must be checked against a later admission.
+        let response = match &key {
+            Some(key) => exec.with_admission(store, |store, admission, _| {
+                let (prepared, status) = approval::inspect(store, key)?;
+                prepared.check_pending_expiry(&status, admission.now_ms)?;
+                if status != crate::storage::DecisionStatus::Pending {
+                    return Ok(None);
+                }
+                match recorded_response(store, key)? {
+                    Some(response) => Ok(Some(response)),
+                    None => exec.host.decision(&prepared),
+                }
+            })?,
+            None => None,
+        };
         exec.with_admission(store, |store, admission, _| {
             let endorsement = if let Some((key, consumer)) = key.as_ref().zip(consumer.as_ref()) {
                 if store
@@ -301,10 +316,7 @@ impl Reducer<'_> {
                     crate::storage::DecisionStatus::Pending => {}
                     _ => return Err(Error::Invalid("grant decision already settled")),
                 }
-                let Some(response) = (match recorded_response(store, key)? {
-                    Some(response) => Some(response),
-                    None => exec.host.decision(&prepared)?,
-                }) else {
+                let Some(response) = response else {
                     return Err(Error::Waiting(key.clone()));
                 };
                 if bound_choice

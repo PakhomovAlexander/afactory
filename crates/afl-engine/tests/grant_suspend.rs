@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -384,6 +384,7 @@ struct MockHost {
     tag_lookups: AtomicUsize,
     changed_tag_declaration: Option<OperationPin>,
     response: RefCell<Option<DecisionResponse>>,
+    answer_delay_ms: Cell<i64>,
 }
 
 impl MockHost {
@@ -408,6 +409,7 @@ impl MockHost {
             tag_lookups: AtomicUsize::new(0),
             changed_tag_declaration: None,
             response: RefCell::new(None),
+            answer_delay_ms: Cell::new(0),
         }
     }
 }
@@ -454,6 +456,7 @@ impl Host for MockHost {
         &self,
         _prepared: &approval::PreparedDecision,
     ) -> ReduceResult<Option<DecisionResponse>> {
+        self.clock.borrow_mut().utc_upper_ms += self.answer_delay_ms.get();
         Ok(self
             .response
             .borrow()
@@ -2849,6 +2852,12 @@ fn delegated_grants_require_signed_workflow_scope_limits_group_and_targets() {
 
 #[test]
 fn an_expired_unanimous_grant_decision_cancels_the_run() {
+    for expires_while_answering in [false, true] {
+        expired_unanimous_grant_decision(expires_while_answering);
+    }
+}
+
+fn expired_unanimous_grant_decision(expires_while_answering: bool) {
     let dir = tempdir().unwrap();
     let source = AUTHORITY_WORKFLOW.replace(
         "grant(policy.owners)",
@@ -2868,11 +2877,20 @@ fn an_expired_unanimous_grant_decision_cancels_the_run() {
         "grant_authority",
         &program.ir().ir_digest,
     );
-    assert!(matches!(
-        execute_grant(&program, &mut store, &host, &run).unwrap(),
-        RunOutcome::Waiting(_)
-    ));
-    host.clock.borrow_mut().utc_upper_ms += 60_000;
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    if expires_while_answering {
+        let (prepared, _) = approval::inspect(&store, &key).unwrap();
+        *host.response.borrow_mut() = Some(grant_response(
+            &prepared,
+            "approve",
+            &[(MAINTAINER, 4), (SECOND, 5)],
+        ));
+        host.answer_delay_ms.set(60_000);
+    } else {
+        host.clock.borrow_mut().utc_upper_ms += 60_000;
+    }
     assert_eq!(
         execute_grant(&program, &mut store, &host, &run).unwrap(),
         RunOutcome::Cancelled("decide_expired".into())

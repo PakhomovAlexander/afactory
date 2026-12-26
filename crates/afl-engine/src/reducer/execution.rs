@@ -1402,14 +1402,20 @@ impl Execution<'_> {
         call: &Call<'_>,
         saved: Option<&RunClock>,
     ) -> std::result::Result<crate::publication::LiveAdmission<'_>, crate::publication::Error> {
+        use crate::publication::Error as PublicationError;
+
+        let publication_error = |error: Error, context| match error {
+            Error::Approval(error) => PublicationError::Approval(error),
+            Error::Store(error) => PublicationError::Store(error),
+            Error::Deadline => PublicationError::Deadline,
+            error if error.stops_teardown() => PublicationError::Host(Box::new(error)),
+            _ => PublicationError::Invalid(context),
+        };
         self.authorize(call)
-            .map_err(|_| crate::publication::Error::Invalid("live operation authority"))?;
-        let saved = saved.ok_or(crate::publication::Error::Invalid("publication clock"))?;
-        self.sample_admission(saved).map_err(|error| match error {
-            Error::Approval(error) => crate::publication::Error::Approval(error),
-            Error::Deadline => crate::publication::Error::Deadline,
-            _ => crate::publication::Error::Invalid("live admission"),
-        })
+            .map_err(|error| publication_error(error, "live operation authority"))?;
+        let saved = saved.ok_or(PublicationError::Invalid("publication clock"))?;
+        self.sample_admission(saved)
+            .map_err(|error| publication_error(error, "live admission"))
     }
 
     pub(super) fn authorize(&self, call: &Call<'_>) -> Result<()> {

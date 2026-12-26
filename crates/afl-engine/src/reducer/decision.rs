@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Control, Error, Journal, Reducer, Result, State, Step, array, execution, string};
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
-use crate::storage::Store;
+use crate::storage::{DecisionStatus, Store};
 
 impl Reducer<'_> {
     pub(super) fn structural_decision(
@@ -101,7 +101,13 @@ impl Reducer<'_> {
         } = journal.as_mut().expect("decision journal");
         if let Some(exec) = execution {
             return exec.with_admission(store, |store, admission, _| {
-                settle(store, prepared, admission, Some(exec.host))
+                if approval::inspect(store, &prepared.key()?)?.1 == DecisionStatus::Pending {
+                    let response = exec.host.decision(&prepared)?;
+                    return exec.with_admission(store, |store, admission, _| {
+                        settle(store, prepared, admission, response)
+                    });
+                }
+                settle(store, prepared, admission, None)
             });
         }
         let admission = admission.ok_or_else(|| Error::DecisionRequired(path.into()))?;
@@ -199,13 +205,10 @@ fn settle(
     store: &mut Store,
     prepared: approval::PreparedDecision,
     admission: &approval::Admission<'_>,
-    host: Option<&dyn execution::Host>,
+    response: Option<execution::DecisionResponse>,
 ) -> Result<Control> {
     let key = prepared.key()?;
-    if let Some(host) = host
-        && approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Pending
-        && let Some(response) = host.decision(&prepared)?
-    {
+    if let Some(response) = response {
         let (_, status) = approval::inspect(store, &key)?;
         prepared.check_pending_expiry(&status, admission.now_ms)?;
         let outcome = approval::apply_structural_decision(
@@ -220,7 +223,7 @@ fn settle(
         }
     }
     let (_, status) = approval::inspect(store, &key)?;
-    if status == crate::storage::DecisionStatus::Denied {
+    if status == DecisionStatus::Denied {
         return Ok(Control::Cancelled(approval::DECLINED.into()));
     }
     if let Some(choice) = approval::structural_choice(store, &key, admission)? {

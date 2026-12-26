@@ -852,6 +852,7 @@ enum OpenInterruption {
     SigningDelay,
     BeforePushDelay,
     BeforePrDelay,
+    BeforePrHostUnavailable,
 }
 
 #[test]
@@ -863,6 +864,7 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
         SigningDelay,
         BeforePushDelay,
         BeforePrDelay,
+        BeforePrHostUnavailable,
     ] {
         let directory = tempdir().unwrap();
         let setup = setup(directory.path());
@@ -903,6 +905,11 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             }
         }));
         let sample = || {
+            if matches!(interruption, BeforePrHostUnavailable) && refs.get() >= 4 {
+                return Err(PublicationError::Host(Box::new(
+                    afl_engine::reducer::Error::HostUnavailable("revocations".into()),
+                )));
+            }
             Ok(LiveAdmission {
                 trust: &setup.trust,
                 revoked: BTreeSet::new(),
@@ -939,13 +946,21 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             )
         };
 
-        assert!(
-            matches!(
-                publish(&mut store, &mut service),
-                Err(PublicationError::Deadline)
-            ),
-            "{interruption:?}"
-        );
+        let result = publish(&mut store, &mut service);
+        if matches!(interruption, BeforePrHostUnavailable) {
+            assert!(matches!(
+                result,
+                Err(PublicationError::Host(error)) if matches!(
+                    error.as_ref(),
+                    afl_engine::reducer::Error::HostUnavailable(state) if state == "revocations"
+                )
+            ));
+        } else {
+            assert!(
+                matches!(result, Err(PublicationError::Deadline)),
+                "{interruption:?}"
+            );
+        }
         assert!(!service.pr_path().exists(), "{interruption:?}");
         assert_eq!(
             sign_attempts.get(),
@@ -960,10 +975,16 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
         let before_restart = branches();
         assert_eq!(
             before_restart.lines().count(),
-            usize::from(matches!(interruption, BeforePrDelay)),
+            usize::from(matches!(
+                interruption,
+                BeforePrDelay | BeforePrHostUnavailable
+            )),
         );
         let status = approval::inspect(&store, &key).unwrap().1;
-        if matches!(interruption, BeforePushDelay | BeforePrDelay) {
+        if matches!(
+            interruption,
+            BeforePushDelay | BeforePrDelay | BeforePrHostUnavailable
+        ) {
             assert!(matches!(status, DecisionStatus::Consumed { .. }));
             drop(store);
             let mut store = Store::open(&store_path).unwrap();

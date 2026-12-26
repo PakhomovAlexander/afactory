@@ -405,26 +405,23 @@ impl PublicationAdapter for GitHubPublication<'_> {
             public_key: &self.config.publisher_key,
             sign: &sign,
         });
-        let receipt = self
-            .with_target(call, store, deadline, |store, target, remote| {
-                target
-                    .publish(
-                        store,
-                        approval,
-                        admission,
-                        publisher.as_ref(),
-                        remote,
-                        timing,
-                    )
-                    .map_err(publication_error)
-            })
-            .map_err(|error| {
-                if matches!(error, reducer::Error::UnknownOutcome(_)) {
-                    reducer::Error::UnknownOutcome(call.call.frame.as_str().to_owned())
-                } else {
-                    error
-                }
-            })?;
+        let receipt = self.with_target(call, store, deadline, |store, target, remote| {
+            target
+                .publish(
+                    store,
+                    approval,
+                    admission,
+                    publisher.as_ref(),
+                    remote,
+                    timing,
+                )
+                .map_err(|error| match error {
+                    Error::AmbiguousEffect => {
+                        reducer::Error::UnknownOutcome(call.call.frame.as_str().to_owned())
+                    }
+                    error => publication_error(error),
+                })
+        })?;
         #[cfg(test)]
         if fs::remove_file(self.state.0.join("stop-after-publication-result")).is_ok() {
             std::process::exit(99);
@@ -489,6 +486,7 @@ fn publication_error(error: Error) -> reducer::Error {
     match error {
         Error::Approval(error) => reducer::Error::Approval(error),
         Error::Store(error) => reducer::Error::Store(error),
+        Error::Host(error) => *error,
         Error::Deadline => reducer::Error::Deadline,
         Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
         error => reducer::Error::Reference(error.to_string()),
