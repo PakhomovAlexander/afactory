@@ -38,50 +38,110 @@ class BenchBuildLinkerTests(unittest.TestCase):
             fake_home = root / 'home'
             fake_tmp = root / 'custom-tmp'
             fake_cache = fake_home / '.cache' / 'af-target'
-            # Must be genuinely outside /tmp, fake_tmp, and fake_home/.cache even when default TMPDIR=/tmp.
-            safe_target = REPO_ROOT / 'target' / 'bench-build-linker-unit-test'
+            # Simulate a checkout / AF sandbox living inside both /tmp and $TMPDIR.
+            fake_repo = fake_tmp / 'af-sandbox-checkout'
+            fake_repo_target = fake_repo / 'target'
+            fake_repo_target.mkdir(parents=True, exist_ok=True)
+            safe_target = fake_repo_target / 'bench-build-linker-unit-test'
 
+            # External paths under /tmp, $TMPDIR, and ~/.cache must be refused.
             with self.assertRaises(BENCH.BenchmarkContractError):
                 BENCH.validate_cargo_target_dir(
                     Path('/tmp/af-leaked-target'),
+                    repo_root=fake_repo,
                     home_dir=fake_home,
                     tmpdir=str(fake_tmp),
                 )
             with self.assertRaises(BENCH.BenchmarkContractError):
                 BENCH.validate_cargo_target_dir(
                     fake_tmp / 'nested-target',
+                    repo_root=fake_repo,
                     home_dir=fake_home,
                     tmpdir=str(fake_tmp),
                 )
             with self.assertRaises(BENCH.BenchmarkContractError):
                 BENCH.validate_cargo_target_dir(
                     fake_cache,
+                    repo_root=fake_repo,
                     home_dir=fake_home,
                     tmpdir=str(fake_tmp),
                 )
+            # Sibling prefix collision and `..` escape outside `<repo_root>/target` must be refused.
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.validate_cargo_target_dir(
+                    fake_repo / 'target-evil',
+                    repo_root=fake_repo,
+                    home_dir=fake_home,
+                    tmpdir=str(fake_tmp),
+                )
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.validate_cargo_target_dir(
+                    fake_repo_target / '..',
+                    repo_root=fake_repo,
+                    home_dir=fake_home,
+                    tmpdir=str(fake_tmp),
+                )
+
+            # Paths resolving strictly inside `<repo_root>/target` are permitted even when
+            # `<repo_root>` itself lives under `/tmp` or `$TMPDIR`.
             self.assertEqual(
                 BENCH.validate_cargo_target_dir(
                     safe_target,
+                    repo_root=fake_repo,
                     home_dir=fake_home,
                     tmpdir=str(fake_tmp),
                 ),
                 safe_target.resolve(),
             )
-            # Symlink under repo target/ escaping into /tmp must still be refused after resolve().
-            sym_parent = REPO_ROOT / 'target' / 'tmp'
-            sym_parent.mkdir(parents=True, exist_ok=True)
-            sym_path = sym_parent / f'bench-symlink-escape-{os.getpid()}'
-            sym_path.unlink(missing_ok=True)
-            try:
-                sym_path.symlink_to(Path('/tmp'))
+            self.assertEqual(
+                BENCH.validate_cargo_target_dir(
+                    fake_repo_target,
+                    repo_root=fake_repo,
+                    home_dir=fake_home,
+                    tmpdir=str(fake_tmp),
+                ),
+                fake_repo_target.resolve(),
+            )
+            # DEFAULT_TARGET_DIR under the live REPO_ROOT is permitted even on /tmp checkouts,
+            # without creating any files inside REPO_ROOT.
+            self.assertEqual(
+                BENCH.validate_cargo_target_dir(
+                    BENCH.DEFAULT_TARGET_DIR,
+                    home_dir=fake_home,
+                    tmpdir=str(fake_tmp),
+                ),
+                BENCH.DEFAULT_TARGET_DIR.resolve(),
+            )
+
+            # Symlinks inside `<repo_root>/target` escaping into /tmp, $TMPDIR, or ~/.cache
+            # must still be refused after resolve().
+            for name, dest in (
+                ('escape-tmp', Path('/tmp')),
+                ('escape-tmpdir', fake_tmp),
+                ('escape-cache', fake_home / '.cache'),
+            ):
+                dest.mkdir(parents=True, exist_ok=True) if dest != Path('/tmp') else None
+                sym_path = fake_repo_target / name
+                sym_path.symlink_to(dest)
                 with self.assertRaises(BENCH.BenchmarkContractError):
                     BENCH.validate_cargo_target_dir(
                         sym_path / 'escaped-target',
+                        repo_root=fake_repo,
                         home_dir=fake_home,
                         tmpdir=str(fake_tmp),
                     )
-            finally:
-                sym_path.unlink(missing_ok=True)
+
+            # A symlink at `<repo_root>/target` itself escaping into /tmp must also be refused.
+            sym_repo = fake_tmp / 'repo-with-symlink-target'
+            sym_repo.mkdir(parents=True, exist_ok=True)
+            (sym_repo / 'target').symlink_to(Path('/tmp'))
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.validate_cargo_target_dir(
+                    sym_repo / 'target' / 'escaped-via-target-link',
+                    repo_root=sym_repo,
+                    home_dir=fake_home,
+                    tmpdir=str(fake_tmp),
+                )
 
     def test_analyze_workspace_metadata_computes_blast_radius_and_recommendations(self):
         fake_metadata = {
@@ -387,6 +447,466 @@ class BenchBuildLinkerTests(unittest.TestCase):
             self.assertEqual(lproc.returncode, 0, lproc.stderr)
             pdata = json.loads(probe_json.read_text(encoding='utf-8'))
             self.assertFalse(pdata['linker']['production_switch_gate']['switch_recommended'])
+
+    def test_invalidate_target_link_artifacts_clears_target_deps_and_fingerprints_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            cell_target = Path(td) / 'cell-target'
+            dbg = cell_target / 'debug'
+            deps = dbg / 'deps'
+            fp = dbg / '.fingerprint'
+            deps.mkdir(parents=True)
+            fp.mkdir(parents=True)
+
+            # Target crate `af`: top-level bin hardlinked to deps/af-<hash1>, unit test, integ test
+            bin_hash = '1111222233334444'
+            unit_hash = '5555666677778888'
+            integ_hash = '9999aaaabbbbcccc'
+            bs_hash = 'dddd000011112222'
+            dep_lib_hash = '3333444455556666'
+            sibling_bin_hash = '777788889999aaaa'
+
+            deps_bin = deps / f'af-{bin_hash}'
+            deps_bin.write_bytes(b'\x7fELF-bin')
+            (deps / f'af-{bin_hash}.d').write_text('depinfo', encoding='utf-8')
+            top_bin = dbg / 'af'
+            os.link(deps_bin, top_bin)
+
+            deps_unit = deps / f'af-{unit_hash}'
+            deps_unit.write_bytes(b'\x7fELF-unit')
+            (deps / f'af-{unit_hash}.d').write_text('depinfo', encoding='utf-8')
+
+            deps_integ = deps / f'integ-{integ_hash}'
+            deps_integ.write_bytes(b'\x7fELF-integ')
+            (deps / f'integ-{integ_hash}.d').write_text('depinfo', encoding='utf-8')
+
+            # Fingerprints for target crate `af` (bin, unit test, integ test, build script)
+            for h, fname in (
+                (bin_hash, 'bin-af'),
+                (unit_hash, 'test-bin-af'),
+                (integ_hash, 'test-integration-test-integ'),
+                (bs_hash, 'run-build-script-build-script-build'),
+            ):
+                d = fp / f'af-{h}'
+                d.mkdir()
+                (d / fname).write_text('fp', encoding='utf-8')
+
+            # Dependency crate `af-store` and sibling crate `af-gateway` (both share `af-` prefix!)
+            dep_rlib = deps / f'libaf_store-{dep_lib_hash}.rlib'
+            dep_rlib.write_bytes(b'rlib-bytes')
+            dep_fp = fp / f'af-store-{dep_lib_hash}'
+            dep_fp.mkdir()
+            (dep_fp / 'lib-af_store').write_text('fp', encoding='utf-8')
+
+            sib_bin = deps / f'af_gateway-{sibling_bin_hash}'
+            sib_bin.write_bytes(b'\x7fELF-sibling')
+            sib_fp = fp / f'af-gateway-{sibling_bin_hash}'
+            sib_fp.mkdir()
+            (sib_fp / 'bin-af-gateway').write_text('fp', encoding='utf-8')
+
+            artifacts = [
+                {
+                    'target_name': 'af',
+                    'kinds': ['bin'],
+                    'is_test': False,
+                    'executable': str(top_bin),
+                    'filenames': [str(top_bin)],
+                    'fresh': False,
+                },
+                {
+                    'target_name': 'af',
+                    'kinds': ['bin'],
+                    'is_test': True,
+                    'executable': str(deps_unit),
+                    'filenames': [str(deps_unit)],
+                    'fresh': False,
+                },
+                {
+                    'target_name': 'integ',
+                    'kinds': ['test'],
+                    'is_test': True,
+                    'executable': str(deps_integ),
+                    'filenames': [str(deps_integ)],
+                    'fresh': False,
+                },
+            ]
+
+            stats = BENCH.invalidate_target_link_artifacts(
+                cell_target,
+                profile='debug-test',
+                package='af',
+                bin_name='af',
+                artifacts=artifacts,
+            )
+            self.assertEqual(stats['removed_fingerprints'], 3)
+            self.assertFalse(top_bin.exists())
+            self.assertFalse(deps_bin.exists())
+            self.assertFalse((deps / f'af-{bin_hash}.d').exists())
+            self.assertFalse(deps_unit.exists())
+            self.assertFalse(deps_integ.exists())
+            self.assertFalse((fp / f'af-{bin_hash}').exists())
+            self.assertFalse((fp / f'af-{unit_hash}').exists())
+            self.assertFalse((fp / f'af-{integ_hash}').exists())
+
+            # Build-script fingerprint and dependency/sibling crates stay warm and untouched.
+            self.assertTrue((fp / f'af-{bs_hash}').exists())
+            self.assertTrue(dep_rlib.exists())
+            self.assertTrue(dep_fp.exists())
+            self.assertTrue(sib_bin.exists())
+            self.assertTrue(sib_fp.exists())
+
+    def test_verify_fresh_link_executables_fail_closed_and_covers_debug_tests(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel_bin = root / 'release' / 'af'
+            rel_bin.parent.mkdir(parents=True)
+            rel_bin.write_bytes(b'\x7fELF-rel')
+            dbg_bin = root / 'debug' / 'af'
+            dbg_unit = root / 'debug' / 'deps' / 'af-1111222233334444'
+            dbg_integ = root / 'debug' / 'deps' / 'integ-5555666677778888'
+            dbg_unit.parent.mkdir(parents=True)
+            dbg_bin.write_bytes(b'\x7fELF-dbg-bin')
+            dbg_unit.write_bytes(b'\x7fELF-dbg-unit')
+            dbg_integ.write_bytes(b'\x7fELF-dbg-integ')
+
+            def _art(pkg_id, name, kinds, is_test, exe, fresh):
+                return json.dumps(
+                    {
+                        'reason': 'compiler-artifact',
+                        'package_id': pkg_id,
+                        'target': {'name': name, 'kind': kinds},
+                        'profile': {'test': is_test},
+                        'executable': str(exe) if exe else None,
+                        'filenames': [str(exe)] if exe else [],
+                        'fresh': fresh,
+                    }
+                )
+
+            dep_fresh = _art('path+file:///repo/crates/af-store#0.16.0', 'af_store', ['lib'], False, None, True)
+            af_pkg = 'path+file:///repo/crates/af#0.16.0'
+
+            # release-lto: fresh=False passes while dependency crate is fresh=True.
+            ok_rel_stdout = '\n'.join([dep_fresh, _art(af_pkg, 'af', ['bin'], False, rel_bin, False)])
+            measured, _ = BENCH.verify_fresh_link_executables(
+                ok_rel_stdout, package='af', profile='release-lto', bin_name='af'
+            )
+            self.assertEqual([m['executable'] for m in measured], [str(rel_bin)])
+
+            # release-lto: fresh=True MUST fail closed.
+            stale_rel_stdout = '\n'.join([dep_fresh, _art(af_pkg, 'af', ['bin'], False, rel_bin, True)])
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.verify_fresh_link_executables(
+                    stale_rel_stdout, package='af', profile='release-lto', bin_name='af'
+                )
+
+            # debug-test: must cover profile.test=True executables in deps/ and reject fresh=True.
+            ok_dbg_stdout = '\n'.join(
+                [
+                    dep_fresh,
+                    _art(af_pkg, 'af', ['bin'], False, dbg_bin, False),
+                    _art(af_pkg, 'af', ['bin'], True, dbg_unit, False),
+                    _art(af_pkg, 'integ', ['test'], True, dbg_integ, False),
+                ]
+            )
+            measured_dbg, all_dbg = BENCH.verify_fresh_link_executables(
+                ok_dbg_stdout, package='af', profile='debug-test', bin_name='af'
+            )
+            self.assertEqual(len(all_dbg), 3)
+            self.assertEqual(
+                {m['executable'] for m in measured_dbg},
+                {str(dbg_unit), str(dbg_integ)},
+            )
+
+            # debug-test: only non-test bin emitted (no test executable) MUST fail closed.
+            no_test_stdout = _art(af_pkg, 'af', ['bin'], False, dbg_bin, False)
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.verify_fresh_link_executables(
+                    no_test_stdout, package='af', profile='debug-test', bin_name='af'
+                )
+
+            # debug-test: one test executable fresh=True MUST fail closed.
+            partial_fresh_stdout = '\n'.join(
+                [
+                    _art(af_pkg, 'af', ['bin'], False, dbg_bin, False),
+                    _art(af_pkg, 'af', ['bin'], True, dbg_unit, True),
+                    _art(af_pkg, 'integ', ['test'], True, dbg_integ, False),
+                ]
+            )
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.verify_fresh_link_executables(
+                    partial_fresh_stdout, package='af', profile='debug-test', bin_name='af'
+                )
+
+    def test_run_linker_benchmarks_enforces_fresh_relink_and_inspects_debug_test_binaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_repo = root / 'repo'
+            target_root = fake_repo / 'target' / 'bench-build-linker'
+            fake_repo.mkdir(parents=True)
+
+            fake_lld_info = {
+                'linker': 'rust-lld',
+                'available': True,
+                'path': None,
+                'fuse_ld_arg': 'lld',
+                'source': 'mock',
+            }
+
+            def _make_fake_runner(
+                *,
+                force_fresh_on_iter: int | None = None,
+                corrupt_test_debuginfo: bool = False,
+                nondeterministic_test_bytes: bool = False,
+            ):
+                calls: list[list[str]] = []
+                iter_idx = {'n': 0}
+
+                def _runner(cmd, *, cwd, env):
+                    calls.append(list(cmd))
+                    self.assertIn('--message-format=json', cmd)
+                    cell = Path(env['CARGO_TARGET_DIR'])
+                    is_debug = 'test' in cmd
+                    prof_dir = cell / ('debug' if is_debug else 'release')
+                    deps = prof_dir / 'deps'
+                    fp = prof_dir / '.fingerprint'
+                    deps.mkdir(parents=True, exist_ok=True)
+                    fp.mkdir(parents=True, exist_ok=True)
+
+                    call_n = iter_idx['n']
+                    iter_idx['n'] += 1
+                    is_measured = call_n > 0
+
+                    bin_hash = 'aaaa1111bbbb2222'
+                    unit_hash = 'cccc3333dddd4444'
+                    integ_hash = 'eeee5555ffff6666'
+
+                    # On measured iterations, invalidation must have cleared target deps/ and fingerprints.
+                    if is_measured:
+                        self.assertFalse((fp / f'af-{bin_hash}').exists())
+                        self.assertFalse((deps / f'af-{bin_hash}').exists())
+                        if is_debug:
+                            self.assertFalse((fp / f'af-{unit_hash}').exists())
+                            self.assertFalse((deps / f'af-{unit_hash}').exists())
+                            self.assertFalse((fp / f'af-{integ_hash}').exists())
+                            self.assertFalse((deps / f'integ-{integ_hash}').exists())
+
+                    fresh = force_fresh_on_iter == call_n
+                    af_pkg = f'path+file://{fake_repo}/crates/af#0.16.0'
+                    dep_pkg = f'path+file://{fake_repo}/crates/af-store#0.16.0'
+
+                    # Create/keep dependency crate intact across iterations.
+                    dep_rlib = deps / 'libaf_store-9999000011112222.rlib'
+                    if not dep_rlib.exists():
+                        dep_rlib.write_bytes(b'dep-rlib')
+                    dep_fp = fp / 'af-store-9999000011112222'
+                    dep_fp.mkdir(exist_ok=True)
+                    (dep_fp / 'lib-af_store').write_text('fp', encoding='utf-8')
+
+                    msgs = [
+                        {
+                            'reason': 'compiler-artifact',
+                            'package_id': dep_pkg,
+                            'target': {'name': 'af_store', 'kind': ['lib']},
+                            'profile': {'test': False},
+                            'executable': None,
+                            'filenames': [str(dep_rlib)],
+                            'fresh': is_measured,
+                        }
+                    ]
+
+                    if is_debug:
+                        # Top-level binary has debug sections; test binaries live in deps/.
+                        top_bin = prof_dir / 'af'
+                        deps_bin = deps / f'af-{bin_hash}'
+                        deps_bin.write_bytes(b'\x7fELF...top-bin....debug_line...debug_info...')
+                        top_bin.unlink(missing_ok=True)
+                        os.link(deps_bin, top_bin)
+                        (fp / f'af-{bin_hash}').mkdir(exist_ok=True)
+                        (fp / f'af-{bin_hash}' / 'bin-af').write_text('fp', encoding='utf-8')
+
+                        unit_exe = deps / f'af-{unit_hash}'
+                        unit_payload = b'\x7fELF...unit....debug_line...debug_info...'
+                        if nondeterministic_test_bytes and call_n == 2:
+                            unit_payload += b'DRIFT'
+                        unit_exe.write_bytes(unit_payload)
+                        (fp / f'af-{unit_hash}').mkdir(exist_ok=True)
+                        (fp / f'af-{unit_hash}' / 'test-bin-af').write_text('fp', encoding='utf-8')
+
+                        integ_exe = deps / f'integ-{integ_hash}'
+                        integ_payload = (
+                            b'\x7fELF...integ-stripped...'
+                            if corrupt_test_debuginfo
+                            else b'\x7fELF...integ....debug_line...debug_info...'
+                        )
+                        integ_exe.write_bytes(integ_payload)
+                        (fp / f'af-{integ_hash}').mkdir(exist_ok=True)
+                        (fp / f'af-{integ_hash}' / 'test-integration-test-integ').write_text(
+                            'fp', encoding='utf-8'
+                        )
+
+                        msgs.extend(
+                            [
+                                {
+                                    'reason': 'compiler-artifact',
+                                    'package_id': af_pkg,
+                                    'target': {'name': 'af', 'kind': ['bin']},
+                                    'profile': {'test': False},
+                                    'executable': str(top_bin),
+                                    'filenames': [str(top_bin)],
+                                    'fresh': fresh,
+                                },
+                                {
+                                    'reason': 'compiler-artifact',
+                                    'package_id': af_pkg,
+                                    'target': {'name': 'af', 'kind': ['bin']},
+                                    'profile': {'test': True},
+                                    'executable': str(unit_exe),
+                                    'filenames': [str(unit_exe)],
+                                    'fresh': fresh,
+                                },
+                                {
+                                    'reason': 'compiler-artifact',
+                                    'package_id': af_pkg,
+                                    'target': {'name': 'integ', 'kind': ['test']},
+                                    'profile': {'test': True},
+                                    'executable': str(integ_exe),
+                                    'filenames': [str(integ_exe)],
+                                    'fresh': fresh,
+                                },
+                            ]
+                        )
+                    else:
+                        top_bin = prof_dir / 'af'
+                        deps_bin = deps / f'af-{bin_hash}'
+                        deps_bin.write_bytes(b'\x7fELF...release-bin...')
+                        top_bin.unlink(missing_ok=True)
+                        os.link(deps_bin, top_bin)
+                        (fp / f'af-{bin_hash}').mkdir(exist_ok=True)
+                        (fp / f'af-{bin_hash}' / 'bin-af').write_text('fp', encoding='utf-8')
+                        msgs.append(
+                            {
+                                'reason': 'compiler-artifact',
+                                'package_id': af_pkg,
+                                'target': {'name': 'af', 'kind': ['bin']},
+                                'profile': {'test': False},
+                                'executable': str(top_bin),
+                                'filenames': [str(top_bin)],
+                                'fresh': fresh,
+                            }
+                        )
+
+                    stdout = '\n'.join(json.dumps(m) for m in msgs) + '\n'
+                    return 0, stdout, '', 1.25, 450_000
+
+                return _runner, calls
+
+            # 1. Happy path: debug-test + release-lto both verify fresh links and pass.
+            runner_ok, calls_ok = _make_fake_runner()
+            with (
+                mock.patch.object(BENCH, 'discover_linker', return_value=fake_lld_info),
+                mock.patch.object(BENCH, '_run_with_maxrss', side_effect=runner_ok),
+                mock.patch.object(
+                    BENCH.shutil,
+                    'which',
+                    side_effect=lambda name: '/usr/bin/cargo' if name == 'cargo' else None,
+                ),
+            ):
+                data = BENCH.run_linker_benchmarks(
+                    linkers=['rust-lld'],
+                    threads_list=[2],
+                    profiles=['debug-test', 'release-lto'],
+                    target_dir=target_root,
+                    package='af',
+                    bin_name='af',
+                    iterations=2,
+                    repo_root=fake_repo,
+                )
+            self.assertEqual(len(calls_ok), 6)  # 2 profiles * (1 warmup + 2 measured)
+            by_prof = {r['profile']: r for r in data['results']}
+            self.assertEqual(by_prof['debug-test']['status'], 'measured')
+            self.assertTrue(by_prof['debug-test']['fresh_link_verified'])
+            self.assertTrue(by_prof['debug-test']['reproducible'])
+            self.assertTrue(by_prof['debug-test']['debuginfo']['fidelity_ok'])
+            self.assertEqual(by_prof['debug-test']['debuginfo']['checked_binaries'], 2)
+            self.assertEqual(
+                set(by_prof['debug-test']['linked_executables']),
+                {'af-cccc3333dddd4444', 'integ-eeee5555ffff6666'},
+            )
+            self.assertEqual(by_prof['release-lto']['status'], 'measured')
+            self.assertTrue(by_prof['release-lto']['fresh_link_verified'])
+            self.assertTrue(by_prof['release-lto']['reproducible'])
+
+            # 2. Fail closed when Cargo reports fresh=True on a measured iteration.
+            runner_fresh, _ = _make_fake_runner(force_fresh_on_iter=1)
+            with (
+                mock.patch.object(BENCH, 'discover_linker', return_value=fake_lld_info),
+                mock.patch.object(BENCH, '_run_with_maxrss', side_effect=runner_fresh),
+                mock.patch.object(
+                    BENCH.shutil,
+                    'which',
+                    side_effect=lambda name: '/usr/bin/cargo' if name == 'cargo' else None,
+                ),
+            ):
+                data_fresh = BENCH.run_linker_benchmarks(
+                    linkers=['rust-lld'],
+                    threads_list=[2],
+                    profiles=['release-lto'],
+                    target_dir=target_root / 'fresh-fail',
+                    package='af',
+                    bin_name='af',
+                    iterations=2,
+                    repo_root=fake_repo,
+                )
+            self.assertEqual(data_fresh['results'][0]['status'], 'failed')
+            self.assertIn('fresh=True', data_fresh['results'][0]['reason'])
+
+            # 3. Debuginfo check inspects test binaries in deps/ (catches stripped test exe).
+            runner_dbg_fail, _ = _make_fake_runner(corrupt_test_debuginfo=True)
+            with (
+                mock.patch.object(BENCH, 'discover_linker', return_value=fake_lld_info),
+                mock.patch.object(BENCH, '_run_with_maxrss', side_effect=runner_dbg_fail),
+                mock.patch.object(
+                    BENCH.shutil,
+                    'which',
+                    side_effect=lambda name: '/usr/bin/cargo' if name == 'cargo' else None,
+                ),
+            ):
+                data_dbg = BENCH.run_linker_benchmarks(
+                    linkers=['rust-lld'],
+                    threads_list=[2],
+                    profiles=['debug-test'],
+                    target_dir=target_root / 'dbg-fail',
+                    package='af',
+                    bin_name='af',
+                    iterations=2,
+                    repo_root=fake_repo,
+                )
+            self.assertEqual(data_dbg['results'][0]['status'], 'measured')
+            self.assertFalse(data_dbg['results'][0]['debuginfo']['fidelity_ok'])
+            self.assertIn('integ-eeee5555ffff6666', data_dbg['results'][0]['debuginfo']['detail'])
+
+            # 4. Reproducibility check hashes test binaries in deps/ (catches byte drift).
+            runner_drift, _ = _make_fake_runner(nondeterministic_test_bytes=True)
+            with (
+                mock.patch.object(BENCH, 'discover_linker', return_value=fake_lld_info),
+                mock.patch.object(BENCH, '_run_with_maxrss', side_effect=runner_drift),
+                mock.patch.object(
+                    BENCH.shutil,
+                    'which',
+                    side_effect=lambda name: '/usr/bin/cargo' if name == 'cargo' else None,
+                ),
+            ):
+                data_drift = BENCH.run_linker_benchmarks(
+                    linkers=['rust-lld'],
+                    threads_list=[2],
+                    profiles=['debug-test'],
+                    target_dir=target_root / 'repro-drift',
+                    package='af',
+                    bin_name='af',
+                    iterations=2,
+                    repo_root=fake_repo,
+                )
+            self.assertEqual(data_drift['results'][0]['status'], 'measured')
+            self.assertFalse(data_drift['results'][0]['reproducible'])
 
 
 if __name__ == '__main__':

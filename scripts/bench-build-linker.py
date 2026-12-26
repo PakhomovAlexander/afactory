@@ -91,13 +91,26 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
 def validate_cargo_target_dir(
     target_dir: Path,
     *,
+    repo_root: Path | None = None,
     allow_external: bool = False,
     home_dir: Path | None = None,
     tmpdir: str | None = None,
 ) -> Path:
-    """Enforce AGENTS.md: never place CARGO_TARGET_DIR under /tmp, $TMPDIR, or ~/.cache."""
+    """Enforce AGENTS.md: never place CARGO_TARGET_DIR under /tmp, $TMPDIR, or ~/.cache.
+
+    Paths that resolve strictly inside `<repo_root>/target` (without escaping via
+    symlinks or `..`) are permitted even when the checkout or AF sandbox itself
+    lives under `/tmp` or `$TMPDIR`.
+    """
     resolved = target_dir.expanduser().resolve()
     if allow_external:
+        return resolved
+
+    effective_repo = (repo_root if repo_root is not None else REPO_ROOT).expanduser().resolve()
+    # Keep the `target` component unresolved so a symlink at `<repo_root>/target`
+    # pointing into /tmp, $TMPDIR, or ~/.cache cannot bypass the check.
+    repo_target_root = effective_repo / 'target'
+    if resolved == repo_target_root or _is_relative_to(resolved, repo_target_root):
         return resolved
 
     forbidden_roots: list[tuple[str, Path]] = [
@@ -603,7 +616,9 @@ def run_cargo_timings(
 ) -> tuple[dict[str, Any], Path]:
     """Execute `cargo build --timings` or `cargo test --no-run --timings` and parse output."""
     validated_target = validate_cargo_target_dir(
-        target_dir, allow_external=allow_external_target_dir
+        target_dir,
+        repo_root=repo_root,
+        allow_external=allow_external_target_dir,
     )
     cargo = shutil.which('cargo')
     if not cargo:
@@ -935,28 +950,299 @@ def evaluate_production_switch_gate(
     }
 
 
-def _find_produced_binary(
-    target_dir: Path,
+_FINGERPRINT_HASH_RE = re.compile(r'^[0-9a-f]{8,}$')
+
+
+def _package_id_matches(package_id: str, package: str) -> bool:
+    """Return True if a Cargo `compiler-artifact` package_id identifies `package`."""
+    if not package:
+        return True
+    if not isinstance(package_id, str) or not package_id:
+        return False
+    # Legacy Cargo package_id: "<pkg> <ver> (<source>)"
+    if package_id.startswith(f'{package} '):
+        return True
+    # Cargo 1.77+ PkgIdSpec: "<url>#<pkg>@<ver>" or "<url>/<pkg>#<ver>"
+    base, sep, frag = package_id.partition('#')
+    if sep:
+        if '@' in frag:
+            return frag.split('@', 1)[0] == package
+        return base.rstrip('/').rsplit('/', 1)[-1] == package
+    return False
+
+
+def parse_cargo_executable_artifacts(
+    stdout: str,
     *,
+    package: str,
+) -> list[dict[str, Any]]:
+    """Parse `--message-format=json` compiler-artifact executable records for `package`."""
+    artifacts: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line or not line.startswith('{'):
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get('reason') != 'compiler-artifact':
+            continue
+        exe = rec.get('executable')
+        if not isinstance(exe, str) or not exe.strip():
+            continue
+        if not _package_id_matches(str(rec.get('package_id', '')), package):
+            continue
+        target = rec.get('target') if isinstance(rec.get('target'), dict) else {}
+        prof = rec.get('profile') if isinstance(rec.get('profile'), dict) else {}
+        raw_fresh = rec.get('fresh')
+        fresh = raw_fresh if isinstance(raw_fresh, bool) else None
+        raw_kinds = target.get('kind')
+        kinds = [str(k) for k in raw_kinds] if isinstance(raw_kinds, list) else []
+        raw_filenames = rec.get('filenames')
+        filenames = (
+            [str(f) for f in raw_filenames if isinstance(f, str)]
+            if isinstance(raw_filenames, list)
+            else []
+        )
+        artifacts.append(
+            {
+                'package_id': str(rec.get('package_id', '')),
+                'target_name': str(target.get('name', '')),
+                'kinds': kinds,
+                'is_test': bool(prof.get('test', False)),
+                'executable': exe,
+                'filenames': filenames,
+                'fresh': fresh,
+            }
+        )
+    artifacts.sort(
+        key=lambda a: (
+            a['target_name'],
+            tuple(a['kinds']),
+            a['is_test'],
+            a['executable'],
+        )
+    )
+    return artifacts
+
+
+def verify_fresh_link_executables(
+    stdout: str,
+    *,
+    package: str,
     profile: str,
     bin_name: str,
-) -> Path | None:
-    sub = 'release' if profile == 'release-lto' else 'debug'
-    direct = target_dir / sub / bin_name
-    if direct.is_file():
-        return direct
-    if profile == 'debug-test':
-        deps_dir = target_dir / 'debug' / 'deps'
-        if deps_dir.is_dir():
-            prefix = bin_name.replace('-', '_') + '-'
-            cands = sorted(
-                (p for p in deps_dir.iterdir() if p.name.startswith(prefix) and p.is_file() and os.access(p, os.X_OK) and '.' not in p.name),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Fail closed unless Cargo freshly linked (`fresh == False`) the target executable(s)."""
+    all_pkg_executables = parse_cargo_executable_artifacts(stdout, package=package)
+    if profile == 'release-lto':
+        measured = [
+            a
+            for a in all_pkg_executables
+            if not a['is_test'] and 'bin' in a['kinds'] and a['target_name'] == bin_name
+        ]
+        if not measured:
+            raise BenchmarkContractError(
+                f'no compiler-artifact executable emitted for package {package!r} bin {bin_name!r}'
             )
-            if cands:
-                return cands[0]
-    return None
+    elif profile == 'debug-test':
+        measured = [a for a in all_pkg_executables if a['is_test']]
+        if not measured:
+            raise BenchmarkContractError(
+                f'no test compiler-artifact executable (profile.test=true) emitted for package {package!r}'
+            )
+    else:
+        raise BenchmarkContractError(f'unsupported profile: {profile}')
+
+    for art in all_pkg_executables:
+        if art['fresh'] is not False:
+            raise BenchmarkContractError(
+                f"clean-relink invariant violated: Cargo reported fresh={art['fresh']!r} "
+                f"for executable {art['executable']} (target={art['target_name']!r})"
+            )
+
+    for art in measured:
+        exe_path = Path(art['executable'])
+        if not exe_path.is_file():
+            raise BenchmarkContractError(f'linked executable missing on disk: {exe_path}')
+
+    return measured, all_pkg_executables
+
+
+def invalidate_target_link_artifacts(
+    cell_target: Path,
+    *,
+    profile: str,
+    package: str,
+    bin_name: str,
+    artifacts: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
+    """Remove target crate's executables, `deps/` binaries, and fingerprints for a fresh relink.
+
+    Preserves dependency crates' `deps/` and `.fingerprint/` entries (and build-script / lib
+    fingerprints) so dependency compilation stays warm while forcing Cargo to invoke a fresh link.
+    """
+    resolved_cell = cell_target.expanduser().resolve()
+    prof_dir = resolved_cell / ('release' if profile == 'release-lto' else 'debug')
+    deps_dir = prof_dir / 'deps'
+    fp_dir = prof_dir / '.fingerprint'
+
+    files_to_unlink: set[Path] = set()
+    collected_hashes: set[str] = set()
+
+    def _add_if_inside_cell(path: Path) -> None:
+        try:
+            resolved = path.expanduser().resolve()
+        except OSError:
+            return
+        if _is_relative_to(resolved, resolved_cell):
+            files_to_unlink.add(resolved)
+
+    for art in artifacts or []:
+        exe = art.get('executable')
+        if isinstance(exe, str) and exe:
+            _add_if_inside_cell(Path(exe))
+        for fn in art.get('filenames') or []:
+            if isinstance(fn, str) and fn:
+                _add_if_inside_cell(Path(fn))
+
+    for direct_name in (bin_name, f'{bin_name}.exe'):
+        direct = prof_dir / direct_name
+        if direct.exists() or direct.is_symlink():
+            _add_if_inside_cell(direct)
+
+    inodes: set[tuple[int, int]] = set()
+    for p in list(files_to_unlink):
+        if p.is_file():
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            inodes.add((st.st_dev, st.st_ino))
+            if p.parent == deps_dir and '-' in p.name:
+                tail = p.name.rsplit('-', 1)[1].split('.', 1)[0]
+                if _FINGERPRINT_HASH_RE.match(tail):
+                    collected_hashes.add(tail)
+
+    if deps_dir.is_dir() and inodes:
+        for entry in deps_dir.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) in inodes:
+                files_to_unlink.add(entry)
+                if '-' in entry.name:
+                    tail = entry.name.rsplit('-', 1)[1].split('.', 1)[0]
+                    if _FINGERPRINT_HASH_RE.match(tail):
+                        collected_hashes.add(tail)
+
+    removed_fingerprints = 0
+    prefix = f'{package}-'
+    bin_names = {bin_name, bin_name.replace('-', '_')}
+    release_bin_prefixes = tuple(
+        p for bn in bin_names for p in (f'bin-{bn}', f'dep-bin-{bn}')
+    )
+    if fp_dir.is_dir():
+        for entry in fp_dir.iterdir():
+            if not entry.is_dir() or not entry.name.startswith(prefix):
+                continue
+            suffix = entry.name[len(prefix):]
+            if not _FINGERPRINT_HASH_RE.match(suffix):
+                continue
+            try:
+                names = [f.name for f in entry.iterdir()]
+            except OSError:
+                continue
+            if profile == 'release-lto':
+                is_target_fp = suffix in collected_hashes or any(
+                    n == bp or n == f'{bp}.json'
+                    for n in names
+                    for bp in release_bin_prefixes
+                )
+            else:
+                is_target_fp = suffix in collected_hashes or any(
+                    n.startswith(('bin-', 'test-', 'dep-bin-', 'dep-test-'))
+                    for n in names
+                )
+            if is_target_fp:
+                collected_hashes.add(suffix)
+                shutil.rmtree(entry, ignore_errors=True)
+                removed_fingerprints += 1
+
+    removed_files = 0
+    for p in files_to_unlink:
+        if p.is_file() or p.is_symlink():
+            p.unlink(missing_ok=True)
+            removed_files += 1
+        dfile = p.with_name(p.name + '.d')
+        if dfile.is_file() or dfile.is_symlink():
+            dfile.unlink(missing_ok=True)
+            removed_files += 1
+
+    if deps_dir.is_dir() and collected_hashes:
+        for entry in deps_dir.iterdir():
+            if any(
+                entry.name.endswith(f'-{h}') or f'-{h}.' in entry.name
+                for h in collected_hashes
+            ):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed_files += 1
+
+    return {
+        'removed_files': removed_files,
+        'removed_fingerprints': removed_fingerprints,
+    }
+
+
+def _digest_executables(executables: list[dict[str, Any]]) -> str:
+    """Compute a deterministic SHA-256 digest across one or more linked executables."""
+    if len(executables) == 1:
+        return _sha256_file(Path(executables[0]['executable']))
+    h = hashlib.sha256()
+    for art in executables:
+        exe = Path(art['executable'])
+        entry = (
+            f"{art['target_name']}:{','.join(art['kinds'])}:"
+            f"{exe.name}:{_sha256_file(exe)}\n"
+        )
+        h.update(entry.encode('utf-8'))
+    return h.hexdigest()
+
+
+def _inspect_executables_debuginfo(
+    exe_paths: list[Path],
+    *,
+    expected_debug: bool,
+) -> dict[str, Any]:
+    """Inspect debuginfo fidelity across one or more linked executables (fail-closed)."""
+    if len(exe_paths) == 1:
+        return inspect_debuginfo_fidelity(exe_paths[0], expected_debug=expected_debug)
+    per_bin = [inspect_debuginfo_fidelity(p, expected_debug=expected_debug) for p in exe_paths]
+    failed = [p.name for p, r in zip(exe_paths, per_bin) if not r['fidelity_ok']]
+    all_sections = sorted({s for r in per_bin for s in r.get('debug_sections', [])})
+    tools = sorted({str(r['tool']) for r in per_bin if r.get('tool')})
+    fidelity_ok = all(r['fidelity_ok'] for r in per_bin)
+    return {
+        'binary_exists': all(r['binary_exists'] for r in per_bin),
+        'has_debug_line': all(r['has_debug_line'] for r in per_bin),
+        'has_debug_info': all(r['has_debug_info'] for r in per_bin),
+        'debug_sections': all_sections,
+        'tool': tools[0] if len(tools) == 1 else (','.join(tools) if tools else None),
+        'fidelity_ok': fidelity_ok,
+        'checked_binaries': len(exe_paths),
+        'detail': (
+            'ok'
+            if fidelity_ok
+            else f"missing required .debug_line and/or .debug_info sections in: {', '.join(failed)}"
+        ),
+    }
 
 
 def run_linker_benchmarks(
@@ -974,7 +1260,9 @@ def run_linker_benchmarks(
 ) -> dict[str, Any]:
     """Run controlled rust-lld vs mold link benchmarks across profiles and thread counts."""
     validated_target = validate_cargo_target_dir(
-        target_dir, allow_external=allow_external_target_dir
+        target_dir,
+        repo_root=repo_root,
+        allow_external=allow_external_target_dir,
     )
     cargo = shutil.which('cargo')
     if not cargo:
@@ -1028,15 +1316,21 @@ def run_linker_benchmarks(
                 env['PYTHONDONTWRITEBYTECODE'] = '1'
 
                 if profile == 'debug-test':
-                    cmd = [cargo, 'test', '--locked', '--no-run', '-p', package]
+                    cmd = [
+                        cargo, 'test', '--locked', '--no-run',
+                        '-p', package, '--message-format=json',
+                    ]
                 else:
-                    cmd = [cargo, 'build', '--locked', '--release', '-p', package, '--bin', bin_name]
+                    cmd = [
+                        cargo, 'build', '--locked', '--release',
+                        '-p', package, '--bin', bin_name, '--message-format=json',
+                    ]
                 if jobs is not None:
                     cmd.extend(['-j', str(jobs)])
                     env['CARGO_BUILD_JOBS'] = str(jobs)
 
                 # Warm compile dependencies once, then measure clean-relink iterations.
-                warm_rc, _, warm_err, _, _ = _run_with_maxrss(cmd, cwd=repo_root, env=env)
+                warm_rc, warm_stdout, warm_err, _, _ = _run_with_maxrss(cmd, cwd=repo_root, env=env)
                 if warm_rc != 0:
                     results.append(
                         {
@@ -1049,35 +1343,58 @@ def run_linker_benchmarks(
                     )
                     continue
 
+                last_pkg_executables = parse_cargo_executable_artifacts(
+                    warm_stdout, package=package
+                )
+
                 wall_samples: list[float] = []
                 maxrss_samples: list[int] = []
                 digests: list[str] = []
                 binary_bytes = 0
                 debuginfo: dict[str, Any] = {}
+                linked_executables: list[str] = []
 
                 failed_reason: str | None = None
                 for _it in range(iterations):
-                    # Remove final binary so each iteration performs a real fresh link.
-                    existing = _find_produced_binary(cell_target, profile=profile, bin_name=bin_name)
-                    if existing and existing.is_file():
-                        existing.unlink()
+                    # Remove target crate's executables, deps/ binaries, and fingerprints so
+                    # Cargo performs a real fresh link while keeping dependency crates warm.
+                    invalidate_target_link_artifacts(
+                        cell_target,
+                        profile=profile,
+                        package=package,
+                        bin_name=bin_name,
+                        artifacts=last_pkg_executables,
+                    )
 
-                    rc, _, stderr, wall_s, maxrss_kib = _run_with_maxrss(cmd, cwd=repo_root, env=env)
+                    rc, stdout, stderr, wall_s, maxrss_kib = _run_with_maxrss(
+                        cmd, cwd=repo_root, env=env
+                    )
                     if rc != 0:
                         failed_reason = f'link iteration failed (rc={rc}): {stderr[-500:]}'
                         break
-                    produced = _find_produced_binary(cell_target, profile=profile, bin_name=bin_name)
-                    if not produced:
-                        failed_reason = f'produced binary {bin_name} not found in {cell_target}'
+                    try:
+                        measured_exes, last_pkg_executables = verify_fresh_link_executables(
+                            stdout,
+                            package=package,
+                            profile=profile,
+                            bin_name=bin_name,
+                        )
+                    except BenchmarkContractError as exc:
+                        failed_reason = str(exc)
                         break
+
+                    exe_paths = [Path(a['executable']) for a in measured_exes]
                     wall_samples.append(round(wall_s, 4))
                     maxrss_samples.append(maxrss_kib)
-                    binary_bytes = produced.stat().st_size
-                    digests.append(_sha256_file(produced))
-                    debuginfo = inspect_debuginfo_fidelity(
-                        produced,
+                    binary_bytes = sum(p.stat().st_size for p in exe_paths)
+                    digests.append(_digest_executables(measured_exes))
+                    linked_executables = [p.name for p in exe_paths]
+                    iter_debuginfo = _inspect_executables_debuginfo(
+                        exe_paths,
                         expected_debug=(profile == 'debug-test'),
                     )
+                    if not debuginfo or debuginfo.get('fidelity_ok', False):
+                        debuginfo = iter_debuginfo
 
                 if failed_reason:
                     results.append(
@@ -1104,6 +1421,8 @@ def run_linker_benchmarks(
                         'max_wall_s': max(wall_samples),
                         'peak_maxrss_kib': max(maxrss_samples),
                         'binary_bytes': binary_bytes,
+                        'linked_executables': linked_executables,
+                        'fresh_link_verified': True,
                         'debuginfo': debuginfo,
                         'sha256_digests': digests,
                         'reproducible': len(set(digests)) == 1 and len(digests) == iterations,
@@ -1345,7 +1664,7 @@ def main(argv: list[str] | None = None) -> int:
     p_timings.add_argument('--mode', choices=('build', 'test-no-run'), default='build')
     p_timings.add_argument('--parse-only', type=Path, help='Parse existing cargo-timing*.html or JSON without compiling')
     p_timings.add_argument('--with-graph', action='store_true', help='Join timings with workspace blast-radius graph')
-    p_timings.add_argument('--target-dir', type=Path, default=DEFAULT_TARGET_DIR)
+    p_timings.add_argument('--target-dir', type=Path, default=None)
     p_timings.add_argument('--repo-root', type=Path, default=REPO_ROOT)
     p_timings.add_argument('--package', default=None)
     p_timings.add_argument('--jobs', type=int, default=None)
@@ -1361,7 +1680,7 @@ def main(argv: list[str] | None = None) -> int:
     p_linker.add_argument('--bin-name', default='af')
     p_linker.add_argument('--iterations', type=int, default=2)
     p_linker.add_argument('--jobs', type=int, default=None)
-    p_linker.add_argument('--target-dir', type=Path, default=DEFAULT_TARGET_DIR)
+    p_linker.add_argument('--target-dir', type=Path, default=None)
     p_linker.add_argument('--repo-root', type=Path, default=REPO_ROOT)
     p_linker.add_argument('--probe-only', action='store_true', help='Only probe linker availability without building')
     p_linker.add_argument('--output', type=Path)
@@ -1388,9 +1707,14 @@ def main(argv: list[str] | None = None) -> int:
             if args.parse_only:
                 timings = parse_cargo_timings(args.parse_only, graph=graph)
             else:
+                target_dir = (
+                    args.target_dir
+                    if args.target_dir is not None
+                    else (args.repo_root / 'target' / 'bench-build-linker')
+                )
                 timings, _ = run_cargo_timings(
                     mode=args.mode,
-                    target_dir=args.target_dir,
+                    target_dir=target_dir,
                     repo_root=args.repo_root,
                     package=args.package,
                     jobs=args.jobs,
@@ -1433,11 +1757,16 @@ def main(argv: list[str] | None = None) -> int:
                     'production_switch_gate': evaluate_production_switch_gate(probe_results),
                 }
             else:
+                target_dir = (
+                    args.target_dir
+                    if args.target_dir is not None
+                    else (args.repo_root / 'target' / 'bench-build-linker')
+                )
                 linker_data = run_linker_benchmarks(
                     linkers=linkers,
                     threads_list=threads_list,
                     profiles=profiles,
-                    target_dir=args.target_dir,
+                    target_dir=target_dir,
                     package=args.package,
                     bin_name=args.bin_name,
                     iterations=args.iterations,
