@@ -331,6 +331,45 @@ workflow metadata {
 }
 
 #[test]
+fn run_metadata_defaults_are_checked_when_the_run_is_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow metadata_defaults {
+  inputs {
+    label: Text within policy.labels = run.id
+    requester: Principal = run.requested_by
+  }
+  policy { labels: List<Text> }
+  outputs { label: in.label, requester: in.requester }
+}
+"#,
+    );
+    let empty = json!({});
+    let policy = json!({"labels": ["allowed"]});
+    program.validate_bindings(&empty, &policy, &empty).unwrap();
+    assert!(matches!(
+        program.validate_bindings(&json!({"label": "refused"}), &policy, &empty),
+        Err(Error::Invalid("input outside allowlist"))
+    ));
+
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let expected = Outcome::Succeeded(json!({"label": "allowed", "requester": null}));
+    assert_eq!(
+        program
+            .start(&mut store, "allowed", &empty, &policy)
+            .unwrap(),
+        expected
+    );
+    assert_eq!(program.resume(&mut store, "allowed").unwrap(), expected);
+    assert!(matches!(
+        program.start(&mut store, "refused", &empty, &policy),
+        Err(Error::Invalid("input outside allowlist"))
+    ));
+}
+
+#[test]
 fn revise_exhaustion_preserves_cancel_and_escalate_reasons() {
     for (action, expected) in [
         ("cancel", Outcome::Cancelled("budget exhausted".into())),
@@ -555,5 +594,53 @@ workflow widen {
         Outcome::Succeeded(json!({
             "link": {"type": {"kind": "scalar", "value": "Uri"}, "value": link}
         })),
+    );
+}
+
+#[test]
+fn union_widening_refuses_ambiguous_arms_in_either_order() {
+    let scalar = |name: &str| json!({"kind": "scalar", "value": name});
+    let list = |item: serde_json::Value| json!({"kind": "list", "value": item});
+    let union = |arms: &[serde_json::Value]| json!({"kind": "union", "value": arms});
+    let member = list(scalar("Int"));
+    let boolean = scalar("Bool");
+    let from = union(&[member.clone(), boolean.clone()]);
+    let left = list(union(&[scalar("Int"), scalar("Text")]));
+    let right = list(union(&[scalar("Int"), scalar("Identifier")]));
+    let value = json!([1]);
+    let tagged = json!({"type": member, "value": value});
+    for [first, second] in [[left.clone(), right.clone()], [right, left]] {
+        let to = union(&[first, second, boolean.clone()]);
+        assert_eq!(
+            afl_ir::runtime::normalize(tagged.clone(), &to, &from),
+            Err("missing or invalid union alternative")
+        );
+        assert_eq!(
+            afl_ir::runtime::normalize(value.clone(), &to, &member),
+            Err("missing or invalid union alternative")
+        );
+    }
+}
+
+#[test]
+fn none_selects_the_optional_union_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow absent {
+  let missing: Optional<Int> | Text = none
+  outputs { result: missing }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let empty = json!({});
+    assert_eq!(
+        program.start(&mut store, "absent", &empty, &empty).unwrap(),
+        Outcome::Succeeded(json!({"result": {
+            "type": {"kind": "optional", "value": {"kind": "scalar", "value": "Int"}},
+            "value": null
+        }}))
     );
 }

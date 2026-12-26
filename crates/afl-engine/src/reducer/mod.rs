@@ -153,11 +153,7 @@ impl Program {
     ) -> Result<Outcome> {
         let run = approval::requester::read_root_run(store, run_id, admission.trust)?;
         approval::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
-        let mut state = self.bind_with_env(inputs, policy, env)?;
-        state.values.insert(
-            "run".into(),
-            json!({"id": run_id, "started_by": run.started_by, "requested_by": run.on_behalf_of}),
-        );
+        let mut state = self.bind_with_run(inputs, policy, env, RunBinding::Admitted(&run))?;
         state.values.insert(
             "$owners".into(),
             serde_json::to_value(admission.trust.groups())?,
@@ -174,7 +170,8 @@ impl Program {
         policy: &Value,
     ) -> Result<Outcome> {
         let header = self.header(inputs, policy)?;
-        let state = self.bind(inputs, policy)?;
+        let state =
+            self.bind_with_run(inputs, policy, &json!({}), RunBinding::Structural(run_id))?;
         store.record_run(run_id, &header)?;
         self.reduce(store, run_id, state, None, None)
     }
@@ -189,7 +186,12 @@ impl Program {
         self.reduce(
             store,
             run_id,
-            self.bind(&bindings.inputs, &bindings.policy)?,
+            self.bind_with_run(
+                &bindings.inputs,
+                &bindings.policy,
+                &json!({}),
+                RunBinding::Structural(run_id),
+            )?,
             None,
             None,
         )
@@ -276,16 +278,31 @@ impl Program {
         Ok(())
     }
 
-    fn bind(&self, inputs: &Value, policy: &Value) -> Result<State> {
-        self.bind_with_env(inputs, policy, &json!({}))
-    }
-
     fn bind_with_env(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
-        Self::bind_ir(&self.ir, inputs, policy, env)
+        Self::bind_ir(&self.ir, inputs, policy, env, None)
     }
 
-    fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
+    fn bind_with_run(
+        &self,
+        inputs: &Value,
+        policy: &Value,
+        env: &Value,
+        run: RunBinding<'_>,
+    ) -> Result<State> {
+        Self::bind_ir(&self.ir, inputs, policy, env, Some(run))
+    }
+
+    fn bind_ir(
+        ir: &Ir,
+        inputs: &Value,
+        policy: &Value,
+        env: &Value,
+        run: Option<RunBinding<'_>>,
+    ) -> Result<State> {
         let mut state = State::default();
+        if let Some(run) = run {
+            state.values.insert("run".into(), run.value());
+        }
         state.values.insert("env".into(), env.clone());
         let mut policy = policy
             .as_object()
@@ -305,7 +322,11 @@ impl Program {
             let value = match inputs.get(name) {
                 Some(value) => decode_input(&field["type"], value)?,
                 None if !field["default"].is_null() => {
-                    Reducer::default().eval(&field["default"]["expression"], &state)?
+                    let expression = &field["default"]["expression"];
+                    if !state.values.contains_key("run") && reads_run(expression) {
+                        continue;
+                    }
+                    Reducer::default().eval(expression, &state)?
                 }
                 None => return Err(Error::Reference(format!("in.{name}"))),
             };
@@ -327,10 +348,6 @@ impl Program {
         admission: Option<&approval::Admission<'_>>,
         execution: Option<&execution::Execution<'_>>,
     ) -> Result<Outcome> {
-        state
-            .values
-            .entry("run".into())
-            .or_insert_with(|| json!({"id": run_id, "started_by": null, "requested_by": null}));
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let mut journal = Some(Journal {
             store,
@@ -487,15 +504,7 @@ pub(crate) fn check_structural_cutover(
     {
         return Err(Error::PinMismatch);
     }
-    let old_state = Program::bind_ir(input.old_ir, &old.inputs, &old.policy, &json!({}))?;
-    let new_state = Program::bind_ir(input.new_ir, &new.inputs, &new.policy, &json!({}))?;
-    for field in &input.old_ir.inputs {
-        let name = string(&field["name"])?;
-        if old_state.values["in"].get(name) != new_state.values["in"].get(name) {
-            return Err(Error::PinMismatch);
-        }
-    }
-    Ok(())
+    check_structural_bindings(input.old_ir, &old, input.new_ir, &new)
 }
 
 pub(crate) fn check_structural_inputs_equal(
@@ -513,15 +522,42 @@ pub(crate) fn check_structural_inputs_equal(
     if old.schema != "afl/structural-run@1" || new.schema != "afl/structural-run@1" {
         return Ok(false);
     }
-    let old_state = Program::bind_ir(old_ir, &old.inputs, &old.policy, &json!({}))?;
-    let new_state = Program::bind_ir(new_ir, &new.inputs, &new.policy, &json!({}))?;
+    check_structural_bindings(old_ir, &old, new_ir, &new)?;
+    Ok(true)
+}
+
+fn check_structural_bindings(
+    old_ir: &Ir,
+    old: &RunBindings,
+    new_ir: &Ir,
+    new: &RunBindings,
+) -> Result<()> {
+    let old_state = Program::bind_ir(old_ir, &old.inputs, &old.policy, &json!({}), None)?;
+    let new_state = Program::bind_ir(new_ir, &new.inputs, &new.policy, &json!({}), None)?;
+    let policy_ref_changed = |path: &str| {
+        let mut parts = path.split('.');
+        if parts.next() != Some("policy") {
+            return false;
+        }
+        let [old, new] = [&old_state.values["policy"], &new_state.values["policy"]]
+            .map(|policy| parts.clone().try_fold(policy, Value::get));
+        old != new
+    };
     for field in &old_ir.inputs {
         let name = string(&field["name"])?;
-        if old_state.values["in"].get(name) != new_state.values["in"].get(name) {
+        let old_value = old_state.values["in"].get(name);
+        let default = &field["default"]["expression"];
+        if old_value != new_state.values["in"].get(name)
+            || (old_value.is_none()
+                && (any_reference(default, &policy_ref_changed)
+                    || !new_ir.inputs.iter().any(|new_field| {
+                        new_field["name"] == name && &new_field["default"]["expression"] == default
+                    })))
+        {
             return Err(Error::PinMismatch);
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) fn resolve_workflow_cost_cap(
@@ -543,15 +579,32 @@ pub(crate) fn resolve_workflow_cost_cap(
     let state = if let Ok(bindings) = serde_json::from_slice::<RunBindings>(pin_bytes)
         && bindings.schema == "afl/structural-run@1"
     {
-        Program::bind_ir(ir, &bindings.inputs, &bindings.policy, &json!({}))?
+        Program::bind_ir(ir, &bindings.inputs, &bindings.policy, &json!({}), None)?
     } else if let Some((inputs, policy, env)) = admitted {
-        Program::bind_ir(ir, inputs, policy, env)?
+        Program::bind_ir(ir, inputs, policy, env, None)?
     } else {
         return Err(Error::Invalid(
             "dynamic max_cost_usd_expr requires authenticated bindings",
         ));
     };
     execution::resolve_max_cost_usd(limits, &state)
+}
+
+fn reads_run(expression: &Value) -> bool {
+    any_reference(expression, &|path| {
+        path == "run" || path.starts_with("run.")
+    })
+}
+
+fn any_reference(expression: &Value, matches: &impl Fn(&str) -> bool) -> bool {
+    if let Some(path) = member_ref_path(expression) {
+        return matches(&path);
+    }
+    match expression {
+        Value::Object(fields) => fields.values().any(|value| any_reference(value, matches)),
+        Value::Array(items) => items.iter().any(|value| any_reference(value, matches)),
+        _ => false,
+    }
 }
 
 fn policy_fields(ir: &Ir) -> impl Iterator<Item = &Value> {
@@ -658,20 +711,27 @@ struct State {
     exit_bench_roots: BTreeMap<String, String>,
 }
 
+enum RunBinding<'a> {
+    Structural(&'a str),
+    Admitted(&'a approval::RunContext),
+}
+
+impl RunBinding<'_> {
+    fn value(self) -> Value {
+        let (id, started_by, requested_by) = match self {
+            Self::Structural(id) => (id, None, None),
+            Self::Admitted(run) => (
+                run.run_id.as_str(),
+                Some(run.started_by.as_str()),
+                Some(run.on_behalf_of.as_str()),
+            ),
+        };
+        json!({"id": id, "started_by": started_by, "requested_by": requested_by})
+    }
+}
+
 impl State {
-    fn bind_actor(
-        &mut self,
-        run: &approval::RunContext,
-        owners: &afl_ir::OwnerGroups,
-    ) -> Result<()> {
-        self.values.insert(
-            "run".into(),
-            json!({
-                "id": run.run_id,
-                "started_by": run.started_by,
-                "requested_by": run.on_behalf_of,
-            }),
-        );
+    fn bind_owners(&mut self, owners: &afl_ir::OwnerGroups) -> Result<()> {
         self.values
             .insert("$owners".into(), serde_json::to_value(owners)?);
         Ok(())
@@ -1855,7 +1915,7 @@ pub(super) fn bench_root_from_args(
 
 #[cfg(test)]
 #[test]
-fn bind_actor_exposes_run_metadata() {
+fn admitted_bindings_expose_run_metadata() {
     let run = approval::RunContext {
         run_id: "metadata".into(),
         workflow: "metadata".into(),
@@ -1867,8 +1927,23 @@ fn bind_actor_exposes_run_metadata() {
         started_by: "principal:starter".into(),
         on_behalf_of: "principal:requester".into(),
     };
-    let mut state = State::default();
-    state.bind_actor(&run, &Default::default()).unwrap();
+    let source = r#"afl 1
+workflow metadata {
+  inputs { requester: Principal = run.requested_by }
+  outputs { requester: in.requester }
+}
+"#;
+    let ir = afl_ir::compile("metadata.afl", source).unwrap().ir;
+    let empty = json!({});
+    let state = Program::bind_ir(
+        &ir,
+        &empty,
+        &empty,
+        &empty,
+        Some(RunBinding::Admitted(&run)),
+    )
+    .unwrap();
+    assert_eq!(state.values["in"]["requester"], "principal:requester");
     assert_eq!(
         state.values["run"],
         json!({
@@ -1876,6 +1951,64 @@ fn bind_actor_exposes_run_metadata() {
             "started_by": "principal:starter",
             "requested_by": "principal:requester",
         })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn structural_pin_comparison_checks_deferred_default_expressions() {
+    let source = r#"afl 1
+workflow metadata {
+  inputs { label: Text = run.id }
+  outputs { label: in.label }
+}
+"#;
+    let compile = |expression: &str| Program {
+        ir: afl_ir::compile("metadata.afl", &source.replace("run.id", expression))
+            .unwrap()
+            .ir,
+        closure_digest: String::new(),
+    };
+    let old = compile("run.id");
+    let new = compile(r#"run.id + "-new""#);
+    let empty = json!({});
+    let old_bytes = old.header(&empty, &empty).unwrap().bytes;
+    let new_bytes = new.header(&empty, &empty).unwrap().bytes;
+    assert!(check_structural_inputs_equal(&old.ir, &old_bytes, &old.ir, &old_bytes).unwrap());
+    assert!(matches!(
+        check_structural_inputs_equal(&old.ir, &old_bytes, &new.ir, &new_bytes),
+        Err(Error::PinMismatch)
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn structural_pin_comparison_checks_policy_used_by_deferred_defaults() {
+    let source = r#"afl 1
+workflow metadata {
+  policy { suffix: Text }
+  inputs { label: Text = run.id + policy.suffix }
+  outputs { label: in.label }
+}
+"#;
+    let program = Program {
+        ir: afl_ir::compile("metadata.afl", source).unwrap().ir,
+        closure_digest: String::new(),
+    };
+    let empty = json!({});
+    let old = program.header(&empty, &json!({"suffix": "-old"})).unwrap();
+    let changed = program.header(&empty, &json!({"suffix": "-new"})).unwrap();
+    assert!(matches!(
+        check_structural_inputs_equal(&program.ir, &old.bytes, &program.ir, &changed.bytes),
+        Err(Error::PinMismatch)
+    ));
+
+    let unrelated = program
+        .header(&empty, &json!({"suffix": "-old", "unused": "different"}))
+        .unwrap();
+    assert!(
+        check_structural_inputs_equal(&program.ir, &old.bytes, &program.ir, &unrelated.bytes)
+            .unwrap()
     );
 }
 

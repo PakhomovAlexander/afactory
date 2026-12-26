@@ -80,7 +80,23 @@ workflow refined_inputs {
         Outcome::Succeeded(valid.clone())
     );
 
+    let longest_label = format!("a@{}.org", "é".repeat(63));
+    for (run_id, email) in [
+        ("hyphen", "A+tag@exam-ple.org"),
+        ("unicode", longest_label.as_str()),
+    ] {
+        let mut inputs = valid.clone();
+        inputs["email"] = json!(email);
+        assert_eq!(
+            program
+                .start(&mut store, run_id, &inputs, &json!({}))
+                .unwrap(),
+            Outcome::Succeeded(inputs)
+        );
+    }
+
     let too_long_email = format!("{}@example.org", "a".repeat(243));
+    let too_long_label = format!("a@{}.org", "a".repeat(64));
     let too_long_slug = "a".repeat(129);
     for (index, (field, invalid)) in [
         ("branch_name", "../x y\n--evil"),
@@ -96,6 +112,11 @@ workflow refined_inputs {
         ("email", "a b@example.org"),
         ("email", "a\u{7f}@example.org"),
         ("email", too_long_email.as_str()),
+        ("email", "a@exam/ple.org"),
+        ("email", "a@exam_ple.org"),
+        ("email", "a@-example.org"),
+        ("email", "a@example-.org"),
+        ("email", too_long_label.as_str()),
         ("slug", ""),
         ("slug", "Release-2"),
         ("slug", "-release"),

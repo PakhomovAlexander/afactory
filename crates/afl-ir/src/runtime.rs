@@ -127,6 +127,19 @@ fn accepts(ty: &Value, provided: &Value) -> bool {
         .is_some_and(|(ty, provided)| ty.accepts(&provided))
 }
 
+fn coercion_arm<'a>(variants: &'a [Value], from: &Value) -> Result<&'a Value, &'static str> {
+    if let Some(arm) = variants.iter().find(|arm| *arm == from) {
+        return Ok(arm);
+    }
+    let error = "missing or invalid union alternative";
+    let mut matching = variants.iter().filter(|arm| accepts(arm, from));
+    let arm = matching.next().ok_or(error)?;
+    if matching.next().is_some() {
+        return Err(error);
+    }
+    Ok(arm)
+}
+
 pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'static str> {
     let spec = &ty["value"];
     let source = &from["value"];
@@ -148,25 +161,17 @@ pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'stat
                 && value.as_object().is_some_and(|obj| obj.len() == 2)
                 && source.as_array().is_some_and(|arms| arms.contains(tag))
             {
-                let arm = variants
-                    .iter()
-                    .find(|arm| *arm == tag)
-                    .or_else(|| variants.iter().find(|arm| accepts(arm, tag)))
-                    .ok_or("missing or invalid union alternative")?;
+                let arm = coercion_arm(variants, tag)?;
                 return Ok(tagged(arm, normalize(inner.clone(), arm, tag)?));
             }
-            let declared = variants.iter().find(|arm| *arm == from).or_else(|| {
-                if from["kind"] == "union" {
-                    return None;
-                }
-                let mut matching = variants.iter().filter(|arm| accepts(arm, from));
-                let arm = matching.next()?;
-                matching.next().is_none().then_some(arm)
-            });
-            let (arm, value) = if let Some(arm) = declared {
-                (arm, &value)
-            } else {
-                union_arm(&value, variants, false).ok_or("missing or invalid union alternative")?
+            // `none` fits every arm by type, so an ambiguous type falls back to the value.
+            let declared = (from["kind"] != "union")
+                .then(|| coercion_arm(variants, from).ok())
+                .flatten();
+            let (arm, value) = match declared {
+                Some(arm) => (arm, &value),
+                None => union_arm(&value, variants, false)
+                    .ok_or("missing or invalid union alternative")?,
             };
             Ok(tagged(arm, normalize(value.clone(), arm, from)?))
         }

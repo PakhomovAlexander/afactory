@@ -704,9 +704,14 @@ pub fn valid_refined_string(domain: &str, value: &str) -> bool {
                 && !value.chars().any(|c| c.is_whitespace() || c.is_control())
                 && value.split_once('@').is_some_and(|(local, domain)| {
                     !local.is_empty()
-                        && !domain.contains('@')
                         && domain.contains('.')
-                        && domain.split('.').all(|label| !label.is_empty())
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && label.chars().count() <= 63
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+                        })
                 })
         }
         "@std/types@1.Slug" => {

@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use afl_ir::{Ir, OwnerGroups};
 
 use super::{
-    Checkpoint, Control, Error, Program, Reducer, Result, State, Step, execution::AdmittedExecution,
+    Checkpoint, Control, Error, Program, Reducer, Result, RunBinding, State, Step,
+    execution::AdmittedExecution,
 };
 use crate::{
     approval, publication,
@@ -61,8 +62,14 @@ impl SourceExecution<'_> {
         if approval::encoding::hash(input_bytes) != run.inputs_digest {
             return Err(Error::PinMismatch);
         }
-        let mut state = Program::bind_ir(ir, binding.inputs, binding.policy, binding.env)?;
-        state.bind_actor(run, self.owners)?;
+        let mut state = Program::bind_ir(
+            ir,
+            binding.inputs,
+            binding.policy,
+            binding.env,
+            Some(RunBinding::Admitted(run)),
+        )?;
+        state.bind_owners(self.owners)?;
         let ops = ir.opcodes.iter().map(Step::from).collect::<Vec<_>>();
         let reducer = Reducer {
             replay: Some(BindingReplay {
@@ -392,8 +399,15 @@ workflow fold_replay {
             owners: &owners,
             inputs_bytes: None,
         };
-        let mut state = Program::bind_ir(&ir, &inputs, &policy_val, &empty).unwrap();
-        state.bind_actor(&run, &owners).unwrap();
+        let mut state = Program::bind_ir(
+            &ir,
+            &inputs,
+            &policy_val,
+            &empty,
+            Some(RunBinding::Admitted(&run)),
+        )
+        .unwrap();
+        state.bind_owners(&owners).unwrap();
         let ops = ir.opcodes.iter().map(Step::from).collect::<Vec<_>>();
         let reducer = Reducer {
             replay: Some(BindingReplay {
