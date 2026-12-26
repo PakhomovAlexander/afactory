@@ -408,7 +408,8 @@ fn handle_mediated_http_request(
         if key_lower == "content-length" {
             content_length = val.parse::<usize>().unwrap_or(0);
             if content_length > 16 * 1024 * 1024 {
-                let _ = client.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n");
+                let _ = client
+                    .write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n");
                 return;
             }
             continue;

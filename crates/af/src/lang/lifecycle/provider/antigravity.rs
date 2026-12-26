@@ -386,7 +386,9 @@ impl Antigravity<'_> {
                             if real_bearer_token.is_none() {
                                 real_bearer_token = fs::read_to_string(&src)
                                     .ok()
-                                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                                    .and_then(|s| {
+                                        serde_json::from_str::<serde_json::Value>(&s).ok()
+                                    })
                                     .and_then(|v| {
                                         v.get("access_token")
                                             .or_else(|| v.get("token"))

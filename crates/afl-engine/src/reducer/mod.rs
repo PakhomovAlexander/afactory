@@ -287,7 +287,9 @@ impl Program {
     fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
-        state.value_trust.insert("env".into(), "PolicyLiteral".into());
+        state
+            .value_trust
+            .insert("env".into(), "PolicyLiteral".into());
         if !policy.is_object() {
             return Err(Error::Invalid("policy bindings"));
         }

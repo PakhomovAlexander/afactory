@@ -796,7 +796,8 @@ impl Reducer<'_> {
             let output_trust = valid_trust_label(string(&fs_spec["output_trust"])?)?;
             let mut entries_meet_rank = trust_rank("Top")?;
             for entry in entries.values() {
-                entries_meet_rank = entries_meet_rank.min(trust_rank(string(&entry["source_trust"])?)?);
+                entries_meet_rank =
+                    entries_meet_rank.min(trust_rank(string(&entry["source_trust"])?)?);
             }
             if trust_rank(effective_trust)? > entries_meet_rank {
                 return Err(Error::Invalid(
