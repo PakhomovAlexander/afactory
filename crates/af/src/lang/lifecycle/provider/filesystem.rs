@@ -367,10 +367,7 @@ fn constrain_inference_request_body(
             }
         }
         if !had_cap {
-            obj.insert(
-                "max_completion_tokens".into(),
-                Value::from(per_choice_max),
-            );
+            obj.insert("max_completion_tokens".into(), Value::from(per_choice_max));
         }
     } else if path_only.ends_with(":generateContent")
         || path_only.ends_with(":streamGenerateContent")
@@ -426,10 +423,7 @@ fn parse_broker_usage_settlement(
     if !exit_ok || exceeded_budget {
         return None;
     }
-    let line = stderr_text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())?;
+    let line = stderr_text.lines().rev().find(|l| !l.trim().is_empty())?;
     let parsed = serde_json::from_str::<Value>(line).ok()?;
     if parsed.get("complete").and_then(Value::as_bool) != Some(true)
         || parsed.get("saw_terminal_usage").and_then(Value::as_bool) != Some(true)
@@ -3308,7 +3302,9 @@ for bad_req in (
         }
 
         // Input whose conservative upper bound exceeds remaining_tokens is refused.
-        assert!(constrain_inference_request_body("/backend-api/codex/responses", body, 40).is_err());
+        assert!(
+            constrain_inference_request_body("/backend-api/codex/responses", body, 40).is_err()
+        );
 
         let over = br#"{"model":"gpt-5","input":"hi","max_output_tokens":200}"#;
         assert!(constrain_inference_request_body("/v1/responses", over, 250).is_err());
@@ -3316,14 +3312,16 @@ for bad_req in (
         // Chat completions with multiple choices (n=3) must bound aggregate output across all choices.
         let chat = br#"{"model":"gpt-5","messages":[],"n":3}"#;
         let chat_rem_out = 400 - (chat.len() as u64 + 32);
-        let chat_bounded = constrain_inference_request_body("/v1/chat/completions", chat, 400).unwrap();
+        let chat_bounded =
+            constrain_inference_request_body("/v1/chat/completions", chat, 400).unwrap();
         let cv: Value = serde_json::from_slice(&chat_bounded).unwrap();
         assert_eq!(cv["max_completion_tokens"], chat_rem_out / 3);
         let chat_over = br#"{"model":"gpt-5","messages":[],"n":3,"max_completion_tokens":150}"#;
         assert!(constrain_inference_request_body("/v1/chat/completions", chat_over, 400).is_err());
 
         // Gemini standard and Cloud Code Assist (/v1internal:...) routes + candidateCount.
-        let gem = br#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":2}}"#;
+        let gem =
+            br#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":2}}"#;
         let gem_rem_out = 300 - (gem.len() as u64 + 32);
         let gem_bounded = constrain_inference_request_body(
             "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
@@ -3337,7 +3335,8 @@ for bad_req in (
         let cca = br#"{"project":"p","request":{"contents":[{"parts":[{"text":"hi"}]}]}}"#;
         let cca_rem_out = 300 - (cca.len() as u64 + 32);
         let cca_bounded =
-            constrain_inference_request_body("/v1internal:streamGenerateContent", cca, 300).unwrap();
+            constrain_inference_request_body("/v1internal:streamGenerateContent", cca, 300)
+                .unwrap();
         let ccav: Value = serde_json::from_slice(&cca_bounded).unwrap();
         assert_eq!(
             ccav["request"]["generationConfig"]["maxOutputTokens"],
