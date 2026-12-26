@@ -325,6 +325,17 @@ def _is_classifier_or_policy_path(path):
     return False
 
 
+def _unique_merge_base(root, base, head):
+    try:
+        raw = release_policy.reviewed_git(root, "merge-base", "--all", base, head)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    bases = [line.decode("ascii").strip() for line in raw.splitlines() if line.strip()]
+    if len(bases) == 1:
+        return bases[0]
+    return None
+
+
 def classify_pin_diff(root, base, head=None, *, fast_path_enabled=False, labels=()):
     """Classify a base..head diff using raw Git file modes and object identities."""
     release_policy.require_base_sha(base)
@@ -376,6 +387,36 @@ def classify_pin_diff(root, base, head=None, *, fast_path_enabled=False, labels=
         or (head_digests != base_digests)
     )
     pin_changed = evidence_touched or lock_unsafe_mode or af_table_changed
+    if pin_changed and head is not None and head_lock_valid:
+        # When main advanced with a release pin bump after an ordinary PR branched off,
+        # the 2-dot diff `base..head` sees the reverse of main's pin update even though
+        # the PR itself (`merge-base..head`) did not touch the release pin or evidence.
+        merge_base = _unique_merge_base(root, base, head)
+        if merge_base is not None and merge_base != base:
+            try:
+                mb_entries = raw_git_diff(root, merge_base, head)
+                mb_lock_text = _git_blob_from_rev(root, merge_base, str(LOCK)).decode("utf-8")
+                mb_af_table = tomli.loads(mb_lock_text).get("af")
+                mb_version, mb_digests = pin(mb_lock_text)
+                mb_paths = {entry["path"] for entry in mb_entries}
+                mb_evidence_touched = any(
+                    path == str(EVIDENCE) or path.startswith(str(EVIDENCE) + "/")
+                    for path in mb_paths
+                )
+                mb_lock_unsafe_mode = any(
+                    entry["path"] == str(LOCK)
+                    and (entry["status"] != "M" or entry["old_mode"] != "100644" or entry["new_mode"] != "100644")
+                    for entry in mb_entries
+                )
+                mb_af_changed = (
+                    (head_af_table != mb_af_table)
+                    or (head_version != mb_version)
+                    or (head_digests != mb_digests)
+                )
+                if not (mb_evidence_touched or mb_lock_unsafe_mode or mb_af_changed):
+                    pin_changed = False
+            except (OSError, ValueError, UnicodeDecodeError):
+                pass
     classifier_modified = any(_is_classifier_or_policy_path(path) for path in all_touched)
     label_set = set(labels or ())
     nobuild_requested = "nobuild" in label_set

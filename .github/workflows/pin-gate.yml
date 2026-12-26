@@ -44,11 +44,14 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_ref || '' }}
           HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request_target" ]; then
             git fetch --no-tags origin "refs/pull/$NUMBER/head"
+          elif [ "$EVENT_NAME" = "merge_group" ] && [ -n "$HEAD_REF" ]; then
+            git cat-file -e "$HEAD_SHA^{commit}" || git fetch --no-tags origin "$HEAD_REF" || true
           fi
           git cat-file -e "$HEAD_SHA^{commit}" || git fetch --no-tags origin "$HEAD_SHA"
       - name: Ensure release signature verifier is installed

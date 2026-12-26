@@ -10,8 +10,6 @@ on:
   workflow_run:
     workflows: ["CI", "PR report", "Pin Gate"]
     types: [requested, in_progress, completed]
-  workflow_job:
-    types: [queued, in_progress, completed]
   pull_request_target:
     types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
   merge_group:
@@ -22,9 +20,7 @@ permissions: {}
 jobs:
   resolve-candidate:
     name: resolve candidate SHA
-    if: >-
-      (vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow') != 'false' &&
-      (github.event_name != 'workflow_job' || contains(fromJSON('["CI","PR report","Pin Gate"]'), github.event.workflow_job.workflow_name))
+    if: (vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow') != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -82,16 +78,10 @@ jobs:
           AF_ENABLE_CANONICAL_VERDICT: ${{ vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow' }}
           AF_ENABLE_PIN_FAST_PATH: ${{ vars.AF_ENABLE_PIN_FAST_PATH || 'false' }}
           EVENT_NAME: ${{ github.event_name }}
-          JOB_STATUS: ${{ github.event.workflow_job.status || '' }}
         run: |
           set -euo pipefail
-          extra=()
-          if [ -n "$JOB_STATUS" ]; then
-            extra+=(--trigger-job-status "$JOB_STATUS")
-          fi
           python3 -I scripts/publish-gate-verdict.py publish \
             --event "$GITHUB_EVENT_PATH" \
             --event-name "$EVENT_NAME" \
             --repo "$GITHUB_REPOSITORY" \
-            "${extra[@]}" \
             --output "$RUNNER_TEMP/gate-verdict.json"

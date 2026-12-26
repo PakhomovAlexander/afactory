@@ -1696,6 +1696,58 @@ class TrustedPinClassifierAndReconciliation(unittest.TestCase):
             self.assertFalse(rec_pw['skip_extra_build'])
             self.assertEqual(rec_pw['verdict'], 'fail')
 
+    def test_unrebased_non_pin_pr_after_pin_bump_is_non_pin_while_real_downgrade_fails(self):
+        with fixture_umask():
+            # 1. Ordinary feature PR branches off base (0.2.0) and touches only README.md.
+            self.git('checkout', '-q', '-b', 'unrebased-feature', self.base_sha)
+            (self.repo / 'README.md').write_text('ordinary feature change\n')
+            self.git('add', 'README.md')
+            self.git('commit', '-qm', 'ordinary feature before pin bump')
+            feature_head = self.git('rev-parse', 'HEAD')
+
+            # 2. Main advances with a release pin bump (0.2.0 -> 0.3.0).
+            self.git('checkout', '-q', 'main')
+            self.assertEqual(self.helper('0.3.0').returncode, 0)
+            self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+            self.git('commit', '-qm', 'main pin bump to 0.3.0')
+            new_main_sha = self.git('rev-parse', 'HEAD')
+
+            # 3. Trusted Pin Gate on new_main_sha MUST classify the un-rebased feature PR as non_pin
+            #    (never false-failing as a pin downgrade!), while never taking fast path.
+            out_ok = self.root / 'unrebased-ok.json'
+            res_ok = self.run_script(
+                'python3', '-I', 'scripts/pin-classify.py',
+                '--repo', str(self.repo), '--base', new_main_sha, '--head', feature_head,
+                '--published-repo', 'fixture/repo', '--fast-path-enabled', 'true',
+                '--require-trusted-base', '--verify', '--output', str(out_ok),
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            rec_ok = json.loads(out_ok.read_text())
+            self.assertEqual(rec_ok['classification'], 'non_pin')
+            self.assertFalse(rec_ok['pin_changed'])
+            self.assertFalse(rec_ok['skip_extra_build'])
+            self.assertEqual(rec_ok['verdict'], 'pass')
+
+            # 4. A PR that merges new_main_sha and reverts .af/af.lock back to 0.2.0 MUST STILL fail closed!
+            self.git('checkout', '-q', '-b', 'real-revert-after-merge', new_main_sha)
+            (self.repo / '.af/af.lock').write_text(lock('0.2.0'))
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'revert pin after merging main')
+            revert_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+
+            out_bad = self.root / 'unrebased-bad.json'
+            res_bad = self.run_script(
+                'python3', '-I', 'scripts/pin-classify.py',
+                '--repo', str(self.repo), '--base', new_main_sha, '--head', revert_head,
+                '--published-repo', 'fixture/repo', '--fast-path-enabled', 'true',
+                '--require-trusted-base', '--verify', '--output', str(out_bad),
+            )
+            self.assertEqual(res_bad.returncode, 1)
+            rec_bad = json.loads(out_bad.read_text())
+            self.assertTrue(rec_bad['pin_changed'])
+            self.assertEqual(rec_bad['verdict'], 'fail')
+
     def test_pin_gate_workflow_enforces_trusted_base_and_object_only_fetch(self):
         wf = (SCRIPTS.parent / '.github/workflows/pin-gate.yml').read_text()
         self.assertIn('pull_request_target:', wf)

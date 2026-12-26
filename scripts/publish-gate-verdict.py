@@ -40,6 +40,28 @@ GENERATION_STATE_SCHEMA = "af.gate-verdict-generation/1"
 SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
+MERGE_QUEUE_REF_RE = re.compile(
+    r"^(?:refs/heads/)?gh-readonly-queue/(.+)/pr-([1-9][0-9]*)-([0-9a-f]{40}(?:[0-9a-f]{24})?)$"
+)
+PIN_SURFACE_PATHS = (
+    ".af/af.lock",
+    "CHANGELOG.md",
+    ".af/release-checksums",
+    "crates/af/keys/release.pub",
+    "scripts/af-pin.py",
+    "scripts/pin-classify.py",
+    "scripts/publish-gate-verdict.py",
+    "scripts/release_policy.py",
+    "scripts/devrec_records.py",
+    "scripts/performance/perflab/__init__.py",
+    "scripts/performance/perflab/_vendor",
+    "scripts/vendor/devrec",
+    ".github/workflows/ci.yml",
+    ".github/workflows/validate.yml",
+    ".github/workflows/pin-gate.yml",
+    ".github/workflows/gate-verdict.yml",
+    ".github/workflows/pr-report.yml",
+)
 TRUSTED_RUN_TITLE_WORKFLOWS = {
     ".github/workflows/pin-gate.yml": {
         "events": frozenset({"pull_request_target", "merge_group"}),
@@ -251,8 +273,6 @@ def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfi
                 return False, None
             if tj.get("target_head_sha") and tj["target_head_sha"] != head_sha:
                 return False, None
-            if tj.get("target_base_sha") and base_sha and tj["target_base_sha"] != base_sha:
-                return False, None
         elif event_kind == "merge_group":
             if tj.get("event") and tj["event"] != "merge_group":
                 return False, None
@@ -274,8 +294,6 @@ def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfi
                 return False, None
             if tj.get("target_head_sha") and tj["target_head_sha"] != head_sha:
                 return False, None
-            if tj.get("target_base_sha") and base_sha and tj["target_base_sha"] != base_sha:
-                return False, None
             rep_run = snapshot.get("pr_report")
             if isinstance(rep_run, dict) and rep_run.get("run_id") is not None and tj_key is not None:
                 latest_key = (int(rep_run["run_id"]), int(rep_run.get("run_attempt", 1)))
@@ -290,8 +308,6 @@ def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfi
             for inc in mg.get("included_prs") or []:
                 if isinstance(inc, dict) and inc.get("number") == int(tj_pr):
                     if tj.get("target_head_sha") and tj["target_head_sha"] != inc.get("head_sha"):
-                        return False, None
-                    if tj.get("target_base_sha") and inc.get("base_sha") and tj["target_base_sha"] != inc.get("base_sha"):
                         return False, None
                     rep_run = inc.get("pr_report")
                     if isinstance(rep_run, dict) and rep_run.get("run_id") is not None and tj_key is not None:
@@ -359,6 +375,13 @@ def advance_generation(
             "last_published_status": None,
             "last_published_conclusion": None,
         }
+        if event_kind == "merge_group" and SHA_RE.fullmatch(snapshot.get("base_sha") or ""):
+            state["base_sha"] = snapshot["base_sha"]
+            mg_meta = snapshot.get("merge_group") or {}
+            if mg_meta.get("head_ref"):
+                state["head_ref"] = mg_meta["head_ref"]
+            if mg_meta.get("base_ref"):
+                state["base_ref"] = mg_meta["base_ref"]
         return state, True, False
 
     prev_gen = int(previous_state.get("generation", 1))
@@ -408,6 +431,17 @@ def advance_generation(
         "last_published_status": previous_state.get("last_published_status"),
         "last_published_conclusion": previous_state.get("last_published_conclusion"),
     }
+    if event_kind == "merge_group":
+        persisted_base = snapshot.get("base_sha") or previous_state.get("base_sha") or ""
+        if SHA_RE.fullmatch(persisted_base):
+            new_state["base_sha"] = persisted_base
+        mg_meta = snapshot.get("merge_group") or {}
+        persisted_head_ref = mg_meta.get("head_ref") or previous_state.get("head_ref") or ""
+        if persisted_head_ref:
+            new_state["head_ref"] = persisted_head_ref
+        persisted_base_ref = mg_meta.get("base_ref") or previous_state.get("base_ref") or ""
+        if persisted_base_ref:
+            new_state["base_ref"] = persisted_base_ref
     return new_state, advanced, invalidated_prior_success
 
 
@@ -475,21 +509,71 @@ def _evaluate_pin_gate(snapshot):
             "pin_fast_path_satisfied": False,
             "reasons": ["trusted Pin Gate succeeded without a valid af.pin-gate-receipt/1 artifact"],
         }
-    if receipt.get("head_sha") != head_sha or receipt.get("base_sha") != base_sha:
+    event_kind = snapshot.get("event_kind", "pull_request")
+    if receipt.get("head_sha") != head_sha:
         return {
             "state": "failure",
             "pin_changed": bool(receipt.get("pin_changed", False)),
             "pin_fast_path_satisfied": False,
-            "reasons": ["trusted Pin Gate receipt base/head SHA does not match candidate"],
+            "reasons": ["trusted Pin Gate receipt head SHA does not match candidate"],
         }
-    if receipt.get("trusted_base_sha") != base_sha:
+    if receipt.get("trusted_base_sha") != receipt.get("base_sha"):
         return {
             "state": "failure",
             "pin_changed": bool(receipt.get("pin_changed", False)),
             "pin_fast_path_satisfied": False,
-            "reasons": ["trusted Pin Gate did not execute from the exact base commit"],
+            "reasons": ["trusted Pin Gate did not execute from the exact receipt base commit"],
         }
-    if repo and receipt.get("repository") and receipt.get("repository") != repo:
+    if event_kind == "merge_group":
+        if receipt.get("base_sha") != base_sha or receipt.get("trusted_base_sha") != base_sha:
+            return {
+                "state": "failure",
+                "pin_changed": bool(receipt.get("pin_changed", False)),
+                "pin_fast_path_satisfied": False,
+                "reasons": ["trusted Pin Gate receipt base SHA does not match merge_group base"],
+            }
+    else:
+        if receipt.get("event_name") == "merge_group":
+            return {
+                "state": "failure",
+                "pin_changed": bool(receipt.get("pin_changed", False)),
+                "pin_fast_path_satisfied": False,
+                "reasons": ["merge_group Pin Gate receipt cannot satisfy a pull_request"],
+            }
+        pr_num = (snapshot.get("pr") or {}).get("number")
+        if pr_num is not None and receipt.get("pr_number") is not None and receipt.get("pr_number") != pr_num:
+            return {
+                "state": "failure",
+                "pin_changed": bool(receipt.get("pin_changed", False)),
+                "pin_fast_path_satisfied": False,
+                "reasons": ["trusted Pin Gate receipt pr_number does not match pull_request"],
+            }
+        run_head_sha = pin_gate.get("run_head_sha")
+        if run_head_sha and receipt.get("base_sha") != run_head_sha:
+            return {
+                "state": "failure",
+                "pin_changed": bool(receipt.get("pin_changed", False)),
+                "pin_fast_path_satisfied": False,
+                "reasons": ["trusted Pin Gate receipt base SHA differs from workflow run base commit"],
+            }
+        if base_sha and receipt.get("base_sha") != base_sha:
+            if pin_gate.get("base_ancestry_valid") is not True:
+                return {
+                    "state": "failure",
+                    "pin_changed": bool(receipt.get("pin_changed", False)),
+                    "pin_fast_path_satisfied": False,
+                    "reasons": ["trusted Pin Gate receipt base SHA is not a verified ancestor of current PR base"],
+                }
+            if receipt.get("pin_changed") and pin_gate.get("base_advance_touched_pin_surface"):
+                return {
+                    "state": "failure",
+                    "pin_changed": True,
+                    "pin_fast_path_satisfied": False,
+                    "reasons": [
+                        "base branch modified pin or policy files since Pin Gate ran; rerun Pin Gate on current base"
+                    ],
+                }
+    if repo and receipt.get("repository") != repo:
         return {
             "state": "failure",
             "pin_changed": bool(receipt.get("pin_changed", False)),
@@ -649,6 +733,12 @@ def _evaluate_ci_run(snapshot, *, pin_fast_path_satisfied):
                     ],
                 }
         for name, job in sorted(by_name.items()):
+            if job.get("status") in IN_PROGRESS_STATUSES:
+                return {
+                    "state": "in_progress",
+                    "mode": "full-ci",
+                    "reasons": [f"CI job {name!r} is {job.get('status')}"],
+                }
             if job.get("conclusion") in FAILURE_CONCLUSIONS:
                 return {
                     "state": "failure",
@@ -694,8 +784,16 @@ def _evaluate_single_pr_report(repo, pr_meta, pr_report):
         return "failure", [f"PR #{pr_num}: PR report receipt pr_number mismatch"]
     if receipt.get("head_sha") != pr_head:
         return "failure", [f"PR #{pr_num}: PR report receipt head_sha differs from current PR head"]
+    run_head_sha = pr_report.get("run_head_sha")
+    if run_head_sha and receipt.get("base_sha") != run_head_sha:
+        return "failure", [
+            f"PR #{pr_num}: PR report receipt base_sha differs from workflow run base commit"
+        ]
     if pr_base and receipt.get("base_sha") != pr_base:
-        return "failure", [f"PR #{pr_num}: PR report receipt base_sha differs from PR base"]
+        if pr_report.get("base_ancestry_valid") is not True:
+            return "failure", [
+                f"PR #{pr_num}: PR report receipt base_sha differs from PR base and is not a verified ancestor"
+            ]
     if receipt.get("body_sha256") != pr_body_digest:
         return "failure", [
             f"PR #{pr_num}: PR description changed since PR report ran (stale body digest)"
@@ -730,6 +828,17 @@ def _evaluate_pr_reports(snapshot):
         mg = snapshot.get("merge_group")
         if not isinstance(mg, dict):
             return {"state": "failure", "reasons": ["missing merge_group metadata"]}
+        if mg.get("base_sha_pending"):
+            return {
+                "state": "in_progress",
+                "prs_checked": [],
+                "reasons": ["merge_group base_sha pending Pin Gate or merge_group event"],
+            }
+        if mg.get("compare_truncated"):
+            return {
+                "state": "failure",
+                "reasons": ["merge_group commit comparison was truncated; cannot prove complete PR provenance"],
+            }
         unmapped = mg.get("unmapped_commits") or []
         if unmapped:
             return {
@@ -754,6 +863,11 @@ def _evaluate_pr_reports(snapshot):
                 return {
                     "state": "failure",
                     "reasons": [f"PR #{pr['number']}: closed unmerged PR cannot satisfy merge_group"],
+                }
+            if pr.get("head_sha_mismatch"):
+                return {
+                    "state": "failure",
+                    "reasons": [f"PR #{pr['number']}: live PR head_sha differs from commit included in merge_group"],
                 }
             checked_numbers.append(pr["number"])
             st, reasons = _evaluate_single_pr_report(repo, pr, pr.get("pr_report"))
@@ -964,8 +1078,12 @@ def _list_gate_verdict_check_runs(repo, head_sha, *, api_caller=None):
         )
         batch = data.get("check_runs") or []
         for cr in batch:
-            if isinstance(cr, dict) and cr.get("name") == CHECK_RUN_NAME:
-                runs.append(cr)
+            if not isinstance(cr, dict) or cr.get("name") != CHECK_RUN_NAME:
+                continue
+            app = cr.get("app")
+            if isinstance(app, dict) and app.get("slug") and app.get("slug") != "github-actions":
+                continue
+            runs.append(cr)
         total_count = data.get("total_count")
         if len(batch) < per_page:
             break
@@ -1078,6 +1196,73 @@ def _collect_ci_attempt_jobs(repo, run_id, current_attempt, *, api_caller=None):
     return list(latest_by_name.values()) + duplicates
 
 
+def _is_pin_surface_path(path):
+    if not isinstance(path, str) or not path:
+        return False
+    for prefix in PIN_SURFACE_PATHS:
+        if path == prefix or path.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _check_base_ancestry(repo, run_base_sha, target_base_sha, *, api_caller=None, check_pin_surface=False):
+    """Verify whether `run_base_sha` is equal to or a true ancestor of `target_base_sha`.
+
+    When `main` advances from M1 to M2 after a `pull_request_target` workflow ran on M1,
+    `compare/M1...M2` reports `status in ("ahead", "identical")` with M1 as an ancestor of M2.
+    Diverged/behind/retargeted bases fail closed. When `check_pin_surface=True`, also detect
+    whether M1..M2 modified pin, changelog, release key, or trusted policy paths.
+    """
+    if not target_base_sha or run_base_sha == target_base_sha:
+        return {"valid": True, "pin_surface_changed": False}
+    if not SHA_RE.fullmatch(run_base_sha or "") or not SHA_RE.fullmatch(target_base_sha or ""):
+        return {"valid": False, "pin_surface_changed": True}
+    caller = api_caller or _gh_api_json
+    try:
+        compare = caller(f"repos/{repo}/compare/{run_base_sha}...{target_base_sha}")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {"valid": False, "pin_surface_changed": True}
+    if not isinstance(compare, dict) or compare.get("status") not in ("ahead", "identical"):
+        return {"valid": False, "pin_surface_changed": True}
+    pin_surface_changed = False
+    if check_pin_surface:
+        files = compare.get("files")
+        if isinstance(files, list):
+            if len(files) >= 300:
+                pin_surface_changed = True
+            else:
+                for entry in files:
+                    if not isinstance(entry, dict):
+                        pin_surface_changed = True
+                        break
+                    if _is_pin_surface_path(entry.get("filename")) or _is_pin_surface_path(
+                        entry.get("previous_filename")
+                    ):
+                        pin_surface_changed = True
+                        break
+        elif compare.get("pin_surface_changed"):
+            pin_surface_changed = True
+    return {"valid": True, "pin_surface_changed": pin_surface_changed}
+
+
+def _normalize_pr_state(live_pr):
+    raw_state = str((live_pr or {}).get("state", "open")).strip().lower()
+    if raw_state == "open":
+        return "OPEN"
+    if raw_state == "merged" or live_pr.get("merged") is True or live_pr.get("merged_at"):
+        return "MERGED"
+    return "CLOSED"
+
+
+def _parse_merge_queue_ref(head_ref):
+    if not isinstance(head_ref, str):
+        return None, None, None
+    m = MERGE_QUEUE_REF_RE.fullmatch(head_ref.strip())
+    if not m:
+        return None, None, None
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
 def _latest_pr_target_run(
     repo,
     workflow_file,
@@ -1085,23 +1270,37 @@ def _latest_pr_target_run(
     pr_number,
     pr_head_sha,
     pr_base_sha,
+    pr_base_ref="",
     artifact_prefix,
     artifact_file,
+    check_pin_surface=False,
     api_caller=None,
     artifact_loader=None,
 ):
     """Find the newest `pull_request_target` run belonging specifically to `(pr_number, pr_head_sha)`.
 
-    Under `pull_request_target`, every PR targeting the same `main` commit shares `head_sha == pr_base_sha`.
-    We therefore match by trusted `display_title` (`#pr:<num>:<head_sha>`) and fallback artifact/PR
-    metadata, never attributing PR B's run to PR A.
+    Under `pull_request_target`, every PR targeting the same `main` commit shares `head_sha == base_sha`,
+    and `main` may advance to a newer commit while the PR remains open or enters `merge_group`.
+    We therefore match strictly by trusted `display_title` (`#pr:<num>:<head_sha>`), base branch ref,
+    and verified base-commit ancestry — never attributing PR B's run to PR A and never deadlocking
+    when `main` fast-forwards.
     """
     caller = api_caller or _gh_api_json
     loader = artifact_loader or (lambda r, rid, name, fn: _download_json_artifact(r, rid, name, fn, api_caller=caller))
     wf_path = f".github/workflows/{workflow_file}"
-    data = caller(f"repos/{repo}/actions/workflows/{workflow_file}/runs?event=pull_request_target&per_page=100")
+    all_runs = []
+    per_page = 100
+    for page in range(1, 11):
+        suffix = "" if page == 1 else f"&page={page}"
+        data = caller(
+            f"repos/{repo}/actions/workflows/{workflow_file}/runs?event=pull_request_target&per_page={per_page}{suffix}"
+        )
+        batch = data.get("workflow_runs") or []
+        all_runs.extend(batch)
+        if len(batch) < per_page:
+            break
     candidates = sorted(
-        data.get("workflow_runs", []),
+        all_runs,
         key=lambda r: (int(r["id"]), int(r.get("run_attempt", 1))),
         reverse=True,
     )
@@ -1109,6 +1308,8 @@ def _latest_pr_target_run(
         if run.get("event") not in (None, "pull_request_target"):
             continue
         if run.get("path") and run.get("path") != wf_path:
+            continue
+        if pr_base_ref and run.get("head_branch") and run.get("head_branch") != pr_base_ref:
             continue
         run_attempt = int(run.get("run_attempt", 1))
         artifact_name = f"{artifact_prefix}{run['id']}-{run_attempt}"
@@ -1120,21 +1321,28 @@ def _latest_pr_target_run(
         if kind == "pr":
             if title_pr != pr_number or title_head != pr_head_sha:
                 continue
-            if pr_base_sha and run.get("head_sha") != pr_base_sha:
-                continue
+            anc = _check_base_ancestry(
+                repo,
+                run.get("head_sha") or "",
+                pr_base_sha or "",
+                api_caller=caller,
+                check_pin_surface=check_pin_surface,
+            )
             receipt = loader(repo, run["id"], artifact_name, artifact_file)
             return {
                 "run_id": run["id"],
                 "run_attempt": run_attempt,
                 "status": run.get("status"),
                 "conclusion": run.get("conclusion"),
+                "run_head_sha": run.get("head_sha"),
+                "run_head_branch": run.get("head_branch"),
+                "base_ancestry_valid": anc["valid"],
+                "base_advance_touched_pin_surface": anc["pin_surface_changed"],
                 "receipt": receipt,
             }
         if kind == "mg":
             continue
-        # Legacy fallback (before trusted run-name): require base SHA match AND explicit PR binding.
-        if pr_base_sha and run.get("head_sha") != pr_base_sha:
-            continue
+        # Legacy fallback (before trusted run-name): require explicit PR binding and verified base ancestry.
         pr_nums = {
             item.get("number")
             for item in (run.get("pull_requests") or [])
@@ -1143,23 +1351,167 @@ def _latest_pr_target_run(
         receipt = loader(repo, run["id"], artifact_name, artifact_file)
         if isinstance(receipt, dict):
             if receipt.get("pr_number") == pr_number and receipt.get("head_sha") == pr_head_sha:
+                anc = _check_base_ancestry(
+                    repo,
+                    run.get("head_sha") or "",
+                    pr_base_sha or "",
+                    api_caller=caller,
+                    check_pin_surface=check_pin_surface,
+                )
                 return {
                     "run_id": run["id"],
                     "run_attempt": run_attempt,
                     "status": run.get("status"),
                     "conclusion": run.get("conclusion"),
+                    "run_head_sha": run.get("head_sha"),
+                    "run_head_branch": run.get("head_branch"),
+                    "base_ancestry_valid": anc["valid"],
+                    "base_advance_touched_pin_surface": anc["pin_surface_changed"],
                     "receipt": receipt,
                 }
             continue
         if pr_number in pr_nums:
+            anc = _check_base_ancestry(
+                repo,
+                run.get("head_sha") or "",
+                pr_base_sha or "",
+                api_caller=caller,
+                check_pin_surface=check_pin_surface,
+            )
             return {
                 "run_id": run["id"],
                 "run_attempt": run_attempt,
                 "status": run.get("status"),
                 "conclusion": run.get("conclusion"),
+                "run_head_sha": run.get("head_sha"),
+                "run_head_branch": run.get("head_branch"),
+                "base_ancestry_valid": anc["valid"],
+                "base_advance_touched_pin_surface": anc["pin_surface_changed"],
                 "receipt": None,
             }
     return None
+
+
+def _list_compare_commits(repo, base_sha, head_sha, *, api_caller=None):
+    """Fetch all commits in `base_sha...head_sha`, detecting truncation fail-closed."""
+    caller = api_caller or _gh_api_json
+    compare = caller(f"repos/{repo}/compare/{base_sha}...{head_sha}")
+    if not isinstance(compare, dict):
+        return [], True
+    commits = list(compare.get("commits") or [])
+    total = compare.get("total_commits")
+    if isinstance(total, int) and total > len(commits):
+        seen = {c.get("sha") for c in commits if isinstance(c, dict)}
+        for page in range(2, 11):
+            extra = caller(f"repos/{repo}/compare/{base_sha}...{head_sha}?per_page=100&page={page}")
+            batch = (extra.get("commits") or []) if isinstance(extra, dict) else []
+            added = 0
+            for item in batch:
+                if isinstance(item, dict) and item.get("sha") not in seen:
+                    commits.append(item)
+                    seen.add(item["sha"])
+                    added += 1
+            if not batch or added == 0 or len(commits) >= total:
+                break
+        if len(commits) < total:
+            return commits, True
+    return commits, False
+
+
+def _list_commit_pulls(repo, sha, *, api_caller=None):
+    caller = api_caller or _gh_api_json
+    pulls = caller(f"repos/{repo}/commits/{sha}/pulls")
+    if not isinstance(pulls, list):
+        return []
+    result = list(pulls)
+    if len(pulls) >= 100:
+        seen = {item.get("number") for item in result if isinstance(item, dict)}
+        for page in range(2, 11):
+            batch = caller(f"repos/{repo}/commits/{sha}/pulls?per_page=100&page={page}")
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if isinstance(item, dict) and item.get("number") not in seen:
+                    result.append(item)
+                    seen.add(item.get("number"))
+            if len(batch) < 100:
+                break
+    return result
+
+
+def _resolve_merge_group_prs_graphql(repo, base_ref, base_sha, head_sha, compare_shas, *, api_caller=None):
+    """Authoritative GraphQL mergeQueue fallback for squash/rebase merge queues."""
+    if not base_ref or "/" not in repo:
+        return None
+    caller = api_caller or _gh_api_json
+    owner, name = repo.split("/", 1)
+    query = (
+        "query($owner:String!,$name:String!,$branch:String!){"
+        "repository(owner:$owner,name:$name){"
+        "mergeQueue(branch:$branch){"
+        "entries(first:100){nodes{position headCommit{oid} baseCommit{oid} "
+        "pullRequest{number state mergedAt headRefOid baseRefName}}}"
+        "}}}"
+    )
+    try:
+        resp = caller(
+            "graphql",
+            method="POST",
+            body={"query": query, "variables": {"owner": owner, "name": name, "branch": base_ref}},
+        )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    if not isinstance(resp, dict) or resp.get("errors"):
+        return None
+    nodes = (
+        (((resp.get("data") or {}).get("repository") or {}).get("mergeQueue") or {})
+        .get("entries", {})
+        .get("nodes")
+    )
+    if not isinstance(nodes, list) or not nodes:
+        return None
+    target_entry = None
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        hc = (node.get("headCommit") or {}).get("oid")
+        bc = (node.get("baseCommit") or {}).get("oid")
+        if hc == head_sha and bc == base_sha:
+            target_entry = node
+            break
+    if target_entry is None or type(target_entry.get("position")) is not int:
+        return None
+    target_pos = target_entry["position"]
+    selected = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        pos = node.get("position")
+        bc = (node.get("baseCommit") or {}).get("oid")
+        if type(pos) is int and pos <= target_pos and bc == base_sha:
+            selected.append(node)
+    selected.sort(key=lambda n: n["position"])
+    if not selected or [n["position"] for n in selected] != list(range(1, target_pos + 1)):
+        return None
+    resolved = {}
+    for node in selected:
+        hc = (node.get("headCommit") or {}).get("oid")
+        if hc and hc not in compare_shas:
+            return None
+        pr = node.get("pullRequest")
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int:
+            return None
+        pr_base_ref = pr.get("baseRefName")
+        if pr_base_ref and pr_base_ref != base_ref:
+            return None
+        pr_state = str(pr.get("state") or "").upper()
+        if pr_state == "CLOSED" and not pr.get("mergedAt"):
+            return None
+        pr_head_oid = pr.get("headRefOid")
+        if not SHA_RE.fullmatch(pr_head_oid or ""):
+            return None
+        resolved[pr["number"]] = pr_head_oid
+    return resolved or None
 
 
 def _collect_merge_group_snapshot(
@@ -1168,6 +1520,7 @@ def _collect_merge_group_snapshot(
     head_sha,
     head_ref,
     *,
+    base_ref="",
     fast_path_enabled=False,
     mode="shadow",
     api_caller=None,
@@ -1175,31 +1528,113 @@ def _collect_merge_group_snapshot(
 ):
     caller = api_caller or _gh_api_json
     loader = artifact_loader or (lambda r, rid, pref, fn: _download_json_artifact(r, rid, pref, fn, api_caller=caller))
-    compare = caller(f"repos/{repo}/compare/{base_sha}...{head_sha}")
-    pr_map = {}
-    unmapped = []
-    for commit in compare.get("commits", []):
+    target_base_ref = (base_ref or "").removeprefix("refs/heads/")
+    if not target_base_ref:
+        parsed_ref, _, _ = _parse_merge_queue_ref(head_ref)
+        if parsed_ref:
+            target_base_ref = parsed_ref
+
+    all_commits, compare_truncated = _list_compare_commits(repo, base_sha, head_sha, api_caller=caller)
+    commits_by_sha = {
+        c["sha"]: c for c in all_commits if isinstance(c, dict) and isinstance(c.get("sha"), str)
+    }
+    compare_shas = set(commits_by_sha)
+
+    # Strict REST provenance: keep only open/merged PRs on the target base branch whose head commit
+    # is actually present in this merge_group diff, then verify every commit (including merge commits)
+    # is covered by those qualified PRs.
+    qualified_prs = {}  # pr_num -> {"head_sha": Optional[str], "direct_commits": set[str]}
+    for commit in all_commits:
         sha = commit["sha"]
-        parents = commit.get("parents") or []
-        pulls = caller(f"repos/{repo}/commits/{sha}/pulls")
-        if not pulls:
-            if len(parents) <= 1:
-                unmapped.append(sha)
-            continue
+        pulls = _list_commit_pulls(repo, sha, api_caller=caller)
         for item in pulls:
-            pr_map[item["number"]] = item
+            if not isinstance(item, dict) or type(item.get("number")) is not int:
+                continue
+            item_state = _normalize_pr_state(item)
+            if item_state == "CLOSED":
+                continue
+            item_base_ref = (item.get("base") or {}).get("ref") or ""
+            if target_base_ref and item_base_ref and item_base_ref != target_base_ref:
+                continue
+            item_head_sha = (item.get("head") or {}).get("sha") or ""
+            if item_head_sha and item_head_sha not in compare_shas:
+                continue
+            entry = qualified_prs.setdefault(
+                item["number"], {"head_sha": item_head_sha or None, "direct_commits": set()}
+            )
+            if item_head_sha and not entry["head_sha"]:
+                entry["head_sha"] = item_head_sha
+            entry["direct_commits"].add(sha)
+
+    covered_shas = set()
+    for info in qualified_prs.values():
+        covered_shas.update(info["direct_commits"])
+        stack = [info["head_sha"]] if info["head_sha"] in commits_by_sha else []
+        while stack:
+            cur = stack.pop()
+            if cur in covered_shas:
+                continue
+            covered_shas.add(cur)
+            for parent in commits_by_sha[cur].get("parents") or []:
+                psha = parent.get("sha") if isinstance(parent, dict) else None
+                if psha in commits_by_sha and psha not in covered_shas:
+                    stack.append(psha)
+
+    # Spine merge commits are covered ONLY when every non-first parent is covered (and first parent
+    # is base_sha or covered). Unattributed merge commits remain unmapped and fail closed.
+    progress = True
+    while progress:
+        progress = False
+        for sha, commit in commits_by_sha.items():
+            if sha in covered_shas:
+                continue
+            parents = [
+                p.get("sha") for p in (commit.get("parents") or []) if isinstance(p, dict) and p.get("sha")
+            ]
+            if len(parents) < 2:
+                continue
+            first_ok = parents[0] == base_sha or parents[0] in covered_shas
+            rest_ok = all(p in covered_shas for p in parents[1:])
+            if first_ok and rest_ok:
+                covered_shas.add(sha)
+                progress = True
+
+    unmapped = [c["sha"] for c in all_commits if c["sha"] not in covered_shas]
+    provenance_source = "rest"
+    resolved_pr_heads = {num: info["head_sha"] for num, info in qualified_prs.items()}
+
+    if unmapped and not compare_truncated and target_base_ref:
+        gql_prs = _resolve_merge_group_prs_graphql(
+            repo, target_base_ref, base_sha, head_sha, compare_shas, api_caller=caller
+        )
+        if gql_prs:
+            resolved_pr_heads = gql_prs
+            unmapped = []
+            provenance_source = "graphql"
+
     included_prs = []
-    for pr_num in sorted(pr_map):
+    for pr_num in sorted(resolved_pr_heads):
         live_pr = caller(f"repos/{repo}/pulls/{pr_num}")
-        pr_head = live_pr["head"]["sha"]
-        pr_base = live_pr["base"]["sha"]
+        live_head = live_pr["head"]["sha"]
+        live_base_ref = (live_pr.get("base") or {}).get("ref") or target_base_ref
+        expected_head = resolved_pr_heads[pr_num]
+        if provenance_source == "rest" and not expected_head:
+            # Minimal commits/{sha}/pulls payload lacked head.sha; require live head to be in compare.
+            if live_head not in compare_shas:
+                expected_head = ""
+        head_sha_mismatch = bool(
+            (expected_head and live_head != expected_head)
+            or (provenance_source == "rest" and live_head not in compare_shas)
+        )
+        pr_head = expected_head or live_head
         pr_body_dig = body_sha256(live_pr.get("body") or "")
         pr_report_info = _latest_pr_target_run(
             repo,
             "pr-report.yml",
             pr_number=pr_num,
             pr_head_sha=pr_head,
-            pr_base_sha=pr_base,
+            pr_base_sha=base_sha,
+            pr_base_ref=live_base_ref,
             artifact_prefix=f"pr-report-receipt-{pr_num}-",
             artifact_file="pr-report-receipt.json",
             api_caller=caller,
@@ -1207,10 +1642,12 @@ def _collect_merge_group_snapshot(
         )
         included_prs.append({
             "number": pr_num,
-            "base_sha": pr_base,
+            "base_sha": base_sha,
+            "base_ref": live_base_ref,
             "head_sha": pr_head,
             "body_sha256": pr_body_dig,
-            "state": live_pr.get("state", "open"),
+            "state": _normalize_pr_state(live_pr),
+            "head_sha_mismatch": head_sha_mismatch,
             "pr_report": pr_report_info,
         })
     ci_run_raw = _latest_workflow_run(repo, "ci.yml", head_sha, event="merge_group", api_caller=caller)
@@ -1255,8 +1692,11 @@ def _collect_merge_group_snapshot(
         "ci_run": ci_run,
         "merge_group": {
             "base_sha": base_sha,
+            "base_ref": target_base_ref,
             "head_sha": head_sha,
             "head_ref": head_ref,
+            "compare_truncated": compare_truncated,
+            "provenance_source": provenance_source,
             "included_prs": included_prs,
             "unmapped_commits": unmapped,
         },
@@ -1279,6 +1719,7 @@ def _collect_pull_request_snapshot(
     if live_pr is None:
         live_pr = caller(f"repos/{repo}/pulls/{pr_number}")
     base_sha = live_pr["base"]["sha"]
+    base_ref = (live_pr.get("base") or {}).get("ref") or ""
     head_sha = live_pr["head"]["sha"]
     labels = [item["name"] for item in (live_pr.get("labels") or []) if isinstance(item, dict)]
     ci_run_raw = _latest_workflow_run(repo, "ci.yml", head_sha, event="pull_request", api_caller=caller)
@@ -1301,8 +1742,10 @@ def _collect_pull_request_snapshot(
         pr_number=live_pr["number"],
         pr_head_sha=head_sha,
         pr_base_sha=base_sha,
+        pr_base_ref=base_ref,
         artifact_prefix=f"pin-gate-receipt-pr-{live_pr['number']}-",
         artifact_file="pin-gate-receipt.json",
+        check_pin_surface=True,
         api_caller=caller,
         artifact_loader=loader,
     )
@@ -1312,6 +1755,7 @@ def _collect_pull_request_snapshot(
         pr_number=live_pr["number"],
         pr_head_sha=head_sha,
         pr_base_sha=base_sha,
+        pr_base_ref=base_ref,
         artifact_prefix=f"pr-report-receipt-{live_pr['number']}-",
         artifact_file="pr-report-receipt.json",
         api_caller=caller,
@@ -1330,6 +1774,7 @@ def _collect_pull_request_snapshot(
         "pr": {
             "number": live_pr["number"],
             "base_sha": base_sha,
+            "base_ref": base_ref,
             "head_sha": head_sha,
             "body_sha256": body_sha256(live_pr.get("body") or ""),
             "draft": bool(live_pr.get("draft", False)),
@@ -1362,6 +1807,7 @@ def _resolve_event_target(repo, payload, *, event_name="", api_caller=None):
         return {
             "kind": "merge_group",
             "base_sha": base_sha,
+            "base_ref": mg.get("base_ref", ""),
             "head_sha": head_sha,
             "head_ref": mg.get("head_ref", ""),
             "trigger_job": None,
@@ -1389,6 +1835,24 @@ def _resolve_event_target(repo, payload, *, event_name="", api_caller=None):
                 "event": run_event,
                 "head_sha": wf_head_sha,
             }
+        else:
+            run_status = wf_run.get("status")
+            action = payload.get("action")
+            effective_run_status = (
+                run_status
+                if run_status in IN_PROGRESS_STATUSES
+                else (action if action in IN_PROGRESS_STATUSES else None)
+            )
+            if effective_run_status in IN_PROGRESS_STATUSES and wf_run.get("id") is not None:
+                trigger_job = {
+                    "workflow_path": wf_path,
+                    "workflow_name": wf_run.get("name") or "",
+                    "run_id": int(wf_run["id"]),
+                    "run_attempt": int(wf_run.get("run_attempt") or 1),
+                    "status": effective_run_status,
+                    "event": run_event,
+                    "head_sha": wf_head_sha,
+                }
 
         if run_event == "merge_group":
             if wf_path and wf_path not in MERGE_GROUP_WORKFLOW_PATHS:
@@ -1406,6 +1870,7 @@ def _resolve_event_target(repo, payload, *, event_name="", api_caller=None):
             return {
                 "kind": "merge_group",
                 "base_sha": None,
+                "base_ref": "",
                 "head_sha": wf_head_sha,
                 "head_ref": wf_run.get("head_branch", ""),
                 "trigger_job": trigger_job,
@@ -1480,9 +1945,15 @@ def _resolve_event_target(repo, payload, *, event_name="", api_caller=None):
                     "trigger_job": trigger_job,
                 }
             pulls = caller(f"repos/{repo}/commits/{wf_head_sha}/pulls")
-            for item in (pulls or []):
-                if not isinstance(item, dict) or item.get("number") is None:
-                    continue
+            # Prefer open PRs whose head matches wf_head_sha before falling back.
+            ordered_pulls = sorted(
+                [p for p in (pulls or []) if isinstance(p, dict) and p.get("number") is not None],
+                key=lambda p: (
+                    0 if str(p.get("state", "open")).lower() == "open" else 1,
+                    0 if (p.get("head") or {}).get("sha") == wf_head_sha else 1,
+                ),
+            )
+            for item in ordered_pulls:
                 item_head = (item.get("head") or {}).get("sha")
                 if item_head and item_head != wf_head_sha:
                     continue
@@ -1495,8 +1966,8 @@ def _resolve_event_target(repo, payload, *, event_name="", api_caller=None):
                     "head_sha": live_pr["head"]["sha"],
                     "trigger_job": trigger_job,
                 }
-            if pulls and isinstance(pulls[0], dict) and pulls[0].get("number") is not None:
-                pr_num = int(pulls[0]["number"])
+            if ordered_pulls:
+                pr_num = int(ordered_pulls[0]["number"])
                 live_pr = caller(f"repos/{repo}/pulls/{pr_num}")
                 return {
                     "kind": "pull_request",
@@ -1550,7 +2021,10 @@ def collect_live_snapshot(
 
     if target["kind"] == "merge_group":
         mg_head = target["head_sha"]
+        head_ref = target.get("head_ref", "")
+        base_ref = target.get("base_ref", "")
         base_sha = target["base_sha"]
+        pin_run = None
         if not base_sha:
             pin_run = _latest_workflow_run(repo, "pin-gate.yml", mg_head, event="merge_group", api_caller=caller)
             if pin_run is not None:
@@ -1564,17 +2038,84 @@ def collect_live_snapshot(
                 if isinstance(rec, dict) and SHA_RE.fullmatch(rec.get("base_sha") or ""):
                     base_sha = rec["base_sha"]
         if not base_sha:
-            commit_obj = caller(f"repos/{repo}/commits/{mg_head}")
-            parents = commit_obj.get("parents") or []
-            if parents and SHA_RE.fullmatch(parents[0].get("sha") or ""):
-                base_sha = parents[0]["sha"]
+            try:
+                prev_cr = load_check_run_state(repo, mg_head, api_caller=caller)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                prev_cr = None
+            if (
+                isinstance(prev_cr, dict)
+                and prev_cr.get("event_kind") == "merge_group"
+                and SHA_RE.fullmatch(prev_cr.get("base_sha") or "")
+            ):
+                base_sha = prev_cr["base_sha"]
+                if not head_ref and prev_cr.get("head_ref"):
+                    head_ref = prev_cr["head_ref"]
+                if not base_ref and prev_cr.get("base_ref"):
+                    base_ref = prev_cr["base_ref"]
         if not base_sha:
-            raise ValueError("cannot determine merge_group base_sha from workflow run")
+            parsed_ref, _, cand_base = _parse_merge_queue_ref(head_ref)
+            if cand_base:
+                anc = _check_base_ancestry(repo, cand_base, mg_head, api_caller=caller)
+                if anc["valid"]:
+                    base_sha = cand_base
+                    if not base_ref and parsed_ref:
+                        base_ref = parsed_ref
+        if not base_sha:
+            # Never guess parents[0] on a merge_group (drops earlier PRs in a multi-PR batch).
+            # If Pin Gate has not completed yet, stay in_progress; if completed without receipt, fail closed.
+            if pin_run is None or pin_run.get("status") in IN_PROGRESS_STATUSES:
+                ci_run_raw = _latest_workflow_run(repo, "ci.yml", mg_head, event="merge_group", api_caller=caller)
+                ci_run = None
+                if ci_run_raw is not None:
+                    att = int(ci_run_raw.get("run_attempt", 1))
+                    jobs = _collect_ci_attempt_jobs(repo, ci_run_raw["id"], att, api_caller=caller)
+                    ci_run = {
+                        "run_id": ci_run_raw["id"],
+                        "run_attempt": att,
+                        "event": ci_run_raw.get("event"),
+                        "head_sha": ci_run_raw.get("head_sha"),
+                        "status": ci_run_raw.get("status"),
+                        "conclusion": ci_run_raw.get("conclusion"),
+                        "jobs": jobs,
+                    }
+                pin_gate = None
+                if pin_run is not None:
+                    pin_gate = {
+                        "run_id": pin_run["id"],
+                        "run_attempt": int(pin_run.get("run_attempt", 1)),
+                        "status": pin_run.get("status"),
+                        "conclusion": pin_run.get("conclusion"),
+                        "receipt": None,
+                    }
+                snap = {
+                    "repository": repo,
+                    "event_kind": "merge_group",
+                    "base_sha": "",
+                    "head_sha": mg_head,
+                    "mode": mode,
+                    "fast_path_enabled": fast_path_enabled,
+                    "pin_gate": pin_gate,
+                    "ci_run": ci_run,
+                    "merge_group": {
+                        "base_sha": "",
+                        "base_ref": base_ref,
+                        "head_sha": mg_head,
+                        "head_ref": head_ref,
+                        "base_sha_pending": True,
+                        "included_prs": [],
+                        "unmapped_commits": [],
+                    },
+                }
+                if target.get("trigger_job") is not None:
+                    snap["trigger_job"] = target["trigger_job"]
+                return snap
+            raise ValueError("cannot determine authoritative merge_group base_sha from workflow run")
         snap = _collect_merge_group_snapshot(
             repo,
             base_sha,
             mg_head,
-            target.get("head_ref", ""),
+            head_ref,
+            base_ref=base_ref,
             fast_path_enabled=fast_path_enabled,
             mode=mode,
             api_caller=caller,

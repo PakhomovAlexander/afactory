@@ -111,6 +111,7 @@ jobs:
     name: AFL run report
     outputs:
       verdict: ${{ steps.verify.outputs.verdict }}
+      afl_signed_sha256: ${{ steps.verify.outputs.afl_signed_sha256 }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -152,9 +153,23 @@ jobs:
       - name: Verify the current signed AFL run report when required
         id: verify
         run: |
+          set -euo pipefail
           python3 -I scripts/check-afl-pr-report.py --event "$GITHUB_EVENT_PATH" \
             --live "$RUNNER_TEMP/afl-pr.json" --repository "$REPO" --af target/debug/af \
             --verdict "$GITHUB_OUTPUT"
+          python3 -I - "$RUNNER_TEMP/afl-pr.json" "$GITHUB_OUTPUT" <<'PY'
+          import hashlib, importlib.util, json, pathlib, sys
+          live = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
+          body = live.get('body') or ''
+          spec = importlib.util.spec_from_file_location('check_afl_pr_report', 'scripts/check-afl-pr-report.py')
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          digest = ''
+          if mod.MARKER in body:
+              digest = 'sha256:' + hashlib.sha256(mod.signed_body(body).encode('utf-8')).hexdigest()
+          with pathlib.Path(sys.argv[2]).open('a', encoding='utf-8') as out:
+              out.write(f'afl_signed_sha256={digest}\n')
+          PY
 
   report-receipt:
     name: PR report receipt
@@ -187,6 +202,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           AFL_VERDICT: ${{ needs.afl-report.outputs.verdict }}
+          AFL_SIGNED_SHA256: ${{ needs.afl-report.outputs.afl_signed_sha256 }}
         run: |
           set -euo pipefail
           case "$AFL_VERDICT" in
@@ -197,18 +213,41 @@ jobs:
               ;;
           esac
           gh api "repos/$REPO/pulls/$NUMBER" > "$RUNNER_TEMP/live-pr.json"
-          python3 -I - "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/live-pr.json" "$RUNNER_TEMP/live-event.json" "$RUNNER_TEMP/live-body.md" "$RUNNER_TEMP/receipt-meta.env" <<'PY'
-          import importlib.util, json, pathlib, sys
+          python3 -I - "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/live-pr.json" "$RUNNER_TEMP/live-event.json" "$RUNNER_TEMP/live-body.md" "$RUNNER_TEMP/receipt-meta.env" "$AFL_VERDICT" "$AFL_SIGNED_SHA256" <<'PY'
+          import hashlib, importlib.util, json, pathlib, sys
           event = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
           live = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
+          afl_verdict, afl_signed_sha256 = sys.argv[6], sys.argv[7]
           ev_pr = event['pull_request']
           if live['number'] != ev_pr['number']:
               raise SystemExit('PR number differs from event payload')
-          if live['base']['sha'] != ev_pr['base']['sha'] or live['head']['sha'] != ev_pr['head']['sha']:
-              raise SystemExit('PR base or head SHA changed before receipt emission')
-          live_event = {'pull_request': live, 'repository': event.get('repository', {})}
+          if live['head']['sha'] != ev_pr['head']['sha'] or live['head'].get('ref') != ev_pr['head'].get('ref'):
+              raise SystemExit('PR head SHA or ref changed before receipt emission')
+          if live['base'].get('ref') != ev_pr['base'].get('ref'):
+              raise SystemExit('PR base branch changed before receipt emission')
+          for side in ('base', 'head'):
+              live_repo = (live[side].get('repo') or {}).get('full_name')
+              ev_repo = (ev_pr[side].get('repo') or {}).get('full_name')
+              if live_repo != ev_repo:
+                  raise SystemExit(f'PR {side} repository changed before receipt emission')
+          live_body = live.get('body') or ''
+          afl_spec = importlib.util.spec_from_file_location('check_afl_pr_report', 'scripts/check-afl-pr-report.py')
+          afl_mod = importlib.util.module_from_spec(afl_spec)
+          afl_spec.loader.exec_module(afl_mod)
+          if afl_verdict == 'verified':
+              if not afl_signed_sha256:
+                  raise SystemExit('verified AFL verdict missing signed envelope digest')
+              current_signed = 'sha256:' + hashlib.sha256(afl_mod.signed_body(live_body).encode('utf-8')).hexdigest()
+              if current_signed != afl_signed_sha256:
+                  raise SystemExit('signed AFL envelope changed after afl-report verification')
+          elif afl_mod.MARKER in live_body:
+              raise SystemExit('unverified AFL run report marker appeared after afl-report check')
+          # Base branch may advance while PR report runs; pin checked-out event base.sha for diff check.
+          checked_pr = dict(live)
+          checked_pr['base'] = {**live['base'], 'sha': ev_pr['base']['sha']}
+          live_event = {'pull_request': checked_pr, 'repository': event.get('repository', {})}
           pathlib.Path(sys.argv[3]).write_text(json.dumps(live_event), encoding='utf-8')
-          pathlib.Path(sys.argv[4]).write_text(live.get('body') or '', encoding='utf-8', newline='')
+          pathlib.Path(sys.argv[4]).write_text(live_body, encoding='utf-8', newline='')
           spec = importlib.util.spec_from_file_location('check_pr_report', 'scripts/check-pr-report.py')
           mod = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(mod)

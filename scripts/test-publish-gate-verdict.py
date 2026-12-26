@@ -432,11 +432,11 @@ class GateVerdictTests(unittest.TestCase):
     def test_gate_verdict_and_ci_workflows_wire_merge_group_and_trusted_base(self):
         gv = (ROOT / ".github/workflows/gate-verdict.yml").read_text()
         self.assertIn("workflow_run:", gv)
-        self.assertIn("workflow_job:", gv)
+        self.assertNotIn("workflow_job:", gv)
+        self.assertNotIn("github.event.workflow_job", gv)
         self.assertIn("pull_request_target:", gv)
         self.assertIn("merge_group:", gv)
         self.assertIn("cancel-in-progress: false", gv)
-        self.assertIn("github.event.workflow_job.workflow_name", gv)
         self.assertIn("AF_ENABLE_CANONICAL_VERDICT", gv)
         self.assertIn("AF_ENABLE_PIN_FAST_PATH", gv)
         self.assertIn("scripts/publish-gate-verdict.py", gv)
@@ -447,6 +447,8 @@ class GateVerdictTests(unittest.TestCase):
         pr_rep = (ROOT / ".github/workflows/pr-report.yml").read_text()
         self.assertIn("run-name:", pr_rep)
         self.assertIn("report-receipt:", pr_rep)
+        self.assertIn("afl_signed_sha256", pr_rep)
+        self.assertNotIn("live['base']['sha'] != ev_pr['base']['sha']", pr_rep)
         self.assertIn("scripts/publish-gate-verdict.py pr-report-receipt", pr_rep)
         self.assertIn("pr-report-receipt-${{ github.event.pull_request.number }}-", pr_rep)
 
@@ -1328,6 +1330,583 @@ class GateVerdictTests(unittest.TestCase):
             self.assertEqual(v_stale_job["status"], "completed")
             self.assertEqual(v_stale_job["conclusion"], "success")
             self.assertEqual(st_stale_job["generation"], st_full["generation"])
+
+    def test_base_sha_advancement_does_not_strand_open_pr_or_deadlock_merge_group(self):
+        new_base = "5" * 40
+        pr_body = "## What\nChange.\n\n## Why\nReason.\n"
+        pin42 = make_pin_receipt(base_sha=BASE_SHA, head_sha=HEAD_SHA, run_id=301, run_attempt=1)
+        rep42 = make_pr_report(
+            pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, body=pr_body, run_id=201, run_attempt=1
+        )["receipt"]
+
+        api_responses = {
+            "repos/fixture/repo/pulls/42": {
+                "number": 42,
+                "state": "open",
+                "base": {"sha": new_base, "ref": "main"},
+                "head": {"sha": HEAD_SHA, "ref": "feat/42"},
+                "body": pr_body,
+                "draft": False,
+                "labels": [],
+            },
+            f"repos/fixture/repo/compare/{BASE_SHA}...{new_base}": {
+                "status": "ahead",
+                "files": [{"filename": "README.md"}],
+            },
+            f"repos/fixture/repo/actions/workflows/ci.yml/runs?head_sha={HEAD_SHA}&per_page=50&event=pull_request": {
+                "workflow_runs": [{
+                    "id": 100, "run_attempt": 1, "event": "pull_request",
+                    "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success",
+                }],
+            },
+            "repos/fixture/repo/actions/runs/100/attempts/1/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "validation / lint", "status": "completed", "conclusion": "success"},
+                    {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+                ],
+            },
+            "repos/fixture/repo/actions/workflows/pin-gate.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 301, "run_attempt": 1, "event": "pull_request_target",
+                    "path": ".github/workflows/pin-gate.yml",
+                    "head_sha": BASE_SHA, "head_branch": "main",
+                    "status": "completed", "conclusion": "success",
+                    "display_title": f"Pin Gate #pr:42:{HEAD_SHA}",
+                }],
+            },
+            "repos/fixture/repo/actions/workflows/pr-report.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 201, "run_attempt": 1, "event": "pull_request_target",
+                    "path": ".github/workflows/pr-report.yml",
+                    "head_sha": BASE_SHA, "head_branch": "main",
+                    "status": "completed", "conclusion": "success",
+                    "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                }],
+            },
+        }
+        artifacts = {
+            (301, "pin-gate-receipt-pr-42-301-1"): pin42,
+            (201, "pr-report-receipt-42-201-1"): rep42,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "pr.json"
+            ev_path.write_text(json.dumps({"pull_request": {"number": 42}}))
+            # 1. Open PR passes when main advances from BASE_SHA -> new_base (no stranding!).
+            snap = pgv.collect_live_snapshot(
+                "fixture/repo", ev_path, event_name="pull_request_target", mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            verdict, _ = pgv.evaluate_gate_verdict(snap)
+            self.assertEqual(verdict["status"], "completed")
+            self.assertEqual(verdict["conclusion"], "success")
+
+            # 2. Diverged/retargeted base MUST fail closed!
+            api_responses[f"repos/fixture/repo/compare/{BASE_SHA}...{new_base}"] = {"status": "diverged"}
+            snap_div = pgv.collect_live_snapshot(
+                "fixture/repo", ev_path, event_name="pull_request_target", mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            v_div, _ = pgv.evaluate_gate_verdict(snap_div)
+            self.assertEqual(v_div["conclusion"], "failure")
+
+            # 3. Changed-pin PR where base advancement modified .af/af.lock MUST fail closed until Pin Gate reruns!
+            api_responses[f"repos/fixture/repo/compare/{BASE_SHA}...{new_base}"] = {
+                "status": "ahead",
+                "files": [{"filename": ".af/af.lock"}],
+            }
+            artifacts[(301, "pin-gate-receipt-pr-42-301-1")] = make_pin_receipt(
+                classification="pin_only", pin_changed=True, is_pin_only=True,
+                skip_extra_build=True, published_reconciled=True,
+                base_sha=BASE_SHA, head_sha=HEAD_SHA, run_id=301, run_attempt=1,
+            )
+            snap_pin_stale = pgv.collect_live_snapshot(
+                "fixture/repo", ev_path, event_name="pull_request_target", fast_path_enabled=True,
+                mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            v_pin_stale, _ = pgv.evaluate_gate_verdict(snap_pin_stale)
+            self.assertEqual(v_pin_stale["conclusion"], "failure")
+            self.assertTrue(any("pin or policy files" in r for r in v_pin_stale["reasons"]))
+
+            # 4. Changed-pin PR where base advancement touched only unrelated README.md still passes!
+            api_responses[f"repos/fixture/repo/compare/{BASE_SHA}...{new_base}"] = {
+                "status": "ahead",
+                "files": [{"filename": "README.md"}],
+            }
+            snap_pin_ok = pgv.collect_live_snapshot(
+                "fixture/repo", ev_path, event_name="pull_request_target", fast_path_enabled=True,
+                mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            v_pin_ok, _ = pgv.evaluate_gate_verdict(snap_pin_ok)
+            self.assertEqual(v_pin_ok["conclusion"], "success")
+
+    def test_merge_group_provenance_filters_closed_stacked_accepts_merged_and_supports_squash_and_batch(self):
+        mg_base = "5" * 40
+        g1_sha = "6" * 40
+        g2_sha = MG_SHA
+        pr1_body = "## What\nPR 42.\n\n## Why\nReason 42.\n"
+        pr2_body = "## What\nPR 43.\n\n## Why\nReason 43.\n"
+        rep42 = make_pr_report(
+            pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, body=pr1_body, run_id=201, run_attempt=1
+        )["receipt"]
+        rep43 = make_pr_report(
+            pr_number=43, base_sha=BASE_SHA, head_sha=PR2_HEAD_SHA, body=pr2_body, run_id=202, run_attempt=1
+        )["receipt"]
+        pin_mg = make_pin_receipt(base_sha=mg_base, head_sha=g2_sha, run_id=401, run_attempt=1)
+        pin_mg["event_name"] = "merge_group"
+        pin_mg["pr_number"] = None
+
+        stacked_head = "b" * 40
+        api_responses = {
+            f"repos/fixture/repo/compare/{mg_base}...{g2_sha}": {
+                "total_commits": 4,
+                "commits": [
+                    {"sha": HEAD_SHA, "parents": [{"sha": BASE_SHA}]},
+                    {"sha": g1_sha, "parents": [{"sha": mg_base}, {"sha": HEAD_SHA}]},
+                    {"sha": PR2_HEAD_SHA, "parents": [{"sha": BASE_SHA}]},
+                    {"sha": g2_sha, "parents": [{"sha": g1_sha}, {"sha": PR2_HEAD_SHA}]},
+                ],
+            },
+            # Commit HEAD_SHA belongs to MERGED PR #42, plus closed-unmerged PR #999,
+            # stacked open PR #44 (head not in compare), and other-branch PR #45!
+            f"repos/fixture/repo/commits/{HEAD_SHA}/pulls": [
+                {
+                    "number": 999, "state": "closed", "merged_at": None,
+                    "base": {"ref": "main"}, "head": {"sha": HEAD_SHA},
+                },
+                {
+                    "number": 44, "state": "open", "merged_at": None,
+                    "base": {"ref": "main"}, "head": {"sha": stacked_head},
+                },
+                {
+                    "number": 45, "state": "open", "merged_at": None,
+                    "base": {"ref": "release/other"}, "head": {"sha": HEAD_SHA},
+                },
+                {
+                    "number": 42, "state": "closed", "merged_at": "2026-12-26T17:00:00Z",
+                    "base": {"ref": "main"}, "head": {"sha": HEAD_SHA},
+                },
+            ],
+            f"repos/fixture/repo/commits/{g1_sha}/pulls": [],
+            f"repos/fixture/repo/commits/{PR2_HEAD_SHA}/pulls": [
+                {
+                    "number": 43, "state": "open", "merged_at": None,
+                    "base": {"ref": "main"}, "head": {"sha": PR2_HEAD_SHA},
+                },
+            ],
+            f"repos/fixture/repo/commits/{g2_sha}/pulls": [],
+            "repos/fixture/repo/pulls/42": {
+                "number": 42, "state": "closed", "merged": True, "merged_at": "2026-12-26T17:00:00Z",
+                "base": {"sha": mg_base, "ref": "main"}, "head": {"sha": HEAD_SHA, "ref": "feat/42"},
+                "body": pr1_body,
+            },
+            "repos/fixture/repo/pulls/43": {
+                "number": 43, "state": "open", "merged": False, "merged_at": None,
+                "base": {"sha": mg_base, "ref": "main"}, "head": {"sha": PR2_HEAD_SHA, "ref": "feat/43"},
+                "body": pr2_body,
+            },
+            f"repos/fixture/repo/compare/{BASE_SHA}...{mg_base}": {"status": "ahead", "files": []},
+            f"repos/fixture/repo/actions/workflows/ci.yml/runs?head_sha={g2_sha}&per_page=50&event=merge_group": {
+                "workflow_runs": [{
+                    "id": 500, "run_attempt": 1, "event": "merge_group",
+                    "head_sha": g2_sha, "status": "completed", "conclusion": "success",
+                }],
+            },
+            "repos/fixture/repo/actions/runs/500/attempts/1/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "validation / lint", "status": "completed", "conclusion": "success"},
+                    {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+                ],
+            },
+            f"repos/fixture/repo/actions/workflows/pin-gate.yml/runs?head_sha={g2_sha}&per_page=50&event=merge_group": {
+                "workflow_runs": [{
+                    "id": 401, "run_attempt": 1, "event": "merge_group",
+                    "head_sha": g2_sha, "status": "completed", "conclusion": "success",
+                }],
+            },
+            "repos/fixture/repo/actions/workflows/pr-report.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [
+                    {
+                        "id": 202, "run_attempt": 1, "event": "pull_request_target",
+                        "path": ".github/workflows/pr-report.yml",
+                        "head_sha": BASE_SHA, "head_branch": "main",
+                        "status": "completed", "conclusion": "success",
+                        "display_title": f"PR report #pr:43:{PR2_HEAD_SHA}",
+                    },
+                    {
+                        "id": 201, "run_attempt": 1, "event": "pull_request_target",
+                        "path": ".github/workflows/pr-report.yml",
+                        "head_sha": BASE_SHA, "head_branch": "main",
+                        "status": "completed", "conclusion": "success",
+                        "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                    },
+                ],
+            },
+        }
+        artifacts = {
+            (401, "pin-gate-receipt-mg-401-1"): pin_mg,
+            (201, "pr-report-receipt-42-201-1"): rep42,
+            (202, "pr-report-receipt-43-202-1"): rep43,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mg_ev = Path(tmp) / "mg.json"
+            mg_ev.write_text(json.dumps({
+                "merge_group": {
+                    "base_sha": mg_base,
+                    "base_ref": "refs/heads/main",
+                    "head_sha": g2_sha,
+                    "head_ref": f"refs/heads/gh-readonly-queue/main/pr-43-{mg_base}",
+                }
+            }))
+            snap = pgv.collect_live_snapshot(
+                "fixture/repo", mg_ev, event_name="merge_group", mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            self.assertEqual([p["number"] for p in snap["merge_group"]["included_prs"]], [42, 43])
+            self.assertEqual(snap["merge_group"]["included_prs"][0]["state"], "MERGED")
+            self.assertEqual(snap["merge_group"]["unmapped_commits"], [])
+            verdict, mg_state = pgv.evaluate_gate_verdict(snap)
+            self.assertEqual(verdict["conclusion"], "success")
+            self.assertEqual(mg_state["base_sha"], mg_base)
+
+            # 2. Unattributed merge commit (second parent not covered by any PR) MUST fail closed!
+            rogue_sha = "c" * 40
+            rogue_merge = "d" * 40
+            api_rogue = dict(api_responses)
+            api_rogue[f"repos/fixture/repo/compare/{mg_base}...{g2_sha}"] = {
+                "total_commits": 5,
+                "commits": [
+                    *api_responses[f"repos/fixture/repo/compare/{mg_base}...{g2_sha}"]["commits"],
+                    {"sha": rogue_merge, "parents": [{"sha": g2_sha}, {"sha": rogue_sha}]},
+                ],
+            }
+            api_rogue[f"repos/fixture/repo/commits/{rogue_merge}/pulls"] = []
+            snap_rogue = pgv.collect_live_snapshot(
+                "fixture/repo", mg_ev, event_name="merge_group", mode="enforcing",
+                api_caller=lambda ep, **kw: api_rogue[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            self.assertIn(rogue_merge, snap_rogue["merge_group"]["unmapped_commits"])
+            v_rogue, _ = pgv.evaluate_gate_verdict(snap_rogue)
+            self.assertEqual(v_rogue["conclusion"], "failure")
+
+            # 3. Squash-and-merge merge_group resolves via GraphQL mergeQueue when REST pulls are empty!
+            sq1 = "e" * 40
+            sq2 = g2_sha
+            api_squash = dict(api_responses)
+            api_squash[f"repos/fixture/repo/compare/{mg_base}...{sq2}"] = {
+                "total_commits": 2,
+                "commits": [
+                    {"sha": sq1, "parents": [{"sha": mg_base}]},
+                    {"sha": sq2, "parents": [{"sha": sq1}]},
+                ],
+            }
+            api_squash[f"repos/fixture/repo/commits/{sq1}/pulls"] = []
+            api_squash[f"repos/fixture/repo/commits/{sq2}/pulls"] = []
+
+            def squash_api(ep, *, method="GET", body=None):
+                if ep == "graphql" and method == "POST":
+                    return {
+                        "data": {
+                            "repository": {
+                                "mergeQueue": {
+                                    "entries": {
+                                        "nodes": [
+                                            {
+                                                "position": 1,
+                                                "headCommit": {"oid": sq1},
+                                                "baseCommit": {"oid": mg_base},
+                                                "pullRequest": {
+                                                    "number": 42, "state": "OPEN", "mergedAt": None,
+                                                    "headRefOid": HEAD_SHA, "baseRefName": "main",
+                                                },
+                                            },
+                                            {
+                                                "position": 2,
+                                                "headCommit": {"oid": sq2},
+                                                "baseCommit": {"oid": mg_base},
+                                                "pullRequest": {
+                                                    "number": 43, "state": "OPEN", "mergedAt": None,
+                                                    "headRefOid": PR2_HEAD_SHA, "baseRefName": "main",
+                                                },
+                                            },
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                return api_squash[ep]
+
+            snap_sq = pgv.collect_live_snapshot(
+                "fixture/repo", mg_ev, event_name="merge_group", mode="enforcing",
+                api_caller=squash_api,
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            self.assertEqual(snap_sq["merge_group"]["provenance_source"], "graphql")
+            self.assertEqual([p["number"] for p in snap_sq["merge_group"]["included_prs"]], [42, 43])
+            v_sq, _ = pgv.evaluate_gate_verdict(snap_sq)
+            self.assertEqual(v_sq["conclusion"], "success")
+
+            # 4. Multi-PR batch workflow_run BEFORE Pin Gate completes recovers persisted base_sha
+            #    (never guesses parents[0] which would drop PR #42!), or stays in_progress if unknown.
+            wf_mg_ev = Path(tmp) / "wf-mg.json"
+            wf_mg_ev.write_text(json.dumps({
+                "action": "completed",
+                "workflow_run": {
+                    "id": 500, "run_attempt": 1, "event": "merge_group",
+                    "path": ".github/workflows/ci.yml",
+                    "head_sha": g2_sha, "head_branch": "custom-queue-branch",
+                    "status": "completed", "conclusion": "success",
+                }
+            }))
+            api_pending = dict(api_responses)
+            api_pending[f"repos/fixture/repo/actions/workflows/pin-gate.yml/runs?head_sha={g2_sha}&per_page=50&event=merge_group"] = {
+                "workflow_runs": [{
+                    "id": 401, "run_attempt": 1, "event": "merge_group",
+                    "head_sha": g2_sha, "status": "in_progress", "conclusion": None,
+                }],
+            }
+            encoded_name = pgv.CHECK_RUN_NAME.replace(" ", "%20").replace("/", "%2F")
+            api_pending[f"repos/fixture/repo/commits/{g2_sha}/check-runs?check_name={encoded_name}&per_page=100&page=1"] = {
+                "total_count": 0, "check_runs": [],
+            }
+            snap_pend = pgv.collect_live_snapshot(
+                "fixture/repo", wf_mg_ev, event_name="workflow_run", mode="enforcing",
+                api_caller=lambda ep, **kw: api_pending[ep],
+                artifact_loader=lambda r, rid, name, fn: None,
+            )
+            self.assertTrue(snap_pend["merge_group"]["base_sha_pending"])
+            v_pend, _ = pgv.evaluate_gate_verdict(snap_pend)
+            self.assertEqual(v_pend["status"], "in_progress")
+            self.assertIsNone(v_pend["conclusion"])
+
+            # When persisted check-run holds mg_state (with base_sha=mg_base), recovers BOTH PRs [42, 43]!
+            api_pending[f"repos/fixture/repo/commits/{g2_sha}/check-runs?check_name={encoded_name}&per_page=100&page=1"] = {
+                "total_count": 1,
+                "check_runs": [{
+                    "id": 901, "name": pgv.CHECK_RUN_NAME, "status": "in_progress",
+                    "app": {"slug": "github-actions"},
+                    "output": {"text": pgv.encode_generation_state_marker(mg_state)},
+                }],
+            }
+            snap_rec = pgv.collect_live_snapshot(
+                "fixture/repo", wf_mg_ev, event_name="workflow_run", mode="enforcing",
+                api_caller=lambda ep, **kw: api_pending[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)) if rid != 401 else None,
+            )
+            self.assertEqual([p["number"] for p in snap_rec["merge_group"]["included_prs"]], [42, 43])
+
+    def test_workflow_run_rerun_invalidation_and_trust_boundary_hardening(self):
+        pr_body = "## What\nChange.\n\n## Why\nReason.\n"
+        pin42 = make_pin_receipt(base_sha=BASE_SHA, head_sha=HEAD_SHA, run_id=301, run_attempt=1)
+        rep42 = make_pr_report(
+            pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, body=pr_body, run_id=201, run_attempt=1
+        )["receipt"]
+
+        # 1. workflow_run (action=requested, run_attempt=2) invalidates prior success even if
+        #    the workflow runs list endpoint lags behind at attempt=1 completed!
+        api_responses = {
+            "repos/fixture/repo/pulls/42": {
+                "number": 42, "state": "open", "base": {"sha": BASE_SHA, "ref": "main"},
+                "head": {"sha": HEAD_SHA, "ref": "feat/42"}, "body": pr_body, "draft": False, "labels": [],
+            },
+            f"repos/fixture/repo/actions/workflows/ci.yml/runs?head_sha={HEAD_SHA}&per_page=50&event=pull_request": {
+                "workflow_runs": [{
+                    "id": 100, "run_attempt": 1, "event": "pull_request",
+                    "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success",
+                }],
+            },
+            "repos/fixture/repo/actions/runs/100/attempts/1/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "validation / lint", "status": "completed", "conclusion": "success"},
+                    {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+                ],
+            },
+            "repos/fixture/repo/actions/workflows/pin-gate.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 301, "run_attempt": 1, "event": "pull_request_target",
+                    "path": ".github/workflows/pin-gate.yml",
+                    "head_sha": BASE_SHA, "head_branch": "main",
+                    "status": "completed", "conclusion": "success",
+                    "display_title": f"Pin Gate #pr:42:{HEAD_SHA}",
+                }],
+            },
+            "repos/fixture/repo/actions/workflows/pr-report.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 201, "run_attempt": 1, "event": "pull_request_target",
+                    "path": ".github/workflows/pr-report.yml",
+                    "head_sha": BASE_SHA, "head_branch": "main",
+                    "status": "completed", "conclusion": "success",
+                    "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                }],
+            },
+        }
+        artifacts = {
+            (301, "pin-gate-receipt-pr-42-301-1"): pin42,
+            (201, "pr-report-receipt-42-201-1"): rep42,
+        }
+        v1, st1 = pgv.evaluate_gate_verdict(make_pr_snapshot())
+        self.assertEqual(v1["conclusion"], "success")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rerun_ev = Path(tmp) / "ci-rerun.json"
+            rerun_ev.write_text(json.dumps({
+                "action": "requested",
+                "workflow_run": {
+                    "id": 100, "run_attempt": 2, "event": "pull_request",
+                    "name": "CI", "path": ".github/workflows/ci.yml",
+                    "head_sha": HEAD_SHA, "status": "queued", "conclusion": None,
+                    "pull_requests": [{"number": 42, "head": {"sha": HEAD_SHA}}],
+                },
+            }))
+            snap_rr = pgv.collect_live_snapshot(
+                "fixture/repo", rerun_ev, event_name="workflow_run", mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            v_rr, st_rr = pgv.evaluate_gate_verdict(snap_rr, previous_state=st1)
+            self.assertEqual(v_rr["status"], "in_progress")
+            self.assertIsNone(v_rr["conclusion"])
+            self.assertTrue(v_rr["invalidated_prior_success"])
+            self.assertEqual(st_rr["generation"], 2)
+
+        # 2. Foreign GitHub App check-run cannot poison generation state.
+        foreign_runs = [
+            {
+                "id": 999, "name": pgv.CHECK_RUN_NAME, "status": "completed",
+                "app": {"slug": "evil-third-party-app"},
+                "output": {"text": pgv.encode_generation_state_marker({
+                    "schema": pgv.GENERATION_STATE_SCHEMA, "head_sha": HEAD_SHA,
+                    "generation": 999, "last_published_status": "completed",
+                    "last_published_conclusion": "success",
+                })},
+            },
+            {
+                "id": 100, "name": pgv.CHECK_RUN_NAME, "status": "completed",
+                "app": {"slug": "github-actions"},
+                "output": {"text": pgv.encode_generation_state_marker({
+                    "schema": pgv.GENERATION_STATE_SCHEMA, "head_sha": HEAD_SHA,
+                    "generation": 2, "last_published_status": "completed",
+                    "last_published_conclusion": "failure",
+                })},
+            },
+        ]
+        loaded = pgv.load_check_run_state(
+            "fixture/repo", HEAD_SHA,
+            api_caller=lambda ep, **kw: {"total_count": 2, "check_runs": foreign_runs},
+        )
+        self.assertEqual(loaded["generation"], 2)
+        self.assertEqual(loaded["last_published_conclusion"], "failure")
+
+        # 3. Pin Gate receipt with empty repository or wrong pr_number fails closed.
+        bad_repo = make_pin_receipt()
+        bad_repo["repository"] = ""
+        v_br, _ = pgv.evaluate_gate_verdict(make_pr_snapshot(
+            pin_gate={"run_id": 300, "run_attempt": 1, "status": "completed", "conclusion": "success", "receipt": bad_repo},
+        ))
+        self.assertEqual(v_br["conclusion"], "failure")
+
+        bad_pr = make_pin_receipt()
+        bad_pr["pr_number"] = 99
+        v_bp, _ = pgv.evaluate_gate_verdict(make_pr_snapshot(
+            pin_gate={"run_id": 300, "run_attempt": 1, "status": "completed", "conclusion": "success", "receipt": bad_pr},
+        ))
+        self.assertEqual(v_bp["conclusion"], "failure")
+
+        # 4. CI run with an active in_progress non-required job stays in_progress (not pass).
+        snap_active_job = make_pr_snapshot(
+            ci_run=make_ci_run(jobs=[
+                {"name": "validation / lint", "status": "completed", "conclusion": "success"},
+                {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+                {"name": "afl-native-reference / Qualify AFL native targets", "status": "in_progress", "conclusion": None},
+            ])
+        )
+        v_aj, _ = pgv.evaluate_gate_verdict(snap_active_job)
+        self.assertEqual(v_aj["status"], "in_progress")
+        self.assertIsNone(v_aj["conclusion"])
+
+    def test_pr_report_workflow_receipt_helper_allows_base_advance_and_blocks_afl_toctou(self):
+        import hashlib
+        import textwrap
+
+        wf_text = (ROOT / ".github/workflows/pr-report.yml").read_text(encoding="utf-8")
+        marker = '"$AFL_VERDICT" "$AFL_SIGNED_SHA256" <<\'PY\'\n'
+        self.assertIn(marker, wf_text)
+        helper_src = textwrap.dedent(wf_text.split(marker, 1)[1].split("\n          PY\n", 1)[0])
+
+        def run_helper(tmp_dir, ev_payload, live_pr, afl_verdict, afl_signed_sha256):
+            ev_p = Path(tmp_dir) / "event.json"
+            live_p = Path(tmp_dir) / "live.json"
+            out_ev = Path(tmp_dir) / "live-event.json"
+            out_body = Path(tmp_dir) / "live-body.md"
+            out_meta = Path(tmp_dir) / "meta.env"
+            ev_p.write_text(json.dumps(ev_payload), encoding="utf-8")
+            live_p.write_text(json.dumps(live_pr), encoding="utf-8")
+            return subprocess.run(
+                [
+                    sys.executable, "-I", "-c", helper_src,
+                    str(ev_p), str(live_p), str(out_ev), str(out_body), str(out_meta),
+                    afl_verdict, afl_signed_sha256,
+                ],
+                cwd=ROOT, capture_output=True, text=True,
+            ), out_ev, out_body
+
+        new_base = "9" * 40
+        base_ev = {
+            "repository": {"full_name": "fixture/repo"},
+            "pull_request": {
+                "number": 42,
+                "user": {"login": "dev"},
+                "base": {"sha": BASE_SHA, "ref": "main", "repo": {"full_name": "fixture/repo"}},
+                "head": {"sha": HEAD_SHA, "ref": "feat/demo", "repo": {"full_name": "fixture/repo"}},
+                "body": "## What\nInitial\n",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Main advances (live.base.sha != ev.base.sha) while head/base.ref unchanged -> SUCCEEDS
+            #    and pins live-event.json base.sha to checked-out event base.sha.
+            live_advanced = json.loads(json.dumps(base_ev["pull_request"]))
+            live_advanced["base"]["sha"] = new_base
+            live_advanced["body"] = "## What\r\nRefreshed\r\n"
+            res, out_ev, out_body = run_helper(tmp, base_ev, live_advanced, "not-required", "")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            written_ev = json.loads(out_ev.read_text(encoding="utf-8"))
+            self.assertEqual(written_ev["pull_request"]["base"]["sha"], BASE_SHA)
+            self.assertEqual(out_body.read_bytes(), b"## What\r\nRefreshed\r\n")
+
+            # 2. Retargeted base branch or changed head SHA MUST fail closed.
+            live_retargeted = json.loads(json.dumps(live_advanced))
+            live_retargeted["base"]["ref"] = "other-branch"
+            res_rt, _, _ = run_helper(tmp, base_ev, live_retargeted, "not-required", "")
+            self.assertNotEqual(res_rt.returncode, 0)
+
+            # 3. Unverified AFL marker injected after afl-report (not-required) MUST fail closed.
+            live_inject = json.loads(json.dumps(live_advanced))
+            live_inject["body"] = "<!-- afl-run-report@1 forged -->\n"
+            res_inj, _, _ = run_helper(tmp, base_ev, live_inject, "not-required", "")
+            self.assertNotEqual(res_inj.returncode, 0)
+
+            # 4. Verified AFL envelope: refreshing only af-pr-lines block passes, tampering envelope fails.
+            signed_prefix = "<!-- afl-run-report@1 payload -->\n"
+            signed_dig = "sha256:" + hashlib.sha256(signed_prefix.encode("utf-8")).hexdigest()
+            live_afl_ok = json.loads(json.dumps(live_advanced))
+            live_afl_ok["body"] = signed_prefix + "\n<!-- af-pr-lines:v1 -->\nrefreshed\n<!-- /af-pr-lines -->\n"
+            res_afl_ok, _, _ = run_helper(tmp, base_ev, live_afl_ok, "verified", signed_dig)
+            self.assertEqual(res_afl_ok.returncode, 0, res_afl_ok.stderr)
+
+            live_afl_tamper = json.loads(json.dumps(live_advanced))
+            live_afl_tamper["body"] = "<!-- afl-run-report@1 tampered -->\n"
+            res_afl_bad, _, _ = run_helper(tmp, base_ev, live_afl_tamper, "verified", signed_dig)
+            self.assertNotEqual(res_afl_bad.returncode, 0)
 
 
 if __name__ == "__main__":
