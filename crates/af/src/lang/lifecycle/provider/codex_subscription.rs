@@ -414,13 +414,34 @@ impl Subscription<'_> {
                     placeholder_token,
                     real_bearer_token,
                     allowed_routes: &[
-                        ("/backend-api/codex/", "chatgpt.com"),
-                        ("/v1/responses", "api.openai.com"),
-                        ("/v1/chat/completions", "api.openai.com"),
-                        ("/v1/models", "api.openai.com"),
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/backend-api/codex/responses",
+                            ),
+                            upstream_host: "chatgpt.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact("/v1/responses"),
+                            upstream_host: "api.openai.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1/chat/completions",
+                            ),
+                            upstream_host: "api.openai.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "GET",
+                            path: super::filesystem::MediatedPathMatch::Exact("/v1/models"),
+                            upstream_host: "api.openai.com",
+                        },
                     ],
                     max_requests: 64,
                     max_total_bytes: 32 * 1024 * 1024,
+                    max_tokens: input_limit.saturating_add(config.max_output_tokens),
                 }),
             };
             let mut confined = super::filesystem::build_native_cli_confined_command(
@@ -521,6 +542,11 @@ impl Subscription<'_> {
             Some(call.cancellation),
             config.max_stream_bytes,
         );
+        let broker_usage = _confined_guard
+            .as_mut()
+            .map(super::filesystem::EgressAllowlistProxy::shutdown_and_usage)
+            .unwrap_or_default();
+        let max_attempt_tokens = input_limit.saturating_add(config.max_output_tokens);
         let transcript = Transcript::parse(&capture.stdout, allow_filesystem);
         if let Some(ws) = &workspace {
             ws.verify_integrity()?;
@@ -535,8 +561,26 @@ impl Subscription<'_> {
             && !capture.truncation.is_truncated()
             && !transcript.invalid
             && transcript.completed;
-        let confirmed_usage = clean_turn.then_some(usage).flatten();
+        let confirmed_usage = match (clean_turn.then_some(usage).flatten(), broker_usage.total_tokens)
+        {
+            (Some(u), b) => Some(Allowance {
+                cost_microusd: 0,
+                tokens: u.tokens.max(b),
+            }),
+            (None, b) if b > 0 => Some(Allowance {
+                cost_microusd: 0,
+                tokens: b,
+            }),
+            (None, _) => None,
+        };
         let result = (|| {
+            if broker_usage.budget_exceeded || broker_usage.total_tokens > max_attempt_tokens {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: mediated Codex broker usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
+            }
             if !clean_turn
                 && !transcript.completed
                 && transcript.reply.is_none()

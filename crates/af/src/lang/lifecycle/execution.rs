@@ -2842,6 +2842,22 @@ impl Host for Runtime<'_> {
         })
     }
 
+    fn delegate_subrun_inputs(
+        &self,
+        parent_run_id: &str,
+        child_run_id: &str,
+        repository: &str,
+        inputs: &Value,
+    ) -> reducer::Result<()> {
+        local_git::delegate_repo_trees_to_child(
+            self.state,
+            parent_run_id,
+            child_run_id,
+            repository,
+            inputs,
+        )
+    }
+
     fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
         if let Some(id) = call.provider {
             if let Some((adapter, declaration)) = self.subscriptions.get(id) {

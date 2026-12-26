@@ -434,11 +434,39 @@ impl Antigravity<'_> {
                     placeholder_token,
                     real_bearer_token,
                     allowed_routes: &[
-                        ("/v1beta/models/", "generativelanguage.googleapis.com"),
-                        ("/v1internal:", "cloudcode-pa.googleapis.com"),
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::GeminiModelAction {
+                                prefix: "/v1beta/models/",
+                                actions: &["generateContent", "streamGenerateContent"],
+                            },
+                            upstream_host: "generativelanguage.googleapis.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1internal:generateContent",
+                            ),
+                            upstream_host: "cloudcode-pa.googleapis.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1internal:streamGenerateContent",
+                            ),
+                            upstream_host: "cloudcode-pa.googleapis.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1internal:loadCodeAssist",
+                            ),
+                            upstream_host: "cloudcode-pa.googleapis.com",
+                        },
                     ],
                     max_requests: 64,
                     max_total_bytes: 32 * 1024 * 1024,
+                    max_tokens: input_limit.saturating_add(config.max_output_tokens),
                 }),
             };
             let confined = super::filesystem::build_native_cli_confined_command(
@@ -491,6 +519,11 @@ impl Antigravity<'_> {
             Some(call.cancellation),
             config.max_stream_bytes,
         );
+        let broker_usage = _confined_guard
+            .as_mut()
+            .map(super::filesystem::EgressAllowlistProxy::shutdown_and_usage)
+            .unwrap_or_default();
+        let max_attempt_tokens = input_limit.saturating_add(config.max_output_tokens);
         let transcript = Transcript::parse(&capture.stdout, &config.model, allow_filesystem);
         if let Some(ws) = &workspace {
             ws.verify_integrity()?;
@@ -512,10 +545,30 @@ impl Antigravity<'_> {
             && transcript.init_seen
             && transcript.model_verified
             && transcript.completed;
-        let confirmed_usage = (!capture.truncation.is_truncated() && !transcript.usage_ambiguous)
-            .then_some(usage)
-            .flatten();
+        let confirmed_usage = match (
+            (!capture.truncation.is_truncated() && !transcript.usage_ambiguous)
+                .then_some(usage)
+                .flatten(),
+            broker_usage.total_tokens,
+        ) {
+            (Some(u), b) => Some(Allowance {
+                cost_microusd: 0,
+                tokens: u.tokens.max(b),
+            }),
+            (None, b) if b > 0 => Some(Allowance {
+                cost_microusd: 0,
+                tokens: b,
+            }),
+            (None, _) => None,
+        };
         let result = (|| {
+            if broker_usage.budget_exceeded || broker_usage.total_tokens > max_attempt_tokens {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: mediated Antigravity broker usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
+            }
             if !clean_turn
                 && !transcript.init_seen
                 && !transcript.completed

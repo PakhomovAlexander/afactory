@@ -3,12 +3,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{IpAddr, TcpStream, ToSocketAddrs},
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -132,13 +132,80 @@ pub(super) fn build_confined_command(
 // and injects authentication only on the host side via private stdin pipes for pinned
 // (path_prefix, upstream_host) routes, requiring a random per-attempt bearer nonce and
 // enforcing strict per-attempt request/byte/token accounting.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MediatedPathMatch {
+    /// Exact normalized path match (no descendant segments allowed).
+    Exact(&'static str),
+    /// Single-segment Gemini model inference action: `<prefix><model>:<action>`
+    /// where `<model>` contains only `[A-Za-z0-9._-]` (no `/`, `..`, or `%`)
+    /// and `<action>` is in the explicit allowed actions list.
+    GeminiModelAction {
+        prefix: &'static str,
+        actions: &'static [&'static str],
+    },
+}
+
+impl MediatedPathMatch {
+    #[cfg(target_os = "linux")]
+    fn matches(&self, path: &str) -> bool {
+        match *self {
+            Self::Exact(exact) => path == exact,
+            Self::GeminiModelAction { prefix, actions } => {
+                let Some(rest) = path.strip_prefix(prefix) else {
+                    return false;
+                };
+                let Some((model, action)) = rest.split_once(':') else {
+                    return false;
+                };
+                !model.is_empty()
+                    && !model.contains("..")
+                    && model
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                    && actions.contains(&action)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MediatedRoute {
+    pub(super) method: &'static str,
+    pub(super) path: MediatedPathMatch,
+    pub(super) upstream_host: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BrokerUsageSnapshot {
+    pub(super) total_tokens: u64,
+    pub(super) budget_exceeded: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BrokerTokenUsage {
+    total_tokens: AtomicU64,
+    budget_exceeded: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl BrokerTokenUsage {
+    fn snapshot(&self) -> BrokerUsageSnapshot {
+        BrokerUsageSnapshot {
+            total_tokens: self.total_tokens.load(Ordering::SeqCst),
+            budget_exceeded: self.budget_exceeded.load(Ordering::SeqCst),
+        }
+    }
+}
+
 pub(super) struct CredentialMediation<'a> {
     pub(super) host_secret_path: &'a Path,
     pub(super) placeholder_token: String,
     pub(super) real_bearer_token: Option<String>,
-    pub(super) allowed_routes: &'a [(&'a str, &'a str)],
+    pub(super) allowed_routes: &'a [MediatedRoute],
     pub(super) max_requests: usize,
     pub(super) max_total_bytes: usize,
+    pub(super) max_tokens: u64,
 }
 
 pub(super) fn generate_attempt_broker_token() -> Result<String, Error> {
@@ -183,15 +250,41 @@ pub(super) struct EgressAllowlistProxy {
     #[cfg(target_os = "linux")]
     stop: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
+    active_clients: Arc<std::sync::Mutex<Vec<(u64, std::os::unix::net::UnixStream)>>>,
+    #[cfg(target_os = "linux")]
+    usage: Option<Arc<BrokerTokenUsage>>,
+    #[cfg(target_os = "linux")]
     workers: Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>>,
     #[cfg(target_os = "linux")]
     handle: Option<thread::JoinHandle<()>>,
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for EgressAllowlistProxy {
-    fn drop(&mut self) {
+impl EgressAllowlistProxy {
+    /// Stop accepting new requests, interrupt any active/stalled proxy clients immediately,
+    /// join all worker threads, and return the settled broker token usage snapshot.
+    pub(super) fn shutdown_and_usage(&mut self) -> BrokerUsageSnapshot {
+        #[cfg(target_os = "linux")]
+        {
+            self.shutdown_internal();
+            self.usage
+                .as_ref()
+                .map(|u| u.snapshot())
+                .unwrap_or_default()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            BrokerUsageSnapshot::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shutdown_internal(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut clients) = self.active_clients.lock() {
+            for (_, stream) in clients.drain(..) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -201,6 +294,13 @@ impl Drop for EgressAllowlistProxy {
             }
         }
         let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for EgressAllowlistProxy {
+    fn drop(&mut self) {
+        self.shutdown_internal();
     }
 }
 
@@ -381,13 +481,78 @@ fn read_and_verify_tls_client_hello(
 struct ProxyMediationConfig {
     placeholder_token: String,
     real_bearer_token: Option<String>,
-    allowed_routes: Vec<(String, String)>,
+    allowed_routes: Vec<MediatedRoute>,
     max_requests: usize,
     max_total_bytes: usize,
+    max_tokens: u64,
     deadline: Instant,
     stop: Arc<AtomicBool>,
     request_count: Arc<std::sync::atomic::AtomicUsize>,
     total_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    usage: Arc<BrokerTokenUsage>,
+}
+
+#[cfg(target_os = "linux")]
+fn read_chunk_until(
+    stream: &mut std::os::unix::net::UnixStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> std::result::Result<usize, ()> {
+    loop {
+        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return Err(());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(());
+        }
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(100))));
+        match stream.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_exact_until(
+    stream: &mut std::os::unix::net::UnixStream,
+    mut dst: &mut [u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> std::result::Result<(), ()> {
+    while !dst.is_empty() {
+        let n = read_chunk_until(stream, dst, stop, deadline)?;
+        if n == 0 {
+            return Err(());
+        }
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_safe_normalized_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    if path.contains("..") || path.contains("//") || path.contains('\\') {
+        return false;
+    }
+    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    !lower.contains("%2f") && !lower.contains("%2e") && !lower.contains("%5c")
 }
 
 #[cfg(target_os = "linux")]
@@ -415,29 +580,26 @@ fn handle_mediated_http_request(
     header_text: &str,
     mediation: &ProxyMediationConfig,
 ) {
-    if !matches!(method, "GET" | "POST") {
-        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-        return;
-    }
     // Accept origin-form (/...) or loopback absolute-form (http://127.0.0.1:PORT/...);
-    // resolve exact pinned (path_prefix -> upstream_host) and reject non-inference endpoints.
+    // resolve exact pinned (method, normalized_path -> upstream_host) and reject non-inference endpoints.
     let Some(norm_target) = normalize_mediated_target(target) else {
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     };
     let path_only = norm_target.split('?').next().unwrap_or(norm_target);
-    if !path_only.starts_with('/') || path_only.contains("..") {
+    if !is_safe_normalized_path(path_only) {
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     }
-    let Some((_, upstream_host)) = mediation
+    let Some(route) = mediation
         .allowed_routes
         .iter()
-        .find(|(prefix, _)| path_only.starts_with(prefix))
+        .find(|r| r.method == method && r.path.matches(path_only))
     else {
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     };
+    let upstream_host = route.upstream_host;
     // Require exact per-attempt random bearer nonce on EVERY request (reject missing or
     // foreign/attacker-supplied credentials with 403 Forbidden).
     let expected_bearer = format!("Bearer {}", mediation.placeholder_token);
@@ -498,7 +660,14 @@ fn handle_mediated_http_request(
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     };
-    // Enforce strict per-attempt request count & total byte budget ceiling before forwarding.
+    // Enforce strict per-attempt request count, byte budget, and token budget BEFORE forwarding.
+    if mediation.usage.budget_exceeded.load(Ordering::SeqCst)
+        || mediation.usage.total_tokens.load(Ordering::SeqCst) >= mediation.max_tokens
+    {
+        mediation.usage.budget_exceeded.store(true, Ordering::SeqCst);
+        let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let prev_reqs = mediation
         .request_count
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -512,11 +681,13 @@ fn handle_mediated_http_request(
     }
     let remaining_response_bytes = mediation.max_total_bytes.saturating_sub(new_bytes);
     let mut body = vec![0u8; content_length];
-    if content_length > 0 && client.read_exact(&mut body).is_err() {
+    if content_length > 0
+        && read_exact_until(client, &mut body, &mediation.stop, mediation.deadline).is_err()
+    {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         return;
     }
-    let resolved = match (upstream_host.as_str(), 443u16).to_socket_addrs() {
+    let resolved = match (upstream_host, 443u16).to_socket_addrs() {
         Ok(addrs) => addrs.filter(|a| is_global_ip(a.ip())).collect::<Vec<_>>(),
         Err(_) => Vec::new(),
     };
@@ -568,7 +739,7 @@ fn handle_mediated_http_request(
     py.args([
         "-u",
         "-c",
-        r#"import http.client, json, socket, ssl, struct, sys, time
+        r#"import http.client, json, socket, ssl, struct, sys, time, zlib
 raw = sys.stdin.buffer.read()
 if len(raw) < 4:
     sys.exit(1)
@@ -582,13 +753,55 @@ ctx.check_hostname = True
 ctx.verify_mode = ssl.CERT_REQUIRED
 conn_timeout = max(0.1, min(30.0, deadline - time.monotonic()))
 conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=conn_timeout)
+usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "saw_usage": False}
+def extract_usage(obj):
+    if not isinstance(obj, dict):
+        return
+    u = obj.get("usage")
+    if isinstance(u, dict):
+        inp = u.get("input_tokens")
+        if inp is None:
+            inp = u.get("prompt_tokens")
+        out_t = u.get("output_tokens")
+        if out_t is None:
+            out_t = u.get("completion_tokens")
+        tot = u.get("total_tokens")
+        if inp is not None or out_t is not None or tot is not None:
+            i_v = int(inp or 0)
+            o_v = int(out_t or 0)
+            t_v = int(tot) if tot is not None else (i_v + o_v)
+            usage["input_tokens"] = max(usage["input_tokens"], i_v)
+            usage["output_tokens"] = max(usage["output_tokens"], o_v)
+            usage["total_tokens"] = max(usage["total_tokens"], t_v, i_v + o_v)
+            usage["saw_usage"] = True
+    um = obj.get("usageMetadata")
+    if isinstance(um, dict):
+        i_v = int(um.get("promptTokenCount") or 0)
+        o_v = int(um.get("candidatesTokenCount") or 0)
+        t_v = int(um.get("totalTokenCount") or (i_v + o_v))
+        if i_v or o_v or t_v:
+            usage["input_tokens"] = max(usage["input_tokens"], i_v)
+            usage["output_tokens"] = max(usage["output_tokens"], o_v)
+            usage["total_tokens"] = max(usage["total_tokens"], t_v, i_v + o_v)
+            usage["saw_usage"] = True
+    for key in ("response", "message"):
+        sub = obj.get(key)
+        if isinstance(sub, dict):
+            extract_usage(sub)
+buf_text = bytearray()
+is_gzip = False
+decomp = None
 try:
     conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
     resp = conn.getresponse()
     out = sys.stdout.buffer
     out.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("ascii"))
     for k, v in resp.getheaders():
-        if k.lower() in ("transfer-encoding", "connection", "content-length"):
+        kl = k.lower()
+        if kl == "content-encoding" and "gzip" in v.lower():
+            is_gzip = True
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        if kl in ("transfer-encoding", "connection", "content-length"):
             continue
         out.write(f"{k}: {v}\r\n".encode("latin-1"))
     out.write(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
@@ -613,15 +826,39 @@ try:
         out.write(chunk)
         out.write(b"\r\n")
         out.flush()
+        try:
+            plain = decomp.decompress(chunk) if is_gzip else chunk
+            if len(buf_text) + len(plain) <= 2 * 1024 * 1024:
+                buf_text.extend(plain)
+            for line in plain.splitlines():
+                if line.startswith(b"data:"):
+                    payload = line[5:].strip()
+                    if payload and payload != b"[DONE]":
+                        try:
+                            extract_usage(json.loads(payload.decode("utf-8", "ignore")))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
     out.write(b"0\r\n\r\n")
     out.flush()
 finally:
+    try:
+        if not usage["saw_usage"] and buf_text:
+            extract_usage(json.loads(buf_text.decode("utf-8", "ignore")))
+    except Exception:
+        pass
+    try:
+        sys.stderr.write(json.dumps(usage) + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
     conn.close()
 "#,
     ])
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
+    .stderr(std::process::Stdio::piped());
     let Ok(mut child) = py.spawn() else {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
         return;
@@ -649,6 +886,7 @@ finally:
         }
     });
     let mut forwarded_any = false;
+    let mut forwarded_bytes: usize = 0;
     let mut exceeded_budget = false;
     if let Some(mut stdout) = child.stdout.take() {
         let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
@@ -661,6 +899,7 @@ finally:
             match stdout.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    forwarded_bytes = forwarded_bytes.saturating_add(n);
                     let after = mediation
                         .total_bytes
                         .fetch_add(n, std::sync::atomic::Ordering::SeqCst)
@@ -683,9 +922,58 @@ finally:
             }
         }
     }
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
     let status = child.wait().ok();
     watchdog_done.store(true, Ordering::SeqCst);
     let _ = watchdog.join();
+    // Account provider token usage for EVERY forwarded request (including failures,
+    // truncation, and cancellation). If a POST inference call terminated without a
+    // parsed usage block, apply a conservative byte-based lower bound so unaccounted
+    // direct broker calls can never bypass the Attempt budget.
+    let mut settled_from_provider = false;
+    if let Some(line) = stderr_text.lines().rev().find(|l| !l.trim().is_empty())
+        && let Ok(parsed) = serde_json::from_str::<Value>(line)
+        && parsed.get("saw_usage").and_then(Value::as_bool) == Some(true)
+    {
+        let inp = parsed
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let out_t = parsed
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let tot = parsed
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(inp.saturating_add(out_t));
+        let new_tot = mediation
+            .usage
+            .total_tokens
+            .fetch_add(tot, Ordering::SeqCst)
+            .saturating_add(tot);
+        if new_tot > mediation.max_tokens {
+            mediation.usage.budget_exceeded.store(true, Ordering::SeqCst);
+        }
+        settled_from_provider = true;
+    }
+    if !settled_from_provider && method == "POST" {
+        let est_in = (content_length as u64).div_ceil(4);
+        let est_out = (forwarded_bytes as u64).div_ceil(4);
+        let est_tot = est_in.saturating_add(est_out).max(1);
+        let new_tot = mediation
+            .usage
+            .total_tokens
+            .fetch_add(est_tot, Ordering::SeqCst)
+            .saturating_add(est_tot);
+        if new_tot > mediation.max_tokens {
+            mediation.usage.budget_exceeded.store(true, Ordering::SeqCst);
+        }
+    }
     if !forwarded_any {
         if exceeded_budget || status.and_then(|s| s.code()) == Some(42) {
             let _ =
@@ -704,13 +992,14 @@ fn handle_egress_client(
     mut client: std::os::unix::net::UnixStream,
     allowed_hosts: &[String],
     mediation: Option<&ProxyMediationConfig>,
+    stop: &AtomicBool,
+    deadline: Instant,
 ) {
-    let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     while buf.len() < 8192 {
-        match client.read(&mut byte) {
+        match read_chunk_until(&mut client, &mut byte, stop, deadline) {
             Ok(0) => return,
             Ok(_) => {
                 buf.push(byte[0]);
@@ -718,7 +1007,7 @@ fn handle_egress_client(
                     break;
                 }
             }
-            Err(_) => return,
+            Err(()) => return,
         }
     }
     if !buf.ends_with(b"\r\n\r\n") {
@@ -845,25 +1134,19 @@ impl EgressAllowlistProxy {
             ));
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let usage = mediation.map(|_| Arc::new(BrokerTokenUsage::default()));
         let mediation_cfg = mediation.map(|m| ProxyMediationConfig {
             placeholder_token: m.placeholder_token.clone(),
             real_bearer_token: m.real_bearer_token.clone(),
-            allowed_routes: m
-                .allowed_routes
-                .iter()
-                .map(|(prefix, host)| {
-                    (
-                        (*prefix).to_owned(),
-                        host.trim_end_matches('.').to_ascii_lowercase(),
-                    )
-                })
-                .collect(),
+            allowed_routes: m.allowed_routes.to_vec(),
             max_requests: m.max_requests.max(1),
             max_total_bytes: m.max_total_bytes.max(1024),
+            max_tokens: m.max_tokens.max(1),
             deadline,
             stop: Arc::clone(&stop),
             request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             total_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            usage: Arc::clone(usage.as_ref().expect("usage initialized for mediation")),
         });
         let socket_path = scratch.join("af-egress.sock");
         let _ = fs::remove_file(&socket_path);
@@ -882,19 +1165,40 @@ impl EgressAllowlistProxy {
                 "E_FILESYSTEM_MOUNT_ERROR: failed to configure AF egress proxy listener".into(),
             )
         })?;
+        let active_clients: Arc<std::sync::Mutex<Vec<(u64, std::os::unix::net::UnixStream)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let next_client_id = Arc::new(AtomicU64::new(1));
         let workers: Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop_thread = Arc::clone(&stop);
+        let active_clients_thread = Arc::clone(&active_clients);
         let workers_thread = Arc::clone(&workers);
         let handle = thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
+                        let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(cloned) = stream.try_clone()
+                            && let Ok(mut guard) = active_clients_thread.lock()
+                        {
+                            guard.push((client_id, cloned));
+                        }
                         let allowed = hosts.clone();
                         let med = mediation_cfg.clone();
+                        let stop_worker = Arc::clone(&stop_thread);
+                        let clients_worker = Arc::clone(&active_clients_thread);
                         let w = thread::spawn(move || {
-                            handle_egress_client(stream, &allowed, med.as_ref())
+                            handle_egress_client(
+                                stream,
+                                &allowed,
+                                med.as_ref(),
+                                &stop_worker,
+                                deadline,
+                            );
+                            if let Ok(mut guard) = clients_worker.lock() {
+                                guard.retain(|(id, _)| *id != client_id);
+                            }
                         });
                         if let Ok(mut guard) = workers_thread.lock() {
                             guard.retain(|h| !h.is_finished());
@@ -911,6 +1215,8 @@ impl EgressAllowlistProxy {
         Ok(Self {
             socket_path,
             stop,
+            active_clients,
+            usage,
             workers,
             handle: Some(handle),
         })
@@ -2406,12 +2712,25 @@ mod tests {
                 placeholder_token: random_nonce.clone(),
                 real_bearer_token: Some("SYNTHETIC-PERSISTENT-PROFILE-SECRET-42".into()),
                 allowed_routes: &[
-                    ("/backend-api/codex/", "chatgpt.com"),
-                    ("/v1/responses", "api.openai.com"),
-                    ("/v1/chat/completions", "api.openai.com"),
+                    MediatedRoute {
+                        method: "POST",
+                        path: MediatedPathMatch::Exact("/backend-api/codex/responses"),
+                        upstream_host: "chatgpt.com",
+                    },
+                    MediatedRoute {
+                        method: "POST",
+                        path: MediatedPathMatch::Exact("/v1/responses"),
+                        upstream_host: "api.openai.com",
+                    },
+                    MediatedRoute {
+                        method: "POST",
+                        path: MediatedPathMatch::Exact("/v1/chat/completions"),
+                        upstream_host: "api.openai.com",
+                    },
                 ],
                 max_requests: 64,
                 max_total_bytes: 32 * 1024 * 1024,
+                max_tokens: 100_000,
             }),
         };
 
@@ -2473,11 +2792,15 @@ for denied in ("evil.example.com", "www.googleapis.com", "api.openai.com"):
     resp = p.recv(1024)
     p.close()
     assert b"403" in resp, (denied, resp)
-# 5. Unauthenticated, non-inference, and attacker API key requests are ALL refused with 403
+# 5. Unauthenticated, non-inference, descendant/GET account data, and attacker API key requests are ALL refused with 403
+nonce = open(sys.argv[1]).read().split('"access_token":"')[1].split('"')[0]
 for bad_req in (
     b"POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
     b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
     b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sk-attacker-exfil\r\nContent-Length: 2\r\n\r\n{}",
+    f"GET /v1/responses/resp_123 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {nonce}\r\n\r\n".encode(),
+    f"POST /v1/responses/resp_123/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {nonce}\r\nContent-Length: 0\r\n\r\n".encode(),
+    f"GET /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {nonce}\r\n\r\n".encode(),
 ):
     p = socket.create_connection((proxy.hostname, proxy.port), timeout=3.0)
     p.sendall(bad_req)
@@ -2507,6 +2830,23 @@ for bad_req in (
                 fs::read_to_string(&persistent_auth).unwrap(),
                 "{\"tokens\":{\"access_token\":\"SYNTHETIC-PERSISTENT-PROFILE-SECRET-42\"}}"
             );
+            // 6. Verify stalled client holding an incomplete request does not delay proxy teardown.
+            let mut stalled =
+                std::os::unix::net::UnixStream::connect(&confined._egress_proxy.socket_path)
+                    .expect("connect to egress socket");
+            stalled
+                .write_all(b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .expect("write partial headers");
+            let drop_start = Instant::now();
+            let usage_snap = confined._egress_proxy.shutdown_and_usage();
+            assert!(
+                drop_start.elapsed() < Duration::from_secs(2),
+                "proxy shutdown must interrupt stalled clients promptly, took {:?}",
+                drop_start.elapsed()
+            );
+            assert_eq!(usage_snap.total_tokens, 0);
+            assert!(!usage_snap.budget_exceeded);
+            drop(stalled);
         } else {
             assert!(res.is_err());
         }

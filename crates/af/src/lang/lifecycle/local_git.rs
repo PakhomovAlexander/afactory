@@ -278,17 +278,21 @@ impl LocalGit<'_> {
             && del.get("origin_issuer").and_then(Value::as_str) == Some(expected_issuer.as_str())
             && let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str)
         {
-            let parent_artifacts = LocalArtifacts {
+            let origin_run_id = del
+                .get("origin_run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(parent_run_id);
+            let origin_artifacts = LocalArtifacts {
                 state: self.state,
-                run: parent_run_id,
+                run: origin_run_id,
             };
-            let parent_hash = digest(parent_run_id.as_bytes());
-            let parent_hash_hex = parent_hash.trim_start_matches("sha256:");
-            if let Ok(parent_path) = self
+            let origin_hash = digest(origin_run_id.as_bytes());
+            let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
+            if let Ok(origin_path) = self
                 .state
-                .object(&parent_artifacts.kind("origin"), parsed.digest)
-                && let Ok(parent_bytes) = read(&parent_path, MAX_TREE)
-                && let Some(found) = validate(&parent_bytes, parent_hash_hex)
+                .object(&origin_artifacts.kind("origin"), parsed.digest)
+                && let Ok(origin_bytes) = read(&origin_path, MAX_TREE)
+                && let Some(found) = validate(&origin_bytes, origin_hash_hex)
             {
                 return Ok(found);
             }
@@ -296,6 +300,44 @@ impl LocalGit<'_> {
         Err(reducer::Error::Invalid(
             "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid run-owned or explicitly delegated origin attestation",
         ))
+    }
+
+    /// Persist a child-run-scoped `afl/repo-origin-delegation@1` record binding `tree_ref`
+    /// from an authorized parent run (`self.run`) to `child_run_id`. Fails closed if the
+    /// parent itself does not hold a valid run-owned or delegated origin attestation.
+    pub(super) fn delegate_origin_to_child(
+        &self,
+        tree_ref: &str,
+        child_run_id: &str,
+    ) -> reducer::Result<()> {
+        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+        let (origin_run_id, repo_slug, origin_issuer) = self.resolve_attested_origin(tree_ref)?;
+        let child_artifacts = LocalArtifacts {
+            state: self.state,
+            run: child_run_id,
+        };
+        let delegation = serde_json::to_vec(&json!({
+            "schema": "afl/repo-origin-delegation@1",
+            "parent_run_id": self.run,
+            "origin_run_id": origin_run_id,
+            "child_run_id": child_run_id,
+            "tree_ref": tree_ref,
+            "repo_slug": repo_slug,
+            "origin_issuer": origin_issuer,
+        }))
+        .map_err(|_| reducer::Error::Invalid("failed to encode RepoTree delegation"))?;
+        let path = self
+            .state
+            .object(&child_artifacts.kind("delegation"), parsed.digest)
+            .map_err(binding_error)?;
+        if !path.exists() {
+            host::write_new(&path, &delegation).map_err(binding_error)?;
+        } else if read(&path, MAX_TREE).map_err(binding_error)? != delegation {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: conflicting RepoTree delegation",
+            ));
+        }
+        Ok(())
     }
 
     fn verify_origin_attestation(
@@ -1409,9 +1451,131 @@ fn validate_symlink_graph(
     Ok(())
 }
 
+/// Recursively collect every `RepoTree` artifact ref passed in `inputs` and persist
+/// authenticated child-run-scoped `afl/repo-origin-delegation@1` records when the parent
+/// run holds a valid run-owned or delegated origin attestation for each tree.
+pub(super) fn delegate_repo_trees_to_child(
+    state: &State,
+    parent_run_id: &str,
+    child_run_id: &str,
+    repository: &str,
+    inputs: &Value,
+) -> reducer::Result<()> {
+    fn collect_tree_refs(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::String(s) => {
+                if s.starts_with("artifact:") && parse(s, TREE, MAX_TREE).is_ok() {
+                    out.insert(s.clone());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_tree_refs(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    collect_tree_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut refs = BTreeSet::new();
+    collect_tree_refs(inputs, &mut refs);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let parent_git = LocalGit {
+        state,
+        run: parent_run_id,
+        repository,
+        config: Configuration::read_only_git(),
+    };
+    for tree_ref in refs {
+        parent_git.delegate_origin_to_child(&tree_ref, child_run_id)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod symlink_graph_tests {
     use super::*;
+
+    #[test]
+    fn parent_repotree_delegation_admits_child_and_grandchild_and_rejects_unrelated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().to_path_buf());
+        let tree_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tree_ref = format!("artifact:{tree_digest}@{TREE}:128");
+        let repo = "owner/repo";
+        let parent_run = "run-parent-1";
+        let child_run = "run-child-1";
+        let grandchild_run = "run-grandchild-1";
+        let unrelated_run = "run-unrelated-1";
+
+        let parent_git = LocalGit {
+            state: &state,
+            run: parent_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        let parent_origin = serde_json::to_vec(&json!({
+            "schema": "afl/repo-origin-attestation@1",
+            "run_id": parent_run,
+            "tree_ref": tree_ref,
+            "repo_slug": repo,
+            "origin_issuer": format!("local-git:{repo}"),
+        }))
+        .unwrap();
+        let origin_path = state
+            .object(&parent_git.artifacts().kind("origin"), tree_digest)
+            .unwrap();
+        host::write_new(&origin_path, &parent_origin).unwrap();
+
+        let inputs = json!({ "repo_tree": tree_ref, "nested": [ { "tree": tree_ref } ] });
+        delegate_repo_trees_to_child(&state, parent_run, child_run, repo, &inputs)
+            .expect("parent delegation to child must succeed");
+
+        let child_git = LocalGit {
+            state: &state,
+            run: child_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        let (origin_id, origin_repo, _) = child_git
+            .resolve_attested_origin(&tree_ref)
+            .expect("child must resolve parent-delegated origin");
+        assert_eq!(origin_id, parent_run);
+        assert_eq!(origin_repo, repo);
+
+        // Transitive child -> grandchild delegation must also succeed.
+        delegate_repo_trees_to_child(&state, child_run, grandchild_run, repo, &inputs)
+            .expect("child delegation to grandchild must succeed");
+        let grandchild_git = LocalGit {
+            state: &state,
+            run: grandchild_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        assert_eq!(
+            grandchild_git.resolve_attested_origin(&tree_ref).unwrap().0,
+            parent_run
+        );
+
+        // Unrelated run without delegation MUST still fail closed.
+        let unrelated_git = LocalGit {
+            state: &state,
+            run: unrelated_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        assert!(unrelated_git.resolve_attested_origin(&tree_ref).is_err());
+        assert!(
+            delegate_repo_trees_to_child(&state, unrelated_run, "run-bad", repo, &inputs).is_err()
+        );
+    }
 
     #[test]
     fn rejects_multi_hop_escaping_symlinks_and_cycles() {
