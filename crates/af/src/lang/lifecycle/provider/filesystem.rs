@@ -402,7 +402,7 @@ pub(super) fn copy_regular_file_nofollow(src: &Path, dst: &Path) -> Result<bool,
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    let mut file = opts.open(src).map_err(|_| Error::ConfinementUnavailable)?;
+    let file = opts.open(src).map_err(|_| Error::ConfinementUnavailable)?;
     let fd_meta = file.metadata().map_err(|_| Error::ConfinementUnavailable)?;
     if !fd_meta.file_type().is_file() || fd_meta.len() > MAX_PROFILE_FILE_BYTES {
         return Err(Error::ConfinementUnavailable);
@@ -2455,23 +2455,72 @@ for bad_req in (
     fn dir_ref_rejects_entry_beneath_symlink_ancestor() {
         let artifacts = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
-        let blob_a = write_blob(artifacts.path(), b"content-A");
-        let blob_b = write_blob(artifacts.path(), b"content-B");
-        let descriptor = serde_json::json!({
-            "schema": "afl/dir-tree@1",
-            "entries": [
-                {"path": "a/file", "kind": "file", "sha256": blob_a, "size": 9, "mode": "0644"},
-                {"path": "z", "kind": "symlink", "target": "a", "mode": "0777"},
-                {"path": "z/file", "kind": "file", "sha256": blob_b, "size": 9, "mode": "0644"}
-            ]
-        });
-        let desc_bytes = serde_json::to_vec(&descriptor).unwrap();
-        let desc_digest = write_blob(artifacts.path(), &desc_bytes);
-        let dir_ref = DirRef {
-            digest: &desc_digest,
-            size: desc_bytes.len() as u64,
+        let blob_a = digest(b"content-A");
+        let blob_b = digest(b"content-B");
+        fs::write(
+            artifacts.path().join(blob_a.strip_prefix("sha256:").unwrap()),
+            b"content-A",
+        )
+        .unwrap();
+        fs::write(
+            artifacts.path().join(blob_b.strip_prefix("sha256:").unwrap()),
+            b"content-B",
+        )
+        .unwrap();
+        let entries = vec![
+            DirEntry {
+                path: "a/file".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob_a),
+                size: Some(9),
+                target: None,
+            },
+            DirEntry {
+                path: "z".into(),
+                kind: "symlink".into(),
+                mode: "0777".into(),
+                sha256: None,
+                size: None,
+                target: Some("a".into()),
+            },
+            DirEntry {
+                path: "z/file".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob_b),
+                size: Some(9),
+                target: None,
+            },
+        ];
+        let mut h = Sha256::new();
+        for e in &entries {
+            h.update(e.path.as_bytes());
+            h.update([0]);
+            h.update(e.kind.as_bytes());
+            h.update([0]);
+            h.update(e.mode.as_bytes());
+            h.update([0]);
+            if let Some(sha) = &e.sha256 {
+                h.update(sha.as_bytes());
+            }
+            h.update([0]);
+            if let Some(size) = e.size {
+                h.update(size.to_le_bytes());
+            }
+            h.update([0]);
+            if let Some(t) = &e.target {
+                h.update(t.as_bytes());
+            }
+            h.update([0xff]);
+        }
+        let root_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let descriptor = DirDescriptor {
+            schema: "afl/fs-dir@1".into(),
+            root_digest: format!("sha256:{root_hex}"),
+            entries,
         };
-        let err = materialize_dir_ref(artifacts.path(), &dir_ref, target.path(), None)
+        let err = materialize_dir_ref(&descriptor, None, Some(artifacts.path()), target.path())
             .expect_err("entry beneath symlink ancestor must be rejected");
         assert!(err.to_string().contains("symlink ancestor"), "{err}");
         assert!(!target.path().join("a/file").exists());
