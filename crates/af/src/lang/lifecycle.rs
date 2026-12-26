@@ -298,18 +298,16 @@ pub(crate) fn admit_afl_state_dir(
 ) -> std::result::Result<PathBuf, String> {
     let path = state_root.join("afl");
     if create {
-        fs::create_dir_all(state_root)
-            .map_err(|error| format!("creating `{}`: {error}", state_root.display()))?;
+        fs::create_dir_all(state_root).map_err(|error| error.to_string())?;
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
         match builder.create(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(format!("creating `{}`: {error}", path.display())),
+            Err(error) => return Err(error.to_string()),
         }
     }
-    let metadata = fs::symlink_metadata(&path)
-        .map_err(|error| format!("inspecting `{}`: {error}", path.display()))?;
+    let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
     if !metadata.is_dir()
         || metadata.mode() & 0o077 != 0
         || metadata.uid() != nix::unistd::geteuid().as_raw()
