@@ -167,7 +167,9 @@ class RequiredPythonCompatibility(unittest.TestCase):
             gate = self.jobs[name]
             self.assertEqual(key(gate, "needs"),
                              "[resolve, base, classes, container-probes, "
-                             "telemetry-build-smoke, telemetry-runtime-smoke]")
+                             "telemetry-build-smoke, telemetry-runtime-smoke, "
+                             "base-lint-policy, build-test-archive, base-smoke, "
+                             "classes-sharded, build-release-bin]")
             self.assertEqual(key(gate, "if"), "always() && !cancelled()")
             text = "\n".join(gate)
             self.assertIn("scripts/test-classes.py aggregate", text)
@@ -232,6 +234,20 @@ class RequiredPythonCompatibility(unittest.TestCase):
                                   'telemetry_measurement_smoke.py')).decode()
         self.assertIn('subprocess.run(["cargo", "build", "--locked", "--example", '
                       '"perf-supervisor"],\n                   cwd=ROOT, check=True)', smoke)
+
+    def test_every_job_either_installs_sccache_or_clears_inherited_rustc_wrapper(self):
+        self.assertIn('  RUSTC_WRAPPER: sccache', self.text.split('jobs:')[0])
+        for name, job in self.jobs.items():
+            if name == 'telemetry-runtime-smoke':
+                continue
+            with self.subTest(job=name):
+                joined = '\n'.join(job)
+                clears_wrapper = '      RUSTC_WRAPPER: ""' in job
+                installs_sccache = 'mozilla-actions/sccache-action@' in joined
+                self.assertTrue(
+                    clears_wrapper or installs_sccache,
+                    f'job {name!r} inherits RUSTC_WRAPPER: sccache without installing sccache or clearing it',
+                )
 
     def test_every_action_stays_pinned_to_a_commit(self):
         for line in self.text.splitlines():

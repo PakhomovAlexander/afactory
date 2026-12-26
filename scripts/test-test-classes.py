@@ -2930,8 +2930,10 @@ class ArchiveSharding(unittest.TestCase):
                 manifest['inventory']['sha256'], shard_overrides={'functional': 3},
             )
             tc.write(archive_dir / 'shard-plan.json', shard_plan)
-            # Copy shard-plan into evidence root so verify_shards discovers it.
+            # Copy archive metadata (matching validation-archive-meta) into evidence root.
+            tc.write(evidence_root / 'archive-Linux/archive-manifest.json', manifest)
             tc.write(evidence_root / 'archive-Linux/shard-plan.json', shard_plan)
+            tc.write(evidence_root / 'archive-Linux/nextest-list.json', inventory)
 
             # DELETE original build tree, then plant a DECOY executable at the old compile-time path!
             shutil.rmtree(build_root)
@@ -2977,32 +2979,37 @@ class ArchiveSharding(unittest.TestCase):
 
     def test_verify_shards_enforces_exact_disjointness_multiplicity_and_union(self):
         plan = tc.resolve(['test:functional'], 'pr', self.sha)
-        entries = tc.partition(self.sample_inventory())
-        fake_manifest = {
-            'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
-            'platform': 'Linux',
-            'plan_sha256': tc.canonical_sha256(plan),
-            'rustc_version': 'rustc 1.88.0',
-            'archive': {'path': 'af-tests.tar.zst', 'sha256': '4' * 64},
-            'af_binary': {'path': 'bin/af', 'sha256': '1' * 64},
-            'inventory': {'path': 'nextest-list.json', 'sha256': '3' * 64},
-            'feature_archives': {},
-        }
+        raw_inventory = self.sample_inventory()
+        entries = tc.partition(raw_inventory)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            list_path = root / 'archive/nextest-list.json'
+            tc.write(list_path, raw_inventory)
+            inv_sha = tc.sha256_file(list_path)
+            fake_manifest = {
+                'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
+                'platform': 'Linux',
+                'plan_sha256': tc.canonical_sha256(plan),
+                'rustc_version': 'rustc 1.88.0',
+                'archive': {'path': 'af-tests.tar.zst', 'sha256': '4' * 64},
+                'af_binary': {'path': 'bin/af', 'sha256': '1' * 64},
+                'inventory': {'path': 'nextest-list.json', 'sha256': inv_sha},
+                'feature_archives': {},
+            }
             manifest_path = root / 'archive/archive-manifest.json'
             tc.write(manifest_path, fake_manifest)
-            tc.write(root / 'archive/inventory.json', entries)
             shard_plan = tc.build_shard_plan(
-                plan, entries, 'Linux', fake_manifest, tc.sha256_file(manifest_path), '3' * 64,
+                plan, entries, 'Linux', fake_manifest, tc.sha256_file(manifest_path), inv_sha,
                 shard_overrides={'functional': 3},
             )
             sp_path = root / 'archive/shard-plan.json'
             tc.write(sp_path, shard_plan)
             sp_sha = tc.sha256_file(sp_path)
 
-            def write_good_shards():
-                for shard in shard_plan['classes']['functional']['shards']:
+            def write_shards_for(sp_doc, doc_sha):
+                for p in list(root.glob('shard-*')):
+                    shutil.rmtree(p)
+                for shard in sp_doc['classes']['functional']['shards']:
                     sid = shard['shard_id']
                     sdir = root / f'shard-{sid}'
                     tc.write(sdir / 'shard-receipt.json', {
@@ -3011,8 +3018,8 @@ class ArchiveSharding(unittest.TestCase):
                         'platform': 'Linux',
                         'class': 'functional',
                         'shard_id': sid,
-                        'shard_count': 3,
-                        'shard_plan_sha256': sp_sha,
+                        'shard_count': sp_doc['classes']['functional']['shard_count'],
+                        'shard_plan_sha256': doc_sha,
                         'manifest_sha256': shard['manifest_sha256'],
                         'executable_sha256': '1' * 64,
                         'observed_tests': shard['tests'],
@@ -3024,8 +3031,70 @@ class ArchiveSharding(unittest.TestCase):
                     ) + '</testsuite></testsuites>'
                     (sdir / 'rust.xml').write_text(xml)
 
+            def write_good_shards():
+                tc.write(list_path, raw_inventory)
+                tc.write(manifest_path, fake_manifest)
+                tc.write(sp_path, shard_plan)
+                write_shards_for(shard_plan, sp_sha)
+
             write_good_shards()
             tc.verify_shards(plan, root, ['Linux'])
+
+            # 0a. Missing archive-manifest.json fails closed (never silently skipped).
+            manifest_path.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing archive-manifest.json'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 0b. Missing nextest-list.json fails closed (never silently skipped).
+            list_path.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing hashed archive inventory'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 0c. Tampered nextest-list.json fails closed on digest mismatch.
+            tampered_inv = copy.deepcopy(raw_inventory)
+            tampered_inv['rust-suites']['af-contracts']['testcases']['extra_tampered'] = {'ignored': False}
+            tc.write(list_path, tampered_inv)
+            with self.assertRaisesRegex(ValueError, 'archive inventory digest mismatch'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 0d. Tampered shard manifest_sha256 fails closed even when receipt copies tampered hash.
+            bad_hash_sp = copy.deepcopy(shard_plan)
+            bad_hash_sp['classes']['functional']['shards'][0]['manifest_sha256'] = 'f' * 64
+            tc.write(sp_path, bad_hash_sp)
+            write_shards_for(bad_hash_sp, tc.sha256_file(sp_path))
+            with self.assertRaisesRegex(ValueError, 'shard manifest_sha256 mismatch'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 0e. Wrong shard_count vs expected default shard count fails closed.
+            short_sp = tc.build_shard_plan(
+                plan, entries, 'Linux', fake_manifest, tc.sha256_file(manifest_path), inv_sha,
+                shard_overrides={'functional': 2},
+            )
+            tc.write(sp_path, short_sp)
+            write_shards_for(short_sp, tc.sha256_file(sp_path))
+            with self.assertRaisesRegex(ValueError, 'shard_count mismatch'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 0f. Missing python_scripts coverage vs catalog fails closed.
+            missing_scripts_sp = copy.deepcopy(shard_plan)
+            missing_scripts_sp['classes']['functional']['shards'][0]['python_scripts'] = (
+                missing_scripts_sp['classes']['functional']['shards'][0]['python_scripts'][1:]
+            )
+            for s in missing_scripts_sp['classes']['functional']['shards']:
+                s['manifest_sha256'] = tc.canonical_sha256({
+                    k: s[k] for k in ('class', 'shard_id', 'shard_count', 'tests',
+                                      'python_scripts', 'feature_variants')
+                })
+            tc.write(sp_path, missing_scripts_sp)
+            write_shards_for(missing_scripts_sp, tc.sha256_file(sp_path))
+            with self.assertRaisesRegex(ValueError, 'python_scripts coverage mismatch'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
 
             # 1. Missing shard receipt fails closed.
             (root / 'shard-2/shard-receipt.json').unlink()
@@ -3083,32 +3152,11 @@ class ArchiveSharding(unittest.TestCase):
                                       'python_scripts', 'feature_variants')
                 })
             tc.write(sp_path, bad_sp)
-            bad_sp_sha = tc.sha256_file(sp_path)
-            for s in bad_sp['classes']['functional']['shards']:
-                sdir = root / f'shard-{s["shard_id"]}'
-                tc.write(sdir / 'shard-receipt.json', {
-                    'schema': tc.SHARD_RECEIPT_SCHEMA,
-                    'plan': plan,
-                    'platform': 'Linux',
-                    'class': 'functional',
-                    'shard_id': s['shard_id'],
-                    'shard_count': 3,
-                    'shard_plan_sha256': bad_sp_sha,
-                    'manifest_sha256': s['manifest_sha256'],
-                    'executable_sha256': '1' * 64,
-                    'observed_tests': s['tests'],
-                    'feature_variants': {},
-                    'status': 'success',
-                })
-                (sdir / 'rust.xml').write_text(
-                    '<testsuites><testsuite name="s">' + ''.join(
-                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in s['tests']
-                    ) + '</testsuite></testsuites>'
-                )
+            write_shards_for(bad_sp, tc.sha256_file(sp_path))
             with self.assertRaisesRegex(ValueError, 'duplicate execution across shards'):
                 tc.verify_shards(plan, root, ['Linux'])
 
-            # 7. Tampered shard-plan dropping a test from archive inventory.json fails closed.
+            # 7. Tampered shard-plan dropping a test from hashed nextest-list.json fails closed.
             dropped_sp = copy.deepcopy(shard_plan)
             dropped_sp['classes']['functional']['shards'][0]['tests'] = dropped_sp['classes']['functional']['shards'][0]['tests'][1:]
             dropped_sp['classes']['functional']['expected_test_count'] -= 1
@@ -3118,51 +3166,62 @@ class ArchiveSharding(unittest.TestCase):
                                       'python_scripts', 'feature_variants')
                 })
             tc.write(sp_path, dropped_sp)
-            dropped_sp_sha = tc.sha256_file(sp_path)
-            for s in dropped_sp['classes']['functional']['shards']:
-                sdir = root / f'shard-{s["shard_id"]}'
-                tc.write(sdir / 'shard-receipt.json', {
-                    'schema': tc.SHARD_RECEIPT_SCHEMA,
-                    'plan': plan,
-                    'platform': 'Linux',
-                    'class': 'functional',
-                    'shard_id': s['shard_id'],
-                    'shard_count': 3,
-                    'shard_plan_sha256': dropped_sp_sha,
-                    'manifest_sha256': s['manifest_sha256'],
-                    'executable_sha256': '1' * 64,
-                    'observed_tests': s['tests'],
-                    'feature_variants': {},
-                    'status': 'success',
-                })
-                (sdir / 'rust.xml').write_text(
-                    '<testsuites><testsuite name="s">' + ''.join(
-                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in s['tests']
-                    ) + '</testsuite></testsuites>'
-                )
+            write_shards_for(dropped_sp, tc.sha256_file(sp_path))
             with self.assertRaisesRegex(ValueError, 'disagrees with archive inventory'):
                 tc.verify_shards(plan, root, ['Linux'])
 
     def test_verify_shards_checks_perf_feature_variants_and_python_fixtures_use_verified_override(self):
         plan = tc.resolve(['test:perf'], 'pr', self.sha)
-        entries = tc.partition(self.sample_inventory())
-        fake_manifest = {
-            'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
-            'platform': 'Linux',
-            'plan_sha256': tc.canonical_sha256(plan),
-            'rustc_version': 'rustc 1.88.0',
-            'archive': {'path': 'af-tests.tar.zst', 'sha256': '4' * 64},
-            'af_binary': {'path': 'bin/af', 'sha256': '1' * 64},
-            'inventory': {'path': 'nextest-list.json', 'sha256': '3' * 64},
-            'feature_archives': {},
+        raw_inventory = self.sample_inventory()
+        entries = tc.partition(raw_inventory)
+        trace_inv = {
+            'rust-suites': {
+                'af-contracts': {
+                    'testcases': {'perf_trace::trace_case': {'ignored': False}},
+                },
+            },
+        }
+        cal_inv = {
+            'rust-suites': {
+                'af-runtime::perf_probe': {
+                    'testcases': {'calibration_build_one': {'ignored': False}},
+                },
+            },
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            list_path = root / 'archive/nextest-list.json'
+            trace_list_path = root / 'archive/feature-trace-list.json'
+            cal_list_path = root / 'archive/feature-calibration-list.json'
+            tc.write(list_path, raw_inventory)
+            tc.write(trace_list_path, trace_inv)
+            tc.write(cal_list_path, cal_inv)
+            inv_sha = tc.sha256_file(list_path)
+            fake_manifest = {
+                'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
+                'platform': 'Linux',
+                'plan_sha256': tc.canonical_sha256(plan),
+                'rustc_version': 'rustc 1.88.0',
+                'archive': {'path': 'af-tests.tar.zst', 'sha256': '4' * 64},
+                'af_binary': {'path': 'bin/af', 'sha256': '1' * 64},
+                'inventory': {'path': 'nextest-list.json', 'sha256': inv_sha},
+                'feature_archives': {
+                    'trace': {
+                        'features': tc.PERF_VARIANTS[0][1],
+                        'archive': {'path': 'af-tests-feature-trace.tar.zst', 'sha256': '5' * 64},
+                        'inventory': {'path': 'feature-trace-list.json', 'sha256': tc.sha256_file(trace_list_path)},
+                    },
+                    'calibration': {
+                        'features': tc.PERF_VARIANTS[1][1],
+                        'archive': {'path': 'af-tests-feature-calibration.tar.zst', 'sha256': '6' * 64},
+                        'inventory': {'path': 'feature-calibration-list.json', 'sha256': tc.sha256_file(cal_list_path)},
+                    },
+                },
+            }
             manifest_path = root / 'archive/archive-manifest.json'
             tc.write(manifest_path, fake_manifest)
-            tc.write(root / 'archive/inventory.json', entries)
             shard_plan = tc.build_shard_plan(
-                plan, entries, 'Linux', fake_manifest, tc.sha256_file(manifest_path), '3' * 64,
+                plan, entries, 'Linux', fake_manifest, tc.sha256_file(manifest_path), inv_sha,
                 shard_overrides={'perf': 1},
             )
             sp_path = root / 'archive/shard-plan.json'
@@ -3174,6 +3233,62 @@ class ArchiveSharding(unittest.TestCase):
                 'trace': [['af-contracts', 'perf_trace::trace_case']],
                 'calibration': [['af-runtime::perf_probe', 'calibration_build_one']],
             }
+
+            def write_good_perf():
+                tc.write(trace_list_path, trace_inv)
+                tc.write(cal_list_path, cal_inv)
+                tc.write(manifest_path, fake_manifest)
+                tc.write(sp_path, shard_plan)
+                tc.write(sdir / 'shard-receipt.json', {
+                    'schema': tc.SHARD_RECEIPT_SCHEMA,
+                    'plan': plan,
+                    'platform': 'Linux',
+                    'class': 'perf',
+                    'shard_id': 0,
+                    'shard_count': 1,
+                    'shard_plan_sha256': sp_sha,
+                    'manifest_sha256': shard['manifest_sha256'],
+                    'executable_sha256': '1' * 64,
+                    'observed_tests': shard['tests'],
+                    'feature_variants': feat_map,
+                    'status': 'success',
+                })
+                (sdir / 'rust.xml').write_text(
+                    '<testsuites><testsuite name="s">' + ''.join(
+                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in shard['tests']
+                    ) + '</testsuite></testsuites>'
+                )
+                for label, pairs in feat_map.items():
+                    (sdir / f'feature-{label}.xml').write_text(
+                        '<testsuites><testsuite name="s">' + ''.join(
+                            f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in pairs
+                        ) + '</testsuite></testsuites>'
+                    )
+
+            write_good_perf()
+            tc.verify_shards(plan, root, ['Linux'])
+
+            # Missing feature JUnit XML fails closed.
+            (sdir / 'feature-trace.xml').unlink()
+            with self.assertRaisesRegex(ValueError, 'missing JUnit feature-trace.xml'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_perf()
+
+            # Missing feature inventory file fails closed.
+            trace_list_path.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing feature-trace inventory'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_perf()
+
+            # Omitting a PERF_VARIANT from shard-plan fails closed even if receipt matches.
+            dropped_var_sp = copy.deepcopy(shard_plan)
+            dropped_var_sp['classes']['perf']['shards'][0]['feature_variants'] = ['trace']
+            s0 = dropped_var_sp['classes']['perf']['shards'][0]
+            s0['manifest_sha256'] = tc.canonical_sha256({
+                k: s0[k] for k in ('class', 'shard_id', 'shard_count', 'tests',
+                                   'python_scripts', 'feature_variants')
+            })
+            tc.write(sp_path, dropped_var_sp)
             tc.write(sdir / 'shard-receipt.json', {
                 'schema': tc.SHARD_RECEIPT_SCHEMA,
                 'plan': plan,
@@ -3181,29 +3296,16 @@ class ArchiveSharding(unittest.TestCase):
                 'class': 'perf',
                 'shard_id': 0,
                 'shard_count': 1,
-                'shard_plan_sha256': sp_sha,
-                'manifest_sha256': shard['manifest_sha256'],
+                'shard_plan_sha256': tc.sha256_file(sp_path),
+                'manifest_sha256': s0['manifest_sha256'],
                 'executable_sha256': '1' * 64,
-                'observed_tests': shard['tests'],
-                'feature_variants': feat_map,
+                'observed_tests': s0['tests'],
+                'feature_variants': {'trace': feat_map['trace']},
                 'status': 'success',
             })
-            (sdir / 'rust.xml').write_text(
-                '<testsuites><testsuite name="s">' + ''.join(
-                    f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in shard['tests']
-                ) + '</testsuite></testsuites>'
-            )
-            for label, pairs in feat_map.items():
-                (sdir / f'feature-{label}.xml').write_text(
-                    '<testsuites><testsuite name="s">' + ''.join(
-                        f'<testcase classname="{b}" name="{t}" time="0.1"/>' for b, t in pairs
-                    ) + '</testsuite></testsuites>'
-                )
-            tc.verify_shards(plan, root, ['Linux'])
-            # Missing feature JUnit XML fails closed.
-            (sdir / 'feature-trace.xml').unlink()
-            with self.assertRaisesRegex(ValueError, 'missing JUnit feature-trace.xml'):
+            with self.assertRaisesRegex(ValueError, 'feature_variants coverage mismatch'):
                 tc.verify_shards(plan, root, ['Linux'])
+            write_good_perf()
 
             # Backlog triage Python fixture honors AF_TEST_BIN/AF_TEST_BIN_SHA256 and fails closed.
             triage_spec = importlib.util.spec_from_file_location(
@@ -3231,6 +3333,13 @@ class ArchiveSharding(unittest.TestCase):
         # Archive payload is separated from aggregate validation-archive-meta so lint/check stay light.
         self.assertIn('name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}', workflow)
         self.assertIn('name: validation-archive-meta-${{ runner.os }}-${{ github.run_attempt }}', workflow)
+        # validation-archive-meta uploads the hashed nextest-list.json & feature lists, not unhashed inventory.json.
+        meta_step = workflow.split('Upload archive verification metadata for aggregate gates', 1)[1].split('\n  base-smoke:\n', 1)[0]
+        self.assertIn('target/test-archive/archive-manifest.json', meta_step)
+        self.assertIn('target/test-archive/shard-plan.json', meta_step)
+        self.assertIn('target/test-archive/nextest-list.json', meta_step)
+        self.assertIn('target/test-archive/feature-*-list.json', meta_step)
+        self.assertNotIn('target/test-archive/inventory.json', meta_step)
         # base-lint-policy is strictly Linux-only.
         blp = workflow.split('\n  base-lint-policy:\n', 1)[1].split('\n  build-test-archive:\n', 1)[0]
         self.assertIn('runs-on: ubuntu-latest', blp)
@@ -3238,10 +3347,24 @@ class ArchiveSharding(unittest.TestCase):
         # check is Linux-only in archive mode.
         chk = workflow.split('\n  check:\n', 1)[1].split('\n  telemetry-build-smoke:\n', 1)[0]
         self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", chk)
-        # Parallel Track B build-release-bin is unprivileged and gated by release + archive flag.
+        self.assertIn('RELEASE_BUILD: ${{ needs.resolve.outputs.release_build }}', chk)
+        # Parallel Track B build-release-bin is strictly release-PR-only (never release.yml or proof),
+        # clears RUSTC_WRAPPER, selects Python, and never uploads af-* artifacts that could collide with publish.
+        resolve_job = workflow.split('\n  resolve:\n', 1)[1].split('\n  base:\n', 1)[0]
+        release_pr_guard = (
+            "vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release "
+            "&& inputs.test_plan == '' && !inputs.exact_release "
+            "&& github.event_name == 'pull_request'"
+        )
+        self.assertIn(f'release_build: ${{{{ {release_pr_guard} }}}}', resolve_job)
         brb = workflow.split('\n  build-release-bin:\n', 1)[1]
         self.assertIn('needs: resolve', brb)
-        self.assertIn("if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release", brb)
+        self.assertIn("if: needs.resolve.outputs.release_build == 'true'", brb)
+        self.assertIn('RUSTC_WRAPPER: ""', brb)
+        self.assertIn('uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', brb)
+        self.assertIn('name: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}', brb)
+        self.assertNotIn('af-candidate-', brb)
+        self.assertNotIn('name: af-', brb)
         self.assertNotIn('MINISIGN_SECRET_KEY', brb)
         self.assertNotIn('id-token: write', brb)
 
@@ -3266,6 +3389,12 @@ class ArchiveSharding(unittest.TestCase):
             bad[req]['result'] = 'skipped'
             with self.subTest(missing=req), self.assertRaises(ValueError):
                 tc.aggregate(plan, bad, archive_mode=True, release_build=True)
+        # When release_build=False (e.g., release.yml / proof / ordinary PR), build-release-bin must be skipped.
+        no_rel_bin = copy.deepcopy(good_archive_needs)
+        no_rel_bin['build-release-bin']['result'] = 'skipped'
+        tc.aggregate(plan, no_rel_bin, archive_mode=True, release_build=False)
+        with self.assertRaisesRegex(ValueError, 'build-release-bin must be skipped'):
+            tc.aggregate(plan, good_archive_needs, archive_mode=True, release_build=False)
         # Legacy job running in archive mode fails closed.
         bad_legacy = copy.deepcopy(good_archive_needs)
         bad_legacy['base']['result'] = 'success'

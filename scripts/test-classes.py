@@ -1541,6 +1541,8 @@ def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=
         raise ValueError('shard plan schema or plan mismatch')
     if shard_plan.get('archive_manifest_sha256') != sha256_file(manifest_file):
         raise ValueError('shard plan archive_manifest_sha256 differs from archive-manifest.json')
+    if shard_plan.get('inventory_sha256') != manifest['inventory']['sha256']:
+        raise ValueError('shard plan inventory_sha256 differs from archive-manifest.json')
     if shard_plan.get('af_binary_sha256') != manifest['af_binary']['sha256']:
         raise ValueError('shard plan af_binary_sha256 differs from archive-manifest.json')
     class_spec = shard_plan['classes'].get(kind)
@@ -1679,17 +1681,29 @@ def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=
     return receipt
 
 
-def verify_shards(plan, directory, platforms):
+def _safe_metadata_file(directory, relative_path, label):
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError(f'invalid {label} path: {relative_path!r}')
+    try:
+        return _safe_archive_path(directory, relative_path)
+    except FileNotFoundError:
+        raise ValueError(f'missing {label}: {relative_path}') from None
+
+
+def verify_shards(plan, directory, platforms, *, shard_overrides=None):
     """Verify exact per-shard membership, intra-shard multiplicity, pairwise disjointness,
-    and exact union completeness across all shards for every (platform, class)."""
+    cryptographic archive/inventory binding, script & feature-variant coverage, and exact
+    union completeness across all shards for every (platform, class)."""
     validate_plan(plan)
+    plan_sha = canonical_sha256(plan)
+    cat = catalog()
     root = Path(directory)
     plans_by_platform = {}
     for path in sorted(root.rglob('shard-plan.json')):
         sp = read(path)
         if not isinstance(sp, dict) or sp.get('schema') != SHARD_PLAN_SCHEMA:
             raise ValueError(f'unsupported shard plan: {path}')
-        if sp.get('plan') != plan:
+        if sp.get('plan') != plan or sp.get('plan_sha256') != plan_sha:
             raise ValueError(f'shard plan does not match active plan: {path}')
         plat = sp.get('platform')
         if plat in plans_by_platform:
@@ -1716,33 +1730,130 @@ def verify_shards(plan, directory, platforms):
             raise ValueError(f'duplicate shard receipt for {key}: {path}')
         receipts_by_key[key] = (rec, path)
 
+    required_manifest = {'schema', 'platform', 'plan_sha256', 'rustc_version',
+                         'archive', 'af_binary', 'inventory', 'feature_archives'}
     expected_keys = set()
     for platform in platforms:
         sp, sp_sha, sp_dir = plans_by_platform[platform]
-        manifest_meta = sp_dir / 'archive-manifest.json'
-        if manifest_meta.is_file():
-            manifest = read(manifest_meta)
-            if (not isinstance(manifest, dict) or manifest.get('schema') != ARCHIVE_MANIFEST_SCHEMA
-                    or manifest.get('plan_sha256') != sp.get('plan_sha256')):
-                raise ValueError(f'archive-manifest.json mismatch for {platform}')
-            if sp.get('archive_manifest_sha256') != sha256_file(manifest_meta):
-                raise ValueError(f'shard-plan archive_manifest_sha256 mismatch for {platform}')
-            if sp.get('af_binary_sha256') != manifest.get('af_binary', {}).get('sha256'):
-                raise ValueError(f'shard-plan af_binary_sha256 mismatch for {platform}')
-        inv_meta = sp_dir / 'inventory.json'
-        inv_entries = read(inv_meta) if inv_meta.is_file() else None
-        if set(sp['classes']) != set(plan['selected']):
+        manifest_meta = _safe_metadata_file(
+            sp_dir, 'archive-manifest.json', f'archive-manifest.json for {platform}')
+        manifest = read(manifest_meta)
+        if (not isinstance(manifest, dict) or set(manifest) != required_manifest
+                or manifest['schema'] != ARCHIVE_MANIFEST_SCHEMA
+                or manifest['platform'] != platform
+                or manifest['plan_sha256'] != plan_sha):
+            raise ValueError(f'archive-manifest.json mismatch for {platform}')
+        if sp.get('archive_manifest_sha256') != sha256_file(manifest_meta):
+            raise ValueError(f'shard-plan archive_manifest_sha256 mismatch for {platform}')
+        af_bin_meta = manifest['af_binary']
+        if not isinstance(af_bin_meta, dict) or set(af_bin_meta) != {'path', 'sha256'}:
+            raise ValueError(f'invalid af_binary metadata in archive-manifest.json for {platform}')
+        af_bin_sha = normalize_sha256(af_bin_meta['sha256'])
+        if sp.get('af_binary_sha256') != af_bin_sha:
+            raise ValueError(f'shard-plan af_binary_sha256 mismatch for {platform}')
+
+        inv_meta = manifest['inventory']
+        if not isinstance(inv_meta, dict) or set(inv_meta) != {'path', 'sha256'}:
+            raise ValueError(f'invalid inventory metadata in archive-manifest.json for {platform}')
+        inv_sha = normalize_sha256(inv_meta['sha256'])
+        if sp.get('inventory_sha256') != inv_sha:
+            raise ValueError(f'shard-plan inventory_sha256 mismatch for {platform}')
+        inv_path = _safe_metadata_file(
+            sp_dir, inv_meta['path'], f'hashed archive inventory for {platform}')
+        actual_inv_sha = sha256_file(inv_path)
+        if actual_inv_sha != inv_sha:
+            raise ValueError(f'archive inventory digest mismatch for {platform}: '
+                             f'expected {inv_sha}, actual {actual_inv_sha}')
+        inv_entries = partition(read(inv_path))
+
+        feature_archives = manifest['feature_archives']
+        if not isinstance(feature_archives, dict):
+            raise ValueError(f'invalid feature_archives in archive-manifest.json for {platform}')
+        expected_feature_tests = {}
+        if 'perf' in plan['selected']:
+            expected_feat_labels = {label for label, _, _ in PERF_VARIANTS}
+            if set(feature_archives) != expected_feat_labels:
+                raise ValueError(f'archive-manifest.json feature_archives mismatch for {platform}: '
+                                 f'expected {sorted(expected_feat_labels)}, got {sorted(feature_archives)}')
+            for label, expected_features, _ in PERF_VARIANTS:
+                feat_meta = feature_archives[label]
+                if (not isinstance(feat_meta, dict)
+                        or set(feat_meta) != {'features', 'archive', 'inventory'}
+                        or feat_meta['features'] != expected_features):
+                    raise ValueError(f'invalid feature-{label} metadata in archive-manifest.json for {platform}')
+                feat_inv_meta = feat_meta['inventory']
+                if not isinstance(feat_inv_meta, dict) or set(feat_inv_meta) != {'path', 'sha256'}:
+                    raise ValueError(f'invalid feature-{label} inventory metadata for {platform}')
+                feat_inv_sha = normalize_sha256(feat_inv_meta['sha256'])
+                feat_inv_path = _safe_metadata_file(
+                    sp_dir, feat_inv_meta['path'], f'feature-{label} inventory for {platform}')
+                actual_feat_sha = sha256_file(feat_inv_path)
+                if actual_feat_sha != feat_inv_sha:
+                    raise ValueError(f'feature-{label} inventory digest mismatch for {platform}: '
+                                     f'expected {feat_inv_sha}, actual {actual_feat_sha}')
+                feat_entries = partition(read(feat_inv_path))
+                binary, pattern = FEATURE_SELECTORS[label]
+                feat_expected = {(e['binary'], e['test']) for e in feat_entries
+                                 if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
+                if not feat_expected:
+                    raise ValueError(f'feature-{label}: no runnable tests in archive inventory for {platform}')
+                if any(e['class'] != 'perf' for e in feat_entries
+                       if (e['binary'], e['test']) in feat_expected):
+                    raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
+                expected_feature_tests[label] = feat_expected
+
+        if not isinstance(sp.get('classes'), dict) or set(sp['classes']) != set(plan['selected']):
             raise ValueError(f'shard plan classes differ from selected plan on {platform}')
         for kind in plan['selected']:
             class_spec = sp['classes'][kind]
-            shard_count = class_spec['shard_count']
-            if shard_count < 1 or len(class_spec['shards']) != shard_count:
-                raise ValueError(f'invalid shard_count for ({platform}, {kind})')
+            shard_count = class_spec.get('shard_count')
+            expected_shard_count = (shard_overrides or {}).get(
+                kind, default_shard_count(plan['context'], platform, kind))
+            if (type(shard_count) is not int or shard_count != expected_shard_count
+                    or len(class_spec.get('shards', ())) != expected_shard_count):
+                raise ValueError(f'shard_count mismatch for ({platform}, {kind}): '
+                                 f'expected {expected_shard_count}, got {shard_count}')
+            expected_scripts = sorted(s for s, primary in cat['scripts'].items()
+                                      if primary == kind and s not in cat['always_on_scripts'])
+            expected_variants = [label for label, _, _ in PERF_VARIANTS] if kind == 'perf' else []
+            seen_scripts = []
+            seen_variants = []
             expected_union = set()
             observed_by_shard = []
             for shard_id, shard in enumerate(class_spec['shards']):
                 key = (platform, kind, shard_id)
                 expected_keys.add(key)
+                if (not isinstance(shard, dict)
+                        or shard.get('class') != kind
+                        or shard.get('shard_id') != shard_id
+                        or shard.get('shard_count') != shard_count):
+                    raise ValueError(f'corrupt shard descriptor for {key}')
+                shard_scripts = shard.get('python_scripts')
+                if (not isinstance(shard_scripts, list)
+                        or not all(isinstance(s, str) for s in shard_scripts)
+                        or len(shard_scripts) != len(set(shard_scripts))):
+                    raise ValueError(f'invalid python_scripts list for shard {key}')
+                if set(seen_scripts) & set(shard_scripts):
+                    raise ValueError(f'duplicate python_scripts across shards for ({platform}, {kind})')
+                seen_scripts.extend(shard_scripts)
+                shard_variants = shard.get('feature_variants')
+                if (not isinstance(shard_variants, list)
+                        or not all(isinstance(v, str) for v in shard_variants)
+                        or len(shard_variants) != len(set(shard_variants))):
+                    raise ValueError(f'invalid feature_variants list for shard {key}')
+                if set(seen_variants) & set(shard_variants):
+                    raise ValueError(f'duplicate feature_variants across shards for ({platform}, {kind})')
+                seen_variants.extend(shard_variants)
+                expected_manifest_sha = canonical_sha256({
+                    'class': kind,
+                    'shard_id': shard_id,
+                    'shard_count': shard_count,
+                    'tests': shard['tests'],
+                    'python_scripts': shard_scripts,
+                    'feature_variants': shard_variants,
+                })
+                if shard.get('manifest_sha256') != expected_manifest_sha:
+                    raise ValueError(f'shard manifest_sha256 mismatch for {key}')
                 if key not in receipts_by_key:
                     raise ValueError(f'missing shard receipt for {key}')
                 rec, rec_path = receipts_by_key[key]
@@ -1750,14 +1861,17 @@ def verify_shards(plan, directory, platforms):
                     raise ValueError(f'shard_count mismatch for {key}')
                 if rec['shard_plan_sha256'] != sp_sha:
                     raise ValueError(f'shard_plan_sha256 mismatch for {key}')
-                if rec['manifest_sha256'] != shard['manifest_sha256']:
+                if rec['manifest_sha256'] != expected_manifest_sha:
                     raise ValueError(f'manifest_sha256 mismatch for {key}')
-                if rec['executable_sha256'] != sp['af_binary_sha256']:
+                if rec['executable_sha256'] != af_bin_sha:
                     raise ValueError(f'executable_sha256 mismatch for {key}')
                 rec_list = [(b, t) for b, t in rec['observed_tests']]
                 if len(rec_list) != len(set(rec_list)):
                     raise ValueError(f'duplicate test execution within shard {key}')
-                expected_shard_set = {(b, t) for b, t in shard['tests']}
+                shard_test_list = [(b, t) for b, t in shard['tests']]
+                if len(shard_test_list) != len(set(shard_test_list)):
+                    raise ValueError(f'duplicate test assignment within shard {key}')
+                expected_shard_set = set(shard_test_list)
                 junit_path = rec_path.parent / 'rust.xml'
                 if expected_shard_set:
                     if not junit_path.is_file():
@@ -1771,11 +1885,13 @@ def verify_shards(plan, directory, platforms):
                     raise ValueError(f'unexpected JUnit executions in empty shard {key}')
                 if set(rec_list) != expected_shard_set:
                     raise ValueError(f'shard {key} observed tests differ from assigned shard manifest')
-                # Verify feature-variant receipts & JUnit evidence (perf shard 0).
+                # Verify feature-variant receipts & JUnit evidence against verified feature inventories.
                 rec_features = rec['feature_variants']
-                if not isinstance(rec_features, dict) or set(rec_features) != set(shard['feature_variants']):
+                if not isinstance(rec_features, dict) or set(rec_features) != set(shard_variants):
                     raise ValueError(f'feature_variants mismatch for shard {key}')
-                for feat_label in shard['feature_variants']:
+                for feat_label in shard_variants:
+                    if feat_label not in expected_feature_tests:
+                        raise ValueError(f'unexpected feature variant {feat_label!r} for shard {key}')
                     feat_rec_list = [(b, t) for b, t in rec_features[feat_label]]
                     if not feat_rec_list or len(feat_rec_list) != len(set(feat_rec_list)):
                         raise ValueError(f'invalid feature-{feat_label} receipt list for shard {key}')
@@ -1787,8 +1903,23 @@ def verify_shards(plan, directory, platforms):
                         raise ValueError(f'duplicate execution in feature-{feat_label}.xml for shard {key}')
                     if set(feat_xml_list) != set(feat_rec_list):
                         raise ValueError(f'feature-{feat_label}.xml disagrees with receipt for shard {key}')
+                    if set(feat_rec_list) != expected_feature_tests[feat_label]:
+                        raise ValueError(
+                            f'feature-{feat_label} observed tests disagree with archive inventory for shard {key}: '
+                            f'missing={sorted(expected_feature_tests[feat_label] - set(feat_rec_list))}, '
+                            f'extra={sorted(set(feat_rec_list) - expected_feature_tests[feat_label])}')
                 expected_union |= expected_shard_set
                 observed_by_shard.append((shard_id, set(rec_list)))
+
+            if sorted(seen_scripts) != expected_scripts:
+                raise ValueError(
+                    f'python_scripts coverage mismatch for ({platform}, {kind}): '
+                    f'missing={sorted(set(expected_scripts) - set(seen_scripts))}, '
+                    f'extra={sorted(set(seen_scripts) - set(expected_scripts))}')
+            if set(seen_variants) != set(expected_variants) or len(seen_variants) != len(expected_variants):
+                raise ValueError(
+                    f'feature_variants coverage mismatch for ({platform}, {kind}): '
+                    f'expected={expected_variants}, got={seen_variants}')
 
             # Pairwise disjointness across all shards of (platform, kind)
             for i in range(len(observed_by_shard)):
@@ -1797,19 +1928,18 @@ def verify_shards(plan, directory, platforms):
                     if overlap:
                         raise ValueError(f'duplicate execution across shards ({platform}, {kind}) '
                                          f'{i} and {j}: {sorted(overlap)}')
-            # Exact union completeness against shard plan and archive inventory
+            # Exact union completeness against shard plan and SHA-256-verified archive inventory
             observed_union = set().union(*(s for _, s in observed_by_shard))
             if observed_union != expected_union or len(observed_union) != class_spec['expected_test_count']:
                 raise ValueError(f'shard union mismatch for ({platform}, {kind}): '
                                  f'missing={sorted(expected_union - observed_union)}, '
                                  f'extra={sorted(observed_union - expected_union)}')
-            if inv_entries is not None:
-                inv_expected = {(e['binary'], e['test']) for e in inv_entries
-                                if e['class'] == kind and not e['ignored']}
-                if observed_union != inv_expected:
-                    raise ValueError(f'shard union disagrees with archive inventory for ({platform}, {kind}): '
-                                     f'missing={sorted(inv_expected - observed_union)}, '
-                                     f'extra={sorted(observed_union - inv_expected)}')
+            inv_expected = {(e['binary'], e['test']) for e in inv_entries
+                            if e['class'] == kind and not e['ignored']}
+            if observed_union != inv_expected:
+                raise ValueError(f'shard union disagrees with archive inventory for ({platform}, {kind}): '
+                                 f'missing={sorted(inv_expected - observed_union)}, '
+                                 f'extra={sorted(observed_union - inv_expected)}')
 
     extra_keys = sorted(set(receipts_by_key) - expected_keys)
     if extra_keys:

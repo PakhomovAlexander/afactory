@@ -39,6 +39,7 @@ jobs:
       perf: ${{ steps.plan.outputs.perf }}
       archive_mode: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' }}
       shard_matrix: ${{ steps.shard-matrix.outputs.shard_matrix }}
+      release_build: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release && inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request' }}
       release_build_matrix: ${{ steps.release-matrix.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,7 +83,7 @@ jobs:
           python3 scripts/test-classes.py shard-matrix --plan target/test-classes/plan.json --platforms "$@" --github-output "$GITHUB_OUTPUT"
       - name: Resolve reviewed parallel release build matrix
         id: release-matrix
-        if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release
+        if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release && inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request'
         run: |
           set -eu
           matrix="$(python3 -I scripts/release_policy.py --matrix)"
@@ -445,6 +446,7 @@ jobs:
           PLAN: ${{ needs.resolve.outputs.plan }}
           JOB_RESULTS: ${{ toJSON(needs) }}
           RELEASE: ${{ inputs.release }}
+          RELEASE_BUILD: ${{ needs.resolve.outputs.release_build }}
           ARCHIVE_MODE: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' }}
         run: |
           set -eu
@@ -456,7 +458,7 @@ jobs:
           extra=""
           if [ "$ARCHIVE_MODE" = true ]; then
             extra="--archive-mode"
-            if [ "$RELEASE" = true ]; then extra="$extra --release-build"; fi
+            if [ "$RELEASE_BUILD" = true ]; then extra="$extra --release-build"; fi
           fi
           # shellcheck disable=SC2086
           python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
@@ -511,6 +513,7 @@ jobs:
           PLAN: ${{ needs.resolve.outputs.plan }}
           JOB_RESULTS: ${{ toJSON(needs) }}
           RELEASE: ${{ inputs.release }}
+          RELEASE_BUILD: ${{ needs.resolve.outputs.release_build }}
           ARCHIVE_MODE: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' }}
         run: |
           set -eu
@@ -522,7 +525,7 @@ jobs:
           extra=""
           if [ "$ARCHIVE_MODE" = true ]; then
             extra="--archive-mode"
-            if [ "$RELEASE" = true ]; then extra="$extra --release-build"; fi
+            if [ "$RELEASE_BUILD" = true ]; then extra="$extra --release-build"; fi
           fi
           # shellcheck disable=SC2086
           python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
@@ -808,7 +811,8 @@ jobs:
           path: |
             target/test-archive/archive-manifest.json
             target/test-archive/shard-plan.json
-            target/test-archive/inventory.json
+            target/test-archive/nextest-list.json
+            target/test-archive/feature-*-list.json
             target/archive-build-metrics.jsonl
           if-no-files-found: error
 
@@ -944,16 +948,22 @@ jobs:
   build-release-bin:
     name: build-release-bin ${{ matrix.target }}
     needs: resolve
-    if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release
+    if: needs.resolve.outputs.release_build == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.resolve.outputs.release_build_matrix || '{"include":[]}') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
       - name: Prepare hosted Linux disk capacity
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: python3 -I scripts/ci-disk.py
@@ -1010,12 +1020,12 @@ jobs:
             "$run" completions "$shell" > "dist/completions/af.$shell"
           done
           "$run" self man dist/man
-          tar -czf "af-candidate-${GITHUB_SHA}-${TARGET}.tar.gz" -C dist af completions man
+          tar -czf "candidate-release-bin-${GITHUB_SHA}-${TARGET}.tar.gz" -C dist af completions man
       - name: Upload unprivileged candidate release tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: af-candidate-${{ github.sha }}-${{ matrix.target }}
-          path: af-candidate-${{ github.sha }}-${{ matrix.target }}.tar.gz
+          name: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}
+          path: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 7
       - name: Save Cargo cache
