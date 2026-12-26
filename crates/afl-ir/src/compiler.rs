@@ -812,6 +812,13 @@ impl<'s> Compiler<'s> {
             .and_then(|v| v.checked_add(bound.child_suspended_ms))
             .and_then(|v| v.checked_add(bound.parent_slot_reacquire_wait_ms))
             .ok_or_else(|| error("E0701", limit_span, "wall wait bound overflow"))?;
+        if active > wall {
+            return Err(error(
+                "E0701",
+                limit_span,
+                format!("max_active_wall ({active}ms) exceeds max_wall ({wall}ms)"),
+            ));
+        }
         if active < bound.active_ms
             || active
                 .checked_add(total_wait_ms)
@@ -821,7 +828,8 @@ impl<'s> Compiler<'s> {
                 "E0701",
                 limit_span,
                 format!(
-                    "critical path requires {}ms active and {}ms wait (decide: {}ms, child_admission: {}ms, child_suspended: {}ms, parent_reacquire: {}ms)",
+                    "critical path requires {}ms active and {}ms wait (decide: {}ms, child_admission: {}ms, child_suspended: {}ms, parent_reacquire: {}ms) \
+                     with max_active_wall {active}ms and max_wall {wall}ms",
                     bound.active_ms,
                     total_wait_ms,
                     bound.wait_ms,

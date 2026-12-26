@@ -359,6 +359,14 @@ impl Program {
         admission: Option<&approval::Admission<'_>>,
         execution: Option<&execution::Execution<'_>>,
     ) -> Result<Outcome> {
+        if self
+            .ir
+            .opcodes
+            .iter()
+            .any(|op| op.op == "hook" && op.operands["event"] == "on_budget_threshold")
+        {
+            return Err(Error::Unavailable("on_budget_threshold".into()));
+        }
         state
             .values
             .entry("run".into())
@@ -957,6 +965,29 @@ impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
     }
 }
 
+impl Step<'_> {
+    fn is_step(&self) -> bool {
+        !self
+            .path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with('$'))
+            && matches!(
+                self.opcode,
+                "call"
+                    | "decide"
+                    | "grant"
+                    | "parallel"
+                    | "branch"
+                    | "match"
+                    | "revise"
+                    | "for"
+                    | "for_each"
+                    | "subflow"
+            )
+    }
+}
+
 #[derive(Default)]
 struct Reducer<'a> {
     replay: Option<replay::BindingReplay<'a>>,
@@ -1046,7 +1077,14 @@ impl Reducer<'_> {
                             path: step.path.into(),
                             captured: state.clone(),
                         });
-                    } else if matches!(event, "on_exhaust" | "on_timeout") {
+                    } else if matches!(
+                        event,
+                        "on_exhaust"
+                            | "on_timeout"
+                            | "on_step_start"
+                            | "on_step_complete"
+                            | "on_error"
+                    ) {
                         journal.event_hooks.push((
                             step.path.into(),
                             event.to_owned(),
@@ -1196,13 +1234,56 @@ impl Reducer<'_> {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
+        if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
+            return self.checkpointed_frame(ops, step, state, journal, &key);
+        }
+
+        let target = step.path.rsplit('/').next().unwrap_or(step.path);
+        let fire = |event: &str, state: &State, journal: &mut Option<Journal<'_, '_>>| {
+            if journal
+                .as_ref()
+                .is_some_and(|entry| entry.event_hooks.iter().any(|(_, kind, _)| kind == event))
+            {
+                let trigger = FrameKey::new(format!("{}/${event}", key.as_str()))?;
+                self.fire_hooks(ops, event, target, &trigger, state, journal)?;
+            }
+            Ok::<(), Error>(())
+        };
+
+        // Hook bodies replay their own checkpoints, including when the step is already stored.
+        fire("on_step_start", state, journal)?;
+        let result = self.checkpointed_frame(ops, step, state, journal, &key);
+        match &result {
+            Ok(control) if !matches!(control, Control::Cancelled(_)) => {
+                fire("on_step_complete", state, journal)?;
+            }
+            Err(error) if !error.stops_teardown() => {
+                if let Err(hook_error) = fire("on_error", state, journal)
+                    && hook_error.stops_teardown()
+                {
+                    return Err(hook_error);
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn checkpointed_frame(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+        key: &FrameKey,
+    ) -> Result<Control> {
         if let Some(replay) = &self.replay
-            && let Some(control) = self.replay_frame(replay, ops, step, state, &key)?
+            && let Some(control) = self.replay_frame(replay, ops, step, state, key)?
         {
             return Ok(control);
         }
         if let Some(journal) = journal.as_mut()
-            && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
+            && let Some(bytes) = journal.store.checkpoint(journal.run_id, key)?
         {
             let checkpoint = Checkpoint::decode(&bytes)?;
             if let (Some(outbox), Some(barrier)) =
@@ -1271,13 +1352,13 @@ impl Reducer<'_> {
                 journal.store.commit_memory_barrier_with_checkpoint(
                     &outbox,
                     journal.run_id,
-                    &key,
+                    key,
                     &bytes,
                 )?;
             } else {
                 journal
                     .store
-                    .record_checkpoint(journal.run_id, &key, &bytes)?;
+                    .record_checkpoint(journal.run_id, key, &bytes)?;
             }
             return Ok(checkpoint.control);
         }

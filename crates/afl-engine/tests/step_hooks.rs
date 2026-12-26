@@ -1,0 +1,311 @@
+use std::{fs, path::Path};
+
+use afl_engine::{
+    reducer::{Error, Outcome, Program},
+    storage::{FrameKey, Store},
+};
+use afl_ir::package::{self, LockMode};
+use serde_json::json;
+
+fn compile(dir: &Path, source: &str) -> Program {
+    let path = dir.join("workflow.afl");
+    fs::write(&path, source).unwrap();
+    let generated = package::load(&path, LockMode::Generate).unwrap();
+    fs::write(dir.join("afl.lock"), generated.lock_bytes()).unwrap();
+    let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
+    Program::compile(&loaded, "workflow.afl").unwrap()
+}
+
+fn checkpointed(store: &Store, run: &str, frame: &str) -> bool {
+    store
+        .checkpoint(run, &FrameKey::new(frame).unwrap())
+        .unwrap()
+        .is_some()
+}
+
+fn marker(program: &Program, step: &str, event: &str) -> String {
+    let hook = program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.op == "hook" && op.operands["event"] == event)
+        .unwrap();
+    format!("fk1:{step}/${event}/$hook/{}/marker", hook.path)
+}
+
+#[test]
+fn step_hooks_run_in_order_with_targets_and_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+subflow identity(value: Text) -> Text { emit value }
+workflow step_hooks {
+  inputs { enabled: Bool, items: List<Text> }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  hook starting on_step_start(target: work) for step_hooks {
+    let marker = "start"
+    step trap = for item in in.items acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }
+  hook completed on_step_complete(in.enabled) for step_hooks {
+    let marker = "complete"
+  }
+  let binding = "binding"
+  step other = call identity(value: binding)
+  step work = call identity(value: "work")
+  outputs { work: work }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let empty = json!({});
+    let start = |step| marker(&program, step, "on_step_start");
+    let complete = |step| marker(&program, step, "on_step_complete");
+
+    for (run, enabled) in [("run", true), ("filtered", false)] {
+        let inputs = json!({"enabled": enabled, "items": ["a"]});
+        assert_eq!(
+            program.start(&mut store, run, &inputs, &empty).unwrap(),
+            Outcome::Succeeded(json!({"work": "work"}))
+        );
+        assert!(checkpointed(&store, run, &start("work")));
+        assert!(!checkpointed(&store, run, &start("other")));
+        for step in ["other", "work"] {
+            assert_eq!(checkpointed(&store, run, &complete(step)), enabled);
+        }
+        assert!(!checkpointed(&store, run, &complete("binding")));
+    }
+
+    // A start hook that traps stops its step before it runs.
+    let inputs = json!({"enabled": true, "items": ["a", "b"]});
+    assert!(matches!(
+        program.start(&mut store, "stopped", &inputs, &empty),
+        Err(Error::Invalid("for source exceeds max_items"))
+    ));
+    assert!(checkpointed(&store, "stopped", &complete("other")));
+    assert!(checkpointed(&store, "stopped", &start("work")));
+    assert!(!checkpointed(&store, "stopped", "fk1:work"));
+}
+
+#[test]
+fn terminal_step_error_survives_a_trapping_error_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+import "@std/notify@1" as notify
+workflow error_hooks {
+  inputs { items: List<Text> }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  hook failed on_error(target: work) for error_hooks {
+    let marker = "handled"
+    step trap = for item in in.items acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }
+  step work = call notify.send@1(recipient: policy.maintainers, message: "fixture", timeout: 1m)
+}
+"#,
+    );
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    assert!(matches!(
+        program.start(&mut store, "failed", &json!({"items": ["a", "b"]}), &json!({})),
+        Err(Error::AdapterUnavailable(operation)) if operation == "@std/notify@1.send@1"
+    ));
+    let frame = marker(&program, "work", "on_error");
+    assert!(checkpointed(&store, "failed", &frame));
+
+    let header = store.run("failed").unwrap().unwrap();
+    store.record_run("stopped", &header).unwrap();
+    store
+        .record_checkpoint(
+            "stopped",
+            &FrameKey::new("fk1:work").unwrap(),
+            br#"{"schema":"old","control":{"transition":"next"}}"#,
+        )
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(path).unwrap();
+    assert!(matches!(
+        program.resume(&mut store, "stopped"),
+        Err(Error::Invalid("checkpoint schema"))
+    ));
+    assert!(!checkpointed(&store, "stopped", &frame));
+}
+
+#[test]
+fn a_trapping_completion_hook_does_not_repeat_its_body_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+subflow identity(value: Text) -> Text { emit value }
+workflow trapping_hook {
+  inputs { items: List<Text> }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook completed on_step_complete(target: work) for trapping_hook {
+    step seen = call log.recent(limit: 5, timeout: 1m)
+    step marker = call log.append_entry(idempotency_key: frame_key(), entry: "complete", timeout: 1m)
+    step selected = branch seen.summary {
+      "" => { emit in.items }
+      else => { emit ["already ran"] }
+    }
+    step trap = for item in selected acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }
+  step work = call identity(value: "done")
+  outputs { work: work }
+}
+"#,
+    );
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    assert!(matches!(
+        program.start(&mut store, "run", &json!({"items": ["a", "b"]}), &json!({})),
+        Err(Error::Invalid("for source exceeds max_items"))
+    ));
+    assert!(checkpointed(
+        &store,
+        "run",
+        &marker(&program, "work", "on_step_complete")
+    ));
+    assert!(!checkpointed(&store, "run", "fk1:$outputs"));
+    let checkpoint = store
+        .checkpoint("run", &FrameKey::new("fk1:work").unwrap())
+        .unwrap()
+        .unwrap();
+    let header = store.run("run").unwrap().unwrap();
+    store.record_run("work-only", &header).unwrap();
+    store
+        .record_checkpoint(
+            "work-only",
+            &FrameKey::new("fk1:work").unwrap(),
+            &checkpoint,
+        )
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(path).unwrap();
+    for run in ["run", "work-only"] {
+        assert!(matches!(
+            program.resume(&mut store, run),
+            Err(Error::Invalid("for source exceeds max_items"))
+        ));
+        assert!(checkpointed(
+            &store,
+            run,
+            &marker(&program, "work", "on_step_complete")
+        ));
+    }
+}
+
+#[test]
+fn cancellation_does_not_fire_the_completion_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow cancelled_step {
+  inputs { items: List<Text>, proceed: Bool }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  hook completed on_step_complete(target: work) for cancelled_step {
+    let marker = "completed"
+  }
+  step work = for item in in.items acc kept: Text = "" with (max_items: 1) {
+    require in.proceed else cancel("stop")
+    emit kept + item
+  }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    assert_eq!(
+        program
+            .start(
+                &mut store,
+                "run",
+                &json!({"items": ["a"], "proceed": false}),
+                &json!({}),
+            )
+            .unwrap(),
+        Outcome::Cancelled("stop".into())
+    );
+    assert!(!checkpointed(
+        &store,
+        "run",
+        &marker(&program, "work", "on_step_complete")
+    ));
+}
+
+#[test]
+fn refuses_budget_threshold_hooks_before_any_step_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+subflow identity(value: Text) -> Text { emit value }
+workflow unsupported_hook {
+  limits { max_wall: 2m, max_active_wall: 2m }
+  hook threshold on_budget_threshold() for unsupported_hook {
+    let marker = "unsupported"
+  }
+  step earlier = call identity(value: "must not run")
+  outputs { earlier: earlier }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    assert!(matches!(
+        program.start(&mut store, "run", &json!({}), &json!({})),
+        Err(Error::Unavailable(event)) if event == "on_budget_threshold"
+    ));
+    assert!(!checkpointed(&store, "run", "fk1:earlier"));
+}
+
+#[test]
+fn completion_hooks_fire_for_steps_inside_a_subflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+subflow select(flag: Bool) -> Text {
+  step chosen = branch flag {
+    true => { emit "yes" }
+    else => { emit "no" }
+  }
+  emit chosen
+}
+workflow subflow_hooks {
+  limits { max_wall: 2m, max_active_wall: 2m }
+  hook completed on_step_complete() for subflow_hooks {
+    let marker = "completed"
+  }
+  step work = call select(flag: true)
+  outputs { value: work }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    assert_eq!(
+        program
+            .start(&mut store, "run", &json!({}), &json!({}))
+            .unwrap(),
+        Outcome::Succeeded(json!({"value": "yes"}))
+    );
+    for step in ["work/chosen", "work"] {
+        assert!(checkpointed(
+            &store,
+            "run",
+            &marker(&program, step, "on_step_complete")
+        ));
+    }
+}

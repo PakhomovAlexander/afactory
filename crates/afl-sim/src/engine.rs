@@ -58,6 +58,7 @@ impl<'a> Plan<'a> {
             max_cost_usd: None,
             fired_budget_hooks: BTreeSet::new(),
             budget_pauses: BTreeMap::new(),
+            drain_hooks: Vec::new(),
             cleanups: Vec::new(),
             receipts: BTreeMap::new(),
             used: BTreeSet::new(),
@@ -244,6 +245,7 @@ struct Hook<'a> {
     op: &'a Opcode,
     scope: Object,
     grants: Grants,
+    iterations: Option<BTreeMap<String, selectors::Occurrence>>,
 }
 
 struct Shared<'a> {
@@ -252,6 +254,7 @@ struct Shared<'a> {
     max_cost_usd: Option<u64>,
     fired_budget_hooks: BTreeSet<&'a str>,
     budget_pauses: BTreeMap<String, u64>,
+    drain_hooks: Vec<Hook<'a>>,
     cleanups: Vec<Cleanup<'a>>,
     receipts: BTreeMap<String, Receipt>,
     used: BTreeSet<&'a str>,
@@ -436,7 +439,13 @@ impl<'a> Execution<'a> {
         scope.insert("in".into(), json!(inputs));
         let max_cost_usd = self.resolve_cost_limit(self.limits(), &scope)?;
         self.shared.borrow_mut().max_cost_usd = max_cost_usd;
-        let mut result = self.block("", &mut scope).await;
+        let mut result = self.block("", &mut scope).await.map(|_| ());
+        self.hooks = std::mem::take(&mut self.shared.borrow_mut().drain_hooks);
+        let drain = self
+            .fire_hooks("on_drain", &self.plan.ir.workflow_id, None)
+            .await;
+        self.hooks.clear();
+        result = result.and(drain);
         loop {
             let cleanup = self.shared.borrow_mut().cleanups.pop();
             let Some(mut cleanup) = cleanup else { break };
@@ -619,8 +628,15 @@ impl<'a> Execution<'a> {
             }
             self.in_hook = true;
             let previous = std::mem::replace(&mut self.grants, captured.grants.clone());
+            let previous_iterations = captured
+                .iterations
+                .as_ref()
+                .map(|iterations| std::mem::replace(&mut self.iterations, iterations.clone()));
             let result = self.block(&hook.path, &mut scope).await;
             self.grants = previous;
+            if let Some(iterations) = previous_iterations {
+                self.iterations = iterations;
+            }
             self.in_hook = false;
             result?;
         }
@@ -687,11 +703,18 @@ impl<'a> Execution<'a> {
         let value = match op.op.as_str() {
             "policy" | "limits" | "memory" => return Ok(Flow::Next),
             "hook" => {
-                self.hooks.push(Hook {
+                let drain = args["event"] == "on_drain";
+                let hook = Hook {
                     op,
                     scope: scope.clone(),
                     grants: self.grants.clone(),
-                });
+                    iterations: drain.then(|| self.iterations.clone()),
+                };
+                if drain {
+                    self.shared.borrow_mut().drain_hooks.push(hook);
+                } else {
+                    self.hooks.push(hook);
+                }
                 return Ok(Flow::Next);
             }
             "monitor" => {
@@ -994,26 +1017,7 @@ impl<'a> Execution<'a> {
             }
         }
 
-        // Fire `on_exhaust` hooks targeting this monitor, including hooks declared after it
-        // in the same parent block.
-        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-        let registered_before = self.hooks.len();
-        for sibling in self.plan.blocks.get(parent).into_iter().flatten().copied() {
-            if sibling.op == "hook"
-                && sibling.operands["event"] == "on_exhaust"
-                && sibling.operands["target"].as_str() == Some(name)
-                && !self.hooks.iter().any(|hook| hook.op.path == sibling.path)
-            {
-                self.hooks.push(Hook {
-                    op: sibling,
-                    scope: scope.clone(),
-                    grants: self.grants.clone(),
-                });
-            }
-        }
-        let hook_result = self.fire_hooks("on_exhaust", name, None).await;
-        self.hooks.truncate(registered_before);
-        hook_result?;
+        self.fire_exhaust_hooks(path, name, scope).await?;
 
         let on_exhaust = &args["on_exhaust"];
         match text(&on_exhaust["action"]) {
@@ -1036,6 +1040,34 @@ impl<'a> Execution<'a> {
             "emit_state" => Ok(()),
             _ => Err(fail("E0803", format!("{path}: invalid monitor on_exhaust")).into()),
         }
+    }
+
+    async fn fire_exhaust_hooks(
+        &mut self,
+        path: &str,
+        name: &str,
+        scope: &Object,
+    ) -> StepResult<()> {
+        // Include matching hooks declared later in the same block.
+        let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+        let registered_before = self.hooks.len();
+        for sibling in self.plan.blocks.get(parent).into_iter().flatten().copied() {
+            if sibling.op == "hook"
+                && sibling.operands["event"] == "on_exhaust"
+                && sibling.operands["target"].as_str() == Some(name)
+                && !self.hooks.iter().any(|hook| hook.op.path == sibling.path)
+            {
+                self.hooks.push(Hook {
+                    op: sibling,
+                    scope: scope.clone(),
+                    grants: self.grants.clone(),
+                    iterations: None,
+                });
+            }
+        }
+        let result = self.fire_hooks("on_exhaust", name, None).await;
+        self.hooks.truncate(registered_before);
+        result
     }
 
     async fn dispatch(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Flow> {
@@ -1109,6 +1141,8 @@ impl<'a> Execution<'a> {
         if !revise {
             return Ok(state);
         }
+        let name = path.rsplit('/').next().expect("revise has a name");
+        self.fire_exhaust_hooks(path, name, scope).await?;
         if let Some(exit) = self.plan.ops.get(format!("{path}/$exhaust/$exit").as_str()) {
             self.step(exit, &mut scope.clone()).await?;
         }

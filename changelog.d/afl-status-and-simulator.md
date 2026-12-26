@@ -1,0 +1,3 @@
+- Show a restarted AFL source run as cancelled and name the run that continues it.
+- Run AFL simulator drain and revise exhaustion hooks with the usual mocks.
+- Show both configured wall limits in AFL compiler diagnostics for wall-budget violations.

@@ -330,6 +330,57 @@ fn resource_checks_include_retries_grace_and_decision_expiry() {
 }
 
 #[test]
+fn wall_limit_diagnostics_report_both_configured_limits() {
+    let source = r#"afl 1
+workflow simple_v4 {
+  limits {
+    max_wall: 1m
+    max_active_wall: 2m
+  }
+  outputs { ok: true }
+}
+"#;
+    let errors = compile("test.afl", source).unwrap_err();
+    let diagnostic = &errors.diagnostics[0];
+    assert_eq!(diagnostic.code, "E0701", "{errors:#?}");
+    assert_eq!(
+        diagnostic.message,
+        "max_active_wall (120000ms) exceeds max_wall (60000ms)"
+    );
+
+    let source = r#"afl 1
+workflow entity_with_org_ns {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 30s
+    max_wall: 2m
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#;
+    let errors = compile("test.afl", source).unwrap_err();
+    let diagnostic = &errors.diagnostics[0];
+    assert_eq!(diagnostic.code, "E0701", "{errors:#?}");
+    assert!(
+        diagnostic
+            .message
+            .starts_with("critical path requires 60000ms active and 0ms wait")
+    );
+    assert!(
+        diagnostic
+            .message
+            .ends_with("with max_active_wall 30000ms and max_wall 120000ms")
+    );
+}
+
+#[test]
 fn trust_diamond_is_symmetric_and_associative() {
     use Trust::*;
     let labels = [

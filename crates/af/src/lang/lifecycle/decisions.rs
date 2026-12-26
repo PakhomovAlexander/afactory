@@ -3,7 +3,10 @@ use std::io::Write;
 use afl_engine::{
     approval::{self, Admission, Outcome, RunContext, SignedDecision},
     reducer::execution::DecisionResponse,
-    storage::{DecisionDisposition, DecisionKey, DecisionStatus, Reservation, RunSnapshot, Store},
+    storage::{
+        DecisionDisposition, DecisionKey, DecisionStatus, Reservation, RunFenceStatus, RunSnapshot,
+        Store,
+    },
 };
 
 use super::{
@@ -42,6 +45,38 @@ pub(super) fn status<'a>(
 }
 
 pub(super) fn observe<'a>(
+    store: &Store,
+    snapshot: Option<&RunSnapshot>,
+    context: &'a RunContext,
+) -> Result<Status<'a>> {
+    let fence = store.run_fence_status(&context.run_id).map_err(refused)?;
+    let migrated_to = match &fence {
+        RunFenceStatus::Migrated { target_run_id, .. } => Some(target_run_id.as_str()),
+        _ => None,
+    };
+    observe_unfinished(context, migrated_to, || {
+        let Some(snapshot) = snapshot else {
+            return Ok(Status::new(context, "running"));
+        };
+        observe_pending(store, snapshot, context)
+    })
+}
+
+fn observe_unfinished<'a>(
+    context: &'a RunContext,
+    migrated_to: Option<&str>,
+    otherwise: impl FnOnce() -> Result<Status<'a>>,
+) -> Result<Status<'a>> {
+    if let Some(target) = migrated_to {
+        return Ok(Status {
+            reason: Some(format!("continued as {target}")),
+            ..Status::new(context, "cancelled")
+        });
+    }
+    otherwise()
+}
+
+fn observe_pending<'a>(
     store: &Store,
     snapshot: &RunSnapshot,
     context: &'a RunContext,
@@ -199,4 +234,42 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         response,
     )?
     .execution_result(args.run.json, &state, &store, export)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_cutover_hides_stale_pending_decision() {
+        let context = RunContext {
+            pin_digest: String::new(),
+            trust_digest: String::new(),
+            trust_serial: 1,
+            workflow: "review".into(),
+            run_id: "run-source".into(),
+            repository: "example/repo".into(),
+            inputs_digest: String::new(),
+            on_behalf_of: "principal:tester@example.com".into(),
+            started_by: "principal:tester@example.com".into(),
+        };
+        let waiting = || {
+            let mut status = Status::new(&context, "waiting_decision");
+            status.active_frames.push("fk1:approve".into());
+            status.pending_decisions.push(serde_json::json!({}));
+            Ok(status)
+        };
+
+        let ordinary = observe_unfinished(&context, None, waiting).unwrap();
+        assert_eq!(ordinary.status, "waiting_decision");
+        assert_eq!(ordinary.active_frames.len(), 1);
+        assert_eq!(ordinary.pending_decisions.len(), 1);
+
+        let migrated = observe_unfinished(&context, Some("run-target"), waiting).unwrap();
+        assert_eq!(migrated.schema, "afl/status@1");
+        assert_eq!(migrated.status, "cancelled");
+        assert_eq!(migrated.reason.as_deref(), Some("continued as run-target"));
+        assert!(migrated.active_frames.is_empty());
+        assert!(migrated.pending_decisions.is_empty());
+    }
 }

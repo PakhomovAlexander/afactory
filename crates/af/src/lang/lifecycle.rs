@@ -1282,19 +1282,17 @@ pub(super) fn observe(args: &RunId, verb: &str) -> i32 {
         let context = approval::recorded_run(&store, &args.run_id).map_err(refused)?;
         let status = if let Some(status) = terminal(&store, &context)? {
             status
-        } else if let Some(status) = store
-            .inspect_run_with(&context.run_id, |snapshot| {
-                if let Some(outcome) = observed_outcome(&store, &snapshot)? {
-                    Ok(Status::terminal(&context, outcome))
-                } else {
-                    decisions::observe(&store, &snapshot, &context)
-                }
-            })
-            .map_err(refused)?
-        {
-            status?
         } else {
-            Status::new(&context, "running")
+            store
+                .inspect_run_with(&context.run_id, |snapshot| {
+                    if let Some(outcome) = observed_outcome(&store, &snapshot)? {
+                        Ok(Status::terminal(&context, outcome))
+                    } else {
+                        decisions::observe(&store, Some(&snapshot), &context)
+                    }
+                })
+                .map_err(refused)?
+                .unwrap_or_else(|| decisions::observe(&store, None, &context))?
         };
         status.emit(args.json)
     };

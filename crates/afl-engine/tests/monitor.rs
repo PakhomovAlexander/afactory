@@ -1734,6 +1734,7 @@ workflow gated_tag {
   cleanup(on: always) {
     let cleanup_witness = true
   }
+  hook failed on_error(target: gate) for gated_tag { let marker = "handled" }
   step gate = decide(
     choice: ["approve", "reject"],
     authorized_choices: ["approve"],
@@ -1804,6 +1805,12 @@ workflow gated_tag {
         let Outcome::Waiting(key) = execute(&mut store, &host).unwrap() else {
             panic!("expected a waiting decision");
         };
+        // Waiting is not a failure: neither the start nor a repeated execution fires `on_error`.
+        assert!(
+            matches!(execute(&mut store, &host).unwrap(), Outcome::Waiting(same) if same == key)
+        );
+        let error_hook = FrameKey::new("fk1:gate/$on_error/$hook/failed/marker").unwrap();
+        assert!(store.checkpoint(run_id, &error_hook).unwrap().is_none());
         let (prepared, _) = approval::inspect(&store, &key).unwrap();
         let signing_bytes = prepared.signing_bytes("approve").unwrap();
         let response = || DecisionResponse {
