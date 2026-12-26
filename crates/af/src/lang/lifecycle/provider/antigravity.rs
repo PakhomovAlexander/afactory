@@ -393,21 +393,38 @@ impl Antigravity<'_> {
                         }
                         continue;
                     }
-                    // Explicit minimal non-secret top-level file allowlist; reject symlinks & dirs.
-                    if matches!(name_str.as_ref(), "config.toml" | "preferences.json")
-                        && fs::symlink_metadata(&src)
-                            .map(|m| m.file_type().is_file())
-                            .unwrap_or(false)
-                    {
-                        let dst = ephemeral_agy.join(&name);
-                        fs::write(&dst, b"").map_err(|_| Error::ConfinementUnavailable)?;
-                        ro_bind_mappings.push((src, dst));
+                    // Explicit minimal non-secret top-level file allowlist; race-resistant nofollow copy.
+                    if matches!(name_str.as_ref(), "config.toml" | "preferences.json") {
+                        let staged = scratch.path().join(format!("staged-agy-{name_str}"));
+                        if super::filesystem::copy_regular_file_nofollow(&src, &staged)? {
+                            let dst = ephemeral_agy.join(&name);
+                            fs::write(&dst, b"").map_err(|_| Error::ConfinementUnavailable)?;
+                            ro_bind_mappings.push((staged, dst));
+                        }
                     }
                 }
             }
             let placeholder_token = super::filesystem::generate_attempt_broker_token()?;
+            let redacted_auth_src = scratch.path().join("redacted-agy-auth.json");
+            fs::write(
+                &redacted_auth_src,
+                serde_json::json!({
+                    "access_token": placeholder_token,
+                    "token": placeholder_token,
+                })
+                .to_string(),
+            )
+            .map_err(|_| Error::ConfinementUnavailable)?;
+            let dst_auth = ephemeral_agy.join("auth.json");
+            fs::write(&dst_auth, b"").map_err(|_| Error::ConfinementUnavailable)?;
+            ro_bind_mappings.push((redacted_auth_src, dst_auth));
             let rw_binds = [ephemeral_home.as_path()];
-            let env_vars = [("HOME", ephemeral_home.as_os_str())];
+            let placeholder_os = std::ffi::OsString::from(&placeholder_token);
+            let env_vars = [
+                ("HOME", ephemeral_home.as_os_str()),
+                ("GEMINI_API_KEY", placeholder_os.as_os_str()),
+                ("GOOGLE_API_KEY", placeholder_os.as_os_str()),
+            ];
             let confinement = super::filesystem::NativeCliConfinement {
                 ro_binds: &[],
                 ro_bind_mappings: &ro_bind_mappings,

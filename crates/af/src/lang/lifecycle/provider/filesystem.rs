@@ -381,6 +381,61 @@ struct ProxyMediationConfig {
     total_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Race-resistant copy of an optional regular non-symlink profile file into attempt scratch.
+/// Returns `Ok(true)` if `src` existed as a regular non-symlink file and was copied to `dst`,
+/// `Ok(false)` if `src` did not exist, and `Err(Error::ConfinementUnavailable)` if `src` is a
+/// symlink, non-regular file, or exceeds the safety size cap.
+pub(super) fn copy_regular_file_nofollow(src: &Path, dst: &Path) -> Result<bool, Error> {
+    const MAX_PROFILE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(Error::ConfinementUnavailable),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_PROFILE_FILE_BYTES {
+        return Err(Error::ConfinementUnavailable);
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = opts.open(src).map_err(|_| Error::ConfinementUnavailable)?;
+    let fd_meta = file.metadata().map_err(|_| Error::ConfinementUnavailable)?;
+    if !fd_meta.file_type().is_file() || fd_meta.len() > MAX_PROFILE_FILE_BYTES {
+        return Err(Error::ConfinementUnavailable);
+    }
+    let mut buf = Vec::with_capacity(fd_meta.len() as usize);
+    use std::io::Read as _;
+    file.take(MAX_PROFILE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Error::ConfinementUnavailable)?;
+    if (buf.len() as u64) > MAX_PROFILE_FILE_BYTES {
+        return Err(Error::ConfinementUnavailable);
+    }
+    fs::write(dst, &buf).map_err(|_| Error::ConfinementUnavailable)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_mediated_target(target: &str) -> Option<&str> {
+    if target.starts_with('/') {
+        return Some(target);
+    }
+    let rest = target.strip_prefix("http://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let host = authority.split(':').next()?;
+    if matches!(host, "127.0.0.1" | "localhost") {
+        // Return the slice starting at the leading '/' of the path+query.
+        let slash_idx = target.len() - path.len() - 1;
+        Some(&target[slash_idx..])
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn handle_mediated_http_request(
     client: &mut std::os::unix::net::UnixStream,
@@ -393,8 +448,13 @@ fn handle_mediated_http_request(
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     }
-    // Resolve exact pinned (path_prefix -> upstream_host); reject non-inference endpoints.
-    let path_only = target.split('?').next().unwrap_or(target);
+    // Accept origin-form (/...) or loopback absolute-form (http://127.0.0.1:PORT/...);
+    // resolve exact pinned (path_prefix -> upstream_host) and reject non-inference endpoints.
+    let Some(norm_target) = normalize_mediated_target(target) else {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let path_only = norm_target.split('?').next().unwrap_or(norm_target);
     if !path_only.starts_with('/') || path_only.contains("..") {
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
@@ -466,12 +526,12 @@ fn handle_mediated_http_request(
     let prev_bytes = mediation
         .total_bytes
         .fetch_add(content_length, std::sync::atomic::Ordering::SeqCst);
-    if prev_reqs >= mediation.max_requests
-        || prev_bytes.saturating_add(content_length) > mediation.max_total_bytes
-    {
+    let new_bytes = prev_bytes.saturating_add(content_length);
+    if prev_reqs >= mediation.max_requests || new_bytes > mediation.max_total_bytes {
         let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
         return;
     }
+    let remaining_response_bytes = mediation.max_total_bytes.saturating_sub(new_bytes);
     let mut body = vec![0u8; content_length];
     if content_length > 0 && client.read_exact(&mut body).is_err() {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
@@ -487,7 +547,7 @@ fn handle_mediated_http_request(
     }
     // Forward strictly on the host side over verified HTTPS (system CAs + hostname check,
     // no redirects). Pass request metadata + real bearer token ONLY over a private inherited
-    // stdin pipe (NEVER in argv or environment variables).
+    // stdin pipe (NEVER in argv or environment variables), with bounded response bytes & deadline.
     let mut hdr_map = serde_json::Map::new();
     for (k, v) in forward_headers {
         hdr_map.insert(k, Value::String(v));
@@ -501,31 +561,49 @@ fn handle_mediated_http_request(
     let req_meta = serde_json::json!({
         "host": upstream_host,
         "method": method,
-        "target": target,
+        "target": norm_target,
         "headers": hdr_map,
+        "max_response_bytes": remaining_response_bytes,
+        "deadline_secs": 120,
     });
     let meta_bytes = req_meta.to_string().into_bytes();
     let meta_len = (meta_bytes.len() as u32).to_be_bytes();
     let mut py = std::process::Command::new("/usr/bin/python3");
     py.args([
         "-c",
-        r#"import http.client, json, ssl, struct, sys
+        r#"import http.client, json, ssl, struct, sys, time
 raw = sys.stdin.buffer.read()
 if len(raw) < 4:
     sys.exit(1)
 meta_len = struct.unpack("!I", raw[:4])[0]
 meta = json.loads(raw[4:4 + meta_len].decode("utf-8"))
 body = raw[4 + meta_len:]
+max_resp = int(meta.get("max_response_bytes", 0))
+deadline = time.monotonic() + float(meta.get("deadline_secs", 120))
 ctx = ssl.create_default_context()
 ctx.check_hostname = True
 ctx.verify_mode = ssl.CERT_REQUIRED
-conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=60)
+conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=30)
 conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
 resp = conn.getresponse()
-data = resp.read()
+chunks = []
+total = 0
+while True:
+    if time.monotonic() > deadline:
+        conn.close()
+        sys.exit(43)
+    chunk = resp.read(65536)
+    if not chunk:
+        break
+    total += len(chunk)
+    if total > max_resp:
+        conn.close()
+        sys.exit(42)
+    chunks.append(chunk)
+data = b"".join(chunks)
 sys.stdout.buffer.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("ascii"))
 for k, v in resp.getheaders():
-    if k.lower() in ("transfer-encoding", "connection"):
+    if k.lower() in ("transfer-encoding", "connection", "content-length"):
         continue
     sys.stdout.buffer.write(f"{k}: {v}\r\n".encode("latin-1"))
 sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode("ascii"))
@@ -545,13 +623,29 @@ conn.close()
         let _ = stdin.write_all(&meta_bytes);
         let _ = stdin.write_all(&body);
     }
-    if let Ok(output) = child.wait_with_output()
-        && output.status.success()
-        && !output.stdout.is_empty()
-    {
-        let _ = client.write_all(&output.stdout);
-    } else {
-        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    match child.wait_with_output() {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+            let resp_len = output.stdout.len();
+            let after_resp = mediation
+                .total_bytes
+                .fetch_add(resp_len, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(resp_len);
+            if after_resp > mediation.max_total_bytes {
+                let _ =
+                    client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+            } else {
+                let _ = client.write_all(&output.stdout);
+            }
+        }
+        Ok(output) if output.status.code() == Some(42) => {
+            let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+        }
+        Ok(output) if output.status.code() == Some(43) => {
+            let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n");
+        }
+        _ => {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        }
     }
 }
 
@@ -822,9 +916,11 @@ env["https_proxy"] = proxy_url
 env["http_proxy"] = proxy_url
 env["all_proxy"] = proxy_url
 env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
+env["CHATGPT_BASE_URL"] = f"{proxy_url}/backend-api/codex"
 env["GOOGLE_GEMINI_BASE_URL"] = proxy_url
-env["NO_PROXY"] = ""
-env["no_proxy"] = ""
+env["GEMINI_API_BASE_URL"] = proxy_url
+env["NO_PROXY"] = "127.0.0.1,localhost"
+env["no_proxy"] = "127.0.0.1,localhost"
 
 proc = subprocess.Popen(target, env=env)
 def forward(sig, _frame):
@@ -1678,8 +1774,36 @@ fn materialize_dir_ref(
             ));
         }
     }
+    // Reject any entry whose proper ancestor is a symlink so extraction can never traverse
+    // a symlinked directory to overwrite an already-verified file.
+    for entry in &selected {
+        let mut cur = entry.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if selected_symlinks.contains_key(parent) {
+                return Err(Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: entry path traverses a symlink ancestor".into(),
+                ));
+            }
+            cur = parent;
+        }
+    }
     for entry in selected {
         let dest = target_root.join(&entry.path);
+        // Verify no existing parent component beneath target_root is a symlink.
+        let mut check_cur = target_root.to_path_buf();
+        if let Some(rel_parent) = Path::new(&entry.path).parent() {
+            for comp in rel_parent.components() {
+                check_cur.push(comp);
+                if let Ok(m) = fs::symlink_metadata(&check_cur)
+                    && m.file_type().is_symlink()
+                {
+                    return Err(Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: symlink component encountered during extraction"
+                            .into(),
+                    ));
+                }
+            }
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|_| {
                 Error::AgentDiagnostic(
@@ -2324,5 +2448,46 @@ for bad_req in (
         }
         #[cfg(not(target_os = "linux"))]
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn dir_ref_rejects_entry_beneath_symlink_ancestor() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let blob_a = write_blob(artifacts.path(), b"content-A");
+        let blob_b = write_blob(artifacts.path(), b"content-B");
+        let descriptor = serde_json::json!({
+            "schema": "afl/dir-tree@1",
+            "entries": [
+                {"path": "a/file", "kind": "file", "sha256": blob_a, "size": 9, "mode": "0644"},
+                {"path": "z", "kind": "symlink", "target": "a", "mode": "0777"},
+                {"path": "z/file", "kind": "file", "sha256": blob_b, "size": 9, "mode": "0644"}
+            ]
+        });
+        let desc_bytes = serde_json::to_vec(&descriptor).unwrap();
+        let desc_digest = write_blob(artifacts.path(), &desc_bytes);
+        let dir_ref = DirRef {
+            digest: &desc_digest,
+            size: desc_bytes.len() as u64,
+        };
+        let err = materialize_dir_ref(artifacts.path(), &dir_ref, target.path(), None)
+            .expect_err("entry beneath symlink ancestor must be rejected");
+        assert!(err.to_string().contains("symlink ancestor"), "{err}");
+        assert!(!target.path().join("a/file").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_regular_file_nofollow_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret.txt");
+        let link = tmp.path().join("config.toml");
+        let dst = tmp.path().join("staged.toml");
+        fs::write(&secret, b"top-secret").unwrap();
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(copy_regular_file_nofollow(&link, &dst).is_err());
+        assert!(!dst.exists());
+        assert!(copy_regular_file_nofollow(&secret, &dst).unwrap());
+        assert_eq!(fs::read(&dst).unwrap(), b"top-secret");
     }
 }

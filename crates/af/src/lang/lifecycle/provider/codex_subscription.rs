@@ -384,16 +384,21 @@ impl Subscription<'_> {
             fs::write(&dst_auth, b"").map_err(|_| Error::ConfinementUnavailable)?;
             ro_bind_mappings.push((redacted_auth_src, dst_auth));
             let host_cfg = config.codex_home.join("config.toml");
-            if host_cfg.is_file() {
+            let staged_cfg = scratch.path().join("staged-codex-config.toml");
+            if super::filesystem::copy_regular_file_nofollow(&host_cfg, &staged_cfg)? {
                 let dst_cfg = attempt_codex_home.join("config.toml");
                 fs::write(&dst_cfg, b"").map_err(|_| Error::ConfinementUnavailable)?;
-                ro_bind_mappings.push((host_cfg, dst_cfg));
+                ro_bind_mappings.push((staged_cfg, dst_cfg));
             }
             let helper_path = config
                 .executable
                 .parent()
                 .map(|p| p.join("codex-code-mode-host"))
-                .filter(|p| p.is_file());
+                .filter(|p| {
+                    fs::symlink_metadata(p)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false)
+                });
             let mut ro_binds: Vec<&Path> = Vec::new();
             if let Some(helper) = helper_path.as_deref() {
                 ro_binds.push(helper);
