@@ -122,7 +122,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/af-linker"
           ln -s "$linker" "$RUNNER_TEMP/af-linker/ld.lld"
           echo "$RUNNER_TEMP/af-linker" >> "$GITHUB_PATH"
-          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2' >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
+      - name: Configure portable linker semaphore (macOS)
+        if: runner.os == 'macOS'
+        run: echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
       - name: Install release-check signature verifier
         shell: bash
         run: |
@@ -143,9 +147,11 @@ jobs:
           AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha }}
           AF_HARNESS_EXACT_RELEASE: ${{ inputs.exact_release }}
         run: |
-          make fmt lint base-check
-          python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
-          python3 scripts/ci-step.py --stage release release-smoke bash scripts/release-smoke.sh target/debug/af
+          python3 -I scripts/worker-admission.py supervise -- bash -euo pipefail -c '
+            make fmt lint base-check
+            python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
+            python3 scripts/ci-step.py --stage release release-smoke bash scripts/release-smoke.sh target/debug/af
+          '
       - name: Release contract tests under AF sandbox conditions
         shell: bash
         run: |
@@ -228,7 +234,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/af-linker"
           ln -s "$linker" "$RUNNER_TEMP/af-linker/ld.lld"
           echo "$RUNNER_TEMP/af-linker" >> "$GITHUB_PATH"
-          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2' >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
+      - name: Configure portable linker semaphore (macOS)
+        if: runner.os == 'macOS'
+        run: echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: validation-plan-${{ github.run_attempt }}
@@ -258,7 +268,8 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then
             export TMPDIR="$RUNNER_TEMP"
           fi
-          python3 scripts/ci-step.py --stage tests "class-$TEST_CLASS" python3 scripts/test-classes.py run             --plan target/test-classes/plan.json --class "$TEST_CLASS" --output target/class-evidence
+          python3 -I scripts/worker-admission.py supervise -- python3 scripts/ci-step.py --stage tests "class-$TEST_CLASS" python3 scripts/test-classes.py run \
+            --plan target/test-classes/plan.json --class "$TEST_CLASS" --output target/class-evidence
       - name: Report observed class costs
         if: always()
         env:
@@ -335,13 +346,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/af-linker"
           ln -s "$linker" "$RUNNER_TEMP/af-linker/ld.lld"
           echo "$RUNNER_TEMP/af-linker" >> "$GITHUB_PATH"
-          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2' >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
       - name: Verify container runtime
         run: docker info
       - name: Run live e2e containment probes (ignored by the ordinary suite)
         env:
           AF_CI_METRICS: target/container-metrics.jsonl
-        run: python3 scripts/ci-step.py --stage tests container-probes make review-kernel-container-probes
+        run: python3 -I scripts/worker-admission.py supervise -- python3 scripts/ci-step.py --stage tests container-probes make review-kernel-container-probes
       - name: Save sccache cache
         if: always() && !cancelled()
         uses: ./.github/actions/sccache-cache
@@ -559,13 +571,16 @@ jobs:
         with:
           python-version: '3.x'
           check-latest: true
+      - name: Prepare hosted Linux disk capacity
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-disk.py
       - name: Pull the pinned GNU image for real AF setup coverage
         timeout-minutes: 4
         run: docker pull --quiet ghcr.io/pakhomovalexander/afactory-perf-gnu@sha256:26b0c708b9cdffdeb4731da33161f148b419af3c9e656ae9dc51d318215ae8b2
       - name: Build actual release AF through the contained offline compiler
         timeout-minutes: 81
         run: |
-          python3 scripts/ci-step.py --stage tests telemetry-runtime-build python -I -B scripts/performance/cli.py telemetry-contained-build \
+          python3 -I scripts/worker-admission.py supervise -- python3 scripts/ci-step.py --stage tests telemetry-runtime-build python -I -B scripts/performance/cli.py telemetry-contained-build \
             --source "$GITHUB_WORKSPACE" --source-sha "$GITHUB_SHA" \
             --output "$RUNNER_TEMP/telemetry-runtime-build" \
             --scratch-fs "$RUNNER_TEMP/telemetry-runtime-build-scratch" \
@@ -573,7 +588,7 @@ jobs:
       - name: Exercise real AF admission and all three contained telemetry paths
         timeout-minutes: 9
         run: |
-          python3 scripts/ci-step.py --stage tests telemetry-runtime-smoke python -I -B scripts/performance/tests/telemetry_runtime_smoke.py \
+          python3 -I scripts/worker-admission.py supervise -- python3 scripts/ci-step.py --stage tests telemetry-runtime-smoke python -I -B scripts/performance/tests/telemetry_runtime_smoke.py \
             --af "$RUNNER_TEMP/telemetry-runtime-build/af" --work-parent "$RUNNER_TEMP"
       - name: Retain real AF smoke costs
         if: always()

@@ -140,6 +140,7 @@ preflight-check: aflip-check
 	$(CI_STEP) --stage preflight task-preflight python3 scripts/test-task-preflight.py
 	$(CI_STEP) --stage preflight prereqs python3 scripts/test-prereqs.py
 	$(CI_STEP) --stage preflight gate-owner python3 scripts/test-gate-owner.py
+	$(CI_STEP) --stage preflight worker-admission python3 scripts/test-worker-admission.py
 	$(CI_STEP) --stage preflight nextest-gate python3 scripts/test-nextest-gate.py
 	$(CI_STEP) --stage preflight stress-proof python3 scripts/test-stress-proof.py
 	$(CI_STEP) --stage preflight test-time-report python3 scripts/test-test-time-report.py

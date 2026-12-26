@@ -1,10 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Enforce safe permissions (`go-w`), preserving stricter inherited masks such as `0077`.
+umask go-w
+export PYTHONDONTWRITEBYTECODE=1
+
 # Native Rust reuse is prepared by AF before dispatch, not discovered here from host HOME.
 # See docs/task-execution/rust-toolchain.md; absent machine mapping keeps cold setup.
 # Run as an unprivileged user (also in containers). The focused preflight fixture
 # must prove chmod-sealed sources reject writes; root/CAP_DAC_OVERRIDE cannot.
+
+# Compute explicit CARGO_BUILD_JOBS if not already exported by worker-admission.py.
+if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
+  _verify_scripts_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "$_verify_scripts_dir/worker-admission.py" ]]; then
+    CARGO_BUILD_JOBS="$(python3 -I -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("wa", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.compute_cargo_build_jobs(mod.detect_vcpus(), mod.detect_usable_ram_gib()))
+' "$_verify_scripts_dir/worker-admission.py")"
+    export CARGO_BUILD_JOBS
+  fi
+fi
 
 # Gates run against a read-only source tree, so build products live outside it. An explicit
 # AF_GATE_TARGET_DIR wins, for isolation or a cold run. Otherwise a CARGO_TARGET_DIR that is
