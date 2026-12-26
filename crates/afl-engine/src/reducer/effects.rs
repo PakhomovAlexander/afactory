@@ -772,27 +772,27 @@ impl Reducer<'_> {
             return Err(Error::Invalid("decision execution journal"));
         };
         let key = prepared.key()?;
-        let Some(response) = (match recorded_response(store, &key)? {
+        let response = match recorded_response(store, &key)? {
             Some(response) => Some(response),
             None => exec.host.decision(&prepared)?,
-        }) else {
-            return Err(Error::Waiting(key));
         };
         exec.with_admission(store, |store, admission, _| {
             let (_, status) = approval::inspect(store, &key)?;
             prepared.check_pending_expiry(&status, admission.now_ms)?;
+            let Some(response) = response else {
+                return Err(Error::Waiting(key));
+            };
             let approved =
                 prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
             if !approved {
                 let signed = canonical(&response.receipt)?;
                 store.deny_decision(&key, admission.now_ms, &signed)?;
             }
-            Ok(())
-        })?;
-        Ok(Control::Bind(json!({
-            "choice": response.choice,
-            "$nonce": key.nonce,
-        })))
+            Ok(Control::Bind(json!({
+                "choice": response.choice,
+                "$nonce": key.nonce,
+            })))
+        })
     }
 
     pub(super) fn effect(
@@ -896,19 +896,25 @@ impl Reducer<'_> {
                 nonce: string(&value["$nonce"])?.into(),
             };
             let (prepared, status) = approval::inspect(store, &key)?;
-            if status == DecisionStatus::Pending {
-                let now_ms = if publication.is_some() {
-                    timing.sample().map_err(publication_error)?.now_ms
+            let decision_now = |store: &mut Store| {
+                if publication.is_some() {
+                    Ok(timing.sample().map_err(publication_error)?.now_ms)
                 } else {
-                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?
-                };
-                prepared.check_pending_expiry(&status, now_ms)?;
+                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))
+                }
+            };
+            if status == DecisionStatus::Pending {
+                prepared.check_pending_expiry(&status, decision_now(store)?)?;
             }
-            let response = match recorded_response(store, &key)? {
+            let Some(response) = (match recorded_response(store, &key)? {
                 Some(response) => Some(response),
                 None => exec.host.decision(&prepared)?,
-            }
-            .ok_or_else(|| Error::DecisionRequired(path.into()))?;
+            }) else {
+                let now_ms = decision_now(store)?;
+                let (_, status) = approval::inspect(store, &key)?;
+                prepared.check_pending_expiry(&status, now_ms)?;
+                return Err(Error::DecisionRequired(path.into()));
+            };
             if value["choice"] != response.choice {
                 return Err(Error::Invalid("decision choice changed"));
             }
@@ -1210,8 +1216,19 @@ impl Reducer<'_> {
                     Err(source) => {
                         if let Some(usage) = observed_failure_usage(&source) {
                             store.record_provider_failure(&effect.key, usage)?;
+                        } else {
+                            store.note_unknown(&effect.key)?;
                         }
-                        return Err(source);
+                        // An adapter error cannot settle a pending decision.
+                        if source.stops_teardown()
+                            && !matches!(source, Error::Approval(approval::Error::PendingExpired))
+                        {
+                            return Err(source);
+                        }
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(source),
+                        });
                     }
                 }
             }

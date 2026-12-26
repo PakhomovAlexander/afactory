@@ -27,7 +27,7 @@ use afl_engine::{
             ExecutionPolicy, Host, Observation, OperationPin, PublicationAdapter, PublicationCall,
         },
     },
-    storage::{EffectRequest, FrameKey, MonitorPhase, Store},
+    storage::{EffectRequest, EffectState, FrameKey, MonitorPhase, Store},
 };
 use afl_ir::package::{self, LockMode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -439,7 +439,7 @@ impl Host for MonitorHost<'_> {
 
     fn decision(&self, _prepared: &approval::PreparedDecision) -> Result<Option<DecisionResponse>> {
         let response = self.decision_response.lock().unwrap().take();
-        if response.is_some() && self.decision_advance_ms != 0 {
+        if self.decision_advance_ms != 0 {
             self.advance_ms(self.decision_advance_ms);
         }
         Ok(response)
@@ -1888,8 +1888,17 @@ workflow gated_tag {
     };
     let obligation_frame = FrameKey::new("fk1:finish").unwrap();
     let cleanup_frame = FrameKey::new(format!("fk1:{}", path_to("cleanup_witness"))).unwrap();
-    let cases: &[(&str, bool, bool)] = if cross_during_resume {
-        &[("run-expiry-between-samples", false, true)]
+    let cases: &[(&str, bool, bool)] = if cross_during_resume && structural {
+        &[
+            ("run-expiry-between-samples", false, true),
+            ("run-expiry-during-empty-decision", false, false),
+        ]
+    } else if cross_during_resume {
+        &[
+            ("run-expiry-between-samples", false, true),
+            ("run-expiry-during-empty-decision", false, false),
+            ("run-expiry-during-empty-endorsement", true, false),
+        ]
     } else {
         &[
             ("run-approval-slew", false, true),
@@ -1984,6 +1993,103 @@ workflow gated_tag {
         assert!(resumed.checkpoint(run_id, &drain_frame).unwrap().is_some());
         assert!(approval::inspect_receipt(&resumed, &key).unwrap().is_none());
     }
+}
+
+#[test]
+fn an_unconfirmed_obligation_reconcile_can_resume() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("teardown"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow teardown {
+  limits { max_active_wall: 10m, max_wall: 20m }
+  obligation finish(on: always) {
+    step notice = call notify.send@1(recipient: policy.maintainers, message: "obligation", timeout: 30s)
+  }
+  cleanup(on: always) {
+    let cleanup_witness = true
+  }
+  outputs { done: true }
+}
+"#;
+    let program = compile_program(dir.path(), source);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "teardown",
+        "run-teardown",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![],
+        vec![
+            Err(ReduceError::Invalid("dispatch interrupted")),
+            Err(ReduceError::Invalid("reconcile interrupted")),
+            Ok(json!({})),
+        ],
+    );
+    let execute =
+        |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
+    let cleanup = program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.path.ends_with("/cleanup_witness"))
+        .unwrap();
+    let cleanup_frame = FrameKey::new(format!("fk1:{}", cleanup.path)).unwrap();
+    for expected in ["dispatch interrupted", "reconcile interrupted"] {
+        assert!(matches!(
+            execute(&mut store),
+            Err(ReduceError::UncertainDispatch { frame, source })
+                if frame == "fk1:finish/notice"
+                    && matches!(source.as_ref(), ReduceError::Invalid(reason) if *reason == expected)
+        ));
+        assert!(matches!(
+            store.list_run_effects(&run.run_id).unwrap().as_slice(),
+            [effect] if effect.state == EffectState::Ambiguous
+        ));
+        assert!(
+            store
+                .checkpoint(&run.run_id, &cleanup_frame)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        execute(&mut store).unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    assert_eq!(
+        host.notify.call_frames(),
+        [
+            "fk1:finish/notice",
+            "reconcile:fk1:finish/notice",
+            "reconcile:fk1:finish/notice",
+        ]
+    );
+    assert!(
+        store
+            .checkpoint(&run.run_id, &cleanup_frame)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

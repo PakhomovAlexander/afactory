@@ -97,6 +97,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     /// Returns whether this error prevents teardown from proceeding.
     pub fn stops_teardown(&self) -> bool {
+        if let Self::ObservedProviderUsage { source, .. } = self {
+            return source.stops_teardown();
+        }
         matches!(
             self,
             Self::Waiting(_)
@@ -160,6 +163,10 @@ impl Program {
                     .join("\n"),
             )
         })?;
+        let ops = &compilation.ir.opcodes;
+        for cleanup in ops.iter().filter(|op| op.op == "cleanup") {
+            check_cleanup_ancestry(&cleanup.path, ops.iter().map(Step::from))?;
+        }
         Ok(Self {
             ir: compilation.ir,
             closure_digest: source.closure_digest().into(),
@@ -960,6 +967,18 @@ impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
     }
 }
 
+fn check_cleanup_ancestry<'a>(path: &str, mut ops: impl Iterator<Item = Step<'a>>) -> Result<()> {
+    if ops.any(|op| {
+        !matches!(op.opcode, "branch" | "match" | "parallel")
+            && path
+                .strip_prefix(op.path)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }) {
+        return Err(Error::Unavailable("cleanup".into()));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Reducer<'a> {
     replay: Option<replay::BindingReplay<'a>>,
@@ -1095,14 +1114,9 @@ impl Reducer<'_> {
                 continue;
             }
             if step.opcode == "cleanup" {
-                if ops.iter().any(|op| {
-                    !matches!(op.opcode, "branch" | "match" | "parallel")
-                        && step
-                            .path
-                            .strip_prefix(op.path)
-                            .is_some_and(|tail| tail.starts_with('/'))
-                }) {
-                    return Err(Error::Unavailable(step.opcode.into()));
+                // Binding replay can evaluate IR supplied outside Program compilation.
+                if self.replay.is_some() {
+                    check_cleanup_ancestry(step.path, ops.iter().copied())?;
                 }
                 if step.operands["on"] != "always" {
                     return Err(Error::Invalid("workflow cleanup mode"));
@@ -1941,6 +1955,23 @@ mod checkpoint_tests {
         assert!(first_failure.is_none());
     }
 
+    #[test]
+    fn observed_provider_usage_preserves_teardown_classification() {
+        for (source, stops_teardown) in [
+            (Error::Deadline, true),
+            (Error::Invalid("provider output"), false),
+        ] {
+            let error = Error::ObservedProviderUsage {
+                source: Box::new(source),
+                usage: storage::Allowance {
+                    cost_microusd: 1,
+                    tokens: 1,
+                },
+            };
+            assert_eq!(error.stops_teardown(), stops_teardown);
+        }
+    }
+
     fn teardown_op(path: &str, opcode: &str, operands: Value) -> afl_ir::Opcode {
         serde_json::from_value(json!({
             "path": path, "op": opcode, "operands": operands,
@@ -1949,22 +1980,7 @@ mod checkpoint_tests {
     }
 
     #[test]
-    fn cleanup_registration_refuses_unsupported_ancestors() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
-        let mut journal = Some(Journal {
-            store: &mut store,
-            run_id: "run",
-            admission: None,
-            execution: None,
-            cleanups: Vec::new(),
-            obligations: Vec::new(),
-            decision_hooks: Vec::new(),
-            event_hooks: Vec::new(),
-            drain_hooks: Vec::new(),
-            barriers: Vec::new(),
-            pending_barrier_commit: None,
-        });
+    fn cleanup_compilation_refuses_unsupported_ancestors() {
         let cleanup = teardown_op("outer/arm/cleanup", "cleanup", json!({"on": "always"}));
         for enclosing in [
             "revise",
@@ -1979,18 +1995,12 @@ mod checkpoint_tests {
             let outer = teardown_op("outer", enclosing, Value::Null);
             let branch = teardown_op("outer/arm", "branch", Value::Null);
             let ops = [&outer, &branch, &cleanup].map(Step::from);
-            let result = Reducer::default().block_steps(
-                &ops,
-                "outer/arm",
-                &mut State::default(),
-                &mut journal,
-            );
+            let result = check_cleanup_ancestry(&cleanup.path, ops.into_iter());
             assert!(
                 matches!(result, Err(Error::Unavailable(op)) if op == "cleanup"),
                 "{enclosing}"
             );
         }
-        assert!(journal.unwrap().cleanups.is_empty());
     }
 
     fn teardown_program(opcodes: Vec<afl_ir::Opcode>) -> Program {
