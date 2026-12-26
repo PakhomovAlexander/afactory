@@ -353,9 +353,9 @@ impl Antigravity<'_> {
         )?;
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
-            // Private per-attempt writable HOME/.gemini/antigravity-cli; persistent credential
-            // files from antigravity_home are NEVER mounted into the sandbox and are mediated
-            // strictly on the host side so shell tools can never read or exfiltrate them.
+            // Private per-attempt writable HOME/.gemini/antigravity-cli; NEVER mount arbitrary
+            // directories recursively from antigravity_home (which could contain nested credentials).
+            // Admit ONLY an explicit minimal set of verified non-symlink, non-secret top-level files.
             let ephemeral_home = scratch.path().join("confined_home");
             let ephemeral_agy = ephemeral_home.join(".gemini").join("antigravity-cli");
             fs::create_dir_all(&ephemeral_agy).map_err(|_| Error::ConfinementUnavailable)?;
@@ -367,12 +367,6 @@ impl Antigravity<'_> {
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
                     let lower = name_str.to_ascii_lowercase();
-                    if matches!(
-                        name_str.as_ref(),
-                        "conversations" | "brain" | "cache" | "logs" | "tmp"
-                    ) {
-                        continue;
-                    }
                     let src = entry.path();
                     if lower.contains("auth")
                         || lower.contains("token")
@@ -399,17 +393,19 @@ impl Antigravity<'_> {
                         }
                         continue;
                     }
-                    let dst = ephemeral_agy.join(&name);
-                    if src.is_dir() {
-                        fs::create_dir_all(&dst).map_err(|_| Error::ConfinementUnavailable)?;
-                        ro_bind_mappings.push((src, dst));
-                    } else if src.is_file() {
+                    // Explicit minimal non-secret top-level file allowlist; reject symlinks & dirs.
+                    if matches!(name_str.as_ref(), "config.toml" | "preferences.json")
+                        && fs::symlink_metadata(&src)
+                            .map(|m| m.file_type().is_file())
+                            .unwrap_or(false)
+                    {
+                        let dst = ephemeral_agy.join(&name);
                         fs::write(&dst, b"").map_err(|_| Error::ConfinementUnavailable)?;
                         ro_bind_mappings.push((src, dst));
                     }
                 }
             }
-            let placeholder_token = "af-brokered-agy-session";
+            let placeholder_token = super::filesystem::generate_attempt_broker_token()?;
             let rw_binds = [ephemeral_home.as_path()];
             let env_vars = [("HOME", ephemeral_home.as_os_str())];
             let confinement = super::filesystem::NativeCliConfinement {
@@ -426,8 +422,12 @@ impl Antigravity<'_> {
                     host_secret_path: &host_secret_path,
                     placeholder_token,
                     real_bearer_token,
-                    upstream_host: "generativelanguage.googleapis.com",
-                    allowed_path_prefixes: &["/v1beta/models/", "/v1internal:"],
+                    allowed_routes: &[
+                        ("/v1beta/models/", "generativelanguage.googleapis.com"),
+                        ("/v1internal:", "cloudcode-pa.googleapis.com"),
+                    ],
+                    max_requests: 64,
+                    max_total_bytes: 32 * 1024 * 1024,
                 }),
             };
             let confined = super::filesystem::build_native_cli_confined_command(

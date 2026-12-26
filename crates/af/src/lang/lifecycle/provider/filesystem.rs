@@ -129,13 +129,38 @@ pub(super) fn build_confined_command(
 ///   direct external network block, and arbitrary-host CONNECT proxy rejection.
 // Host-side credential-mediating boundary for native CLI model requests.
 // Keeps real persistent provider credentials strictly outside the sandbox mount namespace
-// and injects authentication only on the host side for pinned model-inference paths.
+// and injects authentication only on the host side via private stdin pipes for pinned
+// (path_prefix, upstream_host) routes, requiring a random per-attempt bearer nonce and
+// enforcing strict per-attempt request/byte/token accounting.
 pub(super) struct CredentialMediation<'a> {
     pub(super) host_secret_path: &'a Path,
-    pub(super) placeholder_token: &'a str,
+    pub(super) placeholder_token: String,
     pub(super) real_bearer_token: Option<String>,
-    pub(super) upstream_host: &'a str,
-    pub(super) allowed_path_prefixes: &'a [&'a str],
+    pub(super) allowed_routes: &'a [(&'a str, &'a str)],
+    pub(super) max_requests: usize,
+    pub(super) max_total_bytes: usize,
+}
+
+pub(super) fn generate_attempt_broker_token() -> Result<String, Error> {
+    let mut bytes = [0u8; 32];
+    let mut f = fs::File::open("/dev/urandom").map_err(|_| {
+        Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: failed to open /dev/urandom for per-attempt broker token"
+                .into(),
+        )
+    })?;
+    f.read_exact(&mut bytes).map_err(|_| {
+        Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: failed to read random bytes for per-attempt broker token"
+                .into(),
+        )
+    })?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("af-broker-{hex}"))
 }
 
 pub(super) struct NativeCliConfinement<'a> {
@@ -349,8 +374,11 @@ fn read_and_verify_tls_client_hello(
 struct ProxyMediationConfig {
     placeholder_token: String,
     real_bearer_token: Option<String>,
-    upstream_host: String,
-    allowed_path_prefixes: Vec<String>,
+    allowed_routes: Vec<(String, String)>,
+    max_requests: usize,
+    max_total_bytes: usize,
+    request_count: Arc<std::sync::atomic::AtomicUsize>,
+    total_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(target_os = "linux")]
@@ -365,21 +393,24 @@ fn handle_mediated_http_request(
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     }
-    // Reject non-inference endpoints (e.g., /v1/files, /upload, Drive uploads).
+    // Resolve exact pinned (path_prefix -> upstream_host); reject non-inference endpoints.
     let path_only = target.split('?').next().unwrap_or(target);
-    if !path_only.starts_with('/')
-        || path_only.contains("..")
-        || !mediation
-            .allowed_path_prefixes
-            .iter()
-            .any(|prefix| path_only.starts_with(prefix))
-    {
+    if !path_only.starts_with('/') || path_only.contains("..") {
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     }
-    // Reject foreign/attacker-supplied credentials so sandbox commands cannot exfiltrate
-    // data to an attacker-controlled API account through an allowed model endpoint.
+    let Some((_, upstream_host)) = mediation
+        .allowed_routes
+        .iter()
+        .find(|(prefix, _)| path_only.starts_with(prefix))
+    else {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    // Require exact per-attempt random bearer nonce on EVERY request (reject missing or
+    // foreign/attacker-supplied credentials with 403 Forbidden).
     let expected_bearer = format!("Bearer {}", mediation.placeholder_token);
+    let mut authenticated = false;
     let mut content_length: usize = 0;
     let mut forward_headers: Vec<(String, String)> = Vec::new();
     for line in header_text.lines().skip(1) {
@@ -396,6 +427,7 @@ fn handle_mediated_http_request(
                 let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
                 return;
             }
+            authenticated = true;
             continue;
         }
         if matches!(key_lower.as_str(), "x-api-key" | "x-goog-api-key") {
@@ -403,6 +435,7 @@ fn handle_mediated_http_request(
                 let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
                 return;
             }
+            authenticated = true;
             continue;
         }
         if key_lower == "content-length" {
@@ -422,12 +455,29 @@ fn handle_mediated_http_request(
         }
         forward_headers.push((k.trim().to_owned(), val.to_owned()));
     }
+    if !authenticated {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    // Enforce strict per-attempt request count & total byte budget ceiling before forwarding.
+    let prev_reqs = mediation
+        .request_count
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let prev_bytes = mediation
+        .total_bytes
+        .fetch_add(content_length, std::sync::atomic::Ordering::SeqCst);
+    if prev_reqs >= mediation.max_requests
+        || prev_bytes.saturating_add(content_length) > mediation.max_total_bytes
+    {
+        let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let mut body = vec![0u8; content_length];
     if content_length > 0 && client.read_exact(&mut body).is_err() {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         return;
     }
-    let resolved = match (mediation.upstream_host.as_str(), 443u16).to_socket_addrs() {
+    let resolved = match (upstream_host.as_str(), 443u16).to_socket_addrs() {
         Ok(addrs) => addrs.filter(|a| is_global_ip(a.ip())).collect::<Vec<_>>(),
         Err(_) => Vec::new(),
     };
@@ -436,7 +486,8 @@ fn handle_mediated_http_request(
         return;
     }
     // Forward strictly on the host side over verified HTTPS (system CAs + hostname check,
-    // no redirects), injecting the host-only real bearer token strictly in host memory.
+    // no redirects). Pass request metadata + real bearer token ONLY over a private inherited
+    // stdin pipe (NEVER in argv or environment variables).
     let mut hdr_map = serde_json::Map::new();
     for (k, v) in forward_headers {
         hdr_map.insert(k, Value::String(v));
@@ -448,17 +499,23 @@ fn handle_mediated_http_request(
         );
     }
     let req_meta = serde_json::json!({
-        "host": mediation.upstream_host,
+        "host": upstream_host,
         "method": method,
         "target": target,
         "headers": hdr_map,
     });
+    let meta_bytes = req_meta.to_string().into_bytes();
+    let meta_len = (meta_bytes.len() as u32).to_be_bytes();
     let mut py = std::process::Command::new("/usr/bin/python3");
     py.args([
         "-c",
-        r#"import http.client, json, ssl, sys
-meta = json.loads(sys.argv[1])
-body = sys.stdin.buffer.read()
+        r#"import http.client, json, ssl, struct, sys
+raw = sys.stdin.buffer.read()
+if len(raw) < 4:
+    sys.exit(1)
+meta_len = struct.unpack("!I", raw[:4])[0]
+meta = json.loads(raw[4:4 + meta_len].decode("utf-8"))
+body = raw[4 + meta_len:]
 ctx = ssl.create_default_context()
 ctx.check_hostname = True
 ctx.verify_mode = ssl.CERT_REQUIRED
@@ -475,7 +532,6 @@ sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\nConnection: close\r\n\r
 sys.stdout.buffer.write(data)
 conn.close()
 "#,
-        &req_meta.to_string(),
     ])
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
@@ -485,6 +541,8 @@ conn.close()
         return;
     };
     if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&meta_len);
+        let _ = stdin.write_all(&meta_bytes);
         let _ = stdin.write_all(&body);
     }
     if let Ok(output) = child.wait_with_output()
@@ -642,14 +700,22 @@ impl EgressAllowlistProxy {
             ));
         }
         let mediation_cfg = mediation.map(|m| ProxyMediationConfig {
-            placeholder_token: m.placeholder_token.to_owned(),
+            placeholder_token: m.placeholder_token.clone(),
             real_bearer_token: m.real_bearer_token.clone(),
-            upstream_host: m.upstream_host.trim_end_matches('.').to_ascii_lowercase(),
-            allowed_path_prefixes: m
-                .allowed_path_prefixes
+            allowed_routes: m
+                .allowed_routes
                 .iter()
-                .map(|p| (*p).to_owned())
+                .map(|(prefix, host)| {
+                    (
+                        (*prefix).to_owned(),
+                        host.trim_end_matches('.').to_ascii_lowercase(),
+                    )
+                })
                 .collect(),
+            max_requests: m.max_requests.max(1),
+            max_total_bytes: m.max_total_bytes.max(1024),
+            request_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            total_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let socket_path = scratch.join("af-egress.sock");
         let _ = fs::remove_file(&socket_path);
@@ -872,6 +938,7 @@ if mediated_flag == "1":
             u.close()
     for bad_req in (
         b"POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
+        b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
         b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sk-attacker-exfil\r\nContent-Length: 2\r\n\r\n{}",
     ):
         u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -2127,9 +2194,10 @@ mod tests {
         .unwrap();
 
         let redacted_auth = scratch.path().join("redacted-auth.json");
+        let random_nonce = generate_attempt_broker_token().unwrap();
         fs::write(
             &redacted_auth,
-            b"{\"tokens\":{\"access_token\":\"af-brokered-session-placeholder\"}}",
+            format!("{{\"tokens\":{{\"access_token\":\"{random_nonce}\"}}}}"),
         )
         .unwrap();
         let attempt_home = scratch.path().join("attempt_home");
@@ -2144,13 +2212,18 @@ mod tests {
             ro_bind_mappings: &ro_mappings,
             rw_binds: &rw_binds,
             env_vars: &env_vars,
-            allowed_egress_hosts: &["api.openai.com"],
+            allowed_egress_hosts: &["api.openai.com", "chatgpt.com"],
             credential_mediation: Some(CredentialMediation {
                 host_secret_path: &persistent_auth,
-                placeholder_token: "af-brokered-session-placeholder",
+                placeholder_token: random_nonce.clone(),
                 real_bearer_token: Some("SYNTHETIC-PERSISTENT-PROFILE-SECRET-42".into()),
-                upstream_host: "api.openai.com",
-                allowed_path_prefixes: &["/v1/responses", "/v1/chat/completions"],
+                allowed_routes: &[
+                    ("/backend-api/codex/", "chatgpt.com"),
+                    ("/v1/responses", "api.openai.com"),
+                    ("/v1/chat/completions", "api.openai.com"),
+                ],
+                max_requests: 64,
+                max_total_bytes: 32 * 1024 * 1024,
             }),
         };
 
@@ -2179,10 +2252,10 @@ mod tests {
             confined.command.args([
                 "-c",
                 r#"import os, socket, sys, urllib.parse
-# 1. Sandbox sees only redacted placeholder (read-only EROFS), NEVER the host secret
+# 1. Sandbox sees only random per-attempt placeholder (read-only EROFS), NEVER host secret
 with open(sys.argv[1], "r") as f:
     text = f.read()
-    assert "af-brokered-session-placeholder" in text
+    assert "af-broker-" in text
     assert "SYNTHETIC-PERSISTENT-PROFILE-SECRET-42" not in text
 try:
     with open(sys.argv[1], "w") as f:
@@ -2212,9 +2285,10 @@ for denied in ("evil.example.com", "www.googleapis.com", "api.openai.com"):
     resp = p.recv(1024)
     p.close()
     assert b"403" in resp, (denied, resp)
-# 5. Non-inference path and attacker API key exfiltration through broker are refused with 403
+# 5. Unauthenticated, non-inference, and attacker API key requests are ALL refused with 403
 for bad_req in (
     b"POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
+    b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
     b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sk-attacker-exfil\r\nContent-Length: 2\r\n\r\n{}",
 ):
     p = socket.create_connection((proxy.hostname, proxy.port), timeout=3.0)

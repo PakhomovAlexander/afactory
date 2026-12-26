@@ -365,7 +365,7 @@ impl Subscription<'_> {
                         .or_else(|| v.get("OPENAI_API_KEY").and_then(|t| t.as_str()))
                         .map(ToOwned::to_owned)
                 });
-            let placeholder_token = "af-brokered-codex-session";
+            let placeholder_token = super::filesystem::generate_attempt_broker_token()?;
             let redacted_auth_src = scratch.path().join("redacted-codex-auth.json");
             fs::write(
                 &redacted_auth_src,
@@ -389,13 +389,22 @@ impl Subscription<'_> {
                 fs::write(&dst_cfg, b"").map_err(|_| Error::ConfinementUnavailable)?;
                 ro_bind_mappings.push((host_cfg, dst_cfg));
             }
+            let helper_path = config
+                .executable
+                .parent()
+                .map(|p| p.join("codex-code-mode-host"))
+                .filter(|p| p.is_file());
+            let mut ro_binds: Vec<&Path> = Vec::new();
+            if let Some(helper) = helper_path.as_deref() {
+                ro_binds.push(helper);
+            }
             let rw_binds = [attempt_codex_home.as_path()];
             let env_vars = [
                 ("HOME", scratch.path().as_os_str()),
                 ("CODEX_HOME", attempt_codex_home.as_os_str()),
             ];
             let confinement = super::filesystem::NativeCliConfinement {
-                ro_binds: &[],
+                ro_binds: &ro_binds,
                 ro_bind_mappings: &ro_bind_mappings,
                 rw_binds: &rw_binds,
                 env_vars: &env_vars,
@@ -404,13 +413,14 @@ impl Subscription<'_> {
                     host_secret_path: &host_auth_path,
                     placeholder_token,
                     real_bearer_token,
-                    upstream_host: "api.openai.com",
-                    allowed_path_prefixes: &[
-                        "/v1/responses",
-                        "/v1/chat/completions",
-                        "/v1/models",
-                        "/backend-api/codex/",
+                    allowed_routes: &[
+                        ("/backend-api/codex/", "chatgpt.com"),
+                        ("/v1/responses", "api.openai.com"),
+                        ("/v1/chat/completions", "api.openai.com"),
+                        ("/v1/models", "api.openai.com"),
                     ],
+                    max_requests: 64,
+                    max_total_bytes: 32 * 1024 * 1024,
                 }),
             };
             let mut confined = super::filesystem::build_native_cli_confined_command(
