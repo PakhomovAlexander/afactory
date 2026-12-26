@@ -78,7 +78,7 @@ pub(crate) struct FleetRunArgs {
     /// Prompt once interactively if no active grant covers a local run
     #[arg(long)]
     pub(crate) approve_once: bool,
-    /// Optional token budget for `--approve-once`
+    /// Optional token budget for `--approve-once` (for local runs)
     #[arg(long)]
     pub(crate) tokens: Option<String>,
     /// Emit machine-readable JSON
@@ -462,7 +462,29 @@ fn handle_remote_output(
     }
 }
 
+fn validate_remote_args(worker: &str, args: &FleetRunArgs) -> Result<(), String> {
+    let mut unsupported = Vec::new();
+    if args.grant.is_some() {
+        unsupported.push("`--grant`");
+    }
+    if args.approve_once {
+        unsupported.push("`--approve-once`");
+    }
+    if args.tokens.is_some() {
+        unsupported.push("`--tokens`");
+    }
+    if !unsupported.is_empty() {
+        let verb = if unsupported.len() == 1 { "is" } else { "are" };
+        return Err(format!(
+            "{} {verb} only supported for local runs (`--worker local`) and cannot be used when dispatching to remote worker `{worker}`; configure a standing grant on `{worker}` with `af auth grant` instead",
+            unsupported.join(", "),
+        ));
+    }
+    Ok(())
+}
+
 fn run_remote(worker: &str, args: &FleetRunArgs) -> Result<i32, String> {
+    validate_remote_args(worker, args)?;
     let wf_path = fs::canonicalize(&args.file)
         .map_err(|e| format!("opening `{}`: {e}", args.file.display()))?;
     let wf_name = wf_path
@@ -569,6 +591,53 @@ fn run_remote(worker: &str, args: &FleetRunArgs) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_fleet_run_args() -> FleetRunArgs {
+        FleetRunArgs {
+            file: PathBuf::from("workflow.afl"),
+            worker: "worker-07".to_string(),
+            jump: None,
+            remote_af: "af".to_string(),
+            env: None,
+            inputs: None,
+            inline_inputs: Vec::new(),
+            input_files: Vec::new(),
+            trust: None,
+            policy: None,
+            repo: None,
+            workspace: None,
+            out: None,
+            grant: None,
+            approve_once: false,
+            tokens: None,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn remote_dispatch_rejects_local_only_grant_and_budget_options() {
+        let base = sample_fleet_run_args();
+        assert!(validate_remote_args("worker-07", &base).is_ok());
+
+        let mut with_grant = sample_fleet_run_args();
+        with_grant.grant = Some("grant-123".to_string());
+        let err = run_remote("worker-07", &with_grant).unwrap_err();
+        assert!(err.contains("`--grant`"), "{err}");
+        assert!(err.contains("worker-07"), "{err}");
+
+        let mut with_approve = sample_fleet_run_args();
+        with_approve.approve_once = true;
+        with_approve.tokens = Some("100k".to_string());
+        let err = run_remote("worker-07", &with_approve).unwrap_err();
+        assert!(err.contains("`--approve-once`"), "{err}");
+        assert!(err.contains("`--tokens`"), "{err}");
+        assert!(err.contains("worker-07"), "{err}");
+
+        let mut with_tokens = sample_fleet_run_args();
+        with_tokens.tokens = Some("50k".to_string());
+        let err = run_remote("worker-07", &with_tokens).unwrap_err();
+        assert!(err.contains("`--tokens`"), "{err}");
+    }
 
     #[test]
     fn build_remote_script_forwards_trust_and_policy_and_installs_private_cleanup() {

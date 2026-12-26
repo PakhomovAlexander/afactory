@@ -260,6 +260,8 @@ impl Adapter for BuiltinReadOnlyAdapter {
     }
 }
 
+const REDACTED_LINE: &str = "[line redacted: credential pattern]\n";
+
 fn scrub_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_OUTPUT_BYTES));
     for line in raw.lines() {
@@ -270,13 +272,35 @@ fn scrub_text(raw: &str) -> String {
         if af_telemetry::redact::carries_auth_material(line.as_bytes())
             || af_telemetry::redact::looks_like_credential(line)
         {
-            out.push_str("[line redacted: credential pattern]\n");
+            out.push_str(REDACTED_LINE);
         } else {
             out.push_str(line);
             out.push('\n');
         }
     }
     out
+}
+
+fn scrub_text_exact(raw: &str, max_bytes: usize) -> Option<String> {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for line in raw.lines() {
+        if af_telemetry::redact::carries_auth_material(line.as_bytes())
+            || af_telemetry::redact::looks_like_credential(line)
+        {
+            if out.len().saturating_add(REDACTED_LINE.len()) > max_bytes {
+                return None;
+            }
+            out.push_str(REDACTED_LINE);
+        } else {
+            let needed = line.len().saturating_add(1);
+            if out.len().saturating_add(needed) > max_bytes {
+                return None;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Some(out)
 }
 
 pub(super) fn valid_repo_slug(repo: &str) -> bool {
@@ -670,21 +694,22 @@ fn read_files(
         .get("paths")
         .and_then(Value::as_array)
         .ok_or_else(|| Error::AgentDiagnostic("read_files requires `paths: List<Text>`".into()))?;
+    let mut requested_paths = Vec::with_capacity(paths.len());
+    for entry in paths {
+        let Some(rel_str) = entry.as_str() else {
+            return Err(
+                Error::AgentDiagnostic("read_files requires `paths: List<Text>`".into()).into(),
+            );
+        };
+        requested_paths.push(rel_str);
+    }
     let mut md = String::new();
     let mut count = 0i64;
-    for entry in paths {
+    for (idx, &rel_str) in requested_paths.iter().enumerate() {
         check_call_budget(deadline, cancellation)?;
-        let Some(rel_str) = entry.as_str() else {
-            continue;
-        };
         let file = open_regular_relative(root_fd.as_fd(), rel_str, deadline, cancellation)?;
-        let remaining = MAX_OUTPUT_BYTES.saturating_sub(md.len());
-        if remaining == 0 {
-            break;
-        }
-        let read_limit = MAX_FILE_BYTES.min(remaining);
-        let mut reader = file.take(read_limit as u64);
-        let mut bytes = Vec::with_capacity(read_limit.min(4096));
+        let mut reader = file.take((MAX_FILE_BYTES as u64) + 1);
+        let mut bytes = Vec::with_capacity(MAX_FILE_BYTES.min(4096));
         let mut chunk = [0u8; 8192];
         loop {
             check_call_budget(deadline, cancellation)?;
@@ -696,24 +721,29 @@ fn read_files(
             }
             bytes.extend_from_slice(&chunk[..read_len]);
         }
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(Error::AgentDiagnostic(format!(
+                "read_files cannot return complete contents for `{rel_str}`: file exceeds {MAX_FILE_BYTES}-byte per-file limit"
+            ))
+            .into());
+        }
         let text = String::from_utf8_lossy(&bytes);
         let section = format!("## File: `{rel_str}`\n\n```\n{text}\n```\n\n");
-        if md.len().saturating_add(section.len()) > MAX_OUTPUT_BYTES {
-            let take = MAX_OUTPUT_BYTES.saturating_sub(md.len());
-            let mut end = take.min(section.len());
-            while end > 0 && !section.is_char_boundary(end) {
-                end -= 1;
-            }
-            md.push_str(&section[..end]);
-            count += 1;
-            break;
-        }
-        md.push_str(&section);
+        let remaining = MAX_OUTPUT_BYTES.saturating_sub(md.len());
+        let Some(scrubbed_section) = scrub_text_exact(&section, remaining) else {
+            let omitted = &requested_paths[idx..];
+            return Err(Error::AgentDiagnostic(format!(
+                "read_files cannot return complete contents: aggregate output exceeds {MAX_OUTPUT_BYTES}-byte limit at `{rel_str}` (omitted paths: {})",
+                omitted.join(", ")
+            ))
+            .into());
+        };
+        md.push_str(&scrubbed_section);
         count += 1;
     }
     Ok(json!({
         "count": count,
-        "content_markdown": scrub_text(&md),
+        "content_markdown": md,
     }))
 }
 
@@ -756,18 +786,59 @@ mod tests {
         let args_escape = json!({"paths": ["../escape.txt"]});
         assert!(read_files(&args_escape, dir_a.path(), timeout, &cancel).is_err());
 
-        // Oversized files and repeated paths remain strictly bounded without unbounded buffering.
-        let big = "x".repeat(MAX_FILE_BYTES + 8192);
-        fs::write(dir_a.path().join("big.txt"), &big).unwrap();
-        let out_big = read_files(
-            &json!({"paths": ["big.txt", "big.txt", "big.txt"]}),
+        // Exact per-file limit succeeds without truncation.
+        let exact = "x".repeat(MAX_FILE_BYTES);
+        fs::write(dir_a.path().join("exact.txt"), &exact).unwrap();
+        let out_exact = read_files(
+            &json!({"paths": ["exact.txt"]}),
             dir_a.path(),
             timeout,
             &cancel,
         )
         .unwrap();
-        let md = out_big["content_markdown"].as_str().unwrap();
-        assert!(md.len() <= MAX_OUTPUT_BYTES + 64);
+        assert_eq!(out_exact["count"], 1);
+        assert!(
+            out_exact["content_markdown"]
+                .as_str()
+                .unwrap()
+                .contains(&exact)
+        );
+
+        // Oversized files fail explicitly instead of silently returning truncated contents.
+        let over_one = "x".repeat(MAX_FILE_BYTES + 1);
+        fs::write(dir_a.path().join("over-one.txt"), &over_one).unwrap();
+        let err_over = read_files(
+            &json!({"paths": ["over-one.txt"]}),
+            dir_a.path(),
+            timeout,
+            &cancel,
+        )
+        .unwrap_err();
+        let err_over_msg = err_over.to_string();
+        assert!(err_over_msg.contains("over-one.txt"), "{err_over_msg}");
+        assert!(err_over_msg.contains("per-file limit"), "{err_over_msg}");
+
+        // Multiple files that individually fit but exceed the aggregate limit fail explicitly
+        // and name the overflowing and omitted paths instead of silently dropping them.
+        let part = "y".repeat(50 * 1024);
+        fs::write(dir_a.path().join("part1.txt"), &part).unwrap();
+        fs::write(dir_a.path().join("part2.txt"), &part).unwrap();
+        fs::write(dir_a.path().join("part3.txt"), &part).unwrap();
+        fs::write(dir_a.path().join("tail.txt"), "tail").unwrap();
+        let err_agg = read_files(
+            &json!({"paths": ["part1.txt", "part2.txt", "part3.txt", "tail.txt"]}),
+            dir_a.path(),
+            timeout,
+            &cancel,
+        )
+        .unwrap_err();
+        let err_agg_msg = err_agg.to_string();
+        assert!(
+            err_agg_msg.contains("aggregate output exceeds"),
+            "{err_agg_msg}"
+        );
+        assert!(err_agg_msg.contains("part3.txt"), "{err_agg_msg}");
+        assert!(err_agg_msg.contains("tail.txt"), "{err_agg_msg}");
     }
 
     #[test]
