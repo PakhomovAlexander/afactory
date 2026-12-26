@@ -2458,12 +2458,16 @@ for bad_req in (
         let blob_a = digest(b"content-A");
         let blob_b = digest(b"content-B");
         fs::write(
-            artifacts.path().join(blob_a.strip_prefix("sha256:").unwrap()),
+            artifacts
+                .path()
+                .join(blob_a.strip_prefix("sha256:").unwrap()),
             b"content-A",
         )
         .unwrap();
         fs::write(
-            artifacts.path().join(blob_b.strip_prefix("sha256:").unwrap()),
+            artifacts
+                .path()
+                .join(blob_b.strip_prefix("sha256:").unwrap()),
             b"content-B",
         )
         .unwrap();
