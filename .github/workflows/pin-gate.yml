@@ -72,6 +72,8 @@ jobs:
             --event "$GITHUB_EVENT_PATH" \
             --event-name "$GITHUB_EVENT_NAME" \
             --published-repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --require-trusted-base \
             --verify \
             --output "$RUNNER_TEMP/pin-gate-receipt.json" \

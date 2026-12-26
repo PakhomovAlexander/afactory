@@ -1607,6 +1607,95 @@ class TrustedPinClassifierAndReconciliation(unittest.TestCase):
         self.assertEqual(res_rev.returncode, 1)
         self.assertIn('valid GitHub OWNER/REPO', res_rev.stderr)
 
+    def test_worker_and_pipeline_only_lock_edits_are_non_pin_while_af_or_mode_tamper_fails_closed(self):
+        with fixture_umask():
+            # 1. Legitimate [workers.*] / [pipelines.*]-only edit to .af/af.lock MUST pass as non_pin!
+            self.git('checkout', '-q', '-b', 'worker-lock-update', self.base_sha)
+            lock_path = self.repo / '.af/af.lock'
+            updated = lock_path.read_text().replace('version = "1.0.0"', 'version = "1.2.0"')
+            updated += '\n[pipelines.review]\nversion = "2.0.0"\n'
+            lock_path.write_text(updated)
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'update worker and pipeline lock entries')
+            worker_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+
+            res, receipt, _ = self._run_classifier(
+                worker_head,
+                fast_path='true',
+                verify=True,
+                extra=('--run-id', '777', '--run-attempt', '2'),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(receipt['classification'], 'non_pin')
+            self.assertFalse(receipt['pin_changed'])
+            self.assertFalse(receipt['is_pin_only'])
+            self.assertFalse(receipt['skip_extra_build'])
+            self.assertFalse(receipt['published_reconciliation_performed'])
+            self.assertEqual(receipt['verdict'], 'pass')
+            self.assertEqual(receipt['run_id'], 777)
+            self.assertEqual(receipt['run_attempt'], 2)
+
+            # Direct object-level af-pin.py check_rev also accepts [workers.*]-only lock edits.
+            res_rev = self.run_script(
+                'python3', '-I', 'scripts/af-pin.py',
+                '--check', '--base', self.base_sha, '--head', worker_head,
+                '--published-repo', 'fixture/repo',
+            )
+            self.assertEqual(res_rev.returncode, 0, res_rev.stderr)
+
+            # 2. Mutating [af] without moving version (e.g. adding unknown key) MUST still fail closed!
+            self.git('checkout', '-q', '-b', 'af-extra-key', self.base_sha)
+            lock_path.write_text(lock_path.read_text().replace('[af]\n', '[af]\nextra = "tamper"\n'))
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'tamper [af] table without version bump')
+            extra_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_extra, rec_extra, _ = self._run_classifier(extra_head, fast_path='true', verify=True)
+            self.assertEqual(res_extra.returncode, 1)
+            self.assertTrue(rec_extra['pin_changed'])
+            self.assertEqual(rec_extra['verdict'], 'fail')
+
+            # 3. Invalid TOML in .af/af.lock MUST fail closed!
+            self.git('checkout', '-q', '-b', 'invalid-toml-lock', self.base_sha)
+            lock_path.write_text(lock_path.read_text() + '\nbroken = "unterminated\n')
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'invalid toml in lock')
+            bad_toml_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_toml, rec_toml, _ = self._run_classifier(bad_toml_head, fast_path='true', verify=True)
+            self.assertEqual(res_toml.returncode, 1)
+            self.assertTrue(rec_toml['pin_changed'])
+            self.assertEqual(rec_toml['verdict'], 'fail')
+
+            # 4. Unsafe executable mode (100755) on .af/af.lock even with unchanged [af] MUST fail closed!
+            self.git('checkout', '-q', '-b', 'exec-worker-lock', self.base_sha)
+            lock_path.write_text(updated)
+            lock_path.chmod(0o755)
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'executable worker lock')
+            exec_worker_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_ew, rec_ew, _ = self._run_classifier(exec_worker_head, fast_path='true', verify=True)
+            self.assertEqual(res_ew.returncode, 1)
+            self.assertTrue(rec_ew['pin_changed'])
+            self.assertEqual(rec_ew['verdict'], 'fail')
+
+            # 5. Moving [af] version AND modifying [workers.*] in the same PR MUST NOT be pin_only and MUST fail closed!
+            self.git('checkout', '-q', '-b', 'pin-plus-worker', self.base_sha)
+            self.assertEqual(self.helper('0.3.0').returncode, 0)
+            lock_path.write_text(lock_path.read_text().replace('version = "1.0.0"', 'version = "9.9.9"'))
+            self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+            self.git('commit', '-qm', 'pin bump plus worker lock tamper')
+            pw_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_pw, rec_pw, _ = self._run_classifier(pw_head, fast_path='true', verify=True)
+            self.assertEqual(res_pw.returncode, 1)
+            self.assertTrue(rec_pw['pin_changed'])
+            self.assertFalse(rec_pw['is_pin_only'])
+            self.assertFalse(rec_pw['skip_extra_build'])
+            self.assertEqual(rec_pw['verdict'], 'fail')
+
     def test_pin_gate_workflow_enforces_trusted_base_and_object_only_fetch(self):
         wf = (SCRIPTS.parent / '.github/workflows/pin-gate.yml').read_text()
         self.assertIn('pull_request_target:', wf)
@@ -1614,6 +1703,8 @@ class TrustedPinClassifierAndReconciliation(unittest.TestCase):
         self.assertIn('persist-credentials: false', wf)
         self.assertIn('github.event.pull_request.base.sha', wf)
         self.assertIn('github.event.merge_group.base_sha', wf)
+        self.assertIn('--run-id "$GITHUB_RUN_ID"', wf)
+        self.assertIn('--run-attempt "$GITHUB_RUN_ATTEMPT"', wf)
         self.assertIn('--require-trusted-base', wf)
         self.assertIn('--verify', wf)
         self.assertIn('AF_ENABLE_PIN_FAST_PATH', wf)

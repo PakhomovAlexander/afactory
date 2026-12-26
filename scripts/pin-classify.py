@@ -94,9 +94,15 @@ def evaluate(
     fast_path_enabled=False,
     verify=False,
     require_trusted_base=False,
+    run_id=None,
+    run_attempt=None,
     gh_runner=None,
 ):
     repo_root = Path(repo_root)
+    if run_id is not None and (type(run_id) is not int or run_id < 1):
+        raise ValueError(f"invalid run_id: {run_id!r}")
+    if run_attempt is not None and (type(run_attempt) is not int or run_attempt < 1):
+        raise ValueError(f"invalid run_attempt: {run_attempt!r}")
     release_policy.require_base_sha(base_sha)
     release_policy.require_base_sha(head_sha)
     trusted_head = release_policy.reviewed_git(repo_root, "rev-parse", "HEAD").decode("ascii").strip()
@@ -159,6 +165,8 @@ def evaluate(
         "base_sha": base_sha,
         "head_sha": head_sha,
         "trusted_base_sha": trusted_head,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
         "classification": classification["classification"],
         "pin_changed": classification["pin_changed"],
         "is_pin_only": classification["is_pin_only"],
@@ -220,6 +228,8 @@ def main(argv=None):
         action="store_true",
         help="refuse execution unless checkout HEAD equals base SHA",
     )
+    parser.add_argument("--run-id", type=int, default=None, help="GitHub Actions workflow run_id")
+    parser.add_argument("--run-attempt", type=int, default=None, help="GitHub Actions workflow run_attempt")
     parser.add_argument("--output", help="write af.pin-gate-receipt/1 JSON to this path")
     parser.add_argument("--github-output", help="append step outputs to $GITHUB_OUTPUT")
     args = parser.parse_args(argv)
@@ -250,6 +260,13 @@ def main(argv=None):
     else:
         fast_path_enabled = af_pin.env_flag("AF_ENABLE_PIN_FAST_PATH", default=False)
 
+    run_id = args.run_id
+    if run_id is None and os.environ.get("GITHUB_RUN_ID"):
+        run_id = int(os.environ["GITHUB_RUN_ID"])
+    run_attempt = args.run_attempt
+    if run_attempt is None and os.environ.get("GITHUB_RUN_ATTEMPT"):
+        run_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+
     receipt = evaluate(
         args.repo,
         base_sha,
@@ -262,6 +279,8 @@ def main(argv=None):
         fast_path_enabled=fast_path_enabled,
         verify=args.verify,
         require_trusted_base=args.require_trusted_base,
+        run_id=run_id,
+        run_attempt=run_attempt,
     )
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.output:

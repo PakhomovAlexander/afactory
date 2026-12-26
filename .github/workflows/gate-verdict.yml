@@ -19,16 +19,48 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: gate-verdict-${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.event.workflow_run.display_title || github.event.workflow_job.head_sha || github.sha }}
-  cancel-in-progress: false
-
 jobs:
-  publish-gate-verdict:
-    name: publish ci / gate-verdict
+  resolve-candidate:
+    name: resolve candidate SHA
     if: >-
       (vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow') != 'false' &&
       (github.event_name != 'workflow_job' || contains(fromJSON('["CI","PR report","Pin Gate"]'), github.event.workflow_job.workflow_name))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      candidate_sha: ${{ steps.resolve.outputs.candidate_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          sparse-checkout: |
+            scripts/publish-gate-verdict.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Resolve canonical candidate head SHA
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          sha="$(python3 -I scripts/publish-gate-verdict.py resolve-sha \
+            --event "$GITHUB_EVENT_PATH" \
+            --event-name "$EVENT_NAME" \
+            --repo "$GITHUB_REPOSITORY")"
+          echo "candidate_sha=$sha" >> "$GITHUB_OUTPUT"
+
+  publish-gate-verdict:
+    name: publish ci / gate-verdict
+    needs: resolve-candidate
+    if: needs.resolve-candidate.outputs.candidate_sha != ''
+    concurrency:
+      group: gate-verdict-${{ needs.resolve-candidate.outputs.candidate_sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -40,6 +72,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch || 'main' }}
+          sparse-checkout: |
+            scripts/publish-gate-verdict.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Evaluate and publish canonical ci / gate-verdict
         env:

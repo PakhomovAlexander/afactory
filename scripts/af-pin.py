@@ -338,13 +338,21 @@ def classify_pin_diff(root, base, head=None, *, fast_path_enabled=False, labels=
         )
         untracked = [os.fsdecode(item) for item in raw_untracked.split(b"\0") if item]
     base_lock_text = _git_blob_from_rev(root, base, str(LOCK)).decode("utf-8")
+    base_af_table = tomli.loads(base_lock_text).get("af")
     base_version, base_digests = pin(base_lock_text)
     head_lock_valid = True
+    head_lock_text = None
+    head_af_table = None
     try:
         if head is not None:
             head_lock_text = _git_blob_from_rev(root, head, str(LOCK)).decode("utf-8")
         else:
-            head_lock_text = (Path(root) / LOCK).read_bytes().decode("utf-8")
+            lock_path = Path(root) / LOCK
+            if lock_path.is_symlink():
+                raise ValueError("symlink .af/af.lock refused")
+            head_lock_text = lock_path.read_bytes().decode("utf-8")
+        head_af_table = tomli.loads(head_lock_text).get("af")
+        table_spans(head_lock_text)
         head_version, head_digests = pin(head_lock_text)
     except (OSError, ValueError, UnicodeDecodeError):
         head_lock_valid = False
@@ -352,12 +360,22 @@ def classify_pin_diff(root, base, head=None, *, fast_path_enabled=False, labels=
 
     diff_paths = [entry["path"] for entry in entries]
     all_touched = set(diff_paths) | set(untracked)
-    pin_touched = any(
-        path == str(LOCK) or path.startswith(str(EVIDENCE) + "/")
+    evidence_touched = any(
+        path == str(EVIDENCE) or path.startswith(str(EVIDENCE) + "/")
         for path in all_touched
     )
-    pin_version_changed = (not head_lock_valid) or (head_version != base_version) or (head_digests != base_digests)
-    pin_changed = pin_touched or pin_version_changed
+    lock_unsafe_mode = any(
+        entry["path"] == str(LOCK)
+        and (entry["status"] != "M" or entry["old_mode"] != "100644" or entry["new_mode"] != "100644")
+        for entry in entries
+    )
+    af_table_changed = (
+        (not head_lock_valid)
+        or (head_af_table != base_af_table)
+        or (head_version != base_version)
+        or (head_digests != base_digests)
+    )
+    pin_changed = evidence_touched or lock_unsafe_mode or af_table_changed
     classifier_modified = any(_is_classifier_or_policy_path(path) for path in all_touched)
     label_set = set(labels or ())
     nobuild_requested = "nobuild" in label_set
@@ -386,6 +404,8 @@ def classify_pin_diff(root, base, head=None, *, fast_path_enabled=False, labels=
                 reasons.append("untracked files present in working tree")
             if classifier_modified:
                 reasons.append("classifier, workflow, or release policy paths modified")
+            if head_lock_text is None or non_pin_content(base_lock_text) != non_pin_content(head_lock_text):
+                reasons.append("candidate .af/af.lock modified content outside the [af] tables")
             if len(entries) != len(expected_entries):
                 reasons.append("diff touches files outside the exact pin-only file set")
             else:
@@ -411,7 +431,14 @@ def classify_pin_diff(root, base, head=None, *, fast_path_enabled=False, labels=
                             f"{entry['status']} {entry['old_mode']}->{entry['new_mode']}"
                         )
                         break
-                if not mode_or_path_mismatch and seen == set(expected_entries) and not untracked and not classifier_modified:
+                if (
+                    not mode_or_path_mismatch
+                    and seen == set(expected_entries)
+                    and not untracked
+                    and not classifier_modified
+                    and head_lock_text is not None
+                    and non_pin_content(base_lock_text) == non_pin_content(head_lock_text)
+                ):
                     is_pin_only = True
         classification = "pin_only" if is_pin_only else "mixed_pin"
 
