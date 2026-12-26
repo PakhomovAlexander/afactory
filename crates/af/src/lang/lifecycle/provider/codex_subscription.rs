@@ -350,13 +350,16 @@ impl Subscription<'_> {
                 ("HOME", scratch.path().as_os_str()),
                 ("CODEX_HOME", config.codex_home.as_os_str()),
             ];
+            let confinement = super::filesystem::NativeCliConfinement {
+                ro_binds: &ro_binds,
+                rw_binds: &rw_binds,
+                env_vars: &env_vars,
+            };
             let mut confined = super::filesystem::build_native_cli_confined_command(
                 &config.executable,
                 ws,
                 scratch.path(),
-                &ro_binds,
-                &rw_binds,
-                &env_vars,
+                &confinement,
                 deadline,
                 call.cancellation,
             )?;

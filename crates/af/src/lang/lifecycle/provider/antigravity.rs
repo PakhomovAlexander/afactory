@@ -352,13 +352,16 @@ impl Antigravity<'_> {
             }
             let rw_binds = [config.antigravity_home.as_path(), home_dir.as_path()];
             let env_vars = [("HOME", home_dir.as_os_str())];
+            let confinement = super::filesystem::NativeCliConfinement {
+                ro_binds: &ro_binds,
+                rw_binds: &rw_binds,
+                env_vars: &env_vars,
+            };
             super::filesystem::build_native_cli_confined_command(
                 &config.executable,
                 ws,
                 scratch.path(),
-                &ro_binds,
-                &rw_binds,
-                &env_vars,
+                &confinement,
                 deadline,
                 call.cancellation,
             )?

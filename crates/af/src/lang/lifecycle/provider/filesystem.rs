@@ -120,13 +120,17 @@ pub(super) fn build_confined_command(
 /// Retains `--share-net` so native subscription CLIs can reach their model API over HTTPS
 /// while CLI-level web/MCP/write tools remain disabled and `Transcript::parse` enforces
 /// default-deny allowlists as defense in depth.
+pub(super) struct NativeCliConfinement<'a> {
+    pub(super) ro_binds: &'a [&'a Path],
+    pub(super) rw_binds: &'a [&'a Path],
+    pub(super) env_vars: &'a [(&'a str, &'a std::ffi::OsStr)],
+}
+
 pub(super) fn build_native_cli_confined_command(
     program: &Path,
     workspace: &MaterializedWorkspace,
     scratch: &Path,
-    ro_binds: &[&Path],
-    rw_binds: &[&Path],
-    env_vars: &[(&str, &std::ffi::OsStr)],
+    confinement: &NativeCliConfinement<'_>,
     deadline: Instant,
     cancellation: &AtomicBool,
 ) -> Result<std::process::Command, Error> {
@@ -147,7 +151,7 @@ pub(super) fn build_native_cli_confined_command(
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1");
-        for (key, val) in env_vars {
+        for (key, val) in confinement.env_vars {
             cmd.env(key, val);
         }
         cmd.args([
@@ -198,7 +202,7 @@ pub(super) fn build_native_cli_confined_command(
 
         let mut seen = BTreeSet::new();
         seen.insert(workspace.root_path.clone());
-        for path in ro_binds {
+        for path in confinement.ro_binds {
             if !path.starts_with("/usr/")
                 && !path.starts_with("/bin/")
                 && path.exists()
@@ -208,7 +212,7 @@ pub(super) fn build_native_cli_confined_command(
             }
         }
         let mut scratch_covered = false;
-        for path in rw_binds {
+        for path in confinement.rw_binds {
             if path.exists() && seen.insert(path.to_path_buf()) {
                 if scratch.starts_with(path) {
                     scratch_covered = true;
@@ -237,9 +241,7 @@ pub(super) fn build_native_cli_confined_command(
             program,
             workspace,
             scratch,
-            ro_binds,
-            rw_binds,
-            env_vars,
+            confinement,
             deadline,
             cancellation,
         );
