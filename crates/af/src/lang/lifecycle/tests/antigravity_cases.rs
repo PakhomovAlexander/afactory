@@ -256,11 +256,15 @@ fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks
         let f = Fixture::new();
         let pin = configure(&f, mode);
         let (_, error) = signed_start(&f, &pin, 3);
+        let expected = match mode {
+            "overrun" | "input_overrun" => "E_TOKEN_CEILING_EXCEEDED",
+            _ => "InvalidResult",
+        };
         assert!(
             error["error"]
                 .as_str()
-                .is_some_and(|msg| msg.contains("InvalidResult")),
-            "mode={mode} error={error}"
+                .is_some_and(|msg| msg.contains(expected)),
+            "mode={mode} expected={expected} error={error}"
         );
         assert_eq!(dispatches(&f), "critic\n", "mode={mode}");
     }
