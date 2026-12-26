@@ -186,10 +186,7 @@ fn is_global_ip(ip: IpAddr) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn handle_egress_client(
-    mut client: std::os::unix::net::UnixStream,
-    allowed_hosts: &[String],
-) {
+fn handle_egress_client(mut client: std::os::unix::net::UnixStream, allowed_hosts: &[String]) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
     let mut buf = Vec::with_capacity(1024);
@@ -526,11 +523,13 @@ pub(super) fn build_native_cli_confined_command(
                 "E_FILESYSTEM_MOUNT_ERROR: failed to stage native confinement probe".into(),
             )
         })?;
-        fs::set_permissions(&probe_script_path, fs::Permissions::from_mode(0o555)).map_err(|_| {
-            Error::AgentDiagnostic(
-                "E_FILESYSTEM_MOUNT_ERROR: failed to set native probe permissions".into(),
-            )
-        })?;
+        fs::set_permissions(&probe_script_path, fs::Permissions::from_mode(0o555)).map_err(
+            |_| {
+                Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: failed to set native probe permissions".into(),
+                )
+            },
+        )?;
 
         let build_base_bwrap = || -> std::process::Command {
             let mut cmd = std::process::Command::new(bwrap);

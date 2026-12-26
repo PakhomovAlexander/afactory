@@ -389,21 +389,25 @@ fn verify_filesystem_bindings(arguments: &Value) -> Result<()> {
             .ok_or(Error::Invalid("filesystem entry missing source"))?;
         let _access = string(&entry["access"])?;
         let source_trust = valid_trust_label(string(&entry["source_trust"])?)?;
-        let origin_attestation = entry
-            .get("origin_attestation")
-            .ok_or(Error::Invalid("filesystem entry missing origin_attestation"))?;
+        let origin_attestation = entry.get("origin_attestation").ok_or(Error::Invalid(
+            "filesystem entry missing origin_attestation",
+        ))?;
         let expected_attestation = json!({
             "kind": kind,
             "source": source,
             "source_trust": source_trust,
         });
         if origin_attestation != &expected_attestation {
-            return Err(Error::Invalid("filesystem entry origin_attestation mismatch"));
+            return Err(Error::Invalid(
+                "filesystem entry origin_attestation mismatch",
+            ));
         }
         let recorded_entry_ref = string(&entry["trust_evidence_ref"])?;
         let expected_entry_ref = hash(&canonical(origin_attestation)?);
         if recorded_entry_ref != expected_entry_ref {
-            return Err(Error::Invalid("filesystem entry trust_evidence_ref mismatch"));
+            return Err(Error::Invalid(
+                "filesystem entry trust_evidence_ref mismatch",
+            ));
         }
     }
     let expected_fs_ref = hash(&canonical(&json!({
