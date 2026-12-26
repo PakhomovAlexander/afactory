@@ -348,18 +348,46 @@ impl Subscription<'_> {
         )?;
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
-            // Private per-attempt writable CODEX_HOME; persistent auth/config files are
-            // kernel --ro-bind'ed inside so descendants can never mutate the host profile.
+            // Private per-attempt writable CODEX_HOME; real host auth.json is NEVER mounted
+            // into the sandbox. Host-side AF extracts the real bearer token in host memory and
+            // mounts only a non-secret redacted placeholder auth.json read-only inside bwrap.
             let attempt_codex_home = scratch.path().join("codex_home");
             fs::create_dir_all(&attempt_codex_home).map_err(|_| Error::ConfinementUnavailable)?;
             let mut ro_bind_mappings = Vec::new();
-            for name in ["auth.json", "config.toml"] {
-                let src = config.codex_home.join(name);
-                if src.is_file() {
-                    let dst = attempt_codex_home.join(name);
-                    fs::write(&dst, b"").map_err(|_| Error::ConfinementUnavailable)?;
-                    ro_bind_mappings.push((src, dst));
-                }
+            let host_auth_path = config.codex_home.join("auth.json");
+            let real_bearer_token = fs::read_to_string(&host_auth_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("tokens")
+                        .and_then(|t| t.get("access_token"))
+                        .and_then(|t| t.as_str())
+                        .or_else(|| v.get("OPENAI_API_KEY").and_then(|t| t.as_str()))
+                        .map(ToOwned::to_owned)
+                });
+            let placeholder_token = "af-brokered-codex-session";
+            let redacted_auth_src = scratch.path().join("redacted-codex-auth.json");
+            fs::write(
+                &redacted_auth_src,
+                serde_json::json!({
+                    "tokens": {
+                        "access_token": placeholder_token,
+                        "refresh_token": "",
+                        "id_token": ""
+                    },
+                    "OPENAI_API_KEY": serde_json::Value::Null
+                })
+                .to_string(),
+            )
+            .map_err(|_| Error::ConfinementUnavailable)?;
+            let dst_auth = attempt_codex_home.join("auth.json");
+            fs::write(&dst_auth, b"").map_err(|_| Error::ConfinementUnavailable)?;
+            ro_bind_mappings.push((redacted_auth_src, dst_auth));
+            let host_cfg = config.codex_home.join("config.toml");
+            if host_cfg.is_file() {
+                let dst_cfg = attempt_codex_home.join("config.toml");
+                fs::write(&dst_cfg, b"").map_err(|_| Error::ConfinementUnavailable)?;
+                ro_bind_mappings.push((host_cfg, dst_cfg));
             }
             let rw_binds = [attempt_codex_home.as_path()];
             let env_vars = [
@@ -372,6 +400,18 @@ impl Subscription<'_> {
                 rw_binds: &rw_binds,
                 env_vars: &env_vars,
                 allowed_egress_hosts: &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+                credential_mediation: Some(super::filesystem::CredentialMediation {
+                    host_secret_path: &host_auth_path,
+                    placeholder_token,
+                    real_bearer_token,
+                    upstream_host: "api.openai.com",
+                    allowed_path_prefixes: &[
+                        "/v1/responses",
+                        "/v1/chat/completions",
+                        "/v1/models",
+                        "/backend-api/codex/",
+                    ],
+                }),
             };
             let mut confined = super::filesystem::build_native_cli_confined_command(
                 &config.executable,

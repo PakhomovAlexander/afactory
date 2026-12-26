@@ -1873,7 +1873,8 @@ impl<'s> Compiler<'s> {
             "effective_trust": effective_ctx_trust.as_str(),
         });
         if let Some(mut fs) = filesystem_json {
-            fs["output_trust"] = json!(effective_ctx_trust.as_str());
+            fs["effective_trust"] = json!(effective_ctx_trust.as_str());
+            fs["output_trust"] = json!(effective_ctx_trust.meet(Trust::TaskOutput).as_str());
             operands["filesystem"] = fs;
         }
         self.emit(path, "context", operands, span)?;

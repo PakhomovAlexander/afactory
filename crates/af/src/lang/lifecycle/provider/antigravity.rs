@@ -353,17 +353,20 @@ impl Antigravity<'_> {
         )?;
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
-            // Private per-attempt writable HOME/.gemini/antigravity-cli; persistent auth/config
-            // entries from antigravity_home are kernel --ro-bind'ed so descendants can never
-            // mutate the host profile while ephemeral session state stays in scratch.
+            // Private per-attempt writable HOME/.gemini/antigravity-cli; persistent credential
+            // files from antigravity_home are NEVER mounted into the sandbox and are mediated
+            // strictly on the host side so shell tools can never read or exfiltrate them.
             let ephemeral_home = scratch.path().join("confined_home");
             let ephemeral_agy = ephemeral_home.join(".gemini").join("antigravity-cli");
             fs::create_dir_all(&ephemeral_agy).map_err(|_| Error::ConfinementUnavailable)?;
             let mut ro_bind_mappings = Vec::new();
+            let mut real_bearer_token = None;
+            let mut host_secret_path = config.antigravity_home.clone();
             if let Ok(entries) = fs::read_dir(&config.antigravity_home) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
+                    let lower = name_str.to_ascii_lowercase();
                     if matches!(
                         name_str.as_ref(),
                         "conversations" | "brain" | "cache" | "logs" | "tmp"
@@ -371,6 +374,29 @@ impl Antigravity<'_> {
                         continue;
                     }
                     let src = entry.path();
+                    if lower.contains("auth")
+                        || lower.contains("token")
+                        || lower.contains("cred")
+                        || lower.contains("oauth")
+                        || lower.contains("secret")
+                        || lower.contains("key")
+                    {
+                        if src.is_file() {
+                            host_secret_path = src.clone();
+                            if real_bearer_token.is_none() {
+                                real_bearer_token = fs::read_to_string(&src)
+                                    .ok()
+                                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                                    .and_then(|v| {
+                                        v.get("access_token")
+                                            .or_else(|| v.get("token"))
+                                            .and_then(|t| t.as_str())
+                                            .map(ToOwned::to_owned)
+                                    });
+                            }
+                        }
+                        continue;
+                    }
                     let dst = ephemeral_agy.join(&name);
                     if src.is_dir() {
                         fs::create_dir_all(&dst).map_err(|_| Error::ConfinementUnavailable)?;
@@ -381,6 +407,7 @@ impl Antigravity<'_> {
                     }
                 }
             }
+            let placeholder_token = "af-brokered-agy-session";
             let rw_binds = [ephemeral_home.as_path()];
             let env_vars = [("HOME", ephemeral_home.as_os_str())];
             let confinement = super::filesystem::NativeCliConfinement {
@@ -393,6 +420,13 @@ impl Antigravity<'_> {
                     "cloudcode-pa.googleapis.com",
                     "oauth2.googleapis.com",
                 ],
+                credential_mediation: Some(super::filesystem::CredentialMediation {
+                    host_secret_path: &host_secret_path,
+                    placeholder_token,
+                    real_bearer_token,
+                    upstream_host: "generativelanguage.googleapis.com",
+                    allowed_path_prefixes: &["/v1beta/models/", "/v1internal:"],
+                }),
             };
             let confined = super::filesystem::build_native_cli_confined_command(
                 &config.executable,

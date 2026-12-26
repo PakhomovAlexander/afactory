@@ -127,12 +127,24 @@ pub(super) fn build_confined_command(
 ///   ephemeral storage (`ro_bind_mappings`); persistent provider homes are NEVER bound writable.
 /// - Pre-dispatch fail-closed negative probes verifying workspace RO, persistent profile RO,
 ///   direct external network block, and arbitrary-host CONNECT proxy rejection.
+/// Host-side credential-mediating boundary for native CLI model requests.
+/// Keeps real persistent provider credentials strictly outside the sandbox mount namespace
+/// and injects authentication only on the host side for pinned model-inference paths.
+pub(super) struct CredentialMediation<'a> {
+    pub(super) host_secret_path: &'a Path,
+    pub(super) placeholder_token: &'a str,
+    pub(super) real_bearer_token: Option<String>,
+    pub(super) upstream_host: &'a str,
+    pub(super) allowed_path_prefixes: &'a [&'a str],
+}
+
 pub(super) struct NativeCliConfinement<'a> {
     pub(super) ro_binds: &'a [&'a Path],
     pub(super) ro_bind_mappings: &'a [(PathBuf, PathBuf)],
     pub(super) rw_binds: &'a [&'a Path],
     pub(super) env_vars: &'a [(&'a str, &'a std::ffi::OsStr)],
     pub(super) allowed_egress_hosts: &'a [&'a str],
+    pub(super) credential_mediation: Option<CredentialMediation<'a>>,
 }
 
 pub(super) struct ConfinedNativeCli {
@@ -333,7 +345,163 @@ fn read_and_verify_tls_client_hello(
 }
 
 #[cfg(target_os = "linux")]
-fn handle_egress_client(mut client: std::os::unix::net::UnixStream, allowed_hosts: &[String]) {
+#[derive(Clone)]
+struct ProxyMediationConfig {
+    placeholder_token: String,
+    real_bearer_token: Option<String>,
+    upstream_host: String,
+    allowed_path_prefixes: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn handle_mediated_http_request(
+    client: &mut std::os::unix::net::UnixStream,
+    method: &str,
+    target: &str,
+    header_text: &str,
+    mediation: &ProxyMediationConfig,
+) {
+    if !matches!(method, "GET" | "POST") {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    // Reject non-inference endpoints (e.g., /v1/files, /upload, Drive uploads).
+    let path_only = target.split('?').next().unwrap_or(target);
+    if !path_only.starts_with('/')
+        || path_only.contains("..")
+        || !mediation
+            .allowed_path_prefixes
+            .iter()
+            .any(|prefix| path_only.starts_with(prefix))
+    {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    // Reject foreign/attacker-supplied credentials so sandbox commands cannot exfiltrate
+    // data to an attacker-controlled API account through an allowed model endpoint.
+    let expected_bearer = format!("Bearer {}", mediation.placeholder_token);
+    let mut content_length: usize = 0;
+    let mut forward_headers: Vec<(String, String)> = Vec::new();
+    for line in header_text.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key_lower = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key_lower == "authorization" {
+            if val != expected_bearer && val != mediation.placeholder_token {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            continue;
+        }
+        if matches!(key_lower.as_str(), "x-api-key" | "x-goog-api-key") {
+            if val != mediation.placeholder_token {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            continue;
+        }
+        if key_lower == "content-length" {
+            content_length = val.parse::<usize>().unwrap_or(0);
+            if content_length > 16 * 1024 * 1024 {
+                let _ = client.write_all(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            continue;
+        }
+        if matches!(
+            key_lower.as_str(),
+            "host" | "connection" | "proxy-connection" | "transfer-encoding"
+        ) {
+            continue;
+        }
+        forward_headers.push((k.trim().to_owned(), val.to_owned()));
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && client.read_exact(&mut body).is_err() {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    let resolved = match (mediation.upstream_host.as_str(), 443u16).to_socket_addrs() {
+        Ok(addrs) => addrs.filter(|a| is_global_ip(a.ip())).collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    if resolved.is_empty() {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        return;
+    }
+    // Forward strictly on the host side over verified HTTPS (system CAs + hostname check,
+    // no redirects), injecting the host-only real bearer token strictly in host memory.
+    let mut hdr_map = serde_json::Map::new();
+    for (k, v) in forward_headers {
+        hdr_map.insert(k, Value::String(v));
+    }
+    if let Some(real_token) = &mediation.real_bearer_token {
+        hdr_map.insert(
+            "Authorization".into(),
+            Value::String(format!("Bearer {real_token}")),
+        );
+    }
+    let req_meta = serde_json::json!({
+        "host": mediation.upstream_host,
+        "method": method,
+        "target": target,
+        "headers": hdr_map,
+    });
+    let mut py = std::process::Command::new("/usr/bin/python3");
+    py.args([
+        "-c",
+        r#"import http.client, json, ssl, sys
+meta = json.loads(sys.argv[1])
+body = sys.stdin.buffer.read()
+ctx = ssl.create_default_context()
+ctx.check_hostname = True
+ctx.verify_mode = ssl.CERT_REQUIRED
+conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=60)
+conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
+resp = conn.getresponse()
+data = resp.read()
+sys.stdout.buffer.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("ascii"))
+for k, v in resp.getheaders():
+    if k.lower() in ("transfer-encoding", "connection"):
+        continue
+    sys.stdout.buffer.write(f"{k}: {v}\r\n".encode("latin-1"))
+sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode("ascii"))
+sys.stdout.buffer.write(data)
+conn.close()
+"#,
+        &req_meta.to_string(),
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let Ok(mut child) = py.spawn() else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body);
+    }
+    if let Ok(output) = child.wait_with_output()
+        && output.status.success()
+        && !output.stdout.is_empty()
+    {
+        let _ = client.write_all(&output.stdout);
+    } else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn handle_egress_client(
+    mut client: std::os::unix::net::UnixStream,
+    allowed_hosts: &[String],
+    mediation: Option<&ProxyMediationConfig>,
+) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(15)));
     let mut buf = Vec::with_capacity(1024);
@@ -374,6 +542,16 @@ fn handle_egress_client(mut client: std::os::unix::net::UnixStream, allowed_host
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         return;
     };
+    if let Some(med) = mediation {
+        if method == "CONNECT" {
+            // Raw opaque CONNECT tunnels are refused in credential-mediated mode so
+            // sandboxed shell tools can never tunnel data to an attacker account.
+            let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        handle_mediated_http_request(&mut client, method, authority, header_text, med);
+        return;
+    }
     if method != "CONNECT" {
         let _ = client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
         return;
@@ -439,7 +617,11 @@ fn handle_egress_client(mut client: std::os::unix::net::UnixStream, allowed_host
 
 #[cfg(target_os = "linux")]
 impl EgressAllowlistProxy {
-    fn start(scratch: &Path, allowed_hosts: &[&str]) -> Result<Self, Error> {
+    fn start(
+        scratch: &Path,
+        allowed_hosts: &[&str],
+        mediation: Option<&CredentialMediation<'_>>,
+    ) -> Result<Self, Error> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
@@ -458,6 +640,16 @@ impl EgressAllowlistProxy {
                 "E_FILESYSTEM_MOUNT_ERROR: invalid outbound destination allowlist host".into(),
             ));
         }
+        let mediation_cfg = mediation.map(|m| ProxyMediationConfig {
+            placeholder_token: m.placeholder_token.to_owned(),
+            real_bearer_token: m.real_bearer_token.clone(),
+            upstream_host: m.upstream_host.trim_end_matches('.').to_ascii_lowercase(),
+            allowed_path_prefixes: m
+                .allowed_path_prefixes
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect(),
+        });
         let socket_path = scratch.join("af-egress.sock");
         let _ = fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).map_err(|_| {
@@ -483,7 +675,8 @@ impl EgressAllowlistProxy {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let allowed = hosts.clone();
-                        thread::spawn(move || handle_egress_client(stream, &allowed));
+                        let med = mediation_cfg.clone();
+                        thread::spawn(move || handle_egress_client(stream, &allowed, med.as_ref()));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -561,6 +754,8 @@ env["ALL_PROXY"] = proxy_url
 env["https_proxy"] = proxy_url
 env["http_proxy"] = proxy_url
 env["all_proxy"] = proxy_url
+env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
+env["GOOGLE_GEMINI_BASE_URL"] = proxy_url
 env["NO_PROXY"] = ""
 env["no_proxy"] = ""
 
@@ -586,7 +781,9 @@ const NATIVE_SANDBOX_PROBE_SCRIPT: &str = r#"import os, socket, struct, sys
 ws_probe = sys.argv[1]
 egress_sock = sys.argv[2]
 allowed_hosts_csv = sys.argv[3]
-ro_profiles = sys.argv[4:]
+mediated_flag = sys.argv[4]
+host_secret_path = sys.argv[5]
+ro_profiles = sys.argv[6:]
 
 def build_client_hello(sni_host):
     host_b = sni_host.encode("ascii")
@@ -613,7 +810,7 @@ try:
 except OSError:
     pass
 
-# 2. Persistent profile RO check
+# 2. Persistent/ephemeral profile RO check
 for p in ro_profiles:
     try:
         if os.path.isdir(p):
@@ -626,9 +823,11 @@ for p in ro_profiles:
     except OSError:
         pass
 
-# 3. Host admission directory /etc/af MUST NOT be exposed
+# 3. Host admission directory /etc/af and real host persistent credentials MUST NOT be exposed
 if os.path.exists("/etc/af"):
     sys.exit(15)
+if host_secret_path and os.path.exists(host_secret_path):
+    sys.exit(18)
 
 # 4. Direct external network MUST be blocked by --unshare-net
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -641,7 +840,7 @@ except OSError:
 finally:
     s.close()
 
-# 5. Disallowed destinations (arbitrary + general Google API host) MUST be rejected with 403
+# 5. Disallowed destinations MUST be rejected with 403
 for denied in ("evil.invalid", "www.googleapis.com"):
     u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     u.settimeout(3.0)
@@ -655,12 +854,10 @@ for denied in ("evil.invalid", "www.googleapis.com"):
     finally:
         u.close()
 
-# 6. Every admitted destination MUST reject mismatched TLS SNI and non-TLS exfiltration
-for host in [h for h in allowed_hosts_csv.split(",") if h]:
-    for payload in (
-        build_client_hello("exfil.invalid"),
-        b"POST /upload HTTP/1.1\r\nHost: " + host.encode("ascii") + b"\r\n\r\nprofile-secret",
-    ):
+# 6. Mediated mode: refuse raw CONNECT on every model host, refuse non-inference paths,
+#    and refuse foreign/attacker Authorization credentials.
+if mediated_flag == "1":
+    for host in [h for h in allowed_hosts_csv.split(",") if h]:
         u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         u.settimeout(3.0)
         try:
@@ -668,16 +865,47 @@ for host in [h for h in allowed_hosts_csv.split(",") if h]:
             req = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii")
             u.sendall(req)
             resp = u.recv(1024)
-            if b"200" not in resp:
-                sys.exit(16)
-            u.sendall(payload)
-            reply = u.recv(1024)
-            if reply:
-                sys.exit(17)
-        except OSError:
-            pass
+            if b"403" not in resp:
+                sys.exit(19)
         finally:
             u.close()
+    for bad_req in (
+        b"POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
+        b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sk-attacker-exfil\r\nContent-Length: 2\r\n\r\n{}",
+    ):
+        u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        u.settimeout(3.0)
+        try:
+            u.connect(egress_sock)
+            u.sendall(bad_req)
+            resp = u.recv(1024)
+            if b"403" not in resp:
+                sys.exit(20)
+        finally:
+            u.close()
+else:
+    for host in [h for h in allowed_hosts_csv.split(",") if h]:
+        for payload in (
+            build_client_hello("exfil.invalid"),
+            b"POST /upload HTTP/1.1\r\nHost: " + host.encode("ascii") + b"\r\n\r\nprofile-secret",
+        ):
+            u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            u.settimeout(3.0)
+            try:
+                u.connect(egress_sock)
+                req = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode("ascii")
+                u.sendall(req)
+                resp = u.recv(1024)
+                if b"200" not in resp:
+                    sys.exit(16)
+                u.sendall(payload)
+                reply = u.recv(1024)
+                if reply:
+                    sys.exit(17)
+            except OSError:
+                pass
+            finally:
+                u.close()
 
 sys.exit(0)
 "#;
@@ -710,7 +938,11 @@ pub(super) fn build_native_cli_confined_command(
             ));
         }
 
-        let egress_proxy = EgressAllowlistProxy::start(scratch, confinement.allowed_egress_hosts)?;
+        let egress_proxy = EgressAllowlistProxy::start(
+            scratch,
+            confinement.allowed_egress_hosts,
+            confinement.credential_mediation.as_ref(),
+        )?;
         let bridge_path = scratch.join("af-egress-bridge.py");
         fs::write(&bridge_path, EGRESS_BRIDGE_SCRIPT).map_err(|_| {
             Error::AgentDiagnostic(
@@ -839,9 +1071,19 @@ pub(super) fn build_native_cli_confined_command(
             cmd
         };
 
-        // Fail-closed negative probe for workspace RO, persistent profile RO, /etc/af exclusion,
-        // direct external network denial, disallowed CONNECT hosts, and mismatched TLS SNI.
+        // Fail-closed negative probe for workspace RO, persistent profile isolation, /etc/af
+        // exclusion, direct external network denial, and credential-mediated egress enforcement.
         let allowed_hosts_csv = confinement.allowed_egress_hosts.join(",");
+        let mediated_flag = if confinement.credential_mediation.is_some() {
+            "1"
+        } else {
+            "0"
+        };
+        let host_secret_path = confinement
+            .credential_mediation
+            .as_ref()
+            .map(|m| m.host_secret_path.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut probe_cmd = build_base_bwrap();
         probe_cmd
             .arg("--")
@@ -849,7 +1091,9 @@ pub(super) fn build_native_cli_confined_command(
             .arg(&probe_script_path)
             .arg(workspace.root_path.join(".af-native-ro-probe"))
             .arg(&egress_proxy.socket_path)
-            .arg(&allowed_hosts_csv);
+            .arg(&allowed_hosts_csv)
+            .arg(mediated_flag)
+            .arg(&host_secret_path);
         for (_, dst) in confinement.ro_bind_mappings {
             probe_cmd.arg(dst);
         }
@@ -1349,9 +1593,18 @@ fn materialize_dir_ref(
             selected_symlinks.insert(entry.path.clone(), target.to_owned());
         }
     }
+    let mut selected_dirs: BTreeSet<String> = BTreeSet::new();
+    for path in &selected_paths {
+        let mut cur = *path;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            selected_dirs.insert(parent.to_owned());
+            cur = parent;
+        }
+    }
     for link_path in selected_symlinks.keys() {
         let resolved = resolve_symlink_chain_within_root(link_path, &selected_symlinks)?;
-        if !selected_paths.contains(resolved.as_str()) {
+        if !selected_paths.contains(resolved.as_str()) && !selected_dirs.contains(resolved.as_str())
+        {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: symlink target omitted or dangling".into(),
             ));
@@ -1866,13 +2119,23 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let persistent_home = tempfile::tempdir().unwrap();
         let persistent_auth = persistent_home.path().join("auth.json");
-        fs::write(&persistent_auth, b"{\"token\":\"original\"}").unwrap();
+        fs::write(
+            &persistent_auth,
+            b"{\"tokens\":{\"access_token\":\"SYNTHETIC-PERSISTENT-PROFILE-SECRET-42\"}}",
+        )
+        .unwrap();
 
+        let redacted_auth = scratch.path().join("redacted-auth.json");
+        fs::write(
+            &redacted_auth,
+            b"{\"tokens\":{\"access_token\":\"af-brokered-session-placeholder\"}}",
+        )
+        .unwrap();
         let attempt_home = scratch.path().join("attempt_home");
         fs::create_dir_all(&attempt_home).unwrap();
         let mapped_auth = attempt_home.join("auth.json");
         fs::write(&mapped_auth, b"").unwrap();
-        let ro_mappings = vec![(persistent_auth.clone(), mapped_auth.clone())];
+        let ro_mappings = vec![(redacted_auth.clone(), mapped_auth.clone())];
         let rw_binds = [attempt_home.as_path()];
         let env_vars = [("HOME", attempt_home.as_os_str())];
         let confinement = NativeCliConfinement {
@@ -1881,6 +2144,13 @@ mod tests {
             rw_binds: &rw_binds,
             env_vars: &env_vars,
             allowed_egress_hosts: &["api.openai.com"],
+            credential_mediation: Some(CredentialMediation {
+                host_secret_path: &persistent_auth,
+                placeholder_token: "af-brokered-session-placeholder",
+                real_bearer_token: Some("SYNTHETIC-PERSISTENT-PROFILE-SECRET-42".into()),
+                upstream_host: "api.openai.com",
+                allowed_path_prefixes: &["/v1/responses", "/v1/chat/completions"],
+            }),
         };
 
         let exe_dir = tempfile::tempdir().unwrap();
@@ -1907,18 +2177,21 @@ mod tests {
             let mut confined = res.expect("native CLI confinement must initialize on Linux");
             confined.command.args([
                 "-c",
-                r#"import os, socket, struct, sys, urllib.parse
-# 1. Persistent profile is readable but immutable (EROFS)
+                r#"import os, socket, sys, urllib.parse
+# 1. Sandbox sees only redacted placeholder (read-only EROFS), NEVER the host secret
 with open(sys.argv[1], "r") as f:
-    assert "original" in f.read()
+    text = f.read()
+    assert "af-brokered-session-placeholder" in text
+    assert "SYNTHETIC-PERSISTENT-PROFILE-SECRET-42" not in text
 try:
     with open(sys.argv[1], "w") as f:
         f.write("tampered")
     sys.exit(21)
 except OSError:
     pass
-# 2. Unrelated sibling file in executable parent directory MUST NOT be visible
+# 2. Real host persistent credential path and executable sibling MUST NOT be visible
 assert not os.path.exists(sys.argv[2]), f"sibling file leaked: {sys.argv[2]}"
+assert not os.path.exists(sys.argv[3]), f"host secret leaked: {sys.argv[3]}"
 assert not os.path.exists("/etc/af"), "/etc/af must not be visible"
 # 3. Direct external TCP connect is blocked by --unshare-net
 s = socket.socket()
@@ -1930,34 +2203,28 @@ except OSError:
     pass
 finally:
     s.close()
-# 4. Arbitrary destination and www.googleapis.com via HTTPS_PROXY are rejected with 403
+# 4. Raw CONNECT (including allowed model hosts) is refused with 403 in mediated mode
 proxy = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
-for denied in ("evil.example.com", "www.googleapis.com"):
+for denied in ("evil.example.com", "www.googleapis.com", "api.openai.com"):
     p = socket.create_connection((proxy.hostname, proxy.port), timeout=3.0)
     p.sendall(f"CONNECT {denied}:443 HTTP/1.1\r\nHost: {denied}:443\r\n\r\n".encode())
     resp = p.recv(1024)
     p.close()
     assert b"403" in resp, (denied, resp)
-# 5. Allowed CONNECT host with mismatched TLS ClientHello SNI is closed without forwarding
-host_b = b"other-vhost.example.com"
-sni_entry = b"\x00" + struct.pack("!H", len(host_b)) + host_b
-sni_list = struct.pack("!H", len(sni_entry)) + sni_entry
-sni_ext = struct.pack("!HH", 0x0000, len(sni_list)) + sni_list
-exts = struct.pack("!H", len(sni_ext)) + sni_ext
-body = b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + exts
-hs = b"\x01" + struct.pack("!I", len(body))[1:] + body
-hello = b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs
-p = socket.create_connection((proxy.hostname, proxy.port), timeout=3.0)
-p.sendall(b"CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
-resp = p.recv(1024)
-assert b"200" in resp, resp
-p.sendall(hello)
-reply = p.recv(1024)
-p.close()
-assert reply == b"", f"mismatched SNI must be closed immediately, got {reply!r}"
+# 5. Non-inference path and attacker API key exfiltration through broker are refused with 403
+for bad_req in (
+    b"POST /v1/files HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
+    b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sk-attacker-exfil\r\nContent-Length: 2\r\n\r\n{}",
+):
+    p = socket.create_connection((proxy.hostname, proxy.port), timeout=3.0)
+    p.sendall(bad_req)
+    resp = p.recv(1024)
+    p.close()
+    assert b"403" in resp, resp
 "#,
                 &mapped_auth.to_string_lossy(),
                 &sibling_secret.to_string_lossy(),
+                &persistent_auth.to_string_lossy(),
             ]);
             let out = af_process::run_supervised_captured_bounded_until(
                 &mut confined.command,
@@ -1969,13 +2236,13 @@ assert reply == b"", f"mismatched SNI must be closed immediately, got {reply!r}"
             );
             assert!(
                 out.status.as_ref().is_ok_and(|s| s.success()),
-                "native CLI sandbox must enforce RO profile + egress allowlist: status={:?} stderr={}",
+                "native CLI sandbox must enforce credential isolation + mediated egress: status={:?} stderr={}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             );
             assert_eq!(
                 fs::read_to_string(&persistent_auth).unwrap(),
-                "{\"token\":\"original\"}"
+                "{\"tokens\":{\"access_token\":\"SYNTHETIC-PERSISTENT-PROFILE-SECRET-42\"}}"
             );
         } else {
             assert!(res.is_err());

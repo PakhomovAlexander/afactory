@@ -287,10 +287,14 @@ impl Program {
     fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
+        state.value_trust.insert("env".into(), "PolicyLiteral".into());
         if !policy.is_object() {
             return Err(Error::Invalid("policy bindings"));
         }
         state.values.insert("policy".into(), policy.clone());
+        state
+            .value_trust
+            .insert("policy".into(), "PolicyLiteral".into());
         let mut bound = serde_json::Map::new();
         let inputs = inputs.as_object().ok_or(Error::Invalid("input bindings"))?;
         for field in &ir.inputs {
@@ -309,6 +313,7 @@ impl Program {
             return Err(Error::Invalid("unknown input binding"));
         }
         state.values.insert("in".into(), Value::Object(bound));
+        state.value_trust.insert("in".into(), "Untrusted".into());
         Ok(state)
     }
 
@@ -660,6 +665,11 @@ struct State {
     /// Transient benchmark roots produced by the most recent terminal block exit
     /// (`continue`, `break`, `emit`, `yield`), keyed relative to `"$exit"`.
     exit_bench_roots: BTreeMap<String, String>,
+    /// Immutable Store-derived trust ceilings for bound values (`in`, `policy`, `env`,
+    /// `decide` endorsements, `call` outputs, `agent.run` outputs, and derived bindings)
+    /// used to authenticate filesystem provenance on live execution and replay.
+    #[serde(default)]
+    value_trust: BTreeMap<String, String>,
 }
 
 impl State {
@@ -1082,6 +1092,35 @@ impl Reducer<'_> {
                         }
                         _ => {}
                     }
+                    let step_trust = match step.opcode {
+                        "decide" => "HumanSigned",
+                        "call" => {
+                            let op = step.operands["operation"].as_str().unwrap_or("");
+                            if op.starts_with("agent.") {
+                                "TaskOutput"
+                            } else {
+                                "VerifiedOp"
+                            }
+                        }
+                        "let" | "context" => {
+                            if let Some(eff) = step.operands["effective_trust"].as_str() {
+                                eff
+                            } else if let Some(root) = step.operands["expression"]
+                                .get("ref")
+                                .and_then(Value::as_str)
+                                .map(|r| r.split('.').next().unwrap_or(r))
+                                .and_then(|k| state.value_trust.get(k))
+                            {
+                                root.as_str()
+                            } else {
+                                "PolicyLiteral"
+                            }
+                        }
+                        _ => "TaskOutput",
+                    };
+                    state
+                        .value_trust
+                        .insert(step.path.into(), step_trust.to_owned());
                     state.values.insert(step.path.into(), value);
                     let short = step.path.rsplit('/').next().unwrap_or(step.path);
                     state.settled.insert(short.to_owned());
