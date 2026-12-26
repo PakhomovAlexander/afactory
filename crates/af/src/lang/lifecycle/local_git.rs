@@ -271,8 +271,7 @@ impl LocalGit<'_> {
             .map_err(binding_error)?;
         if let Ok(del_bytes) = read(&delegation_path, MAX_TREE)
             && let Ok(del) = serde_json::from_slice::<Value>(&del_bytes)
-            && del.get("schema").and_then(Value::as_str)
-                == Some("afl/repo-origin-delegation@1")
+            && del.get("schema").and_then(Value::as_str) == Some("afl/repo-origin-delegation@1")
             && del.get("child_run_id").and_then(Value::as_str) == Some(self.run)
             && del.get("tree_ref").and_then(Value::as_str) == Some(tree_ref)
             && del.get("repo_slug").and_then(Value::as_str) == Some(self.repository)
