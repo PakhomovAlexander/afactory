@@ -87,7 +87,11 @@ fn parse_filesystem_access(expr: &Expression<'_>) -> Result<&'static str> {
     }
 }
 
-fn unicode_case_fold(input: &str) -> String {
+pub fn is_nfc_path(path: &str) -> bool {
+    unicode_normalization::is_nfc(path)
+}
+
+pub fn unicode_case_fold(input: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let mut out = String::with_capacity(input.len());
     for ch in input.nfc() {

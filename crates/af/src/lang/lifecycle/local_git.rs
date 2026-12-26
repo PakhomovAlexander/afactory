@@ -704,28 +704,46 @@ impl LocalGit<'_> {
                     parent_map.insert(c.to_owned(), parts.map(ToOwned::to_owned).collect());
                 }
             }
-            let mut frontier = vec![tree.base_sha.clone()];
-            let mut seen = BTreeSet::from([tree.base_sha.clone()]);
-            let mut gens = 0usize;
-            while !frontier.is_empty() {
-                gens += 1;
-                if gens > max_allowed {
+            fn longest_ancestry_depth(
+                commit: &str,
+                parent_map: &BTreeMap<String, Vec<String>>,
+                memo: &mut BTreeMap<String, usize>,
+                visiting: &mut BTreeSet<String>,
+                max_allowed: usize,
+            ) -> Result<usize, reducer::Error> {
+                if let Some(&cached) = memo.get(commit) {
+                    return Ok(cached);
+                }
+                if !visiting.insert(commit.to_owned()) {
                     return Err(reducer::Error::Invalid(
-                        "E_FILESYSTEM_MOUNT_ERROR: unpacked history exceeds declared history_mode depth",
+                        "E_FILESYSTEM_MOUNT_ERROR: cyclic commit ancestry in unpacked pack",
                     ));
                 }
-                let mut next = Vec::new();
-                for c in frontier {
-                    if let Some(ps) = parent_map.get(&c) {
-                        for p in ps {
-                            if seen.insert(p.clone()) {
-                                next.push(p.clone());
-                            }
+                let mut best = 1usize;
+                if let Some(ps) = parent_map.get(commit) {
+                    for p in ps {
+                        let d = longest_ancestry_depth(p, parent_map, memo, visiting, max_allowed)?;
+                        best = best.max(d.saturating_add(1));
+                        if best > max_allowed {
+                            return Err(reducer::Error::Invalid(
+                                "E_FILESYSTEM_MOUNT_ERROR: unpacked history exceeds declared history_mode depth",
+                            ));
                         }
                     }
                 }
-                frontier = next;
+                visiting.remove(commit);
+                memo.insert(commit.to_owned(), best);
+                Ok(best)
             }
+            let mut memo = BTreeMap::new();
+            let mut visiting = BTreeSet::new();
+            let _ = longest_ancestry_depth(
+                &tree.base_sha,
+                &parent_map,
+                &mut memo,
+                &mut visiting,
+                max_allowed,
+            )?;
         }
         if !diff.is_empty() {
             if digest(&diff) != tree.diff_ref {

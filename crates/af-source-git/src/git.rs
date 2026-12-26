@@ -666,26 +666,27 @@ impl Repo {
                 vec![commit.clone()]
             }
             Some(depth) => {
-                // history = "shallow:<depth>": walk up to `depth` generations across all parents
-                // and mark commits at generation `depth` (whose parents exceed the bound) as shallow roots.
-                let mut current_gen = vec![commit.clone()];
-                let mut visited = std::collections::BTreeSet::from([commit.clone()]);
-                let mut boundaries = std::collections::BTreeSet::new();
-                for generation in 1..=depth {
-                    if current_gen.is_empty() {
-                        break;
+                // history = "shallow:<depth>": compute the longest ancestry depth from `commit`
+                // across EVERY merge/diamond path (not shortest distance) so no exposed path
+                // exceeds `depth` generations. Any commit whose maximum depth reaches `depth`
+                // becomes a shallow boundary, cutting off all of its parents.
+                let mut max_depth: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::from([(commit.clone(), 1usize)]);
+                let mut parents_cache: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                let mut queue = std::collections::VecDeque::from([(commit.clone(), 1usize)]);
+                while let Some((c, d)) = queue.pop_front() {
+                    if max_depth.get(&c).copied().unwrap_or(0) > d {
+                        continue;
                     }
-                    if generation == depth {
-                        // Commits at the exact depth limit are shallow boundaries.
-                        for c in &current_gen {
-                            boundaries.insert(c.clone());
-                        }
-                        break;
+                    if d >= depth {
+                        continue;
                     }
-                    let mut next_gen = Vec::new();
-                    for c in &current_gen {
+                    let parents = if let Some(cached) = parents_cache.get(&c) {
+                        cached.clone()
+                    } else {
                         let mut rev = command();
-                        rev.args(["rev-list", "--parents", "-n", "1", c]);
+                        rev.args(["rev-list", "--parents", "-n", "1", &c]);
                         let out = self.capture_pack_command(
                             &mut rev,
                             None,
@@ -697,15 +698,27 @@ impl Repo {
                             std::str::from_utf8(&out).map_err(|_| GitError::MalformedTreeDiff {
                                 detail: "non-UTF8 rev-list output".into(),
                             })?;
-                        for parent in text.split_whitespace().skip(1) {
-                            if visited.insert(parent.to_owned()) {
-                                next_gen.push(parent.to_owned());
-                            }
+                        let ps: Vec<String> = text
+                            .split_whitespace()
+                            .skip(1)
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        parents_cache.insert(c.clone(), ps.clone());
+                        ps
+                    };
+                    let next_d = d + 1;
+                    for parent in parents {
+                        let prev = max_depth.get(&parent).copied().unwrap_or(0);
+                        if next_d > prev {
+                            max_depth.insert(parent.clone(), next_d);
+                            queue.push_back((parent, next_d));
                         }
                     }
-                    current_gen = next_gen;
                 }
-                boundaries.into_iter().collect()
+                max_depth
+                    .into_iter()
+                    .filter_map(|(c, d)| (d >= depth).then_some(c))
+                    .collect()
             }
             None => Vec::new(),
         };

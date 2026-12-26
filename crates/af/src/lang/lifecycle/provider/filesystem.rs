@@ -305,8 +305,87 @@ fn validate_setup_request_body(body: &[u8]) -> std::result::Result<(), ()> {
     if parsed.is_object() { Ok(()) } else { Err(()) }
 }
 
-/// Conservatively upper-bound the input tokens of a JSON request body (every UTF-8 byte is
-/// at most 1 BPE token, plus fixed protocol framing overhead) and enforce that
+/// Reject non-text, multimodal, remote-URL, cached-content, or server-side indirect input
+/// references whose provider-side token cost cannot be conservatively bounded from the
+/// serialized JSON request byte length.
+#[cfg(target_os = "linux")]
+fn contains_unbounded_input_modality(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(contains_unbounded_input_modality),
+        Value::Object(map) => {
+            for (k, v) in map {
+                let kl = k.to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "image_url"
+                        | "input_image"
+                        | "input_audio"
+                        | "input_video"
+                        | "audio"
+                        | "video"
+                        | "image"
+                        | "document"
+                        | "file_id"
+                        | "file_data"
+                        | "inlinedata"
+                        | "inline_data"
+                        | "filedata"
+                        | "fileuri"
+                        | "file_uri"
+                        | "previous_response_id"
+                        | "cachedcontent"
+                        | "cached_content"
+                        | "googlesearch"
+                        | "google_search"
+                        | "urlcontext"
+                        | "url_context"
+                ) {
+                    return true;
+                }
+                if kl == "prompt"
+                    && v.as_object()
+                        .is_some_and(|p| p.contains_key("id") || p.contains_key("version"))
+                {
+                    return true;
+                }
+                if kl == "type"
+                    && let Some(t) = v.as_str()
+                {
+                    let tl = t.to_ascii_lowercase();
+                    if matches!(
+                        tl.as_str(),
+                        "image_url"
+                            | "input_image"
+                            | "input_audio"
+                            | "input_file"
+                            | "image"
+                            | "audio"
+                            | "video"
+                            | "file"
+                            | "document"
+                            | "web_search"
+                            | "web_search_preview"
+                            | "web_search_preview_2025_03_11"
+                            | "file_search"
+                            | "code_interpreter"
+                            | "computer_use_preview"
+                    ) {
+                        return true;
+                    }
+                }
+                if contains_unbounded_input_modality(v) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Conservatively upper-bound the input tokens of a text-only JSON request body (every UTF-8
+/// byte is at most 1 BPE token, plus fixed protocol framing overhead), reject unbounded
+/// multimodal or remote/indirect inputs, and enforce that
 /// `input_upper_bound + aggregate_output_tokens <= remaining_tokens` across all choices or
 /// candidates for every admitted inference POST route.
 #[cfg(target_os = "linux")]
@@ -325,6 +404,9 @@ fn constrain_inference_request_body(
         .filter(|&v| v > 0)
         .ok_or(())?;
     let mut parsed: Value = serde_json::from_slice(body).map_err(|_| ())?;
+    if contains_unbounded_input_modality(&parsed) {
+        return Err(());
+    }
     let obj = parsed.as_object_mut().ok_or(())?;
     if path_only == "/v1/responses" || path_only == "/backend-api/codex/responses" {
         match obj.get("max_output_tokens") {
@@ -2419,7 +2501,19 @@ fn materialize_dir_ref(
         if !matches_filter {
             continue;
         }
-        if !folded_seen.insert(entry.path.to_lowercase()) {
+        if !afl_ir::is_nfc_path(&entry.path) {
+            return Err(Error::AgentDiagnostic(format!(
+                "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry path `{}` must be NFC-normalized",
+                entry.path
+            )));
+        }
+        let folded_path: String = entry
+            .path
+            .split('/')
+            .map(afl_ir::unicode_case_fold)
+            .collect::<Vec<_>>()
+            .join("/");
+        if !folded_seen.insert(folded_path) {
             return Err(Error::AgentDiagnostic(format!(
                 "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision on `{}`",
                 entry.path
@@ -3349,6 +3443,97 @@ for bad_req in (
         assert!(validate_setup_request_body(b"not-json").is_err());
 
         assert!(constrain_inference_request_body("/v1/responses", b"not-json", 250).is_err());
+
+        // Multimodal, remote-URL, cached-content, and indirect inputs must be rejected before forwarding.
+        for unbounded in [
+            br#"{"model":"gpt-5","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}"#.as_slice(),
+            br#"{"model":"gpt-5","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}"#.as_slice(),
+            br#"{"model":"gpt-5","previous_response_id":"resp_123","input":"hi"}"#.as_slice(),
+            br#"{"model":"gpt-5","prompt":{"id":"pmpt_123"}}"#.as_slice(),
+            br#"{"model":"gpt-5","input":"hi","tools":[{"type":"web_search_preview"}]}"#.as_slice(),
+        ] {
+            assert!(
+                constrain_inference_request_body("/v1/responses", unbounded, 10_000).is_err(),
+                "unbounded request should be rejected: {}",
+                String::from_utf8_lossy(unbounded)
+            );
+        }
+        for gem_unbounded in [
+            br#"{"contents":[{"parts":[{"fileData":{"fileUri":"gs://bucket/a.pdf"}}]}]}"#.as_slice(),
+            br#"{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}]}"#.as_slice(),
+            br#"{"cachedContent":"cachedContents/123","contents":[{"parts":[{"text":"hi"}]}]}"#.as_slice(),
+        ] {
+            assert!(
+                constrain_inference_request_body(
+                    "/v1beta/models/gemini-2.5-pro:generateContent",
+                    gem_unbounded,
+                    10_000,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn dir_ref_rejects_nfd_and_unicode_case_fold_aliases() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let blob = digest(b"hello");
+        fs::write(
+            artifacts
+                .path()
+                .join(blob.strip_prefix("sha256:").unwrap()),
+            b"hello",
+        )
+        .unwrap();
+        let build_desc = |paths: &[&str]| {
+            let entries: Vec<DirEntry> = paths
+                .iter()
+                .map(|p| DirEntry {
+                    path: (*p).into(),
+                    kind: "file".into(),
+                    mode: "0644".into(),
+                    sha256: Some(blob.clone()),
+                    size: Some(5),
+                    target: None,
+                })
+                .collect();
+            let mut h = Sha256::new();
+            for e in &entries {
+                h.update(e.path.as_bytes());
+                h.update([0]);
+                h.update(e.kind.as_bytes());
+                h.update([0]);
+                h.update(e.mode.as_bytes());
+                h.update([0]);
+                if let Some(sha) = &e.sha256 {
+                    h.update(sha.as_bytes());
+                }
+                h.update([0]);
+                if let Some(size) = e.size {
+                    h.update(size.to_le_bytes());
+                }
+                h.update([0, 0xff]);
+            }
+            let root_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            DirDescriptor {
+                schema: "afl/fs-dir@1".into(),
+                root_digest: format!("sha256:{root_hex}"),
+                entries,
+            }
+        };
+
+        // Full Unicode case-folding collision: straße vs strasse.
+        let alias_desc = build_desc(&["strasse", "stra\u{00DF}e"]);
+        let err = materialize_dir_ref(&alias_desc, None, Some(artifacts.path()), target.path())
+            .expect_err("straße vs strasse must collide under full Unicode case folding");
+        assert!(err.to_string().contains("case-folded collision"), "{err}");
+
+        // Non-NFC (NFD decomposed) path must be rejected before extraction.
+        let nfd_desc = build_desc(&["cafe\u{0301}"]);
+        let err2 = materialize_dir_ref(&nfd_desc, None, Some(artifacts.path()), target.path())
+            .expect_err("NFD path must be rejected");
+        assert!(err2.to_string().contains("NFC-normalized"), "{err2}");
     }
 
     #[cfg(target_os = "linux")]
