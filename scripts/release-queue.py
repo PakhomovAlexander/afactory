@@ -12,6 +12,8 @@ import re
 import secrets
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
 sys.dont_write_bytecode = True
 
@@ -485,11 +487,22 @@ class GitHubGraphQLStateBackend:
             cmd.extend(['--input', '-'])
             stdin_text = json.dumps(payload)
         proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=60)
+        stdout = proc.stdout.strip()
         if proc.returncode != 0:
+            # `gh api graphql` exits 1 whenever the JSON response contains `errors`,
+            # including updateRefs(beforeOid) CAS conflicts. Return the parsed GraphQL
+            # JSON payload so `_graphql()` can classify CASConflictError and retry.
+            if endpoint == 'graphql' and stdout:
+                try:
+                    parsed = json.loads(stdout)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get('errors'), list) and parsed['errors']:
+                    return parsed
             raise ReleaseQueueError(
-                f'gh api {method} {endpoint} failed ({proc.returncode}): {proc.stderr.strip()}'
+                f'gh api {method} {endpoint} failed ({proc.returncode}): {proc.stderr.strip() or stdout}'
             )
-        return json.loads(proc.stdout) if proc.stdout.strip() else {}
+        return json.loads(stdout) if stdout else {}
 
     def _graphql(self, query, variables):
         response = self._api_caller('POST', 'graphql', {'query': query, 'variables': variables})
@@ -499,7 +512,8 @@ class GitHubGraphQLStateBackend:
             lowered = messages.lower()
             if any(token in lowered for token in (
                 'beforeoid', 'before_oid', 'reference already exists',
-                'is at', 'but expected', 'update failed', 'non-fast-forward', 'cannot be updated',
+                'is at', 'but expected', 'update failed', 'non-fast-forward',
+                'not a fast forward', 'cannot be updated',
             )):
                 raise CASConflictError(f'GraphQL CAS conflict: {messages}')
             raise ReleaseQueueError(f'GraphQL error: {messages}')
@@ -1362,27 +1376,47 @@ def build_app_jwt(app_id, private_key_pem, *, now=None):
     return f'{header}.{payload}.{_b64url(proc.stdout)}'
 
 
-def mint_github_app_token(app_id, private_key_pem, repository, *, api_caller=None, clock=utc_now):
-    """Mint a single-repository least-privilege GitHub App installation token."""
+def mint_github_app_token(app_id, private_key_pem, repository, *, api_caller=None, clock=utc_now,
+                          api_base=None):
+    """Mint a single-repository least-privilege GitHub App installation token.
+
+    Calls the GitHub REST API directly over HTTPS with urllib.request (never shelling out
+    to `gh api`, which fails without GH_TOKEN and would expose the App JWT in process argv).
+    """
     if not _is_repo(repository):
         raise ValueError(f'invalid repository for App token: {repository!r}')
     owner, repo_name = repository.split('/', 1)
     jwt_token = build_app_jwt(app_id, private_key_pem, now=clock())
+    base_url = (api_base or os.environ.get('GITHUB_API_URL') or 'https://api.github.com').rstrip('/')
+    if not base_url.startswith('https://'):
+        raise ValueError(f'GitHub App API base URL must use https://: {base_url!r}')
 
     def default_call(method, endpoint, payload=None):
-        cmd = [
-            'gh', 'api', '--method', method, endpoint,
-            '-H', 'Accept: application/vnd.github+json',
-            '-H', f'Authorization: Bearer {jwt_token}',
-        ]
-        stdin_text = None
+        url = f'{base_url}/{endpoint.lstrip("/")}'
+        headers = {
+            'Accept': 'application/vnd.github+json',
+            'Authorization': f'Bearer {jwt_token}',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'af-release-queue',
+        }
+        body = None
         if payload is not None:
-            cmd.extend(['--input', '-'])
-            stdin_text = json.dumps(payload)
-        proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=30)
-        if proc.returncode != 0:
-            raise ReleaseQueueError(f'GitHub App API {method} {endpoint} failed: {proc.stderr.strip()}')
-        return json.loads(proc.stdout)
+            headers['Content-Type'] = 'application/json'
+            body = json.dumps(payload).encode('utf-8')
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                raw = response.read().decode('utf-8')
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as err:
+            err_body = err.read().decode('utf-8', errors='replace').strip()
+            raise ReleaseQueueError(
+                f'GitHub App API {method} {endpoint} failed (HTTP {err.code}): {err_body}'
+            ) from None
+        except urllib.error.URLError as err:
+            raise ReleaseQueueError(
+                f'GitHub App API {method} {endpoint} failed: {err.reason}'
+            ) from None
 
     caller = api_caller or default_call
     installation = caller('GET', f'repos/{owner}/{repo_name}/installation')
@@ -1395,7 +1429,7 @@ def mint_github_app_token(app_id, private_key_pem, repository, *, api_caller=Non
         {'repositories': [repo_name], 'permissions': APP_TOKEN_PERMISSIONS},
     )
     token = token_resp.get('token', '')
-    if not token.startswith('ghs_'):
+    if not isinstance(token, str) or not token.startswith('ghs_') or '\n' in token or '\r' in token:
         raise ReleaseQueueError('GitHub App access_tokens did not return a valid ghs_ installation token')
     return {
         'token': token,
@@ -1471,6 +1505,8 @@ def main(argv=None):
         repo = args.repo or os.environ.get('GH_REPO') or os.environ.get('GITHUB_REPOSITORY', '')
         key_pem = os.environ.get(args.private_key_env, '')
         minted = mint_github_app_token(args.app_id, key_pem, repo)
+        if args.github_output or os.environ.get('GITHUB_ACTIONS') == 'true':
+            print(f"::add-mask::{minted['token']}", flush=True)
         if args.github_output:
             with Path(args.github_output).open('a', encoding='utf-8') as stream:
                 stream.write('token=' + minted['token'] + '\n')

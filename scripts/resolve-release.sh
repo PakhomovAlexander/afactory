@@ -169,7 +169,12 @@ if [[ -n "$tag" && "$duplicate_intent_trigger" != "true" &&
   reuse_attested="$(sed -n 's/^reuse_attested=//p' "$attest_out" | tail -1)"
   attested_run_id="$(sed -n 's/^attested_run_id=//p' "$attest_out" | tail -1)"
   rm -f "$attest_out"
-  if [[ "$reuse_attested" != "true" ]]; then
+  if [[ "$reuse_attested" == "true" ]]; then
+    [[ "$AF_RELEASE_ATTESTATION_FILE" -ef target/release-tests/attestation.json ]] || \
+      cp -f "$AF_RELEASE_ATTESTATION_FILE" target/release-tests/attestation.json
+    [[ "$AF_RELEASE_ATTESTATION_SIG" -ef target/release-tests/attestation.json.minisig ]] || \
+      cp -f "$AF_RELEASE_ATTESTATION_SIG" target/release-tests/attestation.json.minisig
+  else
     reuse_attested=false
     attested_run_id=""
   fi

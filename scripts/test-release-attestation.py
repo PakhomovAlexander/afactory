@@ -1056,6 +1056,12 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             1: [
                 {'id': 10, 'name': 'base (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
                  'labels': ['ubuntu-latest']},
+                {'id': 101, 'name': 'class functional (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 102, 'name': 'class uix (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 103, 'name': 'check (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
                 {'id': 11, 'name': 'base (macos-latest)', 'status': 'completed', 'conclusion': 'failure',
                  'labels': ['macos-latest']},
                 {'id': 12, 'name': 'build-release-bin (aarch64-apple-darwin)', 'status': 'completed', 'conclusion': 'success',
@@ -1069,14 +1075,398 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         req_jobs, job_map, matrix = ra.derive_producer_job_inputs(
             jobs_by_attempt, 1, TARGETS, ['functional', 'uix']
         )
-        # Failed job MUST still be included in required_jobs so issue_attestation fails closed.
+        # Failed job AND missing required macOS validation jobs MUST all be in required_jobs.
         self.assertIn('base (macos-latest)', req_jobs)
+        self.assertIn('class functional (macos-latest)', req_jobs)
+        self.assertIn('class uix (macos-latest)', req_jobs)
+        self.assertIn('check (macos-latest)', req_jobs)
         self.assertEqual(job_map['aarch64-apple-darwin'], 12)
         self.assertEqual(job_map['aarch64-unknown-linux-musl'], 13)
         self.assertEqual(job_map['x86_64-unknown-linux-musl'], 14)
-        # macOS failed, so macOS MUST NOT appear in verified_matrix.
-        self.assertIn('Linux', matrix)
+        # Linux completed base + classes + check; macOS failed base -> macOS MUST NOT appear.
+        self.assertEqual(matrix, {'Linux': ['functional', 'uix']})
+
+    def test_derive_producer_job_inputs_rejects_false_green_nobuild_and_build_only_runs(self):
+        build_jobs = [
+            {'id': 201, 'name': 'build-release-bin (aarch64-apple-darwin)', 'status': 'completed', 'conclusion': 'success',
+             'labels': ['self-hosted', 'macOS', 'ARM64', 'macos-release']},
+            {'id': 202, 'name': 'build-release-bin (aarch64-unknown-linux-musl)', 'status': 'completed', 'conclusion': 'success',
+             'labels': ['ubuntu-24.04-8core']},
+            {'id': 203, 'name': 'build-release-bin (x86_64-unknown-linux-musl)', 'status': 'completed', 'conclusion': 'success',
+             'labels': ['ubuntu-24.04-8core']},
+        ]
+        # 1. nobuild PR: only lint + check (ubuntu-latest) + build jobs -> must NEVER attest classes!
+        nobuild_jobs = {
+            1: [
+                {'id': 1, 'name': 'validation / lint', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 2, 'name': 'validation / check (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                *build_jobs,
+            ]
+        }
+        with self.assertRaisesRegex(ra.AttestationError, 'no_verified_platform_classes'):
+            ra.derive_producer_job_inputs(nobuild_jobs, 1, TARGETS, ['functional', 'e2e', 'uix'])
+
+        # 2. merge_group with release: false (Linux validation passed + macOS build passed, NO macOS validation):
+        # macOS MUST NOT be falsely marked verified, and required_jobs MUST require all macOS validation jobs.
+        linux_only_jobs = {
+            1: [
+                {'id': 10, 'name': 'validation / base (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 11, 'name': 'validation / class functional (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 12, 'name': 'validation / class e2e (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 13, 'name': 'validation / class uix (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 14, 'name': 'validation / container-probes', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 15, 'name': 'validation / check (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                *build_jobs,
+            ]
+        }
+        req_jobs, _, matrix = ra.derive_producer_job_inputs(
+            linux_only_jobs, 1, TARGETS, ['functional', 'e2e', 'uix']
+        )
+        self.assertEqual(matrix, {'Linux': ['e2e', 'functional', 'uix']})
         self.assertNotIn('macOS', matrix)
+        for missing_macos in (
+            'validation / base (macos-latest)',
+            'validation / class functional (macos-latest)',
+            'validation / class e2e (macos-latest)',
+            'validation / class uix (macos-latest)',
+            'validation / check (macos-latest)',
+        ):
+            self.assertIn(missing_macos, req_jobs)
+        with self.assertRaisesRegex(ra.AttestationError, 'missing_required_job'):
+            ra.verify_producing_jobs(linux_only_jobs, req_jobs, 1)
+
+        # 3. Missing container-probes when e2e is selected -> e2e MUST NOT be verified!
+        no_probes = {1: [j for j in linux_only_jobs[1] if j['name'] != 'validation / container-probes']}
+        req_no_probes, _, matrix_no_probes = ra.derive_producer_job_inputs(
+            no_probes, 1, TARGETS, ['functional', 'e2e', 'uix']
+        )
+        self.assertEqual(matrix_no_probes, {'Linux': ['functional', 'uix']})
+        self.assertIn('validation / container-probes', req_no_probes)
+
+        # 4. Missing telemetry smokes when perf is selected -> perf MUST NOT be verified!
+        perf_without_smokes = {
+            1: [
+                *linux_only_jobs[1],
+                {'id': 16, 'name': 'validation / class perf (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+            ]
+        }
+        req_perf, _, matrix_perf = ra.derive_producer_job_inputs(
+            perf_without_smokes, 1, TARGETS, ['functional', 'e2e', 'uix', 'perf']
+        )
+        self.assertNotIn('perf', matrix_perf['Linux'])
+        self.assertIn('validation / telemetry-build-smoke', req_perf)
+        self.assertIn('validation / telemetry-runtime-smoke', req_perf)
+
+        # 5. Full Linux + macOS validation with telemetry smokes -> both platforms verify all 4 classes!
+        full_jobs = {
+            1: [
+                *perf_without_smokes[1],
+                {'id': 17, 'name': 'validation / telemetry-build-smoke', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 18, 'name': 'validation / telemetry-runtime-smoke', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['ubuntu-latest']},
+                {'id': 20, 'name': 'validation / base (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 21, 'name': 'validation / class functional (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 22, 'name': 'validation / class e2e (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 23, 'name': 'validation / class uix (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 24, 'name': 'validation / class perf (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 25, 'name': 'validation / check (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+            ]
+        }
+        req_full, _, matrix_full = ra.derive_producer_job_inputs(
+            full_jobs, 1, TARGETS, ['functional', 'e2e', 'uix', 'perf']
+        )
+        self.assertEqual(
+            matrix_full,
+            {'Linux': ['e2e', 'functional', 'perf', 'uix'], 'macOS': ['e2e', 'functional', 'perf', 'uix']},
+        )
+        verified_full = ra.verify_producing_jobs(full_jobs, req_full, 1)
+        self.assertEqual(len(verified_full), len(req_full))
+
+    def test_resolve_candidate_prs_hydrates_labels_from_pulls_endpoint(self):
+        # GitHub's GET /actions/runs/{id} returns pull_requests stubs WITHOUT `labels`.
+        calls = []
+
+        def fake_api(endpoint):
+            calls.append(endpoint)
+            if endpoint == f'repos/{REPO}/pulls/1475':
+                return {
+                    'number': 1475,
+                    'labels': [{'name': 'release:full'}],
+                    'head': {'sha': SHA_A, 'ref': 'release/v0.16.0-rc.10'},
+                    'base': {'ref': 'main'},
+                }
+            if endpoint == f'repos/{REPO}/commits/{SHA_A}/pulls?per_page=100':
+                return [{'number': 1475}]
+            raise AssertionError(f'unexpected endpoint: {endpoint}')
+
+        run_pr_stub = {'event': 'pull_request', 'pull_requests': [{'number': 1475}]}
+        info = ra.resolve_candidate_prs(run_pr_stub, REPO, SHA_A, api_get=fake_api)
+        self.assertEqual(info['pr_numbers'], [1475])
+        self.assertEqual(info['labels'], ['release:full'])
+        self.assertEqual(calls, [f'repos/{REPO}/pulls/1475'])
+
+        # merge_group with empty pull_requests falls back to /commits/{sha}/pulls AND hydrates /pulls/{num}.
+        calls.clear()
+        run_mg = {'event': 'merge_group', 'pull_requests': []}
+        info_mg = ra.resolve_candidate_prs(run_mg, REPO, SHA_A, api_get=fake_api)
+        self.assertEqual(info_mg['pr_numbers'], [1475])
+        self.assertEqual(info_mg['labels'], ['release:full'])
+        self.assertEqual(info_mg['merge_group_members'][0]['labels'], ['release:full'])
+        self.assertEqual(calls, [f'repos/{REPO}/commits/{SHA_A}/pulls?per_page=100', f'repos/{REPO}/pulls/1475'])
+
+    def test_reusable_workflow_auth_rejects_missing_sha_and_path_prefix_spoofing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+
+            # 1. Missing/empty reusable workflow sha MUST fail closed (never fail open).
+            for missing_sha in (None, '', 'not-a-sha'):
+                with self.subTest(missing_sha=missing_sha):
+                    bad_run = dict(
+                        run_meta,
+                        referenced_workflows=[{
+                            'path': f'{REPO}/.github/workflows/validate.yml@refs/heads/main',
+                            'sha': missing_sha,
+                        }],
+                    )
+                    with self.assertRaisesRegex(ra.AttestationError, 'missing_reusable_workflow_sha'):
+                        ra.issue_attestation(
+                            repository=REPO, run_metadata=bad_run, jobs_by_attempt=jobs_by_attempt,
+                            required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                            qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                            orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                        )
+
+            # 2. Path-prefix spoofing under same repo MUST fail closed!
+            spoofed_run = dict(
+                run_meta,
+                referenced_workflows=[{
+                    'path': f'{REPO}/spoof/.github/workflows/validate.yml@refs/heads/main',
+                    'sha': trusted_sha,
+                }],
+            )
+            with self.assertRaisesRegex(ra.AttestationError, 'foreign_or_spoofed_reusable_workflow'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=spoofed_run, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+            # 3. Foreign repository reusable workflow MUST fail closed!
+            foreign_run = dict(
+                run_meta,
+                referenced_workflows=[{
+                    'path': 'evil/repo/.github/workflows/validate.yml@refs/heads/main',
+                    'sha': trusted_sha,
+                }],
+            )
+            with self.assertRaisesRegex(ra.AttestationError, 'foreign_or_spoofed_reusable_workflow'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=foreign_run, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                )
+
+    def test_download_verified_artifacts_fetches_by_id_verifies_sha256_and_flat_layout(self):
+        if shutil.which('minisign') is None:
+            self.skipTest('minisign not installed')
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+            statement = ra.issue_attestation(
+                repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+            )
+            sec_key = Path(tmp) / 'attest.key'
+            pub_key = Path(tmp) / 'attest.pub'
+            subprocess.run(['minisign', '-G', '-W', '-s', str(sec_key), '-p', str(pub_key)],
+                           check=True, capture_output=True)
+            att_path = Path(tmp) / 'attestation.json'
+            att_path.write_bytes(ra.canonical_json_bytes(statement))
+            sig_path = ra.sign_attestation_file(att_path, sec_key)
+
+            by_id = {a['artifact_id']: a for a in statement['artifacts']}
+            fetched_ids = []
+
+            def good_fetcher(repo_name, artifact_id, zip_dest):
+                self.assertEqual(repo_name, REPO)
+                fetched_ids.append(artifact_id)
+                name = by_id[artifact_id]['name']
+                with zipfile.ZipFile(zip_dest, 'w') as zf:
+                    zf.writestr(name, (tar_dir / name).read_bytes())
+
+            dist_dir = Path(tmp) / 'dist'
+            extracted = ra.download_verified_artifacts(
+                attestation_path=att_path, signature_path=sig_path, public_key_path=pub_key,
+                repository=REPO, tag='v0.16.0-rc.10', source_sha=candidate_sha,
+                run_id=90001, output_dir=dist_dir, repo_root=ROOT, artifact_fetcher=good_fetcher,
+            )
+            self.assertEqual(sorted(fetched_ids), sorted(by_id.keys()))
+            self.assertEqual(len(extracted), len(TARGETS))
+            # Tarballs MUST sit flat directly under dist/ (matching Path('dist').glob('*.tar.gz')).
+            self.assertEqual(
+                sorted(p.name for p in dist_dir.glob('*.tar.gz')),
+                sorted(a['name'] for a in statement['artifacts']),
+            )
+            self.assertEqual([p for p in dist_dir.iterdir() if p.is_dir()], [])
+
+            # Negative 1: tampered tarball bytes rejected & removed!
+            def tampered_fetcher(repo_name, artifact_id, zip_dest):
+                name = by_id[artifact_id]['name']
+                with zipfile.ZipFile(zip_dest, 'w') as zf:
+                    zf.writestr(name, b'tampered tarball bytes')
+
+            with self.assertRaisesRegex(ra.AttestationError, 'attested_tarball_digest_mismatch'):
+                ra.download_verified_artifacts(
+                    attestation_path=att_path, signature_path=sig_path, public_key_path=pub_key,
+                    repository=REPO, tag='v0.16.0-rc.10', source_sha=candidate_sha,
+                    run_id=90001, output_dir=dist_dir, repo_root=ROOT, artifact_fetcher=tampered_fetcher,
+                )
+            self.assertEqual(list(dist_dir.glob('*.tar.gz')), [])
+
+            # Negative 2: nested subdirectory inside artifact zip rejected!
+            def nested_fetcher(repo_name, artifact_id, zip_dest):
+                name = by_id[artifact_id]['name']
+                with zipfile.ZipFile(zip_dest, 'w') as zf:
+                    zf.writestr(f'subdir/{name}', (tar_dir / name).read_bytes())
+
+            with self.assertRaisesRegex(ra.AttestationError, 'unexpected_artifact_layout'):
+                ra.download_verified_artifacts(
+                    attestation_path=att_path, signature_path=sig_path, public_key_path=pub_key,
+                    repository=REPO, tag='v0.16.0-rc.10', source_sha=candidate_sha,
+                    run_id=90001, output_dir=dist_dir, repo_root=ROOT, artifact_fetcher=nested_fetcher,
+                )
+
+    def test_mint_github_app_token_uses_https_urllib_and_masks_output(self):
+        import io
+        from unittest import mock
+        # Generate an ephemeral RSA private key for JWT signing without touching network.
+        if shutil.which('openssl') is None:
+            self.skipTest('openssl not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / 'app.pem'
+            subprocess.run(['openssl', 'genrsa', '-out', str(key_path), '2048'],
+                           check=True, capture_output=True)
+            pem = key_path.read_text(encoding='utf-8')
+            seen_requests = []
+
+            class FakeResponse:
+                def __init__(self, body):
+                    self._body = json.dumps(body).encode('utf-8')
+
+                def read(self):
+                    return self._body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            def fake_urlopen(req, timeout=30):
+                seen_requests.append((req.get_method(), req.full_url, dict(req.header_items())))
+                if req.full_url.endswith(f'/repos/{REPO}/installation'):
+                    return FakeResponse({'id': 4242})
+                if req.full_url.endswith('/app/installations/4242/access_tokens'):
+                    return FakeResponse({
+                        'token': 'ghs_test_masked_token_9876543210',
+                        'expires_at': '2026-12-26T22:00:00Z',
+                        'permissions': rq.APP_TOKEN_PERMISSIONS,
+                    })
+                raise AssertionError(f'unexpected URL: {req.full_url}')
+
+            # Ensure GH_TOKEN is absent to prove we never depend on `gh auth login`.
+            env_without_gh = {k: v for k, v in os.environ.items() if k not in ('GH_TOKEN', 'GITHUB_TOKEN')}
+            with mock.patch.dict(os.environ, env_without_gh, clear=True):
+                with mock.patch.object(rq.urllib.request, 'urlopen', side_effect=fake_urlopen):
+                    minted = rq.mint_github_app_token('12345', pem, REPO)
+
+            self.assertEqual(minted['token'], 'ghs_test_masked_token_9876543210')
+            self.assertEqual(len(seen_requests), 2)
+            for _method, url, headers in seen_requests:
+                self.assertTrue(url.startswith('https://api.github.com/'))
+                self.assertTrue(headers['Authorization'].startswith('Bearer '))
+
+            # Non-HTTPS API base must fail closed.
+            with self.assertRaisesRegex(ValueError, 'must use https://'):
+                rq.mint_github_app_token('12345', pem, REPO, api_base='http://insecure.example')
+
+            # CLI mint-app-token MUST emit ::add-mask::<token> to stdout before writing GITHUB_OUTPUT.
+            gh_out = Path(tmp) / 'github_output'
+            stdout_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {'AF_RELEASE_APP_PRIVATE_KEY': pem}):
+                with mock.patch.object(rq.urllib.request, 'urlopen', side_effect=fake_urlopen):
+                    with mock.patch.object(sys, 'stdout', stdout_buf):
+                        rc = rq.main([
+                            '--repo', REPO, 'mint-app-token',
+                            '--app-id', '12345', '--github-output', str(gh_out),
+                        ])
+            self.assertEqual(rc, 0)
+            lines = stdout_buf.getvalue().splitlines()
+            self.assertEqual(lines[0], '::add-mask::ghs_test_masked_token_9876543210')
+            self.assertNotIn('ghs_test_masked_token_9876543210', '\n'.join(lines[1:]))
+            self.assertIn('token=ghs_test_masked_token_9876543210\n', gh_out.read_text(encoding='utf-8'))
+
+    def test_default_gh_api_surfaces_graphql_errors_on_nonzero_exit_for_cas_retry(self):
+        from unittest import mock
+        # Reproduce real `gh api graphql` behavior: exit code 1 with JSON `{"errors": [...]}` on stdout!
+        fake = FakeGraphQLGitHub()
+        fake.inject_conflict_once = True
+
+        def fake_subprocess_run(cmd, input=None, capture_output=True, text=True, timeout=60):
+            self.assertEqual(cmd[:3], ['gh', 'api', '--method'])
+            method = cmd[3]
+            endpoint = cmd[4]
+            payload = json.loads(input) if input is not None else None
+            resp = fake(method, endpoint, payload)
+            has_errors = isinstance(resp, dict) and bool(resp.get('errors'))
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=1 if has_errors else 0,
+                stdout=json.dumps(resp),
+                stderr='gh: beforeOid mismatch\n' if has_errors else '',
+            )
+
+        clock = MutableClock()
+        backend = rq.GitHubGraphQLStateBackend(REPO)
+        queue = rq.ReleaseQueue(backend, clock=clock)
+        with mock.patch.object(rq.subprocess, 'run', side_effect=fake_subprocess_run):
+            queue.enqueue_intent('intent-cas-real-gh', REPO, '0.16.0-rc.10')
+            # First updateRefs exits 1 with GraphQL errors JSON -> MUST classify CASConflictError and retry!
+            acquired = queue.acquire_lease('holder-real-gh', 'intent-cas-real-gh')
+        self.assertEqual(acquired['lease']['fencing_epoch'], 1)
+        update_calls = [
+            p for _m, e, p in fake.calls
+            if e == 'graphql' and 'UpdateReleaseStateRefCAS' in p['query']
+        ]
+        self.assertGreaterEqual(len(update_calls), 2, 'CASConflictError retry must execute under real gh exit=1')
 
 
 class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
@@ -1098,6 +1488,8 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('ref: main', attest_yml)
         self.assertIn('scripts/release-attestation.py verify-harness --cli-root . --root', attest_yml)
         self.assertIn('scripts/release-attestation.py issue', attest_yml)
+        self.assertIn('att.resolve_candidate_prs', attest_yml)
+        self.assertNotIn("verified_matrix = {'Linux': plan['selected']}", attest_yml)
         self.assertIn('--job-id-by-target', attest_yml)
         self.assertIn('actions/attest-build-provenance', attest_yml)
         self.assertNotIn('--exact', attest_yml)
@@ -1121,6 +1513,20 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('!cancelled()', release_yml)
         self.assertIn('AF_RELEASE_APP_ID', release_yml)
         self.assertIn('AF_RELEASE_APP_TOKEN', release_yml)
+        publish_section = release_yml.split('\n  publish:\n', 1)[1].split('\n  pin:\n', 1)[0]
+        self.assertIn('download-verified-artifacts', publish_section)
+        self.assertNotIn('gh run download "$ATTESTED_RUN_ID"', publish_section)
+        self.assertLess(
+            publish_section.index('Install signature verifier'),
+            publish_section.index('download-verified-artifacts'),
+            'minisign must be installed before verifying signed attestation for tarball reuse',
+        )
+        pin_section = release_yml.split('\n  pin:\n', 1)[1]
+        self.assertLess(
+            pin_section.index('actions/checkout@'),
+            pin_section.index('scripts/release-queue.py'),
+            'pin job must checkout repository before invoking scripts/release-queue.py',
+        )
 
         resolve_sh = (ROOT / 'scripts/resolve-release.sh').read_text(encoding='utf-8')
         self.assertLess(

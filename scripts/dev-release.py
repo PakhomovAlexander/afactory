@@ -22,7 +22,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = 'af.dev-release-run/3'
+SCHEMA = 'af.dev-release-run/4'
 AUTHORIZATION = 'normal-release-pr-check-merge-and-signed-publication-v1'
 DRIVER_DEADLINE = None
 
@@ -43,12 +43,21 @@ RELEASE_VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 
 RUN_REQUIRED = ('schema', 'plan', 'identity', 'authorization', 'created', 'updated',
                 'receipts', 'stage', 'status')
-RUN_OPTIONAL = ('candidate', 'candidate_tree', 'merged', 'published', 'pin', 'failure')
+RUN_OPTIONAL = ('candidate', 'candidate_tree', 'merged', 'commit_identities', 'published', 'pin', 'failure')
+COMMIT_IDENTITY_FIELDS = (
+    'pr_head_sha',
+    'synthetic_merge_sha',
+    'merge_group_sha',
+    'landed_sha',
+    'peeled_tag_sha',
+)
+MERGE_METHODS = ('squash', 'merge-queue', 'ff-only')
 PLAN_FIELDS = ('repo', 'remote', 'source', 'version', 'branch', 'policy', 'profile',
                'executor', 'date', 'signing_readiness', 'main_policy')
 STAGES = ('preflight', 'preparation', 'validation', 'branch', 'pr', 'checks', 'merge', 'publication')
 RECEIPT_FIELDS = ('status', 'at', 'source', 'checks', 'planned_paths', 'paths', 'key',
-                  'commit', 'url', 'number', 'next', 'checksums', 'features', 'commands', 'creation')
+                  'commit', 'url', 'number', 'next', 'checksums', 'features', 'commands',
+                  'creation', 'merge_method', 'sha_preserved')
 
 
 def canonical_workflow(path, expected):
@@ -60,7 +69,10 @@ def canonical_workflow(path, expected):
 
 def state_schema():
     def receipt_schema(stage):
-        fields = {key: {} for key in RECEIPT_FIELDS if key != 'creation'}
+        fields = {
+            key: {} for key in RECEIPT_FIELDS
+            if key not in ('creation', 'merge_method', 'sha_preserved')
+        }
         schema = {'type': 'object', 'additionalProperties': False,
                   'required': ['status', 'at'], 'properties': fields}
         if stage == 'branch':
@@ -68,12 +80,24 @@ def state_schema():
             schema.update({'if': {'properties': {'status': {'const': 'complete'}}},
                            'then': {'required': ['commit', 'creation']},
                            'else': {'not': {'required': ['creation']}}})
+        elif stage == 'merge':
+            fields['merge_method'] = {'enum': list(MERGE_METHODS)}
+            fields['sha_preserved'] = {'type': 'boolean'}
         return schema
 
     properties = {key: {'type': 'string'} for key in (*RUN_REQUIRED, *RUN_OPTIONAL)}
     properties.update({
         'schema': {'const': SCHEMA}, 'authorization': {'enum': [None, AUTHORIZATION]},
         'created': {'type': 'integer'}, 'updated': {'type': 'integer'},
+        'commit_identities': {
+            'type': 'object',
+            'additionalProperties': False,
+            'required': list(COMMIT_IDENTITY_FIELDS),
+            'properties': {
+                field: {'anyOf': [{'type': 'null'}, {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}]}
+                for field in COMMIT_IDENTITY_FIELDS
+            },
+        },
         'published': {'type': 'boolean'}, 'pin': {'type': 'object'},
         'plan': {'type': 'object', 'additionalProperties': False, 'required': list(PLAN_FIELDS),
                  'properties': {key: {'type': 'object' if key == 'policy' else 'string'}
@@ -96,6 +120,13 @@ def validate_state(state):
     policy = state['plan']['policy']
     if not isinstance(policy, dict) or policy.get('schema') != 'af.dev-release-policy/3':
         raise Refusal('foreign_state: unsupported release policy version')
+    if 'commit_identities' in state:
+        identities = state['commit_identities']
+        if (not isinstance(identities, dict)
+                or set(identities) != set(COMMIT_IDENTITY_FIELDS)
+                or any(v is not None and (not isinstance(v, str) or not re.fullmatch('[0-9a-f]{40}', v))
+                       for v in identities.values())):
+            raise Refusal('foreign_state: invalid commit_identities')
     for stage, receipt in state['receipts'].items():
         if (not isinstance(receipt, dict) or set(receipt) - set(RECEIPT_FIELDS)
                 or not {'status', 'at'} <= set(receipt)):
@@ -110,6 +141,13 @@ def validate_state(state):
                 raise Refusal('foreign_state: invalid branch creation receipt')
         elif 'creation' in receipt:
             raise Refusal('foreign_state: unexpected branch creation evidence')
+        if stage == 'merge':
+            if 'merge_method' in receipt and receipt['merge_method'] not in MERGE_METHODS:
+                raise Refusal('foreign_state: invalid merge_method receipt field')
+            if 'sha_preserved' in receipt and type(receipt['sha_preserved']) is not bool:
+                raise Refusal('foreign_state: invalid sha_preserved receipt field')
+        elif 'merge_method' in receipt or 'sha_preserved' in receipt:
+            raise Refusal('foreign_state: unexpected merge receipt evidence')
     if (state['authorization'] not in (None, AUTHORIZATION)
             or not isinstance(state['created'], int) or not isinstance(state['updated'], int)
             or state['stage'] not in STAGES):

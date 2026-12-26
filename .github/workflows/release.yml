@@ -225,29 +225,43 @@ jobs:
           ref: ${{ github.sha }}
       - name: Install pinned Rust toolchain for DevRec
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - name: Install signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.resolve.outputs.reuse_attested != 'true'
         with:
           pattern: af-*
           path: dist
           merge-multiple: true
-      - name: Download attested candidate archives (exact-SHA reuse)
+      - name: Restore verified release attestation bundle (exact-SHA reuse)
+        if: needs.resolve.outputs.reuse_attested == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-test-selection-${{ github.run_attempt }}
+          path: target/release-tests
+      - name: Download and verify attested candidate archives (exact-SHA reuse)
         if: needs.resolve.outputs.reuse_attested == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           ATTESTED_RUN_ID: ${{ needs.resolve.outputs.attested_run_id }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
           [[ -n "$ATTESTED_RUN_ID" ]] || { echo "reuse_attested=true requires attested_run_id" >&2; exit 1; }
-          mkdir -p dist
-          gh run download "$ATTESTED_RUN_ID" --repo "$GH_REPO" --pattern "af-${RELEASE_TAG}-*" --dir dist
-      - name: Install signature verifier
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          python3 -I scripts/release-attestation.py download-verified-artifacts \
+            --attestation target/release-tests/attestation.json \
+            --signature target/release-tests/attestation.json.minisig \
+            --public-key crates/af/keys/release.pub \
+            --repository "$GH_REPO" \
+            --tag "$RELEASE_TAG" \
+            --source-sha "$SOURCE_SHA" \
+            --run-id "$ATTESTED_RUN_ID" \
+            --output-dir dist
       - name: Restore original signed publication bytes
         id: bundle
         env:
@@ -355,6 +369,10 @@ jobs:
     permissions:
       contents: read # branch push and PR use least-privilege App token or scoped PAT, never GITHUB_TOKEN
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
       - name: Mint least-privilege release App token (when configured)
         id: app-token
         if: vars.AF_RELEASE_APP_ID != ''
@@ -381,10 +399,6 @@ jobs:
             echo "RELEASE_PIN_TOKEN must be a fine-grained PAT (or AF_RELEASE_APP_ID/AF_RELEASE_APP_PRIVATE_KEY GitHub App) for this repository with Contents: write and Pull requests: write; GITHUB_TOKEN cannot trigger PR CI" >&2
             exit 1
           fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          persist-credentials: false
       - name: Install pinned Rust toolchain for DevRec
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - name: Install signature verifier

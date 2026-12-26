@@ -2042,7 +2042,7 @@ class ReleaseCLI(unittest.TestCase):
         import runpy
         module = runpy.run_path(str(ROOT / 'scripts/dev-release.py'))
         self.assertEqual(module['state_schema'](),
-                         json.loads((ROOT / 'schemas/dev-release-run-v3.json').read_text()))
+                         json.loads((ROOT / 'schemas/dev-release-run-v4.json').read_text()))
         self.cli('plan')
         path = self.state / 'run.json'
         state = json.loads(path.read_text())
@@ -2053,10 +2053,40 @@ class ReleaseCLI(unittest.TestCase):
         self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
         state['plan']['policy']['schema'] = original_policy
         state['identity'] = module['digest'](state['plan'])
-        state['schema'] = 'af.dev-release-run/2'
+        state['schema'] = 'af.dev-release-run/3'
         path.write_text(json.dumps(state))
         self.assertIn('foreign_state', self.cli('resume', ok=False).stderr)
         state['schema'] = module['SCHEMA']
+        # Valid v4 commit_identities and merge receipt fields must be accepted by status/validate_state.
+        state['commit_identities'] = {
+            'pr_head_sha': 'a' * 40,
+            'synthetic_merge_sha': None,
+            'merge_group_sha': None,
+            'landed_sha': 'b' * 40,
+            'peeled_tag_sha': None,
+        }
+        state['receipts']['merge'] = {
+            'status': 'complete', 'at': 1, 'commit': 'b' * 40,
+            'merge_method': 'squash', 'sha_preserved': False,
+        }
+        path.write_text(json.dumps(state))
+        self.assertEqual(json.loads(self.cli('status').stdout)['commit_identities']['landed_sha'], 'b' * 40)
+        # Invalid commit_identities, merge_method, sha_preserved, or merge fields on non-merge stage fail closed.
+        bad_ci = dict(state, commit_identities={'pr_head_sha': 'not-a-sha'})
+        path.write_text(json.dumps(bad_ci))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
+        bad_method = json.loads(json.dumps(state))
+        bad_method['receipts']['merge']['merge_method'] = 'rebase'
+        path.write_text(json.dumps(bad_method))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
+        bad_preserved = json.loads(json.dumps(state))
+        bad_preserved['receipts']['merge']['sha_preserved'] = 'yes'
+        path.write_text(json.dumps(bad_preserved))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
+        bad_stage_field = json.loads(json.dumps(state))
+        bad_stage_field['receipts']['preflight']['merge_method'] = 'squash'
+        path.write_text(json.dumps(bad_stage_field))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
         state['unknown'] = True
         path.write_text(json.dumps(state))
         self.assertIn('foreign_state', self.cli('resume', ok=False).stderr)

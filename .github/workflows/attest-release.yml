@@ -163,26 +163,10 @@ jobs:
 
           event = run_meta.get('event')
           candidate_context = 'merge_group' if event == 'merge_group' else 'release_pr'
-          prs = run_meta.get('pull_requests') or []
-          if not prs:
-              prs = json.loads(subprocess.check_output(
-                  ['gh', 'api', f'repos/{repo}/commits/{candidate_sha}/pulls?per_page=100'],
-                  text=True,
-              ))
-          pr_numbers = sorted({int(p['number']) for p in prs if p.get('number')})
-          if not pr_numbers:
-              raise SystemExit('cannot resolve unambiguous PR provenance for candidate_sha; refusing attestation')
-          labels = sorted({lbl['name'] for p in prs for lbl in (p.get('labels') or []) if isinstance(lbl, dict) and lbl.get('name')})
-          merge_group_members = []
-          if candidate_context == 'merge_group':
-              for p in prs:
-                  merge_group_members.append({
-                      'number': int(p['number']),
-                      'head_sha': (p.get('head') or {}).get('sha', ''),
-                      'head_ref': (p.get('head') or {}).get('ref', ''),
-                      'base_ref': (p.get('base') or {}).get('ref', ''),
-                      'labels': sorted({lbl['name'] for lbl in (p.get('labels') or []) if isinstance(lbl, dict) and lbl.get('name')}),
-                  })
+          pr_info = att.resolve_candidate_prs(run_meta, repo, candidate_sha)
+          pr_numbers = pr_info['pr_numbers']
+          labels = pr_info['labels']
+          merge_group_members = pr_info['merge_group_members']
           identities = {
               'pr_head_sha': candidate_sha if candidate_context == 'release_pr' else None,
               'synthetic_merge_sha': None,
@@ -191,13 +175,12 @@ jobs:
               'peeled_tag_sha': None,
           }
           plan = tc.resolve(labels, candidate_context, candidate_sha, version)
-          required_jobs = []
-          job_id_by_target = {}
-          verified_matrix = {'Linux': plan['selected']}
-          if found_all:
-              required_jobs, job_id_by_target, verified_matrix = att.derive_producer_job_inputs(
-                  jobs_by_attempt, max_attempt, targets, plan['selected']
-              )
+          if not found_all:
+              Path('target/attestation/tarballs-complete.txt').write_text('false', encoding='utf-8')
+              sys.exit(0)
+          required_jobs, job_id_by_target, verified_matrix = att.derive_producer_job_inputs(
+              jobs_by_attempt, max_attempt, targets, plan['selected']
+          )
           Path('target/attestation/required-jobs.json').write_text(
               json.dumps(required_jobs, indent=2) + '\n', encoding='utf-8'
           )
@@ -223,9 +206,7 @@ jobs:
           Path('target/attestation/qualification-identity.json').write_text(
               json.dumps(qid, indent=2, sort_keys=True) + '\n', encoding='utf-8'
           )
-          Path('target/attestation/tarballs-complete.txt').write_text(
-              'true' if found_all else 'false', encoding='utf-8'
-          )
+          Path('target/attestation/tarballs-complete.txt').write_text('true', encoding='utf-8')
           PYPREP
           if [[ "$(cat target/attestation/tarballs-complete.txt)" == "true" ]]; then
             key_args=()

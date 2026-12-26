@@ -9,8 +9,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
 
 sys.dont_write_bytecode = True
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -60,12 +63,26 @@ HOSTED_RUNNER_LABELS = frozenset({
     'macos-latest',
     'macos-15',
 })
+LINUX_HOSTED_LABELS = frozenset({
+    'ubuntu-latest',
+    'ubuntu-24.04',
+    'ubuntu-24.04-8core',
+})
+MACOS_HOSTED_LABELS = frozenset({
+    'macos-latest',
+    'macos-15',
+})
 TRUSTED_SELF_HOSTED_LABELS = frozenset({
     'self-hosted',
     'macOS',
     'ARM64',
     'macos-release',
 })
+VALIDATION_CALLER_PREFIX = 'validation / '
+PLATFORM_TO_OS_MATRIX = {
+    'Linux': 'ubuntu-latest',
+    'macOS': 'macos-latest',
+}
 
 
 class AttestationError(ValueError):
@@ -234,6 +251,20 @@ def is_admitted_runner(labels):
     return label_set <= HOSTED_RUNNER_LABELS
 
 
+def is_admitted_platform_runner(labels, platform):
+    """Verify runner labels are admitted AND match the expected validation platform."""
+    if not is_admitted_runner(labels):
+        return False
+    label_set = set(labels)
+    if platform == 'Linux':
+        return label_set <= LINUX_HOSTED_LABELS
+    if platform == 'macOS':
+        if 'self-hosted' in label_set:
+            return 'macOS' in label_set and 'macos-release' in label_set and label_set <= TRUSTED_SELF_HOSTED_LABELS
+        return label_set <= MACOS_HOSTED_LABELS
+    return False
+
+
 def verify_exact_harness(root=ROOT, *, pr_base=None, cli_root=None):
     """Run the real supported exact-release harness preflight (AF_HARNESS_EXACT_RELEASE=true --preflight).
 
@@ -266,15 +297,26 @@ def verify_exact_harness(root=ROOT, *, pr_base=None, cli_root=None):
     return normalized
 
 
-def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_targets, selected_classes):
+def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_targets, selected_classes,
+                               *, required_platforms=tc.REQUIRED_RELEASE_PLATFORMS):
     """Derive complete required job names, target->job_id map, and verified platform matrix.
 
-    Includes EVERY job name observed across attempts 1..=current_attempt (never filtering to
-    only successful jobs, which would silently drop failed jobs) and verifies per-target build
-    jobs and per-platform validation jobs.
+    Enforces the explicit required validation job set (base, every selected class,
+    container-probes when e2e is selected, telemetry smokes when perf is selected, and check)
+    in addition to retaining EVERY observed job across attempts 1..=current_attempt so failed
+    jobs are never dropped. Computes verified_matrix strictly per (platform, class) from
+    matching successful validation jobs on admitted platform runners—never from unrelated
+    build, lint, or nobuild jobs.
     """
     if type(current_attempt) is not int or current_attempt < 1:
         raise AttestationError('current_attempt must be a positive integer')
+    selected = sorted(set(selected_classes))
+    if not selected or any(cls not in tc.CLASSES for cls in selected):
+        raise AttestationError(f'invalid selected_classes: {selected_classes!r}')
+    platforms = tuple(required_platforms)
+    if not platforms or any(p not in PLATFORM_TO_OS_MATRIX for p in platforms):
+        raise AttestationError(f'invalid required_platforms: {required_platforms!r}')
+
     all_names = set()
     latest_by_name = {}
     for attempt in range(1, current_attempt + 1):
@@ -303,26 +345,153 @@ def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_target
             )
         job_id_by_target[target] = matches[0]['id']
 
-    # Determine verified platform coverage strictly from observed successful platform jobs.
-    verified_matrix = {}
-    selected = sorted(set(selected_classes))
-    for platform, os_tokens in (
-        ('Linux', ('ubuntu', 'linux')),
-        ('macOS', ('macos', 'darwin')),
-    ):
-        platform_jobs = [
-            job for name, (_att, job) in latest_by_name.items()
-            if any(tok in name.lower() for tok in os_tokens)
-            or any(any(tok in str(lbl).lower() for tok in os_tokens) for lbl in (job.get('labels') or []))
+    caller_prefix = (
+        VALIDATION_CALLER_PREFIX
+        if any(name.startswith(VALIDATION_CALLER_PREFIX) for name in latest_by_name)
+        else ''
+    )
+
+    def lookup_validation_job(base_name):
+        matches = [
+            name for name in latest_by_name
+            if name in (base_name, VALIDATION_CALLER_PREFIX + base_name)
         ]
-        if platform_jobs and all(
-            job.get('status') == 'completed' and job.get('conclusion') == 'success'
-            for job in platform_jobs
-        ):
-            verified_matrix[platform] = selected
+        if len(matches) > 1:
+            raise AttestationError(
+                f'ambiguous_validation_job: multiple jobs match {base_name!r}: {sorted(matches)}'
+            )
+        if len(matches) == 1:
+            return matches[0], latest_by_name[matches[0]][1]
+        return caller_prefix + base_name, None
+
+    def job_passed_on_platform(job, platform):
+        return (
+            job is not None
+            and job.get('status') == 'completed'
+            and job.get('conclusion') == 'success'
+            and is_admitted_platform_runner(job.get('labels'), platform)
+        )
+
+    required_validation_names = set()
+    for platform in platforms:
+        os_name = PLATFORM_TO_OS_MATRIX[platform]
+        base_name, _ = lookup_validation_job(f'base ({os_name})')
+        check_name, _ = lookup_validation_job(f'check ({os_name})')
+        required_validation_names.add(base_name)
+        required_validation_names.add(check_name)
+        for cls in selected:
+            cls_name, _ = lookup_validation_job(f'class {cls} ({os_name})')
+            required_validation_names.add(cls_name)
+
+    container_probes_ok = True
+    if 'e2e' in selected:
+        cp_name, cp_job = lookup_validation_job('container-probes')
+        required_validation_names.add(cp_name)
+        container_probes_ok = job_passed_on_platform(cp_job, 'Linux')
+
+    telemetry_smokes_ok = True
+    if 'perf' in selected:
+        tb_name, tb_job = lookup_validation_job('telemetry-build-smoke')
+        tr_name, tr_job = lookup_validation_job('telemetry-runtime-smoke')
+        required_validation_names.add(tb_name)
+        required_validation_names.add(tr_name)
+        telemetry_smokes_ok = (
+            job_passed_on_platform(tb_job, 'Linux')
+            and job_passed_on_platform(tr_job, 'Linux')
+        )
+
+    # Determine verified (platform, class) coverage strictly from matching validation jobs.
+    verified_matrix = {}
+    for platform in platforms:
+        os_name = PLATFORM_TO_OS_MATRIX[platform]
+        _, base_job = lookup_validation_job(f'base ({os_name})')
+        _, check_job = lookup_validation_job(f'check ({os_name})')
+        if not (job_passed_on_platform(base_job, platform)
+                and job_passed_on_platform(check_job, platform)):
+            continue
+        verified_classes = []
+        for cls in selected:
+            _, cls_job = lookup_validation_job(f'class {cls} ({os_name})')
+            if not job_passed_on_platform(cls_job, platform):
+                continue
+            if cls == 'e2e' and not container_probes_ok:
+                continue
+            if cls == 'perf' and not telemetry_smokes_ok:
+                continue
+            verified_classes.append(cls)
+        if verified_classes:
+            verified_matrix[platform] = sorted(verified_classes)
+
     if not verified_matrix:
-        raise AttestationError('no verified platform jobs found in producing run')
-    return sorted(all_names), job_id_by_target, verified_matrix
+        raise AttestationError(
+            'no_verified_platform_classes: no platform completed base, check, and required class validation jobs'
+        )
+    return sorted(all_names | required_validation_names), job_id_by_target, verified_matrix
+
+
+def resolve_candidate_prs(run_metadata, repository, candidate_sha, *, api_get=None):
+    """Resolve unambiguous PR provenance and full PR labels for a producing run.
+
+    GitHub's GET /actions/runs/{id} `pull_requests` stubs omit `labels`. Always hydrate
+    each discovered PR number via GET /repos/{repo}/pulls/{number} so labels such as
+    `release:full` or custom `test:*`/`no-*` selections are never silently dropped.
+    """
+    if not _is_repo(repository):
+        raise AttestationError(f'invalid repository: {repository!r}')
+    if not _is_git_sha(candidate_sha):
+        raise AttestationError(f'invalid candidate_sha: {candidate_sha!r}')
+
+    def default_api_get(endpoint):
+        raw = subprocess.check_output(['gh', 'api', endpoint], text=True, timeout=60)
+        return json.loads(raw)
+
+    fetch = api_get or default_api_get
+    raw_prs = run_metadata.get('pull_requests') or []
+    if not raw_prs:
+        raw_prs = fetch(f'repos/{repository}/commits/{candidate_sha}/pulls?per_page=100')
+    if not isinstance(raw_prs, list):
+        raise AttestationError('malformed pull request list for candidate_sha')
+    pr_numbers = sorted({int(p['number']) for p in raw_prs if isinstance(p, dict) and p.get('number')})
+    if not pr_numbers:
+        raise AttestationError(
+            'cannot resolve unambiguous PR provenance for candidate_sha; refusing attestation'
+        )
+
+    full_prs = []
+    for num in pr_numbers:
+        pr_obj = fetch(f'repos/{repository}/pulls/{num}')
+        if not isinstance(pr_obj, dict) or int(pr_obj.get('number', 0)) != num:
+            raise AttestationError(f'malformed pull request response for PR #{num}')
+        if not isinstance(pr_obj.get('labels'), list):
+            raise AttestationError(f'pull request #{num} response missing authoritative labels list')
+        full_prs.append(pr_obj)
+
+    labels = sorted({
+        lbl['name']
+        for pr in full_prs
+        for lbl in pr['labels']
+        if isinstance(lbl, dict) and isinstance(lbl.get('name'), str) and lbl['name']
+    })
+    merge_group_members = []
+    if run_metadata.get('event') == 'merge_group':
+        for pr in full_prs:
+            merge_group_members.append({
+                'number': int(pr['number']),
+                'head_sha': (pr.get('head') or {}).get('sha', ''),
+                'head_ref': (pr.get('head') or {}).get('ref', ''),
+                'base_ref': (pr.get('base') or {}).get('ref', ''),
+                'labels': sorted({
+                    lbl['name']
+                    for lbl in pr['labels']
+                    if isinstance(lbl, dict) and isinstance(lbl.get('name'), str) and lbl['name']
+                }),
+            })
+    return {
+        'pr_numbers': pr_numbers,
+        'prs': full_prs,
+        'labels': labels,
+        'merge_group_members': merge_group_members,
+    }
 
 
 def compute_devrec_digest(root=ROOT):
@@ -424,23 +593,30 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
             f'substituted_caller_workflow: expected {CALLER_WORKFLOW_PATH!r}, got {caller_path!r}'
         )
     ref_workflows = run_metadata.get('referenced_workflows') or []
+    expected_reusable_canonical = f'{repository}/{REUSABLE_WORKFLOW_PATH}'
     matched_reusable = False
     for ref_wf in ref_workflows:
+        if not isinstance(ref_wf, dict):
+            continue
         wf_path = str(ref_wf.get('path', ''))
         wf_sha = ref_wf.get('sha')
         # GitHub formats referenced_workflows.path as OWNER/REPO/.github/workflows/validate.yml@ref
         canonical = wf_path.split('@', 1)[0]
-        if canonical.endswith(REUSABLE_WORKFLOW_PATH):
-            if not canonical.startswith(repository + '/'):
-                raise AttestationError(f'foreign reusable workflow: {wf_path!r}')
-            if wf_sha and wf_sha != trusted_orchestration_sha:
+        if canonical == expected_reusable_canonical:
+            if not _is_git_sha(wf_sha):
+                raise AttestationError(
+                    f'missing_reusable_workflow_sha: referenced workflow {wf_path!r} missing valid commit sha'
+                )
+            if wf_sha != trusted_orchestration_sha:
                 raise AttestationError(
                     f'reusable_workflow_sha_mismatch: {wf_sha} != trusted {trusted_orchestration_sha}'
                 )
             matched_reusable = True
+        elif canonical.endswith(REUSABLE_WORKFLOW_PATH):
+            raise AttestationError(f'foreign_or_spoofed_reusable_workflow: {wf_path!r}')
     if not matched_reusable:
         raise AttestationError(
-            f'missing_reusable_workflow: run did not reference trusted {REUSABLE_WORKFLOW_PATH}'
+            f'missing_reusable_workflow: run did not reference trusted {expected_reusable_canonical}'
         )
 
     # Authenticate target artifacts: unique, unexpired, owned by this exact run_id and head_sha
@@ -786,6 +962,128 @@ def verify_attestation(statement, *, remote_tag_binding, final_tagged_plan,
     }
 
 
+def download_verified_artifacts(*, attestation_path, signature_path, public_key_path,
+                                repository, tag, source_sha, run_id, output_dir,
+                                repo_root=ROOT, artifact_fetcher=None):
+    """Download attested release tarballs strictly by immutable artifact_id into flat output_dir.
+
+    Re-verifies the minisign signature on the attestation, fetches each archive strictly by
+    `artifacts[*].artifact_id`, enforces single-file flat zip layout (no nested subdirectories),
+    and verifies every extracted tarball's SHA-256 and byte length against the signed statement.
+    """
+    if not _is_repo(repository):
+        raise AttestationError(f'invalid repository: {repository!r}')
+    if not _is_git_sha(source_sha):
+        raise AttestationError(f'invalid source_sha: {source_sha!r}')
+    if type(run_id) is not int or run_id < 1:
+        raise AttestationError(f'invalid run_id: {run_id!r}')
+    if not isinstance(tag, str) or not tag.startswith('v'):
+        raise AttestationError(f'invalid release tag: {tag!r}')
+
+    verify_attestation_signature(attestation_path, public_key_path, signature_path)
+    statement = validate_attestation_structure(
+        json.loads(Path(attestation_path).read_text(encoding='utf-8'))
+    )
+    if statement['repository'] != repository:
+        raise AttestationError(
+            f"repository_mismatch: attestation {statement['repository']!r} != {repository!r}"
+        )
+    if statement['run_id'] != run_id:
+        raise AttestationError(
+            f"run_id_mismatch: attestation {statement['run_id']} != {run_id}"
+        )
+    if statement['commit_sha'] != source_sha:
+        raise AttestationError(
+            f"commit_sha_mismatch: attestation {statement['commit_sha']} != {source_sha}"
+        )
+    expected_tag = 'v' + statement['qualification_identity']['version']
+    if tag != expected_tag:
+        raise AttestationError(f'tag_mismatch: expected {expected_tag!r}, got {tag!r}')
+
+    policy_targets = sorted(
+        row['target'] for row in release_policy.build_matrix(Path(repo_root))['include']
+    )
+    attested_targets = sorted(a['target'] for a in statement['artifacts'])
+    if attested_targets != policy_targets:
+        raise AttestationError(
+            f'target_inventory_mismatch: attested {attested_targets} != policy {policy_targets}'
+        )
+
+    def default_fetcher(repo_name, artifact_id, zip_dest):
+        with Path(zip_dest).open('wb') as zout:
+            proc = subprocess.run(
+                ['gh', 'api', f'repos/{repo_name}/actions/artifacts/{artifact_id}/zip'],
+                stdout=zout,
+                stderr=subprocess.PIPE,
+                timeout=300,
+            )
+        if proc.returncode != 0:
+            raise AttestationError(
+                f'failed downloading artifact {artifact_id}: '
+                f'{proc.stderr.decode("utf-8", errors="replace").strip()}'
+            )
+
+    fetch = artifact_fetcher or default_fetcher
+    out_dir = Path(output_dir)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    extracted = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        for artifact in statement['artifacts']:
+            target = artifact['target']
+            name = artifact['name']
+            expected_name = f'af-{tag}-{target}.tar.gz'
+            if name != expected_name:
+                raise AttestationError(f'artifact_name_mismatch: {name!r} != {expected_name!r}')
+            artifact_id = artifact['artifact_id']
+            zip_path = tmp_dir / f'{artifact_id}.zip'
+            fetch(repository, artifact_id, zip_path)
+            if not zip_path.is_file():
+                raise AttestationError(f'artifact_download_missing: {zip_path}')
+            with zipfile.ZipFile(zip_path) as zf:
+                members = [m for m in zf.namelist() if not m.endswith('/')]
+                if members != [name]:
+                    raise AttestationError(
+                        f'unexpected_artifact_layout: artifact {artifact_id} has members '
+                        f'{members!r}, expected [{name!r}]'
+                    )
+                dest = out_dir / name
+                dest.write_bytes(zf.read(name))
+            actual_sha256 = sha256_file(dest)
+            actual_size = dest.stat().st_size
+            if actual_sha256 != artifact['tarball_sha256']:
+                dest.unlink(missing_ok=True)
+                raise AttestationError(
+                    f'attested_tarball_digest_mismatch: {name} actual {actual_sha256} '
+                    f"!= signed {artifact['tarball_sha256']}"
+                )
+            if actual_size != artifact['size_bytes']:
+                dest.unlink(missing_ok=True)
+                raise AttestationError(
+                    f'attested_tarball_size_mismatch: {name} actual {actual_size} '
+                    f"!= signed {artifact['size_bytes']}"
+                )
+            extracted.append({
+                'target': target,
+                'name': name,
+                'artifact_id': artifact_id,
+                'tarball_sha256': actual_sha256,
+                'size_bytes': actual_size,
+                'path': str(dest),
+            })
+
+    actual_files = sorted(p.name for p in out_dir.iterdir())
+    expected_files = sorted(a['name'] for a in statement['artifacts'])
+    if actual_files != expected_files:
+        raise AttestationError(
+            f'output_dir_inventory_mismatch: found {actual_files}, expected {expected_files}'
+        )
+    return extracted
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -828,6 +1126,17 @@ def main(argv=None):
     ver.add_argument('--min-revocation-epoch', type=int, default=DEFAULT_REVOCATION_EPOCH)
     ver.add_argument('--github-output', default='')
     ver.add_argument('--strict', action='store_true')
+
+    dl = sub.add_parser('download-verified-artifacts')
+    dl.add_argument('--attestation', required=True)
+    dl.add_argument('--signature', required=True)
+    dl.add_argument('--public-key', required=True)
+    dl.add_argument('--repository', required=True)
+    dl.add_argument('--tag', required=True)
+    dl.add_argument('--source-sha', required=True)
+    dl.add_argument('--run-id', type=int, required=True)
+    dl.add_argument('--output-dir', required=True)
+    dl.add_argument('--repo-root', default=str(ROOT))
 
     args = parser.parse_args(argv)
 
@@ -917,6 +1226,21 @@ def main(argv=None):
         print(json.dumps(verdict, indent=2, sort_keys=True))
         if args.strict and not verdict['reuse_attested']:
             return 1
+        return 0
+
+    if args.command == 'download-verified-artifacts':
+        extracted = download_verified_artifacts(
+            attestation_path=args.attestation,
+            signature_path=args.signature,
+            public_key_path=args.public_key,
+            repository=args.repository,
+            tag=args.tag,
+            source_sha=args.source_sha,
+            run_id=args.run_id,
+            output_dir=args.output_dir,
+            repo_root=args.repo_root,
+        )
+        print(json.dumps({'artifacts': extracted}, indent=2, sort_keys=True))
         return 0
 
     return 2
