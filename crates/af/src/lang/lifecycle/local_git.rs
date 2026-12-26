@@ -710,7 +710,7 @@ impl LocalGit<'_> {
                 memo: &mut BTreeMap<String, usize>,
                 visiting: &mut BTreeSet<String>,
                 max_allowed: usize,
-            ) -> Result<usize, reducer::Error> {
+            ) -> std::result::Result<usize, reducer::Error> {
                 if let Some(&cached) = memo.get(commit) {
                     return Ok(cached);
                 }
