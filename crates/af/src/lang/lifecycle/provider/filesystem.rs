@@ -643,10 +643,10 @@ pub(super) fn build_native_cli_confined_command(
             Some(cancellation),
             2048,
         );
-        if !probe_out.status.is_ok_and(|s| s.success()) {
+        if !probe_out.status.as_ref().is_ok_and(|s| s.success()) {
             return Err(Error::AgentDiagnostic(format!(
                 "E_FILESYSTEM_MOUNT_ERROR: native CLI sandbox security probe failed (exit={:?})",
-                probe_out.status.and_then(|s| s.code())
+                probe_out.status.as_ref().ok().and_then(|s| s.code())
             )));
         }
 
@@ -1717,7 +1717,7 @@ assert b"403" in resp, resp
                 4096,
             );
             assert!(
-                out.status.is_ok_and(|s| s.success()),
+                out.status.as_ref().is_ok_and(|s| s.success()),
                 "native CLI sandbox must enforce RO profile + egress allowlist: status={:?} stderr={}",
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
