@@ -852,11 +852,10 @@ fn handle_mediated_http_request(
         return;
     }
     if let Some(guard) = reservation_guard.as_ref() {
-        let Ok(bounded_body) =
-            constrain_inference_request_body(path_only, &body, guard.reserved)
+        let Ok(bounded_body) = constrain_inference_request_body(path_only, &body, guard.reserved)
         else {
-            let _ = client
-                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+            let _ =
+                client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
             return;
         };
         body = bounded_body;
