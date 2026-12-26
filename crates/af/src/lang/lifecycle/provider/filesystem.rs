@@ -178,24 +178,178 @@ pub(super) struct MediatedRoute {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BrokerUsageSnapshot {
     pub(super) total_tokens: u64,
+    pub(super) unknown_usage: bool,
     pub(super) budget_exceeded: bool,
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
+struct BrokerBudgetState {
+    settled_tokens: u64,
+    reserved_tokens: u64,
+    unknown_usage: bool,
+    budget_exceeded: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
 struct BrokerTokenUsage {
-    total_tokens: AtomicU64,
-    budget_exceeded: AtomicBool,
+    state: std::sync::Mutex<BrokerBudgetState>,
 }
 
 #[cfg(target_os = "linux")]
 impl BrokerTokenUsage {
     fn snapshot(&self) -> BrokerUsageSnapshot {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         BrokerUsageSnapshot {
-            total_tokens: self.total_tokens.load(Ordering::SeqCst),
-            budget_exceeded: self.budget_exceeded.load(Ordering::SeqCst),
+            total_tokens: s.settled_tokens,
+            unknown_usage: s.unknown_usage,
+            budget_exceeded: s.budget_exceeded,
         }
     }
+
+    fn try_reserve(&self, max_tokens: u64) -> Option<u64> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.budget_exceeded || s.unknown_usage {
+            s.budget_exceeded = true;
+            return None;
+        }
+        let committed = s.settled_tokens.saturating_add(s.reserved_tokens);
+        let remaining = max_tokens.saturating_sub(committed);
+        if remaining == 0 {
+            if s.settled_tokens >= max_tokens {
+                s.budget_exceeded = true;
+            }
+            return None;
+        }
+        s.reserved_tokens = s.reserved_tokens.saturating_add(remaining);
+        Some(remaining)
+    }
+
+    fn release_unused(&self, reserved: u64) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reserved_tokens = s.reserved_tokens.saturating_sub(reserved);
+    }
+
+    fn settle_verified(&self, reserved: u64, observed_tokens: u64, max_tokens: u64) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reserved_tokens = s.reserved_tokens.saturating_sub(reserved);
+        s.settled_tokens = s.settled_tokens.saturating_add(observed_tokens);
+        if s.settled_tokens > max_tokens {
+            s.budget_exceeded = true;
+        }
+    }
+
+    fn settle_unknown(&self, _reserved: u64) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Retain the full outstanding reservation so later requests fail closed and
+        // never spend budget that an unverified/cancelled call may have consumed.
+        s.unknown_usage = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct BrokerReservationGuard {
+    usage: Arc<BrokerTokenUsage>,
+    reserved: u64,
+    max_tokens: u64,
+    dispatched: bool,
+    settled: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl BrokerReservationGuard {
+    fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+    }
+
+    fn settle_verified(mut self, observed_tokens: u64) {
+        self.usage
+            .settle_verified(self.reserved, observed_tokens, self.max_tokens);
+        self.settled = true;
+    }
+
+    fn settle_unknown(mut self) {
+        self.usage.settle_unknown(self.reserved);
+        self.settled = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for BrokerReservationGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            if self.dispatched {
+                self.usage.settle_unknown(self.reserved);
+            } else {
+                self.usage.release_unused(self.reserved);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn constrain_inference_request_body(
+    path_only: &str,
+    body: &[u8],
+    remaining_tokens: u64,
+) -> std::result::Result<Vec<u8>, ()> {
+    if remaining_tokens == 0 {
+        return Err(());
+    }
+    let mut parsed: Value = serde_json::from_slice(body).map_err(|_| ())?;
+    let obj = parsed.as_object_mut().ok_or(())?;
+    if path_only == "/v1/responses" {
+        match obj.get("max_output_tokens") {
+            Some(v) => {
+                let n = v.as_u64().ok_or(())?;
+                if n == 0 || n > remaining_tokens {
+                    return Err(());
+                }
+            }
+            None => {
+                obj.insert("max_output_tokens".into(), Value::from(remaining_tokens));
+            }
+        }
+    } else if path_only == "/v1/chat/completions" {
+        let mut had_cap = false;
+        for key in ["max_completion_tokens", "max_tokens"] {
+            if let Some(v) = obj.get(key) {
+                let n = v.as_u64().ok_or(())?;
+                if n == 0 || n > remaining_tokens {
+                    return Err(());
+                }
+                had_cap = true;
+            }
+        }
+        if !had_cap {
+            obj.insert(
+                "max_completion_tokens".into(),
+                Value::from(remaining_tokens),
+            );
+        }
+    } else if path_only.ends_with(":generateContent")
+        || path_only.ends_with(":streamGenerateContent")
+    {
+        let cfg = obj
+            .entry("generationConfig")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        let cfg_obj = cfg.as_object_mut().ok_or(())?;
+        match cfg_obj.get("maxOutputTokens") {
+            Some(v) => {
+                let n = v.as_u64().ok_or(())?;
+                if n == 0 || n > remaining_tokens {
+                    return Err(());
+                }
+            }
+            None => {
+                cfg_obj.insert("maxOutputTokens".into(), Value::from(remaining_tokens));
+            }
+        }
+    } else {
+        return Err(());
+    }
+    serde_json::to_vec(&parsed).map_err(|_| ())
 }
 
 pub(super) struct CredentialMediation<'a> {
@@ -660,17 +814,24 @@ fn handle_mediated_http_request(
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     };
-    // Enforce strict per-attempt request count, byte budget, and token budget BEFORE forwarding.
-    if mediation.usage.budget_exceeded.load(Ordering::SeqCst)
-        || mediation.usage.total_tokens.load(Ordering::SeqCst) >= mediation.max_tokens
-    {
-        mediation
-            .usage
-            .budget_exceeded
-            .store(true, Ordering::SeqCst);
-        let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
-        return;
-    }
+    // Atomically reserve the remaining Attempt token allowance BEFORE forwarding so
+    // concurrent sandbox inference calls cannot race past the Attempt ceiling.
+    let mut reservation_guard = if method == "POST" {
+        let Some(reserved) = mediation.usage.try_reserve(mediation.max_tokens) else {
+            let _ =
+                client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+            return;
+        };
+        Some(BrokerReservationGuard {
+            usage: Arc::clone(&mediation.usage),
+            reserved,
+            max_tokens: mediation.max_tokens,
+            dispatched: false,
+            settled: false,
+        })
+    } else {
+        None
+    };
     let prev_reqs = mediation
         .request_count
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -689,6 +850,16 @@ fn handle_mediated_http_request(
     {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         return;
+    }
+    if let Some(guard) = reservation_guard.as_ref() {
+        let Ok(bounded_body) =
+            constrain_inference_request_body(path_only, &body, guard.reserved)
+        else {
+            let _ = client
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+            return;
+        };
+        body = bounded_body;
     }
     let resolved = match (upstream_host, 443u16).to_socket_addrs() {
         Ok(addrs) => addrs.filter(|a| is_global_ip(a.ip())).collect::<Vec<_>>(),
@@ -792,23 +963,43 @@ def extract_usage(obj):
         if isinstance(sub, dict):
             extract_usage(sub)
 buf_text = bytearray()
+sse_line_buf = bytearray()
 is_gzip = False
 decomp = None
+def feed_sse_bytes(data):
+    sse_line_buf.extend(data)
+    while True:
+        nl = sse_line_buf.find(b"\n")
+        if nl == -1:
+            break
+        line = bytes(sse_line_buf[:nl]).rstrip(b"\r")
+        del sse_line_buf[:nl + 1]
+        if line.startswith(b"data:"):
+            payload = line[5:].strip()
+            if payload and payload != b"[DONE]":
+                try:
+                    extract_usage(json.loads(payload.decode("utf-8", "ignore")))
+                except Exception:
+                    pass
 try:
     conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
     resp = conn.getresponse()
     out = sys.stdout.buffer
-    out.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("ascii"))
-    for k, v in resp.getheaders():
-        kl = k.lower()
-        if kl == "content-encoding" and "gzip" in v.lower():
-            is_gzip = True
-            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        if kl in ("transfer-encoding", "connection", "content-length"):
-            continue
-        out.write(f"{k}: {v}\r\n".encode("latin-1"))
-    out.write(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-    out.flush()
+    client_open = True
+    try:
+        out.write(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode("ascii"))
+        for k, v in resp.getheaders():
+            kl = k.lower()
+            if kl == "content-encoding" and "gzip" in v.lower():
+                is_gzip = True
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            if kl in ("transfer-encoding", "connection", "content-length"):
+                continue
+            out.write(f"{k}: {v}\r\n".encode("latin-1"))
+        out.write(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        out.flush()
+    except BrokenPipeError:
+        client_open = False
     total = 0
     if conn.sock is not None:
         conn.sock.settimeout(max(0.1, deadline - time.monotonic()))
@@ -825,26 +1016,38 @@ try:
         total += len(chunk)
         if total > max_resp:
             sys.exit(42)
-        out.write(f"{len(chunk):x}\r\n".encode("ascii"))
-        out.write(chunk)
-        out.write(b"\r\n")
-        out.flush()
+        if client_open:
+            try:
+                out.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                out.write(chunk)
+                out.write(b"\r\n")
+                out.flush()
+            except BrokenPipeError:
+                client_open = False
         try:
             plain = decomp.decompress(chunk) if is_gzip else chunk
             if len(buf_text) + len(plain) <= 2 * 1024 * 1024:
                 buf_text.extend(plain)
-            for line in plain.splitlines():
-                if line.startswith(b"data:"):
-                    payload = line[5:].strip()
-                    if payload and payload != b"[DONE]":
-                        try:
-                            extract_usage(json.loads(payload.decode("utf-8", "ignore")))
-                        except Exception:
-                            pass
+            feed_sse_bytes(plain)
         except Exception:
             pass
-    out.write(b"0\r\n\r\n")
-    out.flush()
+    if is_gzip and decomp is not None:
+        try:
+            tail = decomp.flush()
+            if tail:
+                if len(buf_text) + len(tail) <= 2 * 1024 * 1024:
+                    buf_text.extend(tail)
+                feed_sse_bytes(tail)
+        except Exception:
+            pass
+    if sse_line_buf:
+        feed_sse_bytes(b"\n")
+    if client_open:
+        try:
+            out.write(b"0\r\n\r\n")
+            out.flush()
+        except BrokenPipeError:
+            pass
 finally:
     try:
         if not usage["saw_usage"] and buf_text:
@@ -862,6 +1065,9 @@ finally:
     .stdin(std::process::Stdio::piped())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
+    if let Some(guard) = reservation_guard.as_mut() {
+        guard.mark_dispatched();
+    }
     let Ok(mut child) = py.spawn() else {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
         return;
@@ -889,7 +1095,6 @@ finally:
         }
     });
     let mut forwarded_any = false;
-    let mut forwarded_bytes: usize = 0;
     let mut exceeded_budget = false;
     if let Some(mut stdout) = child.stdout.take() {
         let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
@@ -902,7 +1107,6 @@ finally:
             match stdout.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    forwarded_bytes = forwarded_bytes.saturating_add(n);
                     let after = mediation
                         .total_bytes
                         .fetch_add(n, std::sync::atomic::Ordering::SeqCst)
@@ -913,7 +1117,9 @@ finally:
                         break;
                     }
                     if client.write_all(&buf[..n]).is_err() {
-                        let _ = child.kill();
+                        // Sandbox client disconnected: close our read half of stdout so the
+                        // Python forwarder observes BrokenPipeError on write while finishing
+                        // provider usage accounting instead of being killed prematurely.
                         break;
                     }
                     forwarded_any = true;
@@ -932,55 +1138,36 @@ finally:
     let status = child.wait().ok();
     watchdog_done.store(true, Ordering::SeqCst);
     let _ = watchdog.join();
-    // Account provider token usage for EVERY forwarded request (including failures,
-    // truncation, and cancellation). If a POST inference call terminated without a
-    // parsed usage block, apply a conservative byte-based lower bound so unaccounted
-    // direct broker calls can never bypass the Attempt budget.
-    let mut settled_from_provider = false;
-    if let Some(line) = stderr_text.lines().rev().find(|l| !l.trim().is_empty())
-        && let Ok(parsed) = serde_json::from_str::<Value>(line)
-        && parsed.get("saw_usage").and_then(Value::as_bool) == Some(true)
-    {
-        let inp = parsed
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let out_t = parsed
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let tot = parsed
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(inp.saturating_add(out_t));
-        let new_tot = mediation
-            .usage
-            .total_tokens
-            .fetch_add(tot, Ordering::SeqCst)
-            .saturating_add(tot);
-        if new_tot > mediation.max_tokens {
-            mediation
-                .usage
-                .budget_exceeded
-                .store(true, Ordering::SeqCst);
-        }
-        settled_from_provider = true;
-    }
-    if !settled_from_provider && method == "POST" {
-        let est_in = (content_length as u64).div_ceil(4);
-        let est_out = (forwarded_bytes as u64).div_ceil(4);
-        let est_tot = est_in.saturating_add(est_out).max(1);
-        let new_tot = mediation
-            .usage
-            .total_tokens
-            .fetch_add(est_tot, Ordering::SeqCst)
-            .saturating_add(est_tot);
-        if new_tot > mediation.max_tokens {
-            mediation
-                .usage
-                .budget_exceeded
-                .store(true, Ordering::SeqCst);
+    // Settle ONLY authenticated provider usage as observed usage. If a forwarded inference
+    // call completed, failed, or was cancelled without verified provider usage, retain the
+    // full outstanding reservation and mark usage unknown (fail closed) — NEVER substitute
+    // a byte-based estimate as observed usage.
+    let parsed_usage = stderr_text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|parsed| parsed.get("saw_usage").and_then(Value::as_bool) == Some(true))
+        .map(|parsed| {
+            let inp = parsed
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let out_t = parsed
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            parsed
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .max(inp.saturating_add(out_t))
+        });
+    if let Some(guard) = reservation_guard {
+        if let Some(tot) = parsed_usage {
+            guard.settle_verified(tot);
+        } else {
+            guard.settle_unknown();
         }
     }
     if !forwarded_any {
@@ -2940,5 +3127,60 @@ for bad_req in (
             .expect_err("entry beneath symlink ancestor must be rejected");
         assert!(err.to_string().contains("symlink ancestor"), "{err}");
         assert!(!target.path().join("a/file").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn broker_token_budget_reserves_atomically_and_fails_closed_on_unknown_usage() {
+        let usage = BrokerTokenUsage::default();
+        // First in-flight POST reserves the full remaining allowance (1000).
+        let r1 = usage.try_reserve(1000).expect("initial reservation");
+        assert_eq!(r1, 1000);
+        // Concurrent second POST fails closed while first is still in-flight.
+        assert!(usage.try_reserve(1000).is_none());
+        // Reset budget_exceeded flag check: wait — concurrent rejection should not corrupt
+        // a clean settlement of r1; let's test fresh BrokerTokenUsage for sequential flow.
+        let usage2 = BrokerTokenUsage::default();
+        let first = usage2.try_reserve(1000).expect("first reservation");
+        usage2.settle_verified(first, 400, 1000);
+        let snap = usage2.snapshot();
+        assert_eq!(snap.total_tokens, 400);
+        assert!(!snap.unknown_usage);
+        assert!(!snap.budget_exceeded);
+
+        // Next POST reserves only the remaining 600 tokens.
+        let second = usage2.try_reserve(1000).expect("second reservation");
+        assert_eq!(second, 600);
+        // Unknown usage retains the full outstanding reservation and fails closed;
+        // settled total_tokens stays 400 (never fabricated from bytes).
+        usage2.settle_unknown(second);
+        let snap2 = usage2.snapshot();
+        assert_eq!(snap2.total_tokens, 400);
+        assert!(snap2.unknown_usage);
+        assert!(usage2.try_reserve(1000).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn constrain_inference_request_body_enforces_remaining_budget() {
+        let body = br#"{"model":"gpt-5","input":"hi"}"#;
+        let bounded = constrain_inference_request_body("/v1/responses", body, 250).unwrap();
+        let v: Value = serde_json::from_slice(&bounded).unwrap();
+        assert_eq!(v["max_output_tokens"], 250);
+
+        let over = br#"{"model":"gpt-5","input":"hi","max_output_tokens":300}"#;
+        assert!(constrain_inference_request_body("/v1/responses", over, 250).is_err());
+
+        let gem = br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#;
+        let gem_bounded = constrain_inference_request_body(
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            gem,
+            128,
+        )
+        .unwrap();
+        let gv: Value = serde_json::from_slice(&gem_bounded).unwrap();
+        assert_eq!(gv["generationConfig"]["maxOutputTokens"], 128);
+
+        assert!(constrain_inference_request_body("/v1/responses", b"not-json", 250).is_err());
     }
 }

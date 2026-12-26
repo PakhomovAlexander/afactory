@@ -561,24 +561,35 @@ impl Subscription<'_> {
             && !capture.truncation.is_truncated()
             && !transcript.invalid
             && transcript.completed;
-        let confirmed_usage = match (
-            clean_turn.then_some(usage).flatten(),
-            broker_usage.total_tokens,
-        ) {
-            (Some(u), b) => Some(Allowance {
-                cost_microusd: 0,
-                tokens: u.tokens.max(b),
-            }),
-            (None, b) if b > 0 => Some(Allowance {
-                cost_microusd: 0,
-                tokens: b,
-            }),
-            (None, _) => None,
+        let confirmed_usage = if broker_usage.unknown_usage {
+            None
+        } else {
+            match (
+                clean_turn.then_some(usage).flatten(),
+                broker_usage.total_tokens,
+            ) {
+                (Some(u), b) => Some(Allowance {
+                    cost_microusd: 0,
+                    tokens: u.tokens.max(b),
+                }),
+                (None, b) if b > 0 => Some(Allowance {
+                    cost_microusd: 0,
+                    tokens: b,
+                }),
+                (None, _) => None,
+            }
         };
         let result = (|| {
             if broker_usage.budget_exceeded || broker_usage.total_tokens > max_attempt_tokens {
                 return Err(Error::AgentDiagnostic(
                     "E_TOKEN_CEILING_EXCEEDED: mediated Codex broker usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
+            }
+            if broker_usage.unknown_usage {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_USAGE_UNKNOWN: mediated Codex broker could not verify provider token usage for every forwarded request"
                         .into(),
                 )
                 .into());

@@ -670,7 +670,6 @@ struct State {
     /// Immutable Store-derived trust ceilings for bound values (`in`, `policy`, `env`,
     /// `decide` endorsements, `call` outputs, `agent.run` outputs, and derived bindings)
     /// used to authenticate filesystem provenance on live execution and replay.
-    #[serde(default)]
     value_trust: BTreeMap<String, String>,
 }
 
@@ -755,7 +754,7 @@ struct Checkpoint {
     exit_bench_roots: BTreeMap<String, String>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@7";
 
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -1863,19 +1862,19 @@ mod checkpoint_tests {
         for (case, bytes) in [
             (
                 "positional",
-                br#"["afl/structural-checkpoint@6",{"transition":"bind","value":"replayed"}]"#.as_slice(),
+                br#"["afl/structural-checkpoint@7",{"transition":"bind","value":"replayed"}]"#.as_slice(),
             ),
             (
                 "positional-control",
-                br#"{"schema":"afl/structural-checkpoint@6","control":["bind",["replayed"]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":["bind",["replayed"]]}"#,
             ),
             (
                 "positional-outbox",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
             ),
             (
                 "positional-write",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},
                      "deferred_writes":{"event_appends":[],"kv_puts":[
                        ["run","idem","sha256:0000000000000000000000000000000000000000000000000000000000000000",
                         "kv","fk1:result",0,[1],[2]]
@@ -1883,16 +1882,16 @@ mod checkpoint_tests {
             ),
             (
                 "positional-hook-state",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
-                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{}]}]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},
+                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{},{}]}]}"#,
             ),
             (
                 "duplicate-field",
-                br#"{"schema":"afl/structural-checkpoint@6","schema":"afl/structural-checkpoint@6","control":{"transition":"next"}}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#,
             ),
             (
                 "unknown-field",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"other":true}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"other":true}"#,
             ),
         ] {
             let result = Checkpoint::decode(bytes);
@@ -1911,10 +1910,11 @@ mod checkpoint_tests {
                               "drain_hooks":[{"path":"hook","captured":{
                                 "values":{},"settled":[],"obligation_frames":{},"settled_obligations":[],
                                 "path":"hook","epochs":[["loop",0]],"hook_trigger":null,
-                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{}
+                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{},
+                                "value_trust":{}
                               }}],
                               "exit_bench_roots":{"":"fk1:suite"},
-                              "schema":"afl/structural-checkpoint@6"} "#;
+                              "schema":"afl/structural-checkpoint@7"} "#;
         let checkpoint = Checkpoint::decode(canonical).unwrap();
         assert!(matches!(checkpoint.control, Control::Bind(value) if value == json!(["replayed"])));
         assert!(checkpoint.deferred_writes.is_some());
@@ -1924,13 +1924,16 @@ mod checkpoint_tests {
             Some("fk1:suite")
         );
 
-        let obsolete_v5 =
-            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#;
-        assert!(matches!(
-            Checkpoint::decode(obsolete_v5),
-            Err(Error::Invalid("checkpoint schema"))
-        ));
-        let bad_roots = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"exit_bench_roots":[]}"#;
+        for obsolete in [
+            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
+        ] {
+            assert!(matches!(
+                Checkpoint::decode(obsolete),
+                Err(Error::Invalid("checkpoint schema"))
+            ));
+        }
+        let bad_roots = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"exit_bench_roots":[]}"#;
         assert!(Checkpoint::decode(bad_roots).is_err());
     }
 }
