@@ -675,8 +675,7 @@ finally:
         if exceeded_budget || status.and_then(|s| s.code()) == Some(42) {
             let _ =
                 client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
-        } else if Instant::now() >= mediation.deadline
-            || status.and_then(|s| s.code()) == Some(43)
+        } else if Instant::now() >= mediation.deadline || status.and_then(|s| s.code()) == Some(43)
         {
             let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n");
         } else {

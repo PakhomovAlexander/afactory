@@ -209,36 +209,34 @@ impl LocalGit<'_> {
     /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
     /// current run's own capture or an authorized parent/sibling run's Store-recorded origin
     /// attestation for the exact `tree_ref` and admitted `self.repository`.
-    fn resolve_attested_origin(
-        &self,
-        tree_ref: &str,
-    ) -> reducer::Result<(String, String, String)> {
+    fn resolve_attested_origin(&self, tree_ref: &str) -> reducer::Result<(String, String, String)> {
         let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
         let expected_issuer = format!("local-git:{}", self.repository);
-        let validate = |bytes: &[u8], expected_run_hash: &str| -> Option<(String, String, String)> {
-            let attested: Value = serde_json::from_slice(bytes).ok()?;
-            if attested.get("schema").and_then(Value::as_str)
-                != Some("afl/repo-origin-attestation@1")
-                || attested.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
-            {
-                return None;
-            }
-            let run_id = attested.get("run_id").and_then(Value::as_str)?;
-            let run_hash = digest(run_id.as_bytes());
-            if run_hash.trim_start_matches("sha256:") != expected_run_hash {
-                return None;
-            }
-            let repo_slug = attested.get("repo_slug").and_then(Value::as_str)?;
-            let origin_issuer = attested.get("origin_issuer").and_then(Value::as_str)?;
-            if repo_slug != self.repository || origin_issuer != expected_issuer {
-                return None;
-            }
-            Some((
-                run_id.to_owned(),
-                repo_slug.to_owned(),
-                origin_issuer.to_owned(),
-            ))
-        };
+        let validate =
+            |bytes: &[u8], expected_run_hash: &str| -> Option<(String, String, String)> {
+                let attested: Value = serde_json::from_slice(bytes).ok()?;
+                if attested.get("schema").and_then(Value::as_str)
+                    != Some("afl/repo-origin-attestation@1")
+                    || attested.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
+                {
+                    return None;
+                }
+                let run_id = attested.get("run_id").and_then(Value::as_str)?;
+                let run_hash = digest(run_id.as_bytes());
+                if run_hash.trim_start_matches("sha256:") != expected_run_hash {
+                    return None;
+                }
+                let repo_slug = attested.get("repo_slug").and_then(Value::as_str)?;
+                let origin_issuer = attested.get("origin_issuer").and_then(Value::as_str)?;
+                if repo_slug != self.repository || origin_issuer != expected_issuer {
+                    return None;
+                }
+                Some((
+                    run_id.to_owned(),
+                    repo_slug.to_owned(),
+                    origin_issuer.to_owned(),
+                ))
+            };
         // 1. Check current run's own origin attestation first.
         let own_hash = digest(self.run.as_bytes());
         let own_hash_hex = own_hash.trim_start_matches("sha256:");
@@ -252,10 +250,7 @@ impl LocalGit<'_> {
             return Ok(found);
         }
         // 2. Fall back to an authorized parent/captured origin attestation in the same Store.
-        let suffix = format!(
-            "-{}",
-            digest_name(parsed.digest).map_err(binding_error)?
-        );
+        let suffix = format!("-{}", digest_name(parsed.digest).map_err(binding_error)?);
         if let Ok(entries) = fs::read_dir(&self.state.0) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -266,8 +261,7 @@ impl LocalGit<'_> {
                 let Some(run_hash_hex) = rest.strip_suffix(&suffix) else {
                     continue;
                 };
-                if run_hash_hex.len() != 64
-                    || !run_hash_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                if run_hash_hex.len() != 64 || !run_hash_hex.bytes().all(|b| b.is_ascii_hexdigit())
                 {
                     continue;
                 }
