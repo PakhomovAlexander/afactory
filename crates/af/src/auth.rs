@@ -80,10 +80,10 @@ pub(crate) struct GrantScope {
     pub(crate) expires_at_ms: Option<i64>,
     /// `None` means unlimited token budget.
     pub(crate) token_budget: Option<u64>,
-    /// When `true`, require providers capable of enforcing a hard pre-inference token ceiling
-    /// (refusing subscription CLIs like `agy`/`codex` that only support soft per-attempt checks).
-    /// When `false` (default), token budgets are enforced at attempt boundaries (`soft_per_attempt`),
-    /// gating every launch against remaining budget and reconciling observed spend after each turn.
+    /// Always `true` whenever `token_budget.is_some()`: every finite grant budget requires
+    /// hard pre-inference token ceiling enforcement, refusing providers that cannot enforce
+    /// pre-inference token limits. Only explicitly unlimited grants (`token_budget: None`)
+    /// may authorize providers without hard pre-inference token caps.
     #[serde(default)]
     pub(crate) strict_token_ceiling: bool,
     /// `None` means unlimited USD cost (or subscription $0 providers).
@@ -191,15 +191,11 @@ pub(crate) struct GrantArgs {
     /// Lease duration (e.g. `30m`, `1h`, `8h`, `24h`, `7d`) [ignored with --standing]
     #[arg(long, default_value = "1h")]
     pub(crate) ttl: String,
-    /// Token budget (e.g. `500k`, `2M`, `10M`, `unlimited`). Enforced at attempt boundaries
-    /// (`soft_per_attempt`) by default so CLI subscription providers (`agy`, `codex`) can run
-    /// with finite budgets; pass `--strict-budget` to require hard pre-inference token caps.
+    /// Token budget (e.g. `500k`, `2M`, `10M`, `unlimited`). Finite budgets require hard
+    /// pre-inference token ceiling enforcement; pass `--tokens unlimited` (or `af auth yolo
+    /// --enable`) for providers that cannot enforce hard pre-inference token caps.
     #[arg(long, default_value = "2M")]
     pub(crate) tokens: String,
-    /// Require hard pre-inference token ceiling enforcement (refuses CLI subscription providers
-    /// such as `antigravity` and `codex-subscription` when `--tokens` is finite)
-    #[arg(long)]
-    pub(crate) strict_budget: bool,
     /// Optional USD cost cap across runs (e.g. `5.0`)
     #[arg(long)]
     pub(crate) max_cost_usd: Option<f64>,
@@ -773,7 +769,7 @@ fn cmd_grant(args: &GrantArgs) -> Result<(), String> {
         issued_at_ms: now,
         expires_at_ms,
         token_budget,
-        strict_token_ceiling: args.strict_budget,
+        strict_token_ceiling: token_budget.is_some(),
         max_cost_microusd,
         max_runs: None,
         note: args.note.clone(),
@@ -847,7 +843,7 @@ fn cmd_yolo(args: &YoloArgs) -> Result<(), String> {
         issued_at_ms: now,
         expires_at_ms: None,
         token_budget,
-        strict_token_ceiling: false,
+        strict_token_ceiling: token_budget.is_some(),
         max_cost_microusd: None,
         max_runs: None,
         note: Some("Standing YOLO auto-approve mode".into()),
@@ -904,10 +900,10 @@ fn grant_view(record: &GrantRecord, now: i64, active: bool) -> Value {
         "expires_at_ms": record.scope.expires_at_ms,
         "remaining_ms": remaining_ms,
         "token_budget": record.scope.token_budget,
-        "budget_enforcement": if record.scope.strict_token_ceiling {
+        "budget_enforcement": if record.scope.token_budget.is_some() {
             "strict"
         } else {
-            "soft_per_attempt"
+            "unlimited"
         },
         "tokens_used": record.tokens_used,
         "reserved_tokens": reserved_tokens,
@@ -942,10 +938,10 @@ fn emit_grant(record: &GrantRecord, now: i64, as_json: bool) -> Result<(), Strin
             .token_budget
             .map(format_tokens)
             .unwrap_or_else(|| "unlimited".into());
-        let enforcement_str = if record.scope.strict_token_ceiling {
+        let enforcement_str = if record.scope.token_budget.is_some() {
             "strict"
         } else {
-            "soft_per_attempt"
+            "unlimited"
         };
         println!(
             "Authorized {} [{}]  mode={}  providers={}  ttl={}  tokens={} ({})",
@@ -1294,12 +1290,31 @@ pub(crate) fn approve_once_interactive(
         issued_at_ms: now,
         expires_at_ms: Some(now + 3_600_000),
         token_budget,
-        strict_token_ceiling: false,
+        strict_token_ceiling: token_budget.is_some(),
         max_cost_microusd: None,
         max_runs: Some(1),
         note: Some(format!("approve-once for workflow `{workflow}`")),
     };
     issue_grant(scope)
+}
+
+fn bound_user_grant_from_record(
+    grant: &GrantRecord,
+    run_id: &str,
+    reserved_tokens: u64,
+    reserved_cost_microusd: Option<u64>,
+) -> BoundUserGrant {
+    BoundUserGrant {
+        grant_id: grant.scope.id.clone(),
+        run_id: run_id.to_owned(),
+        reserved_tokens,
+        reserved_cost_microusd,
+        strict_token_ceiling: grant.scope.token_budget.is_some(),
+        mode: grant.scope.mode,
+        providers: grant.scope.providers.clone(),
+        repositories: grant.scope.repositories.clone(),
+        expires_at_ms: grant.scope.expires_at_ms,
+    }
 }
 
 /// Atomically claim a run slot and reserve its bounded allowance against the best active
@@ -1365,18 +1380,8 @@ pub(crate) fn reserve_grant_for_run(
         created_at_ms: now,
         status: ReservationStatus::Active,
     });
-    let bound = BoundUserGrant {
-        grant_id: grant.scope.id.clone(),
-        run_id: run_id.to_owned(),
-        reserved_tokens,
-        reserved_cost_microusd,
-        strict_token_ceiling: grant.scope.token_budget.is_some()
-            && grant.scope.strict_token_ceiling,
-        mode: grant.scope.mode,
-        providers: grant.scope.providers.clone(),
-        repositories: grant.scope.repositories.clone(),
-        expires_at_ms: grant.scope.expires_at_ms,
-    };
+    let bound =
+        bound_user_grant_from_record(grant, run_id, reserved_tokens, reserved_cost_microusd);
     save_ledger(&dir, &ledger)?;
     Ok(Some(bound))
 }
@@ -1602,7 +1607,7 @@ mod tests {
             issued_at_ms: now,
             expires_at_ms: Some(now + 60_000),
             token_budget: Some(1_000),
-            strict_token_ceiling: false,
+            strict_token_ceiling: true,
             max_cost_microusd: None,
             max_runs: Some(1),
             note: None,
@@ -1648,5 +1653,109 @@ mod tests {
         assert_eq!(injected, 123_456_789);
         let real_after = now_ms().unwrap();
         assert!(real_after >= real_before);
+    }
+
+    #[test]
+    fn finite_grants_always_require_strict_token_ceiling_while_unlimited_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_root = dir.path().join("auth");
+        fs::create_dir(&auth_root).unwrap();
+        fs::set_permissions(
+            &auth_root,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+
+        let key = load_or_create_signing_key(&auth_root).unwrap();
+        let pub_b64 = URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes());
+        let now = 1_700_000_000_000i64;
+
+        // Even if a persisted legacy finite grant had strict_token_ceiling = false,
+        // finite token budgets always enforce strict_token_ceiling = true.
+        let finite_scope = GrantScope {
+            id: "grant-finite".into(),
+            kind: GrantKind::Session,
+            mode: GrantMode::ReadOnly,
+            providers: vec!["*".into()],
+            repositories: Vec::new(),
+            issued_at_ms: now,
+            expires_at_ms: Some(now + 60_000),
+            token_budget: Some(500_000),
+            strict_token_ceiling: false,
+            max_cost_microusd: None,
+            max_runs: None,
+            note: None,
+        };
+        let unlimited_scope = GrantScope {
+            id: "grant-unlimited".into(),
+            kind: GrantKind::Standing,
+            mode: GrantMode::All,
+            providers: vec!["*".into()],
+            repositories: Vec::new(),
+            issued_at_ms: now,
+            expires_at_ms: None,
+            token_budget: None,
+            strict_token_ceiling: false,
+            max_cost_microusd: None,
+            max_runs: None,
+            note: None,
+        };
+        let finite_rec = GrantRecord {
+            signature: sign_scope(&key, &finite_scope).unwrap(),
+            scope: finite_scope,
+            revoked: false,
+            revoked_at_ms: None,
+            tokens_used: 0,
+            cost_microusd_used: 0,
+            runs_used: 0,
+            recent_run_ids: Vec::new(),
+            reservations: Vec::new(),
+            reconciled_run_ids: Vec::new(),
+        };
+        let unlimited_rec = GrantRecord {
+            signature: sign_scope(&key, &unlimited_scope).unwrap(),
+            scope: unlimited_scope,
+            revoked: false,
+            revoked_at_ms: None,
+            tokens_used: 0,
+            cost_microusd_used: 0,
+            runs_used: 0,
+            recent_run_ids: Vec::new(),
+            reservations: Vec::new(),
+            reconciled_run_ids: Vec::new(),
+        };
+        assert_eq!(
+            grant_view(&finite_rec, now, true)["budget_enforcement"],
+            "strict"
+        );
+        assert_eq!(
+            grant_view(&unlimited_rec, now, true)["budget_enforcement"],
+            "unlimited"
+        );
+
+        let ledger = GrantLedger {
+            schema: LEDGER_SCHEMA.into(),
+            public_key: pub_b64,
+            grants: vec![finite_rec, unlimited_rec],
+        };
+        save_ledger(&auth_root, &ledger).unwrap();
+
+        let (loaded, _vk) = load_ledger(&auth_root).unwrap().unwrap();
+        let bound_finite =
+            bound_user_grant_from_record(&loaded.grants[0], "run-finite", 500_000, None);
+        assert!(
+            bound_finite.strict_token_ceiling,
+            "finite token grant must always bind with strict_token_ceiling = true"
+        );
+        let bound_unlimited = bound_user_grant_from_record(
+            &loaded.grants[1],
+            "run-unlimited",
+            DEFAULT_UNLIMITED_GRANT_CEILING_TOKENS,
+            None,
+        );
+        assert!(
+            !bound_unlimited.strict_token_ceiling,
+            "explicitly unlimited grant should not set strict_token_ceiling"
+        );
     }
 }

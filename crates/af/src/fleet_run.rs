@@ -6,9 +6,9 @@
 //! the final result and durable trace into `~/.local/state/af/afl/runs/<run_id>/`.
 
 use std::{
-    fs,
-    io::Write,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    fs::{self, OpenOptions},
+    io::{Read as _, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -144,21 +144,28 @@ fn fleet_run(args: &FleetRunArgs) -> i32 {
     }
 }
 
+const MAX_REMOTE_STDIN_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_stdin_inputs_object<R: std::io::Read>(reader: R) -> Result<Map<String, Value>, String> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_REMOTE_STDIN_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("reading stdin inputs: {e}"))?;
+    if buf.len() > MAX_REMOTE_STDIN_INPUT_BYTES {
+        return Err("stdin inputs exceed 16 MiB limit".to_string());
+    }
+    let text = String::from_utf8(buf).map_err(|e| format!("reading stdin inputs: {e}"))?;
+    serde_json::from_str::<Value>(&text)
+        .map_err(|e| format!("invalid stdin JSON: {e}"))?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "inputs JSON must be an object".to_string())
+}
+
 fn assemble_remote_inputs(args: &FleetRunArgs) -> Result<String, String> {
     let mut obj: Map<String, Value> = match &args.inputs {
-        Some(path) if path == Path::new("-") => {
-            use std::io::Read as _;
-            let mut buf = String::new();
-            std::io::stdin()
-                .take(16 * 1024 * 1024 + 1)
-                .read_to_string(&mut buf)
-                .map_err(|e| format!("reading stdin inputs: {e}"))?;
-            serde_json::from_str::<Value>(&buf)
-                .map_err(|e| format!("invalid stdin JSON: {e}"))?
-                .as_object()
-                .cloned()
-                .ok_or("inputs JSON must be an object")?
-        }
+        Some(path) if path == Path::new("-") => read_stdin_inputs_object(std::io::stdin())?,
         Some(path) => {
             let raw = fs::read_to_string(path)
                 .map_err(|e| format!("reading `{}`: {e}", path.display()))?;
@@ -381,6 +388,96 @@ struct RemoteStatus<'a> {
     display: &'a str,
 }
 
+fn persist_remote_trace(
+    root: &Path,
+    worker: &str,
+    run_id: &str,
+    trace_value: &Value,
+    pretty: &str,
+) -> Result<(), String> {
+    let afl_dir = crate::lang::admit_afl_state_dir(root, true)?;
+    let runs_dir = afl_dir.join("runs");
+    let mut dir_builder = fs::DirBuilder::new();
+    dir_builder.mode(0o700);
+    match dir_builder.create(&runs_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&runs_dir)
+                .map_err(|e| format!("inspecting `{}`: {e}", runs_dir.display()))?;
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "refusing to write remote trace into non-directory `{}`",
+                    runs_dir.display()
+                ));
+            }
+        }
+        Err(e) => return Err(format!("creating `{}`: {e}", runs_dir.display())),
+    }
+    let local_run_dir = runs_dir.join(run_id);
+    let trace_path = local_run_dir.join("trace.json");
+    match dir_builder.create(&local_run_dir) {
+        Ok(()) => {
+            let _ = fs::set_permissions(&local_run_dir, fs::Permissions::from_mode(0o700));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&trace_path)
+                .map_err(|e| format!("creating `{}`: {e}", trace_path.display()))?;
+            if let Err(e) = file.write_all(pretty.as_bytes()) {
+                let _ = fs::remove_file(&trace_path);
+                let _ = fs::remove_dir(&local_run_dir);
+                return Err(format!("writing `{}`: {e}", trace_path.display()));
+            }
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let dir_meta = fs::symlink_metadata(&local_run_dir)
+                .map_err(|e| format!("inspecting `{}`: {e}", local_run_dir.display()))?;
+            if !dir_meta.file_type().is_dir() {
+                return Err(format!(
+                    "refusing to overwrite existing local run `{run_id}` at `{}` with remote trace from `{worker}`",
+                    local_run_dir.display()
+                ));
+            }
+            let trace_meta = fs::symlink_metadata(&trace_path).map_err(|_| {
+                format!(
+                    "refusing to overwrite existing local run `{run_id}` at `{}` with remote trace from `{worker}`",
+                    local_run_dir.display()
+                )
+            })?;
+            if !trace_meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to overwrite existing local run `{run_id}` at `{}` with remote trace from `{worker}`",
+                    local_run_dir.display()
+                ));
+            }
+            let existing_raw = fs::read_to_string(&trace_path).map_err(|_| {
+                format!(
+                    "refusing to overwrite existing local run `{run_id}` at `{}` with remote trace from `{worker}`",
+                    local_run_dir.display()
+                )
+            })?;
+            let existing_val = serde_json::from_str::<Value>(&existing_raw).map_err(|_| {
+                format!(
+                    "refusing to overwrite existing local run `{run_id}` at `{}` with remote trace from `{worker}`",
+                    local_run_dir.display()
+                )
+            })?;
+            if existing_val == *trace_value {
+                Ok(())
+            } else {
+                Err(format!(
+                    "refusing to overwrite existing local run `{run_id}` at `{}` with conflicting remote trace from `{worker}`",
+                    local_run_dir.display()
+                ))
+            }
+        }
+        Err(e) => Err(format!("creating `{}`: {e}", local_run_dir.display())),
+    }
+}
+
 fn handle_remote_output(
     worker: &str,
     status: RemoteStatus<'_>,
@@ -410,26 +507,7 @@ fn handle_remote_output(
 
     // Save durable local copy of the remote trace under `~/.local/state/af/afl/runs/<run_id>/`.
     if let Some(root) = state_root {
-        let afl_dir = crate::lang::admit_afl_state_dir(root, true)?;
-        let runs_dir = afl_dir.join("runs");
-        let mut dir_builder = fs::DirBuilder::new();
-        dir_builder.mode(0o700);
-        match dir_builder.create(&runs_dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("creating `{}`: {e}", runs_dir.display())),
-        }
-        let local_run_dir = runs_dir.join(&trace.run_id);
-        match dir_builder.create(&local_run_dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("creating `{}`: {e}", local_run_dir.display())),
-        }
-        let _ = fs::set_permissions(&local_run_dir, fs::Permissions::from_mode(0o700));
-        let trace_path = local_run_dir.join("trace.json");
-        fs::write(&trace_path, &pretty)
-            .map_err(|e| format!("writing `{}`: {e}", trace_path.display()))?;
-        let _ = fs::set_permissions(&trace_path, fs::Permissions::from_mode(0o600));
+        persist_remote_trace(root, worker, &trace.run_id, &trace.value, &pretty)?;
     }
 
     if let Some(out) = out_path {
@@ -1164,5 +1242,140 @@ mod tests {
         .unwrap_err();
         assert!(ssh_err.contains("exited with status exit status: 255"));
         assert!(!out_path.exists());
+    }
+
+    #[test]
+    fn remote_trace_refuses_to_overwrite_existing_local_run_and_allows_identical_reimport() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let out_path = dir.path().join("out/conflict.json");
+        let run_id = format!("run-{}", "c".repeat(32));
+        let original = json!({
+            "schema": "afl/trace@1",
+            "run_id": run_id,
+            "status": "succeeded",
+            "duration_ms": 10,
+            "usage": {"tokens": 5, "unknown_usage": false, "retained_tokens": 0},
+            "outputs": {"result": "original"}
+        });
+        let original_bytes = serde_json::to_vec(&original).unwrap();
+
+        // First import creates the local trace record.
+        let code = handle_remote_output(
+            "worker-a",
+            RemoteStatus {
+                success: true,
+                code: Some(0),
+                display: "exit status: 0",
+            },
+            &original_bytes,
+            Some(&state_root),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let saved_trace = state_root.join("afl/runs").join(&run_id).join("trace.json");
+        let saved_before = fs::read_to_string(&saved_trace).unwrap();
+
+        // Re-importing the exact same immutable trace succeeds without corrupting it.
+        let repeat_code = handle_remote_output(
+            "worker-a",
+            RemoteStatus {
+                success: true,
+                code: Some(0),
+                display: "exit status: 0",
+            },
+            &original_bytes,
+            Some(&state_root),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(repeat_code, 0);
+        assert_eq!(fs::read_to_string(&saved_trace).unwrap(), saved_before);
+
+        // A conflicting remote trace claiming the same run_id must be refused without modifying
+        // the existing trace.json or writing --out.
+        let conflicting = serde_json::to_vec(&json!({
+            "schema": "afl/trace@1",
+            "run_id": run_id,
+            "status": "succeeded",
+            "duration_ms": 99,
+            "usage": {"tokens": 999, "unknown_usage": false, "retained_tokens": 0},
+            "outputs": {"result": "spoofed"}
+        }))
+        .unwrap();
+        let err = handle_remote_output(
+            "worker-evil",
+            RemoteStatus {
+                success: true,
+                code: Some(0),
+                display: "exit status: 0",
+            },
+            &conflicting,
+            Some(&state_root),
+            Some(&out_path),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("refusing to overwrite existing local run"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&saved_trace).unwrap(), saved_before);
+        assert!(!out_path.exists());
+
+        // An existing local run directory that has no trace.json yet must also be refused.
+        let partial_id = format!("run-{}", "d".repeat(32));
+        let partial_dir = state_root.join("afl/runs").join(&partial_id);
+        fs::create_dir_all(&partial_dir).unwrap();
+        let partial_payload = serde_json::to_vec(&json!({
+            "schema": "afl/trace@1",
+            "run_id": partial_id,
+            "status": "succeeded",
+            "duration_ms": 1,
+            "usage": {"tokens": 1, "unknown_usage": false, "retained_tokens": 0},
+            "outputs": {}
+        }))
+        .unwrap();
+        let partial_err = handle_remote_output(
+            "worker-evil",
+            RemoteStatus {
+                success: true,
+                code: Some(0),
+                display: "exit status: 0",
+            },
+            &partial_payload,
+            Some(&state_root),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            partial_err.contains("refusing to overwrite existing local run"),
+            "{partial_err}"
+        );
+        assert!(!partial_dir.join("trace.json").exists());
+    }
+
+    #[test]
+    fn remote_stdin_inputs_rejects_payloads_exceeding_16_mib() {
+        let valid = read_stdin_inputs_object(std::io::Cursor::new(br#"{"ok": true}"#)).unwrap();
+        assert_eq!(valid.get("ok"), Some(&json!(true)));
+
+        // Valid JSON object followed by trailing whitespace exceeding 16 MiB must be rejected,
+        // never silently truncated at the 16 MiB boundary.
+        let mut oversized = br#"{"ok": true}"#.to_vec();
+        oversized.resize(MAX_REMOTE_STDIN_INPUT_BYTES + 1, b' ');
+        let err = read_stdin_inputs_object(std::io::Cursor::new(oversized)).unwrap_err();
+        assert!(err.contains("16 MiB"), "{err}");
+
+        // Exactly 16 MiB is still accepted.
+        let mut exact = br#"{"ok": true}"#.to_vec();
+        exact.resize(MAX_REMOTE_STDIN_INPUT_BYTES, b' ');
+        let exact_obj = read_stdin_inputs_object(std::io::Cursor::new(exact)).unwrap();
+        assert_eq!(exact_obj.get("ok"), Some(&json!(true)));
     }
 }

@@ -443,7 +443,7 @@ impl Antigravity<'_> {
         if let Some(grant) = &self.live_grant {
             if grant.strict_token_ceiling {
                 return Err(Error::AgentDiagnostic(format!(
-                    "[E_HARD_TOKEN_CEILING_UNSUPPORTED] provider `{}` (`agy` CLI) cannot enforce a hard pre-inference token ceiling for strict-budget grant `{}`; omit `--strict-budget` for soft per-attempt enforcement, use `--tokens unlimited` / `af auth yolo --enable`, or use an HTTPS inference provider with hard budget enforcement",
+                    "[E_HARD_TOKEN_CEILING_UNSUPPORTED] provider `{}` (`agy` CLI) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
                     self.id, grant.grant_id
                 ))
                 .into());

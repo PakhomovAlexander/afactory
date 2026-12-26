@@ -2273,7 +2273,7 @@ impl BoundExecution {
                         host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
                     {
                         return Err(refused(format!(
-                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for strict-budget grant `{}`; omit `--strict-budget` for soft per-attempt enforcement, use `--tokens unlimited` / `af auth yolo --enable`, or use an HTTPS inference provider with hard budget enforcement",
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
                             env_provider.backend, bound.grant_id
                         )));
                     }
@@ -2328,7 +2328,7 @@ impl BoundExecution {
                         host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
                     {
                         return Err(refused(format!(
-                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for strict-budget grant `{}`; omit `--strict-budget` for soft per-attempt enforcement, use `--tokens unlimited` / `af auth yolo --enable`, or use an HTTPS inference provider with hard budget enforcement",
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
                             env_provider.backend, bound.grant_id
                         )));
                     }
@@ -2367,6 +2367,15 @@ impl BoundExecution {
                 } else if pin.environment.provider(id).is_some_and(|provider| {
                     provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
                 }) {
+                    if let Some(bound) =
+                        host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
+                            afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND,
+                            bound.grant_id
+                        )));
+                    }
                     let route = config
                         .claude_subscriptions
                         .get(id)
@@ -2385,6 +2394,19 @@ impl BoundExecution {
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
                 {
+                    if let Some(bound) =
+                        host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
+                        && let Some(env_provider) = pin.environment.provider(id)
+                        && !matches!(
+                            env_provider.budget_enforcement,
+                            crate::lang::config::BudgetEnforcement::Hard
+                        )
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
+                            env_provider.backend, bound.grant_id
+                        )));
+                    }
                     providers.insert(
                         id.to_owned(),
                         provider.declaration(
