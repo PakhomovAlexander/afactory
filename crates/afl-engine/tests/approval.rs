@@ -350,7 +350,7 @@ fn reference_requires_distinct_current_signers_for_protected_paths() {
             "expired",
             &late
         ),
-        Err(Error::Expired)
+        Err(Error::PendingExpired)
     ));
     assert_eq!(
         consume(

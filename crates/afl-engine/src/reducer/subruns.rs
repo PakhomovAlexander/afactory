@@ -347,19 +347,19 @@ impl Reducer<'_> {
                     .program
                     .reduce(store, id, child_state, None, Some(&child_exec));
                 // Pending effects must remain reachable through the child handoff.
-                if let Err(
-                    error @ (Error::Store(_)
-                    | Error::Json(_)
-                    | Error::Approval(_)
-                    | Error::PinMismatch
-                    | Error::SubrunCapacity
-                    | Error::Subrun(_)
-                    | Error::UnknownOutcome(_)
-                    | Error::UncertainDispatch { .. }),
-                ) = reduced
-                {
-                    return Err(error);
-                }
+                let reduced = match reduced {
+                    Err(error)
+                        if matches!(error, Error::Subrun(_))
+                            || error.stops_teardown()
+                                && !matches!(
+                                    error,
+                                    Error::Deadline | Error::ObligationUnsettled(_)
+                                ) =>
+                    {
+                        return Err(error);
+                    }
+                    other => other,
+                };
                 // Recheck cancellation and requester authority before recording the
                 // child's result. The last reducer frame may have started while live.
                 let (settled_at_ms, live) =

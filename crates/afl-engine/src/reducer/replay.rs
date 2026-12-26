@@ -32,6 +32,7 @@ pub(super) struct BindingReplay<'a> {
     pub(super) store: &'a Store,
     pub(super) effects: &'a [RunEffectRecord],
     pub(super) target: &'a EffectRequest,
+    pub(super) obligations: RefCell<Vec<FrameKey>>,
     pub(super) cleanups: RefCell<Vec<Cleanup>>,
     pub(super) hooks: RefCell<Vec<(String, State)>>,
 }
@@ -71,6 +72,7 @@ impl SourceExecution<'_> {
                 store,
                 effects,
                 target,
+                obligations: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
                 hooks: RefCell::new(Vec::new()),
             }),
@@ -86,11 +88,24 @@ impl Reducer<'_> {
             Err(error) if error.stops_teardown() => return Err(error),
             terminal => terminal,
         };
-        let cleanups = &self.replay.as_ref().expect("binding replay").cleanups;
-        let pop_cleanup = || cleanups.borrow_mut().pop();
+        let replay = self.replay.as_ref().expect("binding replay");
+        let run_id = &replay.source.binding.run.run_id;
+        for frame in replay.obligations.borrow().iter() {
+            if replay
+                .store
+                .obligation_settled(run_id, frame)?
+                .unwrap_or(false)
+            {
+                state.settled_obligations.insert(frame.clone());
+            }
+        }
+        let pop_cleanup = || replay.cleanups.borrow_mut().pop();
         let mut first_failure = None;
         while let Some(Cleanup { path, mut captured }) = pop_cleanup() {
             captured.settled.extend(state.settled.iter().cloned());
+            captured
+                .settled_obligations
+                .extend(state.settled_obligations.iter().cloned());
             match self.cleanup(ops, &path, &mut captured, &mut None) {
                 Err(Error::Invalid(REACHED_CALL)) => return Ok(()),
                 result => record_teardown_failure(&mut first_failure, result)?,
@@ -165,6 +180,10 @@ impl Reducer<'_> {
             .checkpoint(&replay.source.binding.run.run_id, frame)?
         {
             let checkpoint = Checkpoint::decode(&bytes)?;
+            replay
+                .obligations
+                .borrow_mut()
+                .extend(checkpoint.obligations.into_iter().map(|item| item.frame));
             replay.cleanups.borrow_mut().extend(checkpoint.cleanups);
             state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(Some(checkpoint.control));
@@ -259,15 +278,20 @@ mod tests {
 
     #[test]
     fn binding_replay_descends_into_completed_for_fold() {
-        check_binding_replay(false);
+        check_binding_replay(false, false);
     }
 
     #[test]
     fn binding_replay_restores_cleanups_and_continues_past_a_trap() {
-        check_binding_replay(true);
+        check_binding_replay(true, false);
     }
 
-    fn check_binding_replay(with_cleanups: bool) {
+    #[test]
+    fn binding_replay_gives_cleanups_live_obligation_settlement() {
+        check_binding_replay(true, true);
+    }
+
+    fn check_binding_replay(with_cleanups: bool, with_obligations: bool) {
         let source_afl = r#"afl 1
 import "@std/notify@1" as notify
 
@@ -351,7 +375,62 @@ workflow fold_replay {
 
         let mut state = Program::bind_ir(&ir, &inputs, &policy_val, &empty).unwrap();
         state.bind_actor(&run, &OwnerGroups::default()).unwrap();
-        let cleanups = if with_cleanups {
+        if with_obligations {
+            let opcode = |path: &str, op: &str, operands: serde_json::Value| {
+                serde_json::from_value::<afl_ir::Opcode>(json!({
+                    "path": path, "op": op, "operands": operands,
+                }))
+                .unwrap()
+            };
+            let live = vec![
+                opcode(
+                    "outer",
+                    "obligation",
+                    json!({"name": "outer", "on": "always"}),
+                ),
+                opcode(
+                    "chosen",
+                    "branch",
+                    json!({
+                        "subject": {"expression": {"literal": true}},
+                        "arms": [{"body": "chosen/body", "guard": {"literal": true}}],
+                    }),
+                ),
+                opcode(
+                    "chosen/body/inner",
+                    "obligation",
+                    json!({"name": "inner", "on": "always"}),
+                ),
+                opcode("finish", "cleanup", json!({"on": "always"})),
+                opcode(
+                    "chosen/body/end",
+                    "emit",
+                    json!({"expression": {"literal": true}}),
+                ),
+            ];
+            let rest = std::mem::replace(&mut ir.opcodes, live);
+            let program = Program {
+                ir,
+                closure_digest: String::new(),
+            };
+            assert_eq!(
+                program
+                    .reduce(&mut store, &run.run_id, state.clone(), None, None)
+                    .unwrap(),
+                crate::reducer::Outcome::Succeeded(json!({}))
+            );
+            ir = program.ir;
+            ir.opcodes.push(opcode(
+                "finish/check_settlement",
+                "require",
+                json!({
+                    "condition": {"settled": "outer"},
+                    "failure": {"action": "cancel", "reason": {"literal": "unsettled"}},
+                }),
+            ));
+            ir.opcodes.extend(rest);
+        }
+        let cleanups = if with_cleanups && !with_obligations {
             vec![
                 Cleanup {
                     path: "finish".into(),
@@ -366,7 +445,7 @@ workflow fold_replay {
             Vec::new()
         };
         let fold_cp = serde_json::to_vec(&Checkpoint {
-            schema: if with_cleanups {
+            schema: if !cleanups.is_empty() {
                 crate::reducer::CHECKPOINT_SCHEMA_WITH_CLEANUPS
             } else {
                 crate::reducer::CHECKPOINT_SCHEMA
@@ -456,10 +535,18 @@ workflow fold_replay {
                 store: &store,
                 effects: &[],
                 target: &target,
+                obligations: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
                 hooks: RefCell::new(Vec::new()),
             }),
         };
         reducer.replay_to_consumer(&ops, &mut state).unwrap();
+        if with_obligations {
+            assert!(
+                state
+                    .settled_obligations
+                    .contains(&FrameKey::new("fk1:chosen/body/inner").unwrap())
+            );
+        }
     }
 }

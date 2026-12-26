@@ -325,6 +325,7 @@ struct MonitorHost<'a> {
     settled_targets: Mutex<BTreeSet<String>>,
     settlement_unavailable: bool,
     decision_response: Mutex<Option<DecisionResponse>>,
+    decision_advance_ms: u64,
 }
 
 impl<'a> MonitorHost<'a> {
@@ -348,6 +349,7 @@ impl<'a> MonitorHost<'a> {
             settled_targets: Mutex::new(BTreeSet::new()),
             settlement_unavailable: false,
             decision_response: Mutex::new(None),
+            decision_advance_ms: 0,
         }
     }
 
@@ -424,7 +426,11 @@ impl Host for MonitorHost<'_> {
     }
 
     fn decision(&self, _prepared: &approval::PreparedDecision) -> Result<Option<DecisionResponse>> {
-        Ok(self.decision_response.lock().unwrap().take())
+        let response = self.decision_response.lock().unwrap().take();
+        if response.is_some() && self.decision_advance_ms != 0 {
+            self.advance_ms(self.decision_advance_ms);
+        }
+        Ok(response)
     }
 
     fn clock_contract(&self, operation: &str) -> Option<ClockContract> {
@@ -1654,6 +1660,15 @@ workflow watch_pr {
 
 #[test]
 fn approval_freshness_rejects_expiry_between_raw_utc_and_conservative_utc_hi() {
+    check_approval_expiry(false);
+}
+
+#[test]
+fn decision_expiring_between_clock_samples_finishes_teardown() {
+    check_approval_expiry(true);
+}
+
+fn check_approval_expiry(cross_during_resume: bool) {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
     let bob = SigningKey::from_bytes(&[33; 32]);
@@ -1781,11 +1796,16 @@ workflow gated_tag {
     };
     let obligation_frame = FrameKey::new("fk1:finish").unwrap();
     let cleanup_frame = FrameKey::new(format!("fk1:{}", path_to("cleanup_witness"))).unwrap();
-    for (run_id, checkpoint_choice, supply_response) in [
-        ("run-approval-slew", false, true),
-        ("run-expired-consumer-no-response", true, false),
-        ("run-expired-consumer-with-response", true, true),
-    ] {
+    let cases: &[(&str, bool, bool)] = if cross_during_resume {
+        &[("run-expiry-between-samples", false, true)]
+    } else {
+        &[
+            ("run-approval-slew", false, true),
+            ("run-expired-consumer-no-response", true, false),
+            ("run-expired-consumer-with-response", true, true),
+        ]
+    };
+    for &(run_id, checkpoint_choice, supply_response) in cases {
         let run = admit_run(
             &mut store,
             &fixture,
@@ -1821,14 +1841,19 @@ workflow gated_tag {
                 Err(ReduceError::DecisionRequired(path)) if path == "gate"
             ));
         }
-        let host = MonitorHost::new(
+        let mut host = MonitorHost::new(
             &trust,
             &pin,
             vec![],
             vec![Err(ReduceError::Invalid("obligation interrupted"))],
         );
         // Conservative UTC has expired the decision while raw UTC is still inside its TTL.
-        host.advance_ms(100_000);
+        if cross_during_resume {
+            // Cross the deadline after preparation and before verification.
+            host.decision_advance_ms = 100_000;
+        } else {
+            host.advance_ms(100_000);
+        }
         *host.decision_response.lock().unwrap() = supply_response.then(response);
         assert!(matches!(
             execute(&mut store, &host),

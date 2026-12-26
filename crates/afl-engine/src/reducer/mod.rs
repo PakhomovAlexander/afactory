@@ -43,6 +43,8 @@ pub enum Error {
     Reference(String),
     #[error("required AFL adapter unavailable for {0}")]
     AdapterUnavailable(String),
+    #[error("AFL host state is unavailable: {0}")]
+    HostUnavailable(String),
     #[error("AFL signed decision required at {0}")]
     DecisionRequired(String),
     #[error("AFL run awaits a signed decision")]
@@ -101,6 +103,7 @@ impl Error {
                 | Self::WaitingMonitor(_)
                 | Self::Suspended(_)
                 | Self::DecisionRequired(_)
+                | Self::HostUnavailable(_)
                 | Self::Store(_)
                 | Self::Json(_)
                 | Self::Invalid("checkpoint schema" | "checkpoint object encoding")
@@ -1082,6 +1085,12 @@ impl Reducer<'_> {
                         frame,
                         captured,
                     });
+                } else if let Some(replay) = &self.replay {
+                    let frame = state.frame(step.path)?;
+                    state
+                        .obligation_frames
+                        .insert(name.to_owned(), frame.clone());
+                    replay.obligations.borrow_mut().push(frame);
                 }
                 continue;
             }
@@ -1921,6 +1930,17 @@ pub(super) fn bench_root_from_args(
 mod checkpoint_tests {
     use super::*;
 
+    #[test]
+    fn unavailable_host_state_stops_teardown() {
+        let mut first_failure = None;
+        let error = Error::HostUnavailable("revocations".into());
+        assert!(matches!(
+            record_teardown_failure(&mut first_failure, Err(error)),
+            Err(Error::HostUnavailable(state)) if state == "revocations"
+        ));
+        assert!(first_failure.is_none());
+    }
+
     fn teardown_op(path: &str, opcode: &str, operands: Value) -> afl_ir::Opcode {
         serde_json::from_value(json!({
             "path": path, "op": opcode, "operands": operands,
@@ -2561,6 +2581,7 @@ workflow for_bench {
             store: &store,
             effects: &[],
             target: &target,
+            obligations: RefCell::new(Vec::new()),
             cleanups: RefCell::new(Vec::new()),
             hooks: RefCell::new(Vec::new()),
         };

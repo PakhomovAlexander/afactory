@@ -206,6 +206,8 @@ fn settle(
         && approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Pending
         && let Some(response) = host.decision(&prepared)?
     {
+        let (_, status) = approval::inspect(store, &key)?;
+        prepared.check_pending_expiry(&status, admission.now_ms)?;
         let outcome = approval::apply_structural_decision(
             store,
             &key,
@@ -217,12 +219,14 @@ fn settle(
             return Ok(Control::Cancelled(approval::DECLINED.into()));
         }
     }
-    if approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Denied {
+    let (_, status) = approval::inspect(store, &key)?;
+    if status == crate::storage::DecisionStatus::Denied {
         return Ok(Control::Cancelled(approval::DECLINED.into()));
     }
     if let Some(choice) = approval::structural_choice(store, &key, admission)? {
         return Ok(Control::Bind(json!({"choice": choice})));
     }
+    prepared.check_pending_expiry(&status, admission.now_ms)?;
     Err(Error::Waiting(key))
 }
 

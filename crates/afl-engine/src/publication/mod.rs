@@ -751,10 +751,17 @@ impl Publication<'_> {
             None
         };
 
-        let check = |sample: &LiveAdmission<'_>| -> Result<()> {
+        let check_pending_expiry = |store: &Store, now_ms| -> Result<()> {
+            let (_, status) = store
+                .decision(approval.key)?
+                .ok_or(approval::Error::Binding)?;
+            Ok(prepared.check_pending_expiry(&status, now_ms)?)
+        };
+        let check = |store: &Store, sample: &LiveAdmission<'_>| -> Result<()> {
             let admission = sample.admission();
             prepared.check_consumer(&current.consumer, &run, admission.trust)?;
             prepared.check_github_exclusions(&run, &current.sponsors, admission.trust)?;
+            check_pending_expiry(store, admission.now_ms)?;
             if !prepared.verify(choice, approval.signed, &run, &admission)? {
                 return Err(Error::Invalid("publication approval"));
             }
@@ -766,7 +773,7 @@ impl Publication<'_> {
         };
         let observation_started = Instant::now();
         let sampled = timing.sample()?;
-        check(&sampled)?;
+        check(store, &sampled)?;
         let mutation = if let Some(pr) = current.pr.clone() {
             Mutation::Merge {
                 target: MergeMutation {
@@ -800,10 +807,11 @@ impl Publication<'_> {
             Target::Open { .. } => MAX_OPEN_DISPATCH_AGE,
             Target::Merge { .. } => MAX_DISPATCH_AGE,
         };
-        let authorize_send = || {
+        let authorize_send = |store: &Store| {
             let live = timing.sample()?;
-            check(&live)?;
+            check(store, &live)?;
             let final_sample = timing.sample()?;
+            check_pending_expiry(store, final_sample.now_ms)?;
             prepared.remaining_ms(final_sample.now_ms)?;
             approval::check_run(
                 &run,
@@ -831,7 +839,7 @@ impl Publication<'_> {
         };
         // Signing can take time. Persist the newly signed bytes and consume the
         // vote together, so a crash before this point leaves no dispatch to reuse.
-        let reserving = authorize_send()?;
+        let reserving = authorize_send(store)?;
         let outcome = approval::consume_with_checkpoint(
             store,
             approval::Consumption {
@@ -872,7 +880,7 @@ impl Publication<'_> {
                     {
                         return Err(crate::storage::Error::RunFenced.into());
                     }
-                    authorize_send().map(drop)
+                    authorize_send(store).map(drop)
                 })
                 .or_else(uncertain)?;
         }

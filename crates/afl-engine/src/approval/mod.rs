@@ -296,7 +296,7 @@ impl PreparedDecision {
     }
 
     /// Check this decision's lifetime while `status` is still pending.
-    pub(crate) fn check_pending_expiry(&self, status: &DecisionStatus, now_ms: i64) -> Result<()> {
+    pub fn check_pending_expiry(&self, status: &DecisionStatus, now_ms: i64) -> Result<()> {
         check_pending_expiry(status, self.issued_at_ms.0, self.expires_at_ms(), now_ms)
     }
 
@@ -1077,7 +1077,8 @@ fn consume_inner(
     let (prepared, status) = inspect(store, request.key)?;
     let run = requester::read_root_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
-    let result = record_verified(
+    prepared.check_pending_expiry(&status, admission.now_ms)?;
+    record_verified(
         store,
         &prepared,
         &run,
@@ -1092,17 +1093,7 @@ fn consume_inner(
         admission,
         budget,
         budget.is_none() || !matches!(status, DecisionStatus::Consumed { .. }),
-    );
-    match result {
-        Err(Error::Expired)
-            if budget.is_some()
-                && status == DecisionStatus::Pending
-                && admission.now_ms >= prepared.expires_at_ms() =>
-        {
-            Err(Error::PendingExpired)
-        }
-        result => result,
-    }
+    )
 }
 
 struct VerifiedConsumption<'a> {
