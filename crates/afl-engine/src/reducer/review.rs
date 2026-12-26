@@ -206,12 +206,27 @@ impl<'a> Evidence<'a, '_> {
     }
 
     fn review_matches(&self, state: &State, receipt: &Receipt<'_>, diff: &Value) -> Result<bool> {
+        const EMPTY_DIFF_DIGEST: &str =
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         Ok(self.mounts(state, receipt)?.is_some_and(|mounts| {
-            mounts["diff_patch"]
-                .as_str()
-                .and_then(afl_ir::value::ArtifactRef::parse)
-                .is_some_and(|reference| {
-                    reference.media_type == "text/x-patch" && diff == reference.digest
+            if let Some(patch) = mounts.get("diff_patch") {
+                return patch
+                    .as_str()
+                    .and_then(afl_ir::value::ArtifactRef::parse)
+                    .is_some_and(|reference| {
+                        reference.media_type == "text/x-patch" && diff == reference.digest
+                    });
+            }
+            // Non-patch codebase research panels bind `worktree.empty_diff_digest`
+            // alongside at least one mounted source artifact (e.g., `code_slice`).
+            diff == EMPTY_DIFF_DIGEST
+                && mounts.as_object().is_some_and(|map| {
+                    map.values().any(|value| {
+                        value
+                            .as_str()
+                            .and_then(afl_ir::value::ArtifactRef::parse)
+                            .is_some()
+                    })
                 })
         }))
     }

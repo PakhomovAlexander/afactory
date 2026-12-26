@@ -16,7 +16,7 @@ use afl_engine::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::EffectRequest,
+    storage::{EffectRequest, MemoryScopeKey},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -213,7 +213,6 @@ impl Antigravity<'_> {
             || call.provider != Some(self.id)
             || call.operation != AGENT
             || call.pin.kind != DispatchKind::Provider
-            || !call.memory_bindings.is_empty()
             || call.placement.is_some()
             || call.timeout > Duration::from_millis(self.config.max_attempt_ms)
             || call
@@ -221,6 +220,13 @@ impl Antigravity<'_> {
                 .get("model")
                 .is_some_and(|model| model != &self.config.model)
         {
+            return Err(Error::PermitDenied.into());
+        }
+        if !call.memory_bindings.iter().all(|binding| {
+            binding.read_only
+                && MemoryScopeKey::parse(&binding.scope_key).is_ok()
+                && matches!(binding.kind.as_str(), "key_value" | "event_log")
+        }) {
             return Err(Error::PermitDenied.into());
         }
         if let Some(implementer) = &self.config.implementer {
@@ -468,6 +474,12 @@ impl Adapter for Antigravity<'_> {
             &mut arguments,
             request_limit,
             self.local_git.as_ref(),
+        )?;
+        context::append_captured_memory_snapshots(
+            &mut arguments,
+            &call.memory_bindings,
+            &call.memory_snapshots,
+            request_limit,
         )?;
         self.run_cli_turn(call, &arguments, deadline, request_limit, None)
     }
