@@ -293,6 +293,7 @@ impl Reducer<'_> {
                 }
                 let (prepared, status) = approval::inspect(store, key)?;
                 prepared.check_consumer(consumer, &exec.run, admission.trust)?;
+                prepared.check_pending_expiry(&status, admission.now_ms)?;
                 match status {
                     crate::storage::DecisionStatus::Denied => {
                         return Ok(Control::Cancelled(approval::DECLINED.into()));
@@ -364,6 +365,7 @@ impl Reducer<'_> {
                 obligations: Vec::new(),
                 drain_hooks: Vec::new(),
                 exit_bench_roots: BTreeMap::new(),
+                cleanups: Vec::new(),
             };
             store.issue_grant(
                 &record,

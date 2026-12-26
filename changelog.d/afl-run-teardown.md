@@ -1,0 +1,4 @@
+- Cancel AFL runs when a pending decision expires and run their terminal teardown.
+- Continue AFL teardown after step failures and preserve the original terminal outcome.
+- Include the recorded run ID when `af lang start` refuses to advance a run.
+- Run AFL cleanups in pure workflows and reached nested blocks, including after resume.

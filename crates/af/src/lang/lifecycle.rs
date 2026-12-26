@@ -183,6 +183,15 @@ pub(super) struct Failure {
     pub(super) message: String,
 }
 
+impl Failure {
+    fn for_run(mut self, run_id: &str) -> Self {
+        if self.exit == 3 {
+            self.message = format!("AFL run {run_id}: {}", self.message);
+        }
+        self
+    }
+}
+
 fn refused(error: impl ToString) -> Failure {
     Failure {
         exit: 3,
@@ -789,7 +798,8 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         host,
         slot.as_ref(),
         None,
-    )?
+    )
+    .map_err(|error| error.for_run(&context.run_id))?
     .execution_result(args.json, state, &store, export)
 }
 
@@ -1075,24 +1085,7 @@ fn advance<'a>(
                 .ok_or_else(|| refused(reducer::Error::DecisionRequired(path)))?;
             return decisions::status(store, &key, context, host);
         }
-        Err(
-            error @ (reducer::Error::Store(_)
-            | reducer::Error::Json(_)
-            | reducer::Error::Approval(_)
-            | reducer::Error::UnknownOutcome(_)
-            | reducer::Error::UncertainDispatch { .. }
-            | reducer::Error::Deadline
-            | reducer::Error::SubrunCapacity
-            | reducer::Error::Subrun(
-                afl_engine::subrun::Error::Store(_)
-                | afl_engine::subrun::Error::Json(_)
-                | afl_engine::subrun::Error::UnresolvedLaunch { .. },
-            )
-            | reducer::Error::PinMismatch),
-        ) => return Err(refused(error)),
-        Err(error) => TerminalOutcome::Failed {
-            reason: error.to_string(),
-        },
+        Err(error) => terminal_reducer_error(error)?,
     };
     let mut document = serde_json::to_value(&outcome).map_err(invalid)?;
     document["schema"] = json!(TERMINAL_SCHEMA);
@@ -1111,6 +1104,15 @@ fn advance<'a>(
         slot.complete()?;
     }
     Ok(Status::terminal(context, outcome))
+}
+
+fn terminal_reducer_error(error: reducer::Error) -> Result<TerminalOutcome> {
+    if error.stops_teardown() && !matches!(error, reducer::Error::ObligationUnsettled(_)) {
+        return Err(refused(error));
+    }
+    Ok(TerminalOutcome::Failed {
+        reason: error.to_string(),
+    })
 }
 
 fn load_run_pin(
@@ -1310,4 +1312,38 @@ pub(super) fn decide(args: &Decide) -> i32 {
 
 pub(super) fn restart(args: &Restart) -> i32 {
     restart::run(args)
+}
+
+#[cfg(test)]
+mod start_error_tests {
+    use super::{TerminalOutcome, invalid, refused, terminal_reducer_error};
+    use afl_engine::reducer::Error;
+
+    #[test]
+    fn a_refusal_after_start_admission_names_the_recorded_run() {
+        let refusal = refused("AFL decision expired").for_run("run-fixture");
+        assert_eq!(refusal.exit, 3);
+        assert_eq!(refusal.message, "AFL run run-fixture: AFL decision expired");
+
+        let failure = invalid("invalid output").for_run("run-fixture");
+        assert_eq!(failure.exit, 1);
+        assert_eq!(failure.message, "invalid output");
+    }
+
+    #[test]
+    fn invalid_checkpoints_are_refused_and_unsettled_obligations_are_terminal() {
+        for detail in ["checkpoint schema", "checkpoint object encoding"] {
+            let error = Error::Invalid(detail);
+            let message = error.to_string();
+            let Err(failure) = terminal_reducer_error(error) else {
+                panic!("expected a refusal for {detail}");
+            };
+            assert_eq!(failure.exit, 3);
+            assert_eq!(failure.message, message);
+        }
+        assert!(matches!(
+            terminal_reducer_error(Error::ObligationUnsettled("finish".into())),
+            Ok(TerminalOutcome::Failed { reason }) if reason.contains("finish")
+        ));
+    }
 }

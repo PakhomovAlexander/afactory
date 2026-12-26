@@ -1682,9 +1682,14 @@ allowed_ops = ["tag"]
 allowed_effect_classes = ["reconcilable_mutation"]
 protected_paths = []
 
+[packages."@std/notify@1"]
+allowed_ops = ["send"]
+allowed_effect_classes = ["idempotent_notify"]
+protected_paths = []
+
 [workflows.gated_tag]
 repositories = ["{REPO}"]
-allowed_ops = ["@af/git@1.tag@1"]
+allowed_ops = ["@af/git@1.tag@1", "{NOTIFY_OP}"]
 allow_self_approval = false
 quorum_group = "maintainers"
 minimum_quorum = 1
@@ -1707,6 +1712,7 @@ policy_admin_signatures = [{{ signer = "admin", signature = "{}" }}]
 
     let source = r#"afl 1
 import "@af/git@1" as git
+import "@std/notify@1" as notify
 
 workflow gated_tag {
   inputs {
@@ -1716,6 +1722,17 @@ workflow gated_tag {
   limits {
     max_active_wall: 10m
     max_wall: 20m
+  }
+  hook drained on_drain() for gated_tag {
+    let drain_witness = true
+  }
+  obligation finish(on: always) {
+    step finish_notice = call notify.send@1(
+      recipient: policy.maintainers, message: "obligation", timeout: 30s
+    )
+  }
+  cleanup(on: always) {
+    let cleanup_witness = true
   }
   step gate = decide(
     choice: ["approve", "reject"],
@@ -1749,56 +1766,107 @@ workflow gated_tag {
         },
     );
     let inputs = json!({"repo": REPO, "target_sha": "a".repeat(40)});
-    let policy = json!({"allowed_repos": [REPO]});
-    let mut store = Store::create(dir.path().join("store-approval.sqlite")).unwrap();
-    let run = admit_run(
-        &mut store,
-        &fixture,
-        &trust,
-        &program,
-        "gated_tag",
-        "run-approval-slew",
-        &inputs,
-        &policy,
-        &pin,
-    );
-
-    // Step 1: at t=0, prepare decision expiring at NOW_MS + 105_000ms.
-    let host0 = MonitorHost::new(&trust, &pin, vec![], vec![]);
-    let out0 = program
-        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host0)
-        .unwrap();
-    let Outcome::Waiting(key) = out0 else {
-        panic!("expected Outcome::Waiting, got {out0:?}");
+    let policy = json!({"allowed_repos": [REPO], "maintainers": [ALICE, bob_principal]});
+    let store_path = dir.path().join("store-approval.sqlite");
+    let mut store = Store::create(&store_path).unwrap();
+    let path_to = |name: &str| {
+        program
+            .ir()
+            .opcodes
+            .iter()
+            .find(|op| op.path.rsplit('/').next() == Some(name))
+            .unwrap()
+            .path
+            .as_str()
     };
-
-    // Inspect prepared decision and sign it with bob (distinct from requester alice).
-    let (prepared, _) = approval::inspect(&store, &key).unwrap();
-    let signing_bytes = prepared.signing_bytes("approve").unwrap();
-    let proof = sign_proof(bob_principal, &bob, &signing_bytes);
-    let signed = approval::SignedDecision {
-        schema: "afl/signed-decision@3".into(),
-        canonical_preimage_jcs: String::from_utf8(signing_bytes).unwrap(),
-        signatures: vec![proof],
-    };
-
-    // Advance boot + UTC by 100_000ms:
-    // raw utc = NOW_MS + 100_000 < expires_at_ms (NOW_MS + 105_000),
-    // BUT conservative utc_hi = NOW_MS + 100_000 + err_local(100_000, 100_500) = NOW_MS + 111_173 > expires_at_ms!
-    // Admission.now_ms MUST use conservative utc_hi and reject the expired decision!
-    let host1 = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
-    host1.advance_ms(100_000);
-    *host1.decision_response.lock().unwrap() = Some(DecisionResponse {
-        choice: "approve".into(),
-        receipt: signed,
-    });
-    let err = program
-        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host1)
-        .unwrap_err();
-    assert!(
-        matches!(err, ReduceError::Approval(approval::Error::Expired)),
-        "expected approval::Error::Expired when expiry falls between raw utc and conservative utc_hi, got {err:?}"
-    );
+    let obligation_frame = FrameKey::new("fk1:finish").unwrap();
+    let cleanup_frame = FrameKey::new(format!("fk1:{}", path_to("cleanup_witness"))).unwrap();
+    for (run_id, checkpoint_choice, supply_response) in [
+        ("run-approval-slew", false, true),
+        ("run-expired-consumer-no-response", true, false),
+        ("run-expired-consumer-with-response", true, true),
+    ] {
+        let run = admit_run(
+            &mut store,
+            &fixture,
+            &trust,
+            &program,
+            "gated_tag",
+            run_id,
+            &inputs,
+            &policy,
+            &pin,
+        );
+        let execute = |store: &mut Store, host: &MonitorHost<'_>| {
+            program.execute(store, &run.run_id, &inputs, &policy, &pin, host)
+        };
+        let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+        let Outcome::Waiting(key) = execute(&mut store, &host).unwrap() else {
+            panic!("expected a waiting decision");
+        };
+        let (prepared, _) = approval::inspect(&store, &key).unwrap();
+        let signing_bytes = prepared.signing_bytes("approve").unwrap();
+        let response = || DecisionResponse {
+            choice: "approve".into(),
+            receipt: approval::SignedDecision {
+                schema: "afl/signed-decision@3".into(),
+                signatures: vec![sign_proof(bob_principal, &bob, &signing_bytes)],
+                canonical_preimage_jcs: String::from_utf8(signing_bytes.clone()).unwrap(),
+            },
+        };
+        if checkpoint_choice {
+            *host.decision_response.lock().unwrap() = Some(response());
+            assert!(matches!(
+                execute(&mut store, &host),
+                Err(ReduceError::DecisionRequired(path)) if path == "gate"
+            ));
+        }
+        let host = MonitorHost::new(
+            &trust,
+            &pin,
+            vec![],
+            vec![Err(ReduceError::Invalid("obligation interrupted"))],
+        );
+        // Conservative UTC has expired the decision while raw UTC is still inside its TTL.
+        host.advance_ms(100_000);
+        *host.decision_response.lock().unwrap() = supply_response.then(response);
+        assert!(matches!(
+            execute(&mut store, &host),
+            Err(ReduceError::UncertainDispatch { frame, .. }) if frame == format!("fk1:{}", path_to("finish_notice"))
+        ));
+        assert!(store.checkpoint(run_id, &cleanup_frame).unwrap().is_none());
+        assert_eq!(
+            store.obligation_settled(run_id, &obligation_frame).unwrap(),
+            Some(false)
+        );
+        let mut resumed = Store::open(&store_path).unwrap();
+        let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+        host.advance_ms(100_000);
+        assert_eq!(
+            execute(&mut resumed, &host).unwrap(),
+            Outcome::Cancelled("decide_expired".into())
+        );
+        assert_eq!(
+            host.notify.call_frames(),
+            [format!("reconcile:fk1:{}", path_to("finish_notice"))]
+        );
+        assert_eq!(
+            resumed
+                .obligation_settled(run_id, &obligation_frame)
+                .unwrap(),
+            Some(true)
+        );
+        assert!(
+            resumed
+                .checkpoint(run_id, &cleanup_frame)
+                .unwrap()
+                .is_some()
+        );
+        let drain_frame =
+            FrameKey::new(format!("fk1:$drain/$hook/{}", path_to("drain_witness"))).unwrap();
+        assert!(resumed.checkpoint(run_id, &drain_frame).unwrap().is_some());
+        assert!(approval::inspect_receipt(&resumed, &key).unwrap().is_none());
+    }
 }
 
 #[test]

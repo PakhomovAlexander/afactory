@@ -89,7 +89,9 @@ The engine's `reducer::Program` API takes a loaded package closure and compiles 
 verified IR. It writes an `afl/structural-run@1` header that binds the IR and closure
 digests, input values, and policy values. Resume loads the recorded bindings
 and verifies the same program and closure digests. Completed structural frames
-use `afl/structural-checkpoint@6` records. Replay rejects earlier checkpoint identities.
+use `afl/structural-checkpoint@6` records, or `afl/structural-checkpoint@7` when the frame
+registered cleanups that its run still has to execute. Replay rejects earlier checkpoint
+identities.
 A completed frame records the pending obligations and drain hooks it registered,
 with captured bindings and epoch-qualified frame identity. Each captured state
 requires `decision_hook`, with explicit null outside a decision hook. Drain hooks
@@ -606,9 +608,9 @@ requires an observed cache count when cached input has a different price.
 The Pi route uses `soft_per_attempt` and requires the entire attempt reservation
 before opening the stream. When the run ceiling cannot fund the attempt, `af lang
 start` and `af lang resume` exit 3 with `AFL attempt exceeds the pinned run reservation`,
-prefixed by the pin digest on start and the run ID on resume. The host records no
-operation attempt for that refusal. An interrupted or incomplete turn retains its
-reservation on resume. The confined child exchanges a typed request and result
+prefixed by the pin digest and `AFL run <run ID>` on start and by the run ID on resume.
+The host records no operation attempt for that refusal. An interrupted or
+incomplete turn retains its reservation on resume. The confined child exchanges a typed request and result
 over the broker descriptor, while the bearer and signing key stay with the host.
 
 The requester challenge's run ID commits to the execution declarations and

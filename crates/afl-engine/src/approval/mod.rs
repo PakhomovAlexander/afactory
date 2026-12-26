@@ -52,6 +52,8 @@ pub enum Error {
     Challenge,
     #[error("AFL decision expired")]
     Expired,
+    #[error("AFL decision expired")]
+    PendingExpired,
     #[error("AFL decision binding differs from the prepared or current consumer")]
     Binding,
     #[error("AFL secure nonce generation failed")]
@@ -291,6 +293,11 @@ impl PreparedDecision {
 
     pub fn choices(&self) -> &BTreeSet<String> {
         &self.choices
+    }
+
+    /// Check this decision's lifetime while `status` is still pending.
+    pub(crate) fn check_pending_expiry(&self, status: &DecisionStatus, now_ms: i64) -> Result<()> {
+        check_pending_expiry(status, self.issued_at_ms.0, self.expires_at_ms(), now_ms)
     }
 
     pub fn expires_at_ms(&self) -> i64 {
@@ -825,12 +832,10 @@ fn prepare_inner(
                 if status != DecisionStatus::Denied {
                     current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
                 }
-                if status == DecisionStatus::Pending
-                    && (issued_at_ms < current.issued_at_ms.0
-                        || admission.now_ms >= current.preimage.expires_at_ms.0)
-                {
-                    return Err(Error::Expired);
+                if status == DecisionStatus::Pending {
+                    current.check_observed_issuance(issued_at_ms)?;
                 }
+                current.check_pending_expiry(&status, admission.now_ms)?;
             }
             Ok(Some(current))
         };
@@ -862,6 +867,24 @@ fn prepare_inner(
 }
 
 pub const STRUCTURAL_DECISION_OP: &str = "@std/control@1.decide@1";
+
+/// Check the pending decision's recorded lifetime during workflow advancement.
+pub fn check_pending_expiry(
+    status: &DecisionStatus,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    now_ms: i64,
+) -> Result<()> {
+    if *status == DecisionStatus::Pending {
+        if now_ms < issued_at_ms {
+            return Err(Error::Expired);
+        }
+        if now_ms >= expires_at_ms {
+            return Err(Error::PendingExpired);
+        }
+    }
+    Ok(())
+}
 
 pub fn waiting_decision(store: &Store, run: &str) -> Result<Option<DecisionKey>> {
     Ok(store.waiting_decision(run)?)
@@ -1054,7 +1077,7 @@ fn consume_inner(
     let (prepared, status) = inspect(store, request.key)?;
     let run = requester::read_root_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
-    record_verified(
+    let result = record_verified(
         store,
         &prepared,
         &run,
@@ -1069,7 +1092,17 @@ fn consume_inner(
         admission,
         budget,
         budget.is_none() || !matches!(status, DecisionStatus::Consumed { .. }),
-    )
+    );
+    match result {
+        Err(Error::Expired)
+            if budget.is_some()
+                && status == DecisionStatus::Pending
+                && admission.now_ms >= prepared.expires_at_ms() =>
+        {
+            Err(Error::PendingExpired)
+        }
+        result => result,
+    }
 }
 
 struct VerifiedConsumption<'a> {

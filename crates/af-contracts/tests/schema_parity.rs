@@ -1375,6 +1375,11 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
             // exercises both published schemas and the reader's version boundary.
             ("afl-sim-suite", vec![1, 2]),
             ("afl-sim-test-report", vec![1, 2]),
+            // afl_engine's reducer writes and reads both: v7 for a completed block that
+            // registered cleanups, v6 for every other record.
+            // run_teardown::a_second_store_handle_restores_the_completed_branch_cleanup
+            // exercises the v7 schema and its reader.
+            ("afl-structural-checkpoint", vec![6, 7]),
             // Provider-event containment and replay are covered by both wire generations below.
             ("cluster-direct-bundle", vec![4, 5]),
             ("performance-executor-request", vec![1, 2, 3]),
