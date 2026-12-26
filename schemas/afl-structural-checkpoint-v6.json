@@ -339,6 +339,12 @@
             "type": "string"
           }
         },
+        "value_trust": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "decision_hook": {
           "anyOf": [
             {
