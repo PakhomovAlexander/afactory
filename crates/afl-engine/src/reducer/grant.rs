@@ -282,10 +282,25 @@ impl Reducer<'_> {
         else {
             return Err(Error::Invalid("grant execution journal"));
         };
+        let inspect = |store: &crate::storage::Store,
+                       key: &DecisionKey,
+                       consumer: &Consumer,
+                       admission: &approval::Admission<'_>| {
+            if store
+                .current_decision_key(&key.run_id, &key.frame, &key.step_id)?
+                .as_ref()
+                != Some(key)
+            {
+                return Err(Error::Invalid("grant receipt is not the current decision"));
+            }
+            let (prepared, status) = approval::inspect(store, key)?;
+            prepared.check_consumer(consumer, &exec.run, admission.trust)?;
+            Ok((prepared, status))
+        };
         // Ask the host first: its answer must be checked against a later admission.
-        let response = match &key {
-            Some(key) => exec.with_admission(store, |store, admission, _| {
-                let (prepared, status) = approval::inspect(store, key)?;
+        let response = match key.as_ref().zip(consumer.as_ref()) {
+            Some((key, consumer)) => exec.with_admission(store, |store, admission, _| {
+                let (prepared, status) = inspect(store, key, consumer, admission)?;
                 prepared.check_pending_expiry(&status, admission.now_ms)?;
                 if status != crate::storage::DecisionStatus::Pending {
                     return Ok(None);
@@ -299,15 +314,7 @@ impl Reducer<'_> {
         };
         exec.with_admission(store, |store, admission, _| {
             let endorsement = if let Some((key, consumer)) = key.as_ref().zip(consumer.as_ref()) {
-                if store
-                    .current_decision_key(&key.run_id, &key.frame, &key.step_id)?
-                    .as_ref()
-                    != Some(key)
-                {
-                    return Err(Error::Invalid("grant receipt is not the current decision"));
-                }
-                let (prepared, status) = approval::inspect(store, key)?;
-                prepared.check_consumer(consumer, &exec.run, admission.trust)?;
+                let (prepared, status) = inspect(store, key, consumer, admission)?;
                 prepared.check_pending_expiry(&status, admission.now_ms)?;
                 match status {
                     crate::storage::DecisionStatus::Denied => {
