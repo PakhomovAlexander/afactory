@@ -289,34 +289,78 @@ impl Drop for BrokerReservationGuard {
 }
 
 #[cfg(target_os = "linux")]
+fn is_non_inference_setup_route(path_only: &str) -> bool {
+    path_only == "/v1internal:loadCodeAssist"
+}
+
+#[cfg(target_os = "linux")]
+fn validate_setup_request_body(body: &[u8]) -> std::result::Result<(), ()> {
+    if body.len() > 64 * 1024 {
+        return Err(());
+    }
+    if body.is_empty() {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| ())?;
+    if parsed.is_object() { Ok(()) } else { Err(()) }
+}
+
+/// Conservatively upper-bound the input tokens of a JSON request body (every UTF-8 byte is
+/// at most 1 BPE token, plus fixed protocol framing overhead) and enforce that
+/// `input_upper_bound + aggregate_output_tokens <= remaining_tokens` across all choices or
+/// candidates for every admitted inference POST route.
+#[cfg(target_os = "linux")]
 fn constrain_inference_request_body(
     path_only: &str,
     body: &[u8],
     remaining_tokens: u64,
 ) -> std::result::Result<Vec<u8>, ()> {
-    if remaining_tokens == 0 {
+    const INPUT_FRAMING_OVERHEAD_TOKENS: u64 = 32;
+    if remaining_tokens == 0 || body.is_empty() {
         return Err(());
     }
+    let input_upper_bound = (body.len() as u64).saturating_add(INPUT_FRAMING_OVERHEAD_TOKENS);
+    let max_aggregate_output = remaining_tokens
+        .checked_sub(input_upper_bound)
+        .filter(|&v| v > 0)
+        .ok_or(())?;
     let mut parsed: Value = serde_json::from_slice(body).map_err(|_| ())?;
     let obj = parsed.as_object_mut().ok_or(())?;
-    if path_only == "/v1/responses" {
+    if path_only == "/v1/responses" || path_only == "/backend-api/codex/responses" {
         match obj.get("max_output_tokens") {
             Some(v) => {
                 let n = v.as_u64().ok_or(())?;
-                if n == 0 || n > remaining_tokens {
+                if n == 0 || n > max_aggregate_output {
                     return Err(());
                 }
             }
             None => {
-                obj.insert("max_output_tokens".into(), Value::from(remaining_tokens));
+                obj.insert(
+                    "max_output_tokens".into(),
+                    Value::from(max_aggregate_output),
+                );
             }
         }
     } else if path_only == "/v1/chat/completions" {
+        let choices = match obj.get("n") {
+            Some(v) => {
+                let n = v.as_u64().ok_or(())?;
+                if n == 0 || n > 128 {
+                    return Err(());
+                }
+                n
+            }
+            None => 1,
+        };
+        let per_choice_max = max_aggregate_output / choices;
+        if per_choice_max == 0 {
+            return Err(());
+        }
         let mut had_cap = false;
         for key in ["max_completion_tokens", "max_tokens"] {
             if let Some(v) = obj.get(key) {
                 let n = v.as_u64().ok_or(())?;
-                if n == 0 || n > remaining_tokens {
+                if n == 0 || n > per_choice_max {
                     return Err(());
                 }
                 had_cap = true;
@@ -325,31 +369,80 @@ fn constrain_inference_request_body(
         if !had_cap {
             obj.insert(
                 "max_completion_tokens".into(),
-                Value::from(remaining_tokens),
+                Value::from(per_choice_max),
             );
         }
     } else if path_only.ends_with(":generateContent")
         || path_only.ends_with(":streamGenerateContent")
     {
-        let cfg = obj
+        let target_obj = if path_only.starts_with("/v1internal:") && obj.contains_key("request") {
+            obj.get_mut("request")
+                .and_then(Value::as_object_mut)
+                .ok_or(())?
+        } else {
+            obj
+        };
+        let cfg = target_obj
             .entry("generationConfig")
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
         let cfg_obj = cfg.as_object_mut().ok_or(())?;
+        let candidates = match cfg_obj.get("candidateCount") {
+            Some(v) => {
+                let c = v.as_u64().ok_or(())?;
+                if c == 0 || c > 128 {
+                    return Err(());
+                }
+                c
+            }
+            None => 1,
+        };
+        let per_candidate_max = max_aggregate_output / candidates;
+        if per_candidate_max == 0 {
+            return Err(());
+        }
         match cfg_obj.get("maxOutputTokens") {
             Some(v) => {
                 let n = v.as_u64().ok_or(())?;
-                if n == 0 || n > remaining_tokens {
+                if n == 0 || n > per_candidate_max {
                     return Err(());
                 }
             }
             None => {
-                cfg_obj.insert("maxOutputTokens".into(), Value::from(remaining_tokens));
+                cfg_obj.insert("maxOutputTokens".into(), Value::from(per_candidate_max));
             }
         }
     } else {
         return Err(());
     }
     serde_json::to_vec(&parsed).map_err(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn parse_broker_usage_settlement(
+    stderr_text: &str,
+    exit_ok: bool,
+    exceeded_budget: bool,
+) -> Option<u64> {
+    if !exit_ok || exceeded_budget {
+        return None;
+    }
+    let line = stderr_text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())?;
+    let parsed = serde_json::from_str::<Value>(line).ok()?;
+    if parsed.get("complete").and_then(Value::as_bool) != Some(true)
+        || parsed.get("saw_terminal_usage").and_then(Value::as_bool) != Some(true)
+    {
+        return None;
+    }
+    let inp = parsed.get("input_tokens").and_then(Value::as_u64)?;
+    let out_t = parsed.get("output_tokens").and_then(Value::as_u64)?;
+    let tot = parsed
+        .get("total_tokens")
+        .and_then(Value::as_u64)?
+        .max(inp.saturating_add(out_t));
+    Some(tot)
 }
 
 pub(super) struct CredentialMediation<'a> {
@@ -814,9 +907,12 @@ fn handle_mediated_http_request(
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
     };
-    // Atomically reserve the remaining Attempt token allowance BEFORE forwarding so
-    // concurrent sandbox inference calls cannot race past the Attempt ceiling.
-    let mut reservation_guard = if method == "POST" {
+    // Atomically reserve the remaining Attempt token allowance BEFORE forwarding inference
+    // POSTs so concurrent sandbox calls cannot race past the Attempt ceiling. Non-inference
+    // setup routes (e.g. /v1internal:loadCodeAssist) still fail closed if the budget is
+    // exhausted or unknown, and are validated separately without consuming inference tokens.
+    let setup_route = is_non_inference_setup_route(path_only);
+    let mut reservation_guard = if method == "POST" && !setup_route {
         let Some(reserved) = mediation.usage.try_reserve(mediation.max_tokens) else {
             let _ =
                 client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
@@ -830,6 +926,12 @@ fn handle_mediated_http_request(
             settled: false,
         })
     } else {
+        let snap = mediation.usage.snapshot();
+        if snap.budget_exceeded || snap.unknown_usage {
+            let _ =
+                client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+            return;
+        }
         None
     };
     let prev_reqs = mediation
@@ -851,7 +953,12 @@ fn handle_mediated_http_request(
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         return;
     }
-    if let Some(guard) = reservation_guard.as_ref() {
+    if setup_route {
+        if validate_setup_request_body(&body).is_err() {
+            let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            return;
+        }
+    } else if let Some(guard) = reservation_guard.as_ref() {
         let Ok(bounded_body) = constrain_inference_request_body(path_only, &body, guard.reserved)
         else {
             let _ =
@@ -926,10 +1033,21 @@ ctx.check_hostname = True
 ctx.verify_mode = ssl.CERT_REQUIRED
 conn_timeout = max(0.1, min(30.0, deadline - time.monotonic()))
 conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=conn_timeout)
-usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "saw_usage": False}
-def extract_usage(obj):
+usage = {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "total_tokens": 0,
+    "complete": False,
+    "saw_terminal_usage": False,
+}
+pending_sse_usage = None
+saw_done_marker = False
+saw_gemini_finish = False
+is_sse = False
+stream_completed = False
+def extract_complete_usage(obj):
     if not isinstance(obj, dict):
-        return
+        return None
     u = obj.get("usage")
     if isinstance(u, dict):
         inp = u.get("input_tokens")
@@ -939,33 +1057,45 @@ def extract_usage(obj):
         if out_t is None:
             out_t = u.get("completion_tokens")
         tot = u.get("total_tokens")
-        if inp is not None or out_t is not None or tot is not None:
-            i_v = int(inp or 0)
-            o_v = int(out_t or 0)
-            t_v = int(tot) if tot is not None else (i_v + o_v)
-            usage["input_tokens"] = max(usage["input_tokens"], i_v)
-            usage["output_tokens"] = max(usage["output_tokens"], o_v)
-            usage["total_tokens"] = max(usage["total_tokens"], t_v, i_v + o_v)
-            usage["saw_usage"] = True
+        if isinstance(inp, int) and isinstance(out_t, int) and inp >= 0 and out_t >= 0:
+            t_v = int(tot) if isinstance(tot, int) and tot >= 0 else (inp + out_t)
+            return (inp, out_t, max(t_v, inp + out_t))
     um = obj.get("usageMetadata")
     if isinstance(um, dict):
-        i_v = int(um.get("promptTokenCount") or 0)
-        o_v = int(um.get("candidatesTokenCount") or 0)
-        t_v = int(um.get("totalTokenCount") or (i_v + o_v))
-        if i_v or o_v or t_v:
-            usage["input_tokens"] = max(usage["input_tokens"], i_v)
-            usage["output_tokens"] = max(usage["output_tokens"], o_v)
-            usage["total_tokens"] = max(usage["total_tokens"], t_v, i_v + o_v)
-            usage["saw_usage"] = True
+        inp = um.get("promptTokenCount")
+        out_t = um.get("candidatesTokenCount")
+        tot = um.get("totalTokenCount")
+        if isinstance(inp, int) and inp >= 0 and (isinstance(out_t, int) or isinstance(tot, int)):
+            o_v = int(out_t) if isinstance(out_t, int) and out_t >= 0 else max(0, int(tot) - inp)
+            t_v = int(tot) if isinstance(tot, int) and tot >= 0 else (inp + o_v)
+            return (inp, o_v, max(t_v, inp + o_v))
     for key in ("response", "message"):
         sub = obj.get(key)
         if isinstance(sub, dict):
-            extract_usage(sub)
+            res = extract_complete_usage(sub)
+            if res is not None:
+                return res
+    return None
+def record_terminal_usage(triple):
+    i_v, o_v, t_v = triple
+    usage["input_tokens"] = max(usage["input_tokens"], i_v)
+    usage["output_tokens"] = max(usage["output_tokens"], o_v)
+    usage["total_tokens"] = max(usage["total_tokens"], t_v, i_v + o_v)
+    usage["saw_terminal_usage"] = True
+def has_gemini_finish(obj):
+    if not isinstance(obj, dict):
+        return False
+    cands = obj.get("candidates")
+    if isinstance(cands, list) and any(isinstance(c, dict) and c.get("finishReason") for c in cands):
+        return True
+    sub = obj.get("response")
+    return isinstance(sub, dict) and has_gemini_finish(sub)
 buf_text = bytearray()
 sse_line_buf = bytearray()
 is_gzip = False
 decomp = None
 def feed_sse_bytes(data):
+    global pending_sse_usage, saw_done_marker, saw_gemini_finish, is_sse
     sse_line_buf.extend(data)
     while True:
         nl = sse_line_buf.find(b"\n")
@@ -974,12 +1104,28 @@ def feed_sse_bytes(data):
         line = bytes(sse_line_buf[:nl]).rstrip(b"\r")
         del sse_line_buf[:nl + 1]
         if line.startswith(b"data:"):
+            is_sse = True
             payload = line[5:].strip()
-            if payload and payload != b"[DONE]":
+            if payload == b"[DONE]":
+                saw_done_marker = True
+            elif payload:
                 try:
-                    extract_usage(json.loads(payload.decode("utf-8", "ignore")))
+                    obj = json.loads(payload.decode("utf-8", "ignore"))
                 except Exception:
-                    pass
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ev_type = obj.get("type")
+                if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+                    res = extract_complete_usage(obj)
+                    if res is not None:
+                        record_terminal_usage(res)
+                else:
+                    if has_gemini_finish(obj):
+                        saw_gemini_finish = True
+                    res = extract_complete_usage(obj)
+                    if res is not None:
+                        pending_sse_usage = res
 try:
     conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
     resp = conn.getresponse()
@@ -992,6 +1138,8 @@ try:
             if kl == "content-encoding" and "gzip" in v.lower():
                 is_gzip = True
                 decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            if kl == "content-type" and "text/event-stream" in v.lower():
+                is_sse = True
             if kl in ("transfer-encoding", "connection", "content-length"):
                 continue
             out.write(f"{k}: {v}\r\n".encode("latin-1"))
@@ -1041,6 +1189,10 @@ try:
             pass
     if sse_line_buf:
         feed_sse_bytes(b"\n")
+    stream_completed = True
+    usage["complete"] = True
+    if is_sse and not usage["saw_terminal_usage"] and pending_sse_usage is not None and (saw_done_marker or saw_gemini_finish):
+        record_terminal_usage(pending_sse_usage)
     if client_open:
         try:
             out.write(b"0\r\n\r\n")
@@ -1049,8 +1201,10 @@ try:
             pass
 finally:
     try:
-        if not usage["saw_usage"] and buf_text:
-            extract_usage(json.loads(buf_text.decode("utf-8", "ignore")))
+        if stream_completed and not is_sse and not usage["saw_terminal_usage"] and buf_text:
+            res = extract_complete_usage(json.loads(buf_text.decode("utf-8", "ignore")))
+            if res is not None:
+                record_terminal_usage(res)
     except Exception:
         pass
     try:
@@ -1137,31 +1291,12 @@ finally:
     let status = child.wait().ok();
     watchdog_done.store(true, Ordering::SeqCst);
     let _ = watchdog.join();
-    // Settle ONLY authenticated provider usage as observed usage. If a forwarded inference
-    // call completed, failed, or was cancelled without verified provider usage, retain the
-    // full outstanding reservation and mark usage unknown (fail closed) — NEVER substitute
-    // a byte-based estimate as observed usage.
-    let parsed_usage = stderr_text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|parsed| parsed.get("saw_usage").and_then(Value::as_bool) == Some(true))
-        .map(|parsed| {
-            let inp = parsed
-                .get("input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let out_t = parsed
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            parsed
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .max(inp.saturating_add(out_t))
-        });
+    // Settle ONLY authenticated terminal provider usage from a cleanly completed response.
+    // If a forwarded inference call timed out, was truncated, exited non-zero, or emitted
+    // only partial usage without completion, retain the full outstanding reservation and
+    // mark usage unknown (fail closed).
+    let exit_ok = status.is_some_and(|s| s.success());
+    let parsed_usage = parse_broker_usage_settlement(&stderr_text, exit_ok, exceeded_budget);
     if let Some(guard) = reservation_guard {
         if let Some(tot) = parsed_usage {
             guard.settle_verified(tot);
@@ -3163,23 +3298,79 @@ for bad_req in (
     #[test]
     fn constrain_inference_request_body_enforces_remaining_budget() {
         let body = br#"{"model":"gpt-5","input":"hi"}"#;
-        let bounded = constrain_inference_request_body("/v1/responses", body, 250).unwrap();
-        let v: Value = serde_json::from_slice(&bounded).unwrap();
-        assert_eq!(v["max_output_tokens"], 250);
+        let expected_out = 250 - (body.len() as u64 + 32);
 
-        let over = br#"{"model":"gpt-5","input":"hi","max_output_tokens":300}"#;
+        // Both /v1/responses and /backend-api/codex/responses must be bounded identically.
+        for path in ["/v1/responses", "/backend-api/codex/responses"] {
+            let bounded = constrain_inference_request_body(path, body, 250).unwrap();
+            let v: Value = serde_json::from_slice(&bounded).unwrap();
+            assert_eq!(v["max_output_tokens"], expected_out);
+        }
+
+        // Input whose conservative upper bound exceeds remaining_tokens is refused.
+        assert!(constrain_inference_request_body("/backend-api/codex/responses", body, 40).is_err());
+
+        let over = br#"{"model":"gpt-5","input":"hi","max_output_tokens":200}"#;
         assert!(constrain_inference_request_body("/v1/responses", over, 250).is_err());
 
-        let gem = br#"{"contents":[{"parts":[{"text":"hi"}]}]}"#;
+        // Chat completions with multiple choices (n=3) must bound aggregate output across all choices.
+        let chat = br#"{"model":"gpt-5","messages":[],"n":3}"#;
+        let chat_rem_out = 400 - (chat.len() as u64 + 32);
+        let chat_bounded = constrain_inference_request_body("/v1/chat/completions", chat, 400).unwrap();
+        let cv: Value = serde_json::from_slice(&chat_bounded).unwrap();
+        assert_eq!(cv["max_completion_tokens"], chat_rem_out / 3);
+        let chat_over = br#"{"model":"gpt-5","messages":[],"n":3,"max_completion_tokens":150}"#;
+        assert!(constrain_inference_request_body("/v1/chat/completions", chat_over, 400).is_err());
+
+        // Gemini standard and Cloud Code Assist (/v1internal:...) routes + candidateCount.
+        let gem = br#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":2}}"#;
+        let gem_rem_out = 300 - (gem.len() as u64 + 32);
         let gem_bounded = constrain_inference_request_body(
             "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
             gem,
-            128,
+            300,
         )
         .unwrap();
         let gv: Value = serde_json::from_slice(&gem_bounded).unwrap();
-        assert_eq!(gv["generationConfig"]["maxOutputTokens"], 128);
+        assert_eq!(gv["generationConfig"]["maxOutputTokens"], gem_rem_out / 2);
+
+        let cca = br#"{"project":"p","request":{"contents":[{"parts":[{"text":"hi"}]}]}}"#;
+        let cca_rem_out = 300 - (cca.len() as u64 + 32);
+        let cca_bounded =
+            constrain_inference_request_body("/v1internal:streamGenerateContent", cca, 300).unwrap();
+        let ccav: Value = serde_json::from_slice(&cca_bounded).unwrap();
+        assert_eq!(
+            ccav["request"]["generationConfig"]["maxOutputTokens"],
+            cca_rem_out
+        );
+
+        // Non-inference setup route /v1internal:loadCodeAssist is accepted by setup validator.
+        assert!(is_non_inference_setup_route("/v1internal:loadCodeAssist"));
+        assert!(validate_setup_request_body(br#"{"metadata":{"ideType":"CLI"}}"#).is_ok());
+        assert!(validate_setup_request_body(b"not-json").is_err());
 
         assert!(constrain_inference_request_body("/v1/responses", b"not-json", 250).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_or_interrupted_stream_usage_retains_unknown_reservation() {
+        let partial = r#"{"input_tokens":50,"output_tokens":0,"total_tokens":50,"complete":false,"saw_terminal_usage":false}"#;
+        assert_eq!(parse_broker_usage_settlement(partial, true, false), None);
+
+        let interrupted_after_usage = r#"{"input_tokens":50,"output_tokens":20,"total_tokens":70,"complete":false,"saw_terminal_usage":true}"#;
+        assert_eq!(
+            parse_broker_usage_settlement(interrupted_after_usage, false, false),
+            None
+        );
+
+        let budget_hit = r#"{"input_tokens":50,"output_tokens":20,"total_tokens":70,"complete":true,"saw_terminal_usage":true}"#;
+        assert_eq!(parse_broker_usage_settlement(budget_hit, true, true), None);
+
+        let clean_terminal = r#"{"input_tokens":50,"output_tokens":20,"total_tokens":70,"complete":true,"saw_terminal_usage":true}"#;
+        assert_eq!(
+            parse_broker_usage_settlement(clean_terminal, true, false),
+            Some(70)
+        );
     }
 }
