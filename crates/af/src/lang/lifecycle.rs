@@ -600,10 +600,6 @@ pub(super) fn trust_dev_init(args: &TrustDevInit) -> i32 {
     finish("trust-dev-init", &args.out, args.json, host::init(args))
 }
 
-pub(super) fn internal_confined_worker(schema: &Path, provider: &str) -> i32 {
-    provider::confined_transport::run_internal_confined_worker(schema, provider)
-}
-
 pub(super) fn pin(args: &PinArgs) -> i32 {
     let run = || {
         let absolute = |path: &Path| fs::canonicalize(path).map_err(refused);

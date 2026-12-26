@@ -95,6 +95,7 @@ pub(super) fn probe_kernel_confinement(
 /// `<attempt_root>` via a kernel read-only bind mount (`--ro-bind`), a private writable
 /// `$TMPDIR`, and minimal system runtime binaries/libs. Zero provider homes, auth sockets,
 /// or network namespaces are shared with the confined process or its descendants.
+#[cfg(test)]
 pub(super) fn build_confined_command(
     program: &Path,
     workspace: &MaterializedWorkspace,
@@ -104,6 +105,149 @@ pub(super) fn build_confined_command(
 ) -> Result<std::process::Command, Error> {
     probe_kernel_confinement(workspace, scratch, deadline, cancellation)?;
     build_confined_command_raw(program, workspace, scratch)
+}
+
+/// Build a fail-closed OS-confined Linux `bwrap` command for native subscription CLIs
+/// (`codex-cli`, `agy-cli`) executing directly inside the materialized read-only workspace.
+///
+/// Binds ONLY:
+/// - `<attempt_root>` read-only (`--ro-bind`),
+/// - minimal system runtime paths + TLS/DNS files (never `/etc/af`, `runs.sqlite`, or sibling attempts),
+/// - private ephemeral writable `$TMPDIR` (`scratch`),
+/// - admitted provider CLI home/auth profile (`rw_binds`), and
+/// - required read-only helper/binary paths (`ro_binds`).
+///
+/// Retains `--share-net` so native subscription CLIs can reach their model API over HTTPS
+/// while CLI-level web/MCP/write tools remain disabled and `Transcript::parse` enforces
+/// default-deny allowlists as defense in depth.
+pub(super) fn build_native_cli_confined_command(
+    program: &Path,
+    workspace: &MaterializedWorkspace,
+    scratch: &Path,
+    ro_binds: &[&Path],
+    rw_binds: &[&Path],
+    env_vars: &[(&str, &std::ffi::OsStr)],
+    deadline: Instant,
+    cancellation: &AtomicBool,
+) -> Result<std::process::Command, Error> {
+    probe_kernel_confinement(workspace, scratch, deadline, cancellation)?;
+    #[cfg(target_os = "linux")]
+    {
+        let bwrap = Path::new("/usr/bin/bwrap");
+        if !bwrap.is_file() {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
+                    .into(),
+            ));
+        }
+        let mut cmd = std::process::Command::new(bwrap);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", scratch)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1");
+        for (key, val) in env_vars {
+            cmd.env(key, val);
+        }
+        cmd.args([
+            "--unshare-all",
+            "--share-net",
+            "--die-with-parent",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--ro-bind-try",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind-try",
+            "/etc/ssl",
+            "/etc/ssl",
+            "--ro-bind-try",
+            "/etc/ca-certificates",
+            "/etc/ca-certificates",
+            "--ro-bind-try",
+            "/etc/resolv.conf",
+            "/etc/resolv.conf",
+            "--ro-bind-try",
+            "/etc/hosts",
+            "/etc/hosts",
+            "--ro-bind-try",
+            "/etc/nsswitch.conf",
+            "/etc/nsswitch.conf",
+            "--ro-bind-try",
+            "/etc/passwd",
+            "/etc/passwd",
+            "--ro-bind-try",
+            "/etc/group",
+            "/etc/group",
+        ])
+        .arg("--ro-bind")
+        .arg(&workspace.root_path)
+        .arg(&workspace.root_path);
+
+        let mut seen = BTreeSet::new();
+        seen.insert(workspace.root_path.clone());
+        for path in ro_binds {
+            if !path.starts_with("/usr/")
+                && !path.starts_with("/bin/")
+                && path.exists()
+                && seen.insert(path.to_path_buf())
+            {
+                cmd.arg("--ro-bind").arg(path).arg(path);
+            }
+        }
+        let mut scratch_covered = false;
+        for path in rw_binds {
+            if path.exists() && seen.insert(path.to_path_buf()) {
+                if scratch.starts_with(path) {
+                    scratch_covered = true;
+                }
+                cmd.arg("--bind").arg(path).arg(path);
+            }
+        }
+        if !scratch_covered && seen.insert(scratch.to_path_buf()) {
+            cmd.arg("--bind").arg(scratch).arg(scratch);
+        }
+        if !program.starts_with("/usr/")
+            && !program.starts_with("/bin/")
+            && seen.insert(program.to_path_buf())
+        {
+            cmd.arg("--ro-bind").arg(program).arg(program);
+        }
+        cmd.arg("--chdir")
+            .arg(&workspace.cwd)
+            .arg("--")
+            .arg(program);
+        Ok(cmd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            program,
+            workspace,
+            scratch,
+            ro_binds,
+            rw_binds,
+            env_vars,
+            deadline,
+            cancellation,
+        );
+        Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_MOUNT_ERROR: kernel confinement wrapper is not available on this OS"
+                .into(),
+        ))
+    }
 }
 
 fn build_confined_command_raw(

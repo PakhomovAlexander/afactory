@@ -61,8 +61,6 @@ pub(in crate::lang::lifecycle) struct Configuration {
     codex_implementer: Option<implementer::Configuration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_mode_host_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    confined_transport: Option<PathBuf>,
 }
 
 impl Configuration {
@@ -342,176 +340,36 @@ impl Subscription<'_> {
             deadline,
             call.cancellation,
         )?;
-        if let Some(ws) = &workspace {
-            let target_schema = schema_override.unwrap_or(&config.result_schema);
-            let max_req = request_limit.min(af_connector::protocol::MAX_FRAME_BYTES - 1024);
-            let mut turn_idx = 0_usize;
-            let outcome = super::confined_transport::run_confined_with_host_transport(
-                "codex_subscription",
-                config.confined_transport.as_deref(),
+        let mut command = if let Some(ws) = &workspace {
+            let mut ro_binds = Vec::new();
+            if let Some(parent) = config.executable.parent() {
+                ro_binds.push(parent);
+            }
+            let rw_binds = [config.codex_home.as_path()];
+            let env_vars = [
+                ("HOME", scratch.path().as_os_str()),
+                ("CODEX_HOME", config.codex_home.as_os_str()),
+            ];
+            let mut confined = super::filesystem::build_native_cli_confined_command(
+                &config.executable,
                 ws,
-                &prompt,
-                target_schema,
-                max_req,
-                input_limit,
-                config.max_output_tokens,
-                config.max_output_tokens,
-                config.max_stream_bytes,
+                scratch.path(),
+                &ro_binds,
+                &rw_binds,
+                &env_vars,
                 deadline,
                 call.cancellation,
-                |turn_prompt, turn_schema, remaining_input, remaining_output| {
-                    turn_idx += 1;
-                    let turn_schema_path =
-                        scratch.path().join(format!("turn-schema-{turn_idx}.json"));
-                    let turn_schema_bytes = serde_json::to_vec(turn_schema).map_err(|_| {
-                        super::confined_transport::HostTurnError::from(Error::InvalidDeclaration)
-                    })?;
-                    fs::write(&turn_schema_path, &turn_schema_bytes).map_err(|_| {
-                        super::confined_transport::HostTurnError::from(
-                            Error::ConfinementUnavailable,
-                        )
-                    })?;
-                    let mut host_cmd = self.command(scratch.path());
-                    host_cmd
-                        .args([
-                            "--ask-for-approval",
-                            "never",
-                            "-c",
-                            "model_provider=\"openai\"",
-                            "-c",
-                            "web_search=\"disabled\"",
-                            "-c",
-                            "mcp_servers={}",
-                            "-c",
-                            "plugins={}",
-                            "-c",
-                            "project_doc_max_bytes=0",
-                            "-c",
-                            "analytics.enabled=false",
-                            "-c",
-                            "otel.exporter=\"none\"",
-                            "-c",
-                            "otel.metrics_exporter=\"none\"",
-                            "-c",
-                            "otel.trace_exporter=\"none\"",
-                            "-c",
-                            "features.goals=false",
-                            "-c",
-                            "features.memories=false",
-                            "-c",
-                            "features.shell_tool=false",
-                            "-c",
-                            "features.shell_snapshot=false",
-                            "-c",
-                            "features.hooks=false",
-                            "-c",
-                            "features.apps=false",
-                            "-c",
-                            "features.multi_agent=false",
-                            "-c",
-                            "features.view_image=false",
-                            "-c",
-                            "features.code_mode=false",
-                            "-c",
-                            "features.code_mode_host=false",
-                            "exec",
-                            "--json",
-                            "--ephemeral",
-                            "--ignore-user-config",
-                            "--ignore-rules",
-                            "--skip-git-repo-check",
-                            "--sandbox",
-                            "read-only",
-                            "--model",
-                        ])
-                        .arg(&config.model)
-                        .arg("-c")
-                        .arg(format!("model_reasoning_effort={:?}", config.effort))
-                        .arg("--output-schema")
-                        .arg(&turn_schema_path)
-                        .arg("-");
-                    let capture = run_supervised_captured_bounded_until(
-                        &mut host_cmd,
-                        Some(turn_prompt.as_bytes().to_vec()),
-                        deadline,
-                        ExitPolicy::KillProcessGroup,
-                        Some(call.cancellation),
-                        config.max_stream_bytes,
-                    );
-                    let transcript = Transcript::parse(&capture.stdout, false);
-                    let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
-                        && !capture.truncation.is_truncated()
-                        && !transcript.invalid
-                        && transcript.completed;
-                    let confirmed_turn_usage = (!capture.truncation.is_truncated())
-                        .then_some(transcript.usage)
-                        .flatten();
-                    if !clean_turn {
-                        let error = if let Some(diagnostic) = exec_turn_failure_diagnostic(
-                            "Codex",
-                            &capture.status,
-                            &capture.stderr,
-                            Some(NATIVE_CODEX_HINT),
-                        ) {
-                            Error::AgentDiagnostic(diagnostic)
-                        } else {
-                            Error::InvalidResult
-                        };
-                        return Err(super::confined_transport::HostTurnError {
-                            error,
-                            observed_usage: confirmed_turn_usage,
-                        });
-                    }
-                    let (input_tokens, output_tokens) =
-                        transcript
-                            .usage
-                            .ok_or(super::confined_transport::HostTurnError {
-                                error: Error::InvalidResult,
-                                observed_usage: None,
-                            })?;
-                    if input_tokens > remaining_input || output_tokens > remaining_output {
-                        return Err(super::confined_transport::HostTurnError {
-                            error: Error::InvalidResult,
-                            observed_usage: Some((input_tokens, output_tokens)),
-                        });
-                    }
-                    let reply =
-                        transcript
-                            .reply
-                            .ok_or(super::confined_transport::HostTurnError {
-                                error: Error::InvalidResult,
-                                observed_usage: Some((input_tokens, output_tokens)),
-                            })?;
-                    Ok(super::confined_transport::HostTurnResult {
-                        reply,
-                        input_tokens,
-                        output_tokens,
-                    })
-                },
-            );
-            let result = (|| {
-                let exec = outcome.result?;
-                if exec.reply.len() > config.max_result_bytes
-                    || af_telemetry::redact::carries_auth_material(exec.reply.as_bytes())
-                {
-                    return Err(Error::InvalidResult.into());
-                }
-                let value: Value =
-                    serde_json::from_str(&exec.reply).map_err(|_| Error::InvalidResult)?;
-                let valid = match schema_override {
-                    Some(override_schema) => jsonschema::validator_for(override_schema)
-                        .map_err(|_| Error::InvalidDeclaration)?
-                        .is_valid(&value),
-                    None => self.schema.is_valid(&value),
-                };
-                if !valid {
-                    return Err(Error::InvalidResult.into());
-                }
-                Ok(value)
-            })();
-            return super::with_observed_usage(result, outcome.observed_usage);
-        }
-        let mut command = self.command(scratch.path());
+            )?;
+            confined.args([
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
+                "-c",
+                "forced_login_method=\"chatgpt\"",
+            ]);
+            confined
+        } else {
+            self.command(scratch.path())
+        };
         let active_schema_path = schema_path;
         command
             .args([
@@ -620,14 +478,20 @@ impl Subscription<'_> {
             {
                 return Err(Error::AgentDiagnostic(diagnostic).into());
             }
-            if !clean_turn
-                || transcript.usage.is_some_and(|(input, output)| {
-                    input > config.max_input_tokens
-                        || output > config.max_output_tokens
-                        || usage.is_none()
-                })
-            {
+            if !clean_turn {
                 return Err(Error::InvalidResult.into());
+            }
+            if transcript.usage.is_some_and(|(input, output)| {
+                input > input_limit
+                    || input > config.max_input_tokens
+                    || output > config.max_output_tokens
+                    || usage.is_none()
+            }) {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: observed Codex turn usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
             }
             let reply = transcript.reply.ok_or(Error::InvalidResult)?;
             if reply.len() > config.max_result_bytes

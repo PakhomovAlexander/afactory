@@ -56,8 +56,6 @@ pub(in crate::lang::lifecycle) struct Configuration {
     max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     implementer: Option<implementer::Configuration>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    confined_transport: Option<PathBuf>,
 }
 
 impl Configuration {
@@ -272,7 +270,11 @@ impl Antigravity<'_> {
             .map(|message| message.content)
             .collect::<Vec<_>>()
             .join("\n\n");
-        let prompt = if config.implementer.is_none() {
+        let allow_filesystem = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("filesystem"))
+            .is_some();
+        let prompt = if config.implementer.is_none() && !allow_filesystem {
             format!(
                 "All required context and source files are already included in this prompt. Tools and filesystem access are disabled for this turn; do not invoke any tool. Respond directly with a single JSON object matching the required output schema.\n\n{raw_prompt}"
             )
@@ -295,10 +297,6 @@ impl Antigravity<'_> {
         let home_dir = resolve_attempt_home(&config.antigravity_home, scratch.path())
             .ok_or(Error::ConfinementUnavailable)?;
         let settings_path = scratch.path().join("settings.json");
-        let allow_filesystem = arguments
-            .get("context")
-            .and_then(|ctx| ctx.get("filesystem"))
-            .is_some();
         let settings_json = if allow_filesystem {
             json!({
                 "permissions": {
@@ -347,190 +345,35 @@ impl Antigravity<'_> {
             deadline,
             call.cancellation,
         )?;
-        if let Some(ws) = &workspace {
-            let host_deny_settings_path = scratch.path().join("host-deny-settings.json");
-            let host_deny_settings = json!({
-                "permissions": {
-                    "allow": [],
-                    "deny": [
-                        "command(*)",
-                        "read_file(*)",
-                        "write_file(*)",
-                        "mcp(*)",
-                        "read_url(*)",
-                        "execute_url(*)"
-                    ]
-                }
-            });
-            fs::write(&host_deny_settings_path, host_deny_settings.to_string())
-                .map_err(|_| Error::ConfinementUnavailable)?;
-            let target_schema = schema_override.unwrap_or(&config.result_schema);
-            let max_req = request_limit.min(af_connector::protocol::MAX_FRAME_BYTES - 1024);
-            let mut turn_idx = 0_usize;
-            let outcome = super::confined_transport::run_confined_with_host_transport(
-                "antigravity",
-                config.confined_transport.as_deref(),
+        let mut command = if let Some(ws) = &workspace {
+            let mut ro_binds = Vec::new();
+            if let Some(parent) = config.executable.parent() {
+                ro_binds.push(parent);
+            }
+            let rw_binds = [config.antigravity_home.as_path(), home_dir.as_path()];
+            let env_vars = [("HOME", home_dir.as_os_str())];
+            super::filesystem::build_native_cli_confined_command(
+                &config.executable,
                 ws,
-                &prompt,
-                target_schema,
-                max_req,
-                input_limit,
-                config.max_output_tokens,
-                config.max_output_tokens,
-                config.max_stream_bytes,
+                scratch.path(),
+                &ro_binds,
+                &rw_binds,
+                &env_vars,
                 deadline,
                 call.cancellation,
-                |turn_prompt, turn_schema, remaining_input, remaining_output| {
-                    turn_idx += 1;
-                    let turn_schema_path =
-                        scratch.path().join(format!("turn-schema-{turn_idx}.json"));
-                    let turn_schema_bytes = serde_json::to_vec(turn_schema).map_err(|_| {
-                        super::confined_transport::HostTurnError::from(Error::InvalidDeclaration)
-                    })?;
-                    fs::write(&turn_schema_path, &turn_schema_bytes).map_err(|_| {
-                        super::confined_transport::HostTurnError::from(
-                            Error::ConfinementUnavailable,
-                        )
-                    })?;
-                    let mut turn_stdin = serde_json::to_vec(&json!({
-                        "event": "user",
-                        "message": { "content": turn_prompt }
-                    }))
-                    .map_err(|_| {
-                        super::confined_transport::HostTurnError::from(Error::InvalidDeclaration)
-                    })?;
-                    turn_stdin.push(b'\n');
-
-                    let mut host_cmd = Command::new(&config.executable);
-                    host_cmd
-                        .env_clear()
-                        .env("PATH", "/usr/bin:/bin")
-                        .env("HOME", &home_dir)
-                        .env("TMPDIR", scratch.path())
-                        .env("GIT_CONFIG_NOSYSTEM", "1")
-                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                        .env("GIT_ATTR_NOSYSTEM", "1")
-                        .current_dir(scratch.path())
-                        .args([
-                            "--input-format",
-                            "stream-json",
-                            "--output-format",
-                            "stream-json",
-                            "--disable-slash-commands",
-                            "--model",
-                        ])
-                        .arg(&config.model)
-                        .arg("--effort")
-                        .arg(&config.effort)
-                        .arg("--json-schema")
-                        .arg(&turn_schema_path)
-                        .arg("--sandbox")
-                        .arg("--settings")
-                        .arg(&host_deny_settings_path);
-
-                    let capture = run_supervised_captured_bounded_until(
-                        &mut host_cmd,
-                        Some(turn_stdin),
-                        deadline,
-                        ExitPolicy::KillProcessGroup,
-                        Some(call.cancellation),
-                        config.max_stream_bytes,
-                    );
-                    let transcript = Transcript::parse(&capture.stdout, &config.model, false);
-                    remove_transcripts(
-                        &config.antigravity_home,
-                        transcript.conversation_id.as_deref(),
-                    );
-                    let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
-                        && !capture.truncation.is_truncated()
-                        && !transcript.invalid
-                        && transcript.init_seen
-                        && transcript.model_verified
-                        && transcript.completed;
-                    let confirmed_turn_usage = (!capture.truncation.is_truncated()
-                        && !transcript.usage_ambiguous)
-                        .then_some(transcript.usage)
-                        .flatten();
-                    if !clean_turn {
-                        let error = if let Some(diagnostic) = exec_turn_failure_diagnostic(
-                            "Antigravity",
-                            &capture.status,
-                            &capture.stderr,
-                            None,
-                        ) {
-                            Error::AgentDiagnostic(diagnostic)
-                        } else {
-                            Error::InvalidResult
-                        };
-                        return Err(super::confined_transport::HostTurnError {
-                            error,
-                            observed_usage: confirmed_turn_usage,
-                        });
-                    }
-                    let (input_tokens, output_tokens) =
-                        transcript
-                            .usage
-                            .ok_or(super::confined_transport::HostTurnError {
-                                error: Error::InvalidResult,
-                                observed_usage: None,
-                            })?;
-                    if input_tokens > remaining_input || output_tokens > remaining_output {
-                        return Err(super::confined_transport::HostTurnError {
-                            error: Error::InvalidResult,
-                            observed_usage: Some((input_tokens, output_tokens)),
-                        });
-                    }
-                    let reply =
-                        transcript
-                            .reply
-                            .ok_or(super::confined_transport::HostTurnError {
-                                error: Error::InvalidResult,
-                                observed_usage: Some((input_tokens, output_tokens)),
-                            })?;
-                    let reply_json = strip_markdown_json_fence(&reply).to_string();
-                    Ok(super::confined_transport::HostTurnResult {
-                        reply: reply_json,
-                        input_tokens,
-                        output_tokens,
-                    })
-                },
-            );
-            let result = (|| {
-                let exec = outcome.result?;
-                if exec.reply.len() > config.max_result_bytes {
-                    return Err(Error::InvalidResult.into());
-                }
-                let reply_json = strip_markdown_json_fence(&exec.reply);
-                let value: Value =
-                    serde_json::from_str(reply_json).map_err(|_| Error::InvalidResult)?;
-                if af_telemetry::redact::carries_auth_material(exec.reply.as_bytes())
-                    || value_carries_auth_material(&value)
-                {
-                    return Err(Error::InvalidResult.into());
-                }
-                let valid = match schema_override {
-                    Some(override_schema) => jsonschema::validator_for(override_schema)
-                        .map_err(|_| Error::InvalidDeclaration)?
-                        .is_valid(&value),
-                    None => self.schema.is_valid(&value),
-                };
-                if !valid {
-                    return Err(Error::InvalidResult.into());
-                }
-                Ok(value)
-            })();
-            return super::with_observed_usage(result, outcome.observed_usage);
-        }
-        let mut command = Command::new(&config.executable);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home_dir)
-            .env("TMPDIR", scratch.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .current_dir(scratch.path());
+            )?
+        } else {
+            let mut cmd = Command::new(&config.executable);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &home_dir)
+                .env("TMPDIR", scratch.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .current_dir(scratch.path());
+            cmd
+        };
         let active_schema_path = schema_path;
         let active_settings_path = settings_path;
         command
@@ -598,14 +441,20 @@ impl Antigravity<'_> {
             {
                 return Err(Error::AgentDiagnostic(diagnostic).into());
             }
-            if !clean_turn
-                || transcript.usage.is_some_and(|(input, output)| {
-                    input > config.max_input_tokens
-                        || output > config.max_output_tokens
-                        || usage.is_none()
-                })
-            {
+            if !clean_turn {
                 return Err(Error::InvalidResult.into());
+            }
+            if transcript.usage.is_some_and(|(input, output)| {
+                input > input_limit
+                    || input > config.max_input_tokens
+                    || output > config.max_output_tokens
+                    || usage.is_none()
+            }) {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: observed Antigravity turn usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
             }
             let reply = transcript.reply.ok_or(Error::InvalidResult)?;
             if reply.len() > config.max_result_bytes {
