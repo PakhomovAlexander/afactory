@@ -2836,6 +2836,282 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
         self.assertNotIn('actions: write', afl_text)
         self.assertNotIn('contents: write', afl_text)
 
+    def test_afl_connector_closure_decoupled_from_workspace_version_bumps(self):
+        import tomllib
+
+        workspace_doc = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))
+        workspace_version = workspace_doc['workspace']['package']['version']
+        members = workspace_doc['workspace']['members']
+
+        # Walk the transitive workspace path-dependency closure starting at crates/af-connector.
+        manifests_by_name = {}
+        for member in members:
+            manifest_path = ROOT / member / 'Cargo.toml'
+            doc = tomllib.loads(manifest_path.read_text(encoding='utf-8'))
+            manifests_by_name[doc['package']['name']] = (manifest_path, doc)
+
+        closure = {}
+        stack = ['af-connector']
+        while stack:
+            pkg_name = stack.pop()
+            if pkg_name in closure:
+                continue
+            manifest_path, doc = manifests_by_name[pkg_name]
+            closure[pkg_name] = (manifest_path, doc)
+            dep_tables = [doc.get('dependencies', {}), doc.get('build-dependencies', {})]
+            for target_cfg in doc.get('target', {}).values():
+                dep_tables.append(target_cfg.get('dependencies', {}))
+                dep_tables.append(target_cfg.get('build-dependencies', {}))
+            for table in dep_tables:
+                for dep_key, dep_spec in table.items():
+                    if isinstance(dep_spec, dict) and 'path' in dep_spec:
+                        dep_pkg = dep_spec.get('package', dep_key)
+                        if dep_pkg in manifests_by_name:
+                            stack.append(dep_pkg)
+
+        self.assertEqual(
+            set(closure),
+            {'af-connector', 'af-extension', 'af-process', 'af-redact'},
+        )
+        lock_doc = tomllib.loads((ROOT / 'Cargo.lock').read_text(encoding='utf-8'))
+        locked_versions = {
+            pkg['name']: pkg['version']
+            for pkg in lock_doc['package']
+            if 'source' not in pkg
+        }
+        pinned_versions = {}
+        for pkg_name, (manifest_path, doc) in closure.items():
+            pkg_version = doc['package'].get('version')
+            self.assertIsInstance(
+                pkg_version, str,
+                f'{manifest_path} must pin an explicit version instead of version.workspace = true',
+            )
+            self.assertNotEqual(pkg_version, workspace_version)
+            self.assertEqual(locked_versions[pkg_name], pkg_version)
+            pinned_versions[pkg_name] = pkg_version
+
+        # Simulate a workspace release-version bump and verify real `cargo metadata --locked --offline`
+        # moves workspace-versioned crates (`af`) while keeping every crate in `af-connector`'s
+        # closure pinned to its exact unchanged version.
+        nightly_mod = telemetry_lab.script_module('scripts/nightly/build.py')
+        bumped = '99.99.99-rc.1'
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory) / 'workspace'
+            copy.mkdir()
+            for fname in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
+                shutil.copyfile(ROOT / fname, copy / fname)
+            for member in members:
+                src_dir = copy / member / 'src'
+                src_dir.mkdir(parents=True)
+                shutil.copyfile(ROOT / member / 'Cargo.toml', copy / member / 'Cargo.toml')
+                (src_dir / 'lib.rs').write_text('', encoding='utf-8')
+                (src_dir / 'main.rs').write_text('fn main() {}\n', encoding='utf-8')
+
+            nightly_mod.rewrite_source(str(copy), bumped)
+            meta = subprocess.run(
+                ['cargo', 'metadata', '--locked', '--offline', '--no-deps', '--format-version', '1'],
+                cwd=copy, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(meta.returncode, 0, meta.stderr)
+            resolved = {pkg['name']: pkg['version'] for pkg in json.loads(meta.stdout)['packages']}
+            self.assertEqual(resolved['af'], bumped)
+            for pkg_name, expected_version in pinned_versions.items():
+                self.assertEqual(
+                    resolved[pkg_name], expected_version,
+                    f'{pkg_name} version drifted after workspace release bump',
+                )
+
+    def test_sign_bundle_requires_attested_digests_and_verifies_before_signing(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
+        sign_steps = workflow_text.steps(workflow_text.jobs(workflow)['sign-bundle'])
+        step_names = [s[0] for s in sign_steps]
+
+        restore_idx = next(i for i, n in enumerate(step_names) if 'Restore original signed publication bytes' in n)
+        verify_idx = next(i for i, n in enumerate(step_names) if 'Verify downloaded platform archives before signing' in n)
+        sign_idx = next(i for i, n in enumerate(step_names) if 'Checksum and sign' in n)
+        self.assertLess(restore_idx, verify_idx)
+        self.assertLess(verify_idx, sign_idx)
+
+        verify_step = sign_steps[verify_idx]
+        verify_env = workflow_text.env(verify_step)
+        self.assertNotIn('MINISIGN_SECRET_KEY', verify_env)
+        self.assertIn('scripts/release-bundle.py --verify-dist', workflow_text.block(verify_step, 'run'))
+        self.assertIn('--require-expected-digests', workflow_text.block(verify_step, 'run'))
+
+        restore_step = sign_steps[restore_idx]
+        self.assertIn('--require-expected-digests', workflow_text.block(restore_step, 'run'))
+
+        sign_step = sign_steps[sign_idx]
+        sign_recipe = workflow_text.block(sign_step, 'run')
+        self.assertLess(
+            sign_recipe.index('--verify-dist'),
+            sign_recipe.index('minisign -S'),
+            'Checksum and sign must verify downloaded archives before invoking minisign -S',
+        )
+
+        import release_policy
+        targets = [row['target'] for row in release_policy.build_matrix(ROOT)['include']]
+        tag = 'v1.2.3'
+        sha = 'd' * 40
+
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            pub, sec = self._minisign_keygen(tmp)
+            secret_text = sec.read_text(encoding='utf-8')
+            work = tmp / 'work'
+            work.mkdir()
+            shutil.copytree(ROOT / PREFLIGHT.devrec_records.STATE,
+                            work / PREFLIGHT.devrec_records.STATE)
+            (work / 'scripts').mkdir()
+            for script_name in ('release-bundle.py', 'release-observation.py',
+                                'release_policy.py', 'devrec_records.py'):
+                shutil.copyfile(ROOT / 'scripts' / script_name, work / 'scripts' / script_name)
+            shutil.copytree(ROOT / 'scripts/vendor/devrec', work / 'scripts/vendor/devrec')
+            shutil.copyfile(ROOT / 'rust-toolchain.toml', work / 'rust-toolchain.toml')
+            (work / 'crates/af/keys').mkdir(parents=True)
+            shutil.copyfile(pub, work / 'crates/af/keys/release.pub')
+            (work / 'install.sh').write_text('#!/bin/sh\necho ok\n', encoding='utf-8')
+
+            def populate_dist(target_list):
+                dist = work / 'dist'
+                if dist.exists():
+                    shutil.rmtree(dist)
+                dist.mkdir()
+                digests = {}
+                for t in target_list:
+                    archive = dist / f'af-{tag}-{t}.tar.gz'
+                    archive.write_bytes(f'fixture-archive-{t}\n'.encode('utf-8'))
+                    digests[t] = hashlib.sha256(archive.read_bytes()).hexdigest()
+                return digests
+
+            digests = populate_dist(targets)
+            digests_json = json.dumps(digests, sort_keys=True)
+            base_env = {
+                **os.environ,
+                'AF_DEVREC_TARGET_DIR': str(PREFLIGHT.devrec_records.target_base()),
+            }
+
+            # 1. release-bundle.py fails closed on empty/whitespace/null/empty-object digests when required.
+            for mode_args in (
+                [tag, sha],
+                ['--verify-dist', tag, sha],
+                ['--compute-digest', tag, sha],
+            ):
+                for bad_json in ('', '   ', 'null', '{}', '[]'):
+                    with self.subTest(mode=mode_args[0], bad_json=bad_json):
+                        proc = subprocess.run(
+                            [sys.executable, '-I', str(work / 'scripts/release-bundle.py'),
+                             *mode_args, '--expected-digests-json', bad_json,
+                             '--require-expected-digests'],
+                            cwd=work, env=base_env, capture_output=True, text=True,
+                        )
+                        self.assertNotEqual(proc.returncode, 0)
+
+            # 2. --verify-dist rejects missing archive, extra file, symlink, and attested digest mismatch.
+            ok_verify = subprocess.run(
+                [sys.executable, '-I', str(work / 'scripts/release-bundle.py'),
+                 '--verify-dist', tag, sha, '--expected-digests-json', digests_json,
+                 '--require-expected-digests'],
+                cwd=work, env=base_env, capture_output=True, text=True,
+            )
+            self.assertEqual(ok_verify.returncode, 0, ok_verify.stderr)
+
+            (work / 'dist/unexpected.tar.gz').write_bytes(b'extra')
+            extra_proc = subprocess.run(
+                [sys.executable, '-I', str(work / 'scripts/release-bundle.py'),
+                 '--verify-dist', tag, sha],
+                cwd=work, env=base_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(extra_proc.returncode, 0)
+            self.assertIn('inventory differs', extra_proc.stderr)
+            (work / 'dist/unexpected.tar.gz').unlink()
+
+            tampered_digests = {**digests, targets[0]: '0' * 64}
+            mismatch_proc = subprocess.run(
+                [sys.executable, '-I', str(work / 'scripts/release-bundle.py'),
+                 '--verify-dist', tag, sha,
+                 '--expected-digests-json', json.dumps(tampered_digests),
+                 '--require-expected-digests'],
+                cwd=work, env=base_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(mismatch_proc.returncode, 0)
+            self.assertIn('digest differs from attested target', mismatch_proc.stderr)
+
+            # 3. Run the actual `Checksum and sign` shell recipe with a logging minisign wrapper.
+            fake_bin = tmp / 'fake-bin'
+            fake_bin.mkdir()
+            minisign_log = tmp / 'minisign.log'
+            real_minisign = shutil.which('minisign')
+            wrapper = fake_bin / 'minisign'
+            wrapper.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf "%s\\n" "$*" >> "$MINISIGN_LOG"\n'
+                f'exec "{real_minisign}" "$@"\n',
+                encoding='utf-8',
+            )
+            wrapper.chmod(0o755)
+            runner_temp = tmp / 'runner-temp'
+            runner_temp.mkdir()
+
+            def run_sign_step(reuse_attested, attested_json):
+                minisign_log.write_text('', encoding='utf-8')
+                (work / 'SHA256SUMS').unlink(missing_ok=True)
+                (work / 'SHA256SUMS.minisig').unlink(missing_ok=True)
+                (runner_temp / 'minisign.key').unlink(missing_ok=True)
+                out_file = tmp / 'sign-output'
+                out_file.write_text('', encoding='utf-8')
+                env = {
+                    **base_env,
+                    'PATH': str(fake_bin) + os.pathsep + os.environ['PATH'],
+                    'MINISIGN_LOG': str(minisign_log),
+                    'RUNNER_TEMP': str(runner_temp),
+                    'GITHUB_OUTPUT': str(out_file),
+                    'GITHUB_RUN_ID': '777',
+                    'MINISIGN_SECRET_KEY': secret_text,
+                    'GH_REPO': 'fixture/repo',
+                    'RELEASE_TAG': tag,
+                    'RELEASE_VERSION': tag[1:],
+                    'RELEASE_SHA': sha,
+                    'REUSE_ATTESTED': reuse_attested,
+                    'ATTESTED_TARGET_DIGESTS': attested_json,
+                }
+                proc = subprocess.run(
+                    ['bash', '-c', sign_recipe], cwd=work, env=env,
+                    capture_output=True, text=True,
+                )
+                return proc, minisign_log.read_text(encoding='utf-8').splitlines(), out_file.read_text(encoding='utf-8')
+
+            # Negative A: reuse_attested=true with empty ATTESTED_TARGET_DIGESTS -> never invokes minisign!
+            populate_dist(targets)
+            proc, calls, _ = run_sign_step('true', '')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(calls, [], 'minisign must never be called when ATTESTED_TARGET_DIGESTS is empty')
+            self.assertFalse((work / 'SHA256SUMS.minisig').exists())
+            self.assertFalse((runner_temp / 'minisign.key').exists())
+
+            # Negative B: reuse_attested=true with mismatched archive digest -> never invokes minisign!
+            populate_dist(targets)
+            proc, calls, _ = run_sign_step('true', json.dumps(tampered_digests))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(calls, [], 'minisign must never be called on attested digest mismatch')
+            self.assertFalse((work / 'SHA256SUMS.minisig').exists())
+
+            # Negative C: fresh build with missing target archive -> never invokes minisign!
+            populate_dist(targets[:-1])
+            proc, calls, _ = run_sign_step('false', '')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(calls, [], 'minisign must never be called on DevRec target inventory mismatch')
+            self.assertFalse((work / 'SHA256SUMS.minisig').exists())
+
+            # Positive: reuse_attested=true with valid DevRec archives + matching attested digests -> signs!
+            valid_digests = populate_dist(targets)
+            proc, calls, outputs = run_sign_step('true', json.dumps(valid_digests))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(any(c.startswith('-S ') for c in calls))
+            self.assertTrue((work / 'SHA256SUMS.minisig').exists())
+            self.assertIn('bundle_digest=sha256:', outputs)
+            self.assertFalse((runner_temp / 'minisign.key').exists())
+
     def test_ci_afl_path_gating_skips_pin_only_and_unrelated_prs_and_fails_closed(self):
         ci_text = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         ci_jobs = workflow_text.jobs(ci_text)

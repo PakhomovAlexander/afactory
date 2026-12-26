@@ -125,9 +125,76 @@ def _archive_name(tag, target):
     return f'af-{tag}-{target}.tar.gz'
 
 
+def _parse_expected_digests(expected_digests_path, expected_digests_json, *, require=False):
+    if expected_digests_path is not None:
+        raw = expected_digests_path.read_text(encoding='utf-8')
+        if not raw.strip():
+            raise ValueError('expected target digests file is empty')
+        parsed = json.loads(raw)
+    elif expected_digests_json and expected_digests_json.strip():
+        parsed = json.loads(expected_digests_json)
+    else:
+        if require:
+            raise ValueError('reuse_attested=true requires non-empty --expected-digests-json')
+        return None
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValueError('expected target digests must be a non-empty JSON object')
+    return parsed
+
+
+def _validate_expected_digests(expected_digests, targets, *, require=False):
+    if expected_digests is None:
+        if require:
+            raise ValueError('reuse_attested=true requires non-empty expected target digests')
+        return None
+    if not isinstance(expected_digests, dict) or not expected_digests:
+        raise ValueError('expected target digests must be a non-empty JSON object')
+    if set(expected_digests) != set(targets):
+        raise ValueError('expected target digests do not match reviewed policy targets')
+    normalized = {}
+    for target, raw_digest in expected_digests.items():
+        digest = raw_digest.removeprefix('sha256:') if isinstance(raw_digest, str) else ''
+        if not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError('invalid expected digest format for target: ' + target)
+        normalized[target] = digest
+    return normalized
+
+
+def verify_dist_archives(dist_dir, tag, *, expected_targets=None, expected_digests=None,
+                         require_expected_digests=False):
+    """Verify exact downloaded dist/ archive inventory and attested digests before signing."""
+    dist_dir = Path(dist_dir)
+    if not TAG_PATTERN.fullmatch(tag):
+        raise ValueError('expected exact v-prefixed release tag: ' + str(tag))
+    if expected_targets is None:
+        targets = [entry['target'] for entry in release_policy.build_matrix(Path.cwd())['include']]
+    else:
+        targets = list(expected_targets)
+    normalized_digests = _validate_expected_digests(
+        expected_digests, targets, require=require_expected_digests)
+    if dist_dir.is_symlink() or not dist_dir.is_dir():
+        raise ValueError('downloaded dist directory is missing or not a directory')
+    expected_archives = {_archive_name(tag, target) for target in targets}
+    actual_names = {entry.name for entry in dist_dir.iterdir()}
+    if actual_names != expected_archives:
+        raise ValueError('downloaded dist/ archive inventory differs from reviewed policy')
+    actual_digests = {}
+    for target in sorted(targets):
+        archive = _archive_name(tag, target)
+        path = dist_dir / archive
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('downloaded dist/ member is not a regular file: ' + archive)
+        actual_digests[target] = sha256_file(path)
+    if normalized_digests is not None:
+        for target, expected_hex in normalized_digests.items():
+            if actual_digests[target] != expected_hex:
+                raise ValueError('downloaded archive digest differs from attested target: ' + target)
+    return actual_digests
+
+
 def verify_bundle_dir(root, tag, source, *, pubkey=None, expected_targets=None,
-                      expected_digests=None, expected_run_id=None, repo=None,
-                      strict_inventory=True):
+                      expected_digests=None, require_expected_digests=False,
+                      expected_run_id=None, repo=None, strict_inventory=True):
     """Verify bundle inventory, provenance, minisign signature, and dist/-relative SHA256SUMS."""
     root = Path(root)
     if not TAG_PATTERN.fullmatch(tag) or not SHA_PATTERN.fullmatch(source):
@@ -162,19 +229,16 @@ def verify_bundle_dir(root, tag, source, *, pubkey=None, expected_targets=None,
         targets = [entry['target'] for entry in release_policy.build_matrix(Path.cwd())['include']]
     else:
         targets = list(expected_targets)
+    normalized_digests = _validate_expected_digests(
+        expected_digests, targets, require=require_expected_digests)
     expected_archives = {_archive_name(tag, target) for target in targets}
     expected_dist = expected_archives | {'release-provenance.json'}
     actual_dist = {p.name for p in (root / 'dist').iterdir()}
     if actual_dist != expected_dist:
         raise ValueError('signed bundle dist/ inventory differs from reviewed policy')
     sums = verify_sha256sums(root / 'SHA256SUMS', root / 'dist', expected_dist)
-    if expected_digests is not None:
-        if set(expected_digests) != set(targets):
-            raise ValueError('expected target digests do not match reviewed policy targets')
-        for target, raw_digest in expected_digests.items():
-            digest = raw_digest.removeprefix('sha256:') if isinstance(raw_digest, str) else ''
-            if not re.fullmatch(r'[0-9a-f]{64}', digest):
-                raise ValueError('invalid expected digest format for target: ' + target)
+    if normalized_digests is not None:
+        for target, digest in normalized_digests.items():
             archive = _archive_name(tag, target)
             if sums.get(archive) != digest:
                 raise ValueError('restored bundle digest differs from attested target: ' + target)
@@ -221,7 +285,16 @@ def _safe_extract_zip(zip_path, dest_dir):
                     shutil.copyfileobj(src, dst)
 
 
-def restore(tag, source, *, expected_digests=None):
+def restore(tag, source, *, expected_digests=None, require_expected_digests=False,
+            expected_targets=None):
+    if not TAG_PATTERN.fullmatch(tag) or not SHA_PATTERN.fullmatch(source):
+        raise ValueError('expected exact release tag and source SHA')
+    if expected_targets is None:
+        targets = [entry['target'] for entry in release_policy.build_matrix(Path.cwd())['include']]
+    else:
+        targets = list(expected_targets)
+    normalized_digests = _validate_expected_digests(
+        expected_digests, targets, require=require_expected_digests)
     name = 'release-signed-' + tag + '-' + source
     bundles = observation.pages(lambda endpoint: json.loads(read(endpoint)),
                                 'actions/artifacts?name=' + name, 'artifacts')
@@ -254,7 +327,9 @@ def restore(tag, source, *, expected_digests=None):
         root = Path(temporary)
         verified = verify_bundle_dir(
             root, tag, source,
-            expected_digests=expected_digests,
+            expected_targets=targets,
+            expected_digests=normalized_digests,
+            require_expected_digests=require_expected_digests,
             expected_run_id=str(origin['id']),
         )
         if Path('dist').exists():
@@ -333,14 +408,18 @@ def main():
                         help='Optional JSON file mapping target -> expected sha256 hex')
     parser.add_argument('--expected-digests-json', default='',
                         help='Optional JSON string mapping target -> expected sha256 hex')
+    parser.add_argument('--require-expected-digests', action='store_true',
+                        help='Fail closed if expected target digests are missing or empty')
     parser.add_argument('--expected-run-id', default='',
                         help='Optional expected workflow run_id in release-provenance.json')
+    parser.add_argument('--verify-dist', action='store_true',
+                        help='Verify downloaded dist/ archive inventory and attested digests before signing')
     parser.add_argument('--compute-digest', action='store_true',
                         help='Verify local signed bundle and emit bundle_digest and sha256sums_digest')
     parser.add_argument('--download-by-id', action='store_true',
                         help='Download signed bundle by exact (run_id, artifact_id) and verify digest')
     parser.add_argument('--dir', type=Path, default=Path('.'),
-                        help='Local bundle directory for --compute-digest')
+                        help='Local bundle directory for --verify-dist / --compute-digest')
     parser.add_argument('--dest', type=Path, default=Path('.'),
                         help='Destination directory for --download-by-id')
     parser.add_argument('--run-id', default='')
@@ -361,17 +440,28 @@ def main():
         else:
             raise ValueError('invalid --expected-targets-json payload')
 
-    expected_digests = None
-    if args.expected_digests is not None:
-        expected_digests = json.loads(args.expected_digests.read_text(encoding='utf-8'))
-    elif args.expected_digests_json:
-        expected_digests = json.loads(args.expected_digests_json)
+    expected_digests = _parse_expected_digests(
+        args.expected_digests, args.expected_digests_json,
+        require=args.require_expected_digests,
+    )
+
+    if args.verify_dist:
+        if not TAG_PATTERN.fullmatch(args.tag) or not SHA_PATTERN.fullmatch(args.source):
+            raise ValueError('expected exact release tag and source SHA')
+        verify_dist_archives(
+            args.dir / 'dist', args.tag,
+            expected_targets=expected_targets,
+            expected_digests=expected_digests,
+            require_expected_digests=args.require_expected_digests,
+        )
+        return
 
     if args.compute_digest:
         verified = verify_bundle_dir(
             args.dir, args.tag, args.source,
             pubkey=args.pubkey, expected_targets=expected_targets,
             expected_digests=expected_digests,
+            require_expected_digests=args.require_expected_digests,
             expected_run_id=args.expected_run_id or None,
             strict_inventory=False,
         )
@@ -394,7 +484,12 @@ def main():
         })
         return
 
-    result = restore(args.tag, args.source, expected_digests=expected_digests)
+    result = restore(
+        args.tag, args.source,
+        expected_digests=expected_digests,
+        require_expected_digests=args.require_expected_digests,
+        expected_targets=expected_targets,
+    )
     _write_outputs(result)
 
 
