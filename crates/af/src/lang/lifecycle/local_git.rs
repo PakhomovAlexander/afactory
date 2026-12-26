@@ -608,7 +608,13 @@ impl LocalGit<'_> {
             // extraction) so the complete resulting tree is inspected before any file is written.
             run_git(&["read-tree", &tree.base_sha], None)?;
             run_git(
-                &["apply", "--cached", "--binary", "--whitespace=nowarn", "--check"],
+                &[
+                    "apply",
+                    "--cached",
+                    "--binary",
+                    "--whitespace=nowarn",
+                    "--check",
+                ],
                 Some(&diff),
             )?;
             run_git(
@@ -744,7 +750,13 @@ impl LocalGit<'_> {
         }
         validate_symlink_graph(&symlinks).map_err(reducer::Error::Invalid)?;
         run_git(
-            &["checkout", "--quiet", "--detach", "--force", &tree.commit_sha],
+            &[
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--force",
+                &tree.commit_sha,
+            ],
             None,
         )?;
         let head_sha = String::from_utf8(run_git(&["rev-parse", "HEAD"], None)?)

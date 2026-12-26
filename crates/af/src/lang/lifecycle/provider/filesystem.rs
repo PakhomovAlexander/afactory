@@ -293,7 +293,9 @@ fn read_and_verify_tls_client_hello(
             return None;
         }
         let rec_len = ((hdr[3] as usize) << 8) | (hdr[4] as usize);
-        if rec_len == 0 || rec_len > 16_384 || raw_records.len() + 5 + rec_len > MAX_CLIENT_HELLO_BYTES
+        if rec_len == 0
+            || rec_len > 16_384
+            || raw_records.len() + 5 + rec_len > MAX_CLIENT_HELLO_BYTES
         {
             return None;
         }
