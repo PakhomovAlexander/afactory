@@ -974,19 +974,76 @@ def canonical_plan_sha256(plan):
     return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
+EVIDENCE_ROOT_MARKERS = (JUNIT_SIDECAR_FILENAME, 'plan.json', 'inventory.json', 'receipt.json')
+
+
+def _step_above_isolated_dir(directory):
+    """If `directory` sits inside an isolated subdir (`nested-fixtures/` or
+    `diagnostics/first-failure/`), return the parent above that isolated directory."""
+    current = Path(directory).resolve()
+    parts = current.parts
+    if len(parts) >= 2 and parts[-1] == 'first-failure' and parts[-2] == DIAGNOSTICS_DIR:
+        return current.parent.parent
+    if parts and parts[-1] in ISOLATED_JUNIT_SUBDIRS:
+        return current.parent
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx] == NESTED_FIXTURES_DIR and idx + 1 < len(parts):
+            tail = parts[idx + 1:]
+            if tail[0].startswith('run-') or 'store' in tail:
+                return Path(*parts[:idx])
+        if parts[idx] == DIAGNOSTICS_DIR and idx + 1 < len(parts) and parts[idx + 1] == 'first-failure':
+            return Path(*parts[:idx])
+    return current
+
+
 def _infer_evidence_root(paths, root=None):
-    """Return an explicit evidence root, or the common parent directory when multiple JUnit
-    paths are supplied, so isolation is classified relative to the evidence root rather than
-    unrelated ancestor directories."""
+    """Return an explicit evidence root, or infer the evidence root from supplied JUnit
+    paths without collapsing into an isolated subdirectory (`nested-fixtures/` or
+    `diagnostics/`)."""
     if root is not None:
         return Path(root)
     resolved = [Path(p).resolve().parent for p in paths]
+    if not resolved:
+        return None
     if len(resolved) >= 2:
         try:
-            return Path(os.path.commonpath([str(p) for p in resolved]))
+            common = Path(os.path.commonpath([str(p) for p in resolved]))
         except ValueError:
             return None
+        return _step_above_isolated_dir(common)
+    parent = resolved[0]
+    for ancestor in [parent, *parent.parents]:
+        if any((ancestor / marker).is_file() for marker in EVIDENCE_ROOT_MARKERS):
+            return ancestor
     return None
+
+
+def _has_isolated_component(parts):
+    return any(part in ISOLATED_JUNIT_SUBDIRS for part in parts)
+
+
+def _is_isolated_absolute_without_root(candidate):
+    """Classify an absolute JUnit path when no explicit evidence root is supplied without
+    rejecting ordinary paths under unrelated ancestor directories."""
+    for variant in (Path(os.path.abspath(str(candidate))), candidate.resolve()):
+        parts = variant.parts[:-1]
+        if not parts:
+            continue
+        if parts[-1] in ISOLATED_JUNIT_SUBDIRS:
+            return True
+        for idx, part in enumerate(parts):
+            tail = parts[idx + 1:]
+            if part == DIAGNOSTICS_DIR and tail and tail[0] == 'first-failure':
+                return True
+            if part == NESTED_FIXTURES_DIR and tail and (
+                tail[0].startswith('run-') or 'store' in tail
+            ):
+                return True
+            if part in ISOLATED_JUNIT_SUBDIRS:
+                anchor = Path(*parts[:idx]) if idx > 0 else Path(variant.anchor)
+                if any((anchor / marker).is_file() for marker in EVIDENCE_ROOT_MARKERS):
+                    return True
+    return False
 
 
 def is_isolated_junit_path(path, root=None):
@@ -994,14 +1051,22 @@ def is_isolated_junit_path(path, root=None):
     (`nested-fixtures/` or `diagnostics/`) relative to the evidence `root`."""
     candidate = Path(path)
     if root is not None:
-        try:
-            parts = candidate.resolve().relative_to(Path(root).resolve()).parts[:-1]
-        except ValueError:
-            return False
-        return any(part in ISOLATED_JUNIT_SUBDIRS for part in parts)
-    if candidate.is_absolute():
+        resolved_root = Path(root).resolve()
+        for variant in (Path(os.path.abspath(str(candidate))), candidate.resolve()):
+            try:
+                parts = variant.relative_to(resolved_root).parts[:-1]
+            except ValueError:
+                try:
+                    common = Path(os.path.commonpath([str(resolved_root), str(variant)]))
+                    parts = variant.relative_to(common).parts[:-1]
+                except ValueError:
+                    continue
+            if _has_isolated_component(parts):
+                return True
         return False
-    return any(part in ISOLATED_JUNIT_SUBDIRS for part in candidate.parts[:-1])
+    if candidate.is_absolute():
+        return _is_isolated_absolute_without_root(candidate)
+    return _has_isolated_component(candidate.parts[:-1])
 
 
 def authoritative_junit_paths(out):
@@ -1017,13 +1082,22 @@ def authoritative_junit_paths(out):
 def write_junit_sidecar(out, plan, kind, junit_paths, *, run_id=None, run_attempt=None, shard_id=None):
     """Stamp `(run_id, run_attempt, plan_sha256, shard_id)` and authoritative JUnit digests
     into `out/junit-manifest.json`."""
-    out_dir = Path(out)
+    out_dir = Path(out).resolve()
     files = []
+    seen_names = set()
     for path in sorted(Path(p) for p in junit_paths):
         if is_isolated_junit_path(path, out_dir):
             raise ValueError(f'isolated JUnit path refused in authoritative sidecar: {path}')
-        raw = path.read_bytes()
-        cases = list(ET.parse(path).getroot().iter('testcase'))
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit path refused in sidecar: {path}')
+        resolved = path.resolve()
+        if resolved.parent != out_dir:
+            raise ValueError(f'JUnit path outside evidence root refused in sidecar: {path}')
+        if path.name in seen_names:
+            raise ValueError(f'duplicate JUnit filename in sidecar: {path.name}')
+        seen_names.add(path.name)
+        raw = resolved.read_bytes()
+        cases = list(ET.parse(resolved).getroot().iter('testcase'))
         files.append({
             'path': path.name,
             'sha256': hashlib.sha256(raw).hexdigest(),
@@ -1048,15 +1122,36 @@ def verify_junit_sidecar(sidecar, junit_paths, *, out=None, expected_plan=None,
                          expected_run_attempt=None, expected_shard_id=None):
     """Verify `junit-manifest.json` provenance metadata, authoritative file set, and digests."""
     paths = [Path(p) for p in junit_paths]
-    root_dir = _infer_evidence_root(paths, out)
+    inferred_out = out
+    if inferred_out is None and isinstance(sidecar, (str, Path)):
+        inferred_out = Path(sidecar).resolve().parent
+    root_dir = _infer_evidence_root(paths, inferred_out)
+    seen_names = set()
     for path in paths:
         if is_isolated_junit_path(path, root_dir):
             raise ValueError(f'isolated JUnit path refused as authoritative evidence: {path}')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit path refused as authoritative evidence: {path}')
+        if root_dir is not None and path.resolve().parent != Path(root_dir).resolve():
+            raise ValueError(f'JUnit path outside evidence root refused: {path}')
+        if path.name in seen_names:
+            raise ValueError(f'duplicate JUnit filename supplied: {path.name}')
+        seen_names.add(path.name)
     doc = read(sidecar) if isinstance(sidecar, (str, Path)) else sidecar
     required = {'schema', 'run_id', 'run_attempt', 'plan_sha256', 'shard_id',
                 'class', 'isolated_dirs', 'junit_files'}
     if not isinstance(doc, dict) or set(doc) != required or doc['schema'] != JUNIT_SIDECAR_SCHEMA:
         raise ValueError('unsupported or malformed JUnit sidecar manifest')
+    for field in ('run_id', 'run_attempt', 'plan_sha256', 'shard_id', 'class'):
+        if not isinstance(doc[field], str) or not doc[field]:
+            raise ValueError(f'invalid JUnit sidecar field: {field}')
+    if doc['class'] not in CLASSES or not re.fullmatch(r'[0-9a-f]{64}', doc['plan_sha256']):
+        raise ValueError('invalid JUnit sidecar class or plan_sha256')
+    if (not isinstance(doc['isolated_dirs'], list)
+            or not all(isinstance(item, str) and item for item in doc['isolated_dirs'])):
+        raise ValueError('invalid JUnit sidecar isolated_dirs')
+    if not isinstance(doc['junit_files'], list):
+        raise ValueError('invalid JUnit sidecar junit_files')
     if expected_class is not None and doc['class'] != expected_class:
         raise ValueError(f'JUnit sidecar class {doc["class"]!r} differs from {expected_class!r}')
     if expected_plan is not None and doc['plan_sha256'] != canonical_plan_sha256(expected_plan):
@@ -1069,20 +1164,29 @@ def verify_junit_sidecar(sidecar, junit_paths, *, out=None, expected_plan=None,
         raise ValueError('JUnit sidecar shard_id mismatch')
     listed = {}
     for entry in doc['junit_files']:
-        name = entry.get('path') if isinstance(entry, dict) else None
+        if not isinstance(entry, dict) or set(entry) != {'path', 'sha256', 'cases'}:
+            raise ValueError('malformed JUnit sidecar file entry')
+        name = entry['path']
         if not isinstance(name, str) or not name or Path(name).name != name:
             raise ValueError(f'invalid JUnit sidecar filename: {name!r}')
+        if not isinstance(entry['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', entry['sha256']):
+            raise ValueError(f'invalid JUnit sidecar sha256 for {name}')
+        if type(entry['cases']) is not int or entry['cases'] < 0:
+            raise ValueError(f'invalid JUnit sidecar cases count for {name}')
         if name in listed:
             raise ValueError(f'duplicate JUnit sidecar file entry: {name}')
         listed[name] = entry
-    if {p.name for p in paths} != set(listed):
+    if seen_names != set(listed):
         raise ValueError(f'JUnit sidecar file set mismatch: expected={sorted(listed)}, '
-                         f'observed={sorted(p.name for p in paths)}')
+                         f'observed={sorted(seen_names)}')
     for path in paths:
         entry = listed[path.name]
         actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
-        if actual_sha != entry.get('sha256'):
+        if actual_sha != entry['sha256']:
             raise ValueError(f'JUnit sidecar digest mismatch for {path.name}')
+        actual_cases = len(list(ET.parse(path).getroot().iter('testcase')))
+        if actual_cases != entry['cases']:
+            raise ValueError(f'JUnit sidecar case count mismatch for {path.name}')
     return doc
 
 
@@ -1433,6 +1537,7 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     audit_source()
     if kind not in plan['selected']:
         raise ValueError(f'{kind} is NOT RUN in this plan')
+    out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     for path in [*out.glob('*.xml'), out / 'receipt.json', out / 'report.json',
                  out / 'rust-skipped.json', out / JUNIT_SIDECAR_FILENAME]:
@@ -1751,23 +1856,34 @@ def main():
                 stream.write(aggregate_summary(value))
     elif args.command == 'report':
         plan = read(args.plan)
-        evidence_root = (
-            _infer_evidence_root(args.junit)
-            or (Path(args.junit[0]).resolve().parent if args.junit else Path(args.output).resolve().parent)
-        )
-        sidecar_path = None
-        if args.sidecar:
-            sidecar_path = Path(args.sidecar)
-        elif not args.replay and evidence_root is not None:
-            candidate = evidence_root / JUNIT_SIDECAR_FILENAME
-            if candidate.is_file():
-                sidecar_path = candidate
+        sidecar_path = Path(args.sidecar).resolve() if args.sidecar else None
+        out_parent = Path(args.output).resolve().parent
         if sidecar_path is not None:
-            expected_run_id = expected_run_attempt = None
-            if '/' in args.source_run:
-                run_part, attempt_part = args.source_run.split('/', 1)
-                if run_part and attempt_part:
-                    expected_run_id, expected_run_attempt = run_part, attempt_part
+            evidence_root = sidecar_path.parent
+        else:
+            junit_paths = [Path(p).resolve() for p in args.junit]
+            under_out = bool(junit_paths) and all(
+                out_parent == p.parent or out_parent in p.parents for p in junit_paths
+            )
+            if under_out or (not junit_paths) or (out_parent / JUNIT_SIDECAR_FILENAME).is_file():
+                evidence_root = out_parent
+            else:
+                evidence_root = _infer_evidence_root(args.junit) or _step_above_isolated_dir(junit_paths[0].parent)
+            if not args.replay and evidence_root is not None:
+                candidate = evidence_root / JUNIT_SIDECAR_FILENAME
+                if candidate.is_file():
+                    sidecar_path = candidate
+        if sidecar_path is not None:
+            raw_source_run = args.source_run.strip()
+            if not raw_source_run:
+                raise ValueError('missing --source-run for JUnit sidecar verification')
+            if '/' in raw_source_run:
+                run_part, attempt_part = raw_source_run.split('/', 1)
+                if not run_part or not attempt_part or '/' in attempt_part:
+                    raise ValueError(f'invalid --source-run format: {args.source_run!r}')
+                expected_run_id, expected_run_attempt = run_part, attempt_part
+            else:
+                expected_run_id, expected_run_attempt = raw_source_run, None
             expected_shard_id = args.shard_id or os.getenv('AF_TEST_SHARD_ID')
             verify_junit_sidecar(
                 sidecar_path, args.junit, out=evidence_root, expected_plan=plan,

@@ -2755,12 +2755,30 @@ class JUnitIsolation(unittest.TestCase):
             for isolated in (nested_xml, nested_top, diag_xml):
                 with self.subTest(isolated=str(isolated)):
                     self.assertTrue(tc.is_isolated_junit_path(isolated, out))
+                    self.assertTrue(tc.is_isolated_junit_path(isolated))
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, [isolated], inventory=inventory)
                     with self.assertRaisesRegex(ValueError, 'isolated'):
                         tc.report(plan, [rust_xml, isolated], inventory=inventory)
                     with self.assertRaisesRegex(ValueError, 'isolated'):
                         tc.report(plan, [rust_xml, isolated], inventory=inventory, evidence_root=out)
                     with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_inventory_parity([isolated], inventory, 'uix')
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
                         tc.verify_junit_inventory_parity([rust_xml, isolated], inventory, 'uix', out=out)
+
+            # Multiple paths all under nested-fixtures/ also fail closed without an explicit root.
+            with self.assertRaisesRegex(ValueError, 'isolated'):
+                tc.report(plan, [nested_top, nested_xml], inventory=inventory)
+
+            # Symlinks escaping out of or pointing into isolated dirs fail closed.
+            sym_into_nested = out / 'sneaky.xml'
+            os.symlink(nested_top, sym_into_nested)
+            self.assertTrue(tc.is_isolated_junit_path(sym_into_nested, out))
+            self.assertEqual(tc.authoritative_junit_paths(out), [rust_xml])
+            sym_escape = out / 'nested-fixtures' / 'escape.xml'
+            os.symlink(rust_xml, sym_escape)
+            self.assertTrue(tc.is_isolated_junit_path(sym_escape, out))
 
     def test_run_class_preserves_three_arg_call_isolates_nested_fixture_and_report_cli_verifies_sidecar(self):
         plan = tc.resolve(['test:uix'], context='pr', sha='d' * 40)
@@ -2873,12 +2891,31 @@ class JUnitIsolation(unittest.TestCase):
             ok = subprocess.run(cli_cmd, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
-            # Mismatched `--source-run` fails closed in the report step.
+            # Mismatched `--source-run` (both run/attempt and run-only) and malformed values fail closed.
             bad_run = list(cli_cmd)
             bad_run[bad_run.index('777001/2')] = '999999/1'
             res_bad_run = subprocess.run(bad_run, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
             self.assertNotEqual(res_bad_run.returncode, 0)
             self.assertIn('run_id mismatch', res_bad_run.stderr)
+
+            bad_run_no_slash = list(cli_cmd)
+            bad_run_no_slash[bad_run_no_slash.index('777001/2')] = '999999'
+            res_no_slash = subprocess.run(bad_run_no_slash, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_no_slash.returncode, 0)
+            self.assertIn('run_id mismatch', res_no_slash.stderr)
+
+            bad_run_malformed = list(cli_cmd)
+            bad_run_malformed[bad_run_malformed.index('777001/2')] = '777001/'
+            res_malformed = subprocess.run(bad_run_malformed, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_malformed.returncode, 0)
+            self.assertIn('invalid --source-run', res_malformed.stderr)
+
+            # Passing only an isolated nested-fixture JUnit path to `report` still fails closed.
+            isolated_cli = list(cli_cmd)
+            isolated_cli[isolated_cli.index(str(out / 'rust.xml'))] = str(nested_xmls[0])
+            res_isolated = subprocess.run(isolated_cli, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_isolated.returncode, 0)
+            self.assertIn('isolated', res_isolated.stderr)
 
             # Tampered JUnit XML fails closed against `junit-manifest.json` in the report step.
             (out / 'rust.xml').write_text(
@@ -2932,6 +2969,23 @@ class JUnitIsolation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'shard_id'):
                 tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
                                                  sidecar=sidecar, expected_shard_id='2')
+
+            # Duplicate JUnit filenames, symlinks, outside-root files, and tampered case counts fail closed.
+            with self.assertRaisesRegex(ValueError, 'duplicate JUnit filename'):
+                tc.verify_junit_sidecar(sidecar, [rust_xml, rust_xml], out=out)
+            outside = Path(tmp) / 'elsewhere' / 'rust.xml'
+            outside.parent.mkdir(parents=True, exist_ok=True)
+            outside.write_bytes(rust_xml.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'outside evidence root'):
+                tc.verify_junit_sidecar(sidecar, [outside], out=out)
+            symlink_xml = out / 'link.xml'
+            os.symlink(rust_xml, symlink_xml)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                tc.verify_junit_sidecar(sidecar, [symlink_xml], out=out)
+            symlink_xml.unlink()
+            bad_cases_sidecar = dict(sidecar, junit_files=[dict(sidecar['junit_files'][0], cases=99)])
+            with self.assertRaisesRegex(ValueError, 'case count mismatch'):
+                tc.verify_junit_sidecar(bad_cases_sidecar, [rust_xml], out=out)
 
             # Tampered JUnit bytes fail digest verification against the sidecar.
             rust_xml.write_text(rust_xml.read_text(encoding='utf-8') + '<!-- tampered -->\n', encoding='utf-8')

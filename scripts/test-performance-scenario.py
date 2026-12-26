@@ -964,6 +964,7 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
     def test_nightly_queue_and_worker_locks_reclaim_dead_pid_and_release_train_preempts(self):
         import contextlib
         import importlib.util
+        import stat
 
         spec = importlib.util.spec_from_file_location("nightly_scenario_b9", ROOT / "scripts/nightly/scenario.py")
         nightly = importlib.util.module_from_spec(spec)
@@ -1052,13 +1053,95 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
             worker_holder.wait(timeout=10)
 
             # 3. Release-train preemption through production `hold_release_train_lock()` and
-            # `Service.worker`: symlinked preemption lock fails closed; live lock preempts nightly
-            # without running heavy work; dead-PID SIGKILL releases flock so nightly resumes.
+            # `Service.worker`: unsafe paths fail closed; live lock preempts nightly without
+            # running heavy work; dead-PID SIGKILL releases flock so nightly resumes.
             release_lock = lock_root / "release-train.lock"
             bad_symlink = lock_root / "symlink.lock"
             os.symlink(release_lock, bad_symlink)
             with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
                 nightly.release_train_active(str(bad_symlink))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(bad_symlink)):
+                    pass
+
+            # Predictable lock directly in shared sticky `/tmp`, world/group-readable lock
+            # files, non-0700 parent dirs, directory targets, hardlinks, and foreign UIDs
+            # must all fail closed (never allow local-user flock spoofing or DoS).
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active("/tmp/af-release-train.lock")
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock("/tmp/af-release-train.lock"):
+                    pass
+            wide_lock = lock_root / "world-readable.lock"
+            wide_lock.write_bytes(b"")
+            wide_lock.chmod(0o644)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active(str(wide_lock))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(wide_lock)):
+                    pass
+            wide_dir = lock_root / "wide-dir"
+            wide_dir.mkdir(mode=0o755)
+            wide_dir.chmod(0o755)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(wide_dir / "release-train.lock")):
+                    pass
+            dir_as_lock = lock_root / "dir-as-lock"
+            dir_as_lock.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active(str(dir_as_lock))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(dir_as_lock)):
+                    pass
+            hl_a = lock_root / "hardlink-a.lock"
+            hl_b = lock_root / "hardlink-b.lock"
+            hl_a.write_bytes(b"")
+            hl_a.chmod(0o600)
+            os.link(hl_a, hl_b)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active(str(hl_a))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(hl_a)):
+                    pass
+            # Foreign-owned lock file fails closed on fstat st_uid check.
+            private_lock = lock_root / "foreign-uid.lock"
+            private_lock.write_bytes(b"")
+            private_lock.chmod(0o600)
+            real_fstat = os.fstat
+            def foreign_fstat(fd):
+                st = real_fstat(fd)
+                if stat.S_ISREG(st.st_mode):
+                    fields = list(st)
+                    fields[4] = os.getuid() + 1
+                    return os.stat_result(fields)
+                return st
+            with mock.patch.object(nightly.os, "fstat", side_effect=foreign_fstat):
+                with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                    nightly.release_train_active(str(private_lock))
+                with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                    with nightly.hold_release_train_lock(str(private_lock)):
+                        pass
+            # Simulated TOCTOU unlink right before dir_fd open returns False cleanly.
+            real_open = os.open
+            def racing_open(path, flags, *args, **kwargs):
+                if kwargs.get("dir_fd") is not None:
+                    raise FileNotFoundError("vanished during probe")
+                return real_open(path, flags, *args, **kwargs)
+            with mock.patch.object(nightly.os, "open", side_effect=racing_open):
+                self.assertFalse(nightly.release_train_active(str(private_lock)))
+            # Default XDG_STATE_HOME resolution creates a private 0700 dir and 0600 lock file,
+            # never inside `/tmp` directly.
+            xdg_state = lock_root / "xdg-state"
+            xdg_state.mkdir(mode=0o700)
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_state)}, clear=False):
+                os.environ.pop(nightly.RELEASE_PREEMPTION_LOCK_ENV, None)
+                resolved_default = nightly.preemption_lock_path()
+                self.assertTrue(resolved_default.endswith("/af/locks/af-release-train.lock"))
+                self.assertFalse(nightly.release_train_active())
+                with nightly.hold_release_train_lock() as held_path:
+                    self.assertEqual(str(held_path), resolved_default)
+                    self.assertEqual(stat.S_IMODE(held_path.parent.lstat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(held_path.lstat().st_mode), 0o600)
 
             release_holder_code = (
                 "import importlib.util, os, sys\n"
@@ -1071,6 +1154,7 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
             release_holder, rline = self._spawn_lock_holder(
                 release_holder_code, str(ROOT / "scripts/nightly/scenario.py"), str(release_lock)
             )
+            self.assertEqual(stat.S_IMODE(release_lock.lstat().st_mode), 0o600)
             self.assertTrue(nightly.release_train_active(str(release_lock)))
             # Also verify default env-var resolution and CLI entry point plumbing.
             with mock.patch.dict(os.environ, {nightly.RELEASE_PREEMPTION_LOCK_ENV: str(release_lock)}):
@@ -1094,10 +1178,12 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
             self.assertEqual(ran, [(tag, nightly.OPS[0], False)])
 
             # 4. Systemd nightly worker unit disables PrivateTmp so it shares `/tmp` with
-            # `DEFAULT_RELEASE_PREEMPTION_LOCK` and `host_lock.MACHINE_LOCK_NAME`.
+            # `host_lock.MACHINE_LOCK_NAME`, while `DEFAULT_RELEASE_PREEMPTION_LOCK` stays in
+            # the private per-user state lock directory (never `/tmp/af-release-train.lock`).
             units = nightly_install.units("/usr/local/bin/af", "/opt/af", "/var/lib/af/state", "/var/lib/af-nightly", "af")
             self.assertIn("PrivateTmp=no", units["af-nightly-worker.service"])
-            self.assertTrue(nightly.DEFAULT_RELEASE_PREEMPTION_LOCK.endswith("/af-release-train.lock"))
+            self.assertTrue(nightly.DEFAULT_RELEASE_PREEMPTION_LOCK.endswith("/af/locks/af-release-train.lock"))
+            self.assertNotEqual(os.path.dirname(nightly.DEFAULT_RELEASE_PREEMPTION_LOCK), os.path.realpath("/tmp"))
 
 
 if __name__ == "__main__":

@@ -22,16 +22,107 @@ LIMIT = 65536
 OPS, CONDITIONS = wire.OPERATIONS, wire.CONDITIONS
 REVERSE = {v: k for k, v in CONDITIONS.items()}
 RELEASE_PREEMPTION_LOCK_ENV = 'AF_RELEASE_TRAIN_LOCK'
-DEFAULT_RELEASE_PREEMPTION_LOCK = os.path.join(os.path.realpath('/tmp'), 'af-release-train.lock')
+RELEASE_PREEMPTION_LOCK_NAME = 'af-release-train.lock'
+
+
+def default_preemption_lock_path(env=None):
+    """Resolve the default per-user private release-train preemption lock path under
+    `$XDG_STATE_HOME/af/locks/af-release-train.lock` (never directly in shared `/tmp`)."""
+    source = os.environ if env is None else env
+    state_home = source.get('XDG_STATE_HOME', '').strip()
+    if state_home:
+        base = Path(state_home)
+    else:
+        home = source.get('HOME', '').strip()
+        base = (Path(home) / '.local' / 'state') if home else (Path.home() / '.local' / 'state')
+    return os.path.join(os.path.realpath(str(base)), 'af', 'locks', RELEASE_PREEMPTION_LOCK_NAME)
+
+
+DEFAULT_RELEASE_PREEMPTION_LOCK = default_preemption_lock_path()
 
 
 def preemption_lock_path(preemption_lock=None):
     """Resolve the active release-train preemption lock path: explicit argument, then
-    `AF_RELEASE_TRAIN_LOCK`, then the shared machine-wide `/tmp/af-release-train.lock`."""
+    `AF_RELEASE_TRAIN_LOCK`, then the private per-user state lock path."""
     if preemption_lock is not None:
         return str(preemption_lock).strip()
     env_value = os.environ.get(RELEASE_PREEMPTION_LOCK_ENV, '').strip()
-    return env_value or DEFAULT_RELEASE_PREEMPTION_LOCK
+    return env_value or default_preemption_lock_path()
+
+
+def _check_ancestor_dir(ancestor):
+    try:
+        info = ancestor.lstat()
+    except OSError as error:
+        raise ContractError('unsafe release preemption lock path') from error
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid())
+            and (not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)),
+            'unsafe release preemption lock path')
+
+
+def _validate_lock_target(target):
+    path = Path(target)
+    require(path.is_absolute() and path.name not in ('', '.', '..')
+            and '..' not in path.parts and path.parent != path,
+            'unsafe release preemption lock path')
+    return path
+
+
+def _open_private_lock_dir(directory, *, create):
+    chain = list(reversed([directory, *directory.parents]))
+    existing_end = 0
+    for idx, entry in enumerate(chain):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        if idx < len(chain) - 1:
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid())
+                    and (not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)),
+                    'unsafe release preemption lock path')
+        existing_end = idx + 1
+    if existing_end < len(chain):
+        if not create:
+            return None
+        for entry in chain[existing_end:]:
+            try:
+                os.mkdir(entry, 0o700)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise ContractError('unsafe release preemption lock path') from error
+            if entry != directory:
+                _check_ancestor_dir(entry)
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise ContractError('unsafe release preemption lock path')
+    except OSError as error:
+        raise ContractError('unsafe release preemption lock path') from error
+    try:
+        info = os.fstat(dir_fd)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o700,
+                'unsafe release preemption lock path')
+        named = directory.lstat()
+        require((named.st_dev, named.st_ino) == (info.st_dev, info.st_ino),
+                'unsafe release preemption lock path')
+        return dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
+def _validate_lock_fd(fd):
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+            'unsafe release preemption lock path')
+    return info
 
 
 def release_train_active(preemption_lock=None):
@@ -41,24 +132,29 @@ def release_train_active(preemption_lock=None):
     target = preemption_lock_path(preemption_lock)
     if not target:
         return False
-    path = Path(target)
-    if not os.path.lexists(path):
+    path = _validate_lock_target(target)
+    dir_fd = _open_private_lock_dir(path.parent, create=False)
+    if dir_fd is None:
         return False
-    if path.is_symlink() or not path.is_file():
-        raise ContractError('unsafe release preemption lock path')
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ContractError('unsafe release preemption lock path')
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        try:
+            _validate_lock_fd(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(dir_fd)
 
 
 @contextlib.contextmanager
@@ -67,24 +163,39 @@ def hold_release_train_lock(preemption_lock=None):
     workers yield cleanly while a release train is active; released automatically on exit or crash."""
     target = preemption_lock_path(preemption_lock)
     require(bool(target), 'missing release preemption lock path')
-    path = Path(target)
-    if path.is_symlink():
-        raise ContractError('unsafe release preemption lock path')
-    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+    path = _validate_lock_target(target)
+    dir_fd = _open_private_lock_dir(path.parent, create=True)
+    fd = None
+    locked = False
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ContractError('unsafe release preemption lock path')
+        try:
+            fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=dir_fd)
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        held = _validate_lock_fd(fd)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
         except BlockingIOError as error:
             raise executor.JournalBusy('release train lock already held') from error
+        try:
+            named = os.lstat(path.name, dir_fd=dir_fd)
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        require((named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
+                and stat.S_ISREG(named.st_mode) and named.st_uid == os.getuid()
+                and stat.S_IMODE(named.st_mode) == 0o600 and named.st_nlink == 1,
+                'unsafe release preemption lock path')
         yield path
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked and fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
+            os.close(dir_fd)
 
 
 def now_ms():

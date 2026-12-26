@@ -51,23 +51,53 @@ OUTER_GATE_ACTIVE_ENV = 'AF_GATE_OUTER_ACTIVE'
 NESTED_FIXTURES_DIR_ENV = 'AF_NESTED_FIXTURE_JUNIT_DIR'
 DIAGNOSTICS_DIR_ENV = 'AF_GATE_DIAGNOSTICS_DIR'
 FLAKE_EVIDENCE_SCHEMA = 'af.nextest-flake-evidence/1'
+OUTER_GATE_SCRUB_ENV = (
+    'AF_GATE_NEXTEST_TARGET',
+    'AF_GATE_NEXTEST_RUN',
+    'AF_GATE_DIAGNOSTICS_DIR',
+    'AF_FOCUSED_TEST_EVIDENCE',
+    'AF_GATE_TEST_REPORT',
+    'AF_CHECK_REPORT',
+    'GITHUB_STEP_SUMMARY',
+)
+
+
+def is_nested_gate(env=None):
+    """Return True when running nested inside an outer gate/class invocation."""
+    source = os.environ if env is None else env
+    return source.get(OUTER_GATE_ACTIVE_ENV) == '1'
 
 
 def nested_fixture_reports_dir(env=None):
     """When running nested inside an outer gate/class run, isolate synthetic fixture JUnit
-    under `AF_NESTED_FIXTURE_JUNIT_DIR` (e.g. `out/nested-fixtures/`) so nested runs never
-    clobber outer shared JUnit or land in outer `out/*.xml`."""
+    under `AF_NESTED_FIXTURE_JUNIT_DIR` (e.g. `out/nested-fixtures/`), or a private temporary
+    directory if `AF_GATE_OUTER_ACTIVE=1` is set without `AF_NESTED_FIXTURE_JUNIT_DIR`, so
+    nested runs never fail open into outer shared JUnit or outer `out/*.xml`."""
     source = os.environ if env is None else env
-    if source.get(OUTER_GATE_ACTIVE_ENV) != '1':
+    if not is_nested_gate(source):
         return None
     directory = source.get(NESTED_FIXTURES_DIR_ENV, '').strip()
-    return Path(directory).resolve() if directory else None
+    if directory:
+        return Path(directory).resolve()
+    tmp_root = source.get('TMPDIR', '').strip() or None
+    return Path(tempfile.mkdtemp(prefix='af-nested-fixtures-', dir=tmp_root)).resolve()
 
 
-def child_env(base_env=None):
-    """Environment for child test processes so nested gate invocations isolate their JUnit."""
+def child_env(base_env=None, nested_dir=None):
+    """Environment for child test processes so nested gate invocations isolate their JUnit,
+    absolutize relative nested paths once against the outer cwd, and never inherit outer gate
+    targets, diagnostics, reports, focused-evidence flags, or step summaries."""
     env = dict(os.environ if base_env is None else base_env)
+    for key in OUTER_GATE_SCRUB_ENV:
+        env.pop(key, None)
     env[OUTER_GATE_ACTIVE_ENV] = '1'
+    directory = env.get(NESTED_FIXTURES_DIR_ENV, '').strip()
+    if directory:
+        env[NESTED_FIXTURES_DIR_ENV] = str(Path(directory).resolve())
+    elif nested_dir is not None:
+        env[NESTED_FIXTURES_DIR_ENV] = str(Path(nested_dir).resolve())
+    else:
+        env.pop(NESTED_FIXTURES_DIR_ENV, None)
     return env
 
 
@@ -78,12 +108,15 @@ def extract_diagnostics_dir(arguments, env=None):
     while index < len(arguments):
         argument = arguments[index]
         if argument == '--diagnostics-dir':
-            if index + 1 == len(arguments):
+            if index + 1 == len(arguments) or not arguments[index + 1].strip():
                 raise SystemExit('nextest-gate.py: --diagnostics-dir needs a path')
-            directory, index = arguments[index + 1], index + 2
+            directory, index = arguments[index + 1].strip(), index + 2
             continue
         if argument.startswith('--diagnostics-dir='):
-            directory, index = argument.split('=', 1)[1], index + 1
+            value = argument.split('=', 1)[1].strip()
+            if not value:
+                raise SystemExit('nextest-gate.py: --diagnostics-dir needs a path')
+            directory, index = value, index + 1
             continue
         rest.append(argument)
         index += 1
@@ -247,7 +280,7 @@ def run_nextest(command, reports, named, junit, announce, nested=False):
         if announce:
             print(f'nextest gate reports: {run / "store"}', flush=True)
         invocation = command + ['--tool-config-file', f'af-gate:{config}']
-        env = child_env()
+        env = child_env(nested_dir=reports if nested else (reports / 'nested-fixtures'))
         if not nested and os.getenv('AF_FOCUSED_TEST_EVIDENCE') == '1':
             from gate_test_evidence import record
             selected = filtered = filtered_binaries = None
@@ -406,7 +439,11 @@ def isolated_runner(arguments, run, nested=False):
         invocation = base + ['-E', f'binary_id(={binary}) & test(={name})',
                              '--tool-config-file', f'af-gate:{config}']
         try:
-            code = run_supervised(invocation, seconds, env=child_env())
+            code = run_supervised(
+                invocation,
+                seconds,
+                env=child_env(nested_dir=run.parent if nested else (run.parent / 'nested-fixtures')),
+            )
         finally:
             config.unlink(missing_ok=True)
         cases = failed_tests(store / junit)
@@ -504,27 +541,33 @@ def main():
     command = ['cargo', 'nextest', 'run', *arguments]
     junit = Path(profile(arguments)) / 'junit.xml'
     target = os.environ.get('AF_GATE_NEXTEST_TARGET')
-    nested_dir = nested_fixture_reports_dir()
-    if nested_dir is not None:
+    if is_nested_gate():
         # Nested synthetic fixture invocation inside an outer gate/class run: keep every
-        # JUnit artifact strictly inside `out/nested-fixtures/` and never touch the outer
-        # workspace's shared `target/nextest/<profile>/junit.xml`, inherited gate target,
-        # or outer gate report/summary/focused-evidence streams.
+        # JUnit artifact strictly inside `AF_NESTED_FIXTURE_JUNIT_DIR` (or a private fallback
+        # temp directory when unset) and never touch the outer workspace's shared
+        # `target/nextest/<profile>/junit.xml`, inherited gate target, or outer gate
+        # report/summary/focused-evidence streams.
         # Remove passing nested run directories immediately so they do not accumulate; retain
         # failing nested runs for inspection until the next `run_class` cleans `out/nested-fixtures/`.
-        if repeat:
-            code, run, _ = repeat_runs(repeat, command, nested_dir, None, junit, False, nested=True)
+        ephemeral_nested = not os.environ.get(NESTED_FIXTURES_DIR_ENV, '').strip()
+        nested_dir = nested_fixture_reports_dir()
+        try:
+            if repeat:
+                code, run, _ = repeat_runs(repeat, command, nested_dir, None, junit, False, nested=True)
+                if code == 0:
+                    shutil.rmtree(run, ignore_errors=True)
+                return code
+            code, run, junit = run_nextest(command, nested_dir, None, junit, announce=False,
+                                           nested=True)
+            code = settle_failures(code, arguments, run, junit,
+                                   diagnostics_dir=run / 'diagnostics' / 'first-failure',
+                                   nested=True)
             if code == 0:
                 shutil.rmtree(run, ignore_errors=True)
             return code
-        code, run, junit = run_nextest(command, nested_dir, None, junit, announce=False,
-                                       nested=True)
-        code = settle_failures(code, arguments, run, junit,
-                               diagnostics_dir=run / 'diagnostics' / 'first-failure',
-                               nested=True)
-        if code == 0:
-            shutil.rmtree(run, ignore_errors=True)
-        return code
+        finally:
+            if ephemeral_nested and nested_dir is not None and nested_dir.exists() and not any(nested_dir.iterdir()):
+                shutil.rmtree(nested_dir, ignore_errors=True)
     if not target:
         # The default paths are workspace-relative; make runs from the workspace root. The run
         # reports its own JUnit from a private store, then publishes it to nextest's default
