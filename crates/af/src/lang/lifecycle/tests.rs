@@ -17,6 +17,9 @@ mod codex_subscription_cases;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod antigravity_cases;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod claude_subscription_cases;
+
 const STARTER: &str = "principal:starter";
 const APPROVER: &str = "principal:approver";
 const SIMPLE: &str = r#"afl 1
@@ -920,7 +923,7 @@ workflow unavailable {
     let status = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 1, None);
     assert_eq!(
         status["reason"],
-        "invalid five required review reports in AFL execution"
+        "invalid at least one required review report in AFL execution"
     );
 }
 
@@ -4061,7 +4064,7 @@ workflow review_fixture {
         let status = status.unwrap();
         assert_eq!(
             status["reason"],
-            "invalid five required review reports in AFL execution"
+            "invalid at least one required review report in AFL execution"
         );
         let saved = attempt(&f, &run);
         assert_eq!((saved.0, saved.1, saved.2), (1, 0, 0));

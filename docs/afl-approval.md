@@ -463,6 +463,79 @@ effect identity and issues no second Codex launch for that Attempt. The bundled 
 exercises the signed workflow and the native journal with synthetic events. It provides no
 live subscription or macOS qualification evidence.
 
+#### Claude Code CLI with a claude.ai subscription
+
+Use `backend = "claude-subscription"` with `endpoint = "claude-cli"`, `max_attempt_cost_usd = 0.0`
+and `budget_enforcement = "soft_per_attempt"`. The workflow, trust scope, Pin and signed start are
+those of the Codex subscription route above; only the environment entry and the host table differ.
+
+```toml
+[providers.claude_reviewer]
+backend = "claude-subscription"
+endpoint = "claude-cli"
+model = "claude-opus-5-6"
+reasoning_effort = "medium"
+max_attempt_cost_usd = 0.0
+budget_enforcement = "soft_per_attempt"
+credential_ref = "claude-profile:fixture"
+```
+
+The host administrator installs the official Claude Code CLI as a root-controlled native
+executable and provisions a dedicated `CLAUDE_CONFIG_DIR` with mode `0700`, owned by the account
+running AFL and under root-controlled directories. As that account, sign in with the CLI's own
+`claude auth login --claudeai`. AF passes the CLI the directory and never opens its credentials.
+
+```toml
+[execution.claude_subscriptions.claude_reviewer]
+pin_digest = "<pin_digest>"
+repository = "local/example"
+authority_instance_id = "claude-review-personal"
+executable = "/usr/local/libexec/claude"
+executable_digest = "sha256:<claude_executable_digest>"
+claude_config_dir = "/var/lib/af-claude/personal"
+credential_ref = "claude-profile:fixture"
+model = "claude-opus-5-6"
+effort = "medium"
+max_attempts = 2
+max_attempt_ms = 120000
+max_input_tokens = 16384
+max_output_tokens = 4096
+max_stream_bytes = 1048576
+max_result_bytes = 8192
+```
+
+Add the `result_schema` table as in the Codex example. It is passed inline and may take at most
+64 KiB. Input counts uncached and cached tokens together. The CLI adds its own framing,
+about 1,200 tokens in Claude Code 2.1.355, so `max_input_tokens` must leave room above the
+workflow's context limit. As on the Codex route, the token limits are checked after the turn.
+
+Before each call AF requires `claude auth status --json` to report a first-party claude.ai login.
+It then runs `claude -p` in an empty private directory with a cleared environment, in safe and
+restricted mode, without tools, MCP servers, slash commands or a stored session. The turn is
+refused unless the CLI's own stream reports the admitted model, no API key, no MCP server, no tool
+but its `StructuredOutput` reply, usage by the admitted model alone, no safety stop, no announced
+model switch, no web search, and a result that matches the one reply the CLI did not reject. The CLI
+reports each counter, cached input included, once in total and once per model. A turn is also
+refused if a counter is missing, a total exceeds the model's own entry, or the model has two
+entries. A refused turn keeps its reservation charged, or the usage it reported if that is larger.
+AF reads that usage even past `max_stream_bytes`, in up to 64 MiB of output. It also turns off every
+model substitution the CLI offers, compaction's included.
+
+Start and the resume of an unfinished run refuse a host table that differs from the signed run.
+As on every route, resuming a finished run only returns its stored result. It launches nothing and
+does not compare the table.
+
+The CLI tells the model its work directory (inside the profile), platform, date and the signed-in
+account's email address, and offers no switch to leave them out. AF's system prompt forbids
+repeating them, which is an instruction and not a filter. Use an account whose email may appear
+in a workflow's outputs.
+
+An `implementer` table with an `artifact_directory` admits the bounded implementer described
+below for any alias and model. AF applies patches and runs checks; the CLI still has no tools.
+
+The fixtures drive a synthetic CLI. On macOS the CLI finds its login through the account's
+keychain, so AF passes the account's own `HOME` and `USER`; that path has no qualification evidence.
+
 #### Codex issue implementer
 
 To admit the frozen development workflow's `env.codex_sol` implementer, add a

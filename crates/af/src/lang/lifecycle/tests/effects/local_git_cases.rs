@@ -879,12 +879,115 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tokens":12}}
     assert_eq!(totals, (0, 208));
 }
 
+/// What differs between two subscription CLIs driving the same implementer loop.
+struct CliImplementer<'a> {
+    backend: &'static str,
+    endpoint: &'static str,
+    model: &'static str,
+    /// The host's `[execution.<table>]` and the key of its profile directory.
+    table: &'static str,
+    home_key: &'static str,
+    /// Shell that sets `cli_home` and `prompt`.
+    prologue: &'a str,
+    /// Shell that prints the turn's events around `$reply`, charging 40 input and 12 output.
+    events: &'static str,
+}
+
 #[test]
 fn signed_antigravity_implementer_regenerates_rejected_diff() {
+    signed_cli_implementer_regenerates_rejected_diff(&CliImplementer {
+        backend: "antigravity",
+        endpoint: "agy-cli",
+        model: "gemini-4-neon-high",
+        table: "antigravity",
+        home_key: "antigravity_home",
+        prologue: r#"cli_home="$HOME/.gemini/antigravity-cli"
+prompt=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["message"]["content"])')"#,
+        events: r#"echo '{"event":"init","conversation_id":"conv-impl","init":{"model":"gemini-4-neon-high"}}'
+printf '{"event":"result","result":{"status":"SUCCESS","structured_output":%s,"usage":{"input_tokens":40,"output_tokens":12,"total_tokens":52}}}\n' "$reply""#,
+    });
+}
+
+const CLAUDE_IMPLEMENTER: CliImplementer<'static> = CliImplementer {
+    backend: "claude-subscription",
+    endpoint: "claude-cli",
+    model: "claude-opus-5-6",
+    table: "claude_subscriptions",
+    home_key: "claude_config_dir",
+    prologue: r#"cli_home="$CLAUDE_CONFIG_DIR"
+if [ "$1" = auth ]; then
+    echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+    exit 0
+fi
+prompt=$(cat)"#,
+    events: r#"echo '{"type":"system","subtype":"init","model":"claude-opus-5-6","apiKeySource":"none","mcp_servers":[],"tools":["StructuredOutput"]}'
+printf '{"type":"assistant","message":{"model":"claude-opus-5-6","content":[{"type":"tool_use","id":"call-1","name":"StructuredOutput","input":%s}]}}\n' "$reply"
+printf '{"type":"result","subtype":"success","is_error":false,"structured_output":%s,"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":30,"output_tokens":12},"modelUsage":{"claude-opus-5-6":{"inputTokens":10,"cacheCreationInputTokens":0,"cacheReadInputTokens":30,"outputTokens":12}}}\n' "$reply""#,
+};
+
+#[test]
+fn signed_claude_implementer_regenerates_rejected_diff() {
+    signed_cli_implementer_regenerates_rejected_diff(&CLAUDE_IMPLEMENTER);
+}
+
+#[test]
+fn signed_claude_implementer_keeps_its_reservation_after_an_uncounted_turn() {
+    // The second turn dies before it reports any counter.
+    let prologue = format!(
+        "{}\n[ ! -f \"$cli_home/turn\" ] || {{ kill -TERM \"$$\"; exit 143; }}",
+        CLAUDE_IMPLEMENTER.prologue
+    );
+    let Some((f, run, _)) = signed_cli_implementer(
+        &CliImplementer {
+            prologue: &prologue,
+            ..CLAUDE_IMPLEMENTER
+        },
+        3,
+    ) else {
+        return;
+    };
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let (tokens, reserved, observed): (i64, i64, String) = db
+        .query_row(
+            "SELECT tokens, reserved_tokens, provider_failure_usage FROM operation_attempts
+             WHERE run_id = ?1 AND provider_failure_usage IS NOT NULL",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&observed).unwrap(),
+        json!({"cost_microusd": 0, "tokens": 52})
+    );
+    assert!(reserved > 52);
+    assert_eq!(tokens, reserved);
+}
+
+fn signed_cli_implementer_regenerates_rejected_diff(cli: &CliImplementer<'_>) {
+    let Some((f, run, status)) = signed_cli_implementer(cli, 0) else {
+        return;
+    };
+    assert_eq!(status.unwrap()["outputs"]["result"]["gate_passed"], true);
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let totals: (i64, i64) = db
+        .query_row(
+            "SELECT sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(totals, (0, 208));
+}
+
+/// Run the workflow on a CLI whose first diff git cannot place; `None` without confinement.
+fn signed_cli_implementer(
+    cli: &CliImplementer<'_>,
+    exit: i32,
+) -> Option<(Fixture, String, Option<Value>)> {
     use std::os::unix::fs::PermissionsExt;
 
     if !require_confinement() {
-        return;
+        return None;
     }
     let f = Fixture::new();
     let repo = Repository::new(&f);
@@ -894,28 +997,31 @@ fn signed_antigravity_implementer_regenerates_rejected_diff() {
         "artifact:{requirements_digest}@text/markdown:{}",
         requirements.len()
     );
-    write_fixture_host(&f, "antigravity-personal", Some(&requirements_ref));
+    write_fixture_host(&f, "cli-personal", Some(&requirements_ref));
     sign_local_trust(&f, GIT_EXECUTION_EFFECTS);
     f.write(
         "inputs.json",
         r#"{"repo":"local/example","issue_number":1}"#,
     );
 
-    let env = r#"schema = "afl-env/1"
+    let env = format!(
+        r#"schema = "afl-env/1"
 
 [runtime]
 max_slew_ppm = 100500
 
-[providers.agy_impl]
-backend = "antigravity"
-endpoint = "agy-cli"
-model = "gemini-4-neon-high"
+[providers.cli_impl]
+backend = "{}"
+endpoint = "{}"
+model = "{}"
 reasoning_effort = "high"
-credential_ref = "antigravity-profile:fixture"
+credential_ref = "cli-profile:fixture"
 max_attempt_cost_usd = 0.0
 budget_enforcement = "soft_per_attempt"
-"#;
-    f.write("env.toml", env);
+"#,
+        cli.backend, cli.endpoint, cli.model
+    );
+    f.write("env.toml", &env);
     let artifacts = f.dir.path().join("requirements");
     fs::create_dir(&artifacts).unwrap();
     fs::write(
@@ -949,8 +1055,11 @@ budget_enforcement = "soft_per_attempt"
                 ..REFERENCE.find("  step issue").unwrap()],
             "",
         )
-        .replace("provider: env.codex_sol", "provider: env.agy_impl")
-        .replace(r#"model: "gpt-6.2-sol""#, r#"model: "gemini-4-neon-high""#);
+        .replace("provider: env.codex_sol", "provider: env.cli_impl")
+        .replace(
+            r#"model: "gpt-6.2-sol""#,
+            &format!("model: {:?}", cli.model),
+        );
 
     let patch = String::from_utf8(repo.pass_patch.clone()).unwrap();
     let expected_patch_ref = format!(
@@ -968,12 +1077,11 @@ budget_enforcement = "soft_per_attempt"
     let bad_json = json!({"patch": unappliable}).to_string();
     let good_json = json!({"patch": patch}).to_string();
     let reply_json = json!({"patch_ref": expected_patch_ref}).to_string();
-    let agy_script = format!(
+    let script = format!(
         r#"#!/bin/sh
 set -eu
-agy_home="$HOME/.gemini/antigravity-cli"
-prompt=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["message"]["content"])')
-turn_file="$agy_home/turn"
+{prologue}
+turn_file="$cli_home/turn"
 turn=0
 [ -f "$turn_file" ] && turn=$(cat "$turn_file")
 turn=$((turn + 1))
@@ -998,19 +1106,20 @@ elif [ "$turn" -eq 4 ]; then
 else
     exit 73
 fi
-echo '{{"event":"init","conversation_id":"conv-impl","init":{{"model":"gemini-4-neon-high"}}}}'
-printf '{{"event":"result","result":{{"status":"SUCCESS","structured_output":%s,"usage":{{"input_tokens":40,"output_tokens":12,"total_tokens":52}}}}}}\n' "$reply"
+{events}
 "#,
+        prologue = cli.prologue,
+        events = cli.events,
         bad = shell_quote(&bad_json),
         good = shell_quote(&good_json),
         reply = shell_quote(&reply_json),
     );
-    f.write("agy-impl", &agy_script);
-    let agy_bin = f.dir.path().join("agy-impl").canonicalize().unwrap();
-    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let agy_home = f.dir.path().join("agy-home");
-    fs::create_dir(&agy_home).unwrap();
-    fs::set_permissions(&agy_home, fs::Permissions::from_mode(0o700)).unwrap();
+    f.write("cli-impl", &script);
+    let binary = f.dir.path().join("cli-impl").canonicalize().unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("cli-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
 
     let pin = f.pin(&workflow, true);
     let mut host: Value =
@@ -1023,16 +1132,15 @@ printf '{{"event":"result","result":{{"status":"SUCCESS","structured_output":%s,
         .remove("patch_directory");
     execution["run_ceiling"] = json!({"cost_microusd": 0, "tokens": 270000});
     execution.as_object_mut().unwrap().remove("providers");
-    execution["antigravity"] = json!({
-        "agy_impl": {
+    execution[cli.table] = json!({
+        "cli_impl": {
             "pin_digest": pin,
             "repository": "local/example",
-            "authority_instance_id": "fixture-agy-impl",
-            "executable": agy_bin,
-            "executable_digest": digest(agy_script.as_bytes()),
-            "antigravity_home": agy_home.canonicalize().unwrap(),
-            "credential_ref": "antigravity-profile:fixture",
-            "model": "gemini-4-neon-high",
+            "authority_instance_id": "fixture-cli-impl",
+            "executable": binary,
+            "executable_digest": digest(script.as_bytes()),
+            "credential_ref": "cli-profile:fixture",
+            "model": cli.model,
             "effort": "high",
             "max_attempts": 3,
             "max_attempt_ms": 1_500_000,
@@ -1052,21 +1160,10 @@ printf '{{"event":"result","result":{{"status":"SUCCESS","structured_output":%s,
             }
         }
     });
+    execution[cli.table]["cli_impl"][cli.home_key] = json!(home.canonicalize().unwrap());
     f.write("host.toml", &toml::to_string(&host).unwrap());
-    let (run, status) = signed_start(&f, &pin, 0);
-    assert_eq!(
-        status.as_ref().unwrap()["outputs"]["result"]["gate_passed"],
-        true
-    );
-    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
-    let totals: (i64, i64) = db
-        .query_row(
-            "SELECT sum(cost_microusd), sum(tokens) FROM operation_attempts WHERE run_id = ?1",
-            [&run],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(totals, (0, 208));
+    let (run, status) = signed_start(&f, &pin, exit);
+    Some((f, run, status))
 }
 
 fn shell_quote(value: &str) -> String {

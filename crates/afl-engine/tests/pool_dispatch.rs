@@ -578,6 +578,40 @@ credential_ref = "fixture:profile"
 }
 
 #[test]
+fn claude_subscription_uses_zero_metered_cost_without_relaxing_api_ceilings() {
+    let schema = env_schema();
+    for (endpoint, cost, enforcement, accepted) in [
+        ("claude-cli", "0.0", "soft_per_attempt", true),
+        ("claude-cli", "0.0", "hard", false),
+        ("claude-cli", "0.1", "soft_per_attempt", false),
+        ("codex-cli", "0.0", "soft_per_attempt", false),
+        ("https://example.invalid", "0.0", "soft_per_attempt", false),
+    ] {
+        let text = format!(
+            r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 100
+[providers.fixture]
+backend = "claude-subscription"
+endpoint = "{endpoint}"
+model = "claude-opus-5-6"
+reasoning_effort = "high"
+max_attempt_cost_usd = {cost}
+budget_enforcement = "{enforcement}"
+credential_ref = "claude-profile:fixture"
+"#
+        );
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            schema.is_valid(&serde_json::to_value(value).unwrap()),
+            accepted,
+            "{text}"
+        );
+        assert_eq!(Environment::parse(&text).is_ok(), accepted, "{text}");
+    }
+}
+
+#[test]
 fn antigravity_uses_zero_metered_cost_without_relaxing_api_ceilings() {
     let schema = env_schema();
     for (backend, endpoint, cost, enforcement, accepted) in [
