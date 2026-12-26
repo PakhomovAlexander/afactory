@@ -2815,27 +2815,40 @@ class JUnitIsolation(unittest.TestCase):
                         ('af::it', 'cli_surface::beta', False),
                     ], skipped=[('af::it', 'cli_surface::ignored_one')])
 
-            env_patch = {
+            isolated_env = {
+                k: v for k, v in os.environ.items()
+                if k not in (
+                    'AF_GATE_OUTER_ACTIVE',
+                    'AF_NESTED_FIXTURE_JUNIT_DIR',
+                    'AF_GATE_DIAGNOSTICS_DIR',
+                    'AF_GATE_NEXTEST_TARGET',
+                    'GITHUB_STEP_SUMMARY',
+                )
+            }
+            isolated_env.update({
                 'AF_GATE_NEXTEST_RUN': str(nextest_run),
                 'GITHUB_RUN_ID': '777001',
                 'GITHUB_RUN_ATTEMPT': '2',
                 'AF_TEST_SHARD_ID': '0',
-            }
-            with mock.patch.dict(os.environ, env_patch), \
+            })
+            with mock.patch.dict(os.environ, isolated_env, clear=True), \
                     mock.patch.object(tc, 'audit_source', return_value=None), \
                     mock.patch.object(tc, 'partition', return_value=inventory), \
                     mock.patch.object(tc, 'call', three_arg_call):
                 tc.run_class(plan, 'uix', out, 2)
+                # Verify `_scoped_env` cleaned up before `mock.patch.dict` restores ambient env.
+                self.assertNotIn('AF_GATE_OUTER_ACTIVE', os.environ)
+                self.assertNotIn('AF_NESTED_FIXTURE_JUNIT_DIR', os.environ)
+                self.assertNotIn('AF_GATE_DIAGNOSTICS_DIR', os.environ)
 
             # Scoped env applied to children and cleaned up afterwards.
             self.assertEqual(nested_invoked, ['gate-owner'])
             self.assertEqual(seen_env['gate-owner'][0], '1')
             self.assertEqual(seen_env['gate-owner'][1], str(out / 'nested-fixtures'))
+            self.assertIsNone(seen_env['gate-owner'][2])
             self.assertIsNone(seen_env['rust-uix'][0])
             self.assertEqual(seen_env['rust-uix'][1], str(out / 'nested-fixtures'))
             self.assertEqual(seen_env['rust-uix'][2], str(out / 'diagnostics' / 'first-failure'))
-            self.assertNotIn('AF_GATE_OUTER_ACTIVE', os.environ)
-            self.assertNotIn('AF_NESTED_FIXTURE_JUNIT_DIR', os.environ)
 
             # A real failing nested fixture XML was written under `out/nested-fixtures/`, yet
             # outer `run_class` excluded it, passed parity, and stamped `junit-manifest.json`.
@@ -2861,13 +2874,13 @@ class JUnitIsolation(unittest.TestCase):
                 '--source-sha', 'd' * 40,
                 '--output', str(report_out),
             ]
-            ok = subprocess.run(cli_cmd, cwd=ROOT, capture_output=True, text=True, timeout=20)
+            ok = subprocess.run(cli_cmd, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
             # Mismatched `--source-run` fails closed in the report step.
             bad_run = list(cli_cmd)
             bad_run[bad_run.index('777001/2')] = '999999/1'
-            res_bad_run = subprocess.run(bad_run, cwd=ROOT, capture_output=True, text=True, timeout=20)
+            res_bad_run = subprocess.run(bad_run, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
             self.assertNotEqual(res_bad_run.returncode, 0)
             self.assertIn('run_id mismatch', res_bad_run.stderr)
 
@@ -2876,7 +2889,7 @@ class JUnitIsolation(unittest.TestCase):
                 (out / 'rust.xml').read_text(encoding='utf-8') + '<!-- tampered -->\n',
                 encoding='utf-8',
             )
-            res_tampered = subprocess.run(cli_cmd, cwd=ROOT, capture_output=True, text=True, timeout=20)
+            res_tampered = subprocess.run(cli_cmd, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
             self.assertNotEqual(res_tampered.returncode, 0)
             self.assertIn('digest mismatch', res_tampered.stderr)
 
@@ -2951,6 +2964,75 @@ class JUnitIsolation(unittest.TestCase):
             ])
             with self.assertRaisesRegex(ValueError, 'duplicates='):
                 tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out)
+
+    def test_run_class_restores_preexisting_outer_gate_env_without_mutation(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='e' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'inner-out'
+            nextest_run = root / 'nextest-run'
+            outer_nested = root / 'outer-nested-fixtures'
+            outer_diag = root / 'outer-diagnostics'
+            seen_env = {}
+
+            def stub_call(command, label, stage='tests'):
+                seen_env[label] = (
+                    os.environ.get('AF_GATE_OUTER_ACTIVE'),
+                    os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'),
+                    os.environ.get('AF_GATE_DIAGNOSTICS_DIR'),
+                )
+                if label == 'class-build':
+                    tc.write(out / 'nextest-list.json', {})
+                elif label == 'rust-uix':
+                    shared = nextest_run / 'store/ci/junit.xml'
+                    self._write_junit(shared, [
+                        ('af::it', 'cli_surface::alpha', False),
+                        ('af::it', 'cli_surface::beta', False),
+                    ], skipped=[('af::it', 'cli_surface::ignored_one')])
+
+            outer_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ('AF_GATE_NEXTEST_TARGET', 'GITHUB_STEP_SUMMARY')
+            }
+            outer_env.update({
+                'AF_GATE_OUTER_ACTIVE': '1',
+                'AF_NESTED_FIXTURE_JUNIT_DIR': str(outer_nested),
+                'AF_GATE_DIAGNOSTICS_DIR': str(outer_diag),
+                'AF_GATE_NEXTEST_RUN': str(nextest_run),
+                'GITHUB_RUN_ID': '888001',
+                'GITHUB_RUN_ATTEMPT': '1',
+                'AF_TEST_SHARD_ID': '0',
+            })
+            with mock.patch.dict(os.environ, outer_env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=inventory), \
+                    mock.patch.object(tc, 'call', stub_call):
+                tc.run_class(plan, 'uix', out, 2)
+                # Pre-existing outer gate env must be restored intact before patch.dict exits.
+                self.assertEqual(os.environ.get('AF_GATE_OUTER_ACTIVE'), '1')
+                self.assertEqual(os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'), str(outer_nested))
+                self.assertEqual(os.environ.get('AF_GATE_DIAGNOSTICS_DIR'), str(outer_diag))
+
+                # Also verify exact restoration when a child call fails.
+                def failing_call(command, label, stage='tests'):
+                    if label == 'class-build':
+                        tc.write(out / 'nextest-list.json', {})
+                    elif label == 'rust-uix':
+                        raise subprocess.CalledProcessError(100, command)
+
+                with mock.patch.object(tc, 'call', failing_call):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        tc.run_class(plan, 'uix', out, 2)
+                self.assertEqual(os.environ.get('AF_GATE_OUTER_ACTIVE'), '1')
+                self.assertEqual(os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'), str(outer_nested))
+                self.assertEqual(os.environ.get('AF_GATE_DIAGNOSTICS_DIR'), str(outer_diag))
+
+            self.assertEqual(seen_env['gate-owner'], ('1', str(out / 'nested-fixtures'), str(outer_diag)))
+            self.assertEqual(
+                seen_env['rust-uix'],
+                (None, str(out / 'nested-fixtures'), str(out / 'diagnostics' / 'first-failure')),
+            )
 
 
 if __name__ == '__main__':
