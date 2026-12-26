@@ -441,7 +441,7 @@ fn handle_mediated_http_request(
     // Require exact per-attempt random bearer nonce on EVERY request (reject missing or
     // foreign/attacker-supplied credentials with 403 Forbidden).
     let expected_bearer = format!("Bearer {}", mediation.placeholder_token);
-    let mut authenticated = false;
+    let mut auth_header: Option<&'static str> = None;
     let mut content_length: usize = 0;
     let mut forward_headers: Vec<(String, String)> = Vec::new();
     for line in header_text.lines().skip(1) {
@@ -458,15 +458,23 @@ fn handle_mediated_http_request(
                 let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
                 return;
             }
-            authenticated = true;
+            auth_header = Some("Authorization");
             continue;
         }
-        if matches!(key_lower.as_str(), "x-api-key" | "x-goog-api-key") {
+        if key_lower == "x-goog-api-key" {
             if val != mediation.placeholder_token {
                 let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
                 return;
             }
-            authenticated = true;
+            auth_header = Some("x-goog-api-key");
+            continue;
+        }
+        if key_lower == "x-api-key" {
+            if val != mediation.placeholder_token {
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            auth_header = Some("x-api-key");
             continue;
         }
         if key_lower == "content-length" {
@@ -486,10 +494,10 @@ fn handle_mediated_http_request(
         }
         forward_headers.push((k.trim().to_owned(), val.to_owned()));
     }
-    if !authenticated {
+    let Some(auth_scheme) = auth_header else {
         let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
-    }
+    };
     // Enforce strict per-attempt request count & total byte budget ceiling before forwarding.
     let prev_reqs = mediation
         .request_count
@@ -524,10 +532,17 @@ fn handle_mediated_http_request(
         hdr_map.insert(k, Value::String(v));
     }
     if let Some(real_token) = &mediation.real_bearer_token {
-        hdr_map.insert(
-            "Authorization".into(),
-            Value::String(format!("Bearer {real_token}")),
-        );
+        match auth_scheme {
+            "Authorization" => {
+                hdr_map.insert(
+                    "Authorization".into(),
+                    Value::String(format!("Bearer {real_token}")),
+                );
+            }
+            header_name => {
+                hdr_map.insert(header_name.into(), Value::String(real_token.clone()));
+            }
+        }
     }
     let now = Instant::now();
     if mediation.stop.load(Ordering::SeqCst) || now >= mediation.deadline {
@@ -579,16 +594,16 @@ try:
     out.write(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
     out.flush()
     total = 0
+    if conn.sock is not None:
+        conn.sock.settimeout(max(0.1, deadline - time.monotonic()))
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
             sys.exit(43)
-        if conn.sock is not None:
-            conn.sock.settimeout(min(rem, 1.0))
         try:
             chunk = resp.read1(16384) if hasattr(resp, "read1") else resp.read(16384)
         except socket.timeout:
-            continue
+            sys.exit(43)
         if not chunk:
             break
         total += len(chunk)

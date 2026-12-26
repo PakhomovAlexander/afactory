@@ -60,6 +60,21 @@ pub(super) struct Configuration {
 }
 
 impl Configuration {
+    /// Repository-independent read-only Git configuration used strictly for materializing
+    /// already-captured, Store-attested `RepoTree` inputs when a workflow has no local Git
+    /// operations or host repository mapping.
+    pub(super) fn read_only_git() -> &'static Self {
+        static READ_ONLY: std::sync::OnceLock<Configuration> = std::sync::OnceLock::new();
+        READ_ONLY.get_or_init(|| Configuration {
+            repository: PathBuf::new(),
+            git: PathBuf::from("/usr/bin/git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        })
+    }
+
     pub(super) fn git(&self) -> &Path {
         &self.git
     }
@@ -249,31 +264,38 @@ impl LocalGit<'_> {
         {
             return Ok(found);
         }
-        // 2. Fall back to an authorized parent/captured origin attestation in the same Store.
-        let suffix = format!("-{}", digest_name(parsed.digest).map_err(binding_error)?);
-        if let Ok(entries) = fs::read_dir(&self.state.0) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                let Some(rest) = name_str.strip_prefix("local-origin-") else {
-                    continue;
-                };
-                let Some(run_hash_hex) = rest.strip_suffix(&suffix) else {
-                    continue;
-                };
-                if run_hash_hex.len() != 64 || !run_hash_hex.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    continue;
-                }
-                if let Ok(bytes) = read(&entry.path(), MAX_TREE)
-                    && let Some(found) = validate(&bytes, run_hash_hex)
-                {
-                    return Ok(found);
-                }
+        // 2. Check explicit run-scoped parent delegation record (NEVER scan unrelated runs).
+        let delegation_path = self
+            .state
+            .object(&self.artifacts().kind("delegation"), parsed.digest)
+            .map_err(binding_error)?;
+        if let Ok(del_bytes) = read(&delegation_path, MAX_TREE)
+            && let Ok(del) = serde_json::from_slice::<Value>(&del_bytes)
+            && del.get("schema").and_then(Value::as_str)
+                == Some("afl/repo-origin-delegation@1")
+            && del.get("child_run_id").and_then(Value::as_str) == Some(self.run)
+            && del.get("tree_ref").and_then(Value::as_str) == Some(tree_ref)
+            && del.get("repo_slug").and_then(Value::as_str) == Some(self.repository)
+            && del.get("origin_issuer").and_then(Value::as_str) == Some(expected_issuer.as_str())
+            && let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str)
+        {
+            let parent_artifacts = LocalArtifacts {
+                state: self.state,
+                run: parent_run_id,
+            };
+            let parent_hash = digest(parent_run_id.as_bytes());
+            let parent_hash_hex = parent_hash.trim_start_matches("sha256:");
+            if let Ok(parent_path) = self
+                .state
+                .object(&parent_artifacts.kind("origin"), parsed.digest)
+                && let Ok(parent_bytes) = read(&parent_path, MAX_TREE)
+                && let Some(found) = validate(&parent_bytes, parent_hash_hex)
+            {
+                return Ok(found);
             }
         }
         Err(reducer::Error::Invalid(
-            "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid origin attestation for admitted repository",
+            "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid run-owned or explicitly delegated origin attestation",
         ))
     }
 

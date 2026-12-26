@@ -2384,15 +2384,16 @@ impl BoundExecution {
             ))
         };
         let local_git = if local_operations.is_empty() {
-            config
+            let repository = config
                 .local_repositories
                 .get(&run.repository)
-                .map(|repository| local_git::LocalGit {
-                    config: repository,
-                    repository: &run.repository,
-                    state,
-                    run: &run.run_id,
-                })
+                .unwrap_or_else(|| local_git::Configuration::read_only_git());
+            Some(local_git::LocalGit {
+                config: repository,
+                repository: &run.repository,
+                state,
+                run: &run.run_id,
+            })
         } else {
             let repository = config
                 .local_repositories
