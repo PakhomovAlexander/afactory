@@ -18,7 +18,7 @@ use afl_engine::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::EffectRequest,
+    storage::{EffectRequest, MemoryScopeKey},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -219,7 +219,6 @@ impl Subscription<'_> {
             || call.provider != Some(self.id)
             || call.operation != AGENT
             || call.pin.kind != DispatchKind::Provider
-            || !call.memory_bindings.is_empty()
             || call.placement.is_some()
             || call.timeout > Duration::from_millis(self.config.max_attempt_ms)
             || call
@@ -227,6 +226,13 @@ impl Subscription<'_> {
                 .get("model")
                 .is_some_and(|model| model != &self.config.model)
         {
+            return Err(Error::PermitDenied.into());
+        }
+        if !call.memory_bindings.iter().all(|binding| {
+            binding.read_only
+                && MemoryScopeKey::parse(&binding.scope_key).is_ok()
+                && matches!(binding.kind.as_str(), "key_value" | "event_log")
+        }) {
             return Err(Error::PermitDenied.into());
         }
         if let Some(implementer) = &self.config.codex_implementer {
@@ -342,10 +348,6 @@ impl Subscription<'_> {
         )?;
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
-            let mut ro_binds = Vec::new();
-            if let Some(parent) = config.executable.parent() {
-                ro_binds.push(parent);
-            }
             // Private per-attempt writable CODEX_HOME; persistent auth/config files are
             // kernel --ro-bind'ed inside so descendants can never mutate the host profile.
             let attempt_codex_home = scratch.path().join("codex_home");
@@ -365,7 +367,7 @@ impl Subscription<'_> {
                 ("CODEX_HOME", attempt_codex_home.as_os_str()),
             ];
             let confinement = super::filesystem::NativeCliConfinement {
-                ro_binds: &ro_binds,
+                ro_binds: &[],
                 ro_bind_mappings: &ro_bind_mappings,
                 rw_binds: &rw_binds,
                 env_vars: &env_vars,
@@ -600,6 +602,12 @@ impl Adapter for Subscription<'_> {
             request_limit,
             self.local_git.as_ref(),
         )?;
+        context::append_captured_memory_snapshots(
+            &mut arguments,
+            &call.memory_bindings,
+            &call.memory_snapshots,
+            request_limit,
+        )?;
         self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
     }
 }
@@ -783,7 +791,7 @@ pub(super) fn bounded_subscription_attempts(
                     .is_some_and(|tools| tools.is_empty())
         };
         if !scope_ok
-            || args.get("memory").is_some()
+            || (is_implementer && args.get("memory").is_some())
             || args.get("placement").is_some()
             || args["timing"]["retries"] != 0
             || args["timing"]["timeout_ms"]

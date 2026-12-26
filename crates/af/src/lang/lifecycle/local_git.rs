@@ -475,7 +475,10 @@ impl LocalGit<'_> {
         fs::create_dir_all(target_dir).map_err(|_| {
             reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir")
         })?;
-        let run_git = |args: &[&str], stdin_bytes: Option<&[u8]>| -> reducer::Result<Vec<u8>> {
+        let run_git_env = |args: &[&str],
+                           stdin_bytes: Option<&[u8]>,
+                           extra_env: &[(&str, &str)]|
+         -> reducer::Result<Vec<u8>> {
             let mut cmd = std::process::Command::new(&self.config.git);
             cmd.env_clear()
                 .env("PATH", "/usr/bin:/bin")
@@ -484,6 +487,9 @@ impl LocalGit<'_> {
                 .env("GIT_ATTR_NOSYSTEM", "1")
                 .current_dir(target_dir)
                 .args(args);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
             let out = af_process::run_supervised_captured_bounded_until(
                 &mut cmd,
                 stdin_bytes.map(|b| b.to_vec()),
@@ -498,6 +504,9 @@ impl LocalGit<'_> {
                 ));
             }
             Ok(out.stdout)
+        };
+        let run_git = |args: &[&str], stdin_bytes: Option<&[u8]>| -> reducer::Result<Vec<u8>> {
+            run_git_env(args, stdin_bytes, &[])
         };
         run_git(&["init", "--quiet"], None)?;
         run_git(&["unpack-objects", "--strict"], Some(&pack))?;
@@ -598,8 +607,14 @@ impl LocalGit<'_> {
             // Reconstruct sealed candidate tree purely in the Git index (zero working-tree
             // extraction) so the complete resulting tree is inspected before any file is written.
             run_git(&["read-tree", &tree.base_sha], None)?;
-            run_git(&["apply", "--cached", "--check"], Some(&diff))?;
-            run_git(&["apply", "--cached"], Some(&diff))?;
+            run_git(
+                &["apply", "--cached", "--binary", "--whitespace=nowarn", "--check"],
+                Some(&diff),
+            )?;
+            run_git(
+                &["apply", "--cached", "--binary", "--whitespace=nowarn"],
+                Some(&diff),
+            )?;
             let written_tree =
                 String::from_utf8(run_git(&["write-tree"], None)?).map_err(|_| {
                     reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 write-tree output")
@@ -628,6 +643,36 @@ impl LocalGit<'_> {
             if actual_changed != declared_changed {
                 return Err(reducer::Error::Invalid(
                     "E_FILESYSTEM_MOUNT_ERROR: reconstructed changed_paths diverge from descriptor",
+                ));
+            }
+            // Reconstruct the exact deterministic synthetic sealed commit produced by Overlay::seal
+            // and verify its SHA matches tree.commit_sha before exposing HEAD.
+            let sealed_commit = String::from_utf8(run_git_env(
+                &[
+                    "commit-tree",
+                    written_tree.trim(),
+                    "-p",
+                    &tree.base_sha,
+                    "-m",
+                    "AFL sealed snapshot",
+                ],
+                None,
+                &[
+                    ("LC_ALL", "C"),
+                    ("GIT_AUTHOR_NAME", "AFL"),
+                    ("GIT_AUTHOR_EMAIL", "afl@example.invalid"),
+                    ("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z"),
+                    ("GIT_COMMITTER_NAME", "AFL"),
+                    ("GIT_COMMITTER_EMAIL", "afl@example.invalid"),
+                    ("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z"),
+                ],
+            )?)
+            .map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 commit-tree output")
+            })?;
+            if sealed_commit.trim() != tree.commit_sha {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: reconstructed sealed commit does not match declared commit_sha",
                 ));
             }
         } else {
@@ -698,11 +743,16 @@ impl LocalGit<'_> {
             }
         }
         validate_symlink_graph(&symlinks).map_err(reducer::Error::Invalid)?;
-        if diff.is_empty() {
-            run_git(&["checkout", "--quiet", "--detach", &tree.commit_sha], None)?;
-        } else {
-            run_git(&["update-ref", "--no-deref", "HEAD", &tree.base_sha], None)?;
-            run_git(&["checkout-index", "-a", "-f"], None)?;
+        run_git(
+            &["checkout", "--quiet", "--detach", "--force", &tree.commit_sha],
+            None,
+        )?;
+        let head_sha = String::from_utf8(run_git(&["rev-parse", "HEAD"], None)?)
+            .map_err(|_| reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 HEAD sha"))?;
+        if head_sha.trim() != tree.commit_sha {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: materialized HEAD does not match declared commit_sha",
+            ));
         }
         // Delete any hooks and synthesize minimal .git/config exclusively from trusted constants.
         let hooks_dir = target_dir.join(".git/hooks");

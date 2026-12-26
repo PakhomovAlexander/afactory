@@ -16,7 +16,7 @@ use afl_engine::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::EffectRequest,
+    storage::{EffectRequest, MemoryScopeKey},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -213,7 +213,6 @@ impl Antigravity<'_> {
             || call.provider != Some(self.id)
             || call.operation != AGENT
             || call.pin.kind != DispatchKind::Provider
-            || !call.memory_bindings.is_empty()
             || call.placement.is_some()
             || call.timeout > Duration::from_millis(self.config.max_attempt_ms)
             || call
@@ -221,6 +220,13 @@ impl Antigravity<'_> {
                 .get("model")
                 .is_some_and(|model| model != &self.config.model)
         {
+            return Err(Error::PermitDenied.into());
+        }
+        if !call.memory_bindings.iter().all(|binding| {
+            binding.read_only
+                && MemoryScopeKey::parse(&binding.scope_key).is_ok()
+                && matches!(binding.kind.as_str(), "key_value" | "event_log")
+        }) {
             return Err(Error::PermitDenied.into());
         }
         if let Some(implementer) = &self.config.implementer {
@@ -347,10 +353,6 @@ impl Antigravity<'_> {
         )?;
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
-            let mut ro_binds = Vec::new();
-            if let Some(parent) = config.executable.parent() {
-                ro_binds.push(parent);
-            }
             // Private per-attempt writable HOME/.gemini/antigravity-cli; persistent auth/config
             // entries from antigravity_home are kernel --ro-bind'ed so descendants can never
             // mutate the host profile while ephemeral session state stays in scratch.
@@ -382,7 +384,7 @@ impl Antigravity<'_> {
             let rw_binds = [ephemeral_home.as_path()];
             let env_vars = [("HOME", ephemeral_home.as_os_str())];
             let confinement = super::filesystem::NativeCliConfinement {
-                ro_binds: &ro_binds,
+                ro_binds: &[],
                 ro_bind_mappings: &ro_bind_mappings,
                 rw_binds: &rw_binds,
                 env_vars: &env_vars,
@@ -390,7 +392,6 @@ impl Antigravity<'_> {
                     "generativelanguage.googleapis.com",
                     "cloudcode-pa.googleapis.com",
                     "oauth2.googleapis.com",
-                    "www.googleapis.com",
                 ],
             };
             let confined = super::filesystem::build_native_cli_confined_command(
@@ -570,6 +571,12 @@ impl Adapter for Antigravity<'_> {
             &mut arguments,
             request_limit,
             self.local_git.as_ref(),
+        )?;
+        context::append_captured_memory_snapshots(
+            &mut arguments,
+            &call.memory_bindings,
+            &call.memory_snapshots,
+            request_limit,
         )?;
         self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
     }
