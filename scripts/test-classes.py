@@ -1539,6 +1539,8 @@ def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=
     if (not isinstance(shard_plan, dict) or shard_plan.get('schema') != SHARD_PLAN_SCHEMA
             or shard_plan.get('plan') != plan):
         raise ValueError('shard plan schema or plan mismatch')
+    if shard_plan.get('platform') != manifest['platform']:
+        raise ValueError('shard plan platform differs from archive-manifest.json')
     if shard_plan.get('archive_manifest_sha256') != sha256_file(manifest_file):
         raise ValueError('shard plan archive_manifest_sha256 differs from archive-manifest.json')
     if shard_plan.get('inventory_sha256') != manifest['inventory']['sha256']:
@@ -1745,6 +1747,11 @@ def verify_shards(plan, directory, platforms, *, shard_overrides=None):
             raise ValueError(f'archive-manifest.json mismatch for {platform}')
         if sp.get('archive_manifest_sha256') != sha256_file(manifest_meta):
             raise ValueError(f'shard-plan archive_manifest_sha256 mismatch for {platform}')
+        arc_meta = manifest['archive']
+        if (not isinstance(arc_meta, dict) or set(arc_meta) != {'path', 'sha256'}
+                or not isinstance(arc_meta['path'], str) or not arc_meta['path']):
+            raise ValueError(f'invalid archive metadata in archive-manifest.json for {platform}')
+        normalize_sha256(arc_meta['sha256'])
         af_bin_meta = manifest['af_binary']
         if not isinstance(af_bin_meta, dict) or set(af_bin_meta) != {'path', 'sha256'}:
             raise ValueError(f'invalid af_binary metadata in archive-manifest.json for {platform}')
@@ -1781,6 +1788,11 @@ def verify_shards(plan, directory, platforms, *, shard_overrides=None):
                         or set(feat_meta) != {'features', 'archive', 'inventory'}
                         or feat_meta['features'] != expected_features):
                     raise ValueError(f'invalid feature-{label} metadata in archive-manifest.json for {platform}')
+                feat_arc_meta = feat_meta['archive']
+                if (not isinstance(feat_arc_meta, dict) or set(feat_arc_meta) != {'path', 'sha256'}
+                        or not isinstance(feat_arc_meta['path'], str) or not feat_arc_meta['path']):
+                    raise ValueError(f'invalid feature-{label} archive metadata for {platform}')
+                normalize_sha256(feat_arc_meta['sha256'])
                 feat_inv_meta = feat_meta['inventory']
                 if not isinstance(feat_inv_meta, dict) or set(feat_inv_meta) != {'path', 'sha256'}:
                     raise ValueError(f'invalid feature-{label} inventory metadata for {platform}')

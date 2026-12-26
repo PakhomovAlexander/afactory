@@ -800,9 +800,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}
-          path: |
-            target/test-archive/
-            target/archive-build-metrics.jsonl
+          path: target/test-archive/
           if-no-files-found: error
       - name: Upload archive verification metadata for aggregate gates
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -844,6 +842,10 @@ jobs:
         with:
           name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}
           path: target/test-archive
+      - name: Install Linux smoke dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/prepare-linux-release-smoke.sh
       - name: Verify prebuilt af binary digest and run release smoke
         env:
           AF_CI_METRICS: target/base-smoke-metrics.jsonl
@@ -1024,7 +1026,7 @@ jobs:
       - name: Upload unprivileged candidate release tarball
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}
+          name: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}-${{ github.run_attempt }}
           path: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 7

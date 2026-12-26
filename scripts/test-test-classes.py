@@ -2958,6 +2958,18 @@ class ArchiveSharding(unittest.TestCase):
             # Aggregator verifies exact per-shard membership, disjointness, and union completeness.
             tc.verify_shards(plan, evidence_root, ['Linux'])
 
+            # Platform mismatch between shard-plan.json and archive-manifest.json fails closed.
+            bad_plat_sp = copy.deepcopy(shard_plan)
+            bad_plat_sp['platform'] = 'macOS'
+            bad_plat_path = archive_dir / 'bad-platform-shard-plan.json'
+            tc.write(bad_plat_path, bad_plat_sp)
+            with mock.patch.object(tc, 'ROOT', work_root), mock.patch.object(tc, 'audit_source'):
+                with self.assertRaisesRegex(ValueError, 'platform differs'):
+                    tc.run_shard(
+                        plan, 'functional', 0, evidence_root / 'bad-platform', 2,
+                        archive_dir=archive_dir, shard_plan_path=bad_plat_path, workspace_remap=work_root,
+                    )
+
             # Tampering with relocated binary fails closed BEFORE running tests.
             relocated_bin.write_text('#!/bin/sh\necho TAMPERED\n')
             with mock.patch.object(tc, 'ROOT', work_root), mock.patch.object(tc, 'audit_source'):
@@ -3057,6 +3069,18 @@ class ArchiveSharding(unittest.TestCase):
             tampered_inv['rust-suites']['af-contracts']['testcases']['extra_tampered'] = {'ignored': False}
             tc.write(list_path, tampered_inv)
             with self.assertRaisesRegex(ValueError, 'archive inventory digest mismatch'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_shards()
+
+            # 0c2. Malformed archive SHA-256 in archive-manifest.json fails closed.
+            bad_arc_manifest = copy.deepcopy(fake_manifest)
+            bad_arc_manifest['archive']['sha256'] = 'not-a-sha256'
+            tc.write(manifest_path, bad_arc_manifest)
+            bad_arc_sp = copy.deepcopy(shard_plan)
+            bad_arc_sp['archive_manifest_sha256'] = tc.sha256_file(manifest_path)
+            tc.write(sp_path, bad_arc_sp)
+            write_shards_for(bad_arc_sp, tc.sha256_file(sp_path))
+            with self.assertRaisesRegex(ValueError, 'invalid lowercase 64-hex SHA-256'):
                 tc.verify_shards(plan, root, ['Linux'])
             write_good_shards()
 
@@ -3330,8 +3354,15 @@ class ArchiveSharding(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/validate.yml').read_text()
         self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'", workflow)
         self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", workflow)
-        # Archive payload is separated from aggregate validation-archive-meta so lint/check stay light.
-        self.assertIn('name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}', workflow)
+        # Archive payload is separated from aggregate validation-archive-meta so lint/check stay light,
+        # and uploads ONLY single-directory target/test-archive/ so actions/upload-artifact does not
+        # strip LCA target/ and double-nest files at target/test-archive/test-archive/ on download.
+        payload_step = workflow.split('Upload verified test archive payload', 1)[1].split(
+            'Upload archive verification metadata', 1)[0]
+        self.assertIn('name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}', payload_step)
+        self.assertIn('          path: target/test-archive/\n', payload_step)
+        self.assertNotIn('target/archive-build-metrics.jsonl', payload_step)
+        self.assertNotIn('path: |', payload_step)
         self.assertIn('name: validation-archive-meta-${{ runner.os }}-${{ github.run_attempt }}', workflow)
         # validation-archive-meta uploads the hashed nextest-list.json & feature lists, not unhashed inventory.json.
         meta_step = workflow.split('Upload archive verification metadata for aggregate gates', 1)[1].split('\n  base-smoke:\n', 1)[0]
@@ -3339,7 +3370,15 @@ class ArchiveSharding(unittest.TestCase):
         self.assertIn('target/test-archive/shard-plan.json', meta_step)
         self.assertIn('target/test-archive/nextest-list.json', meta_step)
         self.assertIn('target/test-archive/feature-*-list.json', meta_step)
+        self.assertIn('target/archive-build-metrics.jsonl', meta_step)
         self.assertNotIn('target/test-archive/inventory.json', meta_step)
+        # base-smoke provisions Linux bwrap/AppArmor smoke dependencies before running release-smoke.sh.
+        smoke_job = workflow.split('\n  base-smoke:\n', 1)[1].split('\n  classes-sharded:\n', 1)[0]
+        self.assertIn('bash scripts/prepare-linux-release-smoke.sh', smoke_job)
+        self.assertLess(
+            smoke_job.index('bash scripts/prepare-linux-release-smoke.sh'),
+            smoke_job.index('bash scripts/release-smoke.sh target/test-archive/bin/af'),
+        )
         # base-lint-policy is strictly Linux-only.
         blp = workflow.split('\n  base-lint-policy:\n', 1)[1].split('\n  build-test-archive:\n', 1)[0]
         self.assertIn('runs-on: ubuntu-latest', blp)
@@ -3362,11 +3401,29 @@ class ArchiveSharding(unittest.TestCase):
         self.assertIn("if: needs.resolve.outputs.release_build == 'true'", brb)
         self.assertIn('RUSTC_WRAPPER: ""', brb)
         self.assertIn('uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', brb)
-        self.assertIn('name: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}', brb)
+        self.assertIn(
+            'name: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}-${{ github.run_attempt }}',
+            brb,
+        )
         self.assertNotIn('af-candidate-', brb)
         self.assertNotIn('name: af-', brb)
         self.assertNotIn('MINISIGN_SECRET_KEY', brb)
         self.assertNotIn('id-token: write', brb)
+        # Every upload-artifact in validate.yml must include github.run_attempt to prevent 409 Conflict on re-runs.
+        upload_names = [
+            name.strip()
+            for name in re.findall(
+                r'uses: actions/upload-artifact@[0-9a-f]{40}[^\n]*\n\s+with:\n\s+name:\s*([^\n]+)',
+                workflow,
+            )
+        ]
+        self.assertGreaterEqual(len(upload_names), 10)
+        for artifact_name in upload_names:
+            with self.subTest(artifact_name=artifact_name):
+                self.assertTrue(
+                    artifact_name.endswith('-${{ github.run_attempt }}'),
+                    f'artifact {artifact_name!r} omits -${{{{ github.run_attempt }}}} and will 409 on re-run',
+                )
 
         # aggregate() archive-mode guards fail closed.
         plan = tc.resolve(['release:full'], 'release', self.sha, '1.2.3')

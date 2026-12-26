@@ -249,6 +249,23 @@ class RequiredPythonCompatibility(unittest.TestCase):
                     f'job {name!r} inherits RUSTC_WRAPPER: sccache without installing sccache or clearing it',
                 )
 
+    def test_every_upload_artifact_scopes_by_run_attempt_and_payload_avoids_lca_nesting(self):
+        for name, job in self.jobs.items():
+            for step in steps(job):
+                joined = '\n'.join(step)
+                if 'actions/upload-artifact@' not in joined:
+                    continue
+                with self.subTest(job=name, step=step[0].strip()):
+                    match = re.search(r'^\s+name:\s*(.+?)\s*$', joined, re.M)
+                    self.assertIsNotNone(match, joined)
+                    self.assertTrue(
+                        match.group(1).endswith('-${{ github.run_attempt }}'),
+                        f'{name}: artifact {match.group(1)!r} omits run_attempt (409 Conflict on re-run)',
+                    )
+                    if 'test-archive-payload-' in match.group(1):
+                        self.assertIn('          path: target/test-archive/', step)
+                        self.assertNotIn('target/archive-build-metrics.jsonl', joined)
+
     def test_every_action_stays_pinned_to_a_commit(self):
         for line in self.text.splitlines():
             match = re.match(r"^\s*(?:- )?uses: (\S+)", line)
