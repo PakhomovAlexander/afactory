@@ -12,22 +12,30 @@ sys.dont_write_bytecode = True
 
 SHA_PATTERN = re.compile(r'^[0-9a-f]{40}$')
 AFL_PATH_PREFIXES = (
+    '.cargo/',
     'crates/af-connector/',
     'crates/af-extension/',
     'crates/af-process/',
     'crates/af-redact/',
     'crates/afl-',
+    'crates/af/src/lang/',
     'docs/design/afl-v1/',
 )
 AFL_EXACT_PATHS = frozenset({
+    '.cargo',
     'scripts/issue-sync-ref.py',
     'scripts/test-issue-sync-ref.py',
     'scripts/afl-reference-scope.py',
     '.github/workflows/afl-native-reference.yml',
     '.github/workflows/ci.yml',
+    'Cargo.toml',
     'Cargo.lock',
+    'crates/af/src/lang.rs',
+    'rust-toolchain',
     'rust-toolchain.toml',
 })
+_AFL_PATH_PREFIXES_LOWER = tuple(prefix.lower() for prefix in AFL_PATH_PREFIXES)
+_AFL_EXACT_PATHS_LOWER = frozenset(path.lower() for path in AFL_EXACT_PATHS)
 PIN_ONLY_EXACT = frozenset({'.af/af.lock'})
 PIN_CHECKSUM_PATTERN = re.compile(
     r'^\.af/release-checksums/v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?/(?:SHA256SUMS|SHA256SUMS\.minisig)$'
@@ -35,7 +43,13 @@ PIN_CHECKSUM_PATTERN = re.compile(
 
 
 def is_afl_path(path):
-    return path in AFL_EXACT_PATHS or any(path.startswith(prefix) for prefix in AFL_PATH_PREFIXES)
+    lowered = path.lower()
+    return (
+        path in AFL_EXACT_PATHS
+        or lowered in _AFL_EXACT_PATHS_LOWER
+        or any(path.startswith(prefix) for prefix in AFL_PATH_PREFIXES)
+        or any(lowered.startswith(prefix) for prefix in _AFL_PATH_PREFIXES_LOWER)
+    )
 
 
 def _is_pin_path(path):
@@ -113,6 +127,8 @@ def classify_scope(*, event_name, head_ref='', base_sha='', head_sha='',
     """Decide whether `afl-native-reference.yml` must run; fails closed on diff error."""
     if event_name == 'merge_group':
         return {'run': True, 'reason': 'merge_group', 'matched_paths': []}
+    if event_name != 'pull_request':
+        return {'run': True, 'reason': 'unsupported_event_fail_closed', 'matched_paths': []}
 
     if entries is None:
         root = Path(repo_root) if repo_root is not None else Path.cwd()

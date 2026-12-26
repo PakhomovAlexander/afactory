@@ -284,9 +284,12 @@ def qualify_cell(*, tag, sha, target, runner, cross, suite, shard_id, shard_coun
 
 def _discover_receipt_files(receipts_dir):
     receipts_dir = Path(receipts_dir)
-    if not receipts_dir.is_dir():
+    if receipts_dir.is_symlink() or not receipts_dir.is_dir():
         raise ValueError('qualification receipts directory does not exist: ' + str(receipts_dir))
-    files = sorted(p for p in receipts_dir.rglob('*.json') if p.is_file() and not p.is_symlink())
+    for entry in receipts_dir.rglob('*'):
+        if entry.is_symlink():
+            raise ValueError('qualification receipts directory contains symlink: ' + entry.name)
+    files = sorted(p for p in receipts_dir.rglob('*.json') if p.is_file())
     if not files:
         raise ValueError('no qualification receipts found in ' + str(receipts_dir))
     return files
@@ -348,13 +351,16 @@ def aggregate_receipts(*, tag, sha, run_id, run_attempt, bundle_dir, bundle_run_
         if doc['status'] != 'passed':
             raise ValueError('qualification cell did not pass: ' + str(doc.get('target')))
         cell_attempt = doc['run_attempt']
-        if (doc['tag'] != tag or doc['sha'] != sha
-                or str(doc['run_id']) != str(run_id)
+        if (not isinstance(doc['run_id'], str)
+                or not isinstance(doc['bundle_run_id'], str)
+                or not isinstance(doc['bundle_artifact_id'], str)
+                or doc['tag'] != tag or doc['sha'] != sha
+                or doc['run_id'] != str(run_id)
                 or type(cell_attempt) is not int
                 or not (1 <= cell_attempt <= run_attempt)):
             raise ValueError('stale or mismatched run identity in receipt: ' + path.name)
-        if (str(doc['bundle_run_id']) != str(bundle_run_id)
-                or str(doc['bundle_artifact_id']) != str(bundle_artifact_id)
+        if (doc['bundle_run_id'] != str(bundle_run_id)
+                or doc['bundle_artifact_id'] != str(bundle_artifact_id)
                 or doc['bundle_digest'] != verified['bundle_digest']
                 or doc['sha256sums_digest'] != verified['sha256sums_digest']):
             raise ValueError('signed bundle identity mismatch in receipt: ' + path.name)

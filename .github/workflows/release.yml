@@ -718,19 +718,28 @@ jobs:
           AGGREGATE_DIGEST: ${{ needs.qualify-aggregate.outputs.aggregate_digest }}
           BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
           BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
         shell: bash
         run: |
           set -euo pipefail
           tag="${{ needs.resolve.outputs.tag }}"
+          [[ -n "$BUNDLE_RUN_ID" && -n "$BUNDLE_ARTIFACT_ID" && -n "$BUNDLE_DIGEST" ]] || {
+            echo "missing signed bundle identity outputs" >&2
+            exit 1
+          }
           if [[ "$PRERELEASE" != "true" ]]; then
             [[ -n "$AGGREGATE_DIGEST" ]] || { echo "missing qualify-aggregate digest output" >&2; exit 1; }
             python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}" \
               --qualify-aggregate target/qualify-aggregate/qualify-aggregate-receipt.json \
               --expected-aggregate-digest "$AGGREGATE_DIGEST" \
               --expected-bundle-run-id "$BUNDLE_RUN_ID" \
-              --expected-bundle-artifact-id "$BUNDLE_ARTIFACT_ID"
+              --expected-bundle-artifact-id "$BUNDLE_ARTIFACT_ID" \
+              --expected-bundle-digest "$BUNDLE_DIGEST" \
+              --expected-run-id "$GITHUB_RUN_ID"
           else
-            python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}"
+            python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}" \
+              --expected-bundle-run-id "$BUNDLE_RUN_ID" \
+              --expected-bundle-digest "$BUNDLE_DIGEST"
           fi
 
   # Publication opens a pin-only PR; CI and a second human merge pin the repository.

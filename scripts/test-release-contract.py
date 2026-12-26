@@ -2089,6 +2089,8 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         self.assertIn('--expected-aggregate-digest', pub_text)
         self.assertIn('--expected-bundle-run-id', pub_text)
         self.assertIn('--expected-bundle-artifact-id', pub_text)
+        self.assertIn('--expected-bundle-digest', pub_text)
+        self.assertIn('--expected-run-id', pub_text)
 
     def test_release_workflow_actions_skip_propagation_matrix(self):
         workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
@@ -2349,7 +2351,7 @@ else:
 
             self.assertEqual(results[0], results[1])
 
-            # Duplicate artifacts fail closed (never silently pick one).
+            # Duplicate artifacts and missing/null expired flag fail closed (never silently accept).
             state = json.loads(state_file.read_text())
             state['duplicate'] = True
             state_file.write_text(json.dumps(state))
@@ -2359,6 +2361,44 @@ else:
             )
             self.assertNotEqual(dup_proc.returncode, 0)
             self.assertIn('ambiguous or expired', dup_proc.stderr)
+
+            state['duplicate'] = False
+            state['expired'] = None
+            state_file.write_text(json.dumps(state))
+            null_exp = subprocess.run(
+                [sys.executable, '-I', str(ROOT / 'scripts/release-bundle.py'), tag, sha],
+                cwd=tmp / 'resume-run-2', env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(null_exp.returncode, 0)
+            self.assertIn('ambiguous or expired', null_exp.stderr)
+
+            # _safe_extract_zip rejects duplicate entries and non-regular POSIX modes (e.g. FIFO).
+            dup_zip = tmp / 'dup.zip'
+            with zf.ZipFile(dup_zip, 'w') as z:
+                z.writestr('install.sh', b'first')
+                z.writestr('./install.sh', b'second')
+            with self.assertRaisesRegex(ValueError, 'duplicate entry'):
+                bundle_mod._safe_extract_zip(dup_zip, tmp / 'dup-out')
+
+            fifo_zip = tmp / 'fifo.zip'
+            with zf.ZipFile(fifo_zip, 'w') as z:
+                info = zf.ZipInfo('pipe')
+                info.external_attr = (0o010644 << 16)
+                z.writestr(info, b'')
+            with self.assertRaisesRegex(ValueError, 'unsupported entry type'):
+                bundle_mod._safe_extract_zip(fifo_zip, tmp / 'fifo-out')
+
+            # verify_bundle_dir rejects non-string provenance run_id.
+            bad_prov_dir = tmp / 'bad-prov-bundle'
+            shutil.copytree(retained, bad_prov_dir)
+            prov_file = bad_prov_dir / 'dist/release-provenance.json'
+            prov_obj = json.loads(prov_file.read_text(encoding='utf-8'))
+            prov_obj['run_id'] = 101
+            prov_file.write_text(json.dumps(prov_obj, sort_keys=True) + '\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'provenance differs'):
+                bundle_mod.verify_bundle_dir(
+                    bad_prov_dir, tag, sha, pubkey=pub, expected_targets=targets, repo='fixture/repo',
+                )
 
     def test_qualify_exact_payload_three_targets_and_aggregate_fail_closed(self):
         bundle_mod = telemetry_lab.script_module('scripts/release-bundle.py')
@@ -2533,6 +2573,20 @@ else:
                     )
                 arm_receipt.write_bytes(arm_bytes)
 
+                # Negative 5b: Symlink inside receipts_dir fails closed (never silently skipped).
+                rogue_link = receipts_dir / 'rogue-link.json'
+                rogue_link.symlink_to(arm_receipt)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'contains symlink'):
+                        qualify_mod.aggregate_receipts(
+                            tag=tag, sha=sha, run_id='301', run_attempt=1,
+                            bundle_dir=bundle_dir, bundle_run_id='201', bundle_artifact_id='909',
+                            bundle_digest=bundle_digest, receipts_dir=receipts_dir,
+                            output_path=agg_path, pubkey=pub, root=ROOT, repo='fixture/repo',
+                        )
+                finally:
+                    rogue_link.unlink()
+
                 # Negative 6: safe_extract_tar_gz rejects ./../ traversal, symlinks, hardlinks, and duplicate entries.
                 import io
                 for label, entries, pattern in (
@@ -2579,21 +2633,23 @@ else:
 
             bundle_digest = bundle_mod.compute_bundle_digest(work, strict_inventory=False)
             sums_digest = 'sha256:' + bundle_mod.sha256_file(work / 'SHA256SUMS')
+            matrix_cells = qualify_mod.qualify_matrix(ROOT)['include']
             agg = {
                 'schema': 'af.release-qualify-aggregate/1',
                 'tag': tag, 'sha': sha, 'run_id': '401', 'run_attempt': 1,
                 'bundle_run_id': '401', 'bundle_artifact_id': '808',
                 'bundle_digest': bundle_digest, 'sha256sums_digest': sums_digest,
                 'cells': [{
-                    'target': t, 'runner': 'ubuntu-24.04', 'cross': 'zig',
-                    'suite': 'exact-payload', 'shard_id': 0, 'shard_count': 1,
-                    'archive_name': f'af-{tag}-{t}.tar.gz',
-                    'archive_sha256': archive_digests[t],
-                    'executable_sha256': exe_digests[t],
+                    'target': row['target'], 'runner': row['os'], 'cross': row['cross'],
+                    'suite': row['suite'], 'shard_id': row['shard_id'], 'shard_count': row['shard_count'],
+                    'cell_run_attempt': 1,
+                    'archive_name': f"af-{tag}-{row['target']}.tar.gz",
+                    'archive_sha256': archive_digests[row['target']],
+                    'executable_sha256': exe_digests[row['target']],
                     'observed_suite_inventory': list(qualify_mod.REQUIRED_SUITE_INVENTORY),
                     'receipt_digest': 'sha256:' + '1' * 64,
                     'status': 'passed',
-                } for t in sorted(targets)],
+                } for row in sorted(matrix_cells, key=lambda r: (r['target'], r['suite'], r['shard_id']))],
             }
             agg['aggregate_digest'] = qualify_mod.canonical_aggregate_digest(agg)
             agg_path = tmp / 'agg.json'
@@ -2683,14 +2739,18 @@ else:
             self.assertIn('requires verified --qualify-aggregate', no_agg.stderr)
             self.assertEqual(json.loads(state_path.read_text())['creates'], 0)
 
-            # 2. Wrong or empty --expected-aggregate-digest / bundle IDs are refused before any API effect.
+            # 2. Wrong or empty --expected-aggregate-digest / bundle IDs / run_id / bundle_digest are refused before any API effect.
             for bad_args, err_text in (
                 (['--expected-aggregate-digest', 'sha256:' + '0' * 64], 'aggregate digest differs'),
                 (['--expected-aggregate-digest', ''], 'aggregate digest differs'),
                 (['--expected-aggregate-digest', agg['aggregate_digest'],
-                  '--expected-bundle-run-id', '999'], 'bundle_run_id differs'),
+                  '--expected-bundle-run-id', '999'], 'provenance run_id differs'),
                 (['--expected-aggregate-digest', agg['aggregate_digest'],
                   '--expected-bundle-artifact-id', '999'], 'bundle_artifact_id differs'),
+                (['--expected-aggregate-digest', agg['aggregate_digest'],
+                  '--expected-bundle-digest', 'sha256:' + '0' * 64], 'bundle digest differs'),
+                (['--expected-aggregate-digest', agg['aggregate_digest'],
+                  '--expected-run-id', '999'], 'run_id differs'),
             ):
                 bad_dig = subprocess.run(
                     [sys.executable, '-I', str(ROOT / 'scripts/release-publish.py'), tag, sha,
@@ -2699,6 +2759,30 @@ else:
                 )
                 self.assertNotEqual(bad_dig.returncode, 0)
                 self.assertIn(err_text, bad_dig.stderr)
+            self.assertEqual(json.loads(state_path.read_text())['creates'], 0)
+
+            # 2b. Forged cell runner/cross/suite, missing cell_run_attempt, or extra cell fail closed even with valid digest.
+            for label, mutate, err_text in (
+                ('wrong-runner', lambda d: d['cells'][0].update({'runner': 'ubuntu-24.04', 'cross': 'zig'}), 'cell metadata mismatch'),
+                ('wrong-suite', lambda d: d['cells'][0].update({'suite': 'forged'}), 'unexpected Stable qualification cell'),
+                ('bad-attempt', lambda d: d['cells'][0].update({'cell_run_attempt': 2}), 'cell metadata mismatch'),
+                ('extra-cell', lambda d: d['cells'].append({**d['cells'][0], 'shard_id': 1}), 'unexpected Stable qualification cell'),
+                ('bad-bundle-run', lambda d: d.update({'bundle_run_id': '999'}), 'bundle_run_id differs'),
+            ):
+                with self.subTest(forged_aggregate=label):
+                    forged = json.loads(json.dumps(agg))
+                    mutate(forged)
+                    forged['aggregate_digest'] = qualify_mod.canonical_aggregate_digest(forged)
+                    forged_path = tmp / f'agg-{label}.json'
+                    forged_path.write_bytes(qualify_mod.canonical_json(forged))
+                    res = subprocess.run(
+                        [sys.executable, '-I', str(ROOT / 'scripts/release-publish.py'), tag, sha,
+                         '--qualify-aggregate', str(forged_path),
+                         '--expected-aggregate-digest', forged['aggregate_digest']],
+                        cwd=work, env=env, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(err_text, res.stderr)
             self.assertEqual(json.loads(state_path.read_text())['creates'], 0)
 
             # 3. Conflicting existing draft asset blocks publication.
@@ -3201,18 +3285,31 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
                 False,
             )
 
-            # Every AFL path (including transitive af-process/af-redact/Cargo.lock) triggers qualification.
+            # Every AFL path (including root Cargo.toml, .cargo/, rust-toolchain, af lang CLI,
+            # transitive af-process/af-redact, Cargo.lock, and case variants) triggers qualification.
             for afl_path in (
+                'Cargo.toml',
+                'Cargo.TOML',
+                'Cargo.lock',
+                '.cargo/config.toml',
+                '.cargo/config',
+                '.CARGO/config.toml',
+                'rust-toolchain',
+                'RUST-TOOLCHAIN',
+                'rust-toolchain.toml',
                 'crates/af-connector/src/lib.rs',
                 'crates/af-extension/src/lib.rs',
                 'crates/af-process/src/lib.rs',
                 'crates/af-redact/src/lib.rs',
                 'crates/afl-core/src/lib.rs',
+                'crates/af/src/lang.rs',
+                'crates/af/src/lang/simulation.rs',
                 'docs/design/afl-v1/spec.md',
                 'scripts/issue-sync-ref.py',
+                'scripts/test-issue-sync-ref.py',
+                'scripts/afl-reference-scope.py',
                 '.github/workflows/afl-native-reference.yml',
                 '.github/workflows/ci.yml',
-                'Cargo.lock',
             ):
                 with self.subTest(afl_path=afl_path):
                     h = commit_files('feat/afl-change', {afl_path: 'changed\n'})
@@ -3232,6 +3329,14 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
             mg = scope_mod.classify_scope(event_name='merge_group', head_ref='gh-readonly-queue/main/pr-1')
             self.assertTrue(mg['run'])
             self.assertEqual(mg['reason'], 'merge_group')
+
+            # Unexpected event_name -> fail closed (run=True).
+            unknown_ev = scope_mod.classify_scope(
+                event_name='workflow_dispatch', head_ref='feat/docs-only',
+                base_sha=base, head_sha=docs_head, repo_root=repo,
+            )
+            self.assertTrue(unknown_ev['run'])
+            self.assertEqual(unknown_ev['reason'], 'unsupported_event_fail_closed')
 
             # Missing/invalid diff SHAs -> fail closed (run=True).
             fail_closed = scope_mod.classify_scope(

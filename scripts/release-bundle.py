@@ -213,13 +213,15 @@ def verify_bundle_dir(root, tag, source, *, pubkey=None, expected_targets=None,
         raise ValueError('signed bundle provenance is missing or not a regular file')
     provenance = json.loads(prov_path.read_text(encoding='utf-8'))
     expected_repo = repo if repo is not None else os.environ.get('GH_REPO')
-    if (set(provenance) != {'schema', 'version', 'source', 'repository', 'run_id'}
+    if (not isinstance(provenance, dict)
+            or set(provenance) != {'schema', 'version', 'source', 'repository', 'run_id'}
             or provenance['schema'] != 'af.release-provenance/1'
-            or not re.fullmatch(r'[0-9]+', str(provenance['run_id']))
+            or not isinstance(provenance['run_id'], str)
+            or not re.fullmatch(r'[0-9]+', provenance['run_id'])
             or provenance['source'] != source
             or provenance['version'] != tag[1:]
             or (expected_repo is not None and provenance['repository'] != expected_repo)
-            or (expected_run_id is not None and str(provenance['run_id']) != str(expected_run_id))):
+            or (expected_run_id is not None and provenance['run_id'] != str(expected_run_id))):
         raise ValueError('signed bundle provenance differs')
     key_path = Path(pubkey) if pubkey is not None else Path('crates/af/keys/release.pub')
     subprocess.run(['minisign', '-V', '-q', '-m', str(root / 'SHA256SUMS'),
@@ -265,16 +267,26 @@ def _safe_extract_zip(zip_path, dest_dir):
     dest_dir = Path(dest_dir).resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, 'r') as archive:
+        seen_names = set()
         for info in archive.infolist():
             mode = info.external_attr >> 16
-            if (mode & 0o170000) == 0o120000:
+            file_type = mode & 0o170000
+            if file_type == 0o120000:
                 raise ValueError('signed bundle archive contains a symlink: ' + info.filename)
-            if info.filename.startswith('/') or '\\' in info.filename:
+            if file_type not in (0, 0o100000, 0o040000):
+                raise ValueError('signed bundle archive contains unsupported entry type: ' + info.filename)
+            name = info.filename[2:] if info.filename.startswith('./') else info.filename
+            if not name or name.startswith('/') or '\\' in name:
                 raise ValueError('signed bundle archive contains invalid path: ' + info.filename)
-            parts = Path(info.filename).parts
+            parts = Path(name).parts
             if any(part in ('', '.', '..') for part in parts):
                 raise ValueError('signed bundle archive contains path traversal: ' + info.filename)
-            target = (dest_dir / info.filename).resolve()
+            canonical_name = '/'.join(parts)
+            if not info.is_dir():
+                if canonical_name in seen_names:
+                    raise ValueError('signed bundle archive contains duplicate entry: ' + canonical_name)
+                seen_names.add(canonical_name)
+            target = (dest_dir / name).resolve()
             if dest_dir != target and dest_dir not in target.parents:
                 raise ValueError('signed bundle archive escapes destination: ' + info.filename)
             if info.is_dir():
@@ -314,7 +326,7 @@ def restore(tag, source, *, expected_digests=None, require_expected_digests=Fals
             'bundle_digest': '',
             'sha256sums_digest': '',
         }
-    if len(bundles) != 1 or bundles[0]['expired']:
+    if len(bundles) != 1 or bundles[0].get('expired') is not False:
         raise ValueError('original signed bundle ambiguous or expired; operator recovery required')
     artifact = bundles[0]
     origin = artifact['workflow_run']
