@@ -3459,9 +3459,12 @@ for bad_req in (
             );
         }
         for gem_unbounded in [
-            br#"{"contents":[{"parts":[{"fileData":{"fileUri":"gs://bucket/a.pdf"}}]}]}"#.as_slice(),
-            br#"{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}]}"#.as_slice(),
-            br#"{"cachedContent":"cachedContents/123","contents":[{"parts":[{"text":"hi"}]}]}"#.as_slice(),
+            br#"{"contents":[{"parts":[{"fileData":{"fileUri":"gs://bucket/a.pdf"}}]}]}"#
+                .as_slice(),
+            br#"{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}]}"#
+                .as_slice(),
+            br#"{"cachedContent":"cachedContents/123","contents":[{"parts":[{"text":"hi"}]}]}"#
+                .as_slice(),
         ] {
             assert!(
                 constrain_inference_request_body(
@@ -3480,9 +3483,7 @@ for bad_req in (
         let target = tempfile::tempdir().unwrap();
         let blob = digest(b"hello");
         fs::write(
-            artifacts
-                .path()
-                .join(blob.strip_prefix("sha256:").unwrap()),
+            artifacts.path().join(blob.strip_prefix("sha256:").unwrap()),
             b"hello",
         )
         .unwrap();
