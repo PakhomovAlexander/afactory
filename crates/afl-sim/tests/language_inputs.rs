@@ -98,7 +98,7 @@ workflow identifiers {
 }
 
 #[test]
-fn git_sha_union_inputs_accept_raw_and_prefixed_ids() {
+fn git_sha_union_inputs_need_the_documented_prefix() {
     let sha1 = "a".repeat(40);
     let sha256 = "a".repeat(64);
     check(
@@ -110,12 +110,15 @@ workflow commits {
 }
 "#,
         &[
-            (json!({"commit": sha1}), true),
-            (json!({"commit": sha256}), true),
+            (json!({"commit": sha1}), false),
+            (json!({"commit": sha256}), false),
             (json!({"commit": format!("sha1:{sha1}")}), true),
             (json!({"commit": format!("sha256:{sha256}")}), true),
-            (json!({"commit": "a".repeat(39)}), false),
-            (json!({"commit": sha1.to_ascii_uppercase()}), false),
+            (json!({"commit": format!("sha1:{}", "a".repeat(39))}), false),
+            (
+                json!({"commit": format!("sha1:{}", sha1.to_ascii_uppercase())}),
+                false,
+            ),
         ],
     );
 }

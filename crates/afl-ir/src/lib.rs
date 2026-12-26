@@ -173,18 +173,10 @@ pub fn valid_git_sha(value: &str) -> bool {
         "sha256" => 64,
         _ => return false,
     };
-    hex.len() == size && lowercase_hex(hex)
-}
-
-/// Validate a Git object ID supplied as a workflow input.
-pub fn valid_git_sha_input(value: &str) -> bool {
-    valid_git_sha(value) || (matches!(value.len(), 40 | 64) && lowercase_hex(value))
-}
-
-fn lowercase_hex(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    hex.len() == size
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Checks the signing syntax for an Identifier input.

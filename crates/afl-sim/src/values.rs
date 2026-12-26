@@ -98,8 +98,6 @@ pub(crate) fn decode_input(value: &Value, ty: &Value) -> Result<Value> {
     afl_ir::runtime::decode_input(value, ty, |value, ty| {
         let valid = if ty["kind"] == "scalar" && ty["value"] == "Identifier" {
             value.as_str().is_some_and(afl_ir::valid_identifier)
-        } else if ty["kind"] == "scalar" && ty["value"] == "@af/git@1.Sha" {
-            value.as_str().is_some_and(afl_ir::valid_git_sha_input)
         } else {
             typed(value, ty, true)
         };
