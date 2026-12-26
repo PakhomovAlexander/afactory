@@ -631,14 +631,15 @@ conn.close()
                 .fetch_add(resp_len, std::sync::atomic::Ordering::SeqCst)
                 .saturating_add(resp_len);
             if after_resp > mediation.max_total_bytes {
-                let _ =
-                    client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+                let _ = client
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
             } else {
                 let _ = client.write_all(&output.stdout);
             }
         }
         Ok(output) if output.status.code() == Some(42) => {
-            let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+            let _ =
+                client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
         }
         Ok(output) if output.status.code() == Some(43) => {
             let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n");
