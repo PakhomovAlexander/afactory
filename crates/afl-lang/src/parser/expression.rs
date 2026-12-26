@@ -111,7 +111,12 @@ impl<'s> Parser<'s> {
                 group: self.path()?,
             }
         } else if self.word("cancel") || self.word("escalate") {
-            ExpressionKind::Failure(self.failure()?)
+            if matches!(self.peek(1).kind, Comma | RParen | Newline) {
+                // A bare word is a mode name, as in `obligation release(on: cancel)`.
+                ExpressionKind::Name(self.take_name())
+            } else {
+                ExpressionKind::Failure(self.failure()?)
+            }
         } else {
             return self.expression();
         };

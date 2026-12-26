@@ -1685,25 +1685,18 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
             }
             "ArtifactRef" => Bindable::ArtifactRef(text()?),
             "Uri" | "@std/types@1.Url" => Bindable::Uri(text()?),
-            "@af/git@1.RepoSlug" => {
-                let repo = text()?;
-                if !repo.split_once('/').is_some_and(|(owner, name)| {
-                    [owner, name].iter().all(|part| {
-                        !matches!(*part, "" | "." | "..")
-                            && part
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-                    })
-                }) {
-                    return Err(invalid);
-                }
-                Bindable::Text(repo)
-            }
-            "Text"
+            "Text" => Bindable::Text(text()?),
+            domain @ ("@af/git@1.RepoSlug"
             | "@af/git@1.Branch"
             | "@std/types@1.Email"
             | "@std/types@1.Slug"
-            | "@std/types@1.DateIso" => Bindable::Text(text()?),
+            | "@std/types@1.DateIso") => {
+                let value = string(value)?;
+                if !afl_ir::valid_refined_string(domain, value) {
+                    return Err(invalid);
+                }
+                Bindable::Text(value.into())
+            }
             _ => return Err(invalid),
         },
         "list" => Bindable::List(

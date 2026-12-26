@@ -1251,7 +1251,8 @@ fn fields(
         {
             return Err(denied("E0701", format!("{name}: range exceeded")));
         }
-        let normalized = values::normalize(value, &decl["type"], &Value::Null)?;
+        // The value is decoded: its union members are tagged and validated already.
+        let normalized = values::normalize(value, &decl["type"], &decl["type"])?;
         if let Some(allowlist) = decl["within"].as_str() {
             let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
             let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;

@@ -18,6 +18,7 @@ mod memory;
 mod model;
 mod monitor;
 pub mod package;
+pub mod runtime;
 mod steps;
 pub mod trust;
 pub mod value;
@@ -25,6 +26,7 @@ pub mod value;
 pub use authority::{
     INSPECT_CANDIDATE, OwnerGroups, candidate_observation_matches, distinct_signers,
 };
+pub use expression::valid_refined_string;
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 
 /// Maximum nesting depth permitted for recursive `@std/control@1.spawn_subrun@1`
@@ -171,10 +173,37 @@ pub fn valid_git_sha(value: &str) -> bool {
         "sha256" => 64,
         _ => return false,
     };
-    hex.len() == size
-        && hex
+    hex.len() == size && lowercase_hex(hex)
+}
+
+/// Validate a Git object ID supplied as a workflow input.
+pub fn valid_git_sha_input(value: &str) -> bool {
+    valid_git_sha(value) || (matches!(value.len(), 40 | 64) && lowercase_hex(value))
+}
+
+fn lowercase_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Checks the signing syntax for an Identifier input.
+pub fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+#[cfg(test)]
+#[test]
+fn identifier_uses_signing_syntax() {
+    for valid in ["a", "0", "_", "-", ".", "Az09_.-"] {
+        assert!(valid_identifier(valid), "{valid:?}");
+    }
+    for invalid in ["", "two words", "é", "a/b", "a\n"] {
+        assert!(!valid_identifier(invalid), "{invalid:?}");
+    }
 }
 
 /// Compiler-known types for policy values without a source declaration.

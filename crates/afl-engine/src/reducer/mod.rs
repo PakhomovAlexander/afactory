@@ -287,10 +287,17 @@ impl Program {
     fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
-        if !policy.is_object() {
-            return Err(Error::Invalid("policy bindings"));
+        let mut policy = policy
+            .as_object()
+            .ok_or(Error::Invalid("policy bindings"))?
+            .clone();
+        for field in policy_fields(ir) {
+            let name = string(&field["name"])?;
+            if let Some(value) = policy.get_mut(name) {
+                *value = decode_input(&field["type"], value)?;
+            }
         }
-        state.values.insert("policy".into(), policy.clone());
+        state.values.insert("policy".into(), Value::Object(policy));
         let mut bound = serde_json::Map::new();
         let inputs = inputs.as_object().ok_or(Error::Invalid("input bindings"))?;
         for field in &ir.inputs {
@@ -302,7 +309,7 @@ impl Program {
                 }
                 None => return Err(Error::Reference(format!("in.{name}"))),
             };
-            validate_binding(field, &value, &state)?;
+            validate_binding(ir, field, &value, &state)?;
             bound.insert(name.into(), value);
         }
         if inputs.keys().any(|key| !bound.contains_key(key)) {
@@ -323,7 +330,7 @@ impl Program {
         state
             .values
             .entry("run".into())
-            .or_insert_with(|| json!({"id": run_id}));
+            .or_insert_with(|| json!({"id": run_id, "started_by": null, "requested_by": null}));
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let mut journal = Some(Journal {
             store,
@@ -547,7 +554,15 @@ pub(crate) fn resolve_workflow_cost_cap(
     execution::resolve_max_cost_usd(limits, &state)
 }
 
-fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
+fn policy_fields(ir: &Ir) -> impl Iterator<Item = &Value> {
+    ir.opcodes
+        .iter()
+        .filter(|op| op.op == "policy")
+        .filter_map(|op| op.operands.as_array())
+        .flatten()
+}
+
+fn validate_binding(ir: &Ir, field: &Value, value: &Value, state: &State) -> Result<()> {
     if let Some(range) = field["range"].as_array() {
         let [min, max] = range.as_slice() else {
             return Err(Error::Invalid("input range"));
@@ -565,7 +580,29 @@ fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
     }
     if let Some(path) = field["within"].as_str() {
         let allowed = Reducer::default().eval(&json!({"ref": path}), state)?;
-        if !array(&allowed)?.contains(value) {
+        let invalid = || Error::Invalid("compiled allowlist");
+        let key = path.strip_prefix("policy.").ok_or_else(invalid)?;
+        // The allowlist's own type selects the rule: only a list of Uri is a prefix list.
+        let declared = policy_fields(ir).find(|decl| decl["name"] == key);
+        let allowed_type = declared
+            .map(|decl| serde_json::from_value(decl["type"].clone()))
+            .transpose()?
+            .or_else(|| afl_ir::policy_value_type(key))
+            .unwrap_or_else(|| {
+                afl_ir::Type::List(Box::new(afl_ir::Type::Scalar("Principal".into())))
+            });
+        let ty: afl_ir::Type = serde_json::from_value(field["type"].clone())?;
+        let (kind, target) = ty.within_operation(&allowed_type).ok_or_else(invalid)?;
+        let normalize = |value: Value, target: &afl_ir::Type, from: &Value| {
+            afl_ir::runtime::normalize(value, &json!(target), from).map_err(Error::Invalid)
+        };
+        let value = normalize(value.clone(), &target, &field["type"])?;
+        let allowed = if declared.is_some() {
+            allowed
+        } else {
+            normalize(allowed, &allowed_type, &Value::Null)?
+        };
+        if !afl_ir::runtime::within(&value, &allowed, kind) {
             return Err(Error::Invalid("input outside allowlist"));
         }
     }
@@ -573,60 +610,19 @@ fn validate_binding(field: &Value, value: &Value, state: &State) -> Result<()> {
 }
 
 fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
-    let member = &ty["value"];
-    match string(&ty["kind"])? {
-        "scalar" => {
-            let valid = match string(member)? {
-                "Int" => value.is_i64(),
-                "Bool" => value.is_boolean(),
-                "Text" => value.is_string(),
-                _ => {
-                    effects::bindable(ty, value)?.signing_bytes()?;
-                    true
-                }
-            };
-            if !valid {
-                return Err(Error::Invalid("input type"));
-            }
-            Ok(value.clone())
-        }
-        "list" => array(value)?
-            .iter()
-            .map(|value| decode_input(member, value))
-            .collect::<Result<Vec<_>>>()
-            .map(Value::Array),
-        "optional" if value.is_null() => Ok(Value::Null),
-        "optional" => Ok(json!({"some": decode_input(member, value)?})),
-        "tuple" => {
-            let types = array(member)?;
-            let values = array(value)?;
-            if types.len() != values.len() {
-                return Err(Error::Invalid("input type"));
-            }
-            types
-                .iter()
-                .zip(values)
-                .map(|(ty, value)| decode_input(ty, value))
-                .collect::<Result<Vec<_>>>()
-                .map(Value::Array)
-        }
-        kind @ ("record" | "schema") => {
-            let fields = if kind == "schema" { &member[1] } else { member };
-            let fields = fields
-                .as_object()
-                .ok_or(Error::Invalid("compiled record"))?;
-            let obj = value.as_object().ok_or(Error::Invalid("input type"))?;
-            if obj.len() != fields.len() || !fields.keys().all(|key| obj.contains_key(key)) {
-                return Err(Error::Invalid("input type"));
-            }
-            fields
-                .iter()
-                .map(|(name, ty)| Ok((name.clone(), decode_input(ty, &obj[name])?)))
-                .collect::<Result<serde_json::Map<_, _>>>()
-                .map(Value::Object)
-        }
-        _ => Err(Error::Invalid("unsupported input type")),
-    }
+    afl_ir::runtime::decode_input(value, ty, |value, ty| match ty["value"].as_str() {
+        Some("Int" | "Bool" | "Text" | "Bytes" | "Size") => afl_ir::runtime::typed(value, ty, true)
+            .then_some(())
+            .ok_or("input type"),
+        _ => effects::bindable(ty, value)
+            .and_then(|bound| Ok(bound.signing_bytes()?))
+            .map(drop)
+            .map_err(|error| match error {
+                Error::Invalid(reason) => reason,
+                _ => "input type",
+            }),
+    })
+    .map_err(Error::Invalid)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -670,7 +666,11 @@ impl State {
     ) -> Result<()> {
         self.values.insert(
             "run".into(),
-            json!({"started_by": run.started_by, "requested_by": run.on_behalf_of}),
+            json!({
+                "id": run.run_id,
+                "started_by": run.started_by,
+                "requested_by": run.on_behalf_of,
+            }),
         );
         self.values
             .insert("$owners".into(), serde_json::to_value(owners)?);
@@ -1357,6 +1357,7 @@ impl Reducer<'_> {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let subject_expr = &args["subject"]["expression"];
+        let subject_type = &args["subject"]["ty"];
         let subject = self.eval(subject_expr, state)?;
         for arm in array(&args["arms"])? {
             let path = string(&arm["body"])?;
@@ -1365,7 +1366,14 @@ impl Reducer<'_> {
             let matched = if let Some(when) = guard.get("when") {
                 boolean(&self.eval(&when["expression"], state)?)?
             } else {
-                match_pattern(guard, &subject, subject_expr, path, &mut arm_state)?
+                match_pattern(
+                    guard,
+                    &subject,
+                    subject_type,
+                    subject_expr,
+                    path,
+                    &mut arm_state,
+                )?
             };
             if matched {
                 let control = self.block(ops, path, &mut arm_state, journal)?;
@@ -1467,7 +1475,29 @@ impl Reducer<'_> {
                 rekey_bench_roots(&state_roots, "$state", "$exit", &mut state.exit_bench_roots);
                 Ok(Control::Bind(value))
             }
-            action => failure_exit(action, "revise iteration bound exhausted"),
+            action => {
+                let exhaust = format!("{path}/$exhaust");
+                let reason = ops
+                    .iter()
+                    .filter(|op| {
+                        op.path == exhaust
+                            || op
+                                .path
+                                .rsplit_once('/')
+                                .is_some_and(|(parent, _)| parent == exhaust)
+                    })
+                    .find_map(|op| op.operands.get("expression"))
+                    .map(|expr| self.eval(expr, state))
+                    .transpose()?;
+                failure_exit(
+                    action,
+                    reason
+                        .as_ref()
+                        .map(string)
+                        .transpose()?
+                        .unwrap_or("revise iteration bound exhausted"),
+                )
+            }
         }
     }
 
@@ -1630,16 +1660,26 @@ impl Reducer<'_> {
 fn match_pattern(
     guard: &Value,
     subject: &Value,
+    subject_type: &Value,
     subject_expr: &Value,
     path: &str,
     state: &mut State,
 ) -> Result<bool> {
     if let Some(literal) = guard.get("literal") {
+        if let Some(ty) = literal.get("type")
+            && ty["kind"].is_string()
+            && let Some(value) = literal.get("value")
+            && literal.as_object().is_some_and(|fields| fields.len() == 2)
+        {
+            let literal = afl_ir::runtime::normalize(value.clone(), subject_type, ty)
+                .map_err(Error::Invalid)?;
+            return Ok(&literal == subject);
+        }
         return Ok(literal == subject);
     }
     if let Some(patterns) = guard.get("alternatives") {
         for pattern in array(patterns)? {
-            if match_pattern(pattern, subject, subject_expr, path, state)? {
+            if match_pattern(pattern, subject, subject_type, subject_expr, path, state)? {
                 return Ok(true);
             }
         }
@@ -1811,6 +1851,32 @@ pub(super) fn bench_root_from_args(
     let mut found = std::collections::BTreeSet::new();
     collect(args, bench_roots, &mut found);
     (found.len() == 1).then(|| found.into_iter().next().expect("len == 1"))
+}
+
+#[cfg(test)]
+#[test]
+fn bind_actor_exposes_run_metadata() {
+    let run = approval::RunContext {
+        run_id: "metadata".into(),
+        workflow: "metadata".into(),
+        pin_digest: afl_ir::source_digest("pin"),
+        trust_digest: afl_ir::source_digest("trust"),
+        trust_serial: 1,
+        inputs_digest: afl_ir::source_digest("{}"),
+        repository: "local/example".into(),
+        started_by: "principal:starter".into(),
+        on_behalf_of: "principal:requester".into(),
+    };
+    let mut state = State::default();
+    state.bind_actor(&run, &Default::default()).unwrap();
+    assert_eq!(
+        state.values["run"],
+        json!({
+            "id": "metadata",
+            "started_by": "principal:starter",
+            "requested_by": "principal:requester",
+        })
+    );
 }
 
 #[cfg(test)]
