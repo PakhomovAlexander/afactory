@@ -127,9 +127,9 @@ pub(super) fn build_confined_command(
 ///   ephemeral storage (`ro_bind_mappings`); persistent provider homes are NEVER bound writable.
 /// - Pre-dispatch fail-closed negative probes verifying workspace RO, persistent profile RO,
 ///   direct external network block, and arbitrary-host CONNECT proxy rejection.
-/// Host-side credential-mediating boundary for native CLI model requests.
-/// Keeps real persistent provider credentials strictly outside the sandbox mount namespace
-/// and injects authentication only on the host side for pinned model-inference paths.
+// Host-side credential-mediating boundary for native CLI model requests.
+// Keeps real persistent provider credentials strictly outside the sandbox mount namespace
+// and injects authentication only on the host side for pinned model-inference paths.
 pub(super) struct CredentialMediation<'a> {
     pub(super) host_secret_path: &'a Path,
     pub(super) placeholder_token: &'a str,
