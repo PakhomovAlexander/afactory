@@ -137,6 +137,7 @@ type TypeNode<'s> = afl_lang::ast::Type<'s>;
 pub(crate) struct Compiler<'s> {
     pub imports: BTreeMap<&'s str, String>,
     pub defaults: BTreeMap<String, Props<'s>>,
+    pub schemas: BTreeMap<String, Type>,
     pub agents: BTreeMap<(&'s str, String), &'s Agent<'s>>,
     pub templates: BTreeMap<&'s str, &'s Agent<'s>>,
     pub subflows: BTreeMap<&'s str, Subflow<'s>>,
@@ -193,6 +194,7 @@ pub(crate) fn compile<'s>(
     let mut compiler = Compiler {
         imports: BTreeMap::new(),
         defaults: BTreeMap::new(),
+        schemas: BTreeMap::new(),
         agents: BTreeMap::new(),
         templates: BTreeMap::new(),
         subflows: BTreeMap::new(),
@@ -210,6 +212,7 @@ pub(crate) fn compile<'s>(
         inline_expressions: 0,
     };
     let mut workflows = BTreeMap::new();
+    let mut raw_schemas: BTreeMap<&'s str, (Span, &'s [Node<Field<'s>>])> = BTreeMap::new();
     for decl in &program.declarations {
         match &decl.kind {
             DeclarationKind::Import { specifier, alias } => {
@@ -226,6 +229,47 @@ pub(crate) fn compile<'s>(
                     ));
                 }
                 insert(&mut compiler.imports, alias, package)?;
+            }
+            DeclarationKind::Schema { name, fields } => {
+                if is_reserved_schema_name(name.kind) {
+                    return Err(error(
+                        "E0201",
+                        name.span,
+                        format!(
+                            "schema name `{}` collides with a built-in AFL type",
+                            name.kind
+                        ),
+                    ));
+                }
+                if fields.is_empty() {
+                    return Err(error(
+                        "E0201",
+                        name.span,
+                        format!("schema `{}` must declare at least one field", name.kind),
+                    ));
+                }
+                if fields.len() > MAX_SCHEMA_FIELDS {
+                    return Err(error(
+                        "E0201",
+                        name.span,
+                        format!(
+                            "schema `{}` declares {} fields, exceeding maximum {}",
+                            name.kind,
+                            fields.len(),
+                            MAX_SCHEMA_FIELDS
+                        ),
+                    ));
+                }
+                if raw_schemas
+                    .insert(name.kind, (name.span, fields.as_slice()))
+                    .is_some()
+                {
+                    return Err(error(
+                        "E0201",
+                        name.span,
+                        format!("duplicate schema `{}`", name.kind),
+                    ));
+                }
             }
             DeclarationKind::Defaults {
                 package,
@@ -285,6 +329,23 @@ pub(crate) fn compile<'s>(
             DeclarationKind::Workflow { name, body } => insert(&mut workflows, name, body)?,
             DeclarationKind::Monitor { .. } => unreachable!("parser reports a deferral"),
         }
+    }
+    if !raw_schemas.is_empty() {
+        let mut resolved = BTreeMap::new();
+        for &schema_name in raw_schemas.keys() {
+            let mut visiting = Vec::new();
+            let mut nodes = 0usize;
+            resolve_user_schema(
+                &compiler,
+                &raw_schemas,
+                schema_name,
+                0,
+                &mut nodes,
+                &mut visiting,
+                &mut resolved,
+            )?;
+        }
+        compiler.schemas = resolved.into_iter().map(|(k, v)| (k, v.ty)).collect();
     }
     let [(name, body)] = workflows
         .into_iter()
@@ -397,11 +458,15 @@ impl<'s> Compiler<'s> {
                         [],
                     ) => Type::scalar(&name),
                     (_, []) => {
-                        let (alias, name) = name.split_once('.').ok_or_else(invalid)?;
-                        self.imports
-                            .get(alias)
-                            .and_then(|pkg| catalog::domain(pkg, name))
-                            .ok_or_else(invalid)?
+                        if let Some(local) = self.schemas.get(&name) {
+                            local.clone()
+                        } else {
+                            let (alias, name) = name.split_once('.').ok_or_else(invalid)?;
+                            self.imports
+                                .get(alias)
+                                .and_then(|pkg| catalog::domain(pkg, name))
+                                .ok_or_else(invalid)?
+                        }
                     }
                     _ => return Err(invalid()),
                 }
@@ -580,7 +645,7 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         let mut ir = Ir {
-            schema: "afl/ir@4".into(),
+            schema: "afl/ir@5".into(),
             afl_version: 1,
             workflow_id: name.into(),
             ir_digest: String::new(),
@@ -999,4 +1064,501 @@ fn int_range(node: &Node<TypeArgument<'_>>) -> Result<(i64, i64)> {
         return Ok((min, max));
     }
     Err(error("E0201", node.span, "invalid bounded integer range"))
+}
+
+const MAX_SCHEMA_FIELDS: usize = 64;
+const MAX_SCHEMA_DEPTH: usize = 8;
+const MAX_SCHEMA_NODES: usize = 256;
+
+fn is_reserved_schema_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Bool"
+            | "Int"
+            | "Text"
+            | "Duration"
+            | "Timestamp"
+            | "Uri"
+            | "Identifier"
+            | "Principal"
+            | "Digest"
+            | "ArtifactRef"
+            | "Bytes"
+            | "Size"
+            | "EntryHandle"
+            | "List"
+            | "Optional"
+            | "Maybe"
+            | "Receipt"
+            | "DecisionReceipt"
+            | "Grant"
+            | "Context"
+            | "Group"
+            | "Provider"
+    )
+}
+
+struct ResolvedSchema {
+    ty: Type,
+    nodes: usize,
+    depth: usize,
+}
+
+fn type_tree_metrics(ty: &Type) -> (usize, usize) {
+    match ty {
+        Type::List(inner) | Type::Optional(inner) => {
+            let (n, d) = type_tree_metrics(inner);
+            (n.saturating_add(1), d.saturating_add(1))
+        }
+        Type::Tuple(items) => {
+            let mut nodes = 1usize;
+            let mut max_depth = 0usize;
+            for item in items {
+                let (n, d) = type_tree_metrics(item);
+                nodes = nodes.saturating_add(n);
+                max_depth = max_depth.max(d.saturating_add(1));
+            }
+            (nodes, max_depth)
+        }
+        Type::Schema(_, fields) | Type::Record(fields) => {
+            let mut nodes = 1usize;
+            let mut max_depth = 0usize;
+            for field_ty in fields.values() {
+                let (n, d) = type_tree_metrics(field_ty);
+                nodes = nodes.saturating_add(n);
+                max_depth = max_depth.max(d.saturating_add(1));
+            }
+            (nodes, max_depth)
+        }
+        Type::Union(variants) => {
+            let mut nodes = 1usize;
+            let mut max_depth = 0usize;
+            for variant in variants {
+                let (n, d) = type_tree_metrics(variant);
+                nodes = nodes.saturating_add(n);
+                max_depth = max_depth.max(d.saturating_add(1));
+            }
+            (nodes, max_depth)
+        }
+        _ => (1, 0),
+    }
+}
+
+fn resolve_user_schema<'s>(
+    compiler: &Compiler<'s>,
+    raw_schemas: &BTreeMap<&'s str, (Span, &'s [Node<Field<'s>>])>,
+    name: &'s str,
+    depth: usize,
+    nodes: &mut usize,
+    visiting: &mut Vec<&'s str>,
+    resolved: &mut BTreeMap<String, ResolvedSchema>,
+) -> Result<Type> {
+    let (schema_span, fields) = raw_schemas[name];
+    if let Some(existing) = resolved.get(name) {
+        if depth.saturating_add(existing.depth) > MAX_SCHEMA_DEPTH {
+            return Err(error(
+                "E0201",
+                schema_span,
+                format!("schema `{name}` exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"),
+            ));
+        }
+        let next_nodes = nodes.saturating_add(existing.nodes);
+        if next_nodes > MAX_SCHEMA_NODES {
+            return Err(error(
+                "E0201",
+                schema_span,
+                format!(
+                    "schema `{name}` exceeds maximum expanded type-tree size ({MAX_SCHEMA_NODES})"
+                ),
+            ));
+        }
+        *nodes = next_nodes;
+        return Ok(existing.ty.clone());
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(error(
+            "E0201",
+            schema_span,
+            format!("schema `{name}` exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"),
+        ));
+    }
+    if let Some(pos) = visiting.iter().position(|&v| v == name) {
+        let mut chain: Vec<&str> = visiting[pos..].to_vec();
+        chain.push(name);
+        return Err(error(
+            "E0201",
+            schema_span,
+            format!("cyclic schema reference: {}", chain.join(" -> ")),
+        ));
+    }
+    visiting.push(name);
+    let mut field_map = BTreeMap::new();
+    for field in fields {
+        let field_name = field.kind.name.kind;
+        if field_map.contains_key(field_name) {
+            return Err(error(
+                "E0201",
+                field.kind.name.span,
+                format!("duplicate field `{field_name}` in schema `{name}`"),
+            ));
+        }
+        let field_ty = resolve_schema_field_type(
+            compiler,
+            raw_schemas,
+            &field.kind.ty,
+            depth + 1,
+            nodes,
+            visiting,
+            resolved,
+        )?;
+        field_map.insert(field_name.to_owned(), field_ty);
+    }
+    visiting.pop();
+    let ty = Type::Schema(format!("@local/{name}"), field_map);
+    let (schema_nodes, schema_depth) = type_tree_metrics(&ty);
+    if depth.saturating_add(schema_depth) > MAX_SCHEMA_DEPTH {
+        return Err(error(
+            "E0201",
+            schema_span,
+            format!("schema `{name}` exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"),
+        ));
+    }
+    if schema_nodes > MAX_SCHEMA_NODES {
+        return Err(error(
+            "E0201",
+            schema_span,
+            format!("schema `{name}` exceeds maximum expanded type-tree size ({MAX_SCHEMA_NODES})"),
+        ));
+    }
+    resolved.insert(
+        name.to_owned(),
+        ResolvedSchema {
+            ty: ty.clone(),
+            nodes: schema_nodes,
+            depth: schema_depth,
+        },
+    );
+    Ok(ty)
+}
+
+fn resolve_schema_field_type<'s>(
+    compiler: &Compiler<'s>,
+    raw_schemas: &BTreeMap<&'s str, (Span, &'s [Node<Field<'s>>])>,
+    node: &TypeNode<'s>,
+    depth: usize,
+    nodes: &mut usize,
+    visiting: &mut Vec<&'s str>,
+    resolved: &mut BTreeMap<String, ResolvedSchema>,
+) -> Result<Type> {
+    *nodes += 1;
+    if *nodes > MAX_SCHEMA_NODES {
+        return Err(error(
+            "E0201",
+            node.span,
+            format!("schema exceeds maximum expanded type-tree size ({MAX_SCHEMA_NODES})"),
+        ));
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(error(
+            "E0201",
+            node.span,
+            format!("schema exceeds maximum nesting depth ({MAX_SCHEMA_DEPTH})"),
+        ));
+    }
+    match &node.kind {
+        TypeKind::Union(_) => Err(error(
+            "E0201",
+            node.span,
+            "union types are not allowed inside user-defined schemas",
+        )),
+        TypeKind::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(resolve_schema_field_type(
+                    compiler,
+                    raw_schemas,
+                    item,
+                    depth + 1,
+                    nodes,
+                    visiting,
+                    resolved,
+                )?);
+            }
+            Ok(Type::Tuple(out))
+        }
+        TypeKind::Named { path, args } => {
+            let name = path_text(path);
+            match (name.as_str(), args.as_slice()) {
+                ("List", [item]) => {
+                    let TypeArgument::Type(item) = &item.kind else {
+                        return Err(error("E0201", node.span, "expected type argument for List"));
+                    };
+                    let inner = resolve_schema_field_type(
+                        compiler,
+                        raw_schemas,
+                        item,
+                        depth + 1,
+                        nodes,
+                        visiting,
+                        resolved,
+                    )?;
+                    Ok(Type::List(Box::new(inner)))
+                }
+                ("Optional" | "Maybe", [item]) => {
+                    let TypeArgument::Type(item) = &item.kind else {
+                        return Err(error(
+                            "E0201",
+                            node.span,
+                            "expected type argument for Optional",
+                        ));
+                    };
+                    let inner = resolve_schema_field_type(
+                        compiler,
+                        raw_schemas,
+                        item,
+                        depth + 1,
+                        nodes,
+                        visiting,
+                        resolved,
+                    )?;
+                    if matches!(inner, Type::Optional(_)) {
+                        return Err(error(
+                            "E0201",
+                            node.span,
+                            "nested Optional<Optional<T>> is disallowed in user-defined schemas",
+                        ));
+                    }
+                    Ok(Type::Optional(Box::new(inner)))
+                }
+                ("Bytes", []) => Err(error(
+                    "E0201",
+                    node.span,
+                    "`Bytes` is disallowed in user-defined schemas",
+                )),
+                (
+                    "Receipt" | "DecisionReceipt" | "Grant" | "Context" | "Group" | "Provider"
+                    | "EntryHandle",
+                    _,
+                ) => Err(error(
+                    "E0201",
+                    node.span,
+                    "authority handles are disallowed in user-defined schemas",
+                )),
+                (
+                    "Bool" | "Int" | "Text" | "Duration" | "Timestamp" | "Uri" | "Identifier"
+                    | "Principal" | "Digest" | "ArtifactRef",
+                    [],
+                ) => Ok(Type::scalar(&name)),
+                (_, []) => {
+                    if let Some((&key, _)) = raw_schemas.get_key_value(name.as_str()) {
+                        return resolve_user_schema(
+                            compiler,
+                            raw_schemas,
+                            key,
+                            depth + 1,
+                            nodes,
+                            visiting,
+                            resolved,
+                        );
+                    }
+                    if let Some((alias, member)) = name.split_once('.')
+                        && let Some(pkg) = compiler.imports.get(alias)
+                        && let Some(ty) = catalog::domain(pkg, member)
+                    {
+                        if !ty.bindable() || ty.contains_entry_handle() || ty.contains_union() {
+                            return Err(error(
+                                "E0201",
+                                node.span,
+                                "authority handles and unions are disallowed in user-defined schemas",
+                            ));
+                        }
+                        return Ok(ty);
+                    }
+                    Err(error(
+                        "E0201",
+                        node.span,
+                        format!("unknown or unsupported schema field type `{name}`"),
+                    ))
+                }
+                _ => Err(error(
+                    "E0201",
+                    node.span,
+                    format!("unsupported type `{name}` in user-defined schema"),
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod user_schema_tests {
+    use std::collections::BTreeMap;
+
+    use crate::compile_resolved;
+
+    #[test]
+    fn compiles_nested_user_defined_schemas_and_typed_projections() {
+        let src = r#"afl 1
+
+schema ResearchFinding {
+  category: Text
+  title: Text
+  evidence_refs: List<Text>
+  impact_minutes: Optional<Int>
+}
+
+schema ResearchReport {
+  executive_summary: Text
+  findings: List<ResearchFinding>
+  recommendations: List<Text>
+}
+
+workflow research_probe {
+  inputs {
+    brief: Text
+  }
+  limits {
+    max_wall: 10m
+    max_active_wall: 10m
+    max_cost_usd: 1
+  }
+  agent researcher {
+    provider: env.codex_sol
+    timeout: 5m
+    read_only: true
+    result_schema: ResearchReport
+  }
+  context ctx {
+    include: [in.brief]
+    max_tokens: 8000
+    on_overflow: truncate_tail
+  }
+  step res = agent.run(
+    agent: researcher
+    context: ctx
+    role: "Investigate CI bottlenecks."
+  )
+  outputs {
+    summary: res.executive_summary
+    findings: res.findings
+    report: res
+  }
+}
+"#;
+        let compiled =
+            compile_resolved("research_probe.afl", src, None, &BTreeMap::new(), None).unwrap();
+        assert_eq!(compiled.ir.workflow_id, "research_probe");
+        let call = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "call")
+            .unwrap();
+        assert_eq!(call.operands["result_type"]["kind"], "schema");
+        assert_eq!(
+            call.operands["result_type"]["value"][0],
+            "@local/ResearchReport"
+        );
+    }
+
+    #[test]
+    fn rejects_cyclic_and_forbidden_user_defined_schemas() {
+        let cyclic = r#"afl 1
+schema A { b: B }
+schema B { a: A }
+workflow w {
+  limits { max_wall: 1m, max_active_wall: 1m, max_cost_usd: 1 }
+  outputs { ok: true }
+}
+"#;
+        let err = compile_resolved("cyclic.afl", cyclic, None, &BTreeMap::new(), None).unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == "E0201" && d.message.contains("cyclic")),
+            "err={err:?}"
+        );
+
+        let nested_opt = r#"afl 1
+schema BadOpt { x: Optional<Optional<Text>> }
+workflow w {
+  limits { max_wall: 1m, max_active_wall: 1m, max_cost_usd: 1 }
+  outputs { ok: true }
+}
+"#;
+        let err =
+            compile_resolved("badopt.afl", nested_opt, None, &BTreeMap::new(), None).unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == "E0201" && d.message.contains("Optional")),
+            "err={err:?}"
+        );
+
+        let handle = r#"afl 1
+schema BadHandle { r: Receipt<Text> }
+workflow w {
+  limits { max_wall: 1m, max_active_wall: 1m, max_cost_usd: 1 }
+  outputs { ok: true }
+}
+"#;
+        let err =
+            compile_resolved("badhandle.afl", handle, None, &BTreeMap::new(), None).unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == "E0201" && d.message.contains("authority")),
+            "err={err:?}"
+        );
+
+        let unknown = r#"afl 1
+schema ResearchReport { summary: Text }
+workflow w {
+  inputs { brief: Text }
+  limits { max_wall: 2m, max_active_wall: 2m, max_cost_usd: 1 }
+  agent a {
+    provider: env.codex_sol
+    timeout: 1m
+    read_only: true
+    result_schema: MissingSchema
+  }
+  context ctx { include: [in.brief], max_tokens: 1000, on_overflow: fail }
+  step s = agent.run(agent: a, context: ctx, role: "r")
+  outputs { s: s }
+}
+"#;
+        let err =
+            compile_resolved("unknown.afl", unknown, None, &BTreeMap::new(), None).unwrap_err();
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.code == "E0201" && d.message.contains("ResearchReport")),
+            "err={err:?}"
+        );
+    }
+
+    #[test]
+    fn cached_schema_doubling_enforces_size_and_depth_bounds() {
+        let doubling = r#"afl 1
+schema S0 { a: Text, b: Text, c: Text, d: Text }
+schema S1 { x: S0, y: S0 }
+schema S2 { x: S1, y: S1 }
+schema S3 { x: S2, y: S2 }
+schema S4 { x: S3, y: S3 }
+schema S5 { x: S4, y: S4 }
+schema S6 { x: S5, y: S5 }
+workflow w {
+  limits { max_wall: 1m, max_active_wall: 1m, max_cost_usd: 1 }
+  outputs { ok: true }
+}
+"#;
+        let err =
+            compile_resolved("doubling.afl", doubling, None, &BTreeMap::new(), None).unwrap_err();
+        assert!(
+            err.diagnostics.iter().any(|d| d.code == "E0201"
+                && (d.message.contains("maximum expanded type-tree size")
+                    || d.message.contains("maximum nesting depth"))),
+            "err={err:?}"
+        );
+    }
 }

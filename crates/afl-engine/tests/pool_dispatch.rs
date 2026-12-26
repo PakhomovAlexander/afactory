@@ -414,6 +414,7 @@ worker_verifying_key = "{}"
         placement: Some("env.bench_pool"),
         pool_target: None,
         local_launch_lock: None,
+        workspace_access: None,
     };
     let result = std::thread::scope(|scope| {
         struct Shutdown<'a>(&'a AtomicBool);

@@ -14,6 +14,7 @@ pub(crate) const PODCAST: &str = "@af/podcast@1";
 pub(crate) const RELEASE: &str = "@af/release@1";
 pub(crate) const ISSUE_SYNC_REF: &str = "@ext/issue_sync_ref@1";
 pub(crate) const EXEC: &str = "@std/exec@1";
+pub(crate) const WORKSPACE: &str = "@af/workspace@1";
 pub(crate) const NOTIFY: &str = "@std/notify@1";
 pub(crate) const TYPES: &str = "@std/types@1";
 
@@ -36,6 +37,7 @@ pub(crate) const PACKAGES: &[&str] = &[
     RELEASE,
     ISSUE_SYNC_REF,
     EXEC,
+    WORKSPACE,
     NOTIFY,
     TYPES,
 ];
@@ -279,6 +281,33 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
         )
         .observer(&["author", "editors"])
         .monitor_watch(),
+        (GITHUB, "list_issues", "1") => {
+            let mut op = Op::new(
+                &[("repo", "Text"), ("state", "Text"), ("limit", "Int")],
+                &[("count", "Int"), ("issues_markdown", "Text")],
+            )
+            .observer(&["count"]);
+            op.optional = &["state", "limit"];
+            op
+        }
+        (GITHUB, "list_workflow_runs", "1") => {
+            let mut op = Op::new(
+                &[("repo", "Text"), ("workflow", "Text"), ("limit", "Int")],
+                &[("count", "Int"), ("runs_markdown", "Text")],
+            )
+            .observer(&["count"]);
+            op.optional = &["workflow", "limit"];
+            op
+        }
+        (GIT, "read_files", "1") => {
+            let mut op = Op::new(
+                &[("root", "Text"), ("paths", "[]Text")],
+                &[("count", "Int"), ("content_markdown", "Text")],
+            )
+            .observer(&["count"]);
+            op.optional = &["root"];
+            op
+        }
         (GIT, "checkout_worktree", "1") => Op::new(
             &[("repo", REPO), ("branch", BRANCH), ("issue_number", "Int")],
             &[

@@ -34,31 +34,40 @@ use crate::lang::{
     },
 };
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::lang::lifecycle) struct Configuration {
-    pin_digest: String,
-    repository: String,
-    authority_instance_id: String,
-    executable: PathBuf,
-    executable_digest: String,
-    codex_home: PathBuf,
-    credential_ref: String,
-    model: String,
-    effort: String,
-    max_attempts: usize,
-    max_attempt_ms: u64,
-    max_input_tokens: u64,
-    max_output_tokens: u64,
-    max_stream_bytes: usize,
-    max_result_bytes: usize,
-    result_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    artifact_directory: Option<PathBuf>,
+    pub(in crate::lang::lifecycle) pin_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_request_bytes: Option<usize>,
+    pub(in crate::lang::lifecycle) repository: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(in crate::lang::lifecycle) allowed_repositories: std::collections::BTreeSet<String>,
+    pub(in crate::lang::lifecycle) authority_instance_id: String,
+    pub(in crate::lang::lifecycle) executable: PathBuf,
+    pub(in crate::lang::lifecycle) executable_digest: String,
+    pub(in crate::lang::lifecycle) codex_home: PathBuf,
+    pub(in crate::lang::lifecycle) credential_ref: String,
+    pub(in crate::lang::lifecycle) model: String,
+    pub(in crate::lang::lifecycle) effort: String,
+    pub(in crate::lang::lifecycle) max_attempts: usize,
+    pub(in crate::lang::lifecycle) max_attempt_ms: u64,
+    pub(in crate::lang::lifecycle) max_input_tokens: u64,
+    pub(in crate::lang::lifecycle) max_output_tokens: u64,
+    pub(in crate::lang::lifecycle) max_stream_bytes: usize,
+    pub(in crate::lang::lifecycle) max_result_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    codex_implementer: Option<implementer::Configuration>,
+    pub(in crate::lang::lifecycle) result_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) artifact_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) readonly_workspace: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) max_request_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) codex_implementer: Option<implementer::Configuration>,
+    #[serde(skip)]
+    pub(in crate::lang::lifecycle) allow_user_home: bool,
 }
 
 impl Configuration {
@@ -76,20 +85,59 @@ impl Configuration {
             Some(&settings.reasoning_effort),
         )
         .map_err(|_| refused("invalid AFL Codex subscription model or reasoning effort"))?;
-        if pin.unsafe_local
-            || self.pin_digest != run.pin_digest
-            || self.repository != run.repository
-            || self.model != settings.model
-            || self.effort != settings.reasoning_effort
-            || self.credential_ref != settings.credential_ref
-            || self.authority_instance_id.is_empty()
-        {
-            return Err(refused(
-                "AFL Codex subscription differs from the admitted Pin or scope",
-            ));
+        let pin_matches = self
+            .pin_digest
+            .as_deref()
+            .is_none_or(|pinned| pinned == run.pin_digest);
+        let repo_matches = self
+            .repository
+            .as_deref()
+            .is_none_or(|repo| repo == run.repository)
+            && (self.allowed_repositories.is_empty()
+                || self.allowed_repositories.contains(&run.repository));
+        let cred_matches =
+            self.credential_ref == "*" || self.credential_ref == settings.credential_ref;
+        let mut mismatches = Vec::new();
+        if pin.unsafe_local && !self.allow_user_home {
+            mismatches.push("unsafe_local_without_user_profile");
+        }
+        if !pin_matches {
+            mismatches.push("pin_digest");
+        }
+        if !repo_matches {
+            mismatches.push("repository");
+        }
+        if self.model != settings.model {
+            mismatches.push("model");
+        }
+        if self.effort != settings.reasoning_effort {
+            mismatches.push("effort");
+        }
+        if !cred_matches {
+            mismatches.push("credential_ref");
+        }
+        if self.authority_instance_id.is_empty() {
+            mismatches.push("authority_instance_id");
+        }
+        if !mismatches.is_empty() {
+            return Err(refused(format!(
+                "AFL Codex subscription differs from the admitted Pin or scope (provider `{id}`, mismatched: {})",
+                mismatches.join(", ")
+            )));
         }
         if let Some(directory) = &self.artifact_directory {
             context::check_artifact_directory(directory)?;
+        }
+        let requires_readonly_workspace = pin.program.ir().opcodes.iter().any(|op| {
+            op.op == "call"
+                && op.operands["harness"] == "afl-harness@1"
+                && super::alias(&op.operands["args"]["provider"]) == Some(id)
+                && op.operands.get("workspace_access").and_then(Value::as_str) == Some("readonly")
+        });
+        if requires_readonly_workspace && self.readonly_workspace.is_none() {
+            return Err(refused(format!(
+                "AFL Codex subscription provider `{id}` declares `workspace_access: readonly`, but no readonly_workspace is configured (pass `--workspace <DIR>` to `af lang run` or set `readonly_workspace` in host admission / providers.d)"
+            )));
         }
         if let Some(limit) = self.max_request_bytes
             && !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024).contains(&limit)
@@ -114,6 +162,8 @@ impl Configuration {
             .ok_or_else(|| refused("invalid AFL Codex subscription token ceiling"))?;
         let turns = if self.codex_implementer.is_some() {
             implementer::TURNS
+        } else if requires_readonly_workspace {
+            super::readonly_workspace::TURNS
         } else {
             1
         };
@@ -136,9 +186,10 @@ impl Configuration {
             self.codex_implementer.is_some(),
         )?;
         if !(1..=self.max_attempts).contains(&count) {
-            return Err(refused(
-                "AFL Codex subscription exceeds the admitted attempt count",
-            ));
+            return Err(refused(format!(
+                "AFL Codex subscription `{id}` requires {count} static attempt(s), which exceeds the admitted attempt count (max_attempts = {})",
+                self.max_attempts
+            )));
         }
         let adapter_digest = if let Some(implementer) = &self.codex_implementer {
             implementer.admit_subscription(id, settings)?;
@@ -163,30 +214,69 @@ impl Configuration {
     }
 
     pub(in crate::lang::lifecycle) fn adapter<'a>(
-        &'a self,
+        &self,
         id: &'a str,
         pin: &LoadedPin,
         local_git: Option<LocalGit<'a>>,
     ) -> Result<Subscription<'a>> {
         settings(id, pin)?;
         self.verify_installation()?;
-        let schema = jsonschema::validator_for(&self.result_schema)
-            .map_err(|_| refused("invalid AFL Codex subscription result schema"))?;
+        let schema = match &self.result_schema {
+            Some(explicit) => Some(
+                jsonschema::validator_for(explicit)
+                    .map_err(|_| refused("invalid AFL Codex subscription result schema"))?,
+            ),
+            None => None,
+        };
         Ok(Subscription {
             id,
-            config: self,
+            config: self.clone(),
             local_git,
             schema,
+            live_grant: None,
         })
     }
 
     fn verify_installation(&self) -> Result<()> {
-        verify_executable_file(&self.executable, &self.executable_digest)?;
-        check_shebang_resolvable(&self.executable)?;
-        crate::lang::lifecycle::host::require_private_user_dir(
-            &self.codex_home,
-            "AFL Codex subscription home",
-        )?;
+        if self.allow_user_home {
+            super::antigravity::verify_user_executable_file(
+                &self.executable,
+                &self.executable_digest,
+            )?;
+            check_shebang_resolvable(&self.executable)?;
+            let metadata = fs::symlink_metadata(&self.codex_home).map_err(|error| {
+                refused(format!(
+                    "checking Codex home `{}`: {error}",
+                    self.codex_home.display()
+                ))
+            })?;
+            let expected_uid = nix::unistd::geteuid().as_raw();
+            let mode = metadata.mode() & 0o7777;
+            if !self.codex_home.is_absolute()
+                || self.codex_home.canonicalize().map_err(refused)? != self.codex_home
+                || !metadata.is_dir()
+                || metadata.mode() & 0o077 != 0
+                || metadata.uid() != expected_uid
+            {
+                return Err(refused(format!(
+                    "AFL Codex subscription requires an account-owned private Codex home: `{}` has uid {} and mode {:04o} (expected canonical directory owned by uid {} with mode 0700)",
+                    self.codex_home.display(),
+                    metadata.uid(),
+                    mode,
+                    expected_uid
+                )));
+            }
+        } else {
+            verify_executable_file(&self.executable, &self.executable_digest)?;
+            check_shebang_resolvable(&self.executable)?;
+            crate::lang::lifecycle::host::require_private_user_dir(
+                &self.codex_home,
+                "AFL Codex subscription home",
+            )?;
+        }
+        if let Some(workspace) = &self.readonly_workspace {
+            super::antigravity::verify_readonly_workspace(workspace, self.allow_user_home)?;
+        }
         Ok(())
     }
 }
@@ -200,20 +290,57 @@ fn settings<'a>(id: &str, pin: &'a LoadedPin) -> Result<&'a Provider> {
 
 pub(in crate::lang::lifecycle) struct Subscription<'a> {
     id: &'a str,
-    config: &'a Configuration,
+    config: Configuration,
     local_git: Option<LocalGit<'a>>,
-    schema: jsonschema::Validator,
+    schema: Option<jsonschema::Validator>,
+    live_grant: Option<super::LiveGrantBinding>,
 }
 
 impl Subscription<'_> {
+    pub(in crate::lang::lifecycle) fn with_live_grant(
+        mut self,
+        live_grant: Option<super::LiveGrantBinding>,
+    ) -> Self {
+        self.live_grant = live_grant;
+        self
+    }
+
+    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+        if let Some(grant) = &self.live_grant {
+            if grant.strict_token_ceiling {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_HARD_TOKEN_CEILING_UNSUPPORTED] provider `{}` (`codex` CLI) cannot enforce a hard pre-inference token ceiling for strict-budget grant `{}`; omit `--strict-budget` for soft per-attempt enforcement, use `--tokens unlimited` / `af auth yolo --enable`, or use an HTTPS inference provider with hard budget enforcement",
+                    self.id, grant.grant_id
+                ))
+                .into());
+            }
+            if call.pin.ceiling.tokens == 0 {
+                return Err(afl_engine::storage::Error::Budget.into());
+            }
+            grant.verify_active(call)?;
+        }
+        Ok(())
+    }
     pub(in crate::lang::lifecycle) fn authorize(
         &self,
         trust: &VerifiedTrust,
         run: &RunContext,
         call: &Call<'_>,
     ) -> reducer::Result<()> {
-        if run.pin_digest != self.config.pin_digest
-            || run.repository != self.config.repository
+        let pin_ok = self
+            .config
+            .pin_digest
+            .as_deref()
+            .is_none_or(|p| p == run.pin_digest);
+        let repo_ok = self
+            .config
+            .repository
+            .as_deref()
+            .is_none_or(|r| r == run.repository)
+            && (self.config.allowed_repositories.is_empty()
+                || self.config.allowed_repositories.contains(&run.repository));
+        if !pin_ok
+            || !repo_ok
             || call.provider != Some(self.id)
             || call.operation != AGENT
             || call.pin.kind != DispatchKind::Provider
@@ -229,8 +356,18 @@ impl Subscription<'_> {
         }
         if let Some(implementer) = &self.config.codex_implementer {
             implementer.authorize_scope(self.local_git, trust, run, call)?;
-        } else if !call.read_only || !call.tools.is_empty() {
-            return Err(Error::PermitDenied.into());
+        } else {
+            let tools_ok = if call.workspace_access == Some("readonly") {
+                call.tools.iter().all(|tool| {
+                    tool.as_str()
+                        .is_some_and(super::readonly_workspace::is_supported_tool)
+                })
+            } else {
+                call.tools.is_empty()
+            };
+            if !call.read_only || !tools_ok {
+                return Err(Error::PermitDenied.into());
+            }
         }
         self.input_limit(call)?;
         Ok(())
@@ -261,13 +398,28 @@ impl Subscription<'_> {
         request_limit: usize,
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let config = self.config;
+        let config = &self.config;
+        self.verify_live_grant(call)?;
         let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
             .collect::<Vec<_>>()
             .join("\n\n");
-        let active_schema = schema_override.unwrap_or(&config.result_schema);
+        let derived_schema = match (schema_override, &config.result_schema) {
+            (Some(_), _) | (None, Some(_)) => None,
+            (None, None) => Some(super::json_schema_from_ir_type(call.result_type).map_err(
+                |msg| {
+                    Error::AgentDiagnostic(format!(
+                        "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                        self.id
+                    ))
+                },
+            )?),
+        };
+        let active_schema = schema_override
+            .or(config.result_schema.as_ref())
+            .or(derived_schema.as_ref())
+            .ok_or(Error::InvalidDeclaration)?;
         let schema = serde_json::to_vec(active_schema)?;
         if prompt.len().saturating_add(schema.len()) > request_limit
             || af_telemetry::redact::carries_auth_material(prompt.as_bytes())
@@ -320,64 +472,68 @@ impl Subscription<'_> {
         }
 
         let mut command = self.command(scratch.path());
+        command.args([
+            "--ask-for-approval",
+            "never",
+            "-c",
+            "model_provider=\"openai\"",
+            "-c",
+            "web_search=\"disabled\"",
+            "-c",
+            "mcp_servers={}",
+            "-c",
+            "plugins={}",
+            "-c",
+            "project_doc_max_bytes=0",
+            "-c",
+            "analytics.enabled=false",
+            "-c",
+            "otel.exporter=\"none\"",
+            "-c",
+            "otel.metrics_exporter=\"none\"",
+            "-c",
+            "otel.trace_exporter=\"none\"",
+            "-c",
+            "features.goals=false",
+            "-c",
+            "features.memories=false",
+            "-c",
+            "features.shell_snapshot=false",
+            "-c",
+            "features.hooks=false",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.view_image=false",
+        ]);
+        // Provider CLI turns always execute with shell and code-mode tools disabled; readonly
+        // workspace inspection is mediated strictly in-process by `readonly_workspace`.
+        command.args([
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.code_mode=false",
+            "-c",
+            "features.code_mode_host=false",
+        ]);
+        command.args([
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--model",
+        ]);
         command
-            .args([
-                "--ask-for-approval",
-                "never",
-                "-c",
-                "model_provider=\"openai\"",
-                "-c",
-                "web_search=\"disabled\"",
-                "-c",
-                "mcp_servers={}",
-                "-c",
-                "plugins={}",
-                "-c",
-                "project_doc_max_bytes=0",
-                "-c",
-                "analytics.enabled=false",
-                "-c",
-                "otel.exporter=\"none\"",
-                "-c",
-                "otel.metrics_exporter=\"none\"",
-                "-c",
-                "otel.trace_exporter=\"none\"",
-                "-c",
-                "features.goals=false",
-                "-c",
-                "features.memories=false",
-                "-c",
-                "features.shell_tool=false",
-                "-c",
-                "features.shell_snapshot=false",
-                "-c",
-                "features.hooks=false",
-                "-c",
-                "features.apps=false",
-                "-c",
-                "features.multi_agent=false",
-                "-c",
-                "features.view_image=false",
-                "-c",
-                "features.code_mode=false",
-                "-c",
-                "features.code_mode_host=false",
-                "exec",
-                "--json",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--model",
-            ])
             .arg(&config.model)
             .arg("-c")
-            .arg(format!("model_reasoning_effort={:?}", config.effort))
-            .arg("--output-schema")
-            .arg(schema_path)
-            .arg("-");
+            .arg(format!("model_reasoning_effort={:?}", config.effort));
+        command.arg("--output-schema").arg(schema_path).arg("-");
         let capture = run_supervised_captured_bounded_until(
             &mut command,
             Some(prompt.into_bytes()),
@@ -398,7 +554,7 @@ impl Subscription<'_> {
             && !transcript.invalid
             && transcript.completed;
         let confirmed_usage = clean_turn.then_some(usage).flatten();
-        let result = (|| {
+        let result: reducer::Result<Value> = (|| {
             if !clean_turn
                 && !transcript.completed
                 && transcript.reply.is_none()
@@ -412,32 +568,150 @@ impl Subscription<'_> {
             {
                 return Err(Error::AgentDiagnostic(diagnostic).into());
             }
-            if !clean_turn
-                || transcript.usage.is_some_and(|(input, output)| {
-                    input > config.max_input_tokens
-                        || output > config.max_output_tokens
-                        || usage.is_none()
-                })
-            {
-                return Err(Error::InvalidResult.into());
+            if capture.truncation.is_truncated() {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_PROVIDER_TRUNCATED] provider `{}` stream output exceeded max_stream_bytes ({})",
+                    self.id, config.max_stream_bytes
+                ))
+                .into());
             }
-            let reply = transcript.reply.ok_or(Error::InvalidResult)?;
-            if reply.len() > config.max_result_bytes
-                || af_telemetry::redact::carries_auth_material(reply.as_bytes())
-            {
-                return Err(Error::InvalidResult.into());
+            if !capture.status.as_ref().is_ok_and(|exit| exit.success()) {
+                let code_desc = match &capture.status {
+                    Ok(status) => format!("exit status {status}"),
+                    Err(err) => format!("spawn/wait error: {err:?}"),
+                };
+                let stderr_line = String::from_utf8_lossy(&capture.stderr)
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(|l| {
+                        if af_telemetry::redact::carries_auth_material(l.as_bytes()) {
+                            "<stderr omitted: matched auth-material filter>".to_string()
+                        } else {
+                            l.chars().take(240).collect()
+                        }
+                    })
+                    .unwrap_or_else(|| "no stderr output".into());
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_PROVIDER_CLI_EXIT] provider `{}` (`codex`) failed ({code_desc}): {stderr_line}",
+                    self.id
+                ))
+                .into());
             }
-            let value = serde_json::from_str(&reply).map_err(|_| Error::InvalidResult)?;
-            let valid = match schema_override {
-                Some(override_schema) => jsonschema::validator_for(override_schema)
-                    .map_err(|_| Error::InvalidDeclaration)?
-                    .is_valid(&value),
-                None => self.schema.is_valid(&value),
+            if let Some(disallowed) = &transcript.disallowed_item {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_DISALLOWED_TOOL] provider `{}` (`codex`) emitted disallowed item `{disallowed}`",
+                    self.id
+                ))
+                .into());
+            }
+            if !clean_turn {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_PROVIDER_CLI_EXIT] provider `{}` (`codex`) returned an incomplete or malformed JSON event stream",
+                    self.id
+                ))
+                .into());
+            }
+            if let Some((input, output)) = transcript.usage
+                && (input > config.max_input_tokens
+                    || output > config.max_output_tokens
+                    || usage.is_none())
+            {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_TOKEN_CEILING_EXCEEDED] provider `{}` observed usage (input={input}, output={output}) exceeded ceiling (max_input_tokens={}, max_output_tokens={})",
+                    self.id, config.max_input_tokens, config.max_output_tokens
+                ))
+                .into());
+            }
+            let reply = transcript.reply.ok_or_else(|| {
+                Error::AgentDiagnostic(format!(
+                    "[E_SCHEMA_MISMATCH] provider `{}` returned empty response",
+                    self.id
+                ))
+            })?;
+            if reply.len() > config.max_result_bytes {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_RESULT_TOO_LARGE] provider `{}` result ({} bytes) exceeded max_result_bytes ({})",
+                    self.id,
+                    reply.len(),
+                    config.max_result_bytes
+                ))
+                .into());
+            }
+            if af_telemetry::redact::carries_auth_material(reply.as_bytes())
+                || af_telemetry::redact::looks_like_credential(&reply)
+            {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_REDACT_AUTH_MATERIAL] provider `{}` output matched auth-material redaction filter (content redacted)",
+                    self.id
+                ))
+                .into());
+            }
+            let value: Value = serde_json::from_str(&reply).map_err(|err| {
+                Error::AgentDiagnostic(format!(
+                    "[E_SCHEMA_MISMATCH] provider `{}` output is not valid JSON: {err}",
+                    self.id
+                ))
+            })?;
+            let schema_err = match (schema_override, &self.schema) {
+                (Some(override_schema), _) => {
+                    let validator = jsonschema::validator_for(override_schema)
+                        .map_err(|_| Error::InvalidDeclaration)?;
+                    validator.iter_errors(&value).next().map(|err| {
+                        let path = err.instance_path().to_string();
+                        let label = if path.is_empty() {
+                            "<root>"
+                        } else {
+                            path.as_str()
+                        };
+                        format!(
+                            "at `{label}`: {}",
+                            err.to_string().chars().take(200).collect::<String>()
+                        )
+                    })
+                }
+                (None, Some(validator)) => validator.iter_errors(&value).next().map(|err| {
+                    let path = err.instance_path().to_string();
+                    let label = if path.is_empty() {
+                        "<root>"
+                    } else {
+                        path.as_str()
+                    };
+                    format!(
+                        "at `{label}`: {}",
+                        err.to_string().chars().take(200).collect::<String>()
+                    )
+                }),
+                (None, None) => {
+                    let validator = jsonschema::validator_for(active_schema)
+                        .map_err(|_| Error::InvalidDeclaration)?;
+                    validator.iter_errors(&value).next().map(|err| {
+                        let path = err.instance_path().to_string();
+                        let label = if path.is_empty() {
+                            "<root>"
+                        } else {
+                            path.as_str()
+                        };
+                        format!(
+                            "at `{label}`: {}",
+                            err.to_string().chars().take(200).collect::<String>()
+                        )
+                    })
+                }
             };
-            if !valid {
-                return Err(Error::InvalidResult.into());
+            if let Some(detail) = schema_err {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_SCHEMA_MISMATCH] provider `{}` output violated result_schema ({detail})",
+                    self.id
+                ))
+                .into());
             }
-            Ok(value)
+            let normalized = if schema_override.is_none() {
+                super::normalize_optional_fields(call.result_type, value)
+            } else {
+                value
+            };
+            Ok(normalized)
         })();
         super::with_observed_usage(result, confirmed_usage)
     }
@@ -450,13 +724,13 @@ impl Subscription<'_> {
             .env("HOME", scratch)
             .env("TMPDIR", scratch)
             .env("CODEX_HOME", &self.config.codex_home)
-            .current_dir(scratch)
-            .args([
-                "-c",
-                "cli_auth_credentials_store=\"file\"",
-                "-c",
-                "forced_login_method=\"chatgpt\"",
-            ]);
+            .current_dir(scratch);
+        command.args([
+            "-c",
+            "cli_auth_credentials_store=\"file\"",
+            "-c",
+            "forced_login_method=\"chatgpt\"",
+        ]);
         command
     }
 }
@@ -501,7 +775,54 @@ impl Adapter for Subscription<'_> {
             request_limit,
             self.local_git.as_ref(),
         )?;
-        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+        match call.workspace_access {
+            Some("readonly") => {
+                let readonly_ws = self
+                    .config
+                    .readonly_workspace
+                    .as_deref()
+                    .ok_or(Error::InvalidDeclaration)?;
+                let derived_schema = match &self.config.result_schema {
+                    Some(_) => None,
+                    None => Some(super::json_schema_from_ir_type(call.result_type).map_err(
+                        |msg| {
+                            Error::AgentDiagnostic(format!(
+                                "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                                self.id
+                            ))
+                        },
+                    )?),
+                };
+                let result_schema = self
+                    .config
+                    .result_schema
+                    .as_ref()
+                    .or(derived_schema.as_ref())
+                    .ok_or(Error::InvalidDeclaration)?;
+                let per_turn_ceiling = self
+                    .config
+                    .max_input_tokens
+                    .checked_add(self.config.max_output_tokens)
+                    .ok_or(afl_engine::storage::Error::Budget)?;
+                super::readonly_workspace::dispatch_turns(
+                    readonly_ws,
+                    call,
+                    arguments,
+                    result_schema,
+                    deadline,
+                    request_limit,
+                    per_turn_ceiling,
+                    || self.verify_live_grant(call),
+                    |turn_args, schema| {
+                        self.run_cli_turn(call, &turn_args, deadline, request_limit, schema)
+                    },
+                )
+            }
+            None | Some("none") => {
+                self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+            }
+            Some(_) => Err(Error::InvalidDeclaration.into()),
+        }
     }
 }
 
@@ -510,6 +831,7 @@ struct Transcript {
     started: bool,
     completed: bool,
     invalid: bool,
+    disallowed_item: Option<String>,
     usage: Option<(u64, u64)>,
     reply: Option<String>,
 }
@@ -550,7 +872,14 @@ impl Transcript {
                 (Some("turn.started"), _) if !turn.started && !turn.completed => {
                     turn.started = true;
                 }
-                _ => turn.invalid = true,
+                (ev_type, item_type) => {
+                    if let Some(it) = item_type {
+                        turn.disallowed_item.get_or_insert_with(|| it.to_owned());
+                    } else if let Some(ev) = ev_type {
+                        turn.disallowed_item.get_or_insert_with(|| ev.to_owned());
+                    }
+                    turn.invalid = true;
+                }
             }
         }
         turn
@@ -579,10 +908,19 @@ pub(super) fn bounded_subscription_attempts(
                             .all(|name| tools.iter().any(|tool| tool == *name))
                 })
         } else {
+            let is_readonly_ws =
+                args.get("workspace_access").and_then(Value::as_str) == Some("readonly");
             args["read_only"] == true
-                && args["tools"]
-                    .as_array()
-                    .is_some_and(|tools| tools.is_empty())
+                && args["tools"].as_array().is_some_and(|tools| {
+                    if is_readonly_ws {
+                        tools.iter().all(|tool| {
+                            tool.as_str()
+                                .is_some_and(super::readonly_workspace::is_supported_tool)
+                        })
+                    } else {
+                        tools.is_empty()
+                    }
+                })
         };
         if !scope_ok
             || args.get("memory").is_some()
@@ -922,6 +1260,185 @@ fn transcript_rejects_item_events_after_turn_completed() {
         "\n"
     );
     assert!(Transcript::parse(mid_turn_error.as_bytes()).invalid);
+
+    // Generic tool_call and command_execution items must always fail closed.
+    for item_type in ["tool_call", "command_execution"] {
+        let with_tool = format!(
+            "{{\"type\":\"turn.started\"}}\n{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_1\",\"type\":\"{item_type}\"}}}}\n{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_2\",\"type\":\"agent_message\",\"text\":\"{{\\\"accepted\\\":true}}\"}}}}\n{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}\n"
+        );
+        let parsed_tool = Transcript::parse(with_tool.as_bytes());
+        assert!(parsed_tool.invalid);
+        assert_eq!(parsed_tool.disallowed_item.as_deref(), Some(item_type));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_readonly_tools_and_overbudget()
+ {
+    use afl_engine::storage::FrameKey;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let codex_home = dir.path().join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("note.txt"), "hello-codex").unwrap();
+
+    let launch_log = dir.path().join("launches.log");
+    let fake_codex = dir.path().join("fake-codex");
+    let mode_file = dir.path().join("mode.txt");
+    let script = format!(
+        "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"login\" ]; then\n    echo \"Logged in using ChatGPT\"\n    exit 0\n  fi\ndone\necho launched >> {}\nmode=$(cat {})\nif [ \"$mode\" = \"overbudget\" ]; then\n  printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\n  printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n  printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"summary\\\":\\\"ok\\\"}}\"}}}}'\n  printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":50,\"output_tokens\":999}}}}'\n  exit 0\nfi\nif [ \"$mode\" = \"inspect_list\" ]; then\n  printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t2\"}}'\n  printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n  printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"action\\\":\\\"inspect\\\",\\\"tool\\\":\\\"list_files\\\",\\\"path\\\":null,\\\"pattern\\\":null,\\\"result\\\":null}}\"}}}}'\n  printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":10}}}}'\n  exit 0\nfi\nif [ \"$mode\" = \"inspect_read_then_finish\" ]; then\n  count=$(wc -l < {})\n  printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t3\"}}'\n  printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n  if [ \"$count\" -eq 1 ]; then\n    printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"action\\\":\\\"inspect\\\",\\\"tool\\\":\\\"read_file\\\",\\\"path\\\":\\\"note.txt\\\",\\\"pattern\\\":null,\\\"result\\\":null}}\"}}}}'\n  else\n    printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{{\\\"action\\\":\\\"finish\\\",\\\"tool\\\":null,\\\"path\\\":null,\\\"pattern\\\":null,\\\"result\\\":{{\\\"summary\\\":\\\"read ok\\\"}}}}\"}}}}'\n  fi\n  printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":10}}}}'\n  exit 0\nfi\n",
+        launch_log.display(),
+        mode_file.display(),
+        launch_log.display(),
+    );
+    fs::write(&fake_codex, &script).unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let exe_digest = digest(&fs::read(&fake_codex).unwrap());
+
+    let config = Configuration {
+        pin_digest: None,
+        repository: None,
+        allowed_repositories: Default::default(),
+        authority_instance_id: "codex-test".into(),
+        executable: fs::canonicalize(&fake_codex).unwrap(),
+        executable_digest: exe_digest,
+        codex_home: fs::canonicalize(&codex_home).unwrap(),
+        credential_ref: "*".into(),
+        model: "gpt-5.4".into(),
+        effort: "medium".into(),
+        max_attempts: 4,
+        max_attempt_ms: 30_000,
+        max_input_tokens: 2000,
+        max_output_tokens: 100,
+        max_stream_bytes: 65_536,
+        max_result_bytes: 16_384,
+        result_schema: None,
+        artifact_directory: None,
+        readonly_workspace: Some(fs::canonicalize(&ws).unwrap()),
+        max_request_bytes: Some(65_536),
+        codex_implementer: None,
+        allow_user_home: true,
+    };
+
+    let frame = FrameKey::new("fk1:codex").unwrap();
+    let args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
+    let result_type =
+        json!({"kind": "record", "value": {"summary": {"kind": "scalar", "value": "Text"}}});
+    let pin = OperationPin {
+        adapter_digest: "sha256:test".into(),
+        authority_instance_id: "codex-test".into(),
+        kind: DispatchKind::Provider,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 20_000,
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let effect = EffectRequest {
+        key: afl_engine::storage::EffectKey {
+            authority_instance_id: "a1".into(),
+            effect_id: "e1".into(),
+        },
+        run_id: "run-1".into(),
+        frame: frame.clone(),
+        idempotency_key: "k1".into(),
+        consumer: afl_engine::storage::ConsumerBinding {
+            op_id: AGENT.into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+
+    // 1. Finite token-budgeted grant must be refused before launching CLI.
+    fs::write(&mode_file, "overbudget").unwrap();
+    let budgeted_adapter = Subscription {
+        id: "codex",
+        config: config.clone(),
+        local_git: None,
+        schema: None,
+        live_grant: Some(super::LiveGrantBinding {
+            grant_id: "grant-finite".into(),
+            run_id: "run-1".into(),
+            repository: "local/dev".into(),
+            provider_backend: CODEX_SUBSCRIPTION_BACKEND.into(),
+            strict_token_ceiling: true,
+        }),
+    };
+    let empty_tools: Vec<Value> = Vec::new();
+    let plain_call = Call {
+        frame: &frame,
+        operation: AGENT,
+        provider: Some("codex"),
+        arguments: &args,
+        result_type: &result_type,
+        read_only: true,
+        tools: &empty_tools,
+        workspace_access: None,
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        timeout: Duration::from_secs(10),
+        pin: &pin,
+        cancellation: &cancel,
+    };
+    let err = budgeted_adapter
+        .dispatch_with_usage(&plain_call, &effect)
+        .unwrap_err();
+    assert!(err.to_string().contains("E_HARD_TOKEN_CEILING_UNSUPPORTED"));
+    assert!(
+        !launch_log.exists(),
+        "CLI must not launch for token-budgeted grant"
+    );
+
+    // 2. Over-budget response on non-budgeted turn is rejected with observed usage preserved.
+    let adapter = Subscription {
+        id: "codex",
+        config,
+        local_git: None,
+        schema: None,
+        live_grant: None,
+    };
+    let err = adapter
+        .dispatch_with_usage(&plain_call, &effect)
+        .unwrap_err();
+    match err {
+        reducer::Error::ObservedProviderUsage { source, usage } => {
+            assert!(source.to_string().contains("E_TOKEN_CEILING_EXCEEDED"));
+            assert_eq!(usage.tokens, 1049);
+        }
+        other => panic!("expected ObservedProviderUsage(E_TOKEN_CEILING_EXCEEDED), got {other:?}"),
+    }
+
+    // 3. Readonly workspace tool allowlist: only read_file permitted -> list_files denied, read_file allowed.
+    let read_only_tools = vec![Value::String(
+        super::readonly_workspace::READ_FILE_TOOL.to_owned(),
+    )];
+    let ws_call = Call {
+        tools: &read_only_tools,
+        workspace_access: Some("readonly"),
+        ..plain_call
+    };
+    fs::write(&mode_file, "inspect_list").unwrap();
+    let denied = adapter.dispatch_with_usage(&ws_call, &effect).unwrap_err();
+    assert!(matches!(
+        denied,
+        reducer::Error::ObservedProviderUsage { ref source, .. }
+            if matches!(**source, reducer::Error::Connector(Error::PermitDenied)) || source.to_string().contains("E_SCHEMA_MISMATCH")
+    ));
+
+    let _ = fs::remove_file(&launch_log);
+    fs::write(&mode_file, "inspect_read_then_finish").unwrap();
+    let (val, usage) = adapter.dispatch_with_usage(&ws_call, &effect).unwrap();
+    assert_eq!(val, json!({"summary": "read ok"}));
+    assert_eq!(usage.unwrap().tokens, 40);
 }
 
 #[cfg(test)]

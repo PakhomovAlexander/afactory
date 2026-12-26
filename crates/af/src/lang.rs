@@ -13,6 +13,8 @@ mod config;
 mod github;
 mod guide;
 mod lifecycle;
+pub(crate) use lifecycle::oneshot::RunArgs;
+pub(crate) use lifecycle::provider_profiles;
 pub(crate) use lifecycle::{inference_harness, journal_worker_main};
 mod otlp;
 mod run_report;
@@ -76,6 +78,12 @@ pub(crate) enum Command {
     Pin(lifecycle::PinArgs),
     /// Admit and run an exact pinned workflow
     Start(lifecycle::Start),
+    /// One-shot workflow execution: lock, authorize via `af auth`, pin, start, and persist trace
+    Run(lifecycle::oneshot::RunArgs),
+    /// Inspect durable per-step trace, timings, tokens, and outputs for an AFL run
+    Trace(lifecycle::oneshot::TraceArgs),
+    /// Show machine-readable provider capabilities, grant verbs, tools, and enrolled profiles
+    ProviderInfo(lifecycle::provider_profiles::ProviderInfoArgs),
     /// Report durable run state as afl/status@1 without advancing the run
     Status(lifecycle::RunId),
     /// Report afl/status@1 at the current completion or external wait boundary
@@ -163,10 +171,19 @@ pub(crate) struct ValidateArgs {
     write: bool,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum InputFormat {
+    Afl,
+    Ir,
+}
+
 #[derive(Debug, Args)]
 pub(crate) struct SourceArgs {
-    /// AFL source or supported identity IR for check and validate
+    /// AFL source, supported identity IR, or `-` to read from stdin
     file: PathBuf,
+    /// Input format when reading from stdin `-` (`afl` or `ir`)
+    #[arg(long, value_enum)]
+    input_format: Option<InputFormat>,
     /// Print diagnostics and verification status as JSON
     #[arg(long)]
     json: bool,
@@ -198,6 +215,9 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::AuthChallenge(args) => lifecycle::auth_challenge(args),
         Command::Pin(args) => lifecycle::pin(args),
         Command::Start(args) => lifecycle::start(args),
+        Command::Run(args) => lifecycle::run_oneshot(args),
+        Command::Trace(args) => lifecycle::trace(args),
+        Command::ProviderInfo(args) => lifecycle::provider_profiles::run_provider_info(args),
         Command::Status(args) => lifecycle::observe(args, "status"),
         Command::Wait(args) => lifecycle::observe(args, "wait"),
         Command::Watch(args) => watch::run(args),
@@ -332,6 +352,68 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
         Err(error) => return fail(verb, &args.file, args.json, &error, 3),
     };
     let file = args.file.to_string_lossy();
+    let is_stdin = args.file == std::path::Path::new("-");
+    if is_stdin {
+        if matches!(args.input_format, Some(InputFormat::Ir)) {
+            if verb == "compile" {
+                return fail(
+                    verb,
+                    &args.file,
+                    args.json,
+                    "--input-format=ir is supported only for check and validate",
+                    1,
+                );
+            }
+            return verify_ir(args, verb, trust.as_ref());
+        }
+        let mut source = String::new();
+        if let Err(error) = std::io::stdin()
+            .take(compiled::MAX_BYTES as u64 + 1)
+            .read_to_string(&mut source)
+        {
+            return fail(
+                verb,
+                &args.file,
+                args.json,
+                &format!("cannot read stdin: {error}"),
+                1,
+            );
+        }
+        if source.len() > compiled::MAX_BYTES {
+            return fail(verb, &args.file, args.json, "stdin exceeds 128 MiB", 1);
+        }
+        let cwd = match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                return fail(
+                    verb,
+                    &args.file,
+                    args.json,
+                    &format!("cannot determine working directory: {error}"),
+                    1,
+                );
+            }
+        };
+        let mode = if verb == "compile" {
+            LockMode::Compile
+        } else {
+            LockMode::Check
+        };
+        let loaded = match package::load_stdin(&cwd, source, mode) {
+            Ok(loaded) => loaded,
+            Err(error) => return load_error(verb, &args.file, args.json, error),
+        };
+        return verify_loaded(args, verb, &loaded, "<stdin>", trust.as_ref(), None);
+    }
+    if args.input_format.is_some() {
+        return fail(
+            verb,
+            &args.file,
+            args.json,
+            "--input-format applies only when reading from stdin `-`",
+            1,
+        );
+    }
     if verb != "compile" && file.ends_with(".ir.json") {
         return verify_ir(args, verb, trust.as_ref());
     }
@@ -362,16 +444,22 @@ fn verify(args: &SourceArgs, verb: &str) -> i32 {
 
 fn verify_ir(args: &SourceArgs, verb: &str, trust: Option<&VerifiedTrust>) -> i32 {
     let bytes = match (|| -> std::io::Result<String> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
-            .open(&args.file)?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::other("expected a regular IR file"));
-        }
         let mut bytes = String::new();
-        file.take(compiled::MAX_BYTES as u64 + 1)
-            .read_to_string(&mut bytes)?;
+        if args.file == std::path::Path::new("-") {
+            std::io::stdin()
+                .take(compiled::MAX_BYTES as u64 + 1)
+                .read_to_string(&mut bytes)?;
+        } else {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+                .open(&args.file)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("expected a regular IR file"));
+            }
+            file.take(compiled::MAX_BYTES as u64 + 1)
+                .read_to_string(&mut bytes)?;
+        }
         if bytes.len() > compiled::MAX_BYTES {
             return Err(std::io::Error::other("IR exceeds 128 MiB"));
         }

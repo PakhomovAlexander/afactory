@@ -31,7 +31,7 @@ max_slew_ppm = 100
 backend = "antigravity"
 endpoint = "agy-cli"
 model = "gemini-4-neon-high"
-reasoning_effort = "low"
+reasoning_effort = "high"
 credential_ref = "antigravity-profile:fixture"
 max_attempt_cost_usd = 0.0
 budget_enforcement = "soft_per_attempt"
@@ -39,7 +39,7 @@ budget_enforcement = "soft_per_attempt"
 
 const AGY: &str = r#"#!/bin/sh
 set -eu
-for expected in '--input-format stream-json' '--output-format stream-json' '--disable-slash-commands' '--model gemini-4-neon-high' '--effort low' '--sandbox'; do
+for expected in '--input-format stream-json' '--output-format stream-json' '--disable-slash-commands' '--model gemini-4-neon-high' '--effort high' '--sandbox'; do
     case " $* " in
         *" $expected "*) ;;
         *) exit 48 ;;
@@ -55,11 +55,18 @@ for arg in "$@"; do
     prev="$arg"
 done
 [ -n "$settings_file" ] && [ -f "$settings_file" ] || exit 47
-for denied in '"read_file(*)"' '"view_file(*)"' '"grep_search(*)"' '"find_by_name(*)"' '"list_dir(*)"' '"command(*)"' '"write_file(*)"'; do
+for denied in '"read_file(*)"' '"command(*)"' '"write_file(*)"' '"mcp(*)"' '"read_url(*)"' '"execute_url(*)"'; do
     grep -Fq "$denied" "$settings_file" || exit 46
 done
+if grep -Fq '"view_file(*)"' "$settings_file"; then
+    exit 45
+fi
 agy_home="$HOME/.gemini/antigravity-cli"
 prompt=$(cat)
+case "$prompt" in
+    *'AF SYSTEM DIRECTIVE: You are running in a strict read-only zero-tool AFL turn'*) ;;
+    *) exit 44 ;;
+esac
 case "$prompt" in
     *'Reviewer role: critic'*) role=critic ;;
     *'Reviewer role: verifier'*'Critic reviewed the excerpt'*) role=verifier ;;
@@ -90,6 +97,12 @@ case "$mode" in
         ;;
     missing_init)
         printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"No init"},"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
+        exit 0
+        ;;
+    tool_attempt)
+        printf '%s\n' '{"event":"init","conversation_id":"conv-fixture","init":{"model":"gemini-4-neon-high"}}'
+        printf '%s\n' '{"event":"step_update","step_update":{"tool_name":"read_file"}}'
+        printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"tried tool"},"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}'
         exit 0
         ;;
     failed_with_usage)
@@ -172,7 +185,7 @@ protected_paths = []
             "antigravity_home": home.canonicalize().unwrap(),
             "credential_ref": "antigravity-profile:fixture",
             "model": "gemini-4-neon-high",
-            "effort": "low",
+            "effort": "high",
             "max_attempts": 2,
             "max_attempt_ms": 5000,
             "max_input_tokens": 2048,
@@ -243,15 +256,16 @@ fn antigravity_runs_critic_then_verifier_with_observed_usage_and_transcript_clea
 
 #[test]
 fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks() {
-    for mode in [
-        "substituted",
-        "unknown",
-        "overrun",
-        "input_overrun",
-        "invalid",
-        "auth_leak",
-        "escaped_fallback_auth_leak",
-        "missing_init",
+    for (mode, expected_code) in [
+        ("substituted", "E_PROVIDER_MODEL_MISMATCH"),
+        ("unknown", "E_PROVIDER_CLI_EXIT"),
+        ("overrun", "E_TOKEN_CEILING_EXCEEDED"),
+        ("input_overrun", "E_TOKEN_CEILING_EXCEEDED"),
+        ("invalid", "E_SCHEMA_MISMATCH"),
+        ("auth_leak", "E_REDACT_AUTH_MATERIAL"),
+        ("escaped_fallback_auth_leak", "E_REDACT_AUTH_MATERIAL"),
+        ("missing_init", "E_PROVIDER_MODEL_MISMATCH"),
+        ("tool_attempt", "E_READONLY_TOOL_ATTEMPT"),
     ] {
         let f = Fixture::new();
         let pin = configure(&f, mode);
@@ -259,8 +273,8 @@ fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks
         assert!(
             error["error"]
                 .as_str()
-                .is_some_and(|msg| msg.contains("InvalidResult")),
-            "mode={mode} error={error}"
+                .is_some_and(|msg| msg.contains(expected_code)),
+            "mode={mode} expected={expected_code} error={error}"
         );
         assert_eq!(dispatches(&f), "critic\n", "mode={mode}");
     }
@@ -292,7 +306,7 @@ fn antigravity_failed_result_retains_reported_token_usage() {
     assert!(
         error["error"]
             .as_str()
-            .is_some_and(|msg| msg.contains("InvalidResult")),
+            .is_some_and(|msg| msg.contains("E_PROVIDER_CLI_EXIT") && msg.contains("rate limited")),
         "error={error}"
     );
     let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();

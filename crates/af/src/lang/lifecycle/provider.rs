@@ -43,12 +43,195 @@ mod context;
 mod implementer;
 pub(super) mod kimi_cli;
 mod pi;
+pub(super) mod readonly_workspace;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use codex::protocol as codex_protocol;
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use pi::protocol as pi_protocol;
 
 pub(super) const AGENT: &str = "@std/agent@1.run@1";
+
+#[derive(Clone)]
+pub(in crate::lang::lifecycle) struct LiveGrantBinding {
+    pub(in crate::lang::lifecycle) grant_id: String,
+    pub(in crate::lang::lifecycle) run_id: String,
+    pub(in crate::lang::lifecycle) repository: String,
+    pub(in crate::lang::lifecycle) provider_backend: String,
+    pub(in crate::lang::lifecycle) strict_token_ceiling: bool,
+}
+
+impl LiveGrantBinding {
+    pub(in crate::lang::lifecycle) fn verify_active(&self, call: &Call<'_>) -> reducer::Result<()> {
+        let required_mode = readonly_workspace::required_grant_mode(
+            call.read_only,
+            call.workspace_access,
+            call.tools,
+        );
+        crate::auth::verify_bound_grant_active(
+            &self.grant_id,
+            &self.run_id,
+            std::slice::from_ref(&self.provider_backend),
+            Some(&self.repository),
+            required_mode,
+        )
+        .map_err(reducer::Error::Reference)
+    }
+}
+
+/// Deterministically derive a closed JSON Schema from a compiled AFL IR `result_type` value.
+///
+/// Maps `Type::Schema` and `Type::Record` to closed JSON objects (`additionalProperties: false`,
+/// all fields required), `Type::Optional` to nullable `anyOf: [T, null]`, and scalar/domain
+/// types to their JSON wire representations.
+pub(super) fn json_schema_from_ir_type(ty: &Value) -> std::result::Result<Value, String> {
+    let kind = ty
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "compiled IR result_type is missing `kind`".to_string())?;
+    let spec = &ty["value"];
+    match kind {
+        "scalar" => {
+            let name = spec
+                .as_str()
+                .ok_or_else(|| "compiled IR scalar type has non-string name".to_string())?;
+            match name {
+                "Bool" => Ok(serde_json::json!({"type": "boolean"})),
+                "Int" | "Duration" | "Timestamp" => Ok(serde_json::json!({"type": "integer"})),
+                "Text"
+                | "Uri"
+                | "Identifier"
+                | "Principal"
+                | "Digest"
+                | "ArtifactRef"
+                | "@af/git@1.RepoSlug"
+                | "@af/git@1.Sha"
+                | "@af/git@1.Branch"
+                | "@std/types@1.Url"
+                | "@std/types@1.Slug"
+                | "@std/types@1.DateIso"
+                | "@std/types@1.Email" => Ok(serde_json::json!({"type": "string"})),
+                other => Err(format!(
+                    "AFL IR scalar `{other}` is not representable in provider JSON Schema"
+                )),
+            }
+        }
+        "list" => {
+            let item = json_schema_from_ir_type(spec)?;
+            Ok(serde_json::json!({
+                "type": "array",
+                "items": item,
+            }))
+        }
+        "optional" => {
+            let inner = json_schema_from_ir_type(spec)?;
+            Ok(serde_json::json!({
+                "anyOf": [inner, {"type": "null"}]
+            }))
+        }
+        "tuple" => {
+            let items = spec
+                .as_array()
+                .ok_or_else(|| "compiled IR tuple type has non-array value".to_string())?;
+            let prefix_items: Vec<Value> = items
+                .iter()
+                .map(json_schema_from_ir_type)
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(serde_json::json!({
+                "type": "array",
+                "prefixItems": prefix_items,
+                "minItems": prefix_items.len(),
+                "maxItems": prefix_items.len(),
+            }))
+        }
+        "record" | "schema" => {
+            let fields_val = if kind == "schema" { &spec[1] } else { spec };
+            let fields = fields_val
+                .as_object()
+                .ok_or_else(|| "compiled IR record/schema has non-object fields".to_string())?;
+            let mut properties = serde_json::Map::new();
+            let mut required = Vec::with_capacity(fields.len());
+            for (field_name, field_ty) in fields {
+                properties.insert(field_name.clone(), json_schema_from_ir_type(field_ty)?);
+                required.push(Value::String(field_name.clone()));
+            }
+            Ok(serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": required,
+                "properties": properties,
+            }))
+        }
+        other => Err(format!(
+            "AFL IR type kind `{other}` is not representable in provider JSON Schema"
+        )),
+    }
+}
+
+/// Normalize provider JSON outputs into `afl-engine` bindable representation for `Optional<T>`.
+///
+/// Providers naturally return `null` or bare `T` for nullable JSON Schema fields, whereas
+/// `afl-engine` represents `Optional<T>` as `null` or `{"some": T}`.
+pub(super) fn normalize_optional_fields(ty: &Value, value: Value) -> Value {
+    let Some(kind) = ty.get("kind").and_then(Value::as_str) else {
+        return value;
+    };
+    let spec = &ty["value"];
+    match kind {
+        "optional" => {
+            if value.is_null() {
+                Value::Null
+            } else if let Some(obj) = value.as_object()
+                && obj.len() == 1
+                && obj.contains_key("some")
+            {
+                let inner = obj.get("some").cloned().unwrap_or(Value::Null);
+                serde_json::json!({"some": normalize_optional_fields(spec, inner)})
+            } else {
+                serde_json::json!({"some": normalize_optional_fields(spec, value)})
+            }
+        }
+        "list" => match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| normalize_optional_fields(spec, item))
+                    .collect(),
+            ),
+            other => other,
+        },
+        "tuple" => match (spec.as_array(), value) {
+            (Some(types), Value::Array(items)) => Value::Array(
+                types
+                    .iter()
+                    .zip(items)
+                    .map(|(item_ty, item)| normalize_optional_fields(item_ty, item))
+                    .collect(),
+            ),
+            (_, other) => other,
+        },
+        "record" | "schema" => {
+            let fields_val = if kind == "schema" { &spec[1] } else { spec };
+            let Some(fields) = fields_val.as_object() else {
+                return value;
+            };
+            match value {
+                Value::Object(mut obj) => {
+                    for (field_name, field_ty) in fields {
+                        if let Some(field_val) = obj.remove(field_name) {
+                            obj.insert(
+                                field_name.clone(),
+                                normalize_optional_fields(field_ty, field_val),
+                            );
+                        }
+                    }
+                    Value::Object(obj)
+                }
+                other => other,
+            }
+        }
+        _ => value,
+    }
+}
 
 pub(super) fn alias(arg: &Value) -> Option<&str> {
     arg["expression"]["ref"].as_str()?.strip_prefix("env.")
@@ -472,6 +655,7 @@ impl ProviderWorkerHandler<'_> {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let output = adapter
             .output_tokens(&call)

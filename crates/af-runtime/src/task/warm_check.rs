@@ -44,7 +44,7 @@ use serde_json::json;
 pub const DEFAULT_WARM_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// The largest bound a policy may declare, for `max_bytes` and `hard_max_bytes` alike: the disk
 /// safety ADR-0131 set is not widened by the second bound (ADR-0135).
-pub const MAX_WARM_MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+pub const MAX_WARM_MAX_BYTES: u64 = 40 * 1024 * 1024 * 1024;
 /// The reason a check that grew its warm directories past `hard_max_bytes` fails with.
 pub const WARM_CACHE_BOUND_EXCEEDED: &str = "warm_cache_bound_exceeded";
 /// The check result reason when a warm directory the check used is suspect once it ended: a
@@ -2117,7 +2117,7 @@ mod tests {
             "build_cache = [\"cargo_home\", \"cargo_home\"]",
             "caches = [\"cargo\", \"cargo\"]",
             "build_cache = [\"cargo_target\"]\nmax_bytes = 0",
-            "build_cache = [\"cargo_target\"]\nmax_bytes = 34359738369",
+            "build_cache = [\"cargo_target\"]\nmax_bytes = 42949672961",
         ] {
             let policy: CodeWarmPolicy = toml::from_str(refused).unwrap();
             assert!(policy.validate().is_err(), "{refused}");
@@ -2133,7 +2133,7 @@ mod tests {
             );
         }
         let bound: CodeWarmPolicy =
-            toml::from_str("build_cache = [\"cargo_target\"]\nmax_bytes = 34359738368").unwrap();
+            toml::from_str("build_cache = [\"cargo_target\"]\nmax_bytes = 42949672960").unwrap();
         bound.validate().unwrap();
         assert_eq!(bound.max_bytes(), MAX_WARM_MAX_BYTES);
         assert_eq!(
@@ -2166,7 +2166,7 @@ mod tests {
         for refused in [
             "build_cache = [\"cargo_target\"]\nmax_bytes = 4096\nhard_max_bytes = 4095",
             "build_cache = [\"cargo_target\"]\nhard_max_bytes = 4096",
-            "build_cache = [\"cargo_target\"]\nhard_max_bytes = 34359738369",
+            "build_cache = [\"cargo_target\"]\nhard_max_bytes = 42949672961",
             "build_cache = [\"cargo_target\"]\nmax_bytes = 1\nhard_max_bytes = 0",
         ] {
             let policy: CodeWarmPolicy = toml::from_str(refused).unwrap();

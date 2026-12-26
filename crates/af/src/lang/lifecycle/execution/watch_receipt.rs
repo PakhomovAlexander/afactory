@@ -188,6 +188,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let completed_at = ClockEvidence {
             boot_id: "boot".into(),

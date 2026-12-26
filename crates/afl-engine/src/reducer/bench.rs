@@ -1608,6 +1608,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let empty_digest = hash(b"");
         let empty_ref = format!("artifact:{empty_digest}@text/x-patch:0");
@@ -1810,6 +1811,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let mut valid = json!({
             "patch_sha": "sha1:1111111111111111111111111111111111111111",
@@ -2094,6 +2096,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let state_epoch0 = State {
             epochs: vec![("search".into(), 0)],
@@ -2175,6 +2178,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval1_via_delta = dispatch(&[], &state_epoch1, &store, &exec, &eval1_via_delta_call)
             .expect("epoch 1 eval via retained evaluate_delta digest");
@@ -2207,6 +2211,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval1_via_patch = dispatch(&[], &state_epoch1, &store, &exec, &eval1_via_patch_call)
             .expect("epoch 1 eval via epoch 0 run_patch digest");
@@ -2386,6 +2391,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             };
             assert!(
                 dispatch(&[], &state, &store, &exec, &call).is_err(),
@@ -2463,6 +2469,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(dispatch(&[], &state, &store, &exec, &non_improving_call).is_err());
 
@@ -2543,6 +2550,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(
@@ -2695,6 +2703,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let valid = json!({
             "verified_host": "principal:alice@podcast.example",
@@ -2836,6 +2845,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &bad_call).is_err(),
@@ -2869,6 +2879,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval0 = dispatch(&[], &state, &store, &exec, &eval0_call).unwrap();
         assert_eq!(eval0["is_improvement"], false);
@@ -2944,6 +2955,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &uneval_call).is_err(),
@@ -3053,6 +3065,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval0 = dispatch(&[], &state, &store, &exec, &eval0_call).expect("eval0 wins");
         assert_eq!(eval0["is_improvement"], true);
@@ -3124,6 +3137,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &stale_suite_call).is_err(),
@@ -3178,6 +3192,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval2 = dispatch(&[], &state, &store, &exec, &eval2_call).expect("eval2 wins");
         assert_eq!(eval2["is_improvement"], true);
@@ -3253,6 +3268,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             };
             assert!(
                 dispatch(&[], &state, &store, &exec, &call).is_err(),
@@ -3286,6 +3302,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval3 = dispatch(&[], &state, &store, &exec, &current_call)
             .expect("evaluation against current winner succeeds");
@@ -3390,6 +3407,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval0 = dispatch(&[], &state, &store, &exec, &eval0_call).expect("eval0 wins");
         assert_eq!(eval0["is_improvement"], true);
@@ -3461,6 +3479,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             };
             assert!(
                 dispatch(&[], &state, &store, &exec, &call).is_err(),
@@ -3568,6 +3587,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval0 = dispatch(&[], &state, &store, &exec, &eval0_call).expect("eval0 wins");
         assert_eq!(eval0["is_improvement"], true);
@@ -3639,6 +3659,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             };
             assert!(
                 dispatch(&[], &state, &store, &exec, &call).is_err(),
@@ -3694,6 +3715,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval2 = dispatch(&[], &state, &store, &exec, &eval2_call)
             .expect("trial based on winner_patch_sha succeeds");
@@ -3814,6 +3836,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval_a0 = dispatch(&[], &state, &store, &exec, &eval_a0_call).expect("search_a@0 wins");
         assert_eq!(eval_a0["is_improvement"], true);
@@ -3883,6 +3906,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval_b0 = dispatch(&[], &state, &store, &exec, &eval_b0_call)
             .expect("independent search_b@0 must not inherit search_a winner");
@@ -3937,6 +3961,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &eval_a1_reg_call).is_err(),
@@ -3990,6 +4015,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval_a1_ok =
             dispatch(&[], &state, &store, &exec, &eval_a1_ok_call).expect("search_a@1 advances");
@@ -4044,6 +4070,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let flat1_eval =
             dispatch(&[], &state, &store, &exec, &flat1_eval_call).expect("flat1_eval wins");
@@ -4113,6 +4140,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let flat2_eval = dispatch(&[], &state, &store, &exec, &flat2_eval_call)
             .expect("independent non-loop search rooted at baseline_b must succeed");
@@ -4167,6 +4195,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &flat1_reg_call).is_err(),
@@ -4272,6 +4301,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let reg_out = dispatch(&[], &state, &store, &exec, &reg_call).unwrap();
         assert_eq!(
@@ -4328,6 +4358,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let imp_out = dispatch(&[], &state, &store, &exec, &imp_call).unwrap();
         assert_eq!(
@@ -4401,6 +4432,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let imp2_out = dispatch(&[], &state, &store, &exec, &imp2_call).unwrap();
         assert_eq!(imp2_out["is_improvement"], true);
@@ -4483,6 +4515,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &unk_call).is_err(),
@@ -4601,6 +4634,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval_a0 = dispatch(&[], &state, &store, &exec, &eval_a0_call).expect("a0 wins");
         assert_eq!(eval_a0["is_improvement"], true);
@@ -4670,6 +4704,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval_b0 = dispatch(&[], &state, &store, &exec, &eval_b0_call)
             .expect("search B inside same revise loop must not share search A winner");
@@ -4740,6 +4775,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &eval_a1_reg_call).is_err(),
@@ -4793,6 +4829,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval_a1_ok =
             dispatch(&[], &state, &store, &exec, &eval_a1_ok_call).expect("a1 advances");
@@ -4847,6 +4884,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             dispatch(&[], &state, &store, &exec, &eval_b1_reg_call).is_err(),
@@ -4900,6 +4938,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let eval_b1_ok =
             dispatch(&[], &state, &store, &exec, &eval_b1_ok_call).expect("b1 advances");
@@ -5016,6 +5055,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
         )
         .expect("bytes_processed 100 -> 150 must succeed");
@@ -5093,6 +5133,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
         )
         .expect("bytes_processed 150 -> 120 evaluates cleanly");
@@ -5176,6 +5217,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
         )
         .expect("cpu_score 500 -> 650 must succeed");
@@ -5231,6 +5273,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             verify_run_suite(&exec, &undeclared_suite_call, &mut undeclared_suite).is_err(),
@@ -5296,6 +5339,7 @@ mod tests {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         assert!(
             verify_run_patch(
@@ -5424,6 +5468,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
         )
         .expect("suite_a winning delta must succeed");
@@ -5503,6 +5548,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
         )
         .expect("suite_b must remain isolated from suite_a despite identical report_digest");
@@ -5582,6 +5628,7 @@ mod tests {
                     placement: None,
                     pool_target: None,
                     local_launch_lock: None,
+                    workspace_access: None,
                 },
             )
             .is_err(),
@@ -5642,6 +5689,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
         )
         .expect("Search A advances from its own winning delta");
@@ -5701,6 +5749,7 @@ mod tests {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
         )
         .expect("Search B advances from its own winning delta");
@@ -5761,6 +5810,7 @@ mod tests {
                     placement: None,
                     pool_target: None,
                     local_launch_lock: None,
+                    workspace_access: None,
                 },
             )
             .is_err(),
@@ -5990,6 +6040,7 @@ mod tests {
                     placement: None,
                     pool_target: None,
                     local_launch_lock: None,
+                    workspace_access: None,
                 },
             );
             (args, result)
@@ -6022,6 +6073,7 @@ mod tests {
                     placement: None,
                     pool_target: None,
                     local_launch_lock: None,
+                    workspace_access: None,
                 },
                 &mut output,
             )

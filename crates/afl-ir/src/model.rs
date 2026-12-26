@@ -512,8 +512,8 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@4" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@4 in identity mode".into());
+        if self.schema != "afl/ir@5" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@5 in identity mode".into());
         }
         if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])
@@ -541,6 +541,13 @@ impl Ir {
             .any(|opcode| opcode.op == "monitor" && !monitor_operands(&opcode.operands))
         {
             return Err("invalid monitor operands".into());
+        }
+        if self
+            .opcodes
+            .iter()
+            .any(|opcode| opcode.op == "call" && !call_operands(&opcode.operands))
+        {
+            return Err("invalid call operands".into());
         }
         let digest = self.compute_digest();
         if self.ir_digest != digest {
@@ -619,6 +626,27 @@ fn monitor_operands(value: &Json) -> bool {
         })
 }
 
+fn call_operands(value: &Json) -> bool {
+    let Some(operands) = value.as_object() else {
+        return false;
+    };
+    match operands.get("workspace_access") {
+        None => true,
+        Some(ws) => {
+            operands.get("operation").and_then(Json::as_str) == Some("@std/agent@1.run@1")
+                && match ws.as_str() {
+                    Some("readonly") => {
+                        operands.get("read_only").and_then(Json::as_bool) == Some(true)
+                    }
+                    Some("readwrite") => {
+                        operands.get("read_only").and_then(Json::as_bool) == Some(false)
+                    }
+                    _ => false,
+                }
+        }
+    }
+}
+
 fn closed_fields(value: &Json, fields: &[&str]) -> bool {
     value.as_object().is_some_and(|object| {
         object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
@@ -631,7 +659,7 @@ mod identity_schema_tests {
 
     #[test]
     fn opcode_enum_matches_identity_reader() {
-        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v4.json"))
+        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v5.json"))
             .expect("identity IR schema parses");
         let variants = schema["$defs"]["Opcode"]["properties"]["op"]["enum"]
             .as_array()

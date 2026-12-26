@@ -1607,18 +1607,18 @@ workflow simple_v4 {
 }
 "#,
     );
-    assert_eq!(artifact.ir.schema, "afl/ir@4");
+    assert_eq!(artifact.ir.schema, "afl/ir@5");
     let current_json = serde_json::to_string(&artifact.ir).unwrap();
-    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@4 parses cleanly");
+    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@5 parses cleanly");
 
-    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3"] {
+    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3", "afl/ir@4"] {
         let mut old_value: serde_json::Value = serde_json::from_str(&current_json).unwrap();
         old_value["schema"] = serde_json::json!(legacy);
         let old_json = serde_json::to_string(&old_value).unwrap();
         let err =
             afl_ir::Ir::parse_identity(&old_json).expect_err(&format!("{legacy} must be refused"));
         assert!(
-            err.contains("afl/ir@4"),
+            err.contains("afl/ir@5"),
             "unexpected refusal error for {legacy}: {err}"
         );
     }
@@ -1629,17 +1629,19 @@ fn monitor_grant_round_trips_in_ir_v4_and_v3_is_refused() {
     let artifact = verify(include_str!(
         "../../afl-lang/tests/fixtures/podcast-episode.afl"
     ));
-    assert_eq!(artifact.ir.schema, "afl/ir@4");
+    assert_eq!(artifact.ir.schema, "afl/ir@5");
     let current = serde_json::to_value(&artifact.ir).unwrap();
     let parsed = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
     assert_eq!(serde_json::to_value(&parsed).unwrap(), current);
     let monitor = parsed.opcodes.iter().find(|op| op.op == "monitor").unwrap();
     assert_eq!(monitor.operands["grant"]["name"], "reminder_grant");
 
-    let mut old = parsed;
-    old.schema = "afl/ir@3".into();
-    let error = old.check_identity().unwrap_err();
-    assert!(error.contains("expected afl/ir@4"), "{error}");
+    for legacy in ["afl/ir@3", "afl/ir@4"] {
+        let mut old = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
+        old.schema = legacy.into();
+        let error = old.check_identity().unwrap_err();
+        assert!(error.contains("expected afl/ir@5"), "{error}");
+    }
 }
 
 #[test]
@@ -2529,7 +2531,7 @@ workflow watch_issue {
 }
 "#;
     let compiled = verify(on_diff_external_until);
-    assert_eq!(compiled.ir.schema, "afl/ir@4");
+    assert_eq!(compiled.ir.schema, "afl/ir@5");
     let mon = compiled
         .ir
         .opcodes
@@ -3159,4 +3161,50 @@ workflow suspend_and_hooks {
         ),
         "E0701",
     );
+}
+
+#[test]
+fn readonly_workspace_access_call_round_trips_in_ir_v5_and_rejects_invalid_operands() {
+    let artifact = verify(include_str!(
+        "../../../docs/design/afl-v1/scenarios/readonly-codebase-plan.afl"
+    ));
+    assert_eq!(artifact.ir.schema, "afl/ir@5");
+    let current_json = serde_json::to_string(&artifact.ir).unwrap();
+    let parsed = afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@5 parses cleanly");
+    let call = parsed
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .expect("readonly workspace call opcode");
+    assert_eq!(call.operands["workspace_access"], "readonly");
+
+    let mut bad_ws = afl_ir::Ir::parse_identity(&current_json).unwrap();
+    let call = bad_ws
+        .opcodes
+        .iter_mut()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .unwrap();
+    call.operands["workspace_access"] = serde_json::json!("none");
+    let err = bad_ws.check_identity().unwrap_err();
+    assert!(err.contains("invalid call operands"), "{err}");
+
+    let mut conflict = afl_ir::Ir::parse_identity(&current_json).unwrap();
+    let call = conflict
+        .opcodes
+        .iter_mut()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .unwrap();
+    call.operands["read_only"] = serde_json::json!(false);
+    let err = conflict.check_identity().unwrap_err();
+    assert!(err.contains("invalid call operands"), "{err}");
+
+    let mut non_agent = parsed;
+    let call = non_agent
+        .opcodes
+        .iter_mut()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .unwrap();
+    call.operands["operation"] = serde_json::json!("@af/git@1.read_files@1");
+    let err = non_agent.check_identity().unwrap_err();
+    assert!(err.contains("invalid call operands"), "{err}");
 }
