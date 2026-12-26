@@ -3124,6 +3124,23 @@ fn compiled_parent_receipt_binds_exact_grant_and_refuses_denial_and_expiry() {
                     assert!(store.checkpoint("run", &approve).unwrap().is_some());
                 }
                 host.clock.borrow_mut().utc_upper_ms += 60_000;
+                if choice == "unused" {
+                    // An expired approval of another grant is refused, not reported as expired.
+                    let changed = compile(
+                        dir.path(),
+                        &source
+                            .replace("}, 1, 1m", "}, 2, 1m")
+                            .replace("max_sends: 1", "max_sends: 2"),
+                    );
+                    let refused = execute_grant(&changed, &mut store, &host, &run);
+                    assert!(
+                        matches!(
+                            refused,
+                            Err(ReduceError::Approval(approval::Error::Binding))
+                        ),
+                        "{refused:?}"
+                    );
+                }
                 execute_grant(&program, &mut store, &host, &run)
             }
             _ => execute_grant(&program, &mut store, &host, &run),

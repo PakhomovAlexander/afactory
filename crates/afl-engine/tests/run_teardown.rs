@@ -9,12 +9,36 @@ use afl_ir::package::{self, LockMode};
 use serde_json::{Value, json};
 
 fn compile(dir: &Path, source: &str) -> Program {
+    try_compile(dir, source).unwrap()
+}
+
+fn try_compile(dir: &Path, source: &str) -> reducer::Result<Program> {
     let path = dir.join("workflow.afl");
     fs::write(&path, source).unwrap();
     let generated = package::load(&path, LockMode::Generate).unwrap();
     fs::write(dir.join("afl.lock"), generated.lock_bytes()).unwrap();
     let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
-    Program::compile(&loaded, "workflow.afl").unwrap()
+    Program::compile(&loaded, "workflow.afl")
+}
+
+#[test]
+fn compile_refuses_a_cleanup_an_unused_obligation_would_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = try_compile(
+        dir.path(),
+        r#"afl 1
+workflow teardown {
+  limits { max_wall: 5m, max_active_wall: 5m }
+  obligation finish(on: error) {
+    cleanup(on: always) {
+      let witness = true
+    }
+  }
+  outputs { done: true }
+}
+"#,
+    );
+    assert!(matches!(result, Err(Error::Unavailable(op)) if op == "cleanup"));
 }
 
 #[test]
