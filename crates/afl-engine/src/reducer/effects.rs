@@ -779,6 +779,8 @@ impl Reducer<'_> {
             return Err(Error::Waiting(key));
         };
         exec.with_admission(store, |store, admission, _| {
+            let (_, status) = approval::inspect(store, &key)?;
+            prepared.check_pending_expiry(&status, admission.now_ms)?;
             let approved =
                 prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
             if !approved {
@@ -900,9 +902,7 @@ impl Reducer<'_> {
                 } else {
                     exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?
                 };
-                if now_ms >= prepared.expires_at_ms() {
-                    return Err(approval::Error::PendingExpired.into());
-                }
+                prepared.check_pending_expiry(&status, now_ms)?;
             }
             let response = match recorded_response(store, &key)? {
                 Some(response) => Some(response),

@@ -380,6 +380,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
         let initial = timing.sample().map_err(publication_error)?;
         let (prepared, status) = approval::inspect(store, approval.key)?;
         let deadline = if status == DecisionStatus::Pending {
+            prepared.check_pending_expiry(&status, initial.now_ms)?;
             call.deadline
                 .min(Instant::now() + Duration::from_millis(prepared.remaining_ms(initial.now_ms)?))
         } else {
