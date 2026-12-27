@@ -114,6 +114,11 @@ pub(crate) fn path_text(path: &Path<'_>) -> String {
         .join(".")
 }
 
+fn within(path: &str, parent: &str) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|tail| tail.starts_with('/'))
+}
+
 pub(crate) fn expect(value: &Value, ty: &Type, span: Span) -> Result<()> {
     if ty.accepts(&value.ty) {
         return Ok(());
@@ -146,6 +151,7 @@ pub(crate) struct Compiler<'s> {
     pub decisions: BTreeMap<String, Decision>,
     pub hook_bounds: BTreeMap<String, Bound>,
     pub step_hooks: Vec<crate::control::StepHook<'s>>,
+    pub in_hook: bool,
     pub owners: Option<&'s OwnerGroups>,
     pub trust: Option<&'s crate::trust::VerifiedTrust>,
     pub file: &'s str,
@@ -203,6 +209,7 @@ pub(crate) fn compile<'s>(
         decisions: BTreeMap::new(),
         hook_bounds: BTreeMap::new(),
         step_hooks: Vec::new(),
+        in_hook: false,
         owners,
         trust,
         file,
@@ -878,34 +885,38 @@ impl<'s> Compiler<'s> {
             return Ok(bound);
         }
         let step_count = bound.steps;
-        let loop_epochs = |path: &str| {
+        let in_region = |path: &str| prefix.is_empty() || within(path, prefix);
+        let epochs = |path: &str| {
             self.opcodes
                 .iter()
-                .filter(|parent| {
-                    matches!(parent.op.as_str(), "for_each" | "for" | "revise")
-                        && path
-                            .strip_prefix(&parent.path)
-                            .is_some_and(|tail| tail.starts_with('/'))
-                        && (prefix.is_empty()
-                            || parent
-                                .path
-                                .strip_prefix(prefix)
-                                .is_some_and(|tail| tail.starts_with('/')))
-                })
+                .filter(|parent| in_region(&parent.path))
                 .try_fold(1u64, |count, parent| {
-                    let epochs = parent.operands["upper_bound"]
-                        .as_u64()
-                        .expect("compiled loop bound");
+                    let epochs = match parent.op.as_str() {
+                        "for_each" | "for" | "revise" if within(path, &parent.path) => parent
+                            .operands["upper_bound"]
+                            .as_u64()
+                            .expect("compiled loop bound"),
+                        "monitor"
+                            if parent.operands["handler_path"]
+                                .as_str()
+                                .is_some_and(|handler| within(path, handler)) =>
+                        {
+                            parent.operands["max_events_upper"]
+                                .as_u64()
+                                .expect("compiled monitor event bound")
+                        }
+                        _ => 1,
+                    };
                     count.checked_mul(epochs)
                 })
         };
         for op in self.opcodes.iter().filter(|op| {
             op.op == "hook"
-                && (prefix.is_empty()
-                    || op
-                        .path
-                        .strip_prefix(prefix)
-                        .is_some_and(|tail| tail.starts_with('/')))
+                && (in_region(&op.path)
+                    || !op.path.contains('/')
+                        && op.operands["event"] == "on_step_start"
+                        && op.operands["target"].is_string()
+                        && self.step_hooks.iter().any(|hook| hook.path == op.path))
         }) {
             let location = &self.spans[&op.path];
             let span = Span {
@@ -944,13 +955,9 @@ impl<'s> Compiler<'s> {
                     for target in self.opcodes.iter().filter(|op| {
                         matches!(op.op.as_str(), "monitor" | "revise" | "grant")
                             && op.path.rsplit('/').next() == Some(target)
-                            && (prefix.is_empty()
-                                || op
-                                    .path
-                                    .strip_prefix(prefix)
-                                    .is_some_and(|tail| tail.starts_with('/')))
+                            && in_region(&op.path)
                     }) {
-                        let epochs = loop_epochs(&target.path).ok_or_else(overflow)?;
+                        let epochs = epochs(&target.path).ok_or_else(overflow)?;
                         fires = Some(
                             fires
                                 .unwrap_or(0)
@@ -966,6 +973,18 @@ impl<'s> Compiler<'s> {
                         ));
                     }
                     fires.unwrap_or(1)
+                }
+                ("on_step_start", Some(target)) if !in_region(&op.path) => {
+                    let overflow = || error("E0701", span, "start hook firing bound overflows");
+                    self.opcodes
+                        .iter()
+                        .filter(|step| {
+                            step.is_step()
+                                && in_region(&step.path)
+                                && step.path.rsplit('/').next() == Some(target)
+                        })
+                        .try_fold(0u64, |count, step| count.checked_add(epochs(&step.path)?))
+                        .ok_or_else(overflow)?
                 }
                 (_, target) => {
                     if workflow.is_some()
@@ -983,7 +1002,7 @@ impl<'s> Compiler<'s> {
             // An iteration can register a drain hook even if it executes no
             // calls of its own. Account for every enclosing loop's epochs.
             let fires = if event == "on_drain" {
-                let registrations = loop_epochs(&op.path).ok_or_else(|| {
+                let registrations = epochs(&op.path).ok_or_else(|| {
                     error("E0701", span, "drain hook registration bound overflows")
                 })?;
                 fires.max(registrations)
@@ -1003,10 +1022,6 @@ impl Ir {
         opcodes: impl IntoIterator<Item = (&'a str, &'a Json)>,
         bound: impl Fn(&str) -> bool,
     ) -> bool {
-        fn within(path: &str, parent: &str) -> bool {
-            path.strip_prefix(parent)
-                .is_some_and(|tail| tail.starts_with('/'))
-        }
         fn references_bound(value: &Json, hook: &str, bound: &impl Fn(&str) -> bool) -> bool {
             if let Some(path) = value.get("ref").and_then(Json::as_str) {
                 let root = path.split('.').next().unwrap_or(path);
@@ -1023,7 +1038,19 @@ impl Ir {
         opcodes
             .into_iter()
             .filter(|(path, _)| *path == hook || within(path, hook))
-            .all(|(_, operands)| references_bound(operands, hook, &bound))
+            .all(|(_, operands)| {
+                let memory_bound = |path: &str| {
+                    within(path, hook) || bound(path) || path.rsplit('/').next().is_some_and(&bound)
+                };
+                let memory = &operands["memory"];
+                memory.as_str().is_none_or(memory_bound)
+                    && memory.as_array().is_none_or(|items| {
+                        items
+                            .iter()
+                            .all(|item| item["path"].as_str().is_none_or(memory_bound))
+                    })
+                    && references_bound(operands, hook, &bound)
+            })
     }
 }
 

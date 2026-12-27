@@ -24,7 +24,7 @@ fn simulate(ir: &Ir, mocks: Value, expected: &str) -> CaseReport {
         "scenario": "hooks.afl",
         "mocks_mode": "strict",
         "policy": {},
-        "trust": { "owners": {} },
+        "trust": { "owners": { "owners": ["principal:owner"] } },
         "cases": [{
             "name": "hooks",
             "run_meta": {
@@ -190,6 +190,68 @@ workflow drain_bound {
 }
 
 #[test]
+fn hook_budget_failure_preserves_the_primary_outcome() {
+    let source = r#"afl 1
+import "@af/calendar@1" as cal
+workflow preserve_outcome {
+  inputs { items: List<Text> = ["a", "b"] }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: Untrusted }
+  hook finish EVENT(target: work) for preserve_outcome {
+    step bounded = for item in in.items acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }
+  TRIGGER
+}
+"#;
+    let call = r#"step work = call kv.get(key: "primary", timeout: 1s)"#;
+    let revise = r#"step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: ACTION) state {
+    continue { count: 1 }
+  }"#;
+    let monitor = r#"monitor work {
+    watch: cal.event_status@1(event_id: "observed", timeout: 1s)
+    mode: on_tick
+    every: 1s
+    max_events: 1
+    on_exhaust: ACTION
+  }"#;
+    for (event, trigger, action, status) in [
+        ("on_error", call, "", "failed"),
+        ("on_exhaust", revise, r#"cancel("original")"#, "cancelled"),
+        ("on_exhaust", monitor, r#"cancel("original")"#, "cancelled"),
+        ("on_exhaust", revise, "emit_state", "failed"),
+        ("on_exhaust", monitor, "emit_state", "failed"),
+    ] {
+        let source = source
+            .replace("EVENT", event)
+            .replace("TRIGGER", trigger)
+            .replace("ACTION", action);
+        let mut ir = compile("hooks.afl", &source).unwrap().ir;
+        let mut mocks = json!({});
+        if event == "on_error" {
+            mocks["work"] = json!({ "error": "read_failed" });
+        }
+        if let Some(watch) = ir.opcodes.iter_mut().find(|op| op.op == "monitor") {
+            watch.operands["watch"]["return_type"] = json!({ "kind": "scalar", "value": "Int" });
+            mocks["work@0"] = json!({ "value": 0 });
+        }
+        let report = serde_json::to_value(simulate(&ir, mocks, status)).unwrap();
+        assert_eq!(report["status"], status, "{report}");
+        if status == "cancelled" {
+            assert_eq!(report["detail"], "original");
+            assert!(report["error_code"].is_null());
+        } else if event == "on_error" {
+            assert_eq!(report["error_code"], "read_failed");
+        } else {
+            assert_eq!(report["error_code"], "E0701");
+            continue;
+        }
+        assert_eq!(report["failures"][0]["code"], "E0701", "{report}");
+    }
+}
+
+#[test]
 fn drain_that_crosses_a_wall_limit_is_reported_once() {
     for (ending, status) in [
         (r#"require false else cancel("original")"#, "cancelled"),
@@ -216,6 +278,10 @@ fn drain_that_crosses_a_wall_limit_is_reported_once() {
             assert_eq!(failures, ["E0701"]);
         } else {
             assert_eq!(report["error_code"], "E0701");
+            assert_eq!(
+                report["detail"],
+                "max_active_wall_ms exceeded with max_active_wall 1ms and max_wall 60000ms"
+            );
             assert!(failures.is_empty(), "{failures:?}");
         }
     }
@@ -300,6 +366,39 @@ fn drain_runs_once_before_cleanup() {
 }
 
 #[test]
+fn cleanup_registered_drain_hooks_run_before_the_next_cleanup() {
+    let source = DRAIN_WORKFLOW.replace(
+        "ENDING",
+        r#"cleanup(on: always) {
+    step last = call kv.get(key: "last", timeout: 1s)
+  }
+  cleanup(on: always) {
+    step first = call kv.get(key: "first", timeout: 1s)
+    hook during_cleanup on_drain() for drain_test {
+      step between = call kv.get(key: "between", timeout: 1s)
+    }
+  }"#,
+    );
+    let ir = compile("hooks.afl", &source).unwrap().ir;
+    let reply = json!({ "found": true, "value": { "some": "mocked" }, "version": 1 });
+    let mut mocks = json!({});
+    for opcode in ir.opcodes.iter().filter(|op| op.op == "call") {
+        mocks[opcode.path.as_str()] = reply.clone();
+    }
+    let report = simulate(&ir, mocks, "succeeded");
+    assert!(report.passed, "{:?}", report.failure_summary());
+    let report = serde_json::to_value(report).unwrap();
+    let starts: Vec<_> = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "call_started")
+        .map(|event| event["step"].as_str().unwrap().rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(starts, ["read", "first", "between", "last"]);
+}
+
+#[test]
 fn missing_drain_mock_fails_a_cancelled_case() {
     let ir = drain_ir(r#"require false else cancel("original")"#);
     let report = simulate(&ir, json!({}), "cancelled");
@@ -379,6 +478,75 @@ fn drain_preserves_existing_outcomes_and_reasons() {
 }
 
 #[test]
+fn hook_filter_frame_keys_include_iteration_epochs() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow frame_filter {
+  inputs { items: List<Text> = ["a", "b"] }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: Untrusted }
+  step batch = for_each item in in.items with (max_items: 2) {
+    hook seen on_step_complete(frame_key() == frame_key()) for frame_filter {
+      step read = call kv.get(key: item, timeout: 1s)
+    }
+    step work = call ready()
+    yield work
+  }
+}
+"#;
+    for index in 0..2 {
+        let mut ir = compile("hooks.afl", source).unwrap().ir;
+        let hook = ir.opcodes.iter_mut().find(|op| op.op == "hook").unwrap();
+        hook.operands["filter"]["rhs"] = json!({ "literal": format!("fk1:batch@{index}/seen") });
+        let expected = format!("batch@{index}/seen/read");
+        let mocks = json!({ (&expected): { "found": false, "value": null, "version": 0 } });
+        let report = simulate(&ir, mocks, "succeeded");
+        assert!(report.passed, "{:?}", report.failure_summary());
+        let report = serde_json::to_value(report).unwrap();
+        let calls: Vec<_> = report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "call_started")
+            .map(|event| event["step"].as_str().unwrap())
+            .collect();
+        assert_eq!(calls, [expected.as_str()], "{report}");
+    }
+}
+
+#[test]
+fn unauthorized_decision_skips_completion_hooks() {
+    let source = r#"afl 1
+workflow denied_vote {
+  inputs { proceed: Bool = true }
+  limits { max_active_wall: 1s, max_wall: 2s }
+  hook completed on_step_complete(target: vote) for denied_vote {
+    require false else escalate("unexpected completion")
+  }
+  step vote = decide(
+    choice: ["yes", "no"]
+    authorized_choices: ["yes"]
+    quorum: 1 of policy.owners
+    exclude: [run.started_by]
+    expires: 1s
+    bind: [in.proceed]
+  )
+}
+"#;
+    let ir = compile("hooks.afl", source).unwrap().ir;
+    let mocks = json!({ "vote": { "decision": "no", "signers": ["principal:owner"] } });
+    let report = serde_json::to_value(simulate(&ir, mocks, "cancelled")).unwrap();
+    assert_eq!(report["status"], "cancelled", "{report}");
+    assert!(
+        report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| { event["kind"] == "decision_denied" })
+    );
+}
+
+#[test]
 fn later_exhaust_hooks_share_target_filter_and_capture_rules() {
     let source = r#"afl 1
 import "@af/calendar@1" as cal
@@ -392,6 +560,7 @@ workflow forward_exhaust {
   let ready = "targeted"
   TRIGGER
   let late = "late"
+  memory delayed : KeyValue<Text, Text> { scope: run, min_trust: Untrusted }
   hook targeted on_exhaust(target: search) for forward_exhaust {
     step read = call kv.get(key: ready, timeout: 1s)
   }
@@ -403,6 +572,9 @@ workflow forward_exhaust {
   }
   hook missing_capture on_exhaust(target: search) for forward_exhaust {
     step read = call kv.get(key: late, timeout: 1s)
+  }
+  hook missing_memory on_exhaust(target: search) for forward_exhaust {
+    step read = call delayed.get(key: "late", timeout: 1s)
   }
 }
 "#;
@@ -442,6 +614,7 @@ workflow forward_exhaust {
                 ("unfiltered/read", true),
                 ("filtered/read", enabled),
                 ("missing_capture/read", false),
+                ("missing_memory/read", false),
             ] {
                 assert_eq!(
                     events.iter().any(|event| event["step"] == step),
@@ -474,7 +647,7 @@ workflow revise_test {
   outputs { count: search.count }
 }
 "#;
-    for (exit, expected) in [("continue", "failed"), ("break", "succeeded")] {
+    for (exit, expected) in [("continue", "escalated"), ("break", "succeeded")] {
         let ir = compile("hooks.afl", &source.replace("EXIT", exit))
             .unwrap()
             .ir;
@@ -484,6 +657,13 @@ workflow revise_test {
             json!({})
         };
         let report = simulate(&ir, mocks, expected);
-        assert!(report.passed, "{:?}", report.failure_summary());
+        if exit == "continue" {
+            assert_eq!(report.detail(), Some("exhausted"));
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["status"], expected);
+            assert_eq!(report["failures"][0]["code"], "E0804");
+        } else {
+            assert!(report.passed, "{:?}", report.failure_summary());
+        }
     }
 }

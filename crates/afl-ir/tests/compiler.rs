@@ -72,6 +72,43 @@ workflow hook_guard {
         reject(&source.replace("HOOK", &hook("work")), "E0401");
         verify(&source.replace("HOOK", &hook("later")));
     }
+
+    let forward = source
+        .replace("HOOK", "")
+        .replace("GUARD", "")
+        .replace(
+            "step work = call ready()",
+            r#"step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#,
+        )
+        .replace(
+            "  step later = call ready()",
+            "  step later = call ready()\n  hook gate on_exhaust(target: work) for hook_guard { GUARD }",
+        );
+    reject(&forward.replace("GUARD", require), "E0401");
+    verify(&forward.replace("GUARD", r#"require true else cancel("stop")"#));
+}
+
+#[test]
+fn forward_exhaust_hook_checks_nested_memory_bindings_by_name() {
+    let hook = "local/hook";
+    for operands in [
+        serde_json::json!({ "memory": "local/kv" }),
+        serde_json::json!({ "memory": [{ "path": "local/kv" }] }),
+    ] {
+        let opcodes = [("local/hook/read", &operands)];
+        assert!(afl_ir::Ir::exhaust_hook_captures_bound(
+            hook,
+            opcodes,
+            |name| name == "kv"
+        ));
+        assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+            hook,
+            opcodes,
+            |_| false
+        ));
+    }
 }
 
 #[test]
@@ -96,6 +133,56 @@ workflow hook_guard {
         verify(&source.replace("FILTER", "true"));
         reject(&source.replace("FILTER", "in.enabled"), "E0401");
     }
+}
+
+#[test]
+fn inline_approval_completion_hook_guards_the_consuming_call() {
+    let source = r#"afl 1
+import "@af/bench@1" as bench
+workflow approval_guard {
+  inputs { proceed: Bool }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  HOOK
+  step observed = call bench.run_suite@1(
+    repo_ref: "acme/repo"
+    branch: "main"
+    metric: "latency"
+    timeout: 1s
+  ) with approval(policy.owners, exclude: [run.started_by], expires: 1s)
+}
+"#;
+    verify(&source.replace("HOOK", ""));
+    reject(
+        &source.replace(
+            "HOOK",
+            r#"hook gate on_step_complete() for approval_guard { require in.proceed else cancel("stop") }"#,
+        ),
+        "E0401",
+    );
+}
+
+#[test]
+fn step_hooks_inside_hooks_do_not_conflict_with_concurrent_steps() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow nested_hook_write {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  hook outer on_step_start(target: go) for nested_hook_write {
+    hook unused on_step_complete(target: work) for nested_hook_write {
+      step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)
+    }
+    step batch = for_each item in in.items with (max_items: 2, parallel: 2) {
+      step work = call ready()
+      yield work
+    }
+  }
+  step go = call ready()
+}
+"#;
+    verify(source);
+    reject(&source.replace("entry: \"seen\"", "entry: true"), "E0201");
 }
 
 #[test]
@@ -3268,6 +3355,68 @@ workflow grant_ok {
         ),
         "E0501",
     );
+}
+
+#[test]
+fn monitor_handler_hooks_charge_each_event() {
+    let source = r#"afl 1
+import "@af/calendar@1" as cal
+import "@std/notify@1" as notify
+workflow monitor_hooks {
+  limits { max_active_wall: 6s, max_wall: 9s }
+  monitor watch_event {
+    watch: cal.event_status@1(event_id: "observed", timeout: 1s)
+    mode: on_tick
+    every: 1s
+    max_events: 3
+    on_event(ev) {
+      HANDLER
+    }
+  }
+}
+"#;
+    let exhaust = r#"hook exhausted on_exhaust(target: search) for monitor_hooks {
+        step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+      }
+      step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+        continue { count: 1 }
+      }"#;
+    let drain = r#"hook finish on_drain() for monitor_hooks {
+        step alert = call notify.send@1(recipient: policy.owners, message: "drain", timeout: 1s)
+      }"#;
+    for handler in [exhaust, drain] {
+        let source = source.replace("HANDLER", handler);
+        reject(
+            &source.replace("max_active_wall: 6s", "max_active_wall: 5999ms"),
+            "E0701",
+        );
+        verify(&source);
+    }
+}
+
+#[test]
+fn workflow_start_hook_counts_toward_target_subflow_limits() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+subflow scoped() -> Bool {
+  limits { max_active_wall: 2s, max_wall: 2s }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: Untrusted }
+  step work = call kv.get(key: "k", timeout: 1s)
+  emit work.found
+}
+workflow scoped_start {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  hook starting on_step_start(target: work) for scoped_start {
+    step alert = call notify.send@1(recipient: policy.owners, message: "starting", timeout: 1s)
+  }
+  step local = call scoped()
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(source);
 }
 
 #[test]

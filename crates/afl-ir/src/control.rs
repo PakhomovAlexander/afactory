@@ -28,6 +28,7 @@ enum ExitMode {
 
 #[derive(Clone)]
 pub(crate) struct StepHook<'s> {
+    pub(crate) path: String,
     event: &'s str,
     target: Option<&'s str>,
     write: Option<Span>,
@@ -88,6 +89,9 @@ impl<'s> Compiler<'s> {
                 StatementKind::Step { name, step } => {
                     let path = join(prefix, name.kind);
                     let (value, cost) = self.step_with_hooks(scope, &path, step)?;
+                    if matches!(step.kind, StepKind::Revise { .. }) {
+                        self.apply_exhaust_hooks(scope, &path, &statements[index + 1..]);
+                    }
                     bind(scope, name, value)?;
                     let approval = format!("{path}/approval");
                     let entry = if self.spans.contains_key(&approval) {
@@ -115,6 +119,7 @@ impl<'s> Compiler<'s> {
                 StatementKind::Monitor(monitor) => {
                     let path = join(prefix, monitor.name.kind);
                     let cost = self.monitor(scope, &path, monitor, stmt.span)?;
+                    self.apply_exhaust_hooks(scope, &path, &statements[index + 1..]);
                     (path.clone(), path, cost)
                 }
                 StatementKind::Agent(agent) => {
@@ -221,17 +226,13 @@ impl<'s> Compiler<'s> {
                     workflow,
                     body,
                 } => {
-                    let mut nested = scope.clone();
-                    nested.pc = Trust::Untrusted;
-                    nested.dependent_continuation = false;
-                    nested.restrict_decisions = true;
-                    nested.loop_depth += 1;
-                    nested.memory_accesses.clear();
-                    nested.hook_accesses.clear();
+                    let mut nested = hook_scope(scope);
                     // Save the compiler state for a separate continuation analysis.
-                    let continuation_check =
-                        matches!(event.kind, "on_step_start" | "on_step_complete")
-                            .then(|| (self.clone(), nested.clone()));
+                    let continuation_check = matches!(
+                        event.kind,
+                        "on_step_start" | "on_step_complete" | "on_exhaust"
+                    )
+                    .then(|| (self.clone(), nested.clone()));
                     let mut target = None;
                     let mut predicate = Json::Null;
                     match filter {
@@ -278,11 +279,13 @@ impl<'s> Compiler<'s> {
                         operands["filter"] = predicate;
                     }
                     self.emit(&path, "hook", operands, stmt.span)?;
-                    let (_, cost, exits) = self.detached_block(&mut nested, &path, body)?;
-                    if matches!(
-                        event.kind,
-                        "on_step_start" | "on_step_complete" | "on_error"
-                    ) {
+                    let (_, cost, exits) = self.hook_block(&mut nested, &path, body)?;
+                    if !self.in_hook
+                        && matches!(
+                            event.kind,
+                            "on_step_start" | "on_step_complete" | "on_error" | "on_exhaust"
+                        )
+                    {
                         let continuation = if (nested.dependent_continuation || exits)
                             && let Some((mut compiler, mut control)) = continuation_check
                         {
@@ -294,12 +297,13 @@ impl<'s> Compiler<'s> {
                             } else {
                                 Trust::Top
                             };
-                            compiler.detached_block(&mut control, &path, body)?;
+                            compiler.hook_block(&mut control, &path, body)?;
                             Some(control.pc.meet(filter_trust))
                         } else {
                             None
                         };
                         self.step_hooks.push(StepHook {
+                            path: path.clone(),
                             event: event.kind,
                             target,
                             write: crate::memory::hook_write(&nested.memory_accesses),
@@ -307,8 +311,10 @@ impl<'s> Compiler<'s> {
                         });
                     }
                     self.hook_bounds.insert(path, cost);
-                    scope.hook_accesses.push(nested.memory_accesses);
-                    scope.hook_accesses.extend(nested.hook_accesses);
+                    if !self.in_hook {
+                        scope.hook_accesses.push(nested.memory_accesses);
+                        scope.hook_accesses.extend(nested.hook_accesses);
+                    }
                     continue;
                 }
             };
@@ -335,19 +341,98 @@ impl<'s> Compiler<'s> {
         result
     }
 
+    fn hook_block(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        body: &'s Block<'s>,
+    ) -> Result<(Option<Value>, Bound, bool)> {
+        let in_hook = std::mem::replace(&mut self.in_hook, true);
+        let result = self.detached_block(scope, path, body);
+        self.in_hook = in_hook;
+        result
+    }
+
+    fn apply_exhaust_hooks(&self, scope: &mut Scope, path: &str, later: &'s [Statement<'s>]) {
+        if self.in_hook
+            || !self.opcodes.iter().any(|op| {
+                op.path == path
+                    && (op.operands["on_exhaust"] == "emit_state"
+                        || op.operands["on_exhaust"]["action"] == "emit_state")
+            })
+        {
+            return;
+        }
+        let (parent, target) = path.rsplit_once('/').unwrap_or(("", path));
+        for hook in &self.step_hooks {
+            if hook.event == "on_exhaust"
+                && hook.target.is_none_or(|name| name == target)
+                && let Some(pc) = hook.continuation
+            {
+                scope.depend_on(pc);
+            }
+        }
+
+        // Analyze forward hooks with the bindings available at the trigger.
+        for stmt in later {
+            let StatementKind::Hook {
+                name,
+                event,
+                filter,
+                body,
+                ..
+            } = &stmt.kind
+            else {
+                continue;
+            };
+            if event.kind != "on_exhaust"
+                || matches!(filter, Some(HookFilter::Properties(props)) if !props.iter().any(|prop| {
+                    prop.kind.name.kind == "target"
+                        && matches!(&prop.kind.value.kind, ExpressionKind::Name(name) if name.kind == target)
+                }))
+            {
+                continue;
+            }
+            let mut compiler = self.clone();
+            let mut control = hook_scope(scope);
+            control.pc = Trust::Top;
+            let filter_trust = if let Some(HookFilter::Expression(expr)) = filter {
+                let Ok(value) = compiler.expected_expr(&mut control, expr, &Type::scalar("Bool"))
+                else {
+                    continue;
+                };
+                value.trust
+            } else {
+                Trust::Top
+            };
+            if let Ok((_, _, exits)) =
+                compiler.hook_block(&mut control, &join(parent, name.kind), body)
+                && (control.dependent_continuation || exits)
+            {
+                scope.depend_on(control.pc.meet(filter_trust));
+            }
+        }
+    }
+
     fn step_with_hooks(
         &mut self,
         scope: &mut Scope,
         path: &str,
         step: &'s Step<'s>,
     ) -> Result<(Value, Bound)> {
-        self.apply_step_hooks(scope, path, true)?;
-        let result = self.step(scope, path, step)?;
-        let approval = join(path, "approval");
-        if self.spans.contains_key(&approval) {
+        if matches!(
+            &step.kind,
+            StepKind::Call {
+                approval: Some(_),
+                ..
+            }
+        ) {
+            let approval = join(path, "approval");
             self.apply_step_hooks(scope, &approval, true)?;
             self.apply_step_hooks(scope, &approval, false)?;
         }
+        self.apply_step_hooks(scope, path, true)?;
+        let result = self.step(scope, path, step)?;
         self.apply_step_hooks(scope, path, false)?;
         Ok(result)
     }
@@ -355,7 +440,8 @@ impl<'s> Compiler<'s> {
     fn apply_step_hooks(&self, scope: &mut Scope, path: &str, before: bool) -> Result<()> {
         let target = path.rsplit('/').next().expect("step path");
         for hook in self.step_hooks.iter().filter(|hook| {
-            (hook.event == "on_step_start") == before
+            hook.event != "on_exhaust"
+                && (hook.event == "on_step_start") == before
                 && hook.target.is_none_or(|name| name == target)
         }) {
             crate::memory::check_hook_write_in_arm(scope, hook.write)?;
@@ -1193,6 +1279,17 @@ enum Loop<'s> {
         properties: &'s [Property<'s>],
         body: &'s Block<'s>,
     },
+}
+
+fn hook_scope(scope: &Scope) -> Scope {
+    let mut nested = scope.clone();
+    nested.pc = Trust::Untrusted;
+    nested.dependent_continuation = false;
+    nested.restrict_decisions = true;
+    nested.loop_depth += 1;
+    nested.memory_accesses.clear();
+    nested.hook_accesses.clear();
+    nested
 }
 
 fn loop_scope(scope: &Scope, selector: Trust) -> Scope {

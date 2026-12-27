@@ -352,6 +352,10 @@ impl Execution<'_> {
         let authorized = list(&args["authorized_choices"])
             .iter()
             .any(|v| v == choice);
+        if !authorized && !op.path.ends_with("/approval") {
+            self.event(frame, "decision_denied");
+            return Err(terminal(Status::Cancelled, None, None));
+        }
         self.shared.borrow_mut().receipts.insert(
             frame.into(),
             Receipt {

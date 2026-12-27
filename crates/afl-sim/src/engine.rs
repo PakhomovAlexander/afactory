@@ -440,28 +440,29 @@ impl<'a> Execution<'a> {
         let max_cost_usd = self.resolve_cost_limit(self.limits(), &scope)?;
         self.shared.borrow_mut().max_cost_usd = max_cost_usd;
         let mut result = self.block("", &mut scope).await.map(|_| ());
-        let drain_hooks = std::mem::take(&mut self.shared.borrow_mut().drain_hooks);
         self.hooks.clear();
         let limits_before_drain = self.check_limits().is_ok();
         let mut drain_exceeded_limits = false;
-        for hook in drain_hooks {
-            self.hooks.push(hook);
-            let drain = self
-                .fire_hooks("on_drain", &self.plan.ir.workflow_id, None)
-                .await;
-            self.hooks.clear();
-            if let Err(error) = drain {
-                self.record_drain_failure(&mut result, error);
-            }
-            if limits_before_drain
-                && !drain_exceeded_limits
-                && let Err(error) = self.check_limits()
-            {
-                drain_exceeded_limits = true;
-                self.record_drain_failure(&mut result, error);
-            }
-        }
         loop {
+            self.in_hook = false;
+            let drain_hooks = std::mem::take(&mut self.shared.borrow_mut().drain_hooks);
+            for hook in drain_hooks {
+                self.hooks.push(hook);
+                let drain = self
+                    .fire_hooks("on_drain", &self.plan.ir.workflow_id, None)
+                    .await;
+                self.hooks.clear();
+                if let Err(error) = drain {
+                    self.record_drain_failure(&mut result, error);
+                }
+                if limits_before_drain
+                    && !drain_exceeded_limits
+                    && let Err(error) = self.check_limits()
+                {
+                    drain_exceeded_limits = true;
+                    self.record_drain_failure(&mut result, error);
+                }
+            }
             let cleanup = self.shared.borrow_mut().cleanups.pop();
             let Some(mut cleanup) = cleanup else { break };
             self.in_hook = cleanup.in_hook;
@@ -520,6 +521,41 @@ impl<'a> Execution<'a> {
         self.shared.borrow_mut().report.failures.push(failure);
     }
 
+    fn finish_hook<T>(
+        &self,
+        primary: StepResult<T>,
+        hook: StepResult<()>,
+        event: &str,
+    ) -> StepResult<T> {
+        match (primary, hook) {
+            (Ok(value), hook) => hook.map(|()| value),
+            (Err(primary), Ok(())) => Err(primary),
+            (Err(primary), Err(error)) => {
+                let failure = match error {
+                    Stop::Invalid(failure) => failure,
+                    Stop::Terminal {
+                        code: Some(FailureCode::Budget),
+                        detail,
+                        ..
+                    } => fail("E0701", detail.unwrap_or_default()),
+                    Stop::Terminal { detail, .. } => fail(
+                        "E0804",
+                        format!("{event} stopped: {}", detail.unwrap_or_default()),
+                    ),
+                    Stop::AmbiguousEffect(frame) => {
+                        fail("E0804", format!("{frame}: AmbiguousEffect"))
+                    }
+                    Stop::OptionalExpired(deadline) => fail(
+                        "E0804",
+                        format!("{event} reached the arm deadline at {deadline}ms"),
+                    ),
+                };
+                self.shared.borrow_mut().report.failures.push(failure);
+                Err(primary)
+            }
+        }
+    }
+
     // Gate 6 permits no limits opcode only for a zero-bound workflow.
     fn limits(&self) -> &Value {
         self.plan
@@ -574,13 +610,23 @@ impl<'a> Execution<'a> {
             ("max_active_wall_ms", self.clock.active),
         ] {
             if actual > limits[key].as_u64().unwrap_or(0) {
-                return Err(denied("E0701", format!("{key} exceeded")));
+                return Err(self.wall_limit_exceeded(key));
             }
         }
         if self.shared.borrow().report.counts.agent_attempts > self.agent_attempt_limit() {
             return Err(denied("E0701", "agent attempt bound exceeded"));
         }
         Ok(())
+    }
+
+    fn wall_limit_exceeded(&self, key: &str) -> Stop {
+        let limits = self.limits();
+        let active = limits["max_active_wall_ms"].as_u64().unwrap_or(0);
+        let wall = limits["max_wall_ms"].as_u64().unwrap_or(0);
+        denied(
+            "E0701",
+            format!("{key} exceeded with max_active_wall {active}ms and max_wall {wall}ms"),
+        )
     }
 
     fn event(&mut self, step: &str, kind: &'static str) {
@@ -675,7 +721,9 @@ impl<'a> Execution<'a> {
                 }
                 scope.insert("$hook_percent".into(), json!(percent));
             }
-            if !args["filter"].is_null() && eval(&args["filter"], &scope, &hook.path)? != true {
+            let iterations = captured.iterations.as_ref().unwrap_or(&self.iterations);
+            let frame = selectors::path(&hook.path, iterations);
+            if !args["filter"].is_null() && eval(&args["filter"], &scope, &frame)? != true {
                 continue;
             }
             if percent.is_some() {
@@ -740,24 +788,8 @@ impl<'a> Execution<'a> {
                 ) => return Err(exit),
                 Err(error) => error,
             };
-            if let Err(hook_error) = self.fire_hooks("on_error", name, None).await {
-                if hook_error.outranks(&primary) {
-                    return Err(hook_error);
-                }
-                match hook_error {
-                    Stop::Invalid(failure) => {
-                        self.shared.borrow_mut().report.failures.push(failure)
-                    }
-                    Stop::Terminal { detail, .. } => {
-                        self.shared.borrow_mut().report.failures.push(fail(
-                            "E0804",
-                            format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
-                        ))
-                    }
-                    _ => {}
-                }
-            }
-            Err(primary)
+            let hook = self.fire_hooks("on_error", name, None).await;
+            self.finish_hook(Err(primary), hook, "error hook")
         })
     }
 
@@ -766,7 +798,8 @@ impl<'a> Execution<'a> {
         let args = &op.operands;
         let frame = selectors::path(path, &self.iterations);
         let value = match op.op.as_str() {
-            "policy" | "limits" | "memory" => return Ok(Flow::Next),
+            "policy" | "limits" => return Ok(Flow::Next),
+            "memory" => Value::Null,
             "hook" => {
                 if self.in_hook {
                     return Ok(Flow::Next);
@@ -1085,29 +1118,27 @@ impl<'a> Execution<'a> {
             }
         }
 
-        self.fire_exhaust_hooks(path, name, scope).await?;
+        let hook = self.fire_exhaust_hooks(path, name, scope).await;
 
         let on_exhaust = &args["on_exhaust"];
-        match text(&on_exhaust["action"]) {
-            "escalate" => {
-                let detail = eval(&on_exhaust["reason"], scope, path)?;
-                Err(terminal(
-                    Status::Escalated,
-                    Some(Reason::MonitorExhausted),
-                    detail.as_str().map(str::to_owned),
-                ))
-            }
-            "cancel" => {
-                let detail = eval(&on_exhaust["reason"], scope, path)?;
-                Err(terminal(
-                    Status::Cancelled,
-                    Some(Reason::MonitorExhausted),
-                    detail.as_str().map(str::to_owned),
-                ))
-            }
+        let primary = match text(&on_exhaust["action"]) {
+            action @ ("escalate" | "cancel") => eval(&on_exhaust["reason"], scope, path)
+                .map_err(Stop::from)
+                .and_then(|detail| {
+                    Err(terminal(
+                        if action == "cancel" {
+                            Status::Cancelled
+                        } else {
+                            Status::Escalated
+                        },
+                        Some(Reason::MonitorExhausted),
+                        detail.as_str().map(str::to_owned),
+                    ))
+                }),
             "emit_state" => Ok(()),
             _ => Err(fail("E0803", format!("{path}: invalid monitor on_exhaust")).into()),
-        }
+        };
+        self.finish_hook(primary, hook, "exhaustion hook")
     }
 
     async fn fire_exhaust_hooks(
@@ -1231,11 +1262,14 @@ impl<'a> Execution<'a> {
             return Ok(state);
         }
         let name = path.rsplit('/').next().expect("revise has a name");
-        self.fire_exhaust_hooks(path, name, scope).await?;
-        if let Some(exit) = self.plan.ops.get(format!("{path}/$exhaust/$exit").as_str()) {
-            self.step(exit, &mut scope.clone()).await?;
-        }
-        match text(&args["on_exhaust"]) {
+        let hook = self.fire_exhaust_hooks(path, name, scope).await;
+        let exit = if let Some(exit) = self.plan.ops.get(format!("{path}/$exhaust/$exit").as_str())
+        {
+            self.step(exit, &mut scope.clone()).await.map(|_| ())
+        } else {
+            Ok(())
+        };
+        let primary = exit.and_then(|()| match text(&args["on_exhaust"]) {
             "emit_state" => Ok(state),
             action @ ("cancel" | "escalate") => Err(terminal(
                 if action == "cancel" {
@@ -1247,7 +1281,8 @@ impl<'a> Execution<'a> {
                 Some("revise exhausted".into()),
             )),
             _ => Err(fail("E0803", format!("{path}: invalid exhaustion action")).into()),
-        }
+        });
+        self.finish_hook(primary, hook, "exhaustion hook")
     }
 
     async fn for_each(

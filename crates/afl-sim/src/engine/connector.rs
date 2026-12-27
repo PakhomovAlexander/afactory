@@ -454,7 +454,7 @@ impl Execution<'_> {
         if elapsed > 0
             && let Some((0, key)) = self.call_budget()
         {
-            return Err(denied("E0701", format!("{key} exceeded")));
+            return Err(self.wall_limit_exceeded(key));
         }
         Ok(())
     }
@@ -476,7 +476,7 @@ impl Execution<'_> {
             && elapsed > remaining
         {
             self.advance(remaining, true).await?;
-            return Err(denied("E0701", format!("{key} exceeded")));
+            return Err(self.wall_limit_exceeded(key));
         }
         self.advance(elapsed, true).await?;
         Ok(())
