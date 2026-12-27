@@ -515,7 +515,7 @@ fn stop_after(state: &State, marker: &str) {
 mod tests {
     use super::*;
     use afl_engine::{
-        reducer::TEARDOWN_FAILURE_FRAME,
+        reducer::{BODY_FAILURE_FRAME, TEARDOWN_FAILURE_FRAME},
         storage::{FrameKey, RunHeader},
     };
 
@@ -530,6 +530,46 @@ mod tests {
     #[test]
     fn restart_refuses_scoped_teardown_failure_without_mutating_the_store() {
         assert_teardown_restart_refused("fk1:$teardown/scope/cleanup", b"null");
+    }
+
+    #[test]
+    fn restart_ignores_recorded_main_body_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = State(dir.path().into()).store_path();
+        let run = "run-fixture";
+        let mut store = Store::create(&path).unwrap();
+        let header = RunHeader {
+            pin_digest: digest(b"source pin"),
+            bytes: Vec::new(),
+        };
+        store.record_run(run, &header).unwrap();
+        drop(store);
+
+        let attempts = [false, true].map(|dry_run| Restart {
+            run_id: None,
+            pin: digest(b"target pin"),
+            from: run.into(),
+            step: None,
+            store: None,
+            dry_run,
+            allow_unsafe_local_trust: false,
+            json: true,
+        });
+        let execute = |args: &Restart| execute_in(args, State(dir.path().into())).unwrap_err();
+        let baseline = attempts.each_ref().map(execute);
+
+        let frame = FrameKey::new(BODY_FAILURE_FRAME).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        store
+            .record_checkpoint(run, &frame, br#"["fk1:body","body failed"]"#)
+            .unwrap();
+        drop(store);
+
+        for (args, expected) in attempts.iter().zip(baseline) {
+            let actual = execute(args);
+            assert_eq!(actual.exit, expected.exit);
+            assert_eq!(actual.message, expected.message);
+        }
     }
 
     fn assert_teardown_restart_refused(frame: &str, bytes: &[u8]) {

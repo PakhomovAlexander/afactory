@@ -158,20 +158,6 @@ impl Error {
                 | Self::SettlementUnavailable(_)
         )
     }
-
-    fn confirms_unknown_outcome(&self, expected: &FrameKey) -> bool {
-        match self {
-            Self::UnknownOutcome(frame) => frame == expected.as_str(),
-            Self::UncertainDispatch { frame, source } if frame == expected.as_str() => {
-                let refusal = match source.as_ref() {
-                    Self::NotDispatched(source) => source.as_ref(),
-                    source => source,
-                };
-                !refusal.stops_teardown() && !matches!(refusal, Self::WatchReadFailed(_))
-            }
-            _ => false,
-        }
-    }
 }
 
 fn terminal_kind(terminal: &Result<Control>) -> &'static str {
@@ -444,10 +430,10 @@ impl Program {
             .checkpoint(run_id, &teardown_frame)?
             .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
             .transpose()?;
-        let body_failure_key = teardown_failure_key(&FrameKey::new("fk1:$body")?)?;
+        let body_failure_key = FrameKey::new(BODY_FAILURE_FRAME)?;
         let saved_body_failure = store
             .checkpoint(run_id, &body_failure_key)?
-            .map(|bytes| serde_json::from_slice::<(Option<FrameKey>, String)>(&bytes))
+            .map(|bytes| serde_json::from_slice::<(FrameKey, String)>(&bytes))
             .transpose()?;
         let mut journal = Some(Journal {
             store,
@@ -462,29 +448,13 @@ impl Program {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
-            failed_call: None,
-            saved_body_call: saved_body_failure
-                .as_ref()
-                .and_then(|(frame, _)| frame.as_ref()),
-            reconciled_body_call: false,
+            body_failure: None,
+            saved_body_failure: saved_body_failure.as_ref(),
         });
         let reducer = Reducer::default();
         let mut first_failure = None;
         let mut failures = Vec::new();
-        let mut terminal = reducer.block(&ops, "", &mut state, &mut journal);
-        let entry = journal.as_ref().expect("run journal");
-        if let Err(error) = &terminal
-            && error.stops_teardown()
-            && let Some((Some(frame), message)) = &saved_body_failure
-            && entry.failed_call.as_ref() == Some(frame)
-            && entry.reconciled_body_call
-            && error.confirms_unknown_outcome(frame)
-        {
-            terminal = Err(Error::TeardownFailure {
-                frame: frame.clone(),
-                message: message.clone(),
-            });
-        }
+        let terminal = reducer.block(&ops, "", &mut state, &mut journal);
         let mut body_failure = None;
         let result = match terminal {
             Err(error) if error.stops_teardown() => Err(error),
@@ -492,7 +462,12 @@ impl Program {
                 if saved_body_failure.is_none()
                     && let Err(error) = &terminal
                 {
-                    body_failure = Some(error.to_string());
+                    body_failure = journal
+                        .as_mut()
+                        .expect("run journal")
+                        .body_failure
+                        .take()
+                        .filter(|(_, message)| *message == error.to_string());
                 }
                 let terminal_kind = terminal_kind(&terminal);
                 let drain_frame = FrameKey::new("fk1:$drain")?;
@@ -610,8 +585,8 @@ impl Program {
             // Only an interrupted teardown needs to remember the failures.
             let entry = journal.as_mut().expect("run journal");
             let store = &mut *entry.store;
-            if let Some(message) = body_failure {
-                let bytes = serde_json::to_vec(&(&entry.failed_call, message))?;
+            if let Some(failure) = body_failure {
+                let bytes = serde_json::to_vec(&failure)?;
                 store.record_checkpoint(run_id, &body_failure_key, &bytes)?;
             }
             for (index, (frame, message, registrations)) in failures.iter().enumerate() {
@@ -962,12 +937,16 @@ const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@8";
 /// Frame that records a failure when teardown must be resumed.
 pub const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
 
+/// Frame that records a main-body failure when teardown must be resumed.
+pub const BODY_FAILURE_FRAME: &str = "fk1:$teardown/$body";
+
 /// Identifies the first teardown failure checkpoint and frame-qualified follow-ups.
 pub fn is_teardown_failure_frame(frame: &FrameKey) -> bool {
-    frame
-        .as_str()
-        .strip_prefix(TEARDOWN_FAILURE_FRAME)
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    frame.as_str() != BODY_FAILURE_FRAME
+        && frame
+            .as_str()
+            .strip_prefix(TEARDOWN_FAILURE_FRAME)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
@@ -1138,12 +1117,34 @@ struct Journal<'a, 'host> {
     barriers: Vec<BarrierScope>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
     in_teardown: bool,
-    failed_call: Option<FrameKey>,
-    saved_body_call: Option<&'a FrameKey>,
-    reconciled_body_call: bool,
+    body_failure: Option<(FrameKey, String)>,
+    saved_body_failure: Option<&'a (FrameKey, String)>,
 }
 
 impl Journal<'_, '_> {
+    fn replay_body_failure(&self, frame: &FrameKey) -> Result<()> {
+        if !self.in_teardown
+            && let Some((saved_frame, message)) = self.saved_body_failure
+            && saved_frame == frame
+        {
+            return Err(Error::TeardownFailure {
+                frame: frame.clone(),
+                message: message.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_body_failure<T>(&mut self, frame: FrameKey, result: &Result<T>) {
+        if !self.in_teardown
+            && self.body_failure.is_none()
+            && let Err(error) = result
+            && !error.stops_teardown()
+        {
+            self.body_failure = Some((frame, error.to_string()));
+        }
+    }
+
     fn registration_counts(&self) -> (usize, usize, usize) {
         (
             self.obligations.len(),
@@ -1652,14 +1653,7 @@ impl Reducer<'_> {
             }
             result => (result, None),
         };
-        let control = control.inspect_err(|_| {
-            if step.opcode == "call"
-                && let Some(entry) = journal.as_mut()
-                && !entry.in_teardown
-            {
-                entry.failed_call.get_or_insert_with(|| key.clone());
-            }
-        })?;
+        let control = control?;
         if let Some(entry) = journal {
             let deferred_writes =
                 entry.deferred_writes(barrier_snapshot.map(|(kv, events, _)| (kv, events)));
@@ -3279,9 +3273,8 @@ workflow fold_roots {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
-            failed_call: None,
-            saved_body_call: None,
-            reconciled_body_call: false,
+            body_failure: None,
+            saved_body_failure: None,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
@@ -3308,9 +3301,8 @@ workflow fold_roots {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
-            failed_call: None,
-            saved_body_call: None,
-            reconciled_body_call: false,
+            body_failure: None,
+            saved_body_failure: None,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)

@@ -1417,17 +1417,39 @@ impl Reducer<'_> {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
-        if operation == crate::subrun::SUBRUN_OP_ID {
-            return self.spawn_subrun(step, state, journal);
-        }
-        if journal.as_ref().is_none_or(|j| j.execution.is_none()) {
-            return Err(Error::AdapterUnavailable(operation.into()));
-        }
         let mut nested = state.clone();
-        if let Some(exit) = self.call_state(ops, step, &mut nested, journal)? {
+        if operation != crate::subrun::SUBRUN_OP_ID
+            && journal.as_ref().is_some_and(|j| j.execution.is_some())
+            && let Some(exit) = self.call_state(ops, step, &mut nested, journal)?
+        {
             return Ok(exit);
         }
 
+        let frame = state.frame(step.path)?;
+        if let Some(entry) = journal.as_ref() {
+            entry.replay_body_failure(&frame)?;
+        }
+        let result = if operation == crate::subrun::SUBRUN_OP_ID {
+            self.spawn_subrun(step, state, journal)
+        } else {
+            self.execute_call(ops, step, state, nested, frame.clone(), journal)
+        };
+        if let Some(entry) = journal {
+            entry.record_body_failure(frame, &result);
+        }
+        result
+    }
+
+    fn execute_call(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        nested: State,
+        frame: FrameKey,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let operation = string(&step.operands["operation"])?;
         let Some(Journal {
             store,
             execution: Some(exec),
@@ -1437,7 +1459,6 @@ impl Reducer<'_> {
         else {
             return Err(Error::AdapterUnavailable(operation.into()));
         };
-        let frame = state.frame(step.path)?;
         let mut arguments = self.values(&step.operands["args"], &nested)?;
         bind_invocation_filesystem_trust(step, &nested, &mut arguments)?;
         if (operation == super::bench::RUN_PATCH || operation == super::bench::EVALUATE_DELTA)
@@ -1740,8 +1761,6 @@ impl Reducer<'_> {
             store,
             execution: Some(exec),
             in_teardown,
-            saved_body_call,
-            reconciled_body_call,
             ..
         }) = journal
         else {
@@ -1871,22 +1890,14 @@ impl Reducer<'_> {
                 {
                     call.timeout = call.timeout.min(Duration::from_millis(timeout));
                 }
-                let resuming_body_call = *saved_body_call == Some(&frame);
-                *reconciled_body_call |= resuming_body_call;
                 match adapter.reconcile_with_usage(&call, &effect) {
                     Ok((Observation::Completed(value), usage)) => (value, usage),
-                    Ok((observation @ (Observation::Unknown | Observation::ReadFailed), _)) => {
+                    Ok((Observation::Unknown | Observation::ReadFailed, _)) => {
                         store.note_unknown(&effect.key)?;
                         if let Some((_, EffectState::Completed(bytes))) =
                             store.effect(&effect.key)?
                         {
                             return result(step, &call, serde_json::from_slice(&bytes)?);
-                        }
-                        if resuming_body_call && matches!(observation, Observation::ReadFailed) {
-                            return Err(Error::UncertainDispatch {
-                                frame: frame.as_str().into(),
-                                source: Box::new(Error::WatchReadFailed(frame.as_str().into())),
-                            });
                         }
                         return Err(Error::UnknownOutcome(frame.as_str().into()));
                     }
@@ -2514,6 +2525,34 @@ pub(super) fn dispatch_watch_call(
     journal: &mut Journal<'_, '_>,
     check_retention: impl Fn(i64, u64) -> Result<()>,
 ) -> Result<(Value, i64)> {
+    let poll_frame = FrameKey::new(format!(
+        "{}#poll@{}",
+        monitor_frame.as_str(),
+        epoch.poll_count
+    ))?;
+    journal.replay_body_failure(&poll_frame)?;
+    let result = dispatch_watch_attempts(
+        reducer,
+        watch,
+        state,
+        poll_frame.clone(),
+        (monitor_frame, epoch),
+        journal,
+        check_retention,
+    );
+    journal.record_body_failure(poll_frame, &result);
+    result
+}
+
+fn dispatch_watch_attempts(
+    reducer: &Reducer,
+    watch: &Value,
+    state: &State,
+    poll_frame: FrameKey,
+    (monitor_frame, epoch): (&FrameKey, &MonitorEpochState),
+    journal: &mut Journal<'_, '_>,
+    check_retention: impl Fn(i64, u64) -> Result<()>,
+) -> Result<(Value, i64)> {
     let operation = string(&watch["operation"])?;
     let Journal {
         store,
@@ -2543,11 +2582,6 @@ pub(super) fn dispatch_watch_call(
         .ok_or(Error::Invalid("watch timeout"))?;
     let retries = timing["retries"].as_u64().unwrap_or(0);
     let backoff_ms = timing["retry_backoff_ms"].as_u64().unwrap_or(0);
-    let poll_frame = FrameKey::new(format!(
-        "{}#poll@{}",
-        monitor_frame.as_str(),
-        epoch.poll_count
-    ))?;
 
     let arguments = reducer.values(&watch["arguments"], state)?;
     let mut call = Call {
