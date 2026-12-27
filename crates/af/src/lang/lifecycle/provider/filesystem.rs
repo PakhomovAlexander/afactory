@@ -2928,6 +2928,37 @@ fn materialize_dir_ref(
         }
     }
 
+    // Validate all file entries (required fields and referenced blob existence, size, and sha256)
+    // and reject unsupported kinds across the complete descriptor BEFORE applying paths filters.
+    for entry in &descriptor.entries {
+        match entry.kind.as_str() {
+            "file" => {
+                let sha = entry.sha256.as_deref().ok_or_else(|| {
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: dir_ref file missing sha256".into(),
+                    )
+                })?;
+                let size = entry.size.ok_or_else(|| {
+                    Error::AgentDiagnostic(
+                        "E_FILESYSTEM_MOUNT_ERROR: dir_ref file missing size".into(),
+                    )
+                })?;
+                let reference = ArtifactRef {
+                    digest: sha,
+                    media_type: "application/octet-stream",
+                    size,
+                };
+                let _verified = read_artifact(artifact_directory, &reference)?;
+            }
+            "symlink" => {}
+            other => {
+                return Err(Error::AgentDiagnostic(format!(
+                    "E_FILESYSTEM_MOUNT_ERROR: unsupported dir_ref entry kind `{other}`"
+                )));
+            }
+        }
+    }
+
     fs::create_dir_all(target_root).map_err(|_| {
         Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to create dir_ref root".into())
     })?;
@@ -4405,6 +4436,150 @@ for bad_req in (
             rev_err.to_string().contains("case-folded collision")
                 || rev_err.to_string().contains("symlink ancestor"),
             "unexpected error: {rev_err}"
+        );
+    }
+
+    #[test]
+    fn dir_ref_rejects_unselected_file_with_missing_fields_or_corrupt_blob() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let ok_blob = digest(b"ok");
+        fs::write(
+            artifacts.path().join(ok_blob.strip_prefix("sha256:").unwrap()),
+            b"ok",
+        )
+        .unwrap();
+
+        // 1. Unselected file missing sha256.
+        let missing_sha_desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: "keep.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(ok_blob.clone()),
+                size: Some(2),
+                target: None,
+            },
+            DirEntry {
+                path: "unselected.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: None,
+                size: Some(2),
+                target: None,
+            },
+        ]);
+        let filters = ["keep.txt"];
+        let err = materialize_dir_ref(
+            &missing_sha_desc,
+            Some(&filters),
+            Some(artifacts.path()),
+            target.path(),
+        )
+        .expect_err("unselected file missing sha256 must be rejected");
+        assert!(err.to_string().contains("missing sha256"), "err: {err}");
+
+        // 2. Unselected file missing size.
+        let missing_size_desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: "keep.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(ok_blob.clone()),
+                size: Some(2),
+                target: None,
+            },
+            DirEntry {
+                path: "unselected.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(ok_blob.clone()),
+                size: None,
+                target: None,
+            },
+        ]);
+        let err = materialize_dir_ref(
+            &missing_size_desc,
+            Some(&filters),
+            Some(artifacts.path()),
+            target.path(),
+        )
+        .expect_err("unselected file missing size must be rejected");
+        assert!(err.to_string().contains("missing size"), "err: {err}");
+
+        // 3. Unselected file referencing a missing blob.
+        let missing_blob = digest(b"absent-blob");
+        let missing_blob_desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: "keep.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(ok_blob.clone()),
+                size: Some(2),
+                target: None,
+            },
+            DirEntry {
+                path: "unselected.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(missing_blob),
+                size: Some(11),
+                target: None,
+            },
+        ]);
+        let err = materialize_dir_ref(
+            &missing_blob_desc,
+            Some(&filters),
+            Some(artifacts.path()),
+            target.path(),
+        )
+        .expect_err("unselected file referencing missing blob must be rejected");
+        assert!(
+            err.to_string().contains("E_FILESYSTEM_MOUNT_ERROR")
+                || err.to_string().contains("artifact")
+                || err.to_string().contains("missing"),
+            "err: {err}"
+        );
+
+        // 4. Unselected file referencing a corrupted blob (wrong contents for digest).
+        let corrupt_blob = digest(b"expected-bytes");
+        fs::write(
+            artifacts
+                .path()
+                .join(corrupt_blob.strip_prefix("sha256:").unwrap()),
+            b"tampered-bytes",
+        )
+        .unwrap();
+        let corrupt_blob_desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: "keep.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(ok_blob),
+                size: Some(2),
+                target: None,
+            },
+            DirEntry {
+                path: "unselected.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(corrupt_blob),
+                size: Some(14),
+                target: None,
+            },
+        ]);
+        let err = materialize_dir_ref(
+            &corrupt_blob_desc,
+            Some(&filters),
+            Some(artifacts.path()),
+            target.path(),
+        )
+        .expect_err("unselected file referencing corrupted blob must be rejected");
+        assert!(
+            err.to_string().contains("E_FILESYSTEM_MOUNT_ERROR")
+                || err.to_string().contains("digest")
+                || err.to_string().contains("corrupt"),
+            "err: {err}"
         );
     }
 }

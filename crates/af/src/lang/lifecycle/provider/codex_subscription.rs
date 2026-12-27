@@ -557,31 +557,17 @@ impl Subscription<'_> {
         let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
             && !capture.truncation.is_truncated()
             && !transcript.invalid
-            && transcript.completed;
-        let confirmed_usage = if broker_usage.unknown_usage {
-            // Preserve any verified cumulative spend from earlier forwarded requests while
-            // returning E_TOKEN_USAGE_UNKNOWN so afl-engine records provider_failure_usage
-            // and retains the unresolved Attempt reservation as the accounting floor.
-            (broker_usage.total_tokens > 0).then_some(Allowance {
-                cost_microusd: 0,
-                tokens: broker_usage.total_tokens,
-            })
-        } else {
-            match (
-                clean_turn.then_some(usage).flatten(),
-                broker_usage.total_tokens,
-            ) {
-                (Some(u), b) => Some(Allowance {
-                    cost_microusd: 0,
-                    tokens: u.tokens.max(b),
-                }),
-                (None, b) if b > 0 => Some(Allowance {
-                    cost_microusd: 0,
-                    tokens: b,
-                }),
-                (None, _) => None,
-            }
-        };
+            && transcript.completed
+            && transcript.disallowed_tool.is_none();
+        let unambiguous_transcript_usage = !capture.truncation.is_truncated()
+            && !transcript.invalid
+            && transcript.completed
+            && (capture.status.as_ref().is_ok_and(|exit| exit.success())
+                || transcript.disallowed_tool.is_some());
+        let confirmed_usage = settle_confirmed_usage(
+            unambiguous_transcript_usage.then_some(usage).flatten(),
+            &broker_usage,
+        );
         let result = (|| {
             if let Some(ws) = &workspace {
                 ws.verify_integrity()?;
@@ -598,6 +584,12 @@ impl Subscription<'_> {
                     "E_TOKEN_USAGE_UNKNOWN: mediated Codex broker could not verify provider token usage for every forwarded request"
                         .into(),
                 )
+                .into());
+            }
+            if let Some(tool) = &transcript.disallowed_tool {
+                return Err(Error::AgentDiagnostic(format!(
+                    "E_DISALLOWED_TOOL: Codex attempted disallowed tool `{tool}` during confined filesystem execution"
+                ))
                 .into());
             }
             if !clean_turn
@@ -820,11 +812,144 @@ fn verify_codex_code_mode_host(
     Ok(())
 }
 
+fn settle_confirmed_usage(
+    transcript_usage: Option<Allowance>,
+    broker_usage: &super::filesystem::BrokerUsageSnapshot,
+) -> Option<Allowance> {
+    if broker_usage.unknown_usage {
+        // Preserve any verified cumulative spend from earlier forwarded requests while
+        // returning E_TOKEN_USAGE_UNKNOWN so afl-engine records provider_failure_usage
+        // and retains the unresolved Attempt reservation as the accounting floor.
+        (broker_usage.total_tokens > 0).then_some(Allowance {
+            cost_microusd: 0,
+            tokens: broker_usage.total_tokens,
+        })
+    } else {
+        match (transcript_usage, broker_usage.total_tokens) {
+            (Some(u), b) => Some(Allowance {
+                cost_microusd: 0,
+                tokens: u.tokens.max(b),
+            }),
+            (None, b) if b > 0 => Some(Allowance {
+                cost_microusd: 0,
+                tokens: b,
+            }),
+            (None, _) => None,
+        }
+    }
+}
+
+fn is_disallowed_code_mode_primitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const WRITE_OR_EGRESS_KEYWORDS: &[&str] = &[
+        "write",
+        "edit",
+        "patch",
+        "delete",
+        "remove",
+        "create",
+        "append",
+        "mkdir",
+        "rmdir",
+        "rename",
+        "move",
+        "chmod",
+        "chown",
+        "unlink",
+        "truncate",
+        "symlink",
+        "mcp",
+        "web_search",
+        "http",
+        "fetch",
+    ];
+    WRITE_OR_EGRESS_KEYWORDS
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn detect_code_mode_write_primitive(item: &Value) -> Option<String> {
+    if item
+        .get("changes")
+        .and_then(Value::as_array)
+        .is_some_and(|changes| !changes.is_empty())
+    {
+        return Some("code_mode_execution:file_change".into());
+    }
+    for key in ["tool", "tool_name", "primitive", "operation", "name", "action"] {
+        if let Some(name) = item.get(key).and_then(Value::as_str)
+            && is_disallowed_code_mode_primitive_name(name)
+        {
+            return Some(format!("code_mode_execution:{name}"));
+        }
+    }
+    for array_key in ["calls", "tools", "operations", "primitives"] {
+        if let Some(entries) = item.get(array_key).and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(name) = entry.as_str()
+                    && is_disallowed_code_mode_primitive_name(name)
+                {
+                    return Some(format!("code_mode_execution:{name}"));
+                }
+                for key in ["tool", "tool_name", "primitive", "operation", "name", "action"] {
+                    if let Some(name) = entry.get(key).and_then(Value::as_str)
+                        && is_disallowed_code_mode_primitive_name(name)
+                    {
+                        return Some(format!("code_mode_execution:{name}"));
+                    }
+                }
+            }
+        }
+    }
+    const SCRIPT_WRITE_PATTERNS: &[&str] = &[
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "delete_file",
+        "remove_file",
+        "create_file",
+        "append_file",
+        "writeFile",
+        "writeFileSync",
+        "appendFile",
+        "appendFileSync",
+        "createWriteStream",
+        "unlinkSync",
+        "rmSync",
+        "rmdirSync",
+        "mkdirSync",
+        "renameSync",
+        "truncateSync",
+        "chmodSync",
+        "symlinkSync",
+        "Deno.write",
+        "Bun.write",
+        "fs.promises.write",
+        "fs.write",
+        "write_text(",
+        "write_bytes(",
+        "os.remove(",
+        "os.unlink(",
+        "shutil.rmtree(",
+    ];
+    for text_key in ["code", "script", "source", "program"] {
+        if let Some(code) = item.get(text_key).and_then(Value::as_str) {
+            for pat in SCRIPT_WRITE_PATTERNS {
+                if code.contains(pat) {
+                    return Some(format!("code_mode_execution:{pat}"));
+                }
+            }
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct Transcript {
     started: bool,
     completed: bool,
     invalid: bool,
+    disallowed_tool: Option<String>,
     usage: Option<(u64, u64)>,
     reply: Option<String>,
 }
@@ -861,10 +986,28 @@ impl Transcript {
                 ) if !turn.completed => {}
                 (
                     Some("item.started" | "item.updated" | "item.completed"),
-                    Some("command_execution" | "code_mode_execution"),
+                    Some("command_execution"),
                 ) if allow_filesystem && !turn.completed => {}
+                (
+                    Some("item.started" | "item.updated" | "item.completed"),
+                    Some("code_mode_execution"),
+                ) if allow_filesystem && !turn.completed => {
+                    if let Some(violation) = detect_code_mode_write_primitive(&event["item"])
+                        && turn.disallowed_tool.is_none()
+                    {
+                        turn.disallowed_tool = Some(violation);
+                    }
+                }
                 (Some("item.completed"), Some("error"))
                     if !turn.started && !turn.completed && turn.reply.is_none() => {}
+                (
+                    Some("item.started" | "item.updated" | "item.completed"),
+                    Some(other_item_type),
+                ) if allow_filesystem && !turn.completed && other_item_type != "error" => {
+                    if turn.disallowed_tool.is_none() {
+                        turn.disallowed_tool = Some(other_item_type.to_owned());
+                    }
+                }
                 (Some("thread.started"), _) if !turn.started && !turn.completed => {}
                 (Some("turn.started"), _) if !turn.started && !turn.completed => {
                     turn.started = true;
@@ -1278,4 +1421,109 @@ fn integrity_failure_preserves_confirmed_provider_usage() {
         }
         other => panic!("expected ObservedProviderUsage, got {other:?}"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_classifies_disallowed_items_and_code_mode_writes_and_preserves_usage() {
+    // 1. Disallowed top-level item types (`file_change`, `mcp_tool_call`, `web_search`,
+    //    `patch`, and unrecognized future item types) must be classified as disallowed_tool
+    //    while keeping the transcript unambiguous so turn.completed usage is preserved.
+    for item_type in [
+        "file_change",
+        "patch",
+        "mcp_tool_call",
+        "web_search",
+        "future_unknown_tool",
+    ] {
+        let jsonl = format!(
+            "{}\n{}\n{}\n{}\n",
+            r#"{"type":"turn.started"}"#,
+            format!(r#"{{"type":"item.completed","item":{{"id":"item_1","type":"{item_type}"}}}}"#),
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"accepted\":true}"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":30}}"#,
+        );
+        let parsed = Transcript::parse(jsonl.as_bytes(), true);
+        assert!(!parsed.invalid, "item_type={item_type} must not mark invalid");
+        assert!(parsed.completed);
+        assert_eq!(parsed.disallowed_tool.as_deref(), Some(item_type));
+        assert_eq!(parsed.usage, Some((120, 30)));
+
+        // Verify settlement preserves transcript usage when broker usage is unavailable (0).
+        let broker_zero = super::filesystem::BrokerUsageSnapshot::default();
+        let settled = settle_confirmed_usage(
+            Some(Allowance {
+                cost_microusd: 0,
+                tokens: 150,
+            }),
+            &broker_zero,
+        );
+        assert_eq!(settled.map(|u| u.tokens), Some(150));
+
+        let err: reducer::Result<Value> = Err(Error::AgentDiagnostic(format!(
+            "E_DISALLOWED_TOOL: Codex attempted disallowed tool `{}` during confined filesystem execution",
+            parsed.disallowed_tool.unwrap()
+        ))
+        .into());
+        match super::with_observed_usage(err, settled) {
+            Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+                assert_eq!(usage.tokens, 150);
+                assert!(source.to_string().contains("E_DISALLOWED_TOOL"));
+                assert!(source.to_string().contains(item_type));
+            }
+            other => panic!("expected ObservedProviderUsage with E_DISALLOWED_TOOL, got {other:?}"),
+        }
+    }
+
+    // 2. code_mode_execution with write primitives (structured call or script text) is rejected.
+    let write_code_mode = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"code_mode_execution","code":"fs.writeFileSync('out.txt', 'x')"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":80,"output_tokens":20}}"#,
+        "\n"
+    );
+    let parsed_write = Transcript::parse(write_code_mode.as_bytes(), true);
+    assert!(!parsed_write.invalid);
+    assert!(parsed_write.completed);
+    assert_eq!(
+        parsed_write.disallowed_tool.as_deref(),
+        Some("code_mode_execution:writeFileSync")
+    );
+    assert_eq!(parsed_write.usage, Some((80, 20)));
+
+    let structured_write = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"code_mode_execution","calls":[{"name":"apply_patch"}]}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":10}}"#,
+        "\n"
+    );
+    let parsed_structured = Transcript::parse(structured_write.as_bytes(), true);
+    assert!(!parsed_structured.invalid);
+    assert_eq!(
+        parsed_structured.disallowed_tool.as_deref(),
+        Some("code_mode_execution:apply_patch")
+    );
+
+    // 3. Read-only code_mode_execution and command_execution remain allowed.
+    let read_only = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"code_mode_execution","code":"fs.readFileSync('README.md', 'utf8')"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"ls -la"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"{\"accepted\":true}"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":10}}"#,
+        "\n"
+    );
+    let parsed_ro = Transcript::parse(read_only.as_bytes(), true);
+    assert!(!parsed_ro.invalid);
+    assert!(parsed_ro.completed);
+    assert_eq!(parsed_ro.disallowed_tool, None);
+    assert_eq!(parsed_ro.usage, Some((50, 10)));
 }
