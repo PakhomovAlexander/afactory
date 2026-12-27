@@ -324,7 +324,9 @@ fn entry(
             cas,
             &evidence,
             &rounds,
-            findings.as_ref().is_some_and(|findings| findings.review_ran),
+            findings
+                .as_ref()
+                .is_some_and(|findings| findings.review_ran),
             candidate,
         )?
     } else {
@@ -1882,9 +1884,24 @@ fn receipt_requires_assessment_for_the_same_context_subject_round_and_snapshot()
         }
     });
     let proofs = proofs_for(assessment.clone());
-    assert!(repair_verified(&proofs, &candidate, "first-round", "same-id"));
-    assert!(!repair_verified(&proofs, &candidate, "first-round", "other"));
-    assert!(!repair_verified(&proofs, &candidate, "second-round", "same-id"));
+    assert!(repair_verified(
+        &proofs,
+        &candidate,
+        "first-round",
+        "same-id"
+    ));
+    assert!(!repair_verified(
+        &proofs,
+        &candidate,
+        "first-round",
+        "other"
+    ));
+    assert!(!repair_verified(
+        &proofs,
+        &candidate,
+        "second-round",
+        "same-id"
+    ));
     assert!(!repair_verified(&proofs, &other, "first-round", "same-id"));
 
     for field in ["repair_context_id", "subject_id"] {
