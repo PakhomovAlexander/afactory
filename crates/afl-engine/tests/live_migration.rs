@@ -12,7 +12,7 @@ use afl_engine::{
         execute_cutover, infer_restart_step, reconcile_effect, recover_migration, verify_migration,
     },
     reducer::{
-        SourceExecution,
+        Outcome, Program, SourceExecution,
         execution::{AdmittedExecution, DispatchKind, ExecutionPolicy, OperationPin},
     },
     storage::{
@@ -312,6 +312,196 @@ fn fetch_checkpoint(value: &str) -> Vec<u8> {
         "control": {"transition": "bind", "value": value}
     }))
     .unwrap()
+}
+
+const NESTED_TEARDOWN_SOURCE: &str = r#"afl 1
+workflow nested_teardown {
+  inputs { first: Bool }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  step picked = branch in.first {
+    true => {
+      let restart_here = 41
+      obligation outer(on: always) {
+        obligation inner(on: always) {
+          hook notice on_drain() for nested_teardown {
+            let hook_witness = "hook"
+          }
+          obligation finish(on: always) {
+            let obligation_witness = "obligation"
+          }
+        }
+      }
+      emit restart_here
+    }
+    else => { emit 0 }
+  }
+  hook alternate on_drain() for nested_teardown { let alternate_witness = true }
+  outputs { picked: picked }
+}
+"#;
+
+const NESTED_OUTER: &str = "fk1:picked/$arm0/outer";
+const NESTED_INNER: &str = "fk1:picked/$arm0/outer/inner";
+const NESTED_FINISH: &str = "fk1:picked/$arm0/outer/inner/finish";
+
+fn nested_teardown_program(source: &str) -> Program {
+    use afl_ir::package::{self, LockMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workflow.afl");
+    std::fs::write(&path, source).unwrap();
+    let generated = package::load(&path, LockMode::Generate).unwrap();
+    std::fs::write(dir.path().join("afl.lock"), generated.lock_bytes()).unwrap();
+    let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
+    Program::compile(&loaded, "workflow.afl").unwrap()
+}
+
+fn seed_nested_teardown(
+    store: &mut Store,
+    program: &Program,
+    hook_path: Option<&str>,
+) -> RunHeader {
+    program
+        .start(store, "seed", &json!({"first": true}), &json!({}))
+        .unwrap();
+    let pin = store.run("seed").unwrap().unwrap();
+    store.record_run("source", &pin).unwrap();
+    for path in ["fk1:picked", NESTED_OUTER, NESTED_INNER] {
+        let frame = FrameKey::new(path).unwrap();
+        let mut bytes = store.checkpoint("seed", &frame).unwrap().unwrap();
+        if let Some(hook_path) = hook_path.filter(|_| path == NESTED_INNER) {
+            let mut checkpoint: Value = serde_json::from_slice(&bytes).unwrap();
+            checkpoint["drain_hooks"][0]["path"] = json!(hook_path);
+            bytes = serde_json::to_vec(&checkpoint).unwrap();
+        }
+        store.record_checkpoint("source", &frame, &bytes).unwrap();
+    }
+    for (path, name, settled) in [
+        (NESTED_OUTER, "outer", true),
+        (NESTED_INNER, "inner", true),
+        (NESTED_FINISH, "finish", false),
+    ] {
+        let frame = FrameKey::new(path).unwrap();
+        store
+            .register_obligation("source", name, &frame, "always")
+            .unwrap();
+        if settled {
+            store.mark_obligation_settled("source", &frame).unwrap();
+        }
+    }
+    pin
+}
+
+fn nested_teardown_input<'a>(program: &'a Program, pin: &'a RunHeader) -> VerificationInput<'a> {
+    VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: program.ir(),
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: program.ir(),
+        new_pin_bytes: &pin.bytes,
+        from_step: "picked/$arm0/restart_here",
+        active_fence: None,
+    }
+}
+
+#[test]
+fn restart_replays_nested_obligation_and_drain_hook_once() {
+    let (_dir, mut store) = make_store();
+    let program = nested_teardown_program(NESTED_TEARDOWN_SOURCE);
+    let pin = seed_nested_teardown(&mut store, &program, None);
+    let input = nested_teardown_input(&program, &pin);
+    let cutover = execute_cutover(
+        &mut store,
+        &CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: input.from_step.into(),
+            fence_owner_id: "owner".into(),
+        },
+        &input,
+        TargetRunAdmission::structural("target", pin.clone()),
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        cutover.verification.prefix_checkpoints_to_copy,
+        ["fk1:picked", NESTED_OUTER, NESTED_INNER].map(str::to_owned),
+    );
+    let finish = FrameKey::new(NESTED_FINISH).unwrap();
+    assert_eq!(
+        store.obligation_settled("target", &finish).unwrap(),
+        Some(false),
+    );
+
+    let expected = Outcome::Succeeded(json!({"picked": 41}));
+    assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+    for (path, value) in [
+        (
+            "fk1:$drain/$hook/picked/$arm0/outer/inner/notice/hook_witness",
+            "hook",
+        ),
+        (
+            "fk1:picked/$arm0/outer/inner/finish/obligation_witness",
+            "obligation",
+        ),
+    ] {
+        let frame = FrameKey::new(path).unwrap();
+        let bytes = store.checkpoint("target", &frame).unwrap().unwrap();
+        let checkpoint: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(checkpoint["control"]["value"], value);
+    }
+    assert_eq!(
+        store.obligation_settled("target", &finish).unwrap(),
+        Some(true),
+    );
+    let checkpoints = store.list_checkpoints("target").unwrap();
+    assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+    assert_eq!(store.list_checkpoints("target").unwrap(), checkpoints);
+}
+
+#[test]
+fn restart_rejects_changed_registration_in_nested_checkpoint() {
+    let (_dir, mut store) = make_store();
+    let old = nested_teardown_program(NESTED_TEARDOWN_SOURCE);
+    let new = nested_teardown_program(&NESTED_TEARDOWN_SOURCE.replace(
+        "let alternate_witness = true",
+        "let alternate_witness = false",
+    ));
+    // Use a separate hook opcode to exercise validation of the inner checkpoint itself.
+    let old_pin = seed_nested_teardown(&mut store, &old, Some("alternate"));
+    new.start(
+        &mut store,
+        "pin-fixture",
+        &json!({"first": true}),
+        &json!({}),
+    )
+    .unwrap();
+    let new_pin = store.run("pin-fixture").unwrap().unwrap();
+    let input = nested_teardown_input(&old, &old_pin);
+    verify_migration(&store, &input).unwrap();
+    let result = verify_migration(
+        &store,
+        &VerificationInput {
+            new_pin_digest: &new_pin.pin_digest,
+            new_ir: new.ir(),
+            new_pin_bytes: &new_pin.bytes,
+            ..input
+        },
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(MigrationError::PrefixDivergence { step, detail })
+                if step == "alternate" && detail.contains(NESTED_INNER)
+        ),
+        "{result:?}",
+    );
 }
 
 #[test]

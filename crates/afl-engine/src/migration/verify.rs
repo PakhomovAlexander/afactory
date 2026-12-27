@@ -606,39 +606,7 @@ pub(super) fn verify(
         };
         if in_prefix(opcode, trigger) {
             if expected.is_none() {
-                for (path, expected_op, obligation_frame) in check_structural_checkpoint(&bytes)
-                    .map_err(|error| invalid_frame(&frame, error))?
-                {
-                    if !same_registration(input.old_ir, input.new_ir, &path, expected_op) {
-                        return Err(MigrationError::PrefixDivergence {
-                            step: path,
-                            detail: format!(
-                                "{expected_op} registered by checkpoint `{}` is missing or changed in target IR",
-                                frame.as_str()
-                            ),
-                        });
-                    }
-                    if let Some(obligation_frame) = obligation_frame {
-                        // Plain frame resolution normalizes epochs without checking bounds.
-                        let raw = obligation_frame.as_str().strip_prefix("fk1:");
-                        let valid = resolve_frame(input.old_ir, &obligation_frame).is_some_and(
-                            |(opcode, trigger)| {
-                                opcode.path == path
-                                    && (trigger.is_some()
-                                        || raw.is_some_and(|raw| {
-                                            epoch_frame_path(input.old_ir, raw).is_some()
-                                        }))
-                            },
-                        );
-                        if !valid {
-                            return Err(invalid_frame(
-                                &obligation_frame,
-                                "checkpoint obligation frame does not match its source registration",
-                            ));
-                        }
-                        checkpoint_obligations.insert(obligation_frame);
-                    }
-                }
+                check_checkpoint_registrations(input, &frame, &bytes, &mut checkpoint_obligations)?;
             }
             prefix_checkpoints.insert(frame, bytes);
         }
@@ -672,6 +640,18 @@ pub(super) fn verify(
             return Err(MigrationError::MissingEffectCheckpoint(
                 frame.as_str().into(),
             ));
+        }
+    }
+
+    // A copied obligation can replay registrations from its own checkpoint.
+    let mut pending_obligations = std::mem::take(&mut checkpoint_obligations);
+    while let Some(frame) = pending_obligations.pop_first() {
+        if checkpoint_obligations.insert(frame.clone())
+            && !prefix_checkpoints.contains_key(&frame)
+            && let Some(bytes) = store.checkpoint(input.source_run_id, &frame)?
+        {
+            check_checkpoint_registrations(input, &frame, &bytes, &mut pending_obligations)?;
+            prefix_checkpoints.insert(frame, bytes);
         }
     }
 
@@ -937,6 +917,45 @@ fn check_inputs_compatible(input: &VerificationInput<'_>) -> Result<(), Migratio
 
 fn find_step_index(opcodes: &[Opcode], step_path: &str) -> Option<usize> {
     opcodes.iter().position(|op| op.path == step_path)
+}
+
+fn check_checkpoint_registrations(
+    input: &VerificationInput<'_>,
+    frame: &FrameKey,
+    bytes: &[u8],
+    obligations: &mut BTreeSet<FrameKey>,
+) -> Result<(), MigrationError> {
+    for (path, expected_op, obligation_frame) in
+        check_structural_checkpoint(bytes).map_err(|error| invalid_frame(frame, error))?
+    {
+        if !same_registration(input.old_ir, input.new_ir, &path, expected_op) {
+            return Err(MigrationError::PrefixDivergence {
+                step: path,
+                detail: format!(
+                    "{expected_op} registered by checkpoint `{}` is missing or changed in target IR",
+                    frame.as_str()
+                ),
+            });
+        }
+        if let Some(obligation_frame) = obligation_frame {
+            // Plain frame resolution normalizes epochs without checking bounds.
+            let raw = obligation_frame.as_str().strip_prefix("fk1:");
+            let valid =
+                resolve_frame(input.old_ir, &obligation_frame).is_some_and(|(opcode, trigger)| {
+                    opcode.path == path
+                        && (trigger.is_some()
+                            || raw.is_some_and(|raw| epoch_frame_path(input.old_ir, raw).is_some()))
+                });
+            if !valid {
+                return Err(invalid_frame(
+                    &obligation_frame,
+                    "checkpoint obligation frame does not match its source registration",
+                ));
+            }
+            obligations.insert(obligation_frame);
+        }
+    }
+    Ok(())
 }
 
 fn same_registration(old_ir: &Ir, new_ir: &Ir, path: &str, expected_op: &str) -> bool {
