@@ -1117,8 +1117,10 @@ fn handle_mediated_http_request(
         .saturating_duration_since(now)
         .as_secs_f64()
         .max(0.1);
+    let resolved_ips: Vec<String> = resolved.iter().map(|a| a.ip().to_string()).collect();
     let req_meta = serde_json::json!({
         "host": upstream_host,
+        "resolved_ips": resolved_ips,
         "method": method,
         "target": norm_target,
         "headers": hdr_map,
@@ -1137,11 +1139,37 @@ meta = json.loads(raw[4:4 + meta_len].decode("utf-8"))
 body = raw[4 + meta_len:]
 max_resp = int(meta.get("max_response_bytes", 0))
 deadline = time.monotonic() + float(meta.get("deadline_secs", 30))
+resolved_ips = [str(ip) for ip in meta.get("resolved_ips", []) if isinstance(ip, str) and ip]
+if not resolved_ips:
+    sys.exit(44)
 ctx = ssl.create_default_context()
 ctx.check_hostname = True
 ctx.verify_mode = ssl.CERT_REQUIRED
 conn_timeout = max(0.1, min(30.0, deadline - time.monotonic()))
-conn = http.client.HTTPSConnection(meta["host"], 443, context=ctx, timeout=conn_timeout)
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        last_err = None
+        for ip in resolved_ips:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("deadline exceeded")
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            raw_sock = None
+            try:
+                raw_sock = socket.socket(family, socket.SOCK_STREAM)
+                raw_sock.settimeout(max(0.1, min(30.0, rem)))
+                raw_sock.connect((ip, self.port))
+                self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+                return
+            except OSError as exc:
+                last_err = exc
+                if raw_sock is not None:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+        raise last_err if last_err is not None else OSError("no validated upstream IP reachable")
+conn = PinnedHTTPSConnection(meta["host"], 443, context=ctx, timeout=conn_timeout)
 usage = {
     "input_tokens": 0,
     "output_tokens": 0,
@@ -1149,10 +1177,8 @@ usage = {
     "complete": False,
     "saw_terminal_usage": False,
 }
-pending_sse_usage = None
-saw_done_marker = False
-saw_gemini_finish = False
 is_sse = False
+usage_emitted = False
 stream_completed = False
 def extract_complete_usage(obj):
     if not isinstance(obj, dict):
@@ -1195,16 +1221,29 @@ def has_gemini_finish(obj):
     if not isinstance(obj, dict):
         return False
     cands = obj.get("candidates")
-    if isinstance(cands, list) and any(isinstance(c, dict) and c.get("finishReason") for c in cands):
+    if isinstance(cands, list) and any(
+        isinstance(c, dict) and (c.get("finishReason") or c.get("finish_reason"))
+        for c in cands
+    ):
         return True
     sub = obj.get("response")
     return isinstance(sub, dict) and has_gemini_finish(sub)
+def is_chat_completions_terminal_usage(obj):
+    if not isinstance(obj, dict) or not isinstance(obj.get("usage"), dict):
+        return False
+    choices = obj.get("choices")
+    if isinstance(choices, list):
+        if len(choices) == 0:
+            return True
+        if any(isinstance(c, dict) and c.get("finish_reason") for c in choices):
+            return True
+    return False
 buf_text = bytearray()
 sse_line_buf = bytearray()
 is_gzip = False
 decomp = None
 def feed_sse_bytes(data):
-    global pending_sse_usage, saw_done_marker, saw_gemini_finish, is_sse
+    global is_sse
     sse_line_buf.extend(data)
     while True:
         nl = sse_line_buf.find(b"\n")
@@ -1215,26 +1254,23 @@ def feed_sse_bytes(data):
         if line.startswith(b"data:"):
             is_sse = True
             payload = line[5:].strip()
-            if payload == b"[DONE]":
-                saw_done_marker = True
-            elif payload:
-                try:
-                    obj = json.loads(payload.decode("utf-8", "ignore"))
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                ev_type = obj.get("type")
-                if ev_type in ("response.completed", "response.incomplete", "response.failed"):
-                    res = extract_complete_usage(obj)
-                    if res is not None:
-                        record_terminal_usage(res)
-                else:
-                    if has_gemini_finish(obj):
-                        saw_gemini_finish = True
-                    res = extract_complete_usage(obj)
-                    if res is not None:
-                        pending_sse_usage = res
+            if payload == b"[DONE]" or not payload:
+                continue
+            try:
+                obj = json.loads(payload.decode("utf-8", "ignore"))
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev_type = obj.get("type")
+            if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+                res = extract_complete_usage(obj)
+                if res is not None:
+                    record_terminal_usage(res)
+            elif has_gemini_finish(obj) or is_chat_completions_terminal_usage(obj):
+                res = extract_complete_usage(obj)
+                if res is not None:
+                    record_terminal_usage(res)
 try:
     conn.request(meta["method"], meta["target"], body=body if body else None, headers=meta["headers"])
     resp = conn.getresponse()
@@ -1300,8 +1336,21 @@ try:
         feed_sse_bytes(b"\n")
     stream_completed = True
     usage["complete"] = True
-    if is_sse and not usage["saw_terminal_usage"] and pending_sse_usage is not None and (saw_done_marker or saw_gemini_finish):
-        record_terminal_usage(pending_sse_usage)
+    if not is_sse and not usage["saw_terminal_usage"] and buf_text:
+        try:
+            res = extract_complete_usage(json.loads(buf_text.decode("utf-8", "ignore")))
+            if res is not None:
+                record_terminal_usage(res)
+        except Exception:
+            pass
+    # Emit and flush the usage receipt BEFORE sending the terminating HTTP chunk so
+    # an immediate CLI exit + proxy shutdown cannot race ahead of usage settlement.
+    try:
+        sys.stderr.write(json.dumps(usage) + "\n")
+        sys.stderr.flush()
+        usage_emitted = True
+    except Exception:
+        pass
     if client_open:
         try:
             out.write(b"0\r\n\r\n")
@@ -1309,18 +1358,12 @@ try:
         except BrokenPipeError:
             pass
 finally:
-    try:
-        if stream_completed and not is_sse and not usage["saw_terminal_usage"] and buf_text:
-            res = extract_complete_usage(json.loads(buf_text.decode("utf-8", "ignore")))
-            if res is not None:
-                record_terminal_usage(res)
-    except Exception:
-        pass
-    try:
-        sys.stderr.write(json.dumps(usage) + "\n")
-        sys.stderr.flush()
-    except Exception:
-        pass
+    if not usage_emitted:
+        try:
+            sys.stderr.write(json.dumps(usage) + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
     conn.close()
 "#,
     );
@@ -1345,15 +1388,28 @@ finally:
     let wd_stop = Arc::clone(&mediation.stop);
     let wd_deadline = mediation.deadline;
     let watchdog = thread::spawn(move || {
+        let mut stop_grace_deadline: Option<Instant> = None;
         while !wd_done.load(Ordering::SeqCst) {
-            if wd_stop.load(Ordering::SeqCst) || Instant::now() >= wd_deadline {
+            let now = Instant::now();
+            if now >= wd_deadline {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(child_pid as i32),
                     nix::sys::signal::Signal::SIGKILL,
                 );
                 break;
             }
-            thread::sleep(Duration::from_millis(50));
+            if wd_stop.load(Ordering::SeqCst) {
+                let grace = *stop_grace_deadline
+                    .get_or_insert_with(|| now + Duration::from_millis(250));
+                if now >= grace {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(child_pid as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
         }
     });
     let mut forwarded_any = false;
@@ -1362,8 +1418,14 @@ finally:
         let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
         let mut buf = [0u8; 16384];
         loop {
-            if mediation.stop.load(Ordering::SeqCst) || Instant::now() >= mediation.deadline {
+            if Instant::now() >= mediation.deadline {
                 let _ = child.kill();
+                break;
+            }
+            if mediation.stop.load(Ordering::SeqCst) {
+                // Stop forwarding to the client, but let an already-completing forwarder
+                // finish exiting within the watchdog's shutdown grace window so its
+                // flushed stderr usage receipt is not lost.
                 break;
             }
             match stdout.read(&mut buf) {
@@ -2378,10 +2440,22 @@ pub(super) fn materialize(
 }
 
 fn validate_relative_mount_path(path: &str) -> Result<(), Error> {
-    if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+    {
         return Err(Error::AgentDiagnostic(format!(
             "E_FILESYSTEM_MOUNT_ERROR: invalid mount path `{path}`"
         )));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::AgentDiagnostic(format!(
+                "E_FILESYSTEM_MOUNT_ERROR: non-canonical segment in `{path}`"
+            )));
+        }
     }
     for comp in Path::new(path).components() {
         if !matches!(comp, Component::Normal(_)) {
@@ -3568,6 +3642,17 @@ for bad_req in (
         let err2 = materialize_dir_ref(&nfd_desc, None, Some(artifacts.path()), target.path())
             .expect_err("NFD path must be rejected");
         assert!(err2.to_string().contains("NFC-normalized"), "{err2}");
+
+        // Repeated separators and interior dot segments (e.g. a//file vs a/file) must fail closed.
+        let dup_sep_desc = build_desc(&["a//file", "a/file"]);
+        let err3 = materialize_dir_ref(&dup_sep_desc, None, Some(artifacts.path()), target.path())
+            .expect_err("repeated separator alias must be rejected");
+        assert!(err3.to_string().contains("non-canonical segment"), "{err3}");
+
+        let dot_seg_desc = build_desc(&["a/./file"]);
+        let err4 = materialize_dir_ref(&dot_seg_desc, None, Some(artifacts.path()), target.path())
+            .expect_err("interior dot segment must be rejected");
+        assert!(err4.to_string().contains("non-canonical segment"), "{err4}");
     }
 
     #[cfg(target_os = "linux")]
