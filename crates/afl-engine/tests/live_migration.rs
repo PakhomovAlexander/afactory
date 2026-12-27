@@ -2419,13 +2419,10 @@ signature = "ed25519:{signature}"
 
 #[test]
 fn cutover_reconciles_a_launched_union_argument() {
-    use afl_engine::{
-        reducer::{
-            Result,
-            execution::{Adapter, Call, ClockSample, Host, Observation},
-            reconcile_cutover_effects,
-        },
-        storage::AttemptBudget,
+    use afl_engine::reducer::{
+        Result,
+        execution::{Adapter, Call, ClockSample, Host, Observation},
+        reconcile_cutover_effects,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -2467,7 +2464,7 @@ fn cutover_reconciles_a_launched_union_argument() {
         }
     }
 
-    let (_dir, mut store) = make_store();
+    let (dir, mut store) = make_store();
     let mut ir = afl_ir::compile(
         "union_replay.afl",
         r#"afl 1
@@ -2505,17 +2502,22 @@ workflow union_replay {
     let mut binding: Value = serde_json::from_slice(&effect.consumer.args_jcs).unwrap();
     binding["business_args"]["cmd"] = json!({"$i64": "7"});
     effect.consumer.args_jcs = af_contracts::canonical_json::canonicalize(&binding).unwrap();
-    let ceiling = fixture.execution.run_ceiling;
-    store
-        .reserve_operation(
-            &effect,
-            AttemptBudget {
-                attempt: ceiling,
-                run: ceiling,
-            },
+    assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+    // The process stopped after it launched the call and before it recorded a result.
+    rusqlite::Connection::open(dir.path().join("afl-store.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO operation_attempts
+                 (authority_id, effect_id, run_id, cost_microusd, tokens,
+                  reserved_cost_microusd, reserved_tokens, launched)
+             VALUES (?1, ?2, ?3, 0, 0, 0, 0, 1)",
+            (
+                &effect.key.authority_instance_id,
+                &effect.key.effect_id,
+                &effect.run_id,
+            ),
         )
         .unwrap();
-    assert!(store.claim_with_placement(&effect.key, None, None).unwrap());
 
     let request = CutoverRequest {
         migration_id: "migration".into(),
