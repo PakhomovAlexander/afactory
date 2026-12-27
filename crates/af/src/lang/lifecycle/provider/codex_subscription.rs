@@ -59,6 +59,8 @@ pub(in crate::lang::lifecycle) struct Configuration {
     max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_implementer: Option<implementer::Configuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_mode_host_digest: Option<String>,
 }
 
 impl Configuration {
@@ -264,6 +266,7 @@ impl Subscription<'_> {
         call: &Call<'_>,
         arguments: &Value,
         deadline: Instant,
+        input_limit: u64,
         request_limit: usize,
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
@@ -289,7 +292,7 @@ impl Subscription<'_> {
         let scratch =
             tempfile::tempdir_in(&config.codex_home).map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");
-        fs::write(&schema_path, schema).map_err(|_| Error::ConfinementUnavailable)?;
+        fs::write(&schema_path, &schema).map_err(|_| Error::ConfinementUnavailable)?;
         let login = run_supervised_captured_bounded_until(
             self.command(scratch.path()).args(["login", "status"]),
             None,
@@ -325,7 +328,142 @@ impl Subscription<'_> {
             .into());
         }
 
-        let mut command = self.command(scratch.path());
+        let allow_filesystem = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("filesystem"))
+            .is_some();
+        if allow_filesystem {
+            verify_codex_code_mode_host(
+                &config.executable,
+                config.code_mode_host_digest.as_deref(),
+            )
+            .map_err(Error::AgentDiagnostic)?;
+        }
+        let workspace = super::filesystem::materialize(
+            arguments,
+            config.artifact_directory.as_deref(),
+            self.local_git.as_ref(),
+            deadline,
+            call.cancellation,
+        )?;
+        let mut _confined_guard = None;
+        let mut command = if let Some(ws) = &workspace {
+            // Private per-attempt writable CODEX_HOME; real host auth.json is NEVER mounted
+            // into the sandbox. Host-side AF extracts the real bearer token in host memory and
+            // mounts only a non-secret redacted placeholder auth.json read-only inside bwrap.
+            let attempt_codex_home = scratch.path().join("codex_home");
+            fs::create_dir_all(&attempt_codex_home).map_err(|_| Error::ConfinementUnavailable)?;
+            let mut ro_bind_mappings = Vec::new();
+            let host_auth_path = config.codex_home.join("auth.json");
+            let real_bearer_token = fs::read_to_string(&host_auth_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("tokens")
+                        .and_then(|t| t.get("access_token"))
+                        .and_then(|t| t.as_str())
+                        .or_else(|| v.get("OPENAI_API_KEY").and_then(|t| t.as_str()))
+                        .map(ToOwned::to_owned)
+                });
+            let placeholder_token = super::filesystem::generate_attempt_broker_token()?;
+            let redacted_auth_src = scratch.path().join("redacted-codex-auth.json");
+            fs::write(
+                &redacted_auth_src,
+                serde_json::json!({
+                    "tokens": {
+                        "access_token": placeholder_token,
+                        "refresh_token": "",
+                        "id_token": ""
+                    },
+                    "OPENAI_API_KEY": serde_json::Value::Null
+                })
+                .to_string(),
+            )
+            .map_err(|_| Error::ConfinementUnavailable)?;
+            let dst_auth = attempt_codex_home.join("auth.json");
+            fs::write(&dst_auth, b"").map_err(|_| Error::ConfinementUnavailable)?;
+            ro_bind_mappings.push((redacted_auth_src, dst_auth));
+            // Never copy host config.toml into the sandbox (it may contain provider HTTP auth
+            // headers or API keys); all required model/effort settings are passed on the CLI.
+            let helper_path = config
+                .executable
+                .parent()
+                .map(|p| p.join("codex-code-mode-host"))
+                .filter(|p| {
+                    fs::symlink_metadata(p)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false)
+                });
+            let mut ro_binds: Vec<&Path> = Vec::new();
+            if let Some(helper) = helper_path.as_deref() {
+                ro_binds.push(helper);
+            }
+            let rw_binds = [attempt_codex_home.as_path()];
+            let env_vars = [
+                ("HOME", scratch.path().as_os_str()),
+                ("CODEX_HOME", attempt_codex_home.as_os_str()),
+            ];
+            let confinement = super::filesystem::NativeCliConfinement {
+                ro_binds: &ro_binds,
+                ro_bind_mappings: &ro_bind_mappings,
+                rw_binds: &rw_binds,
+                env_vars: &env_vars,
+                allowed_egress_hosts: &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+                credential_mediation: Some(super::filesystem::CredentialMediation {
+                    host_secret_path: &host_auth_path,
+                    placeholder_token,
+                    real_bearer_token,
+                    allowed_routes: &[
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/backend-api/codex/responses",
+                            ),
+                            upstream_host: "chatgpt.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact("/v1/responses"),
+                            upstream_host: "api.openai.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1/chat/completions",
+                            ),
+                            upstream_host: "api.openai.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "GET",
+                            path: super::filesystem::MediatedPathMatch::Exact("/v1/models"),
+                            upstream_host: "api.openai.com",
+                        },
+                    ],
+                    max_requests: 64,
+                    max_total_bytes: 32 * 1024 * 1024,
+                    max_tokens: input_limit.saturating_add(config.max_output_tokens),
+                }),
+            };
+            let mut confined = super::filesystem::build_native_cli_confined_command(
+                &config.executable,
+                ws,
+                scratch.path(),
+                &confinement,
+                deadline,
+                call.cancellation,
+            )?;
+            confined.command.args([
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
+                "-c",
+                "forced_login_method=\"chatgpt\"",
+            ]);
+            _confined_guard = Some(confined._egress_proxy);
+            confined.command
+        } else {
+            self.command(scratch.path())
+        };
+        let active_schema_path = schema_path;
         command
             .args([
                 "--ask-for-approval",
@@ -353,7 +491,11 @@ impl Subscription<'_> {
                 "-c",
                 "features.memories=false",
                 "-c",
-                "features.shell_tool=false",
+                if allow_filesystem {
+                    "features.shell_tool=true"
+                } else {
+                    "features.shell_tool=false"
+                },
                 "-c",
                 "features.shell_snapshot=false",
                 "-c",
@@ -369,21 +511,37 @@ impl Subscription<'_> {
                 "-c",
                 "features.view_image=false",
                 "-c",
-                "features.code_mode=false",
+                if allow_filesystem {
+                    "features.code_mode=true"
+                } else {
+                    "features.code_mode=false"
+                },
                 "-c",
-                "features.code_mode_host=false",
-                "--disable",
-                "shell_tool",
+                if allow_filesystem {
+                    "features.code_mode_host=true"
+                } else {
+                    "features.code_mode_host=false"
+                },
                 "--disable",
                 "shell_snapshot",
                 "--disable",
                 "unified_exec",
                 "--disable",
                 "unified_exec_tty",
-                "--disable",
-                "code_mode",
-                "--disable",
-                "code_mode_host",
+            ])
+            .args(if allow_filesystem {
+                &[][..]
+            } else {
+                &[
+                    "--disable",
+                    "shell_tool",
+                    "--disable",
+                    "code_mode",
+                    "--disable",
+                    "code_mode_host",
+                ][..]
+            })
+            .args([
                 "exec",
                 "--json",
                 "--ephemeral",
@@ -398,7 +556,7 @@ impl Subscription<'_> {
             .arg("-c")
             .arg(format!("model_reasoning_effort={:?}", config.effort))
             .arg("--output-schema")
-            .arg(schema_path)
+            .arg(&active_schema_path)
             .arg("-");
         let capture = run_supervised_captured_bounded_until(
             &mut command,
@@ -408,7 +566,12 @@ impl Subscription<'_> {
             Some(call.cancellation),
             config.max_stream_bytes,
         );
-        let transcript = Transcript::parse(&capture.stdout);
+        let broker_usage = _confined_guard
+            .as_mut()
+            .map(super::filesystem::EgressAllowlistProxy::shutdown_and_usage)
+            .unwrap_or_default();
+        let max_attempt_tokens = input_limit.saturating_add(config.max_output_tokens);
+        let transcript = Transcript::parse(&capture.stdout, allow_filesystem);
         let usage = transcript.usage.and_then(|(input, output)| {
             Some(Allowance {
                 cost_microusd: 0,
@@ -418,9 +581,41 @@ impl Subscription<'_> {
         let clean_turn = capture.status.as_ref().is_ok_and(|exit| exit.success())
             && !capture.truncation.is_truncated()
             && !transcript.invalid
-            && transcript.completed;
-        let confirmed_usage = clean_turn.then_some(usage).flatten();
+            && transcript.completed
+            && transcript.disallowed_tool.is_none();
+        let unambiguous_transcript_usage = !capture.truncation.is_truncated()
+            && !transcript.invalid
+            && transcript.completed
+            && (capture.status.as_ref().is_ok_and(|exit| exit.success())
+                || transcript.disallowed_tool.is_some());
+        let confirmed_usage = settle_confirmed_usage(
+            unambiguous_transcript_usage.then_some(usage).flatten(),
+            &broker_usage,
+        );
         let result = (|| {
+            if let Some(ws) = &workspace {
+                ws.verify_integrity()?;
+            }
+            if broker_usage.budget_exceeded || broker_usage.total_tokens > max_attempt_tokens {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: mediated Codex broker usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
+            }
+            if broker_usage.unknown_usage {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_USAGE_UNKNOWN: mediated Codex broker could not verify provider token usage for every forwarded request"
+                        .into(),
+                )
+                .into());
+            }
+            if let Some(tool) = &transcript.disallowed_tool {
+                return Err(Error::AgentDiagnostic(format!(
+                    "E_DISALLOWED_TOOL: Codex attempted disallowed tool `{tool}` during confined filesystem execution"
+                ))
+                .into());
+            }
             if !clean_turn
                 && !transcript.completed
                 && transcript.reply.is_none()
@@ -434,14 +629,20 @@ impl Subscription<'_> {
             {
                 return Err(Error::AgentDiagnostic(diagnostic).into());
             }
-            if !clean_turn
-                || transcript.usage.is_some_and(|(input, output)| {
-                    input > config.max_input_tokens
-                        || output > config.max_output_tokens
-                        || usage.is_none()
-                })
-            {
+            if !clean_turn {
                 return Err(Error::InvalidResult.into());
+            }
+            if transcript.usage.is_some_and(|(input, output)| {
+                input > input_limit
+                    || input > config.max_input_tokens
+                    || output > config.max_output_tokens
+                    || usage.is_none()
+            }) {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: observed Codex turn usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
             }
             let reply = transcript.reply.ok_or(Error::InvalidResult)?;
             if reply.len() > config.max_result_bytes
@@ -512,7 +713,14 @@ impl Adapter for Subscription<'_> {
                 deadline,
                 request_limit,
                 |arguments, schema| {
-                    self.run_cli_turn(call, &arguments, deadline, request_limit, schema)
+                    self.run_cli_turn(
+                        call,
+                        &arguments,
+                        deadline,
+                        input_limit,
+                        request_limit,
+                        schema,
+                    )
                 },
             );
         }
@@ -529,8 +737,247 @@ impl Adapter for Subscription<'_> {
             &call.memory_snapshots,
             request_limit,
         )?;
-        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+        self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
     }
+}
+
+fn verify_codex_code_mode_host(
+    codex_executable: &std::path::Path,
+    admitted_digest: Option<&str>,
+) -> std::result::Result<(), String> {
+    let expected_digest = admitted_digest
+        .filter(|d| {
+            d.strip_prefix("sha256:")
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .ok_or_else(|| {
+            "E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"
+                .to_owned()
+        })?;
+    let canonical_codex = std::fs::canonicalize(codex_executable).map_err(|_| {
+        format!(
+            "E_HELPER_BINARY_INVALID: cannot canonicalize codex executable `{}`",
+            codex_executable.display()
+        )
+    })?;
+    let dir = canonical_codex.parent().ok_or_else(|| {
+        "E_HELPER_BINARY_MISSING: codex executable has no canonical parent directory".to_owned()
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir_meta = std::fs::metadata(dir).map_err(|_| {
+            format!(
+                "E_HELPER_BINARY_INVALID: cannot stat canonical parent `{}`",
+                dir.display()
+            )
+        })?;
+        if dir_meta.uid() != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: canonical parent `{}` must be root-owned",
+                dir.display()
+            ));
+        }
+        if dir_meta.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: canonical parent `{}` must not be group/world writable",
+                dir.display()
+            ));
+        }
+    }
+    let helper = dir.join("codex-code-mode-host");
+    let meta = std::fs::symlink_metadata(&helper).map_err(|_| {
+        format!(
+            "E_HELPER_BINARY_MISSING: required helper `{}` is absent",
+            helper.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "E_HELPER_BINARY_INVALID: `{}` must be a regular file (not a symlink/dir)",
+            helper.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: `{}` must be root-owned",
+                helper.display()
+            ));
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: `{}` is not executable",
+                helper.display()
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "E_HELPER_BINARY_INVALID: `{}` must not be writable by group or other",
+                helper.display()
+            ));
+        }
+    }
+    let bytes = std::fs::read(&helper).map_err(|_| {
+        format!(
+            "E_HELPER_BINARY_INVALID: failed reading `{}` for digest verification",
+            helper.display()
+        )
+    })?;
+    if super::digest(&bytes) != expected_digest {
+        return Err(format!(
+            "E_HELPER_BINARY_INVALID: `{}` SHA-256 digest does not match admitted digest",
+            helper.display()
+        ));
+    }
+    Ok(())
+}
+
+fn settle_confirmed_usage(
+    transcript_usage: Option<Allowance>,
+    broker_usage: &super::filesystem::BrokerUsageSnapshot,
+) -> Option<Allowance> {
+    if broker_usage.unknown_usage {
+        // Preserve any verified cumulative spend from earlier forwarded requests while
+        // returning E_TOKEN_USAGE_UNKNOWN so afl-engine records provider_failure_usage
+        // and retains the unresolved Attempt reservation as the accounting floor.
+        (broker_usage.total_tokens > 0).then_some(Allowance {
+            cost_microusd: 0,
+            tokens: broker_usage.total_tokens,
+        })
+    } else {
+        match (transcript_usage, broker_usage.total_tokens) {
+            (Some(u), b) => Some(Allowance {
+                cost_microusd: 0,
+                tokens: u.tokens.max(b),
+            }),
+            (None, b) if b > 0 => Some(Allowance {
+                cost_microusd: 0,
+                tokens: b,
+            }),
+            (None, _) => None,
+        }
+    }
+}
+
+fn is_disallowed_code_mode_primitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const WRITE_OR_EGRESS_KEYWORDS: &[&str] = &[
+        "write",
+        "edit",
+        "patch",
+        "delete",
+        "remove",
+        "create",
+        "append",
+        "mkdir",
+        "rmdir",
+        "rename",
+        "move",
+        "chmod",
+        "chown",
+        "unlink",
+        "truncate",
+        "symlink",
+        "mcp",
+        "web_search",
+        "http",
+        "fetch",
+    ];
+    WRITE_OR_EGRESS_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn detect_code_mode_write_primitive(item: &Value) -> Option<String> {
+    if item
+        .get("changes")
+        .and_then(Value::as_array)
+        .is_some_and(|changes| !changes.is_empty())
+    {
+        return Some("code_mode_execution:file_change".into());
+    }
+    for key in [
+        "tool",
+        "tool_name",
+        "primitive",
+        "operation",
+        "name",
+        "action",
+    ] {
+        if let Some(name) = item.get(key).and_then(Value::as_str)
+            && is_disallowed_code_mode_primitive_name(name)
+        {
+            return Some(format!("code_mode_execution:{name}"));
+        }
+    }
+    for array_key in ["calls", "tools", "operations", "primitives"] {
+        if let Some(entries) = item.get(array_key).and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(name) = entry.as_str()
+                    && is_disallowed_code_mode_primitive_name(name)
+                {
+                    return Some(format!("code_mode_execution:{name}"));
+                }
+                for key in [
+                    "tool",
+                    "tool_name",
+                    "primitive",
+                    "operation",
+                    "name",
+                    "action",
+                ] {
+                    if let Some(name) = entry.get(key).and_then(Value::as_str)
+                        && is_disallowed_code_mode_primitive_name(name)
+                    {
+                        return Some(format!("code_mode_execution:{name}"));
+                    }
+                }
+            }
+        }
+    }
+    const SCRIPT_WRITE_PATTERNS: &[&str] = &[
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "delete_file",
+        "remove_file",
+        "create_file",
+        "append_file",
+        "writeFileSync",
+        "writeFile",
+        "appendFileSync",
+        "appendFile",
+        "createWriteStream",
+        "unlinkSync",
+        "rmSync",
+        "rmdirSync",
+        "mkdirSync",
+        "renameSync",
+        "truncateSync",
+        "chmodSync",
+        "symlinkSync",
+        "Deno.write",
+        "Bun.write",
+        "fs.promises.write",
+        "fs.write",
+        "write_text(",
+        "write_bytes(",
+        "os.remove(",
+        "os.unlink(",
+        "shutil.rmtree(",
+    ];
+    for text_key in ["code", "script", "source", "program"] {
+        if let Some(code) = item.get(text_key).and_then(Value::as_str) {
+            for pat in SCRIPT_WRITE_PATTERNS {
+                if code.contains(pat) {
+                    return Some(format!("code_mode_execution:{pat}"));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -538,12 +985,13 @@ struct Transcript {
     started: bool,
     completed: bool,
     invalid: bool,
+    disallowed_tool: Option<String>,
     usage: Option<(u64, u64)>,
     reply: Option<String>,
 }
 
 impl Transcript {
-    fn parse(stdout: &[u8]) -> Self {
+    fn parse(stdout: &[u8], allow_filesystem: bool) -> Self {
         let mut turn = Self::default();
         for line in stdout
             .split(|byte| *byte == b'\n')
@@ -572,8 +1020,30 @@ impl Transcript {
                     Some("item.started" | "item.updated" | "item.completed"),
                     Some("reasoning" | "agent_message" | "tool_call"),
                 ) if !turn.completed => {}
+                (
+                    Some("item.started" | "item.updated" | "item.completed"),
+                    Some("command_execution"),
+                ) if allow_filesystem && !turn.completed => {}
+                (
+                    Some("item.started" | "item.updated" | "item.completed"),
+                    Some("code_mode_execution"),
+                ) if allow_filesystem && !turn.completed => {
+                    if let Some(violation) = detect_code_mode_write_primitive(&event["item"])
+                        && turn.disallowed_tool.is_none()
+                    {
+                        turn.disallowed_tool = Some(violation);
+                    }
+                }
                 (Some("item.completed"), Some("error"))
                     if !turn.started && !turn.completed && turn.reply.is_none() => {}
+                (
+                    Some("item.started" | "item.updated" | "item.completed"),
+                    Some(other_item_type),
+                ) if allow_filesystem && !turn.completed && other_item_type != "error" => {
+                    if turn.disallowed_tool.is_none() {
+                        turn.disallowed_tool = Some(other_item_type.to_owned());
+                    }
+                }
                 (Some("thread.started"), _) if !turn.started && !turn.completed => {}
                 (Some("turn.started"), _) if !turn.started && !turn.completed => {
                     turn.started = true;
@@ -920,7 +1390,7 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"item.updated","item":{"type":"reasoning","text":"trailing"}}"#,
         "\n"
     );
-    let parsed = Transcript::parse(trailing.as_bytes());
+    let parsed = Transcript::parse(trailing.as_bytes(), false);
     assert!(parsed.invalid);
 
     // Pre-turn startup diagnostics (e.g. disabled code-mode host) before turn.started are allowed,
@@ -937,7 +1407,7 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
         "\n"
     );
-    let parsed_notice = Transcript::parse(pre_turn_notice.as_bytes());
+    let parsed_notice = Transcript::parse(pre_turn_notice.as_bytes(), false);
     assert!(!parsed_notice.invalid && parsed_notice.completed);
     assert_eq!(parsed_notice.usage, Some((10, 5)));
 
@@ -949,7 +1419,7 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
         "\n"
     );
-    assert!(Transcript::parse(mid_turn_error.as_bytes()).invalid);
+    assert!(Transcript::parse(mid_turn_error.as_bytes(), false).invalid);
 
     // Intermediate tool_call events emitted by codex-cli >= 0.179.0 before turn.completed
     // are tolerated, while post-turn tool_call events remain invalid.
@@ -967,7 +1437,7 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":6}}"#,
         "\n"
     );
-    let parsed_tool_call = Transcript::parse(in_turn_tool_call.as_bytes());
+    let parsed_tool_call = Transcript::parse(in_turn_tool_call.as_bytes(), false);
     assert!(!parsed_tool_call.invalid && parsed_tool_call.completed);
     assert_eq!(parsed_tool_call.usage, Some((12, 6)));
 
@@ -981,7 +1451,7 @@ fn transcript_rejects_item_events_after_turn_completed() {
         r#"{"type":"item.completed","item":{"id":"item_2","type":"tool_call"}}"#,
         "\n"
     );
-    assert!(Transcript::parse(post_turn_tool_call.as_bytes()).invalid);
+    assert!(Transcript::parse(post_turn_tool_call.as_bytes(), false).invalid);
 }
 
 #[cfg(test)]
@@ -995,4 +1465,138 @@ fn shebang_precheck_skips_ambiguous_env_option_forms() {
     let missing = dir.path().join("env-missing");
     fs::write(&missing, "#!/usr/bin/env nonexistent_afl_interp_999\n").unwrap();
     assert!(check_shebang_resolvable(&missing).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_failure_preserves_confirmed_provider_usage() {
+    let confirmed = Some(Allowance {
+        cost_microusd: 0,
+        tokens: 412,
+    });
+    let integrity_err: reducer::Result<Value> = Err(Error::AgentDiagnostic(
+        "E_FILESYSTEM_INTEGRITY_VIOLATION: workspace modified".into(),
+    )
+    .into());
+    match super::with_observed_usage(integrity_err, confirmed) {
+        Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+            assert_eq!(usage.tokens, 412);
+            assert!(
+                source
+                    .to_string()
+                    .contains("E_FILESYSTEM_INTEGRITY_VIOLATION")
+            );
+        }
+        other => panic!("expected ObservedProviderUsage, got {other:?}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_classifies_disallowed_items_and_code_mode_writes_and_preserves_usage() {
+    // 1. Disallowed top-level item types (`file_change`, `mcp_tool_call`, `web_search`,
+    //    `patch`, and unrecognized future item types) must be classified as disallowed_tool
+    //    while keeping the transcript unambiguous so turn.completed usage is preserved.
+    for item_type in [
+        "file_change",
+        "patch",
+        "mcp_tool_call",
+        "web_search",
+        "future_unknown_tool",
+    ] {
+        let item_line =
+            format!(r#"{{"type":"item.completed","item":{{"id":"item_1","type":"{item_type}"}}}}"#);
+        let jsonl = format!(
+            "{}\n{}\n{}\n{}\n",
+            r#"{"type":"turn.started"}"#,
+            item_line,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"accepted\":true}"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":30}}"#,
+        );
+        let parsed = Transcript::parse(jsonl.as_bytes(), true);
+        assert!(
+            !parsed.invalid,
+            "item_type={item_type} must not mark invalid"
+        );
+        assert!(parsed.completed);
+        assert_eq!(parsed.disallowed_tool.as_deref(), Some(item_type));
+        assert_eq!(parsed.usage, Some((120, 30)));
+
+        // Verify settlement preserves transcript usage when broker usage is unavailable (0).
+        let broker_zero = super::filesystem::BrokerUsageSnapshot::default();
+        let settled = settle_confirmed_usage(
+            Some(Allowance {
+                cost_microusd: 0,
+                tokens: 150,
+            }),
+            &broker_zero,
+        );
+        assert_eq!(settled.map(|u| u.tokens), Some(150));
+
+        let err: reducer::Result<Value> = Err(Error::AgentDiagnostic(format!(
+            "E_DISALLOWED_TOOL: Codex attempted disallowed tool `{}` during confined filesystem execution",
+            parsed.disallowed_tool.unwrap()
+        ))
+        .into());
+        match super::with_observed_usage(err, settled) {
+            Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+                assert_eq!(usage.tokens, 150);
+                assert!(source.to_string().contains("E_DISALLOWED_TOOL"));
+                assert!(source.to_string().contains(item_type));
+            }
+            other => panic!("expected ObservedProviderUsage with E_DISALLOWED_TOOL, got {other:?}"),
+        }
+    }
+
+    // 2. code_mode_execution with write primitives (structured call or script text) is rejected.
+    let write_code_mode = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"code_mode_execution","code":"fs.writeFileSync('out.txt', 'x')"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":80,"output_tokens":20}}"#,
+        "\n"
+    );
+    let parsed_write = Transcript::parse(write_code_mode.as_bytes(), true);
+    assert!(!parsed_write.invalid);
+    assert!(parsed_write.completed);
+    assert_eq!(
+        parsed_write.disallowed_tool.as_deref(),
+        Some("code_mode_execution:writeFileSync")
+    );
+    assert_eq!(parsed_write.usage, Some((80, 20)));
+
+    let structured_write = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"code_mode_execution","calls":[{"name":"apply_patch"}]}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":10}}"#,
+        "\n"
+    );
+    let parsed_structured = Transcript::parse(structured_write.as_bytes(), true);
+    assert!(!parsed_structured.invalid);
+    assert_eq!(
+        parsed_structured.disallowed_tool.as_deref(),
+        Some("code_mode_execution:apply_patch")
+    );
+
+    // 3. Read-only code_mode_execution and command_execution remain allowed.
+    let read_only = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"code_mode_execution","code":"fs.readFileSync('README.md', 'utf8')"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"ls -la"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"{\"accepted\":true}"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":10}}"#,
+        "\n"
+    );
+    let parsed_ro = Transcript::parse(read_only.as_bytes(), true);
+    assert!(!parsed_ro.invalid);
+    assert!(parsed_ro.completed);
+    assert_eq!(parsed_ro.disallowed_tool, None);
+    assert_eq!(parsed_ro.usage, Some((50, 10)));
 }

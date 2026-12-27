@@ -1,5 +1,5 @@
 {
-  "schema": "afl/sim-suite@1",
+  "schema": "afl/sim-suite@2",
   "scenario": "parquet-etl.afl",
   "mocks_mode": "strict",
   "policy": {

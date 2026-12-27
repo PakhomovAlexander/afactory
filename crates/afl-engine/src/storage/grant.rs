@@ -1,5 +1,5 @@
 //! Durable Stage 5B bounded grant ledger, obligation settlement tracking,
-//! and two-phase `suspend_wait` persistence backed by `afl/store@37`.
+//! and two-phase `suspend_wait` persistence backed by `afl/store@38`.
 
 use std::time::Duration;
 

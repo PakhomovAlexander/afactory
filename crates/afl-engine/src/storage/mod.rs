@@ -60,7 +60,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@37";
+pub const STORE_ID: &str = "afl/store@38";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -74,7 +74,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@37 database")]
+    #[error("unrecognized or malformed afl/store@38 database")]
     Unrecognized,
     #[error("run is fenced by an active or committed live migration")]
     RunFenced,

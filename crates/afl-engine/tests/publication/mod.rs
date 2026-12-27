@@ -1944,7 +1944,7 @@ fn migration_ir(
         json!({"path":"gate","op":"let","operands":{}}),
     ]);
     let mut ir: afl_ir::Ir = serde_json::from_value(json!({
-        "schema":"afl/ir@4", "afl_version":1, "workflow_id":"owner",
+        "schema":"afl/ir@5", "afl_version":1, "workflow_id":"owner",
         "inputs":[], "outputs":[], "edges":[], "ir_digest":"", "opt_mode":"none",
         "opcodes":opcodes,
     }))
@@ -2064,7 +2064,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
         let key = prepared.key().unwrap();
         let run = key.run_id;
         let decision = |choice: &str, nonce: &str| {
-            serde_json::to_vec(&json!({"schema":"afl/structural-checkpoint@6",
+            serde_json::to_vec(&json!({"schema":"afl/structural-checkpoint@7",
                 "control":{"transition":"bind","value":{"choice":choice,"$nonce":nonce}}}))
             .unwrap()
         };
@@ -2090,7 +2090,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
         .unwrap();
         let proof = store.checkpoint(&run, &dispatch).unwrap().unwrap();
         let checkpoint = json!({
-            "schema":"afl/structural-checkpoint@6",
+            "schema":"afl/structural-checkpoint@7",
             "control":{"transition":"bind","value":(Receipt::Open { number: 42 }).call_result(REPO)}
         });
         if matches!(
@@ -2102,7 +2102,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
                     &run,
                     &frame,
                     &format!(
-                        r#"{{"schema":"afl/structural-checkpoint@6","control":{}}}"#,
+                        r#"{{"schema":"afl/structural-checkpoint@7","control":{}}}"#,
                         checkpoint["control"]
                     )
                     .into_bytes(),

@@ -1,7 +1,7 @@
 # AFL RC1 simulation
 
 `af lang test` compiles each suite's AFL source with the offline compiler and
-executes the resulting `afl/ir@4`. A source argument selects its neighboring
+executes the resulting `afl/ir@5`. A source argument selects its neighboring
 `.afl.sim.json` suite. The two RC1 suites sit beside the original blueprints in
 [the AFL fixtures](../afl-lang/tests/fixtures).
 
@@ -78,7 +78,7 @@ including detached signatures under authenticated trust. Waiting spends wall
 time. Every subsequent attempt still reserves against the original workflow
 cost ceiling.
 
-- The [suite schema](../../schemas/afl-sim-suite-v1.json) describes the fixture
+- The [suite schema](../../schemas/afl-sim-suite-v2.json) describes the fixture
   shape. When a direct call or reconciliation observes a successful response,
   its fields are checked against the compiled operation's result type. A
   latency-only mock can exercise a timeout with no observed response. Exact
@@ -240,7 +240,7 @@ processes the supplied Git objects. The
 is independent of the suite's cumulative diff proof.
 
 The simulator reads both suite versions. `af lang init` ships an
-[`afl/sim-suite@1` suite](../../schemas/afl-sim-suite-v1.json) for the quickstart.
+[`afl/sim-suite@2` suite](../../schemas/afl-sim-suite-v2.json) for the quickstart.
 Repository proofs require an [`afl/sim-suite@2` suite](../../schemas/afl-sim-suite-v2.json).
 Place the Git objects in the case's `cumulative_diff_proofs`
 map, keyed by the SHA-256 digest of the canonical proof JSON. Each proof has schema

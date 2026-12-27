@@ -234,7 +234,9 @@ pub(super) fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
             "Bool" => Bindable::Bool(value.as_bool().ok_or(Error::Invalid("decision boolean"))?),
             "Principal" => Bindable::Principal(string(value)?.into()),
             "Digest" => Bindable::Digest(string(value)?.into()),
-            "ArtifactRef" => Bindable::ArtifactRef(string(value)?.into()),
+            "ArtifactRef" | "@af/git@1.RepoTree" | "@std/fs@1.DirRef" => {
+                Bindable::ArtifactRef(string(value)?.into())
+            }
             "Uri" => Bindable::Uri(string(value)?.into()),
             "Text" | "@af/git@1.RepoSlug" | "@af/git@1.Sha" | "@af/git@1.Branch" => {
                 Bindable::Text(string(value)?.into())

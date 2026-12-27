@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, Read},
     os::unix::fs::MetadataExt,
@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use super::{Result, State, digest, digest_name, host, open_regular, refused};
 
+pub(super) const SNAPSHOT: &str = "@af/git@1.snapshot_repo@1";
 pub(super) const CHECKOUT: &str = "@af/git@1.checkout_worktree@1";
 pub(super) const SEAL: &str = "@af/git@1.seal_snapshot@1";
 pub(super) const RELEASE: &str = "@af/git@1.release_worktree@1";
@@ -43,7 +44,7 @@ struct CheckoutDescriptor<'a> {
 }
 
 pub(super) fn handles(operation: &str) -> bool {
-    matches!(operation, CHECKOUT | SEAL | RELEASE | CHECK)
+    matches!(operation, SNAPSHOT | CHECKOUT | SEAL | RELEASE | CHECK)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -59,6 +60,21 @@ pub(super) struct Configuration {
 }
 
 impl Configuration {
+    /// Repository-independent read-only Git configuration used strictly for materializing
+    /// already-captured, Store-attested `RepoTree` inputs when a workflow has no local Git
+    /// operations or host repository mapping.
+    pub(super) fn read_only_git() -> &'static Self {
+        static READ_ONLY: std::sync::OnceLock<Configuration> = std::sync::OnceLock::new();
+        READ_ONLY.get_or_init(|| Configuration {
+            repository: PathBuf::new(),
+            git: PathBuf::from("/usr/bin/git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        })
+    }
+
     pub(super) fn git(&self) -> &Path {
         &self.git
     }
@@ -103,6 +119,7 @@ impl Configuration {
 #[derive(Clone, Copy)]
 pub(super) struct LocalGit<'a> {
     pub(super) config: &'a Configuration,
+    pub(super) repository: &'a str,
     pub(super) state: &'a State,
     pub(super) run: &'a str,
 }
@@ -117,6 +134,52 @@ pub(super) struct SourceBinding<'a> {
 impl LocalGit<'_> {
     pub(super) fn authorize(&self, call: &Call<'_>) -> reducer::Result<()> {
         match call.operation {
+            SNAPSHOT => {
+                if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+                    && req_repo != self.repository
+                {
+                    return Err(reducer::Error::Invalid(
+                        "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+                    ));
+                }
+                let branch = call.arguments.get("branch").and_then(Value::as_str);
+                let sha = call.arguments.get("commit_sha").and_then(Value::as_str);
+                match (branch, sha) {
+                    (Some(b), None) => {
+                        if !self.config.branches.contains(b) {
+                            return Err(reducer::Error::Invalid(
+                                "local Git branch is not admitted for snapshot_repo",
+                            ));
+                        }
+                    }
+                    (None, Some(s)) => {
+                        if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(reducer::Error::Invalid(
+                                "snapshot_repo commit_sha must be a 40-char hex SHA-1",
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(reducer::Error::Invalid(
+                            "snapshot_repo requires exactly one of branch or commit_sha",
+                        ));
+                    }
+                }
+                if let Some(history) = call.arguments.get("history").and_then(Value::as_str) {
+                    let ok = history == "none"
+                        || history == "full"
+                        || history
+                            .strip_prefix("shallow:")
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .is_some_and(|n| (1..=1024).contains(&n));
+                    if !ok {
+                        return Err(reducer::Error::Invalid(
+                            "E_INVALID_INPUT: snapshot_repo history must be none, full, or shallow:N (1..=1024)",
+                        ));
+                    }
+                }
+                Ok(())
+            }
             CHECKOUT if self.config.branches.contains(field(call, "branch")?) => Ok(()),
             SEAL | RELEASE => Ok(()),
             CHECK if self.config.profiles.contains_key(field(call, "profile")?) => Ok(()),
@@ -131,6 +194,165 @@ impl LocalGit<'_> {
             state: self.state,
             run: self.run,
         }
+    }
+
+    fn record_origin_attestation(&self, tree_ref: &str, tree: &OverlayTree) -> Result<()> {
+        let Some(repo_slug) = tree.repo_slug.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Some(origin_issuer) = tree.origin_issuer.as_deref() else {
+            return Ok(());
+        };
+        let parsed = parse(tree_ref, TREE, MAX_TREE)?;
+        let record = serde_json::to_vec(&json!({
+            "schema": "afl/repo-origin-attestation@1",
+            "run_id": self.run,
+            "tree_ref": tree_ref,
+            "repo_slug": repo_slug,
+            "origin_issuer": origin_issuer,
+        }))
+        .map_err(refused)?;
+        let path = self
+            .state
+            .object(&self.artifacts().kind("origin"), parsed.digest)?;
+        if !path.exists() {
+            host::write_new(&path, &record)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
+    /// current run's own capture or an authorized parent/sibling run's Store-recorded origin
+    /// attestation for the exact `tree_ref` and admitted `self.repository`.
+    fn resolve_attested_origin(&self, tree_ref: &str) -> reducer::Result<(String, String, String)> {
+        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+        let expected_issuer = format!("local-git:{}", self.repository);
+        let validate =
+            |bytes: &[u8], expected_run_hash: &str| -> Option<(String, String, String)> {
+                let attested: Value = serde_json::from_slice(bytes).ok()?;
+                if attested.get("schema").and_then(Value::as_str)
+                    != Some("afl/repo-origin-attestation@1")
+                    || attested.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
+                {
+                    return None;
+                }
+                let run_id = attested.get("run_id").and_then(Value::as_str)?;
+                let run_hash = digest(run_id.as_bytes());
+                if run_hash.trim_start_matches("sha256:") != expected_run_hash {
+                    return None;
+                }
+                let repo_slug = attested.get("repo_slug").and_then(Value::as_str)?;
+                let origin_issuer = attested.get("origin_issuer").and_then(Value::as_str)?;
+                if repo_slug != self.repository || origin_issuer != expected_issuer {
+                    return None;
+                }
+                Some((
+                    run_id.to_owned(),
+                    repo_slug.to_owned(),
+                    origin_issuer.to_owned(),
+                ))
+            };
+        // 1. Check current run's own origin attestation first.
+        let own_hash = digest(self.run.as_bytes());
+        let own_hash_hex = own_hash.trim_start_matches("sha256:");
+        let own_path = self
+            .state
+            .object(&self.artifacts().kind("origin"), parsed.digest)
+            .map_err(binding_error)?;
+        if let Ok(bytes) = read(&own_path, MAX_TREE)
+            && let Some(found) = validate(&bytes, own_hash_hex)
+        {
+            return Ok(found);
+        }
+        // 2. Check explicit run-scoped parent delegation record (NEVER scan unrelated runs).
+        let delegation_path = self
+            .state
+            .object(&self.artifacts().kind("delegation"), parsed.digest)
+            .map_err(binding_error)?;
+        if let Ok(del_bytes) = read(&delegation_path, MAX_TREE)
+            && let Ok(del) = serde_json::from_slice::<Value>(&del_bytes)
+            && del.get("schema").and_then(Value::as_str) == Some("afl/repo-origin-delegation@1")
+            && del.get("child_run_id").and_then(Value::as_str) == Some(self.run)
+            && del.get("tree_ref").and_then(Value::as_str) == Some(tree_ref)
+            && del.get("repo_slug").and_then(Value::as_str) == Some(self.repository)
+            && del.get("origin_issuer").and_then(Value::as_str) == Some(expected_issuer.as_str())
+            && let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str)
+        {
+            let origin_run_id = del
+                .get("origin_run_id")
+                .and_then(Value::as_str)
+                .unwrap_or(parent_run_id);
+            let origin_artifacts = LocalArtifacts {
+                state: self.state,
+                run: origin_run_id,
+            };
+            let origin_hash = digest(origin_run_id.as_bytes());
+            let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
+            if let Ok(origin_path) = self
+                .state
+                .object(&origin_artifacts.kind("origin"), parsed.digest)
+                && let Ok(origin_bytes) = read(&origin_path, MAX_TREE)
+                && let Some(found) = validate(&origin_bytes, origin_hash_hex)
+            {
+                return Ok(found);
+            }
+        }
+        Err(reducer::Error::Invalid(
+            "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid run-owned or explicitly delegated origin attestation",
+        ))
+    }
+
+    /// Persist a child-run-scoped `afl/repo-origin-delegation@1` record binding `tree_ref`
+    /// from an authorized parent run (`self.run`) to `child_run_id`. Fails closed if the
+    /// parent itself does not hold a valid run-owned or delegated origin attestation.
+    pub(super) fn delegate_origin_to_child(
+        &self,
+        tree_ref: &str,
+        child_run_id: &str,
+    ) -> reducer::Result<()> {
+        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+        let (origin_run_id, repo_slug, origin_issuer) = self.resolve_attested_origin(tree_ref)?;
+        let child_artifacts = LocalArtifacts {
+            state: self.state,
+            run: child_run_id,
+        };
+        let delegation = serde_json::to_vec(&json!({
+            "schema": "afl/repo-origin-delegation@1",
+            "parent_run_id": self.run,
+            "origin_run_id": origin_run_id,
+            "child_run_id": child_run_id,
+            "tree_ref": tree_ref,
+            "repo_slug": repo_slug,
+            "origin_issuer": origin_issuer,
+        }))
+        .map_err(|_| reducer::Error::Invalid("failed to encode RepoTree delegation"))?;
+        let path = self
+            .state
+            .object(&child_artifacts.kind("delegation"), parsed.digest)
+            .map_err(binding_error)?;
+        if !path.exists() {
+            host::write_new(&path, &delegation).map_err(binding_error)?;
+        } else if read(&path, MAX_TREE).map_err(binding_error)? != delegation {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: conflicting RepoTree delegation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_origin_attestation(
+        &self,
+        tree_ref: &str,
+        repo_slug: &str,
+        origin_issuer: &str,
+    ) -> reducer::Result<()> {
+        let (_run_id, attested_repo, attested_issuer) = self.resolve_attested_origin(tree_ref)?;
+        if attested_repo != repo_slug || attested_issuer != origin_issuer {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin attestation mismatch",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn mount(
@@ -170,13 +392,32 @@ impl LocalGit<'_> {
         &self,
         reference: &str,
     ) -> reducer::Result<(OverlayTree, Vec<u8>, Vec<u8>, Overlay)> {
-        let artifacts = self.artifacts();
+        let owner_run = if self
+            .artifacts()
+            .read_reference("tree", TREE, reference)
+            .is_ok()
+        {
+            self.run.to_owned()
+        } else if let Ok((attested_run, _, _)) = self.resolve_attested_origin(reference) {
+            attested_run
+        } else {
+            self.run.to_owned()
+        };
+        let artifacts = LocalArtifacts {
+            state: self.state,
+            run: &owner_run,
+        };
         let tree: OverlayTree = serde_json::from_slice(
             &artifacts
                 .read_reference("tree", TREE, reference)
                 .map_err(binding_error)?,
         )
         .map_err(|error| binding_error(refused(error)))?;
+        if tree.schema != "afl/repo-tree@2" {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: unsupported RepoTree descriptor schema (expected afl/repo-tree@2)",
+            ));
+        }
         let diff = artifacts
             .get("diff", &tree.diff_ref, MAX_DIFF)
             .map_err(binding_error)?;
@@ -280,13 +521,17 @@ impl LocalGit<'_> {
         }
         let (parent, diff, pack, overlay) = self.load_tree(tree_ref)?;
         verify_program(&self.config.git).map_err(binding_error)?;
-        let (tree, diff) = overlay.snapshot(
+        let (mut tree, diff) = overlay.snapshot(
             pack,
             Some((&parent, &diff)),
             Some(patch),
             deadline,
             call.cancellation,
         )?;
+        tree.history_mode = parent.history_mode.clone();
+        tree.shallow_roots = parent.shallow_roots.clone();
+        tree.repo_slug = parent.repo_slug.clone();
+        tree.origin_issuer = parent.origin_issuer.clone();
         if tree.git_tree_sha == parent.git_tree_sha {
             return Err(reducer::Error::Invalid(
                 "AFL implementer patch changes no files",
@@ -296,11 +541,475 @@ impl LocalGit<'_> {
             .artifacts()
             .save_tree(&tree, &diff)
             .map_err(binding_error)?;
+        self.record_origin_attestation(&tree_ref, &tree)
+            .map_err(binding_error)?;
         let patch_ref = self
             .artifacts()
             .reference("patch", PATCH, patch)
             .map_err(binding_error)?;
         Ok((tree_ref, patch_ref))
+    }
+
+    pub(super) fn materialize_repo_tree(
+        &self,
+        tree_ref: &str,
+        target_dir: &Path,
+        deadline: Instant,
+        cancellation: &std::sync::atomic::AtomicBool,
+    ) -> reducer::Result<()> {
+        let (tree, diff, pack, _overlay) = self.load_tree(tree_ref)?;
+        if tree.schema != "afl/repo-tree@2" {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: unsupported RepoTree descriptor schema",
+            ));
+        }
+        // Verify run-owned origin attestation binding exact tree_ref + repo_slug + issuer.
+        let repo_slug = tree.repo_slug.as_deref().ok_or(reducer::Error::Invalid(
+            "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated repo_slug origin",
+        ))?;
+        let origin_issuer = tree
+            .origin_issuer
+            .as_deref()
+            .ok_or(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree missing authenticated origin_issuer",
+            ))?;
+        if repo_slug.is_empty() || origin_issuer != format!("local-git:{repo_slug}") {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree origin_issuer does not match repo_slug",
+            ));
+        }
+        self.verify_origin_attestation(tree_ref, repo_slug, origin_issuer)?;
+        let history_depth: Option<usize> = if tree.history_mode == "none" {
+            Some(0)
+        } else if tree.history_mode == "full" {
+            None
+        } else if let Some(n) = tree
+            .history_mode
+            .strip_prefix("shallow:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=1024).contains(n))
+        {
+            Some(n)
+        } else {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: invalid RepoTree history_mode",
+            ));
+        };
+        if history_depth == Some(0) && tree.shallow_roots != vec![tree.base_sha.clone()] {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: history=none requires shallow_roots == [base_sha]",
+            ));
+        }
+        verify_program(&self.config.git).map_err(binding_error)?;
+        fs::create_dir_all(target_dir).map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir")
+        })?;
+        let run_git_env = |args: &[&str],
+                           stdin_bytes: Option<&[u8]>,
+                           extra_env: &[(&str, &str)]|
+         -> reducer::Result<Vec<u8>> {
+            let mut cmd = std::process::Command::new(&self.config.git);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .current_dir(target_dir)
+                .args(args);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = af_process::run_supervised_captured_bounded_until(
+                &mut cmd,
+                stdin_bytes.map(|b| b.to_vec()),
+                deadline,
+                af_process::ExitPolicy::KillProcessGroup,
+                Some(cancellation),
+                MAX_PACK,
+            );
+            if !out.status.is_ok_and(|s| s.success()) || out.truncation.is_truncated() {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: sanitized git materialization command failed",
+                ));
+            }
+            Ok(out.stdout)
+        };
+        let run_git = |args: &[&str], stdin_bytes: Option<&[u8]>| -> reducer::Result<Vec<u8>> {
+            run_git_env(args, stdin_bytes, &[])
+        };
+        run_git(&["init", "--quiet"], None)?;
+        run_git(&["unpack-objects", "--strict"], Some(&pack))?;
+        if !tree.shallow_roots.is_empty() {
+            let mut shallow_text = String::new();
+            for root in &tree.shallow_roots {
+                if !matches!(root.len(), 40 | 64) || !root.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: invalid shallow root commit SHA",
+                    ));
+                }
+                shallow_text.push_str(root);
+                shallow_text.push('\n');
+            }
+            fs::write(target_dir.join(".git/shallow"), shallow_text).map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: failed to write .git/shallow")
+            })?;
+        }
+        // Verify declared history bound and exact permitted Git object closure before exposing.
+        let permitted_out = String::from_utf8(run_git(
+            &["rev-list", "--objects", &tree.base_sha],
+            None,
+        )?)
+        .map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 rev-list --objects output")
+        })?;
+        let permitted_objects: BTreeSet<String> = permitted_out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(ToOwned::to_owned)
+            .collect();
+        let all_out = String::from_utf8(run_git(
+            &[
+                "cat-file",
+                "--batch-check=%(objectname)",
+                "--batch-all-objects",
+            ],
+            None,
+        )?)
+        .map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 batch-all-objects output")
+        })?;
+        let unpacked_objects: BTreeSet<String> = all_out
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if unpacked_objects != permitted_objects {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: unpacked pack contains unpermitted or missing Git objects outside declared closure",
+            ));
+        }
+        if let Some(depth) = history_depth {
+            let max_allowed = depth.max(1);
+            let parents_out =
+                String::from_utf8(run_git(&["rev-list", "--parents", &tree.base_sha], None)?)
+                    .map_err(|_| {
+                        reducer::Error::Invalid(
+                            "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 rev-list --parents output",
+                        )
+                    })?;
+            let mut parent_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for line in parents_out.lines().filter(|l| !l.is_empty()) {
+                let mut parts = line.split_whitespace();
+                if let Some(c) = parts.next() {
+                    parent_map.insert(c.to_owned(), parts.map(ToOwned::to_owned).collect());
+                }
+            }
+            fn longest_ancestry_depth(
+                commit: &str,
+                parent_map: &BTreeMap<String, Vec<String>>,
+                memo: &mut BTreeMap<String, usize>,
+                visiting: &mut BTreeSet<String>,
+                max_allowed: usize,
+            ) -> std::result::Result<usize, reducer::Error> {
+                if let Some(&cached) = memo.get(commit) {
+                    return Ok(cached);
+                }
+                if !visiting.insert(commit.to_owned()) {
+                    return Err(reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: cyclic commit ancestry in unpacked pack",
+                    ));
+                }
+                let mut best = 1usize;
+                if let Some(ps) = parent_map.get(commit) {
+                    for p in ps {
+                        let d = longest_ancestry_depth(p, parent_map, memo, visiting, max_allowed)?;
+                        best = best.max(d.saturating_add(1));
+                        if best > max_allowed {
+                            return Err(reducer::Error::Invalid(
+                                "E_FILESYSTEM_MOUNT_ERROR: unpacked history exceeds declared history_mode depth",
+                            ));
+                        }
+                    }
+                }
+                visiting.remove(commit);
+                memo.insert(commit.to_owned(), best);
+                Ok(best)
+            }
+            let mut memo = BTreeMap::new();
+            let mut visiting = BTreeSet::new();
+            let _ = longest_ancestry_depth(
+                &tree.base_sha,
+                &parent_map,
+                &mut memo,
+                &mut visiting,
+                max_allowed,
+            )?;
+        }
+        if !diff.is_empty() {
+            if digest(&diff) != tree.diff_ref {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: RepoTree diff digest mismatch",
+                ));
+            }
+            // Reconstruct sealed candidate tree purely in the Git index (zero working-tree
+            // extraction) so the complete resulting tree is inspected before any file is written.
+            run_git(&["read-tree", &tree.base_sha], None)?;
+            run_git(
+                &[
+                    "apply",
+                    "--cached",
+                    "--binary",
+                    "--whitespace=nowarn",
+                    "--check",
+                ],
+                Some(&diff),
+            )?;
+            run_git(
+                &["apply", "--cached", "--binary", "--whitespace=nowarn"],
+                Some(&diff),
+            )?;
+            let written_tree =
+                String::from_utf8(run_git(&["write-tree"], None)?).map_err(|_| {
+                    reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 write-tree output")
+                })?;
+            if written_tree.trim() != tree.git_tree_sha {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: reconstructed sealed tree does not match declared git_tree_sha",
+                ));
+            }
+            let changed_bytes = run_git(
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "-z",
+                    "--name-only",
+                    &tree.base_sha,
+                ],
+                None,
+            )?;
+            let mut actual_changed = Vec::new();
+            for raw in changed_bytes
+                .split(|b| *b == 0)
+                .filter(|slice| !slice.is_empty())
+            {
+                let path = std::str::from_utf8(raw).map_err(|_| {
+                    reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 diff --name-only output",
+                    )
+                })?;
+                actual_changed.push(path.to_owned());
+            }
+            actual_changed.sort();
+            let mut declared_changed = tree.changed_paths.clone();
+            declared_changed.sort();
+            if actual_changed != declared_changed {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: reconstructed changed_paths diverge from descriptor",
+                ));
+            }
+            // Reconstruct the exact deterministic synthetic sealed commit produced by Overlay::seal
+            // and verify its SHA matches tree.commit_sha before exposing HEAD.
+            let sealed_commit = String::from_utf8(run_git_env(
+                &[
+                    "commit-tree",
+                    written_tree.trim(),
+                    "-p",
+                    &tree.base_sha,
+                    "-m",
+                    "AFL sealed snapshot",
+                ],
+                None,
+                &[
+                    ("LC_ALL", "C"),
+                    ("GIT_AUTHOR_NAME", "AFL"),
+                    ("GIT_AUTHOR_EMAIL", "afl@example.invalid"),
+                    ("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z"),
+                    ("GIT_COMMITTER_NAME", "AFL"),
+                    ("GIT_COMMITTER_EMAIL", "afl@example.invalid"),
+                    ("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z"),
+                ],
+            )?)
+            .map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 commit-tree output")
+            })?;
+            if sealed_commit.trim() != tree.commit_sha {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: reconstructed sealed commit does not match declared commit_sha",
+                ));
+            }
+        } else {
+            let resolved_tree = String::from_utf8(run_git(
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("{}^{{tree}}", tree.commit_sha),
+                ],
+                None,
+            )?)
+            .map_err(|_| reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 tree sha"))?;
+            if resolved_tree.trim() != tree.git_tree_sha {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: commit_sha does not resolve to declared git_tree_sha",
+                ));
+            }
+        }
+        // Pre-extraction tree inspection: reject gitlinks, escaping multi-hop symlinks,
+        // symlink cycles, .git collisions, and intra-tree case-folded collisions BEFORE
+        // any file is checked out or extracted to disk.
+        let ls_tree = run_git(&["ls-tree", "-r", "-z", &tree.git_tree_sha], None)?;
+        let mut folded_seen = BTreeSet::new();
+        let mut symlinks = BTreeMap::new();
+        for record in ls_tree.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: malformed ls-tree entry",
+                ));
+            };
+            let meta = std::str::from_utf8(&record[..tab]).map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 ls-tree metadata")
+            })?;
+            let rel_path = std::str::from_utf8(&record[tab + 1..]).map_err(|_| {
+                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 tree path")
+            })?;
+            let mode = meta.split_whitespace().next().unwrap_or("");
+            if mode == "160000" {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: gitlink/submodule rejected in RepoTree",
+                ));
+            }
+            if rel_path
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case(".git") || seg == ".." || seg == ".")
+            {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: unsafe path or .git collision in RepoTree",
+                ));
+            }
+            if !folded_seen.insert(rel_path.to_lowercase()) {
+                return Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision in RepoTree",
+                ));
+            }
+            if mode == "120000" {
+                let obj_sha = meta.split_whitespace().nth(2).unwrap_or("");
+                let target_bytes = run_git(&["cat-file", "blob", obj_sha], None)?;
+                let target = std::str::from_utf8(&target_bytes).map_err(|_| {
+                    reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 symlink target")
+                })?;
+                if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+                    return Err(reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: unsafe or absolute symlink rejected in RepoTree",
+                    ));
+                }
+                symlinks.insert(rel_path.to_owned(), target.to_owned());
+            }
+        }
+        validate_symlink_graph(&symlinks).map_err(reducer::Error::Invalid)?;
+        run_git(
+            &[
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--force",
+                &tree.commit_sha,
+            ],
+            None,
+        )?;
+        let head_sha = String::from_utf8(run_git(&["rev-parse", "HEAD"], None)?)
+            .map_err(|_| reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: non-UTF8 HEAD sha"))?;
+        if head_sha.trim() != tree.commit_sha {
+            return Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: materialized HEAD does not match declared commit_sha",
+            ));
+        }
+        // Delete any hooks and synthesize minimal .git/config exclusively from trusted constants.
+        let hooks_dir = target_dir.join(".git/hooks");
+        if hooks_dir.is_dir() {
+            let _ = fs::remove_dir_all(&hooks_dir);
+        }
+        let minimal_config = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tpager = cat\n[protocol \"file\"]\n\tallow = never\n[submodule]\n\trecurse = false\n";
+        fs::write(target_dir.join(".git/config"), minimal_config).map_err(|_| {
+            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: failed to synthesize .git/config")
+        })?;
+        Ok(())
+    }
+
+    fn snapshot_repo(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
+        let repository = &self.config.repository;
+        canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
+        let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
+        let branch = call.arguments.get("branch").and_then(Value::as_str);
+        let req_commit = call.arguments.get("commit_sha").and_then(Value::as_str);
+        let history_mode = call
+            .arguments
+            .get("history")
+            .and_then(Value::as_str)
+            .unwrap_or("shallow:64");
+        let history_depth = if history_mode == "none" {
+            Some(0usize)
+        } else if history_mode == "full" {
+            None
+        } else if let Some(n) = history_mode
+            .strip_prefix("shallow:")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=1024).contains(n))
+        {
+            Some(n)
+        } else {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo history must be none, full, or shallow:N (1..=1024)",
+            ));
+        };
+        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+            && req_repo != self.repository
+        {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+            ));
+        }
+        let repo_slug = Some(self.repository.to_owned());
+        let origin_issuer = Some(format!("local-git:{}", self.repository));
+        let (commit_sha, git_tree_sha, shallow_roots, pack) = source
+            .capture_repo_snapshot(
+                &self.config.git,
+                (branch, req_commit),
+                history_depth,
+                MAX_PACK,
+                deadline,
+                call.cancellation,
+            )
+            .map_err(|error| {
+                reducer::Error::Reference(format!("local Git snapshot_repo capture: {error}"))
+            })?;
+        if commit_sha.len() != 40 || git_tree_sha.len() != 40 {
+            return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
+        }
+        let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: pack_id,
+            base_sha: commit_sha.clone(),
+            commit_sha: commit_sha.clone(),
+            git_tree_sha: git_tree_sha.clone(),
+            diff_ref: digest(&[]),
+            changed_paths: Vec::new(),
+            history_mode: history_mode.to_owned(),
+            shallow_roots,
+            repo_slug,
+            origin_issuer,
+        };
+        let (tree_ref, _) = self
+            .artifacts()
+            .save_tree(&tree, &[])
+            .map_err(binding_error)?;
+        self.record_origin_attestation(&tree_ref, &tree)
+            .map_err(binding_error)?;
+        Ok(json!({
+            "tree_ref": tree_ref,
+            "commit_sha": commit_sha,
+            "git_tree_sha": git_tree_sha,
+        }))
     }
 
     fn checkout(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
@@ -322,18 +1031,33 @@ impl LocalGit<'_> {
             return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
         }
         let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
+        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+            && req_repo != self.repository
+        {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+            ));
+        }
+        let repo_slug = Some(self.repository.to_owned());
+        let origin_issuer = Some(format!("local-git:{}", self.repository));
         let tree = OverlayTree {
-            schema: "afl-local-tree/1".into(),
+            schema: "afl/repo-tree@2".into(),
             base_tree_ref: pack_id,
             base_sha: base.clone(),
             commit_sha: base.clone(),
             git_tree_sha,
             diff_ref: digest(&[]),
             changed_paths: Vec::new(),
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug,
+            origin_issuer,
         };
         let (tree_ref, empty_diff_ref) = self
             .artifacts()
             .save_tree(&tree, &[])
+            .map_err(binding_error)?;
+        self.record_origin_attestation(&tree_ref, &tree)
             .map_err(binding_error)?;
         // The public handle is an immutable descriptor. Its artifact namespace
         // supplies run ownership, and no live worktree survives this call.
@@ -359,6 +1083,10 @@ impl LocalGit<'_> {
             .ok_or(reducer::Error::Deadline)?;
         // Validate any patch and the run-owned input references before opening an overlay.
         match call.operation {
+            SNAPSHOT => {
+                verify_program(&self.config.git).map_err(binding_error)?;
+                self.snapshot_repo(call, deadline)
+            }
             CHECKOUT => {
                 verify_program(&self.config.git).map_err(binding_error)?;
                 self.checkout(call, deadline)
@@ -375,16 +1103,22 @@ impl LocalGit<'_> {
                     ));
                 }
                 verify_program(&self.config.git).map_err(binding_error)?;
-                let (tree, diff) = overlay.snapshot(
+                let (mut tree, diff) = overlay.snapshot(
                     pack,
                     Some((&parent, &diff)),
                     Some(&patch),
                     deadline,
                     call.cancellation,
                 )?;
+                tree.history_mode = parent.history_mode.clone();
+                tree.shallow_roots = parent.shallow_roots.clone();
+                tree.repo_slug = parent.repo_slug.clone();
+                tree.origin_issuer = parent.origin_issuer.clone();
                 let (tree_ref, diff_ref) = self
                     .artifacts()
                     .save_tree(&tree, &diff)
+                    .map_err(binding_error)?;
+                self.record_origin_attestation(&tree_ref, &tree)
                     .map_err(binding_error)?;
                 Ok(json!({"commit_sha": tree.commit_sha, "tree_ref": tree_ref,
                     "diff_ref": diff_ref, "diff_digest": tree.diff_ref,
@@ -695,4 +1429,330 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Resolve every symlink in the tree component-by-component through the complete in-memory
+/// symlink graph, rejecting any multi-hop escape above mount root, cycle, hop-limit overflow,
+/// or unsafe intermediate target before any checkout or extraction occurs.
+fn validate_symlink_graph(
+    symlinks: &BTreeMap<String, String>,
+) -> std::result::Result<(), &'static str> {
+    const MAX_HOPS: usize = 40;
+    for link_path in symlinks.keys() {
+        let mut resolved: Vec<String> = Vec::new();
+        let mut pending: VecDeque<String> = link_path.split('/').map(ToOwned::to_owned).collect();
+        let mut hops = 0usize;
+        while let Some(seg) = pending.pop_front() {
+            match seg.as_str() {
+                "" | "." => {}
+                ".." => {
+                    if resolved.pop().is_none() {
+                        return Err(
+                            "E_FILESYSTEM_MOUNT_ERROR: escaping symlink chain rejected in RepoTree",
+                        );
+                    }
+                }
+                normal => {
+                    resolved.push(normal.to_owned());
+                    let candidate = resolved.join("/");
+                    if let Some(target) = symlinks.get(&candidate) {
+                        hops += 1;
+                        if hops > MAX_HOPS {
+                            return Err(
+                                "E_FILESYSTEM_MOUNT_ERROR: symlink cycle or hop limit exceeded in RepoTree",
+                            );
+                        }
+                        if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+                            return Err(
+                                "E_FILESYSTEM_MOUNT_ERROR: unsafe symlink target rejected in RepoTree",
+                            );
+                        }
+                        resolved.pop();
+                        for part in target.split('/').rev() {
+                            pending.push_front(part.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recursively collect every `RepoTree` artifact ref passed in `inputs` and persist
+/// authenticated child-run-scoped `afl/repo-origin-delegation@1` records when the parent
+/// run holds a valid run-owned or delegated origin attestation for each tree.
+pub(super) fn delegate_repo_trees_to_child(
+    state: &State,
+    parent_run_id: &str,
+    child_run_id: &str,
+    repository: &str,
+    inputs: &Value,
+) -> reducer::Result<()> {
+    fn collect_tree_refs(value: &Value, out: &mut BTreeSet<String>) {
+        match value {
+            Value::String(s) => {
+                if s.starts_with("artifact:") && parse(s, TREE, MAX_TREE).is_ok() {
+                    out.insert(s.clone());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect_tree_refs(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    collect_tree_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut refs = BTreeSet::new();
+    collect_tree_refs(inputs, &mut refs);
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let parent_git = LocalGit {
+        state,
+        run: parent_run_id,
+        repository,
+        config: Configuration::read_only_git(),
+    };
+    for tree_ref in refs {
+        parent_git.delegate_origin_to_child(&tree_ref, child_run_id)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod symlink_graph_tests {
+    use super::*;
+
+    #[test]
+    fn parent_repotree_delegation_admits_child_and_grandchild_and_rejects_unrelated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().to_path_buf());
+        let tree_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tree_ref = format!("artifact:{tree_digest}@{TREE}:128");
+        let repo = "owner/repo";
+        let parent_run = "run-parent-1";
+        let child_run = "run-child-1";
+        let grandchild_run = "run-grandchild-1";
+        let unrelated_run = "run-unrelated-1";
+
+        let parent_git = LocalGit {
+            state: &state,
+            run: parent_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        let parent_origin = serde_json::to_vec(&json!({
+            "schema": "afl/repo-origin-attestation@1",
+            "run_id": parent_run,
+            "tree_ref": tree_ref,
+            "repo_slug": repo,
+            "origin_issuer": format!("local-git:{repo}"),
+        }))
+        .unwrap();
+        let origin_path = state
+            .object(&parent_git.artifacts().kind("origin"), tree_digest)
+            .unwrap();
+        host::write_new(&origin_path, &parent_origin).unwrap();
+
+        let inputs = json!({ "repo_tree": tree_ref, "nested": [ { "tree": tree_ref } ] });
+        delegate_repo_trees_to_child(&state, parent_run, child_run, repo, &inputs)
+            .expect("parent delegation to child must succeed");
+
+        let child_git = LocalGit {
+            state: &state,
+            run: child_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        let (origin_id, origin_repo, _) = child_git
+            .resolve_attested_origin(&tree_ref)
+            .expect("child must resolve parent-delegated origin");
+        assert_eq!(origin_id, parent_run);
+        assert_eq!(origin_repo, repo);
+
+        // Transitive child -> grandchild delegation must also succeed.
+        delegate_repo_trees_to_child(&state, child_run, grandchild_run, repo, &inputs)
+            .expect("child delegation to grandchild must succeed");
+        let grandchild_git = LocalGit {
+            state: &state,
+            run: grandchild_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        assert_eq!(
+            grandchild_git.resolve_attested_origin(&tree_ref).unwrap().0,
+            parent_run
+        );
+
+        // Unrelated run without delegation MUST still fail closed.
+        let unrelated_git = LocalGit {
+            state: &state,
+            run: unrelated_run,
+            repository: repo,
+            config: Configuration::read_only_git(),
+        };
+        assert!(unrelated_git.resolve_attested_origin(&tree_ref).is_err());
+        assert!(
+            delegate_repo_trees_to_child(&state, unrelated_run, "run-bad", repo, &inputs).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_multi_hop_escaping_symlinks_and_cycles() {
+        let mut escape_1 = BTreeMap::new();
+        escape_1.insert("x/b".into(), "../z".into());
+        escape_1.insert("x/a".into(), "b/../../secret".into());
+        assert!(validate_symlink_graph(&escape_1).is_err());
+
+        let mut escape_2 = BTreeMap::new();
+        escape_2.insert("d/l".into(), "..".into());
+        escape_2.insert("a".into(), "d/l/../../etc/passwd".into());
+        assert!(validate_symlink_graph(&escape_2).is_err());
+
+        let mut cycle = BTreeMap::new();
+        cycle.insert("a".into(), "b".into());
+        cycle.insert("b".into(), "a".into());
+        assert!(validate_symlink_graph(&cycle).is_err());
+
+        let mut safe_multi_hop = BTreeMap::new();
+        safe_multi_hop.insert("x/b".into(), "../z".into());
+        safe_multi_hop.insert("x/a".into(), "b/file.txt".into());
+        assert!(validate_symlink_graph(&safe_multi_hop).is_ok());
+    }
+
+    #[test]
+    fn materialize_sealed_repo_tree_verifies_changed_paths_with_siblings_and_quoted_names() {
+        let root = tempfile::tempdir().unwrap();
+        let src_repo = root.path().join("src");
+        fs::create_dir_all(&src_repo).unwrap();
+        let git_ok = |dir: &Path, args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "AFL")
+                .env("GIT_AUTHOR_EMAIL", "afl@example.invalid")
+                .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_NAME", "AFL")
+                .env("GIT_COMMITTER_EMAIL", "afl@example.invalid")
+                .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+                .output()
+                .expect("git should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        git_ok(&src_repo, &["init", "-q"]);
+        fs::write(src_repo.join("keep.txt"), b"unchanged sibling\n").unwrap();
+        fs::write(src_repo.join("mod.txt"), b"before\n").unwrap();
+        fs::write(src_repo.join("del.txt"), b"remove me\n").unwrap();
+        git_ok(&src_repo, &["add", "."]);
+        git_ok(&src_repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8(git_ok(&src_repo, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let pack_out = std::process::Command::new("git")
+            .current_dir(&src_repo)
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = pack_out.stdin.as_ref().unwrap();
+            writeln!(stdin, "{base_sha}").unwrap();
+        }
+        let pack_bytes = pack_out.wait_with_output().unwrap().stdout;
+
+        // Apply modification, deletion, and a filename requiring Git C-quoting (quote + UTF-8).
+        fs::write(src_repo.join("mod.txt"), b"after\n").unwrap();
+        fs::remove_file(src_repo.join("del.txt")).unwrap();
+        let quoted_rel = "dir/quote \"name\" caf\u{00e9}.txt";
+        fs::create_dir_all(src_repo.join("dir")).unwrap();
+        fs::write(src_repo.join(quoted_rel), b"quoted content\n").unwrap();
+        git_ok(&src_repo, &["add", "-A"]);
+        let diff_bytes = git_ok(&src_repo, &["diff", "--cached", "--binary", &base_sha]);
+        let git_tree_sha = String::from_utf8(git_ok(&src_repo, &["write-tree"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let sealed_commit = String::from_utf8(git_ok(
+            &src_repo,
+            &[
+                "commit-tree",
+                &git_tree_sha,
+                "-p",
+                &base_sha,
+                "-m",
+                "AFL sealed snapshot",
+            ],
+        ))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let state_dir = root.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state = State(state_dir);
+        let run = "run-sealed-materialize";
+        let repo_slug = "org/repo";
+        let lg = LocalGit {
+            state: &state,
+            run,
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        let pack_id = lg.artifacts().put("pack", &pack_bytes).unwrap();
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: pack_id,
+            base_sha,
+            commit_sha: sealed_commit,
+            git_tree_sha,
+            diff_ref: digest(&diff_bytes),
+            changed_paths: vec!["del.txt".into(), quoted_rel.into(), "mod.txt".into()],
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: Some(repo_slug.into()),
+            origin_issuer: Some(format!("local-git:{repo_slug}")),
+        };
+        let (tree_ref, _) = lg.artifacts().save_tree(&tree, &diff_bytes).unwrap();
+        lg.record_origin_attestation(&tree_ref, &tree).unwrap();
+
+        let target = root.path().join("mounted");
+        lg.materialize_repo_tree(
+            &tree_ref,
+            &target,
+            Instant::now() + std::time::Duration::from_secs(30),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("sealed RepoTree with sibling, deletion, and quoted filename must materialize");
+        assert_eq!(
+            fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "unchanged sibling\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("mod.txt")).unwrap(),
+            "after\n"
+        );
+        assert!(!target.join("del.txt").exists());
+        assert_eq!(
+            fs::read_to_string(target.join(quoted_rel)).unwrap(),
+            "quoted content\n"
+        );
+    }
 }

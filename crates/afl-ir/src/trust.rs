@@ -79,6 +79,7 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         "@af/git@1.fetch_pr@1"
         | crate::INSPECT_CANDIDATE
         | "@af/github@2.fetch_issue@2"
+        | "@af/git@1.snapshot_repo@1"
         | "@af/git@1.checkout_worktree@1"
         | "@af/git@1.release_worktree@1"
         | "@af/review@1.summarize_reviews@1"
