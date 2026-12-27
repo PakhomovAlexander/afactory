@@ -339,6 +339,66 @@ fn a_second_store_handle_restores_the_completed_branch_cleanup() {
 }
 
 #[test]
+fn nested_obligations_drain_after_cleanup_and_after_an_outer_trap() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = BRANCH_CLEANUP_SOURCE
+        .replace(
+            "        let first_witness = first_local + 1",
+            "        obligation from_cleanup(on: always) { let witness = first_local + 1 }",
+        )
+        .replace(
+            "  outputs { picked: picked }",
+            r#"  obligation outer(on: always) {
+    obligation from_trap(on: always) { let witness = true }
+    let trap = in.n + 1
+  }
+  outputs { picked: picked }"#,
+        )
+        .replace("inputs { first: Bool }", "inputs { first: Bool, n: Int }");
+    let program = compile(dir.path(), &source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let check = |store: &Store, run_id: &str| {
+        for name in ["from_cleanup", "from_trap"] {
+            let op = program
+                .ir()
+                .opcodes
+                .iter()
+                .find(|op| op.op == "obligation" && op.operands["name"] == name)
+                .unwrap();
+            let frame = FrameKey::new(format!("fk1:{}", op.path)).unwrap();
+            assert_eq!(
+                store.obligation_settled(run_id, &frame).unwrap(),
+                Some(true)
+            );
+        }
+    };
+    assert!(matches!(
+        program.start(
+            &mut store,
+            "seed",
+            &json!({"first": true, "n": i64::MAX}),
+            &json!({}),
+        ),
+        Err(Error::ObligationUnsettled(name)) if name == "outer"
+    ));
+    check(&store, "seed");
+
+    let header = store.run("seed").unwrap().unwrap();
+    let frame = FrameKey::new("fk1:picked").unwrap();
+    let bytes = store.checkpoint("seed", &frame).unwrap().unwrap();
+    store.record_run("resumed", &header).unwrap();
+    store.record_checkpoint("resumed", &frame, &bytes).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(matches!(
+        program.resume(&mut store, "resumed"),
+        Err(Error::ObligationUnsettled(name)) if name == "outer"
+    ));
+    check(&store, "resumed");
+}
+
+#[test]
 fn a_trapping_cleanup_fails_an_otherwise_successful_run() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(

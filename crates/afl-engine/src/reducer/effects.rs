@@ -1317,6 +1317,15 @@ impl Reducer<'_> {
                 } else {
                     store.note_unknown(&effect.key)?;
                 }
+                if !launch && adapter.is_some() {
+                    if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                        return result(step, &call, serde_json::from_slice(&bytes)?);
+                    }
+                    return Err(Error::UncertainDispatch {
+                        frame: frame.as_str().into(),
+                        source: Box::new(err),
+                    });
+                }
                 Err(err)
             }
         }

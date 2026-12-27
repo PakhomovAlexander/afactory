@@ -116,6 +116,7 @@ impl Reducer<'_> {
         let until_expr = (!step.operands["until"].is_null()).then_some(&step.operands["until"]);
         let until_uses_event = step.operands["until_uses_event"].as_bool().unwrap_or(false);
         let monitor_frame = state.frame(step.path)?;
+        let mut restored_epochs = 0;
 
         loop {
             let epoch = {
@@ -141,6 +142,15 @@ impl Reducer<'_> {
                     }
                 }
             };
+
+            let j = journal.as_mut().expect("verified execution journal");
+            for index in restored_epochs..epoch.diff_epoch {
+                let frame = FrameKey::new(format!("{}@{index}", monitor_frame.as_str()))?;
+                if let Some(bytes) = j.store.checkpoint(j.run_id, &frame)? {
+                    j.restore_registrations(&bytes)?;
+                }
+            }
+            restored_epochs = epoch.diff_epoch;
 
             match epoch.phase {
                 MonitorPhase::Completed => {
@@ -313,33 +323,32 @@ impl Reducer<'_> {
                         .values
                         .insert(event_binding.to_owned(), ev_value);
 
-                    if let Some(handler_path) = handler_path {
-                        match self.block(ops, handler_path, &mut phase2_state, journal)? {
-                            Control::Next => {}
-                            Control::Cancelled(reason) => {
-                                let j = journal.as_mut().expect("verified execution journal");
-                                j.store.complete_monitor_phase2(
-                                    j.run_id,
-                                    &monitor_frame,
-                                    epoch.diff_epoch,
-                                    None,
-                                    Some((MonitorOutcome::Cancelled, Some(&reason))),
-                                )?;
-                                return Ok(Control::Cancelled(reason));
-                            }
-                            Control::Escalated(reason) => {
-                                let j = journal.as_mut().expect("verified execution journal");
-                                j.store.complete_monitor_phase2(
-                                    j.run_id,
-                                    &monitor_frame,
-                                    epoch.diff_epoch,
-                                    None,
-                                    Some((MonitorOutcome::Escalated, Some(&reason))),
-                                )?;
-                                return Ok(Control::Escalated(reason));
-                            }
-                            _ => return Err(Error::Invalid("monitor on_event exit")),
-                        }
+                    let j = journal.as_mut().expect("verified execution journal");
+                    let registration_start = j.registration_counts();
+                    let exit = match handler_path {
+                        Some(path) => self.block(ops, path, &mut phase2_state, journal)?,
+                        None => Control::Next,
+                    };
+                    let j = journal.as_mut().expect("verified execution journal");
+                    let registrations = j.checkpoint_registrations(registration_start)?;
+                    let epoch_frame = phase2_state.frame(step.path)?;
+                    let checkpoint = registrations.as_deref().map(|bytes| (&epoch_frame, bytes));
+                    let terminal = match exit {
+                        Control::Next => None,
+                        Control::Cancelled(reason) => Some((MonitorOutcome::Cancelled, reason)),
+                        Control::Escalated(reason) => Some((MonitorOutcome::Escalated, reason)),
+                        _ => return Err(Error::Invalid("monitor on_event exit")),
+                    };
+                    if let Some((outcome, reason)) = terminal {
+                        j.store.complete_monitor_phase2_with_checkpoint(
+                            j.run_id,
+                            &monitor_frame,
+                            epoch.diff_epoch,
+                            None,
+                            Some((outcome, Some(&reason))),
+                            checkpoint,
+                        )?;
+                        return Ok(outcome_to_control(outcome, reason));
                     }
 
                     let until_satisfied =
@@ -358,12 +367,13 @@ impl Reducer<'_> {
 
                     if until_satisfied {
                         let j = journal.as_mut().expect("verified execution journal");
-                        j.store.complete_monitor_phase2(
+                        j.store.complete_monitor_phase2_with_checkpoint(
                             j.run_id,
                             &monitor_frame,
                             epoch.diff_epoch,
                             None,
                             Some((MonitorOutcome::Succeeded, None)),
+                            checkpoint,
                         )?;
                         return Ok(Control::Next);
                     }
@@ -372,12 +382,13 @@ impl Reducer<'_> {
                         let (outcome, reason) =
                             self.eval_exhaust(&step.operands["on_exhaust"], state)?;
                         let j = journal.as_mut().expect("verified execution journal");
-                        j.store.complete_monitor_phase2(
+                        j.store.complete_monitor_phase2_with_checkpoint(
                             j.run_id,
                             &monitor_frame,
                             epoch.diff_epoch,
                             None,
                             Some((outcome, Some(&reason))),
+                            checkpoint,
                         )?;
                         return Ok(outcome_to_control(outcome, reason));
                     }
@@ -392,13 +403,15 @@ impl Reducer<'_> {
                         &exec.host.clock()?.evidence,
                         exec.pin.max_slew_ppm,
                     )?;
-                    j.store.complete_monitor_phase2(
+                    j.store.complete_monitor_phase2_with_checkpoint(
                         j.run_id,
                         &monitor_frame,
                         epoch.diff_epoch,
                         Some(&next_at),
                         None,
+                        checkpoint,
                     )?;
+                    restored_epochs = completed_events;
                 }
             }
         }

@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
+    SourceExecution, TEARDOWN_FAILURE_FRAME, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
     check_structural_checkpoint, completed_call_value, read_call_checkpoint,
 };
 
@@ -309,6 +309,15 @@ pub(super) fn verify(
         });
     }
 
+    // A cutover cannot carry a run's pending teardown failure into the target.
+    if store
+        .checkpoint(input.source_run_id, &FrameKey::new(TEARDOWN_FAILURE_FRAME)?)?
+        .is_some()
+    {
+        return Err(MigrationError::InvalidCheckpointLineage(
+            "source has a recorded teardown failure".into(),
+        ));
+    }
     // 5. Zero un-reconciled in-flight effects on source_run_id.
     let effects = store.list_run_effects(input.source_run_id)?;
     let mut unreconciled = Vec::new();

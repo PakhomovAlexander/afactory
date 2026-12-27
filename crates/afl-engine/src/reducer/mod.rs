@@ -69,6 +69,8 @@ pub enum Error {
     UnknownOutcome(String),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
     UncertainDispatch { frame: String, source: Box<Error> },
+    #[error("{message}")]
+    TeardownFailure { frame: FrameKey, message: String },
     #[error("AFL subrun capacity is temporarily unavailable")]
     SubrunCapacity,
     #[error("{source}")]
@@ -376,6 +378,11 @@ impl Program {
             .entry("run".into())
             .or_insert_with(|| json!({"id": run_id}));
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
+        let teardown_frame = FrameKey::new(TEARDOWN_FAILURE_FRAME)?;
+        let mut saved_failure = store
+            .checkpoint(run_id, &teardown_frame)?
+            .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
+            .transpose()?;
         let mut journal = Some(Journal {
             store,
             run_id,
@@ -390,6 +397,7 @@ impl Program {
             pending_barrier_commit: None,
         });
         let reducer = Reducer::default();
+        let mut first_failure = None;
         let result = match reducer.block(&ops, "", &mut state, &mut journal) {
             Err(error) if error.stops_teardown() => Err(error),
             terminal => (|| {
@@ -400,91 +408,111 @@ impl Program {
                     Ok(_) => "succeeded",
                 };
                 let drain_frame = FrameKey::new("fk1:$drain")?;
-                let mut first_failure = None;
-                let drain_hooks =
-                    std::mem::take(&mut journal.as_mut().expect("run journal").drain_hooks);
-                for hook in drain_hooks {
-                    journal
-                        .as_mut()
-                        .expect("run journal")
-                        .drain_hooks
-                        .push(hook);
-                    let result = reducer.fire_hooks(
-                        &ops,
-                        "on_drain",
-                        &self.ir.workflow_id,
-                        &drain_frame,
-                        &state,
-                        &mut journal,
-                    );
-                    record_teardown_failure(&mut first_failure, result)?;
-                    journal.as_mut().expect("run journal").drain_hooks.clear();
-                }
-                let obligations =
-                    std::mem::take(&mut journal.as_mut().expect("run journal").obligations);
-                for obligation in obligations.into_iter().rev() {
-                    let Obligation {
-                        path,
-                        name,
-                        on_mode,
-                        frame,
-                        mut captured,
-                    } = obligation;
-                    if on_mode != "always" && on_mode != terminal_kind {
-                        continue;
-                    }
-                    let already_settled = journal
-                        .as_ref()
-                        .expect("run journal")
-                        .store
-                        .obligation_settled(run_id, &frame)?
-                        .ok_or(crate::storage::Error::Missing("obligation"))?;
-                    if already_settled {
-                        state.settled_obligations.insert(frame);
-                        continue;
-                    }
-                    captured.settled.extend(state.settled.iter().cloned());
-                    captured
-                        .settled_obligations
-                        .extend(state.settled_obligations.iter().cloned());
-                    match reducer.block(&ops, &path, &mut captured, &mut journal) {
-                        Ok(Control::Next) => {
-                            journal
-                                .as_mut()
-                                .expect("run journal")
-                                .store
-                                .mark_obligation_settled(run_id, &frame)?;
-                            state.settled_obligations.insert(frame);
+                let mut skip_failed =
+                    |frame: &FrameKey, entry: &mut Journal<'_, '_>| -> Result<bool> {
+                        if let Some((saved_frame, _, registrations)) = &mut saved_failure
+                            && *saved_frame == *frame
+                        {
+                            if let Some(bytes) = registrations.take() {
+                                entry.restore_registrations(&bytes)?;
+                            }
+                            return Ok(true);
                         }
-                        Err(error) if error.stops_teardown() => {
+                        Ok(false)
+                    };
+                let mut drain_hooks =
+                    std::mem::take(&mut journal.as_mut().expect("run journal").drain_hooks)
+                        .into_iter();
+                loop {
+                    let entry = journal.as_mut().expect("run journal");
+                    let (frame, start, result) = if let Some(hook) = drain_hooks.next() {
+                        let frame = hook.captured.frame(&hook.path)?;
+                        if skip_failed(&frame, entry)? {
+                            continue;
+                        }
+                        let start = entry.registration_counts();
+                        entry.drain_hooks.push(hook);
+                        let result = reducer.fire_hooks(
+                            &ops,
+                            "on_drain",
+                            &self.ir.workflow_id,
+                            &drain_frame,
+                            &state,
+                            &mut journal,
+                        );
+                        journal.as_mut().expect("run journal").drain_hooks.clear();
+                        (frame, start, result)
+                    } else if !entry.drain_hooks.is_empty() {
+                        drain_hooks = std::mem::take(&mut entry.drain_hooks).into_iter();
+                        continue;
+                    } else if let Some(obligation) = entry.obligations.pop() {
+                        if obligation.on_mode != "always" && obligation.on_mode != terminal_kind {
+                            continue;
+                        }
+                        let frame = obligation.frame.clone();
+                        if skip_failed(&frame, entry)? {
+                            continue;
+                        }
+                        let start = entry.registration_counts();
+                        let result =
+                            reducer.settle_obligation(&ops, obligation, &mut state, &mut journal);
+                        (frame, start, result)
+                    } else if let Some(Cleanup { path, mut captured }) = entry.cleanups.pop() {
+                        let frame = captured.frame(&path)?;
+                        if skip_failed(&frame, entry)? {
+                            continue;
+                        }
+                        let start = entry.registration_counts();
+                        captured.settled.extend(state.settled.iter().cloned());
+                        captured
+                            .settled_obligations
+                            .extend(state.settled_obligations.iter().cloned());
+                        let result = reducer.cleanup(&ops, &path, &mut captured, &mut journal);
+                        (frame, start, result)
+                    } else {
+                        break;
+                    };
+                    if let Err(error) = result {
+                        if error.stops_teardown() {
                             return Err(error);
                         }
-                        Ok(_) | Err(_) => {
-                            first_failure.get_or_insert(Error::ObligationUnsettled(name));
+                        if first_failure.is_none() {
+                            let entry = journal.as_mut().expect("run journal");
+                            let registrations = entry.checkpoint_registrations(start)?;
+                            first_failure = Some((frame, error, registrations));
                         }
                     }
                 }
-                while let Some(Cleanup { path, mut captured }) =
-                    journal.as_mut().expect("run journal").cleanups.pop()
-                {
-                    captured.settled.extend(state.settled.iter().cloned());
-                    captured
-                        .settled_obligations
-                        .extend(state.settled_obligations.iter().cloned());
-                    record_teardown_failure(
-                        &mut first_failure,
-                        reducer.cleanup(&ops, &path, &mut captured, &mut journal),
-                    )?;
-                }
                 let control = terminal?;
-                if matches!(control, Control::Next)
-                    && let Some(error) = first_failure
-                {
-                    return Err(error);
+                if matches!(control, Control::Next) {
+                    if let Some((frame, message, _)) = &saved_failure {
+                        return Err(Error::TeardownFailure {
+                            frame: frame.clone(),
+                            message: message.clone(),
+                        });
+                    }
+                    if let Some((_, error, _)) = first_failure.take() {
+                        return Err(error);
+                    }
                 }
                 Ok(control)
             })(),
         };
+        if let Err(error) = &result
+            && error.stops_teardown()
+            && saved_failure.is_none()
+            && let Some((frame, failure, registrations)) = first_failure
+        {
+            journal
+                .as_mut()
+                .expect("run journal")
+                .store
+                .record_checkpoint(
+                    run_id,
+                    &teardown_frame,
+                    &serde_json::to_vec(&(frame, failure.to_string(), registrations))?,
+                )?;
+        }
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
@@ -805,6 +833,7 @@ struct Checkpoint {
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
 const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@7";
+pub(crate) const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
 
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
@@ -952,6 +981,50 @@ struct Journal<'a, 'host> {
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
 }
 
+impl Journal<'_, '_> {
+    fn registration_counts(&self) -> (usize, usize, usize) {
+        (
+            self.obligations.len(),
+            self.drain_hooks.len(),
+            self.cleanups.len(),
+        )
+    }
+
+    fn checkpoint_registrations(
+        &self,
+        (obligations, drain_hooks, cleanups): (usize, usize, usize),
+    ) -> Result<Option<Vec<u8>>> {
+        let obligations = &self.obligations[obligations..];
+        let drain_hooks = &self.drain_hooks[drain_hooks..];
+        let cleanups = &self.cleanups[cleanups..];
+        if obligations.is_empty() && drain_hooks.is_empty() && cleanups.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_vec(&Checkpoint {
+            schema: if cleanups.is_empty() {
+                CHECKPOINT_SCHEMA
+            } else {
+                CHECKPOINT_SCHEMA_WITH_CLEANUPS
+            }
+            .into(),
+            control: Control::Next,
+            deferred_writes: None,
+            obligations: obligations.to_vec(),
+            drain_hooks: drain_hooks.to_vec(),
+            exit_bench_roots: BTreeMap::new(),
+            cleanups: cleanups.to_vec(),
+        })?))
+    }
+
+    fn restore_registrations(&mut self, bytes: &[u8]) -> Result<()> {
+        let checkpoint = Checkpoint::decode(bytes)?;
+        self.obligations.extend(checkpoint.obligations);
+        self.drain_hooks.extend(checkpoint.drain_hooks);
+        self.cleanups.extend(checkpoint.cleanups);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Step<'a> {
     path: &'a str,
@@ -987,6 +1060,53 @@ struct Reducer<'a> {
 }
 
 impl Reducer<'_> {
+    fn settle_obligation(
+        &self,
+        ops: &[Step<'_>],
+        obligation: Obligation,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        let Obligation {
+            path,
+            name,
+            frame,
+            mut captured,
+            ..
+        } = obligation;
+        let entry = journal.as_mut().expect("run journal");
+        let settled = entry
+            .store
+            .obligation_settled(entry.run_id, &frame)?
+            .ok_or(storage::Error::Missing("obligation"))?;
+        if let Some(bytes) = entry.store.checkpoint(entry.run_id, &frame)? {
+            entry.restore_registrations(&bytes)?;
+        } else if !settled {
+            let registrations = entry.registration_counts();
+            captured.settled.extend(state.settled.iter().cloned());
+            captured
+                .settled_obligations
+                .extend(state.settled_obligations.iter().cloned());
+            match self.block(ops, &path, &mut captured, journal) {
+                Ok(Control::Next) => {}
+                Err(error) if error.stops_teardown() => return Err(error),
+                _ => return Err(Error::ObligationUnsettled(name)),
+            }
+            let entry = journal.as_mut().expect("run journal");
+            if let Some(bytes) = entry.checkpoint_registrations(registrations)? {
+                entry
+                    .store
+                    .record_checkpoint(entry.run_id, &frame, &bytes)?;
+            }
+        }
+        if !settled {
+            let entry = journal.as_mut().expect("run journal");
+            entry.store.mark_obligation_settled(entry.run_id, &frame)?;
+        }
+        state.settled_obligations.insert(frame);
+        Ok(())
+    }
+
     fn cleanup(
         &self,
         ops: &[Step<'_>],
