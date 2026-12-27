@@ -144,9 +144,9 @@ impl Configuration {
             || ![APPLY, CHECK]
                 .iter()
                 .all(|name| call.tools.iter().any(|tool| tool == *name))
-            || !call.arguments["role"]
+            || call.arguments["role"]
                 .as_str()
-                .is_some_and(|role| !role.trim().is_empty())
+                .is_none_or(|role| role.trim().is_empty())
             || call.arguments["model"] != expected_model
             || call.result_type["kind"] != "schema"
             || call.result_type["value"][0] != RESULT
