@@ -215,6 +215,15 @@ def check_nested_fixture_and_diagnostics_isolation():
         assert parsed == diag and rest == ['--profile', 'ci']
         parsed2, rest2 = gate.extract_diagnostics_dir([f'--diagnostics-dir={diag}', '--profile', 'ci'], env={})
         assert parsed2 == diag and rest2 == ['--profile', 'ci']
+        # Arguments after `--` belong to the test binary and must be preserved verbatim.
+        parsed3, rest3 = gate.extract_diagnostics_dir(
+            ['--profile', 'ci', '--', '--diagnostics-dir', str(diag), '--nocapture'], env={}
+        )
+        assert parsed3 is None and rest3 == ['--profile', 'ci', '--', '--diagnostics-dir', str(diag), '--nocapture']
+        parsed4, rest4 = gate.extract_diagnostics_dir(
+            ['--diagnostics-dir', str(diag), '--profile', 'ci', '--', '--diagnostics-dir=/tmp/test-arg'], env={}
+        )
+        assert parsed4 == diag and rest4 == ['--profile', 'ci', '--', '--diagnostics-dir=/tmp/test-arg']
 
         # Fake cargo shim that writes a JUnit file with a deliberate failure on parallel runs
         # and passes when invoked with --test-threads 1 (isolated rerun).
@@ -326,6 +335,23 @@ def check_nested_fixture_and_diagnostics_isolation():
         assert res_pass.returncode == 0, res_pass.stdout + res_pass.stderr
         assert set(nested.iterdir()) == before_pass_runs, (before_pass_runs, set(nested.iterdir()))
         assert outer_shared.read_text() == '<testsuites><testsuite name="outer"/></testsuites>'
+
+        # 1c. Nested `--repeat 3` cleans up all 3 passing run directories and removes the
+        # ephemeral fallback temp dir when AF_NESTED_FIXTURE_JUNIT_DIR is unset.
+        nested_repeat_env = dict(nested_env, FIXTURE_MODE='pass')
+        res_repeat = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/nextest-gate.py'), '--repeat', '3', '--profile', 'ci'],
+            cwd=work, env=nested_repeat_env, capture_output=True, text=True, timeout=20,
+        )
+        assert res_repeat.returncode == 0, res_repeat.stdout + res_repeat.stderr
+        assert set(nested.iterdir()) == before_pass_runs, (before_pass_runs, set(nested.iterdir()))
+        unset_repeat_env = dict(unset_nested_env, FIXTURE_MODE='pass')
+        res_unset_repeat = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/nextest-gate.py'), '--repeat', '3', '--profile', 'ci'],
+            cwd=work, env=unset_repeat_env, capture_output=True, text=True, timeout=20,
+        )
+        assert res_unset_repeat.returncode == 0, res_unset_repeat.stdout + res_unset_repeat.stderr
+        assert list(fallback_tmp.iterdir()) == [], list(fallback_tmp.iterdir())
 
         # 2. Outer run with a flaky test preserves first-failure diagnostics under
         # out/diagnostics/first-failure/, absolutizes relative AF_NESTED_FIXTURE_JUNIT_DIR for

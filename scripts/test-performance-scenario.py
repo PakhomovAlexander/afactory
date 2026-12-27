@@ -1130,9 +1130,22 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
             with mock.patch.object(nightly.os, "open", side_effect=racing_open):
                 self.assertFalse(nightly.release_train_active(str(private_lock)))
             # Default XDG_STATE_HOME resolution creates a private 0700 dir and 0600 lock file,
-            # never inside `/tmp` directly.
+            # never inside `/tmp` directly; relative XDG_STATE_HOME / HOME values are ignored
+            # per XDG Base Directory Specification instead of resolving against CWD.
             xdg_state = lock_root / "xdg-state"
             xdg_state.mkdir(mode=0o700)
+            abs_home = lock_root / "abs-home"
+            abs_home.mkdir(mode=0o700)
+            self.assertEqual(
+                nightly.default_preemption_lock_path({"XDG_STATE_HOME": "relative/state", "HOME": str(abs_home)}),
+                os.path.join(os.path.realpath(str(abs_home / ".local" / "state")), "af", "locks",
+                             nightly.RELEASE_PREEMPTION_LOCK_NAME),
+            )
+            self.assertEqual(
+                nightly.default_preemption_lock_path({"XDG_STATE_HOME": "relative/state", "HOME": "relative/home"}),
+                os.path.join(os.path.realpath(str(pathlib.Path.home() / ".local" / "state")), "af", "locks",
+                             nightly.RELEASE_PREEMPTION_LOCK_NAME),
+            )
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_state)}, clear=False):
                 os.environ.pop(nightly.RELEASE_PREEMPTION_LOCK_ENV, None)
                 resolved_default = nightly.preemption_lock_path()
@@ -1142,6 +1155,22 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
                     self.assertEqual(str(held_path), resolved_default)
                     self.assertEqual(stat.S_IMODE(held_path.parent.lstat().st_mode), 0o700)
                     self.assertEqual(stat.S_IMODE(held_path.lstat().st_mode), 0o600)
+
+            # A transient LOCK_SH probe from a passive nightly worker must never abort
+            # release-train lock acquisition with JournalBusy (priority inversion regression).
+            transient_sh_code = (
+                "import fcntl, os, sys, time\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+                "fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+                "print('HELD ' + str(os.getpid()), flush=True)\n"
+                "time.sleep(0.05)\n"
+                "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+                "os.close(fd)\n"
+            )
+            sh_probe, _ = self._spawn_lock_holder(transient_sh_code, str(release_lock))
+            with nightly.hold_release_train_lock(str(release_lock), acquire_timeout_s=0.5) as acquired:
+                self.assertEqual(acquired, release_lock)
+            sh_probe.wait(timeout=10)
 
             release_holder_code = (
                 "import importlib.util, os, sys\n"
@@ -1156,6 +1185,10 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
             )
             self.assertEqual(stat.S_IMODE(release_lock.lstat().st_mode), 0o600)
             self.assertTrue(nightly.release_train_active(str(release_lock)))
+            # A genuine concurrent exclusive holder still raises JournalBusy after bounded retry.
+            with self.assertRaises(executor.JournalBusy):
+                with nightly.hold_release_train_lock(str(release_lock), acquire_timeout_s=0.05):
+                    pass
             # Also verify default env-var resolution and CLI entry point plumbing.
             with mock.patch.dict(os.environ, {nightly.RELEASE_PREEMPTION_LOCK_ENV: str(release_lock)}):
                 self.assertTrue(nightly.release_train_active())
@@ -1164,6 +1197,77 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
                 self.assertEqual(service.worker(backend=backend), "preempted")
             self.assertIn("preempted by active release train", service.job(tag)["phases"][nightly.OPS[0]]["detail"])
             self.assertEqual(service.job(tag)["phases"][nightly.OPS[0]]["state"], "queued")
+
+            # Historical halted jobs ('failed' or 'uncertain') must stop inspection immediately
+            # without mutating or saving unreachable downstream phases, so preemption still
+            # reaches the active newer nightly job.
+            old_failed_tag = "nightly-2026.12.21"
+            old_uncertain_tag = "nightly-2026.12.22"
+            now_t = nightly.now_ms()
+            old_failed_job = dict(
+                schema="af/nightly-job@1",
+                nightly_tag=old_failed_tag,
+                configuration_digest=service.digest,
+                created_unix_ms=now_t,
+                deadline_unix_ms=now_t + 3600000,
+                phases={
+                    nightly.OPS[0]: dict(
+                        intent_id=D, input_digest=D, inputs_digest=D,
+                        state="failed", started_unix_ms=now_t,
+                        detail="historical build failure", evidence=None,
+                    ),
+                },
+            )
+            old_uncertain_job = dict(
+                schema="af/nightly-job@1",
+                nightly_tag=old_uncertain_tag,
+                configuration_digest=service.digest,
+                created_unix_ms=now_t,
+                deadline_unix_ms=now_t + 3600000,
+                phases={
+                    nightly.OPS[0]: dict(
+                        intent_id=D, input_digest=D, inputs_digest=D,
+                        state="uncertain", started_unix_ms=now_t,
+                        detail="historical uncertain phase", evidence=None,
+                    ),
+                },
+            )
+            nightly.atomic(service.path(old_failed_tag), old_failed_job, "nightly-job-v1.json")
+            nightly.atomic(service.path(old_uncertain_tag), old_uncertain_job, "nightly-job-v1.json")
+            # Reset active job detail to verify preemption still annotates it past halted jobs.
+            active_job = service.job(tag)
+            active_job["phases"][nightly.OPS[0]]["detail"] = "durably queued; awaiting preemption check"
+            service.save(active_job)
+            # Even if a halted job has a synthetic downstream non-terminal phase in memory,
+            # `Service.worker()` must break on 'failed'/'uncertain' and never save/mutate it.
+            real_job_loader = service.job
+            corrupt_downstream_phase = dict(
+                intent_id=D, input_digest=D, inputs_digest=D,
+                state="queued", started_unix_ms=None,
+                detail="unreachable downstream phase", evidence=None,
+            )
+            def load_with_unreachable_downstream(job_tag):
+                loaded = real_job_loader(job_tag)
+                if job_tag in (old_failed_tag, old_uncertain_tag):
+                    loaded["phases"][nightly.OPS[1]] = dict(corrupt_downstream_phase)
+                return loaded
+            saved_tags = []
+            real_save = service.save
+            def record_save(job):
+                saved_tags.append(job["nightly_tag"])
+                return real_save(job)
+            with mock.patch.object(service, "job", side_effect=load_with_unreachable_downstream), \
+                    mock.patch.object(service, "save", side_effect=record_save):
+                self.assertEqual(
+                    service.worker(backend=mock.Mock(), preemption_lock=str(release_lock)),
+                    "preempted",
+                )
+            self.assertEqual(saved_tags, [tag])
+            self.assertIn("preempted by active release train", service.job(tag)["phases"][nightly.OPS[0]]["detail"])
+            self.assertEqual(service.job(old_failed_tag)["phases"][nightly.OPS[0]]["detail"], "historical build failure")
+            self.assertEqual(service.job(old_uncertain_tag)["phases"][nightly.OPS[0]]["detail"], "historical uncertain phase")
+            service.path(old_failed_tag).unlink()
+            service.path(old_uncertain_tag).unlink()
 
             # Once the release train exits (or crashes via SIGKILL), nightly resumes cleanly.
             os.kill(int(rline.split()[1]), signal.SIGKILL)

@@ -23,6 +23,7 @@ OPS, CONDITIONS = wire.OPERATIONS, wire.CONDITIONS
 REVERSE = {v: k for k, v in CONDITIONS.items()}
 RELEASE_PREEMPTION_LOCK_ENV = 'AF_RELEASE_TRAIN_LOCK'
 RELEASE_PREEMPTION_LOCK_NAME = 'af-release-train.lock'
+RELEASE_PREEMPTION_ACQUIRE_TIMEOUT_S = 0.2
 
 
 def default_preemption_lock_path(env=None):
@@ -30,11 +31,11 @@ def default_preemption_lock_path(env=None):
     `$XDG_STATE_HOME/af/locks/af-release-train.lock` (never directly in shared `/tmp`)."""
     source = os.environ if env is None else env
     state_home = source.get('XDG_STATE_HOME', '').strip()
-    if state_home:
+    if state_home and Path(state_home).is_absolute():
         base = Path(state_home)
     else:
         home = source.get('HOME', '').strip()
-        base = (Path(home) / '.local' / 'state') if home else (Path.home() / '.local' / 'state')
+        base = (Path(home) / '.local' / 'state') if (home and Path(home).is_absolute()) else (Path.home() / '.local' / 'state')
     return os.path.join(os.path.realpath(str(base)), 'af', 'locks', RELEASE_PREEMPTION_LOCK_NAME)
 
 
@@ -158,11 +159,13 @@ def release_train_active(preemption_lock=None):
 
 
 @contextlib.contextmanager
-def hold_release_train_lock(preemption_lock=None):
+def hold_release_train_lock(preemption_lock=None, *, acquire_timeout_s=RELEASE_PREEMPTION_ACQUIRE_TIMEOUT_S):
     """Acquire an exclusive flock on the release-train preemption lock so concurrent nightly
     workers yield cleanly while a release train is active; released automatically on exit or crash."""
     target = preemption_lock_path(preemption_lock)
     require(bool(target), 'missing release preemption lock path')
+    require(isinstance(acquire_timeout_s, (int, float)) and acquire_timeout_s >= 0,
+            'invalid release preemption acquire timeout')
     path = _validate_lock_target(target)
     dir_fd = _open_private_lock_dir(path.parent, create=True)
     fd = None
@@ -174,11 +177,21 @@ def hold_release_train_lock(preemption_lock=None):
         except OSError as error:
             raise ContractError('unsafe release preemption lock path') from error
         held = _validate_lock_fd(fd)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError as error:
-            raise executor.JournalBusy('release train lock already held') from error
+        # Retry briefly over a bounded window so a transient LOCK_SH probe from
+        # `release_train_active()` never aborts release-train acquisition with JournalBusy.
+        deadline = time.monotonic() + acquire_timeout_s
+        backoff = 0.002
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise executor.JournalBusy('release train lock already held') from error
+                time.sleep(min(backoff, remaining))
+                backoff = min(backoff * 2, 0.02)
         try:
             named = os.lstat(path.name, dir_fd=dir_fd)
         except OSError as error:
@@ -390,7 +403,9 @@ class Service:
                     job = self.job(path.stem)
                     for op in OPS:
                         phase = job['phases'].get(op)
-                        if phase is None or phase['state'] in ('done', 'failed', 'uncertain'):
+                        if phase is None or phase['state'] in ('failed', 'uncertain'):
+                            break
+                        if phase['state'] == 'done':
                             continue
                         phase['detail'] = 'preempted by active release train; phase retained'
                         self.save(job)
@@ -401,7 +416,9 @@ class Service:
                 job = self.job(path.stem)
                 for op in OPS:
                     phase = job['phases'].get(op)
-                    if phase is None or phase['state'] in ('done', 'failed', 'uncertain'):
+                    if phase is None or phase['state'] in ('failed', 'uncertain'):
+                        break
+                    if phase['state'] == 'done':
                         continue
                     resumed = phase['state'] == 'running'
                     if now_ms() > job['deadline_unix_ms']:

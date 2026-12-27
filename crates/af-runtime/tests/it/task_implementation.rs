@@ -864,7 +864,7 @@ fn forced_lease_expiry_mid_check_attempt_never_omits_check_receipt_and_recovers_
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    const LEASE_MS: u64 = 1_800;
+    const LEASE_MS: u64 = 3_000;
     let dir = tempfile::tempdir().unwrap();
     let markers = tempfile::tempdir().unwrap();
     let ready = markers.path().join("check-ready");
@@ -1187,15 +1187,32 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
     )
     .unwrap();
     let authority = CapturedTaskAuthority::new(&compiler, &host, &NoTaskDeveloper);
-    let lease = store
-        .open_task(&cas, &revision, "lost-check-writer", LEASE_MS)
+    // Run un-heartbeated plan setup under a generous 60 s lease so slow CI scheduling
+    // never races setup against the tighter execution lease below.
+    let setup_lease = store
+        .open_task(&cas, &revision, "setup-writer", 60_000)
         .unwrap();
     store
-        .propose_task_plan(&cas, &lease, &plan_id, &authority)
+        .propose_task_plan(&cas, &setup_lease, &plan_id, &authority)
         .unwrap();
-    store.admit_task_plan(&cas, &lease, &authority).unwrap();
+    store
+        .admit_task_plan(&cas, &setup_lease, &authority)
+        .unwrap();
+    store.release_task_lease(&cas, &setup_lease).unwrap();
+    let lease = store
+        .take_task_lease(&cas, &task.task_id, "lost-check-writer", LEASE_MS)
+        .unwrap();
 
     let cancellation = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let fault_injected = AtomicBool::new(false);
+    struct SignalDone<'a>(&'a AtomicBool);
+    impl Drop for SignalDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let runtime = TaskRuntime::new(&mut store, &cas, lease.clone(), &authority, &host)
         .unwrap()
         .with_cancellation(&cancellation)
@@ -1205,23 +1222,55 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
         let blocker = scope.spawn(|| {
             let until = Instant::now() + Duration::from_secs(60);
             while !ready.exists() {
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
                 assert!(Instant::now() < until, "check attempt never started");
                 std::thread::sleep(Duration::from_millis(10));
             }
             // Hold a real SQLite write lock across the lease expiry to force `lease_expired`
-            // right in the middle of the check attempt.
+            // right in the middle of the check attempt. Use an explicit busy_timeout + retry
+            // so concurrent 150 ms heartbeat renewals never cause a spurious SQLITE_BUSY panic.
             let lock = rusqlite::Connection::open(&db_path).unwrap();
-            lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-            while !cancellation.load(Ordering::Acquire) {
+            lock.busy_timeout(Duration::from_secs(5)).unwrap();
+            loop {
+                match lock.execute_batch("BEGIN IMMEDIATE") {
+                    Ok(()) => break,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked =>
+                    {
+                        if done.load(Ordering::Acquire) {
+                            return;
+                        }
+                        assert!(
+                            Instant::now() < until,
+                            "could not acquire SQLite write lock before deadline"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("failed to acquire SQLite write lock: {err}"),
+                }
+            }
+            fault_injected.store(true, Ordering::Release);
+            while !cancellation.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
                 assert!(Instant::now() < until, "writer_lost cancellation never fired");
                 std::thread::sleep(Duration::from_millis(10));
             }
             lock.execute_batch("ROLLBACK").unwrap();
         });
-        let err = runtime.execute().unwrap_err();
+        let result = {
+            let _finish = SignalDone(&done);
+            runtime.execute()
+        };
         blocker.join().unwrap();
-        err
+        result.unwrap_err()
     });
+
+    assert!(
+        fault_injected.load(Ordering::Acquire),
+        "SQLite write-lock fault injection must have run during the check attempt"
+    );
 
     assert!(error.starts_with(WRITER_LOST), "{error}");
     assert!(runtime.writer_lost());

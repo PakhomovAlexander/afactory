@@ -107,6 +107,9 @@ def extract_diagnostics_dir(arguments, env=None):
     directory, rest, index = None, [], 0
     while index < len(arguments):
         argument = arguments[index]
+        if argument == '--':
+            rest.extend(arguments[index:])
+            break
         if argument == '--diagnostics-dir':
             if index + 1 == len(arguments) or not arguments[index + 1].strip():
                 raise SystemExit('nextest-gate.py: --diagnostics-dir needs a path')

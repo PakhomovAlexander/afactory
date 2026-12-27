@@ -1129,9 +1129,11 @@ fn shared_store_lock_contention_allows_dedicated_connection_lease_renewal() {
             let sqlite_lock = write_lock(&path);
             holder_barrier.wait();
             std::thread::sleep(Duration::from_millis(250));
+            let released_at = Instant::now();
             sqlite_lock.execute_batch("ROLLBACK").unwrap();
             // Keep the shared Rust mutex held while the dedicated connection commits renewal.
             std::thread::sleep(Duration::from_millis(250));
+            released_at
         });
 
         both_locked.wait();
@@ -1139,16 +1141,16 @@ fn shared_store_lock_contention_allows_dedicated_connection_lease_renewal() {
         // either the shared mutex or the SQLite write lock.
         let observed = dedicated.task_lease_state(&lease).unwrap();
         assert_eq!(observed, original_until);
-        let started = Instant::now();
         dedicated
             .renew_task_lease(&f.cas, &lease, 2_000_000)
             .unwrap();
+        let renewed_at = Instant::now();
+        let renewed = dedicated.task_lease_state(&lease).unwrap();
+        let released_at = holder.join().unwrap();
         assert!(
-            started.elapsed() >= Duration::from_millis(200),
+            renewed_at >= released_at,
             "dedicated renewal waited out the SQLite write lock"
         );
-        let renewed = dedicated.task_lease_state(&lease).unwrap();
-        holder.join().unwrap();
         renewed
     });
 
