@@ -1448,10 +1448,13 @@ fn transcript_classifies_disallowed_items_and_code_mode_writes_and_preserves_usa
         "web_search",
         "future_unknown_tool",
     ] {
+        let item_line = format!(
+            r#"{{"type":"item.completed","item":{{"id":"item_1","type":"{item_type}"}}}}"#
+        );
         let jsonl = format!(
             "{}\n{}\n{}\n{}\n",
             r#"{"type":"turn.started"}"#,
-            format!(r#"{{"type":"item.completed","item":{{"id":"item_1","type":"{item_type}"}}}}"#),
+            item_line,
             r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"accepted\":true}"}}"#,
             r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":30}}"#,
         );
