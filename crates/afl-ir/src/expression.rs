@@ -172,14 +172,13 @@ impl<'s> Compiler<'s> {
             }
             value.ty = ty.clone();
         }
-        expect(&value, ty, expression.span)?;
-        let mut value = Self::coerce(value, ty);
         Self::resolve_empty_type(&mut value, ty);
-        Ok(value)
+        expect(&value, ty, expression.span)?;
+        Ok(Self::coerce(value, ty))
     }
 
     fn resolve_empty_type(value: &mut Value, ty: &Type) {
-        resolve_empty(&mut value.ty, ty);
+        resolve_empty(&mut value.ty, ty, &value.expression);
         if let Some(fields) = ty.fields() {
             for (name, field) in &mut value.fields {
                 if let Some(ty) = fields.get(name) {
@@ -657,21 +656,41 @@ fn string_domain(domain: &str) -> bool {
     matches!(domain, catalog::REPO | catalog::SHA | catalog::BRANCH)
 }
 
-fn resolve_empty(ty: &mut Type, declared: &Type) {
+fn resolve_empty(ty: &mut Type, declared: &Type, expression: &Json) {
     match (ty, declared) {
-        (ty @ Type::Empty, declared) => *ty = declared.clone(),
-        (Type::List(item), Type::List(declared))
-        | (Type::Optional(item), Type::Optional(declared)) => resolve_empty(item, declared),
+        (Type::List(item), Type::List(declared)) => {
+            if let Some(items) = expression["list"].as_array() {
+                if items.is_empty() && **item == Type::Empty {
+                    item.clone_from(declared);
+                }
+                for expression in items {
+                    resolve_empty(item, declared, expression);
+                }
+            }
+        }
+        (Type::Optional(item), Type::Optional(declared)) => {
+            if **item == Type::Empty && expression.get("literal").is_some_and(Json::is_null) {
+                item.clone_from(declared);
+            } else if let Some(inner) = expression.get("some") {
+                resolve_empty(item, declared, inner);
+            }
+        }
         (Type::Tuple(items), Type::Tuple(declared)) => {
-            for (item, declared) in items.iter_mut().zip(declared) {
-                resolve_empty(item, declared);
+            if let Some(expressions) = expression["tuple"].as_array() {
+                for ((item, declared), expression) in
+                    items.iter_mut().zip(declared).zip(expressions)
+                {
+                    resolve_empty(item, declared, expression);
+                }
             }
         }
         (Type::Record(fields) | Type::Schema(_, fields), declared) => {
             if let Some(declared) = declared.fields() {
                 for (name, field) in fields {
-                    if let Some(declared) = declared.get(name) {
-                        resolve_empty(field, declared);
+                    if let (Some(declared), Some(expression)) =
+                        (declared.get(name), expression["record"].get(name))
+                    {
+                        resolve_empty(field, declared, expression);
                     }
                 }
             }
@@ -694,10 +713,13 @@ pub fn valid_refined_string(domain: &str, value: &str) -> bool {
             .split_once('/')
             .is_some_and(|(owner, repo)| segment(owner) && segment(repo)),
         catalog::BRANCH => {
-            value.split('/').all(|part| {
-                segment(part) && !part.starts_with(['.', '-']) && !part.ends_with(".lock")
-            }) && !value.contains("..")
+            value != "HEAD"
+                && !value.starts_with('-')
+                && !value.contains("..")
                 && !value.ends_with('.')
+                && value
+                    .split('/')
+                    .all(|part| segment(part) && !part.starts_with('.') && !part.ends_with(".lock"))
         }
         "@std/types@1.Email" => {
             value.len() <= 254
@@ -713,11 +735,11 @@ pub fn valid_refined_string(domain: &str, value: &str) -> bool {
                         && domain.contains('.')
                         && domain.split('.').all(|label| {
                             !label.is_empty()
-                                && label.chars().count() <= 63
                                 && !label.starts_with('-')
                                 && !label.ends_with('-')
                                 && label.chars().all(|c| c.is_alphanumeric() || c == '-')
                         })
+                        && valid_email_domain_length(domain)
                 })
         }
         "@std/types@1.Slug" => {
@@ -732,6 +754,19 @@ pub fn valid_refined_string(domain: &str, value: &str) -> bool {
         "@std/types@1.DateIso" => valid_date_iso(value),
         _ => false,
     }
+}
+
+fn valid_email_domain_length(domain: &str) -> bool {
+    // A nonnumeric suffix keeps URL parsing from treating the domain as IPv4.
+    let Ok(url::Host::Domain(ascii)) = url::Host::parse(&format!("{domain}.a")) else {
+        return false;
+    };
+    ascii.strip_suffix(".a").is_some_and(|domain| {
+        domain.len() <= 253
+            && domain
+                .split('.')
+                .all(|label| !label.is_empty() && label.len() <= 63)
+    })
 }
 
 fn valid_date_iso(value: &str) -> bool {
@@ -773,17 +808,37 @@ fn annotations_fill_only_empty_parts_of_inferred_types() {
         Type::scalar("Text"),
         Type::scalar("Identifier"),
     );
-    for (inferred, declared, resolved) in [
-        (list(Type::Empty), list(int.clone()), list(int.clone())),
+    for (inferred, declared, expression, resolved) in [
+        (
+            list(Type::Empty),
+            list(int.clone()),
+            json!({"list": []}),
+            list(int.clone()),
+        ),
         (
             record(list(Type::Empty), identifier.clone()),
             record(list(int.clone()), text.clone()),
+            json!({"record": {"items": {"list": []}, "label": {"ref": "run.id"}}}),
             record(list(int), identifier.clone()),
         ),
-        (identifier.clone(), text, identifier),
+        (
+            identifier.clone(),
+            text,
+            json!({"ref": "run.id"}),
+            identifier,
+        ),
     ] {
         let mut ty = inferred;
-        resolve_empty(&mut ty, &declared);
+        resolve_empty(&mut ty, &declared, &expression);
         assert_eq!(ty, resolved);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn email_checks_ascii_domain_length() {
+    let label = "a".repeat(63);
+    let email = |last| format!("a@é.{label}.{label}.{label}.{}", "a".repeat(last));
+    assert!(valid_refined_string("@std/types@1.Email", &email(53)));
+    assert!(!valid_refined_string("@std/types@1.Email", &email(54)));
 }

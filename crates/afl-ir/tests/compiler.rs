@@ -34,8 +34,8 @@ workflow hook_write {
 "#;
     for event in ["on_step_start", "on_step_complete", "on_error"] {
         for region in [
-            "step batch = parallel(max_concurrency: 2) { work: call ready(), peer: call ready() }",
-            "step batch = parallel(max_concurrency: 2) { work: optional(grace: 1s) call ready(), peer: call ready() }",
+            "step batch = parallel(max_concurrency: 2) {\n  work: call ready()\n  peer: call ready()\n}",
+            "step batch = parallel(max_concurrency: 2) {\n  work: optional(grace: 1s) call ready()\n  peer: call ready()\n}",
             "step batch = for_each item in in.items with (max_items: 2, parallel: 2) {\n  step work = call ready()\n  yield work\n}",
         ] {
             let source = source.replace("EVENT", event).replace("REGION", region);
@@ -95,6 +95,56 @@ workflow hook_guard {
         verify(&source.replace("FILTER", ""));
         verify(&source.replace("FILTER", "true"));
         reject(&source.replace("FILTER", "in.enabled"), "E0401");
+    }
+}
+
+#[test]
+fn annotated_tuple_resolves_empty_literals() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_tuple {
+  let pair: (List<Int>, Optional<Text>) = ([], none)
+}
+"#,
+    );
+    assert_eq!(
+        artifact.ir.opcodes[0].operands["ty"],
+        serde_json::json!({
+            "kind": "tuple",
+            "value": [
+                {"kind": "list", "value": {"kind": "scalar", "value": "Int"}},
+                {"kind": "optional", "value": {"kind": "scalar", "value": "Text"}}
+            ]
+        })
+    );
+}
+
+#[test]
+fn annotation_preserves_the_inferred_type_of_empty_indexing() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_index {
+  let inferred = [][0]
+  let x: Int = [][0]
+}
+"#,
+    );
+    let ops = &artifact.ir.opcodes;
+    assert_eq!(ops[0].operands["ty"], serde_json::json!({"kind": "empty"}));
+    assert_eq!(ops[0].operands, ops[1].operands);
+}
+
+#[test]
+fn branch_literals_follow_git_name_rules() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow branch_names {
+  let branch_name: git.Branch = "feature/-v1"
+}
+"#;
+    verify(source);
+    for name in ["HEAD", "-feature"] {
+        reject(&source.replace("feature/-v1", name), "E0201");
     }
 }
 
@@ -1754,6 +1804,21 @@ workflow simple_v4 {
             "unexpected refusal error for {legacy}: {err}"
         );
     }
+}
+
+#[test]
+fn an_obligation_is_part_of_the_identity_ir() {
+    let artifact = verify(
+        r#"afl 1
+workflow obliged {
+  obligation release(on: always) { let witness = true }
+  outputs { ok: true }
+}
+"#,
+    );
+    let current = serde_json::to_string(&artifact.ir).unwrap();
+    let parsed = afl_ir::Ir::parse_identity(&current).unwrap();
+    assert!(parsed.opcodes.iter().any(|op| op.op == "obligation"));
 }
 
 #[test]

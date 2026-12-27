@@ -3,6 +3,10 @@ use serde_json::{Value, json};
 
 /// Runs one case per input set and asserts whether the simulator accepts it.
 fn check(workflow: &str, inputs: &[(Value, bool)]) {
+    check_with_policy(workflow, json!({}), inputs);
+}
+
+fn check_with_policy(workflow: &str, policy: Value, inputs: &[(Value, bool)]) {
     let cases: Vec<_> = inputs
         .iter()
         .enumerate()
@@ -23,7 +27,7 @@ fn check(workflow: &str, inputs: &[(Value, bool)]) {
         "schema": "afl/sim-suite@1",
         "scenario": "language_inputs.afl",
         "mocks_mode": "strict",
-        "policy": {},
+        "policy": policy,
         "trust": {"owners": {}},
         "cases": cases
     });
@@ -50,15 +54,24 @@ fn refined_string_inputs_follow_their_domain() {
         "slug": "release-2",
         "date": "2000-02-29"
     });
-    let mut inputs = vec![(valid.clone(), true)];
+    let mut nested_hyphen = valid.clone();
+    nested_hyphen["branch_name"] = json!("feature/-v1");
+    let mut inputs = vec![(valid.clone(), true), (nested_hyphen, true)];
+    let longest_label = format!("a@{}.org", "é".repeat(57));
     let longest_local = format!("{}@example.org", "é".repeat(32));
-    for email in ["É.a!#$%&'*+/=?^_`{|}~-@example.org", longest_local.as_str()] {
+    for email in [
+        "É.a!#$%&'*+/=?^_`{|}~-@example.org",
+        longest_label.as_str(),
+        longest_local.as_str(),
+    ] {
         let mut case = valid.clone();
         case["email"] = json!(email);
         inputs.push((case, true));
     }
     let too_long_local = format!("{}a@example.org", "é".repeat(32));
+    let too_long_idn_label = format!("a@{}.org", "é".repeat(58));
     for (field, invalid) in [
+        ("branch_name", "HEAD"),
         ("branch_name", "-feature"),
         ("branch_name", "feature.lock"),
         ("email", "user@"),
@@ -68,6 +81,7 @@ fn refined_string_inputs_follow_their_domain() {
         ("email", "a..b@example.org"),
         ("email", "ab.@example.org"),
         ("email", too_long_local.as_str()),
+        ("email", too_long_idn_label.as_str()),
         ("slug", "Release"),
         ("date", "1900-02-29"),
     ] {
@@ -171,4 +185,35 @@ workflow commits {
             ),
         ],
     );
+}
+
+#[test]
+fn evaluated_and_explicit_inputs_validate_identifiers() {
+    for (ty, expression) in [
+        ("Identifier", "policy.allowed_metrics[0]"),
+        ("Optional<Identifier>", "some(policy.allowed_metrics[0])"),
+    ] {
+        let source = format!(
+            r#"afl 1
+workflow checked_inputs {{
+  inputs {{ id: {ty} = {expression} }}
+  outputs {{ id: in.id }}
+}}
+"#,
+        );
+        check_with_policy(
+            &source,
+            json!({"allowed_metrics": ["two words"]}),
+            &[
+                (json!({"id": "two words"}), false),
+                (json!({}), false),
+                (json!({"id": "hits"}), true),
+            ],
+        );
+        check_with_policy(
+            &source,
+            json!({"allowed_metrics": ["hits"]}),
+            &[(json!({}), true)],
+        );
+    }
 }

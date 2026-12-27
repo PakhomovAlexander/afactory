@@ -1304,7 +1304,11 @@ fn fields(
                 .map_err(|_| fail("E0803", format!("invalid value for {name}")))?
         } else if !decl["default"].is_null() {
             let default = eval(&decl["default"]["expression"], scope, "")?;
-            if !typed(&default, &decl["type"], true) {
+            if !afl_ir::runtime::valid_evaluated_input(
+                &default,
+                &decl["type"],
+                values::validate_input_scalar,
+            ) {
                 return Err(fail("E0803", format!("invalid value for {name}")).into());
             }
             default

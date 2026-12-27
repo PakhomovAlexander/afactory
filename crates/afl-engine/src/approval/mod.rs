@@ -54,6 +54,8 @@ pub enum Error {
     Expired,
     #[error("AFL decision expired")]
     PendingExpired,
+    #[error("AFL decision expired")]
+    PendingExpiry(Box<DecisionKey>, i64),
     #[error("AFL decision binding differs from the prepared or current consumer")]
     Binding,
     #[error("AFL secure nonce generation failed")]
@@ -66,6 +68,15 @@ pub enum Error {
     Toml(#[from] toml::de::Error),
     #[error(transparent)]
     Canonical(#[from] af_contracts::canonical_json::CanonicalError),
+}
+
+impl Error {
+    pub(crate) fn at_decision(self, key: &DecisionKey, now_ms: i64) -> Self {
+        match self {
+            Self::PendingExpired => Self::PendingExpiry(Box::new(key.clone()), now_ms),
+            error => error,
+        }
+    }
 }
 
 /// Current host authority for one API call. The revocation set is an additive
@@ -431,7 +442,7 @@ impl PreparedDecision {
         Ok(())
     }
 
-    fn verify_inner(
+    pub(crate) fn verify_inner(
         &self,
         choice: &str,
         receipt: &SignedDecision,
@@ -815,7 +826,7 @@ fn prepare_inner(
                 return Ok(None);
             };
             let (current, status) = inspect(store, &key)?;
-            proposed.preimage.nonce = key.nonce;
+            proposed.preimage.nonce = key.nonce.clone();
             proposed.issued_at_ms = current.issued_at_ms;
             if let Some(ttl_ms) = ttl_ms {
                 proposed.preimage.expires_at_ms = Int(current
@@ -832,7 +843,9 @@ fn prepare_inner(
                 if status == DecisionStatus::Pending {
                     current.check_observed_issuance(issued_at_ms)?;
                 }
-                current.check_pending_expiry(&status, admission.now_ms)?;
+                current
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(&key, admission.now_ms))?;
                 if status != DecisionStatus::Denied {
                     current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
                 }

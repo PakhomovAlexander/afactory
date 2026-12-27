@@ -570,7 +570,7 @@ impl<'s> Compiler<'s> {
                         "memory writes are forbidden inside optional parallel arms",
                     ));
                 }
-                if scope.deferred_outbox {
+                if scope.deferred_outbox || scope.concurrent_depth > 0 {
                     return Err(error(
                         "E0407",
                         span,

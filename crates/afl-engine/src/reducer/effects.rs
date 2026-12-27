@@ -25,7 +25,7 @@ use crate::{
     migration::verify::resolve_frame,
     publication::{self, PublicationTiming},
     storage::{
-        AttemptBudget, DecisionKey, DecisionStatus, EffectKey, EffectRequest, EffectState,
+        AttemptBudget, ConsumerBinding, DecisionStatus, EffectKey, EffectRequest, EffectState,
         FrameKey, MemoryScopeKey, MigrationRecord, MonitorEpochState, Reservation, Store,
     },
 };
@@ -314,7 +314,12 @@ impl Reducer<'_> {
             obj.insert("_root_suite_frame".into(), Value::String(root));
         }
         if publication::owns_effect(&run.pin_digest, effect) {
-            return check_publication_arguments(step, &frame, &arguments, effect);
+            if frame != effect.frame {
+                return Err(Error::Invalid(
+                    "publication arguments differ from pinned source call",
+                ));
+            }
+            return check_publication_arguments(step, &arguments, &effect.consumer);
         }
         let cancellation = AtomicBool::new(false);
         let mut call = make_call(
@@ -348,16 +353,15 @@ impl Reducer<'_> {
 
 fn check_publication_arguments(
     step: Step<'_>,
-    frame: &FrameKey,
     arguments: &Value,
-    effect: &EffectRequest,
+    consumer: &ConsumerBinding,
 ) -> Result<()> {
     let invalid = Error::Invalid("publication arguments differ from pinned source call");
-    let stored: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+    let stored: Value = serde_json::from_slice(&consumer.args_jcs)?;
     let fields = step.operands["args"]
         .as_object()
         .ok_or(Error::Invalid("compiled publication argument types"))?;
-    if frame != &effect.frame || step.operands["operation"] != effect.consumer.op_id {
+    if step.operands["operation"] != consumer.op_id {
         return Err(invalid);
     }
     let original = stored["business_args"]
@@ -365,10 +369,7 @@ fn check_publication_arguments(
         .ok_or(Error::Invalid("recorded publication arguments"))?;
     for (name, field) in fields {
         let value = &arguments[name];
-        if name == "review_summary"
-            && effect.consumer.op_id == publication::MERGE
-            && value.is_null()
-        {
+        if name == "review_summary" && consumer.op_id == publication::MERGE && value.is_null() {
             continue;
         }
         let ty = field.get("ty").unwrap_or(&field["type"]);
@@ -385,7 +386,7 @@ fn check_publication_arguments(
     if original.keys().any(|name| {
         !(fields.contains_key(name)
             || matches!(name.as_str(), "protected_paths" | "sponsors")
-            || name == "pr_body_digest" && effect.consumer.op_id == publication::MERGE)
+            || name == "pr_body_digest" && consumer.op_id == publication::MERGE)
     }) {
         return Err(invalid);
     }
@@ -785,7 +786,16 @@ impl Reducer<'_> {
         };
         exec.with_admission(store, |store, admission, _| {
             let (_, status) = approval::inspect(store, &key)?;
-            prepared.check_pending_expiry(&status, admission.now_ms)?;
+            if status == DecisionStatus::Revoked {
+                return Err(Error::Waiting(key));
+            }
+            prepared
+                .check_pending_expiry(&status, admission.now_ms)
+                .map_err(|error| error.at_decision(&key, admission.now_ms))?;
+            let settled = matches!(
+                status,
+                DecisionStatus::Consumed { .. } | DecisionStatus::Denied
+            );
             // Preparation skips the quorum check for a recorded denial.
             if status == DecisionStatus::Denied {
                 match approval::check_spec_quorum(&spec, &exec.run, admission) {
@@ -795,12 +805,22 @@ impl Reducer<'_> {
                     result => result?,
                 }
             }
+            let response = if settled {
+                recorded_response(store, &key)?
+            } else {
+                response
+            };
             let Some(response) = response else {
                 return Err(Error::Waiting(key));
             };
-            let approved =
-                prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
-            if !approved {
+            let approved = prepared.verify_inner(
+                &response.choice,
+                &response.receipt,
+                &exec.run,
+                admission,
+                !settled,
+            )?;
+            if !approved && !settled {
                 let signed = canonical(&response.receipt)?;
                 store.deny_decision(&key, admission.now_ms, &signed)?;
             }
@@ -909,16 +929,7 @@ impl Reducer<'_> {
         } else {
             let path = string(&endorsed["ref"])?;
             let value = self.eval(endorsed, &nested)?;
-            let key = DecisionKey {
-                run_id: exec.run.run_id.clone(),
-                frame: state.frame(path)?,
-                step_id: path
-                    .rsplit('/')
-                    .next()
-                    .ok_or(Error::Invalid("decision step"))?
-                    .into(),
-                nonce: string(&value["$nonce"])?.into(),
-            };
+            let key = super::decision::bound_key(&exec.run.run_id, path, state, &value)?;
             let (prepared, _) = approval::inspect(store, &key)?;
             let response = match recorded_response(store, &key)? {
                 Some(response) => Some(response),
@@ -929,10 +940,42 @@ impl Reducer<'_> {
                     return Err(Error::Invalid("decision choice changed"));
                 }
                 Some((key, response))
-            } else if publication.is_some() {
-                let now_ms = timing.sample().map_err(publication_error)?.now_ms;
-                let (prepared, status) = approval::inspect(store, &key)?;
-                prepared.check_pending_expiry(&status, now_ms)?;
+            } else if let (Some(sink), Some(deadline)) = (publication, publication_deadline) {
+                let (pending, status) = store.decision(&key)?.ok_or(approval::Error::Binding)?;
+                if status == DecisionStatus::Pending {
+                    let choice = match operation {
+                        publication::OPEN => "open_pr",
+                        publication::MERGE => "merge",
+                        _ => return Err(approval::Error::Binding.into()),
+                    };
+                    if value["choice"] != choice {
+                        return Err(approval::Error::Binding.into());
+                    }
+                    prepared
+                        .signing_bytes(choice)
+                        .map_err(|_| approval::Error::Binding)?;
+                    check_publication_arguments(step, &arguments, &pending.consumer)
+                        .map_err(|_| approval::Error::Binding)?;
+                    let gate = publication_gate(ops, state, &call)?;
+                    let live = timing.sample().map_err(publication_error)?;
+                    sink.check_pending_consumer(&publication::PendingConsumer {
+                        store,
+                        call: PublicationCall {
+                            call: &call,
+                            gate: gate.as_ref(),
+                            timing: &timing,
+                            deadline,
+                        },
+                        prepared: &prepared,
+                        admission: live.admission(),
+                    })?;
+                    // The host may have answered slowly, and another process may have voted.
+                    let now_ms = timing.sample().map_err(publication_error)?.now_ms;
+                    let (_, status) = approval::inspect(store, &key)?;
+                    prepared
+                        .check_pending_expiry(&status, now_ms)
+                        .map_err(|error| error.at_decision(&key, now_ms))?;
+                }
                 return Err(Error::DecisionRequired(path.into()));
             } else {
                 missing_endorsement = Some((key, path, value));
@@ -955,21 +998,28 @@ impl Reducer<'_> {
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
             let gate = publication_gate(ops, state, &call)?;
             let live = timing.sample().map_err(publication_error)?;
-            let value = sink.publish(
-                store,
-                &PublicationCall {
-                    call: &call,
-                    gate: gate.as_ref(),
-                    timing: &timing,
-                    deadline,
-                },
-                publication::Approval {
-                    key,
-                    choice: &response.choice,
-                    signed: &response.receipt,
-                },
-                &live.admission(),
-            )?;
+            let value = sink
+                .publish(
+                    store,
+                    &PublicationCall {
+                        call: &call,
+                        gate: gate.as_ref(),
+                        timing: &timing,
+                        deadline,
+                    },
+                    publication::Approval {
+                        key,
+                        choice: &response.choice,
+                        signed: &response.receipt,
+                    },
+                    &live.admission(),
+                )
+                .map_err(|error| match error {
+                    Error::Approval(error) => error
+                        .at_decision(key, timing.last_now_ms().unwrap_or(live.now_ms))
+                        .into(),
+                    error => error,
+                })?;
             return result(step, &call, value);
         }
         if missing_endorsement.is_none()
@@ -1028,7 +1078,9 @@ impl Reducer<'_> {
                 prepared
                     .signing_bytes(choice)
                     .map_err(|_| approval::Error::Binding)?;
-                prepared.check_pending_expiry(&status, now_ms)?;
+                prepared
+                    .check_pending_expiry(&status, now_ms)
+                    .map_err(|error| error.at_decision(&key, now_ms))?;
             }
             return Err(Error::DecisionRequired(path.into()));
         }
@@ -1080,7 +1132,7 @@ impl Reducer<'_> {
             )
             .map_err(|err| match err {
                 approval::Error::Store(err) => Error::Store(err),
-                err => err.into(),
+                err => err.at_decision(key, admission.now_ms).into(),
             })? {
                 approval::Outcome::Approved(reservation) => Ok(reservation),
                 approval::Outcome::Denied => Err(Error::Invalid("decision denied effect")),
@@ -1259,7 +1311,13 @@ impl Reducer<'_> {
                         }
                         // An adapter error cannot settle a pending decision.
                         if source.stops_teardown()
-                            && !matches!(source, Error::Approval(approval::Error::PendingExpired))
+                            && !matches!(
+                                source,
+                                Error::Approval(
+                                    approval::Error::PendingExpired
+                                        | approval::Error::PendingExpiry(..)
+                                )
+                            )
                         {
                             return Err(source);
                         }
@@ -1323,6 +1381,13 @@ impl Reducer<'_> {
                     store.record_provider_failure(&effect.key, usage)?;
                 } else {
                     store.note_unknown(&effect.key)?;
+                }
+                if !launch && adapter.is_some() {
+                    // The recorded effect decides on resume, also if another process completed it.
+                    return Err(Error::UncertainDispatch {
+                        frame: frame.as_str().into(),
+                        source: Box::new(err),
+                    });
                 }
                 Err(err)
             }

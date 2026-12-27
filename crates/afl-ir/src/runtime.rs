@@ -24,9 +24,11 @@ pub fn unwrap_some(value: &Value) -> Option<&Value> {
 }
 
 pub fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
-    let spec = &ty["value"];
-    match ty["kind"].as_str().unwrap_or("") {
-        "scalar" => match spec.as_str().unwrap_or("") {
+    typed_with(
+        value,
+        ty,
+        strict,
+        &|value, ty| match ty["value"].as_str().unwrap_or("") {
             "Bool" => value.is_boolean(),
             "Int" | "Duration" => value.as_i64().is_some(),
             "Timestamp" => {
@@ -49,20 +51,43 @@ pub fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
                 .as_str()
                 .is_some_and(|text| crate::valid_refined_string(domain, text)),
         },
+    )
+}
+
+/// Checks an evaluated input in runtime form using the input decoder's scalar rules.
+pub fn valid_evaluated_input(
+    value: &Value,
+    ty: &Value,
+    validate_scalar: fn(&Value, &Value) -> Result<(), &'static str>,
+) -> bool {
+    typed_with(value, ty, true, &|value, ty| {
+        validate_scalar(value, ty).is_ok()
+    })
+}
+
+fn typed_with(
+    value: &Value,
+    ty: &Value,
+    strict: bool,
+    validate_scalar: &impl Fn(&Value, &Value) -> bool,
+) -> bool {
+    let spec = &ty["value"];
+    let typed = |value: &Value, ty: &Value| typed_with(value, ty, strict, validate_scalar);
+    match ty["kind"].as_str().unwrap_or("") {
+        "scalar" => validate_scalar(value, ty),
         "list" => value
             .as_array()
-            .is_some_and(|items| items.iter().all(|item| typed(item, spec, strict))),
+            .is_some_and(|items| items.iter().all(|item| typed(item, spec))),
         "optional" => {
             value.is_null()
-                || unwrap_some(value).is_some_and(|inner| typed(inner, spec, strict))
-                || (!strict && typed(value, spec, strict))
+                || unwrap_some(value).is_some_and(|inner| typed(inner, spec))
+                || (!strict && typed(value, spec))
         }
         "tuple" => spec
             .as_array()
             .zip(value.as_array())
             .is_some_and(|(types, values)| {
-                types.len() == values.len()
-                    && types.iter().zip(values).all(|(t, v)| typed(v, t, strict))
+                types.len() == values.len() && types.iter().zip(values).all(|(t, v)| typed(v, t))
             }),
         "record" | "schema" => {
             let fields = if ty["kind"] == "schema" {
@@ -77,12 +102,12 @@ pub fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
                     (!strict || fields.keys().all(|key| values.contains_key(key)))
                         && values
                             .iter()
-                            .all(|(k, v)| fields.get(k).is_some_and(|t| typed(v, t, strict)))
+                            .all(|(k, v)| fields.get(k).is_some_and(|t| typed(v, t)))
                 })
         }
         "union" => spec
             .as_array()
-            .is_some_and(|variants| union_arm(value, variants, strict).is_some()),
+            .is_some_and(|variants| union_arm_with(value, variants, typed).is_some()),
         "empty" => value.is_null(),
         _ => false,
     }
@@ -93,12 +118,20 @@ pub fn union_arm<'a>(
     variants: &'a [Value],
     strict: bool,
 ) -> Option<(&'a Value, &'a Value)> {
+    union_arm_with(value, variants, |value, ty| typed(value, ty, strict))
+}
+
+fn union_arm_with<'a>(
+    value: &'a Value,
+    variants: &'a [Value],
+    typed: impl Fn(&Value, &Value) -> bool,
+) -> Option<(&'a Value, &'a Value)> {
     if let Some(tag) = value.get("type")
         && let Some(inner) = value.get("value")
         && value.as_object()?.len() == 2
     {
         if let Some(ty) = variants.iter().find(|ty| *ty == tag) {
-            return typed(inner, ty, strict).then_some((ty, inner));
+            return typed(inner, ty).then_some((ty, inner));
         }
         if tag.get("kind").is_some() {
             return None;
@@ -106,7 +139,7 @@ pub fn union_arm<'a>(
     }
     // Historical fixtures could use bare values. Text is the default
     // for a bare string that also spells a more specific scalar.
-    let mut matching = variants.iter().filter(|ty| typed(value, ty, strict));
+    let mut matching = variants.iter().filter(|ty| typed(value, ty));
     let first = matching.next()?;
     if first["kind"] == "scalar" && first["value"] == "Text" {
         return Some((first, value));

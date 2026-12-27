@@ -6,9 +6,10 @@ use std::cell::RefCell;
 use afl_ir::{Ir, OwnerGroups};
 
 use super::{
-    Checkpoint, Cleanup, Control, Error, Program, Reducer, Result, RunBinding, State, Step,
-    effects::inline_approval, execution::AdmittedExecution, is_step_hook_event,
-    read_step_hook_filter, record_teardown_failure, step_hook_in_scope,
+    Checkpoint, Cleanup, Control, DrainHook, Error, Obligation, Program, Reducer, Result,
+    RunBinding, State, Step, check_teardown_registration, effects::inline_approval,
+    execution::AdmittedExecution, is_step_hook_event, read_step_hook_filter,
+    record_teardown_failure, step_hook_in_scope, terminal_kind,
 };
 use crate::{
     approval, publication,
@@ -33,7 +34,8 @@ pub(super) struct BindingReplay<'a> {
     pub(super) store: &'a Store,
     pub(super) effects: &'a [RunEffectRecord],
     pub(super) target: &'a EffectRequest,
-    pub(super) obligations: RefCell<Vec<FrameKey>>,
+    pub(super) obligations: RefCell<Vec<Obligation>>,
+    pub(super) drain_hooks: RefCell<Vec<DrainHook>>,
     pub(super) cleanups: RefCell<Vec<Cleanup>>,
     pub(super) hooks: RefCell<Vec<(String, String, State)>>,
 }
@@ -81,6 +83,18 @@ impl BindingReplay<'_> {
     }
 }
 
+impl BindingReplay<'_> {
+    fn restore_registrations(&self, checkpoint: &mut Checkpoint) {
+        self.obligations
+            .borrow_mut()
+            .append(&mut checkpoint.obligations);
+        self.drain_hooks
+            .borrow_mut()
+            .append(&mut checkpoint.drain_hooks);
+        self.cleanups.borrow_mut().append(&mut checkpoint.cleanups);
+    }
+}
+
 impl SourceExecution<'_> {
     pub(crate) fn check_consumer(
         &self,
@@ -123,6 +137,7 @@ impl SourceExecution<'_> {
                 effects,
                 target,
                 obligations: RefCell::new(Vec::new()),
+                drain_hooks: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
                 hooks: RefCell::new(Vec::new()),
             }),
@@ -143,27 +158,56 @@ impl Reducer<'_> {
             .hooks
             .borrow_mut()
             .retain(|(_, event, _)| !is_step_hook_event(event));
-        let run_id = &replay.source.binding.run.run_id;
-        for frame in replay.obligations.borrow().iter() {
-            if replay
-                .store
-                .obligation_settled(run_id, frame)?
-                .unwrap_or(false)
-            {
-                state.settled_obligations.insert(frame.clone());
-            }
-        }
-        let pop_cleanup = || replay.cleanups.borrow_mut().pop();
         let mut first_failure = None;
-        while let Some(Cleanup { path, mut captured }) = pop_cleanup() {
-            captured.settled.extend(state.settled.iter().cloned());
-            captured
-                .settled_obligations
-                .extend(state.settled_obligations.iter().cloned());
-            match self.cleanup(ops, &path, &mut captured, &mut None) {
-                Err(Error::Invalid(REACHED_CALL)) => return Ok(()),
-                result => record_teardown_failure(&mut first_failure, result)?,
+        let drain_frame = FrameKey::new("fk1:$drain")?;
+        let kind = terminal_kind(&terminal);
+        let mut drain_hooks = replay.drain_hooks.take().into_iter();
+        // Follow the order of `Program::reduce`: a body can register more teardown work.
+        loop {
+            let result = if let Some(DrainHook { path, mut captured }) = drain_hooks.next() {
+                check_teardown_registration(ops, &path, "hook")?;
+                let filter = ops
+                    .iter()
+                    .find(|op| op.path == path)
+                    .map(|op| &op.operands["filter"])
+                    .filter(|filter| !filter.is_null());
+                let fires = match filter {
+                    Some(filter) => self.eval(filter, &captured).map(|value| value == true),
+                    None => Ok(true),
+                };
+                match fires {
+                    Ok(false) => continue,
+                    Ok(true) => {
+                        captured.hook_trigger = Some(drain_frame.clone());
+                        match self.block(ops, &path, &mut captured, &mut None) {
+                            Ok(Control::Next) => Ok(()),
+                            Ok(_) => Err(Error::Invalid("event hook exit")),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            } else if !replay.drain_hooks.borrow().is_empty() {
+                drain_hooks = replay.drain_hooks.take().into_iter();
+                continue;
+            } else if let Some(obligation) = { replay.obligations.borrow_mut().pop() } {
+                if obligation.on_mode != "always" && obligation.on_mode != kind {
+                    continue;
+                }
+                check_teardown_registration(ops, &obligation.path, "obligation")?;
+                self.replay_obligation(ops, replay, obligation, state)
+            } else if let Some(Cleanup { path, mut captured }) =
+                { replay.cleanups.borrow_mut().pop() }
+            {
+                captured.inherit_settlement(state);
+                self.cleanup(ops, &path, &mut captured, &mut None)
+            } else {
+                break;
+            };
+            if matches!(result, Err(Error::Invalid(REACHED_CALL))) {
+                return Ok(());
             }
+            record_teardown_failure(&mut first_failure, result)?;
         }
         if matches!(terminal?, Control::Next)
             && let Some(error) = first_failure
@@ -173,6 +217,51 @@ impl Reducer<'_> {
         Err(Error::Invalid(
             "source call was not reached during binding replay",
         ))
+    }
+
+    fn replay_obligation(
+        &self,
+        ops: &[Step<'_>],
+        replay: &BindingReplay<'_>,
+        obligation: Obligation,
+        state: &mut State,
+    ) -> Result<()> {
+        let Obligation {
+            path,
+            name,
+            frame,
+            mut captured,
+            ..
+        } = obligation;
+        let run_id = &replay.source.binding.run.run_id;
+        let settled = replay
+            .store
+            .obligation_settled(run_id, &frame)?
+            .unwrap_or(false);
+        let in_body = replay
+            .target
+            .frame
+            .as_str()
+            .strip_prefix(frame.as_str())
+            .is_some_and(|tail| tail.starts_with('/'));
+        if settled && !in_body {
+            if let Some(bytes) = replay.store.checkpoint(run_id, &frame)? {
+                replay.restore_registrations(&mut Checkpoint::decode(&bytes)?);
+            }
+        } else {
+            captured.inherit_settlement(state);
+            match self.block(ops, &path, &mut captured, &mut None) {
+                Ok(Control::Next) => {}
+                Err(error)
+                    if error.stops_teardown() || matches!(error, Error::Invalid(REACHED_CALL)) =>
+                {
+                    return Err(error);
+                }
+                _ => return Err(Error::ObligationUnsettled(name)),
+            }
+        }
+        state.settled_obligations.insert(frame);
+        Ok(())
     }
 
     pub(super) fn replay_frame(
@@ -295,12 +384,8 @@ impl Reducer<'_> {
             .store
             .checkpoint(&replay.source.binding.run.run_id, frame)?
         {
-            let checkpoint = Checkpoint::decode(&bytes)?;
-            replay
-                .obligations
-                .borrow_mut()
-                .extend(checkpoint.obligations.into_iter().map(|item| item.frame));
-            replay.cleanups.borrow_mut().extend(checkpoint.cleanups);
+            let mut checkpoint = Checkpoint::decode(&bytes)?;
+            replay.restore_registrations(&mut checkpoint);
             state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(Some(checkpoint.control));
         }
@@ -395,6 +480,68 @@ mod tests {
     };
     use serde_json::json;
 
+    fn teardown_trust() -> approval::VerifiedTrust {
+        use crate::approval::{KeyQuorum, TrustAnchor, VerifiedTrust};
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let public_key = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(key.verifying_key().as_bytes())
+        );
+        let quorum = || KeyQuorum {
+            threshold: 1,
+            keys: [("fixture".into(), public_key.clone())].into(),
+        };
+        let anchor = TrustAnchor {
+            minimum_serial: 1,
+            roots: quorum(),
+            policy_admins: quorum(),
+        };
+        let body = format!(
+            r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2027-06-01T00:00:00Z"
+[principals."principal:owner@example.test"]
+pubkey = "{public_key}"
+[owners]
+owners = ["principal:owner@example.test"]
+[workflows.teardown]
+repositories = ["local/example"]
+allowed_ops = ["@std/exec@1.run@1"]
+allow_self_approval = false
+quorum_group = "owners"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+[packages."@std/exec@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+"#
+        );
+        let signature = URL_SAFE_NO_PAD.encode(
+            key.sign(&VerifiedTrust::signing_bytes(&body).unwrap())
+                .to_bytes(),
+        );
+        VerifiedTrust::verify(
+            &format!(
+                r#"{body}
+[[root_signatures]]
+signer = "fixture"
+signature = "ed25519:{signature}"
+[[policy_admin_signatures]]
+signer = "fixture"
+signature = "ed25519:{signature}"
+"#
+            ),
+            &anchor,
+            0,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn binding_replay_descends_into_completed_for_fold() {
         check_binding_replay(ReplayCase::Fold);
@@ -408,6 +555,296 @@ mod tests {
     #[test]
     fn binding_replay_gives_cleanups_live_obligation_settlement() {
         check_binding_replay(ReplayCase::SettledCleanup);
+    }
+
+    #[test]
+    fn migration_verifies_a_completed_obligation_effect() {
+        verify_teardown_effect(false);
+    }
+
+    #[test]
+    fn migration_verifies_a_completed_drain_effect() {
+        verify_teardown_effect(true);
+    }
+
+    fn verify_teardown_effect(drain: bool) {
+        use crate::migration::{MigrationError, VerificationInput, verify_migration};
+
+        let trust = teardown_trust();
+        let revoked = Default::default();
+
+        let operation = "@std/notify@1.send@1";
+        let (opcode, registration, frame) = if drain {
+            (
+                "hook",
+                json!({"event": "on_drain", "workflow": "teardown"}),
+                "fk1:$drain/$hook/chosen/body/notice/when_pending/body/ping",
+            )
+        } else {
+            (
+                "obligation",
+                json!({"name": "notice", "on": "error"}),
+                "fk1:chosen/body/notice/when_pending/body/ping",
+            )
+        };
+        let mut ir = afl_ir::compile(
+            "teardown.afl",
+            "afl 1\nworkflow teardown { outputs { done: true } }\n",
+        )
+        .unwrap()
+        .ir;
+        ir.opcodes = serde_json::from_value(json!([
+            {"path": "prior", "op": "obligation", "operands": {"name": "prior", "on": "always"}},
+            {"path": "first", "op": "hook", "operands": {"event": "on_drain", "workflow": "teardown"}},
+            {"path": "first/trap", "op": "let", "operands": {"expression": {"ref": "drain_failure"}}},
+            {"path": "chosen", "op": "branch", "operands": {
+                "subject": {"expression": {"literal": true}},
+                "arms": [{"body": "chosen/body", "guard": {"literal": true}}]
+            }},
+            {"path": "chosen/body/message", "op": "let", "operands": {"expression": {"literal": "done"}}},
+            {"path": "chosen/body/cleanup", "op": "cleanup", "operands": {"on": "always"}},
+            {"path": "chosen/body/notice", "op": opcode, "operands": registration},
+            {"path": "chosen/body/notice/when_pending", "op": "branch", "operands": {
+                "subject": {"expression": {"settled": "prior"}},
+                "arms": [{"body": "chosen/body/notice/when_pending/body", "guard": {"literal": false}}]
+            }},
+            {"path": "chosen/body/notice/when_pending/body/ping", "op": "call", "operands": {
+                "operation": operation,
+                "args": {
+                    "message": {"expression": {"ref": "chosen/body/message"}, "type": {"kind": "scalar", "value": "Text"}},
+                    "recipient": {"expression": {"literal": "principal:owner@example.test"}, "type": {"kind": "scalar", "value": "Principal"}}
+                },
+                "timing": {"timeout_ms": 100},
+                "result_type": {"kind": "scalar", "value": "Text"}
+            }},
+            {"path": "chosen/body/notice/when_pending/body/witness", "op": "let", "operands": {"expression": {"literal": true}}},
+            {"path": "later", "op": "let", "operands": {"expression": {"literal": true}}},
+            {"path": "fail", "op": "let", "operands": {"expression": {"ref": "main_failure"}}}
+        ]))
+        .unwrap();
+        ir.ir_digest.clear();
+        ir.ir_digest = hash(&serde_json::to_vec(&ir).unwrap());
+        let program = Program {
+            ir,
+            closure_digest: hash(b"closure"),
+        };
+        let ir = program.ir();
+        let pin = serde_json::to_vec(&json!({
+            "schema": "afl/pin@1", "source": "workflow.afl", "env": "env.toml",
+            "trust": "trust.toml", "policy": null, "source_digest": hash(b"source"),
+            "ir_digest": ir.ir_digest, "closure_digest": hash(b"closure"),
+            "environment_digest": hash(b"env"), "trust_digest": trust.digest(),
+            "trust_document_digest": hash(b"trust"), "policy_digest": null
+        }))
+        .unwrap();
+        let empty = json!({});
+        let run = approval::RunContext {
+            pin_digest: hash(&pin),
+            trust_digest: trust.digest().into(),
+            trust_serial: trust.serial(),
+            run_id: "source".into(),
+            workflow: ir.workflow_id.clone(),
+            repository: "local/example".into(),
+            inputs_digest: hash(b"{}"),
+            on_behalf_of: "principal:owner@example.test".into(),
+            started_by: "principal:owner@example.test".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("teardown.sqlite")).unwrap();
+        approval::admit_local_actor(&mut store, run.clone(), &trust, &revoked, 0).unwrap();
+
+        let frame = FrameKey::new(frame).unwrap();
+        let id = crate::reducer::effects::operation_effect_id(
+            &run.pin_digest,
+            &run.run_id,
+            &frame,
+            operation,
+        )
+        .unwrap();
+        let request = EffectRequest {
+            run_id: run.run_id.clone(),
+            frame: frame.clone(),
+            key: EffectKey {
+                authority_instance_id: "notify-adapter".into(),
+                effect_id: id.clone(),
+            },
+            idempotency_key: id,
+            consumer: ConsumerBinding {
+                op_id: operation.into(),
+                args_jcs: canonical(&json!({
+                    "business_args": {
+                        "recipient": {"$principal": "principal:owner@example.test"},
+                        "message": "done"
+                    },
+                    "consumer_frame": frame.as_str(),
+                    "git": null, "repository": "local/example", "workflow": "teardown"
+                }))
+                .unwrap(),
+            },
+        };
+        assert_eq!(
+            store.reserve_effect(&request).unwrap(),
+            crate::storage::Reservation::Send
+        );
+        let value = json!("sent");
+        store
+            .record_reconciliation(
+                &request,
+                &EffectState::Completed(canonical(&value).unwrap()),
+            )
+            .unwrap();
+        let call = ir.opcodes.iter().find(|op| op.op == "call").unwrap();
+        let checkpoint = crate::reducer::call_checkpoint(call, value).unwrap();
+        store
+            .record_checkpoint(&run.run_id, &frame, &checkpoint)
+            .unwrap();
+        let admission = approval::Admission {
+            trust: &trust,
+            revoked: &revoked,
+            now_ms: 0,
+        };
+        assert!(matches!(
+            program.replay_admitted(&mut store, &run.run_id, &empty, &empty, &empty, &admission),
+            Err(Error::Reference(name)) if name == "main_failure"
+        ));
+        let branch = store
+            .checkpoint(&run.run_id, &FrameKey::new("fk1:chosen").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Checkpoint::decode(&branch).unwrap().schema,
+            "afl/structural-checkpoint@7"
+        );
+        let witness = FrameKey::new(frame.as_str().replace("/ping", "/witness")).unwrap();
+        assert!(store.checkpoint(&run.run_id, &witness).unwrap().is_some());
+        if !drain {
+            let registration = FrameKey::new("fk1:chosen/body/notice").unwrap();
+            assert_eq!(
+                store
+                    .obligation_settled(&run.run_id, &registration)
+                    .unwrap(),
+                Some(true)
+            );
+        }
+        let execution: ExecutionPolicy = serde_json::from_value(json!({
+            "origin": {"boot_id": "fixture", "boot_ms": 0, "utc_lower_ms": 0, "utc_upper_ms": 0},
+            "max_slew_ppm": 0,
+            "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+            "operations": {operation: {
+                "adapter_digest": hash(b"notify-adapter"),
+                "authority_instance_id": "notify-adapter",
+                "kind": "local",
+                "ceiling": {"cost_microusd": 0, "tokens": 0}
+            }},
+            "providers": {}
+        }))
+        .unwrap();
+        let input = VerificationInput {
+            source_run_id: &run.run_id,
+            old_pin_digest: &run.pin_digest,
+            new_pin_digest: &run.pin_digest,
+            old_ir: ir,
+            old_pin_bytes: &pin,
+            source_execution: Some(SourceExecution {
+                binding: AdmittedExecution {
+                    run: &run,
+                    inputs: &empty,
+                    policy: &empty,
+                    env: &empty,
+                    execution: &execution,
+                },
+                owners: trust.owners(),
+                inputs_bytes: None,
+            }),
+            new_ir: ir,
+            new_pin_bytes: &pin,
+            from_step: "later",
+            active_fence: None,
+        };
+        let report = verify_migration(&store, &input).unwrap();
+        assert!(
+            report
+                .prefix_checkpoints_to_copy
+                .iter()
+                .any(|path| path == frame.as_str())
+        );
+
+        let notice = "chosen/body/notice";
+        let mut target_ir: Ir = serde_json::from_value(serde_json::to_value(ir).unwrap()).unwrap();
+        for removed in [false, true] {
+            if removed {
+                target_ir
+                    .opcodes
+                    .retain(|op| op.path != notice && !op.path.starts_with("chosen/body/notice/"));
+            } else {
+                let witness = target_ir
+                    .opcodes
+                    .iter_mut()
+                    .find(|op| op.path.ends_with("/witness"))
+                    .unwrap();
+                witness.operands["expression"]["literal"] = json!(false);
+            }
+            target_ir.ir_digest.clear();
+            target_ir.ir_digest = hash(&serde_json::to_vec(&target_ir).unwrap());
+            let mut target_pin: serde_json::Value = serde_json::from_slice(&pin).unwrap();
+            target_pin["ir_digest"] = json!(target_ir.ir_digest);
+            let target_pin = serde_json::to_vec(&target_pin).unwrap();
+            let result = verify_migration(
+                &store,
+                &VerificationInput {
+                    new_ir: &target_ir,
+                    new_pin_digest: &hash(&target_pin),
+                    new_pin_bytes: &target_pin,
+                    from_step: "chosen/body/message",
+                    ..input.clone()
+                },
+            );
+            assert!(
+                matches!(&result, Err(MigrationError::PrefixDivergence { step, detail })
+                    if step == notice && detail.contains(opcode)),
+                "{opcode}, removed={removed}: {result:?}"
+            );
+        }
+
+        let missing_target = EffectRequest {
+            frame: FrameKey::new("fk1:unreached").unwrap(),
+            ..request
+        };
+        let replay = input.source_execution.unwrap().check_consumer(
+            &store,
+            &target_ir,
+            &[],
+            &missing_target,
+        );
+        assert!(matches!(replay, Err(Error::Reference(path)) if path == notice));
+
+        let target_program = Program {
+            ir: target_ir,
+            closure_digest: hash(b"closure"),
+        };
+        let target_header = target_program.header(&empty, &empty).unwrap();
+        store.record_run("unverified", &target_header).unwrap();
+        store
+            .record_checkpoint("unverified", &FrameKey::new("fk1:chosen").unwrap(), &branch)
+            .unwrap();
+        let registration = FrameKey::new(format!("fk1:{notice}")).unwrap();
+        if !drain {
+            store
+                .register_obligation("unverified", "notice", &registration, "error")
+                .unwrap();
+        }
+        assert!(matches!(
+            target_program.resume(&mut store, "unverified"),
+            Err(Error::Reference(path)) if path == notice
+        ));
+        if !drain {
+            assert_eq!(
+                store
+                    .obligation_settled("unverified", &registration)
+                    .unwrap(),
+                Some(false)
+            );
+        }
     }
 
     #[test]
@@ -467,14 +904,23 @@ workflow fold_replay {
                 }))
                 .unwrap(),
             );
+            if !with_obligations {
+                let declarations: Vec<afl_ir::Opcode> = serde_json::from_value(json!([
+                    {"path": "stop", "op": "abort", "operands": {"expression": {"literal": "stop"}}},
+                    {"path": "finish", "op": "cleanup", "operands": {"on": "always"}},
+                    {"path": "trap", "op": "cleanup", "operands": {"on": "always"}},
+                ]))
+                .unwrap();
+                ir.opcodes.extend(declarations);
+            }
         }
         if expired_hook {
-            let mut call = ir
+            let index = ir
                 .opcodes
                 .iter()
-                .find(|op| op.path == "total/ping")
-                .cloned()
+                .position(|op| op.path == "total/ping")
                 .unwrap();
+            let mut call = ir.opcodes.remove(index);
             call.path = "starting/ping".into();
             call.operands["args"]["message"]["expression"] = json!({"literal": "b"});
             ir.opcodes = serde_json::from_value(json!([
@@ -700,6 +1146,7 @@ workflow fold_replay {
                 effects: &[],
                 target: &target,
                 obligations: RefCell::new(Vec::new()),
+                drain_hooks: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
                 hooks: RefCell::new(if expired_hook {
                     // Exercise teardown with a registration already present at root entry.

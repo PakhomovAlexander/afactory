@@ -3138,8 +3138,13 @@ pub(super) fn fixture_clock() -> reducer::Result<Option<ClockEvidence>> {
     let Some(path) = std::env::var_os("AF_TEST_AFL_CLOCK_FILE") else {
         return Ok(None);
     };
-    let bytes = fs::read(path).map_err(|_| reducer::Error::Deadline)?;
+    let bytes = fs::read(path).map_err(clock_unavailable)?;
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+/// A clock that cannot be read says nothing about a deadline, so the run stays resumable.
+fn clock_unavailable<E>(_: E) -> reducer::Error {
+    reducer::Error::HostUnavailable("clock".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -3151,12 +3156,12 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
         .and_then(|seconds| seconds.checked_mul(1_000))
         .and_then(|ms| ms.checked_add(u64::try_from(boot.tv_nsec).ok()? / 1_000_000))
         .ok_or(reducer::Error::Deadline)?;
-    let observed_utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let observed_utc_ms = super::now().map_err(clock_unavailable)?;
     let utc_upper_ms = observed_utc_ms
         .checked_add(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
-    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map_err(|_| reducer::Error::Deadline)?;
+    let boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(clock_unavailable)?;
     let utc_lower_ms = observed_utc_ms
         .checked_sub(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
@@ -3178,7 +3183,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
     let boot_id = macos_boot_id()?;
     // Darwin's CLOCK_MONOTONIC_RAW includes sleep and is unaffected by frequency adjustments.
     let boot = clock_gettime(ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW))
-        .map_err(|_| reducer::Error::Deadline)?;
+        .map_err(clock_unavailable)?;
     let boot_ms = u64::try_from(boot.tv_sec())
         .ok()
         .and_then(|seconds| seconds.checked_mul(1_000))
@@ -3190,7 +3195,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
             ms.checked_add(nanos / 1_000_000)
         })
         .ok_or(reducer::Error::Deadline)?;
-    let observed_utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let observed_utc_ms = super::now().map_err(clock_unavailable)?;
     let utc_upper_ms = observed_utc_ms
         .checked_add(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
@@ -3226,9 +3231,9 @@ fn macos_boot_id() -> reducer::Result<String> {
         128,
     )
     .into_result()
-    .map_err(|_| reducer::Error::Deadline)?;
+    .map_err(clock_unavailable)?;
     if !output.status.success() || output.truncation.is_truncated() || output.stderr_held {
-        return Err(reducer::Error::Deadline);
+        return Err(clock_unavailable("boot session"));
     }
     parse_macos_boot_id(&output.stdout)
 }

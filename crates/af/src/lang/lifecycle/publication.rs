@@ -1,6 +1,7 @@
 //! Repository-scoped host registrations for the signed Git publication sink.
 
 use std::{
+    borrow::Borrow,
     collections::BTreeSet,
     fs,
     os::unix::fs::MetadataExt,
@@ -131,16 +132,13 @@ impl GitHubPublication<'_> {
         Ok(())
     }
 
-    fn with_target<T>(
+    fn with_target<T, S: Borrow<Store>>(
         &self,
         call: &PublicationCall<'_>,
-        store: &mut Store,
+        store: S,
         deadline: Instant,
-        action: impl FnOnce(
-            &mut Store,
-            &Publication<'_>,
-            &mut GitHub<'_, HostGitHub<'_>>,
-        ) -> reducer::Result<T>,
+        record_patch: bool,
+        action: impl FnOnce(S, &Publication<'_>, &mut GitHub<'_, HostGitHub<'_>>) -> reducer::Result<T>,
     ) -> reducer::Result<T> {
         let timing = call.timing;
         let invocation = call.call;
@@ -175,6 +173,7 @@ impl GitHubPublication<'_> {
                 .ok_or(reducer::Error::Invalid("publication gate frame"))?;
             let issue = number(invocation, "issue_number")?;
             let bytes = store
+                .borrow()
                 .checkpoint(self.local_git()?.run, gate_frame)?
                 .ok_or(reducer::Error::Invalid("publication gate checkpoint"))?;
             let evidence: GateEvidence = serde_json::from_slice(&bytes)?;
@@ -194,9 +193,11 @@ impl GitHubPublication<'_> {
             {
                 return Err(reducer::Error::Invalid("compiled publication Git subject"));
             }
-            self.state
-                .put("patch", &git.diff_digest, &patch)
-                .map_err(host_error)?;
+            if record_patch {
+                self.state
+                    .put("patch", &git.diff_digest, &patch)
+                    .map_err(|error| reducer::Error::HostUnavailable(error.message))?;
+            }
             let mut io = HostGitHub {
                 login,
                 push_repo: Some(snapshot.path()),
@@ -324,7 +325,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
             check_report_key(&open.signing_key, &self.config.publisher_key)
                 .map_err(publication_error)?;
         }
-        self.with_target(call, store, call.deadline, |store, target, remote| {
+        self.with_target(call, store, call.deadline, true, |store, target, remote| {
             target
                 .prepare_relative(store, spec, remote, ttl_ms, record, timing)
                 .map_err(publication_error)
@@ -367,6 +368,28 @@ impl PublicationAdapter for GitHubPublication<'_> {
             .map_err(publication_error)
     }
 
+    fn check_pending_consumer(
+        &self,
+        pending: &afl_engine::publication::PendingConsumer<'_>,
+    ) -> reducer::Result<()> {
+        self.with_target(
+            &pending.call,
+            pending.store,
+            pending.call.deadline,
+            false,
+            |_, target, remote| pending.check(target, remote).map_err(publication_error),
+        )
+        .map_err(|error| match error {
+            reducer::Error::Invalid(
+                "compiled publication Git subject"
+                | "compiled merge Git subject"
+                | "compiled publication evidence"
+                | "GitHub publication host scope",
+            ) => approval::Error::Binding.into(),
+            error => error,
+        })
+    }
+
     fn publish(
         &self,
         store: &mut Store,
@@ -406,7 +429,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
             public_key: &self.config.publisher_key,
             sign: &sign,
         });
-        let receipt = self.with_target(call, store, deadline, |store, target, remote| {
+        let receipt = self.with_target(call, store, deadline, true, |store, target, remote| {
             target
                 .publish(
                     store,

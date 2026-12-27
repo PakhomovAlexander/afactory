@@ -562,6 +562,40 @@ impl Publication<'_> {
         }
         Ok(())
     }
+
+    /// Check the current consumer without reserving or dispatching a publication.
+    pub fn check_pending_consumer(
+        &self,
+        store: &Store,
+        prepared: &PreparedDecision,
+        admission: &Admission<'_>,
+        remote: &mut impl Remote,
+    ) -> Result<()> {
+        let run =
+            approval::requester::read_root_run(store, &prepared.key()?.run_id, admission.trust)?;
+        let binding_error = |error| match error {
+            Error::BaseMoved
+            | Error::HeadMoved
+            | Error::WrongPullRequest
+            | Error::Invalid("gate evidence") => approval::Error::Binding.into(),
+            error => error,
+        };
+        let current = self
+            .current(store, &run, admission, remote)
+            .map_err(binding_error)?;
+        self.check_base(remote).map_err(binding_error)?;
+        check_consumer(prepared, &current, &run, admission)
+    }
+}
+
+fn check_consumer(
+    prepared: &PreparedDecision,
+    current: &Current,
+    run: &approval::RunContext,
+    admission: &Admission<'_>,
+) -> Result<()> {
+    prepared.check_consumer(&current.consumer, run, admission.trust)?;
+    Ok(prepared.check_github_exclusions(run, &current.sponsors, admission.trust)?)
 }
 
 fn resolve(admission: &Admission<'_>, logins: BTreeSet<String>) -> Result<BTreeSet<String>> {
@@ -593,6 +627,20 @@ pub struct Approval<'a> {
     pub key: &'a DecisionKey,
     pub choice: &'a str,
     pub signed: &'a SignedDecision,
+}
+
+/// A publication whose approval has no answer yet, with everything its read-only check needs.
+pub struct PendingConsumer<'a> {
+    pub store: &'a Store,
+    pub call: crate::reducer::execution::PublicationCall<'a>,
+    pub prepared: &'a PreparedDecision,
+    pub admission: Admission<'a>,
+}
+
+impl PendingConsumer<'_> {
+    pub fn check(&self, publication: &Publication<'_>, remote: &mut impl Remote) -> Result<()> {
+        publication.check_pending_consumer(self.store, self.prepared, &self.admission, remote)
+    }
 }
 
 fn effect_key(pin: &str, run_id: &str, frame: &FrameKey) -> (EffectKey, String) {
@@ -657,6 +705,10 @@ impl<'a> PublicationTiming<'a> {
 
     pub(crate) fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
+    }
+
+    pub(crate) fn last_now_ms(&self) -> Option<i64> {
+        self.last.get().map(|(_, now_ms)| now_ms)
     }
 
     pub fn sample(&self) -> Result<LiveAdmission<'a>> {
@@ -761,8 +813,7 @@ impl Publication<'_> {
         };
         let check = |store: &Store, sample: &LiveAdmission<'_>| -> Result<()> {
             let admission = sample.admission();
-            prepared.check_consumer(&current.consumer, &run, admission.trust)?;
-            prepared.check_github_exclusions(&run, &current.sponsors, admission.trust)?;
+            check_consumer(&prepared, &current, &run, &admission)?;
             check_pending_expiry(store, admission.now_ms)?;
             if !prepared.verify(choice, approval.signed, &run, &admission)? {
                 return Err(Error::Invalid("publication approval"));

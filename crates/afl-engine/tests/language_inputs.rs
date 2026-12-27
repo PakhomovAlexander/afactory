@@ -80,7 +80,17 @@ workflow refined_inputs {
         Outcome::Succeeded(valid.clone())
     );
 
-    let longest_label = format!("a@{}.org", "é".repeat(63));
+    let mut nested_hyphen = valid.clone();
+    nested_hyphen["branch_name"] = json!("feature/-v1");
+    assert_eq!(
+        program
+            .start(&mut store, "nested-hyphen", &nested_hyphen, &json!({}))
+            .unwrap(),
+        Outcome::Succeeded(nested_hyphen)
+    );
+
+    // A label of 57 copies of é uses 63 bytes in its ASCII form.
+    let longest_label = format!("a@{}.org", "é".repeat(57));
     let longest_local = format!("{}@example.org", "é".repeat(32));
     for (run_id, email) in [
         ("hyphen", "A+tag@exam-ple.org"),
@@ -101,10 +111,12 @@ workflow refined_inputs {
     let too_long_email = format!("{}@example.org", "a".repeat(243));
     let too_long_local = format!("{}a@example.org", "é".repeat(32));
     let too_long_label = format!("a@{}.org", "a".repeat(64));
+    let too_long_idn_label = format!("a@{}.org", "é".repeat(58));
     let too_long_slug = "a".repeat(129);
     for (index, (field, invalid)) in [
         ("branch_name", "../x y\n--evil"),
-        ("branch_name", "feature/-v1"),
+        ("branch_name", "HEAD"),
+        ("branch_name", "-feature"),
         ("branch_name", ".hidden"),
         ("branch_name", "a/.b"),
         ("branch_name", "feature.lock/topic"),
@@ -127,6 +139,7 @@ workflow refined_inputs {
         ("email", "a@-example.org"),
         ("email", "a@example-.org"),
         ("email", too_long_label.as_str()),
+        ("email", too_long_idn_label.as_str()),
         ("slug", ""),
         ("slug", "Release-2"),
         ("slug", "-release"),

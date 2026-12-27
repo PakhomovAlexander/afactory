@@ -576,6 +576,58 @@ fn publish_open(
 }
 
 #[test]
+fn publication_checks_live_binding_before_expiry_without_a_vote() {
+    let directory = tempdir().unwrap();
+    let setup = setup(directory.path());
+    let mut store = Store::create(directory.path().join("store")).unwrap();
+    let mut service = setup.service();
+    let frame = FrameKey::new("fk1:open").unwrap();
+    let gate = FrameKey::new("fk1:gate").unwrap();
+    let target = setup.open(&frame, &gate);
+    let spec = publication_spec(&setup, &mut store, false, 100);
+    let prepared = target
+        .prepare(
+            &mut store,
+            spec,
+            &setup.admission(),
+            &mut GitHub::new(REPO, &mut service),
+        )
+        .unwrap();
+    let key = prepared.key().unwrap();
+    let admission = Admission {
+        now_ms: prepared.expires_at_ms(),
+        ..setup.admission()
+    };
+    let changed_frame = FrameKey::new("fk1:other").unwrap();
+    let changed = setup.open(&changed_frame, &gate);
+    let mut check = |target: &Publication<'_>| -> Result<(), PublicationError> {
+        target.check_pending_consumer(
+            &store,
+            &prepared,
+            &admission,
+            &mut GitHub::new(REPO, &mut service),
+        )?;
+        let (_, status) = approval::inspect(&store, &key)?;
+        Ok(prepared.check_pending_expiry(&status, admission.now_ms)?)
+    };
+    assert!(matches!(
+        check(&changed),
+        Err(PublicationError::Approval(Error::Binding))
+    ));
+    assert!(matches!(
+        check(&target),
+        Err(PublicationError::Approval(Error::PendingExpired))
+    ));
+    assert_eq!(
+        approval::inspect(&store, &key).unwrap().1,
+        DecisionStatus::Pending
+    );
+    assert!(approval::inspect_receipt(&store, &key).unwrap().is_none());
+    assert!(store.list_run_effects(&key.run_id).unwrap().is_empty());
+    assert!(!service.pr_path().exists());
+}
+
+#[test]
 fn publication_verifies_immediately_with_observed_issuance() {
     publish_with_controlled_clock(false);
 }
@@ -1841,6 +1893,13 @@ impl afl_engine::reducer::execution::PublicationAdapter for RecoveryHost<'_> {
         _: bool,
     ) -> afl_engine::reducer::Result<PreparedDecision> {
         panic!("recovery must not prepare a new approval")
+    }
+
+    fn check_pending_consumer(
+        &self,
+        _: &afl_engine::publication::PendingConsumer<'_>,
+    ) -> afl_engine::reducer::Result<()> {
+        panic!("recovery must not check a new approval")
     }
 
     fn publish(

@@ -505,6 +505,70 @@ workflow nested_fail {
 }
 
 #[test]
+fn teardown_in_a_required_arm_uses_immediate_memory_results() {
+    let source = r#"afl 1
+workflow arm_teardown {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2, fail_fast: true) {
+    worker: branch true {
+      true => {
+        cleanup(on: always) {
+          step cleanup_put = call kv.put(key: frame_key(), value: "cleanup", timeout: 1m)
+          let cleanup_version: Int = cleanup_put.version
+        }
+        obligation finish(on: always) {
+          step obligation_put = call kv.put(key: frame_key(), value: "obligation", timeout: 1m)
+          let obligation_version: Int = obligation_put.version
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(dir.path(), source);
+    let find = |name: &str| {
+        program
+            .ir()
+            .opcodes
+            .iter()
+            .find(|op| op.path.rsplit('/').next() == Some(name))
+            .unwrap()
+    };
+    for name in ["cleanup_put", "obligation_put"] {
+        assert_eq!(find(name).operands["deferred"], json!(false));
+    }
+    let check = |store: &Store| {
+        for name in ["cleanup_version", "obligation_version"] {
+            let frame = FrameKey::new(format!("fk1:{}", find(name).path)).unwrap();
+            let bytes = store.checkpoint("run", &frame).unwrap().unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["control"]["value"], json!(1));
+        }
+    };
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let expected = Outcome::Succeeded(json!({"done": true}));
+    let empty = json!({});
+    assert_eq!(
+        program.start(&mut store, "run", &empty, &empty).unwrap(),
+        expected
+    );
+    check(&store);
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(program.resume(&mut store, "run").unwrap(), expected);
+    check(&store);
+}
+
+#[test]
 fn for_each_concurrent_memory_barrier_and_missing_tenant_refusal() {
     let source = r#"afl 1
 workflow foreach_mem {
