@@ -104,7 +104,6 @@ impl Reducer<'_> {
             terminal => terminal,
         };
         let replay = self.replay.as_ref().expect("binding replay");
-        let run_id = &replay.source.binding.run.run_id;
         let mut first_failure = None;
         let drain_frame = FrameKey::new("fk1:$drain")?;
         let kind = terminal_kind(&terminal);
@@ -141,6 +140,7 @@ impl Reducer<'_> {
                 if obligation.on_mode != "always" && obligation.on_mode != kind {
                     continue;
                 }
+                check_teardown_registration(ops, &obligation.path, "obligation")?;
                 self.replay_obligation(ops, replay, obligation, state)
             } else if let Some(Cleanup { path, mut captured }) =
                 { replay.cleanups.borrow_mut().pop() }
@@ -179,7 +179,6 @@ impl Reducer<'_> {
             mut captured,
             ..
         } = obligation;
-        check_teardown_registration(ops, &path, "obligation")?;
         let run_id = &replay.source.binding.run.run_id;
         let settled = replay
             .store

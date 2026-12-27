@@ -1,6 +1,6 @@
 use super::*;
 use afl_engine::{
-    publication::VerifiedReport,
+    publication::{PendingConsumer, VerifiedReport},
     reducer::{
         Error as ReduceError, Outcome, Program, Result as ReduceResult,
         execution::{
@@ -39,6 +39,17 @@ struct ClockHost<'a> {
     cancellation: AtomicBool,
     reads: Cell<i64>,
     rollback_at: Option<i64>,
+    pending: Option<Pending>,
+    answered: Cell<bool>,
+    late_ms: Cell<i64>,
+}
+
+/// What a merge finds when its approval was announced but never delivered, and has expired.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pending {
+    Unchanged,
+    MovedBase,
+    Unavailable,
 }
 
 impl Host for ClockHost<'_> {
@@ -49,7 +60,7 @@ impl Host for ClockHost<'_> {
     fn clock(&self) -> ReduceResult<ClockSample> {
         let read = self.reads.get() + 1;
         self.reads.set(read);
-        let elapsed = read * 5;
+        let elapsed = read * 5 + self.late_ms.get();
         Ok(ClockSample {
             evidence: ClockEvidence {
                 boot_id: self.pin.origin.boot_id.clone(),
@@ -81,6 +92,9 @@ impl Host for ClockHost<'_> {
     }
 
     fn decision(&self, prepared: &PreparedDecision) -> ReduceResult<Option<DecisionResponse>> {
+        if self.pending.is_some() && self.answered.replace(true) {
+            return Ok(None);
+        }
         Ok(Some(DecisionResponse {
             choice: "merge".into(),
             receipt: signed(prepared, "merge", |bytes| {
@@ -150,6 +164,21 @@ impl PublicationAdapter for ClockHost<'_> {
             .map_err(|error| ReduceError::Reference(error.to_string()))
     }
 
+    fn check_pending_consumer(&self, pending: &PendingConsumer<'_>) -> ReduceResult<()> {
+        if self.late_ms.get() > 0 && self.pending == Some(Pending::Unavailable) {
+            return Err(ReduceError::HostUnavailable("fixture".into()));
+        }
+        pending
+            .check(
+                &self.target(&pending.call),
+                &mut GitHub::new(REPO, &mut *self.service.borrow_mut()),
+            )
+            .map_err(|error| match error {
+                afl_engine::publication::Error::Approval(error) => error.into(),
+                error => ReduceError::Reference(error.to_string()),
+            })
+    }
+
     fn publish(
         &self,
         store: &mut Store,
@@ -192,7 +221,18 @@ fn publication_dispatch_tracks_first_wall_sample() {
     execute_merge(None, true);
 }
 
+#[test]
+fn an_undelivered_approval_checks_its_consumer_before_its_expiry() {
+    for pending in [Pending::Unchanged, Pending::MovedBase, Pending::Unavailable] {
+        run_merge(None, true, Some(pending));
+    }
+}
+
 fn execute_merge(rollback_at: Option<i64>, expect_decision: bool) {
+    run_merge(rollback_at, expect_decision, None);
+}
+
+fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pending>) {
     let directory = tempdir().unwrap();
     let file = directory.path().join("workflow.afl");
     fs::write(&file, WORKFLOW).unwrap();
@@ -264,6 +304,9 @@ fn execute_merge(rollback_at: Option<i64>, expect_decision: bool) {
         cancellation: AtomicBool::new(false),
         reads: Cell::new(0),
         rollback_at,
+        pending,
+        answered: Cell::new(false),
+        late_ms: Cell::new(0),
     };
     let inputs = json!({
         "repo": REPO,
@@ -290,6 +333,50 @@ fn execute_merge(rollback_at: Option<i64>, expect_decision: bool) {
         host.reads.get()
     );
     let writes = directory.path().join("merge-dispatches.jsonl");
+    if let Some(pending) = pending {
+        assert!(
+            matches!(&outcome, Err(ReduceError::DecisionRequired(path)) if path == "approve"),
+            "{pending:?}: {outcome:?}"
+        );
+        host.late_ms.set(120_000);
+        if pending == Pending::MovedBase {
+            let middle = git(directory.path(), &["rev-parse", "candidate^"]);
+            git(
+                directory.path(),
+                &["update-ref", "refs/heads/main", &middle],
+            );
+        }
+        let outcome = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+        let status = approval::inspect(&store, &decision.unwrap()).unwrap().1;
+        match pending {
+            Pending::Unchanged => {
+                assert_eq!(
+                    outcome.unwrap(),
+                    Outcome::Cancelled("decide_expired".into())
+                );
+                assert_eq!(status, DecisionStatus::Revoked);
+            }
+            Pending::MovedBase => {
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(ReduceError::Approval(approval::Error::Binding))
+                    ),
+                    "{outcome:?}"
+                );
+                assert_eq!(status, DecisionStatus::Pending);
+            }
+            Pending::Unavailable => {
+                assert!(
+                    matches!(outcome, Err(ReduceError::HostUnavailable(_))),
+                    "{outcome:?}"
+                );
+                assert_eq!(status, DecisionStatus::Pending);
+            }
+        }
+        assert!(!writes.exists());
+        return;
+    }
     if let Some(read) = rollback_at {
         assert!(
             matches!(outcome, Err(ReduceError::Deadline)),

@@ -3,3 +3,4 @@
 - Include the recorded run ID when `af lang start` refuses to advance a run.
 - Run AFL cleanups in pure workflows and reached nested blocks, including after resume.
 - Restart AFL runs whose workflow uses an obligation or a grant, and check the calls and registrations that teardown bodies made.
+- Settle an expired AFL approval once when several processes resume the run, and match a publication call before reporting its approval as expired.

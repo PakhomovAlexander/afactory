@@ -1411,21 +1411,48 @@ impl Reducer<'_> {
         {
             exec.with_admission(entry.store, |_, _, _| Ok(()))?;
         }
-        let barrier_snapshot = journal
-            .as_ref()
-            .and_then(|j| j.barriers.last())
-            .map(|b| (b.outbox.kv_puts.len(), b.outbox.event_appends.len()));
+        let barrier_snapshot = journal.as_ref().and_then(|j| j.barriers.last()).map(|b| {
+            (
+                b.outbox.kv_puts.len(),
+                b.outbox.event_appends.len(),
+                b.next_seq,
+            )
+        });
         let obligation_start = journal.as_ref().map_or(0, |entry| entry.obligations.len());
         let drain_hook_start = journal.as_ref().map_or(0, |entry| entry.drain_hooks.len());
         let cleanup_start = journal.as_ref().map_or(0, |entry| entry.cleanups.len());
         let mut child = state.clone();
         child.path = step.path.into();
         child.exit_bench_roots.clear();
-        let control = self.step(ops, step, &mut child, journal)?;
-        state.exit_bench_roots = child.exit_bench_roots;
-        if let Some(journal) = journal {
-            let deferred_writes = if let (Some((kv_before, ev_before)), Some(barrier)) =
-                (barrier_snapshot, journal.barriers.last())
+        let (control, expiry) = match self.step(ops, step, &mut child, journal) {
+            Err(Error::Approval(approval::Error::PendingExpiry(decision, now_ms))) => (
+                Control::Cancelled("decide_expired".into()),
+                Some((*decision, now_ms)),
+            ),
+            Err(
+                error @ (Error::Waiting(_)
+                | Error::DecisionRequired(_)
+                | Error::Store(storage::Error::StaleDecision)
+                | Error::Approval(
+                    approval::Error::Expired
+                    | approval::Error::Store(
+                        storage::Error::StaleDecision
+                        | storage::Error::Conflict("decision checkpoint"),
+                    ),
+                )),
+            ) => {
+                if let Some(entry) = journal.as_ref()
+                    && entry.store.checkpoint(entry.run_id, &key)?.is_some()
+                {
+                    return self.frame(ops, step, state, journal);
+                }
+                return Err(error);
+            }
+            result => (result?, None),
+        };
+        if let Some(entry) = journal {
+            let deferred_writes = if let (Some((kv_before, ev_before, _)), Some(barrier)) =
+                (barrier_snapshot, entry.barriers.last())
             {
                 let kv_puts = barrier.outbox.kv_puts[kv_before..].to_vec();
                 let event_appends = barrier.outbox.event_appends[ev_before..].to_vec();
@@ -1440,7 +1467,7 @@ impl Reducer<'_> {
             } else {
                 None
             };
-            let cleanups = journal.cleanups[cleanup_start..].to_vec();
+            let cleanups = entry.cleanups[cleanup_start..].to_vec();
             let checkpoint = Checkpoint {
                 schema: if cleanups.is_empty() {
                     CHECKPOINT_SCHEMA
@@ -1450,26 +1477,44 @@ impl Reducer<'_> {
                 .into(),
                 control,
                 deferred_writes,
-                obligations: journal.obligations[obligation_start..].to_vec(),
-                drain_hooks: journal.drain_hooks[drain_hook_start..].to_vec(),
-                exit_bench_roots: state.exit_bench_roots.clone(),
+                obligations: entry.obligations[obligation_start..].to_vec(),
+                drain_hooks: entry.drain_hooks[drain_hook_start..].to_vec(),
+                exit_bench_roots: child.exit_bench_roots,
                 cleanups,
             };
             let bytes = serde_json::to_vec(&checkpoint)?;
-            if let Some(outbox) = journal.pending_barrier_commit.take() {
-                journal.store.commit_memory_barrier_with_checkpoint(
+            if let Some((decision, now_ms)) = expiry {
+                if !entry
+                    .store
+                    .expire_decision_with_checkpoint(&decision, now_ms, &key, &bytes)?
+                {
+                    // Replay the checkpoint or the vote that won the transaction.
+                    entry.obligations.truncate(obligation_start);
+                    entry.drain_hooks.truncate(drain_hook_start);
+                    entry.cleanups.truncate(cleanup_start);
+                    if let (Some((kv_before, ev_before, seq_before)), Some(barrier)) =
+                        (barrier_snapshot, entry.barriers.last_mut())
+                    {
+                        barrier.outbox.kv_puts.truncate(kv_before);
+                        barrier.outbox.event_appends.truncate(ev_before);
+                        barrier.next_seq = seq_before;
+                    }
+                    return self.frame(ops, step, state, journal);
+                }
+            } else if let Some(outbox) = entry.pending_barrier_commit.take() {
+                entry.store.commit_memory_barrier_with_checkpoint(
                     &outbox,
-                    journal.run_id,
+                    entry.run_id,
                     &key,
                     &bytes,
                 )?;
             } else {
-                journal
-                    .store
-                    .record_checkpoint(journal.run_id, &key, &bytes)?;
+                entry.store.record_checkpoint(entry.run_id, &key, &bytes)?;
             }
+            state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);
         }
+        state.exit_bench_roots = child.exit_bench_roots;
         Ok(control)
     }
 
@@ -1622,22 +1667,14 @@ impl Reducer<'_> {
             {
                 return self.memory_op(step, state, journal);
             }
-            "grant" | "call" | "decide" => {
-                let result = match opcode {
-                    "grant" => self.grant_step(ops, step, state, journal),
-                    "call" => self.effect(ops, step, state, journal),
-                    _ if args["consumer_binding"].is_null() => {
-                        self.structural_decision(ops, step, state, journal)
-                    }
-                    _ => self.decision(ops, step, state, journal),
-                };
-                match result {
-                    Err(Error::Approval(approval::Error::PendingExpired)) => {
-                        Control::Cancelled("decide_expired".into())
-                    }
-                    result => result?,
+            "grant" | "call" | "decide" => match opcode {
+                "grant" => self.grant_step(ops, step, state, journal),
+                "call" => self.effect(ops, step, state, journal),
+                _ if args["consumer_binding"].is_null() => {
+                    self.structural_decision(ops, step, state, journal)
                 }
-            }
+                _ => self.decision(ops, step, state, journal),
+            }?,
             _ => return Err(Error::Unavailable(opcode.into())),
         })
     }

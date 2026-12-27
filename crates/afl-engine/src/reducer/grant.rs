@@ -301,7 +301,9 @@ impl Reducer<'_> {
         let response = match key.as_ref().zip(consumer.as_ref()) {
             Some((key, consumer)) => exec.with_admission(store, |store, admission, _| {
                 let (prepared, status) = inspect(store, key, consumer, admission)?;
-                prepared.check_pending_expiry(&status, admission.now_ms)?;
+                prepared
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(key, admission.now_ms))?;
                 if status != crate::storage::DecisionStatus::Pending {
                     return Ok(None);
                 }
@@ -315,7 +317,9 @@ impl Reducer<'_> {
         exec.with_admission(store, |store, admission, _| {
             let endorsement = if let Some((key, consumer)) = key.as_ref().zip(consumer.as_ref()) {
                 let (prepared, status) = inspect(store, key, consumer, admission)?;
-                prepared.check_pending_expiry(&status, admission.now_ms)?;
+                prepared
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(key, admission.now_ms))?;
                 match status {
                     crate::storage::DecisionStatus::Denied => {
                         return Ok(Control::Cancelled(approval::DECLINED.into()));

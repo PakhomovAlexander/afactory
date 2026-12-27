@@ -513,6 +513,13 @@ pub trait PublicationAdapter {
         Err(Error::AdapterUnavailable(call.operation.into()))
     }
 
+    /// Check the live consumer of a decision that still waits for its answer.
+    /// This reads only; a changed consumer is `approval::Error::Binding`.
+    fn check_pending_consumer(
+        &self,
+        pending: &crate::publication::PendingConsumer<'_>,
+    ) -> Result<()>;
+
     fn publish(
         &self,
         store: &mut Store,

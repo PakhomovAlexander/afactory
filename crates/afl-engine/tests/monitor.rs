@@ -481,6 +481,13 @@ impl PublicationAdapter for MonitorHost<'_> {
         panic!("unavailable revocations must stop publication preflight")
     }
 
+    fn check_pending_consumer(
+        &self,
+        _: &afl_engine::publication::PendingConsumer<'_>,
+    ) -> Result<()> {
+        panic!("unavailable revocations must stop the pending consumer check")
+    }
+
     fn publish(
         &self,
         _: &mut Store,
@@ -1870,6 +1877,27 @@ fn endorsement_consumed_while_the_host_is_asked_is_reconciled() {
 }
 
 #[test]
+fn structural_response_replays_consumption_committed_during_the_callback() {
+    check_approval_expiry(true, ApprovalResume::ConcurrentEndorsement);
+}
+
+#[test]
+fn decision_response_replays_expiry_committed_during_the_callback() {
+    check_approval_expiry(
+        false,
+        ApprovalResume::ConcurrentExpiry { at_consumer: false },
+    );
+}
+
+#[test]
+fn call_replays_expiry_committed_during_the_endorsement_callback() {
+    check_approval_expiry(
+        false,
+        ApprovalResume::ConcurrentExpiry { at_consumer: true },
+    );
+}
+
+#[test]
 fn revoked_approver_does_not_mask_decision_binding_error() {
     check_approval_expiry(false, ApprovalResume::MismatchedSpec);
 }
@@ -1886,6 +1914,7 @@ enum ApprovalResume {
     MismatchedSpec,
     MismatchedConsumer,
     ConcurrentEndorsement,
+    ConcurrentExpiry { at_consumer: bool },
 }
 
 fn check_approval_expiry(structural: bool, resume: ApprovalResume) {
@@ -2048,7 +2077,17 @@ workflow gated_tag {
             ("run-mismatched-consumer-no-response", false, false),
             ("run-mismatched-consumer-with-response", false, true),
         ],
+        ApprovalResume::ConcurrentEndorsement if structural => {
+            &[("run-concurrent-structural", false, true)]
+        }
         ApprovalResume::ConcurrentEndorsement => &[("run-concurrent-endorsement", true, false)],
+        ApprovalResume::ConcurrentExpiry { at_consumer: false } => {
+            &[("run-race-decision-expiry", false, true)]
+        }
+        ApprovalResume::ConcurrentExpiry { at_consumer: true } => &[
+            ("run-race-call-expiry-without-response", true, false),
+            ("run-race-call-expiry-with-response", true, true),
+        ],
     };
     for &(run_id, checkpoint_choice, supply_response) in cases {
         let run = admit_run(
@@ -2173,7 +2212,63 @@ workflow gated_tag {
                 Err(ReduceError::DecisionRequired(path)) if path == "gate"
             ));
         }
+        if let ApprovalResume::ConcurrentExpiry { at_consumer } = resume {
+            let expected = Outcome::Cancelled("decide_expired".into());
+            let expire = || {
+                let mut concurrent = Store::open(&store_path).unwrap();
+                let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+                host.advance_ms(100_000);
+                assert_eq!(execute(&mut concurrent, &host).unwrap(), expected);
+            };
+            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            host.decision_hook = Some(&expire);
+            host.decision_advance_ms = 100_000;
+            *host.decision_response.lock().unwrap() = supply_response.then(|| {
+                let mut vote = response();
+                if !at_consumer {
+                    // A settled decision must ignore the late answer before checking its binding.
+                    vote.receipt.canonical_preimage_jcs.clear();
+                }
+                vote
+            });
+            assert_eq!(execute(&mut store, &host).unwrap(), expected);
+            assert!(host.notify.call_frames().is_empty());
+            assert_eq!(
+                approval::inspect(&store, &key).unwrap().1,
+                afl_engine::storage::DecisionStatus::Revoked
+            );
+            assert!(approval::inspect_receipt(&store, &key).unwrap().is_none());
+            continue;
+        }
         if matches!(resume, ApprovalResume::ConcurrentEndorsement) {
+            if structural {
+                let consume = || {
+                    let mut concurrent_store = Store::open(&store_path).unwrap();
+                    let vote = response();
+                    let outcome = approval::apply_structural_decision(
+                        &mut concurrent_store,
+                        &key,
+                        &vote.choice,
+                        &vote.receipt,
+                        &approval::Admission {
+                            trust: &trust,
+                            revoked: &BTreeSet::new(),
+                            now_ms: prepared.expires_at_ms() - 1,
+                        },
+                    )
+                    .unwrap();
+                    assert!(matches!(outcome, approval::Outcome::Approved(_)));
+                };
+                let mut host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+                host.decision_hook = Some(&consume);
+                host.decision_advance_ms = 100_000;
+                *host.decision_response.lock().unwrap() = Some(response());
+                assert_eq!(
+                    execute(&mut store, &host).unwrap(),
+                    Outcome::Succeeded(json!({"done": true}))
+                );
+                continue;
+            }
             let tag_frame = format!("fk1:{}", path_to("tag"));
             let consume = || {
                 let mut concurrent_store = Store::open(&store_path).unwrap();
@@ -2281,6 +2376,10 @@ workflow gated_tag {
             FrameKey::new(format!("fk1:$drain/$hook/{}", path_to("drain_witness"))).unwrap();
         assert!(resumed.checkpoint(run_id, &drain_frame).unwrap().is_some());
         assert!(approval::inspect_receipt(&resumed, &key).unwrap().is_none());
+        assert_eq!(
+            approval::inspect(&resumed, &key).unwrap().1,
+            afl_engine::storage::DecisionStatus::Revoked
+        );
     }
 }
 
