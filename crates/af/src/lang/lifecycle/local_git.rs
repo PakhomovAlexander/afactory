@@ -1725,8 +1725,8 @@ mod symlink_graph_tests {
             changed_paths: vec!["del.txt".into(), quoted_rel.into(), "mod.txt".into()],
             history_mode: "exact_commit".into(),
             shallow_roots: Vec::new(),
-            repo_slug: repo_slug.into(),
-            origin_issuer: format!("local-git:{repo_slug}"),
+            repo_slug: Some(repo_slug.into()),
+            origin_issuer: Some(format!("local-git:{repo_slug}")),
         };
         let (tree_ref, _) = lg.artifacts().save_tree(&tree, &diff_bytes).unwrap();
         lg.record_origin_attestation(&tree_ref, &tree).unwrap();
@@ -1735,7 +1735,7 @@ mod symlink_graph_tests {
         lg.materialize_repo_tree(
             &tree_ref,
             &target,
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + std::time::Duration::from_secs(30),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("sealed RepoTree with sibling, deletion, and quoted filename must materialize");
