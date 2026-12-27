@@ -8,4 +8,4 @@
 - A restart compares inputs whose default depends on the run, and refuses when they would change.
 - An AFL decision covers a union argument that its consumer takes as one member type.
 - `af lang restart` checks steps that read `run.id`, accepts inputs whose default is a run principal
-  without an execution declaration, and gives a dry run the same answer as a real restart.
+  without an execution declaration, and checks the copied steps in a dry run as in a real restart.
