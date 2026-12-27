@@ -1705,7 +1705,7 @@ mod symlink_graph_tests {
         .trim()
         .to_owned();
 
-        let state = host::State::open(root.path().join("state")).unwrap();
+        let state = State(root.path().join("state"));
         let run = "run-sealed-materialize";
         let repo_slug = "org/repo";
         let lg = LocalGit {
@@ -1714,48 +1714,31 @@ mod symlink_graph_tests {
             repository: repo_slug,
             config: Configuration::read_only_git(),
         };
-        let pack_ref = digest(&pack_bytes);
-        let diff_ref = digest(&diff_bytes);
-        let pack_path = state
-            .object(&lg.artifacts().kind("pack"), &pack_ref)
-            .unwrap();
-        host::write_new(&pack_path, &pack_bytes).unwrap();
-        let diff_path = state
-            .object(&lg.artifacts().kind("diff"), &diff_ref)
-            .unwrap();
-        host::write_new(&diff_path, &diff_bytes).unwrap();
-        let tree_val = json!({
-            "schema": REPO_TREE_SCHEMA,
-            "base_sha": base_sha,
-            "commit_sha": sealed_commit,
-            "git_tree_sha": git_tree_sha,
-            "pack_ref": pack_ref,
-            "diff_ref": diff_ref,
-            "changed_paths": ["del.txt", quoted_rel, "mod.txt"],
-        });
-        let tree_bytes = canonical(&tree_val).unwrap();
-        let tree_digest = digest(&tree_bytes);
-        let tree_ref = artifact_ref(&tree_digest, REPO_TREE_MEDIA, tree_bytes.len());
-        let tree_path = state
-            .object(&lg.artifacts().kind("tree"), &tree_digest)
-            .unwrap();
-        host::write_new(&tree_path, &tree_bytes).unwrap();
-        let origin_bytes = canonical(&json!({
-            "schema": "afl/repo-tree-origin@1",
-            "run_id": run,
-            "tree_ref": tree_ref,
-            "repo_slug": repo_slug,
-            "origin_issuer": format!("local-git:{repo_slug}"),
-        }))
-        .unwrap();
-        let origin_path = state
-            .object(&lg.artifacts().kind("origin"), &tree_digest)
-            .unwrap();
-        host::write_new(&origin_path, &origin_bytes).unwrap();
+        let pack_id = lg.artifacts().put("pack", &pack_bytes).unwrap();
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: pack_id,
+            base_sha,
+            commit_sha: sealed_commit,
+            git_tree_sha,
+            diff_ref: digest(&diff_bytes),
+            changed_paths: vec!["del.txt".into(), quoted_rel.into(), "mod.txt".into()],
+            history_mode: "exact_commit".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: repo_slug.into(),
+            origin_issuer: format!("local-git:{repo_slug}"),
+        };
+        let (tree_ref, _) = lg.artifacts().save_tree(&tree, &diff_bytes).unwrap();
+        lg.record_origin_attestation(&tree_ref, &tree).unwrap();
 
         let target = root.path().join("mounted");
-        lg.materialize_repo_tree(&tree_ref, &target, None, 1024 * 1024)
-            .expect("sealed RepoTree with sibling, deletion, and quoted filename must materialize");
+        lg.materialize_repo_tree(
+            &tree_ref,
+            &target,
+            Instant::now() + Duration::from_secs(30),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("sealed RepoTree with sibling, deletion, and quoted filename must materialize");
         assert_eq!(
             fs::read_to_string(target.join("keep.txt")).unwrap(),
             "unchanged sibling\n"
