@@ -956,6 +956,17 @@ struct BenchHarnessAdapter<'a> {
     toolchain_directories: Vec<PathBuf>,
 }
 
+fn benchmark_directory(path: &Path, detail: &'static str) -> reducer::Result<PathBuf> {
+    let file_error = |error| benchmark_file_error(io_failure(error), detail, false);
+    if !path.is_absolute()
+        || fs::canonicalize(path).map_err(file_error)? != path
+        || !fs::metadata(path).map_err(file_error)?.is_dir()
+    {
+        return Err(reducer::Error::Invalid(detail));
+    }
+    Ok(path.to_path_buf())
+}
+
 impl BenchHarnessAdapter<'_> {
     fn resolve_repo(&self, call: &Call<'_>) -> reducer::Result<PathBuf> {
         let repo_ref = call
@@ -969,27 +980,17 @@ impl BenchHarnessAdapter<'_> {
                 .ok_or(reducer::Error::Invalid(
                     "missing admitted benchmark repository mount",
                 ))?;
-        let canonical = fs::canonicalize(configured_root)
-            .map_err(|_| reducer::Error::Invalid("missing admitted benchmark repository mount"))?;
-        if !configured_root.is_absolute() || canonical != *configured_root || !canonical.is_dir() {
-            return Err(reducer::Error::Invalid(
-                "invalid admitted benchmark repository mount",
-            ));
-        }
-        Ok(canonical)
+        benchmark_directory(
+            configured_root,
+            "invalid admitted benchmark repository mount",
+        )
     }
 
     fn resolve_toolchain_mounts(&self, call_dir: &Path) -> reducer::Result<Vec<ReadOnlyMount>> {
         let mut mounts = Vec::with_capacity(self.toolchain_directories.len());
         for (index, dir) in self.toolchain_directories.iter().enumerate() {
-            let canonical = fs::canonicalize(dir).map_err(|_| {
-                reducer::Error::Invalid("missing admitted benchmark toolchain directory")
-            })?;
-            if !dir.is_absolute() || canonical != *dir || !canonical.is_dir() {
-                return Err(reducer::Error::Invalid(
-                    "invalid admitted benchmark toolchain directory",
-                ));
-            }
+            let canonical =
+                benchmark_directory(dir, "invalid admitted benchmark toolchain directory")?;
             if paths_overlap(&canonical, call_dir) {
                 return Err(reducer::Error::Invalid(
                     "benchmark toolchain overlaps private invocation files",
@@ -1032,33 +1033,39 @@ impl BenchHarnessAdapter<'_> {
                 .join(format!("local-diff-{run_hash}-{digest_hex}")),
         ];
         if let Some(dir) = &self.artifact_directory {
-            let canonical_dir = fs::canonicalize(dir)
-                .map_err(|_| reducer::Error::Invalid("invalid benchmark artifact directory"))?;
-            if !dir.is_absolute() || canonical_dir != *dir || !canonical_dir.is_dir() {
-                return Err(reducer::Error::Invalid(
-                    "invalid benchmark artifact directory",
-                ));
-            }
+            let canonical_dir = benchmark_directory(dir, "invalid benchmark artifact directory")?;
             candidates.push(canonical_dir.join(digest_hex));
         }
+        let missing = || reducer::Error::HostUnavailable("missing benchmark patch artifact".into());
+        let noncanonical = || reducer::Error::Invalid("non-canonical benchmark patch artifact");
+        let unreadable =
+            |error| benchmark_file_error(error, "unreadable benchmark patch artifact", false);
         let patch_path = candidates
             .into_iter()
-            .find(|path| fs::symlink_metadata(path).is_ok())
-            .ok_or(reducer::Error::Invalid("missing benchmark patch artifact"))?;
-        let canonical_patch = fs::canonicalize(&patch_path)
-            .map_err(|_| reducer::Error::Invalid("missing benchmark patch artifact"))?;
+            .find_map(|path| match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Some(Err(noncanonical())),
+                Ok(_) => Some(Ok(path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => Some(Err(unreadable(io_failure(error)))),
+            })
+            .transpose()?
+            .ok_or_else(missing)?;
+        let canonical_patch = fs::canonicalize(&patch_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                unreadable(io_failure(error))
+            }
+        })?;
         if canonical_patch != patch_path {
-            return Err(reducer::Error::Invalid(
-                "non-canonical benchmark patch artifact",
-            ));
+            return Err(noncanonical());
         }
-        let source_file = open_regular(&canonical_patch)
-            .map_err(|_| reducer::Error::Invalid("missing benchmark patch artifact"))?;
+        let source_file = open_regular(&canonical_patch).map_err(unreadable)?;
         let mut bytes = Vec::new();
         source_file
             .take(reference.size.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|_| reducer::Error::Invalid("unreadable benchmark patch artifact"))?;
+            .map_err(|error| unreadable(io_failure(error)))?;
         if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
             return Err(reducer::Error::Invalid(
                 "benchmark patch artifact digest mismatch",
@@ -1147,6 +1154,7 @@ impl BenchHarnessAdapter<'_> {
         Ok(Some(bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_trial(
         &self,
         call: &Call<'_>,
@@ -1155,6 +1163,7 @@ impl BenchHarnessAdapter<'_> {
         scratch: &Path,
         patch: &[u8],
         deadline: Instant,
+        started: &mut bool,
     ) -> reducer::Result<(BenchmarkTree, Vec<u8>)> {
         let origin = benchmark_commit(&call.arguments["origin_base_sha"])?;
         let base = benchmark_commit(&call.arguments["base_ref"])?;
@@ -1167,6 +1176,7 @@ impl BenchHarnessAdapter<'_> {
         local_git::verify_program(&self.git).map_err(|error| {
             benchmark_file_error(error, "invalid benchmark Git executable", false)
         })?;
+        *started = true;
         let capture_pack = |base| {
             af_source_git::Repo::open(repo, Path::new("/dev/null"))
                 .capture_commit_snapshot_pack(
@@ -1352,10 +1362,13 @@ impl BenchHarnessAdapter<'_> {
         }
         Ok(())
     }
-}
 
-impl Adapter for BenchHarnessAdapter<'_> {
-    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+    fn dispatch_bench(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         if call.pin.kind != DispatchKind::Local
             || call.provider.is_some()
             || !is_bench_harness_op(call.operation)
@@ -1441,6 +1454,8 @@ impl Adapter for BenchHarnessAdapter<'_> {
             local_git::verify_program(&self.git).map_err(|error| {
                 benchmark_file_error(error, "invalid benchmark Git executable", false)
             })?;
+            // A failed or interrupted Git process does not prove a refusal.
+            *started = true;
             let (commit, tree, pack) = af_source_git::Repo::open(&repo, Path::new("/dev/null"))
                 .capture_branch_snapshot_pack(
                     &self.git,
@@ -1484,6 +1499,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
                 &canonical_call_dir,
                 &bytes,
                 deadline,
+                started,
             )?);
         }
         let repo_mount = ReadOnlyMount::directory(
@@ -1537,6 +1553,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
                 cand_args.push("--patch");
                 cand_args.push(patch_path);
             }
+            *started = true;
             let cand_output = ConfinedInvocation {
                 program: candidate_exe,
                 ro_mounts: &cand_ro_mounts,
@@ -1708,6 +1725,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let remaining_timeout = deadline
             .checked_duration_since(Instant::now())
             .ok_or(reducer::Error::Connector(af_connector::Error::TimedOut))?;
+        *started = true;
         let mut output = self.connector.invoke_with_mounts(
             Invocation {
                 operation: call.operation,
@@ -1902,6 +1920,20 @@ impl Adapter for BenchHarnessAdapter<'_> {
         self.commit_output_artifacts(verified)?;
         drop(call_dir);
         Ok(output)
+    }
+}
+
+impl Adapter for BenchHarnessAdapter<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        let mut started = false;
+        self.dispatch_bench(call, effect, &mut started)
+            .map_err(|error| {
+                if started {
+                    error
+                } else {
+                    reducer::Error::NotDispatched(Box::new(error))
+                }
+            })
     }
 }
 
@@ -3307,6 +3339,144 @@ mod tests {
     use super::*;
     use afl_engine::publication::{MERGE, OPEN};
     use serde_json::json;
+
+    fn with_bench_patch_dispatch(
+        check: impl FnOnce(&Path, &Path, &dyn Fn() -> reducer::Result<Value>),
+    ) {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let schema = json!({"type": "object"});
+        let schema_digest = af_connector::schema_digest(&schema).unwrap();
+        let protocol = Protocol::rc1(schema_digest.clone(), schema_digest.clone()).unwrap();
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let operation = Operation::new(
+            ToolDescriptor {
+                name: BENCH_RUN_PATCH.into(),
+                args_schema_digest: schema_digest,
+                args_schema: schema.as_object().unwrap().clone(),
+                effect_class: EffectClass::ReadOnly,
+                max_result_bytes: 4096,
+            },
+            &schema,
+        )
+        .unwrap();
+        let pin = OperationPin {
+            adapter_digest: digest(b"benchmark adapter"),
+            authority_instance_id: "bench-harness:local".into(),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        };
+        let adapter = BenchHarnessAdapter {
+            connector: Connector::new(executable.clone(), protocol, [operation]).unwrap(),
+            executable,
+            candidate_executable: None,
+            signing_key: None,
+            anchor: BenchHarnessAnchor {
+                verifying_key: [0; 32],
+                adapter_digest: pin.adapter_digest.clone(),
+                harness_integrity_digest: digest(b"evaluator"),
+                metric_directions: BTreeMap::from([(
+                    "latency".into(),
+                    MetricDirection::LowerIsBetter,
+                )]),
+            },
+            trust: None,
+            state_dir: state_dir.clone(),
+            git: PathBuf::from("/usr/bin/git"),
+            repository_roots: BTreeMap::from([("local/example".into(), root.clone())]),
+            artifact_directory: Some(root),
+            toolchain_directories: Vec::new(),
+        };
+        let frame = FrameKey::new("fk1:trial").unwrap();
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: "trial".into(),
+            },
+            run_id: "fixture".into(),
+            frame: frame.clone(),
+            idempotency_key: "trial".into(),
+            consumer: ConsumerBinding {
+                op_id: BENCH_RUN_PATCH.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let patch_digest = digest(b"patch");
+        let arguments = json!({
+            "repo_ref": "local/example",
+            "metric": "latency",
+            "patch_ref": format!("artifact:{patch_digest}@text/x-patch:5"),
+        });
+        let call = Call {
+            frame: &frame,
+            operation: BENCH_RUN_PATCH,
+            arguments: &arguments,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: true,
+            result_type: &Value::Null,
+            cancellation: &AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let run_digest = digest(effect.run_id.as_bytes());
+        let artifact = state_dir.join(format!(
+            "local-patch-{}-{}",
+            &run_digest[7..],
+            &patch_digest[7..]
+        ));
+        let dispatch = || adapter.dispatch(&call, &effect);
+        check(&state_dir, &artifact, &dispatch);
+    }
+
+    #[test]
+    fn missing_bench_patch_is_resumable() {
+        with_bench_patch_dispatch(|_, artifact, dispatch| {
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+            std::os::unix::fs::symlink(artifact.with_extension("missing"), artifact).unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("non-canonical benchmark patch artifact"))
+            ));
+        });
+    }
+
+    #[test]
+    fn bench_patch_dispatch_distinguishes_mismatch_from_unavailable_storage() {
+        with_bench_patch_dispatch(|state_dir, artifact, dispatch| {
+            fs::write(artifact, b"Patch").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("benchmark patch artifact digest mismatch"))
+            ));
+            fs::remove_file(artifact).unwrap();
+            fs::remove_dir(state_dir).unwrap();
+            fs::write(state_dir, b"not a directory").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+        });
+    }
 
     #[test]
     fn benchmark_host_file_errors_are_resumable_before_launch() {
@@ -5237,6 +5407,7 @@ tokens = 0
                 dir.path(),
                 distinct_patch,
                 deadline,
+                &mut false,
             )
             .unwrap();
         assert!(retained_origin.len() < 4096);
@@ -5399,6 +5570,7 @@ tokens = 0
                 scratch.path(),
                 b"",
                 Instant::now() + Duration::from_secs(30),
+                &mut false,
             )
             .unwrap();
         let subject = afl_engine::publication::Subject {
@@ -5511,12 +5683,13 @@ tokens = 0
             "tampered patch artifact must fail closed"
         );
 
-        // 3. Missing patch artifact fails closed before launching the harness.
+        // 3. Missing patch artifact can be retried before launching the harness.
         fs::remove_file(&patch_file).unwrap();
-        assert!(
-            real_adapter.dispatch(&patch_call, &effect_req).is_err(),
-            "missing patch artifact must fail closed"
-        );
+        assert!(matches!(
+            real_adapter.dispatch(&patch_call, &effect_req),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
 
         // 4. Staged output artifact verification rejects missing/mismatched/oversized files.
         let staging = tempfile::tempdir().unwrap();
@@ -7121,6 +7294,76 @@ protected_paths = []
             response: None,
         };
         check(runtime);
+    }
+
+    #[test]
+    fn subrun_pin_reopen_preserves_clock_unavailability() {
+        const PROBE: &str = "AF_TEST_AFL_SUBRUN_CLOCK_PROBE";
+        let Some(clock) = std::env::var_os(PROBE) else {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = dir.path().join("clock");
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::subrun_pin_reopen_preserves_clock_unavailability");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(PROBE, &clock)
+                .env("AF_TEST_AFL_CLOCK_FILE", &clock)
+                .env_remove("AF_TEST_AFL_UTC_MS")
+                .env_remove("AF_TEST_AFL_NOW_MS")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        with_fixture_runtime("@af/github@2.fetch_issue@2", None, None, |runtime| {
+            let root = &runtime.state.0;
+            let source = root.join("child.afl");
+            let env = root.join("env.toml");
+            let trust = root.join("trust.toml");
+            fs::write(
+                &source,
+                "afl 1\nworkflow fixture { outputs { done: true } }\n",
+            )
+            .unwrap();
+            let loaded =
+                afl_ir::package::load(&source, afl_ir::package::LockMode::Generate).unwrap();
+            fs::write(root.join("afl.lock"), loaded.lock_bytes()).unwrap();
+            let env_bytes = b"schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n";
+            fs::write(&env, env_bytes).unwrap();
+            fs::write(&trust, b"").unwrap();
+            let pin = super::super::Pin {
+                schema: "afl/pin@1".into(),
+                source,
+                env,
+                trust,
+                policy: None,
+                source_digest: loaded.source_digest(),
+                ir_digest: digest(b"fixture IR"),
+                closure_digest: loaded.closure_digest().into(),
+                environment_digest: digest(env_bytes),
+                trust_digest: runtime.trust.digest().into(),
+                trust_document_digest: digest(b""),
+                policy_digest: None,
+            };
+            let bytes = serde_json::to_vec(&pin).unwrap();
+            let id = digest(&bytes);
+            runtime.state.put("pin", &id, &bytes).unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::HostUnavailable(message)) if message.contains("clock")
+            ));
+            fs::write(clock, b"invalid clock evidence").unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::Compile(_))
+            ));
+        });
     }
 
     fn assert_runtime_clock_contract(

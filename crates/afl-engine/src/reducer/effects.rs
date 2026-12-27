@@ -989,7 +989,7 @@ impl Reducer<'_> {
                             deadline,
                         },
                         prepared: &prepared,
-                        admission: live.admission(),
+                        admission: live,
                     })?;
                     // The host may have answered slowly, and another process may have voted.
                     let now_ms = timing.sample().map_err(publication_error)?.now_ms;
@@ -1298,10 +1298,7 @@ impl Reducer<'_> {
                         } else {
                             store.note_unknown(&effect.key)?;
                         }
-                        return Err(Error::UncertainDispatch {
-                            frame: frame.as_str().into(),
-                            source: Box::new(source),
-                        });
+                        return Err(source.into_dispatch_error(&frame, true));
                     }
                 }
             }
@@ -1336,10 +1333,11 @@ impl Reducer<'_> {
                         if source.stops_teardown()
                             && !matches!(
                                 source,
-                                Error::Approval(
-                                    approval::Error::PendingExpired
-                                        | approval::Error::PendingExpiry(..)
-                                )
+                                Error::NotDispatched(_)
+                                    | Error::Approval(
+                                        approval::Error::PendingExpired
+                                            | approval::Error::PendingExpiry(..)
+                                    )
                             )
                         {
                             return Err(source);
@@ -2121,10 +2119,7 @@ pub(super) fn dispatch_watch_call(
                 },
                 Err(source) => {
                     store.note_unknown(&effect.key)?;
-                    return Err(Error::UncertainDispatch {
-                        frame: poll_frame.as_str().into(),
-                        source: Box::new(source),
-                    });
+                    return Err(source.into_dispatch_error(&poll_frame, dispatch));
                 }
             };
             if usage.is_some_and(|amount| {
