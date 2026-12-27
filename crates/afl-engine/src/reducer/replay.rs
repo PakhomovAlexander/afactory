@@ -23,6 +23,7 @@ use crate::{
 
 pub(crate) const VERIFY_GOAL: &str = "@af/review@1.verify_goal@1";
 const REACHED_CALL: &str = "completed the source call binding replay";
+const UNREACHED_DECISION_HOOK: &str = "source decision hook was not reached during binding replay";
 
 /// Original execution inputs, policy, environment and owner groups authenticated
 /// by the embedding host against the source run's pin and requester.
@@ -359,6 +360,7 @@ impl Reducer<'_> {
 
         // A completed container checkpoint can hide the call being validated.
         // Descend only into containers that can enclose the exact runtime frame.
+        let mut searched_decision_hook = false;
         if let Some(tail) = target.strip_prefix(frame.as_str()) {
             let hook = tail.split_once("/$hook/").and_then(|(suffix, body)| {
                 if suffix.is_empty() && decision_request_trigger(step.opcode, step.operands) {
@@ -377,6 +379,7 @@ impl Reducer<'_> {
                 if !decision && !replay.supports_step_hook(ops, step, state, frame, event)? {
                     return Err(Error::Invalid("source step hook phase"));
                 }
+                let obligation_start = replay.obligations.borrow().len();
                 let hooks = replay.hooks.borrow().clone();
                 for (path, kind, mut captured) in hooks {
                     if kind != event {
@@ -438,11 +441,25 @@ impl Reducer<'_> {
                         }
                     }
                 }
-                return Err(Error::Invalid(if decision {
-                    "source decision hook was not reached during binding replay"
-                } else {
-                    "source step hook was not reached during binding replay"
-                }));
+                if !decision {
+                    return Err(Error::Invalid(
+                        "source step hook was not reached during binding replay",
+                    ));
+                }
+                // The decision checkpoint restores its registrations in teardown order.
+                let registered_target = replay
+                    .obligations
+                    .borrow_mut()
+                    .drain(obligation_start..)
+                    .any(|obligation| {
+                        target
+                            .strip_prefix(obligation.frame.as_str())
+                            .is_some_and(|tail| tail.starts_with('/'))
+                    });
+                if !registered_target {
+                    return Err(Error::Invalid(UNREACHED_DECISION_HOOK));
+                }
+                searched_decision_hook = true;
             }
             if tail.starts_with(['/', '@']) {
                 if step.opcode == "call" {
@@ -464,6 +481,9 @@ impl Reducer<'_> {
             replay.restore_registrations(&mut checkpoint);
             state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(Some(checkpoint.control));
+        }
+        if searched_decision_hook {
+            return Err(Error::Invalid(UNREACHED_DECISION_HOOK));
         }
 
         // A predecessor in the hook may itself have stopped after completing
@@ -619,19 +639,32 @@ signature = "ed25519:{signature}"
         .unwrap()
     }
 
+    enum BindingReplayCase {
+        Fold,
+        Cleanups,
+        Settlement,
+        ExpiredDecision,
+        ExpiredHook,
+    }
+
     #[test]
     fn binding_replay_descends_into_completed_for_fold() {
-        check_binding_replay(ReplayCase::Fold);
+        check_binding_replay(BindingReplayCase::Fold);
     }
 
     #[test]
     fn binding_replay_restores_cleanups_and_continues_past_a_trap() {
-        check_binding_replay(ReplayCase::Cleanup);
+        check_binding_replay(BindingReplayCase::Cleanups);
     }
 
     #[test]
     fn binding_replay_gives_cleanups_live_obligation_settlement() {
-        check_binding_replay(ReplayCase::SettledCleanup);
+        check_binding_replay(BindingReplayCase::Settlement);
+    }
+
+    #[test]
+    fn binding_replay_reaches_the_cancel_obligation_from_a_decision_hook() {
+        check_binding_replay(BindingReplayCase::ExpiredDecision);
     }
 
     #[test]
@@ -883,7 +916,7 @@ signature = "ed25519:{signature}"
                     "event": "on_decision_requested", "target": "issue", "workflow": "teardown"
                 }},
                 {"path": "notice/probe", "op": "let", "operands": {}},
-                {"path": "issue", "op": "grant", "operands": {"authority": {"all_of": ["owners"]}}}
+                {"path": "issue", "op": "grant", "operands": {"authority": {"kind": "all_of", "group": "owners"}}}
             ]))
             .unwrap();
             let grant_target = EffectRequest {
@@ -976,20 +1009,17 @@ signature = "ed25519:{signature}"
 
     #[test]
     fn binding_replay_rejects_a_root_step_hook_effect_during_cleanup() {
-        check_binding_replay(ReplayCase::ExpiredHook);
+        check_binding_replay(BindingReplayCase::ExpiredHook);
     }
 
-    enum ReplayCase {
-        Fold,
-        Cleanup,
-        SettledCleanup,
-        ExpiredHook,
-    }
-
-    fn check_binding_replay(case: ReplayCase) {
-        let with_cleanups = matches!(case, ReplayCase::Cleanup | ReplayCase::SettledCleanup);
-        let with_obligations = matches!(case, ReplayCase::SettledCleanup);
-        let expired_hook = matches!(case, ReplayCase::ExpiredHook);
+    fn check_binding_replay(case: BindingReplayCase) {
+        let with_cleanups = matches!(
+            case,
+            BindingReplayCase::Cleanups | BindingReplayCase::Settlement
+        );
+        let with_obligations = matches!(case, BindingReplayCase::Settlement);
+        let expired_decision = matches!(case, BindingReplayCase::ExpiredDecision);
+        let expired_hook = matches!(case, BindingReplayCase::ExpiredHook);
         let source_afl = r#"afl 1
 import "@std/notify@1" as notify
 
@@ -1016,6 +1046,25 @@ workflow fold_replay {
 "#;
         let compiled = afl_ir::compile("fold_replay.afl", source_afl).unwrap();
         let mut ir = compiled.ir;
+        if expired_decision {
+            let call_index = ir
+                .opcodes
+                .iter()
+                .position(|op| op.path == "total/ping")
+                .unwrap();
+            let mut call = ir.opcodes.remove(call_index);
+            call.path = "requested/finish/ping".into();
+            call.operands["args"]["message"]["expression"] = json!({"literal": "b"});
+            ir.opcodes = serde_json::from_value(json!([
+                {"path": "requested", "op": "hook", "operands": {
+                    "event": "on_decision_requested", "target": "gate", "workflow": "fold_replay"
+                }},
+                {"path": "requested/finish", "op": "obligation", "operands": {"name": "finish", "on": "cancel"}},
+                {"path": "gate", "op": "decide", "operands": {}}
+            ]))
+            .unwrap();
+            ir.opcodes.push(call);
+        }
         if with_cleanups {
             let call = ir
                 .opcodes
@@ -1179,7 +1228,7 @@ workflow fold_replay {
         } else {
             Vec::new()
         };
-        let fold_cp = serde_json::to_vec(&Checkpoint {
+        let mut checkpoint = Checkpoint {
             schema: if !cleanups.is_empty() {
                 crate::reducer::CHECKPOINT_SCHEMA_WITH_CLEANUPS
             } else {
@@ -1192,10 +1241,35 @@ workflow fold_replay {
             drain_hooks: Vec::new(),
             exit_bench_roots: std::collections::BTreeMap::new(),
             cleanups,
-        })
-        .unwrap();
+        };
+        let checkpoint_frame = if expired_decision {
+            let decision = FrameKey::new("fk1:gate").unwrap();
+            let path = "requested/finish";
+            let mut captured = state.clone();
+            captured.decision_hook = Some(("requested".into(), decision.clone()));
+            let frame = captured.frame(path).unwrap();
+            store
+                .register_obligation(&run.run_id, "finish", &frame, "cancel")
+                .unwrap();
+            store.mark_obligation_settled(&run.run_id, &frame).unwrap();
+            checkpoint.control = Control::Cancelled("decide_expired".into());
+            checkpoint.obligations.push(Obligation {
+                path: path.into(),
+                name: "finish".into(),
+                on_mode: "cancel".into(),
+                frame,
+                captured,
+            });
+            decision
+        } else {
+            FrameKey::new("fk1:total").unwrap()
+        };
         store
-            .record_checkpoint(&run.run_id, &FrameKey::new("fk1:total").unwrap(), &fold_cp)
+            .record_checkpoint(
+                &run.run_id,
+                &checkpoint_frame,
+                &serde_json::to_vec(&checkpoint).unwrap(),
+            )
             .unwrap();
         let iter0_cp = serde_json::to_vec(&Checkpoint {
             schema: crate::reducer::CHECKPOINT_SCHEMA.into(),
@@ -1207,16 +1281,20 @@ workflow fold_replay {
             cleanups: Vec::new(),
         })
         .unwrap();
-        store
-            .record_checkpoint(
-                &run.run_id,
-                &FrameKey::new("fk1:total@0/ping").unwrap(),
-                &iter0_cp,
-            )
-            .unwrap();
+        if !expired_decision {
+            store
+                .record_checkpoint(
+                    &run.run_id,
+                    &FrameKey::new("fk1:total@0/ping").unwrap(),
+                    &iter0_cp,
+                )
+                .unwrap();
+        }
 
         let target_frame = FrameKey::new(if expired_hook {
             "fk1:finish/read/$on_step_start/$hook/starting/ping"
+        } else if expired_decision {
+            "fk1:gate/$hook/requested/finish/ping"
         } else if with_cleanups {
             "fk1:finish/ping"
         } else {

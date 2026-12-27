@@ -616,6 +616,7 @@ fn consumer_bound_denial_runs_completion_hooks_and_reaches_require() {
     let source = DRAIN_WORKFLOW
         .replace("  limits", "  inputs { proceed: Bool = true }\n  limits")
         .replace("on_drain()", "on_step_complete(target: vote)")
+        .replace("max_wall: 1m }", "max_wall: 2m }")
         .replace(
             "ENDING",
             r#"step vote = decide(

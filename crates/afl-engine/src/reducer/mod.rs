@@ -36,7 +36,7 @@ pub use replay::SourceExecution;
 pub(crate) use replay::VERIFY_GOAL;
 
 pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
-    opcode == "decide" || opcode == "grant" && !operands["authority"]["all_of"].is_null()
+    opcode == "decide" || opcode == "grant" && operands["authority"]["kind"] == "all_of"
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -106,15 +106,16 @@ impl Error {
         if let Self::ObservedProviderUsage { source, .. } = self {
             return source.stops_teardown();
         }
-        // An immutable Memory binding or receipt cannot change on resume.
+        // An immutable Memory binding or receipt, or a worker's identity, cannot change on resume.
         if matches!(
             self,
-            Self::Store(storage::Error::Conflict(
-                "memory contract mismatch"
-                    | "memory cas_put idempotency key"
-                    | "memory kv_put idempotency key"
-                    | "memory event_log idempotency key",
-            ))
+            Self::Pool(crate::pool::PoolError::WorkerFingerprintMismatch { .. })
+                | Self::Store(storage::Error::Conflict(
+                    "memory contract mismatch"
+                        | "memory cas_put idempotency key"
+                        | "memory kv_put idempotency key"
+                        | "memory event_log idempotency key",
+                ))
         ) {
             return false;
         }
@@ -416,13 +417,14 @@ impl Program {
                             member_ref_path(expression).as_deref(),
                             Some("run.started_by" | "run.requested_by")
                         );
-                    if !missing_structural_principal
-                        && !afl_ir::runtime::valid_evaluated_input(
-                            &value,
-                            &field["type"],
-                            validate_input_scalar,
-                        )
-                    {
+                    if missing_structural_principal {
+                        continue;
+                    }
+                    if !afl_ir::runtime::valid_evaluated_input(
+                        &value,
+                        &field["type"],
+                        validate_input_scalar,
+                    ) {
                         return Err(Error::Invalid("input type"));
                     }
                     value
@@ -1046,7 +1048,16 @@ struct Checkpoint {
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
 const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@7";
-pub(crate) const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
+/// Frame that records a failure when teardown must be resumed.
+pub const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
+
+/// Identifies the first teardown failure checkpoint and frame-qualified follow-ups.
+pub fn is_teardown_failure_frame(frame: &FrameKey) -> bool {
+    frame
+        .as_str()
+        .strip_prefix(TEARDOWN_FAILURE_FRAME)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
 
 fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
     let path = frame
@@ -1227,17 +1238,13 @@ impl Journal<'_, '_> {
         )
     }
 
-    fn checkpoint_registrations(
+    /// The registrations made since `start`, as a checkpoint without a result.
+    fn registrations(
         &self,
         (obligations, drain_hooks, cleanups): (usize, usize, usize),
-    ) -> Result<Option<Vec<u8>>> {
-        let obligations = &self.obligations[obligations..];
-        let drain_hooks = &self.drain_hooks[drain_hooks..];
+    ) -> Checkpoint {
         let cleanups = &self.cleanups[cleanups..];
-        if obligations.is_empty() && drain_hooks.is_empty() && cleanups.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(serde_json::to_vec(&Checkpoint {
+        Checkpoint {
             schema: if cleanups.is_empty() {
                 CHECKPOINT_SCHEMA
             } else {
@@ -1246,11 +1253,18 @@ impl Journal<'_, '_> {
             .into(),
             control: Control::Next,
             deferred_writes: None,
-            obligations: obligations.to_vec(),
-            drain_hooks: drain_hooks.to_vec(),
+            obligations: self.obligations[obligations..].to_vec(),
+            drain_hooks: self.drain_hooks[drain_hooks..].to_vec(),
             exit_bench_roots: BTreeMap::new(),
             cleanups: cleanups.to_vec(),
-        })?))
+        }
+    }
+
+    fn checkpoint_registrations(&self, start: (usize, usize, usize)) -> Result<Option<Vec<u8>>> {
+        if self.registration_counts() == start {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_vec(&self.registrations(start))?))
     }
 
     fn restore_registrations(&mut self, bytes: &[u8]) -> Result<()> {
@@ -1965,8 +1979,16 @@ impl Reducer<'_> {
                     key,
                     &bytes,
                 )?;
-            } else {
-                entry.store.record_checkpoint(entry.run_id, key, &bytes)?;
+            } else if let Err(error) = entry.store.record_checkpoint(entry.run_id, key, &bytes) {
+                if matches!(error, storage::Error::Conflict("checkpoint"))
+                    && let Some(saved) = entry.store.checkpoint(entry.run_id, key)?
+                    && let Ok(Some(reason)) = checkpoint_cancellation(&saved)
+                    && reason == "decide_expired"
+                {
+                    undo_attempt(entry);
+                    return self.checkpointed_frame(ops, step, state, journal, key, approval);
+                }
+                return Err(error.into());
             }
             state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);
@@ -2915,6 +2937,33 @@ mod checkpoint_tests {
             };
             assert_eq!(error.stops_teardown(), stops_teardown);
         }
+    }
+
+    #[test]
+    fn worker_fingerprint_mismatch_allows_teardown() {
+        use crate::pool::PoolError;
+
+        let mismatch = Error::Pool(PoolError::WorkerFingerprintMismatch {
+            pool: "fixture".into(),
+            expected: "expected-worker".into(),
+            actual: "different-worker".into(),
+        });
+        assert!(!mismatch.stops_teardown());
+        let observed = Error::ObservedProviderUsage {
+            source: Box::new(mismatch),
+            usage: storage::Allowance {
+                cost_microusd: 1,
+                tokens: 1,
+            },
+        };
+        assert!(!observed.stops_teardown());
+        assert!(
+            Error::Pool(PoolError::WorkerNotReady {
+                pool: "fixture".into(),
+                reason: "offline".into(),
+            })
+            .stops_teardown()
+        );
     }
 
     fn teardown_op(path: &str, opcode: &str, operands: Value) -> afl_ir::Opcode {

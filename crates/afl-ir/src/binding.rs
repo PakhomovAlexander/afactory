@@ -64,6 +64,10 @@ pub fn tagged(ty: &Value, value: Value) -> Value {
 
 /// Encode one evaluated value with the signed-decision@3 type wrappers.
 pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
+    encode_value(ty, value, false)
+}
+
+fn encode_value(ty: &Value, value: &Value, in_union: bool) -> Result<Value, &'static str> {
     let spec = &ty["value"];
     match ty["kind"].as_str() {
         Some("union") => {
@@ -71,11 +75,15 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
             if !spec.as_array().is_some_and(|arms| arms.contains(arm)) {
                 return Err("missing or invalid decision union alternative");
             }
-            encode_v3(arm, value.get("value").ok_or("missing union value")?)
+            encode_value(arm, value.get("value").ok_or("missing union value")?, true)
         }
         Some("empty") if value.is_null() => Ok(Value::Null),
         Some("optional") if value.is_null() => Ok(Value::Null),
-        Some("optional") => encode_v3(spec, crate::runtime::unwrap_some(value).unwrap_or(value)),
+        Some("optional") => encode_value(
+            spec,
+            crate::runtime::unwrap_some(value).unwrap_or(value),
+            in_union,
+        ),
         Some("list" | "tuple") => {
             let items = value.as_array().ok_or("expected decision sequence")?;
             if ty["kind"] == "tuple"
@@ -89,13 +97,14 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    encode_v3(
+                    encode_value(
                         if ty["kind"] == "tuple" {
                             &spec[index]
                         } else {
                             spec
                         },
                         item,
+                        in_union,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -111,10 +120,11 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
                 .as_object()
                 .ok_or("expected decision record")?
                 .iter()
-                .map(|(key, item)| Ok((key.clone(), encode_v3(&fields[key], item)?)))
+                .map(|(key, item)| Ok((key.clone(), encode_value(&fields[key], item, in_union)?)))
                 .collect::<Result<_, _>>()
                 .map(Value::Object)
         }
+        Some("scalar") if in_union && spec == "@af/git@1.Sha" => encode_scalar("Text", value),
         Some("scalar") => encode_scalar(spec.as_str().ok_or("invalid decision type")?, value),
         _ => Err("unsupported decision type"),
     }
@@ -125,7 +135,6 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         "Bool" if value.is_boolean() => return Ok(value.clone()),
         "Text"
         | "@af/git@1.RepoSlug"
-        | "@af/git@1.Sha"
         | "@af/git@1.Branch"
         | "@std/types@1.Email"
         | "@std/types@1.Slug"
@@ -154,7 +163,7 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         }
         "Principal" => "$principal",
         "Identifier" => "$ident",
-        "Digest" => "$digest",
+        "Digest" | "@af/git@1.Sha" => "$digest",
         "Uri" | "@std/types@1.Url" => {
             return Ok(
                 json!({"$uri": normalize_uri(value.as_str().ok_or("expected decision URI")?)?}),
@@ -486,6 +495,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_three_wraps_a_nonunion_git_sha_as_a_digest() {
+        let ty = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+        let value = json!("sha1:0123456789abcdef0123456789abcdef01234567");
+        let wire = encode_v3(&ty, &value).unwrap();
+        assert_eq!(
+            canonical(&wire).unwrap(),
+            r#"{"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}"#
+        );
     }
 
     #[test]

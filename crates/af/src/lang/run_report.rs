@@ -1,4 +1,4 @@
-use super::lifecycle::digest;
+use super::lifecycle::{digest, io_unavailable};
 use afl_engine::{
     approval::{Admission, PreparedDecision, SignedDecision, TrustAnchor, VerifiedTrust},
     publication::{
@@ -432,8 +432,18 @@ fn report_secret(
 ) -> std::result::Result<minisign::SecretKey, afl_engine::publication::Error> {
     use afl_engine::publication::Error;
 
-    let encoded =
-        String::from_utf8(read(path).map_err(|_| Error::Report)?).map_err(|_| Error::Report)?;
+    let bytes = read(path).map_err(|error| {
+        if let Some(error) = error.downcast_ref::<std::io::Error>()
+            && io_unavailable(error)
+        {
+            Error::Host(Box::new(afl_engine::reducer::Error::HostUnavailable(
+                error.to_string(),
+            )))
+        } else {
+            Error::Report
+        }
+    })?;
+    let encoded = String::from_utf8(bytes).map_err(|_| Error::Report)?;
     let boxed = minisign::SecretKeyBox::from_string(&encoded).map_err(|_| Error::Report)?;
     minisign::SecretKey::from_unencrypted_box(boxed).map_err(|_| Error::Report)
 }
@@ -448,4 +458,26 @@ fn read(path: &Path) -> Result<Vec<u8>> {
         return Err("publication evidence exceeds input limit".into());
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_key_read_failure_is_resumable_and_malformed_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.key");
+        assert!(matches!(
+            report_secret(&path),
+            Err(PublicationError::Host(error))
+                if matches!(*error, afl_engine::reducer::Error::HostUnavailable(_))
+        ));
+
+        std::fs::write(&path, b"invalid key").unwrap();
+        assert!(matches!(
+            report_secret(&path),
+            Err(PublicationError::Report)
+        ));
+    }
 }

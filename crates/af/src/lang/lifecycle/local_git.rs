@@ -20,7 +20,7 @@ use afl_ir::value::ArtifactRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Result, State, digest, digest_name, host, open_regular, refused};
+use super::{Result, State, digest, digest_name, host, io_failure, open_regular, refused};
 
 pub(super) const CHECKOUT: &str = "@af/git@1.checkout_worktree@1";
 pub(super) const SEAL: &str = "@af/git@1.seal_snapshot@1";
@@ -189,7 +189,7 @@ impl LocalGit<'_> {
         let kind = match fs::symlink_metadata(full) {
             Ok(_) => "pack",
             Err(error) if error.kind() == io::ErrorKind::NotFound => BENCHMARK_PACK,
-            Err(error) => return Err(binding_error(refused(error))),
+            Err(error) => return Err(binding_error(io_failure(error))),
         };
         let pack = artifacts
             .get(kind, &tree.base_tree_ref, MAX_PACK)
@@ -521,8 +521,12 @@ impl LocalArtifacts<'_> {
         let path = self.state.object(&self.kind(kind), &id)?;
         match host::write_new(&path, bytes) {
             Ok(()) => Ok(id),
-            Err(_) if read(&path, bytes.len()).is_ok_and(|saved| saved == bytes) => Ok(id),
-            Err(error) => Err(error),
+            Err(error) => match read(&path, bytes.len()) {
+                Ok(saved) if saved == bytes => Ok(id),
+                Ok(_) => Err(refused("AFL local artifact digest mismatch")),
+                Err(check) if !check.unavailable => Err(check),
+                Err(_) => Err(error),
+            },
         }
     }
 
@@ -626,7 +630,7 @@ impl Adapter for LocalGit<'_> {
 }
 
 pub(super) fn binding_error(error: super::Failure) -> reducer::Error {
-    reducer::Error::Reference(error.message)
+    super::failure(error)
 }
 
 pub(super) fn publication_paths(tree: &OverlayTree) -> Vec<String> {
@@ -657,7 +661,7 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     open_regular(path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(refused)?;
+        .map_err(io_failure)?;
     if bytes.len() > limit {
         return Err(refused("AFL local artifact exceeds its size limit"));
     }
@@ -695,4 +699,35 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_local_artifacts_are_resumable_and_corrupt_artifacts_are_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let artifacts = LocalArtifacts {
+            state: &state,
+            run: "fixture",
+        };
+        let bytes = b"snapshot";
+        let id = digest(bytes);
+        for kind in ["tree", "diff", "pack"] {
+            let get = || artifacts.get(kind, &id, bytes.len()).map_err(binding_error);
+            assert!(matches!(get(), Err(reducer::Error::HostUnavailable(_))));
+            fs::write(
+                state.object(&artifacts.kind(kind), &id).unwrap(),
+                b"changed",
+            )
+            .unwrap();
+            assert!(matches!(get(), Err(reducer::Error::Reference(_))));
+            assert!(matches!(
+                artifacts.put(kind, bytes).map_err(binding_error),
+                Err(reducer::Error::Reference(_))
+            ));
+        }
+    }
 }

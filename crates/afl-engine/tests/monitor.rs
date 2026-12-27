@@ -1997,6 +1997,13 @@ fn decision_response_replays_expiry_committed_during_the_callback() {
 }
 
 #[test]
+fn verified_decision_replays_only_a_competing_expiry_checkpoint() {
+    for reason in ["decide_expired", "other_cancellation"] {
+        check_approval_expiry(false, ApprovalResume::ConcurrentCheckpoint(reason));
+    }
+}
+
+#[test]
 fn call_replays_expiry_committed_during_the_endorsement_callback() {
     check_approval_expiry(
         false,
@@ -2053,6 +2060,7 @@ enum ApprovalResume {
         at_consumer: bool,
         changed_choice: bool,
     },
+    ConcurrentCheckpoint(&'static str),
     UncheckpointedDenial,
     HookRegistrations,
 }
@@ -2264,6 +2272,7 @@ workflow gated_tag {
             ("run-race-call-expiry-without-response", true, false),
             ("run-race-call-expiry-with-response", true, true),
         ],
+        ApprovalResume::ConcurrentCheckpoint(_) => &[("run-race-checkpoint", false, true)],
         ApprovalResume::UncheckpointedDenial => &[("run-expired-denial", false, false)],
         ApprovalResume::HookRegistrations => &[("run-expired-hook", false, false)],
     };
@@ -2470,6 +2479,40 @@ workflow gated_tag {
             continue;
         }
         let response = || respond("approve");
+        if let ApprovalResume::ConcurrentCheckpoint(reason) = resume {
+            let commit = || {
+                // Install just the competing checkpoint so the pending response can
+                // still verify and this attempt reaches the conflicting write.
+                let checkpoint = json!({
+                    "schema": "afl/structural-checkpoint@6",
+                    "control": {"transition": "cancelled", "value": reason},
+                });
+                let bytes = serde_json::to_vec(&checkpoint).unwrap();
+                Store::open(&store_path)
+                    .unwrap()
+                    .record_checkpoint(run_id, &key.frame, &bytes)
+                    .unwrap();
+            };
+            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+            host.decision_hook = Some(&commit);
+            *host.decision_response.lock().unwrap() = Some(response());
+            let result = execute(&mut store, &host);
+            if reason == "decide_expired" {
+                assert_eq!(result.unwrap(), Outcome::Cancelled(reason.into()));
+                assert_eq!(
+                    store.obligation_settled(run_id, &obligation_frame).unwrap(),
+                    Some(true)
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ReduceError::Store(afl_engine::storage::Error::Conflict(
+                        "checkpoint"
+                    )))
+                ));
+            }
+            continue;
+        }
         if checkpoint_choice {
             let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
             *host.decision_response.lock().unwrap() = Some(response());

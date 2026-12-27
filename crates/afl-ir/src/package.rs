@@ -97,15 +97,46 @@ type Result<T> = std::result::Result<T, LoadError>;
 #[derive(Debug)]
 pub enum LoadError {
     Source(io::Error),
-    Package(String),
+    Package(PackageError),
     Diagnostics(Diagnostics),
+}
+
+#[derive(Debug)]
+pub struct PackageError {
+    message: String,
+    io_error: Option<io::Error>,
+}
+
+impl std::fmt::Display for PackageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::ops::Deref for PackageError {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl LoadError {
+    /// The underlying file error, when loading failed while accessing a file.
+    pub fn io_error(&self) -> Option<&io::Error> {
+        match self {
+            Self::Source(error) => Some(error),
+            Self::Package(error) => error.io_error.as_ref(),
+            Self::Diagnostics(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Source(error) => write!(f, "cannot read AFL source: {error}"),
-            Self::Package(message) => f.write_str(message),
+            Self::Package(error) => write!(f, "{error}"),
             Self::Diagnostics(diagnostics) => diagnostics.diagnostics[0].fmt(f),
         }
     }
@@ -114,7 +145,17 @@ impl std::fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 fn package_error(message: impl Into<String>) -> LoadError {
-    LoadError::Package(message.into())
+    LoadError::Package(PackageError {
+        message: message.into(),
+        io_error: None,
+    })
+}
+
+fn package_io(context: impl std::fmt::Display, error: io::Error) -> LoadError {
+    LoadError::Package(PackageError {
+        message: format!("{context}: {error}"),
+        io_error: Some(error),
+    })
 }
 
 pub struct LoadedSource {
@@ -266,7 +307,7 @@ pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && !required => {}
-            Err(error) => return Err(package_error(format!("cannot read {LOCK}: {error}"))),
+            Err(error) => return Err(package_io(format_args!("cannot read {LOCK}"), error)),
         }
     }
     Ok(loaded)
@@ -485,7 +526,7 @@ impl Resolver<'_> {
         let text = match self.files {
             Files::Directory(root) => root
                 .text(path)
-                .map_err(|error| package_error(format!("cannot read package {path}: {error}")))?,
+                .map_err(|error| package_io(format_args!("cannot read package {path}"), error))?,
             _ => String::from_utf8(self.portable_bytes(path, descriptor::MAX_TEXT_BYTES)?)
                 .map_err(|error| package_error(format!("invalid package {path}: {error}")))?,
         };
@@ -604,7 +645,7 @@ impl Resolver<'_> {
                 root.file(path)
                     .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
                     .map_err(|error| {
-                        package_error(format!("cannot read package file {path}: {error}"))
+                        package_io(format_args!("cannot read package file {path}"), error)
                     })?;
                 bytes
             }
@@ -634,7 +675,7 @@ impl Resolver<'_> {
                 io::copy(&mut bytes, &mut hash)?;
                 Ok(format!("sha256:{:x}", hash.finalize()))
             })()
-            .map_err(|error| package_error(format!("cannot read artifact {path}: {error}")))?,
+            .map_err(|error| package_io(format_args!("cannot read artifact {path}"), error))?,
             _ => digest(&self.portable_bytes(path, MAX_PACKAGE_BYTES)?),
         };
         if actual != expected {

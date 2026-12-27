@@ -10,9 +10,9 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    MigrationBindings, SourceExecution, Step, TEARDOWN_FAILURE_FRAME, VERIFY_GOAL, call_checkpoint,
-    check_call_checkpoint, check_structural_checkpoint, completed_call_value,
-    decision_request_trigger, is_step_hook_event, read_call_checkpoint, read_step_hook_filter,
+    MigrationBindings, SourceExecution, Step, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
+    check_structural_checkpoint, completed_call_value, decision_request_trigger,
+    is_step_hook_event, is_teardown_failure_frame, read_call_checkpoint, read_step_hook_filter,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -335,6 +335,21 @@ fn verify_with_target(
         }
     }
 
+    // A copied container checkpoint can depend on its body beyond the cut.
+    if source.run_id != target.run_id
+        && let Some(op) = input.old_ir.opcodes[old_cut_idx..].iter().find(|op| {
+            crate::reducer::reads_run_id(&op.operands)
+                && old_prefix
+                    .iter()
+                    .any(|ancestor| is_descendant(&op.path, &ancestor.path))
+        })
+    {
+        return Err(MigrationError::PrefixDivergence {
+            step: op.path.clone(),
+            detail: "run.id differs under the target run".into(),
+        });
+    }
+
     // Verify control edges within the committed prefix are preserved identically.
     let old_prefix_edges: BTreeSet<(&str, &str)> = input
         .old_ir
@@ -359,8 +374,9 @@ fn verify_with_target(
 
     // A cutover cannot carry a run's pending teardown failure into the target.
     if store
-        .checkpoint(input.source_run_id, &FrameKey::new(TEARDOWN_FAILURE_FRAME)?)?
-        .is_some()
+        .list_checkpoints(input.source_run_id)?
+        .iter()
+        .any(|(frame, _)| is_teardown_failure_frame(frame))
     {
         return Err(MigrationError::InvalidCheckpointLineage(
             "source has a recorded teardown failure".into(),
@@ -659,10 +675,10 @@ fn verify_with_target(
             )));
         };
         if in_prefix(&frame, opcode, trigger) {
-            if trigger.is_some() && opcode.op == "hook" {
-                if frame.as_str().ends_with("/$filter") {
-                    read_step_hook_filter(&bytes).map_err(|error| invalid_frame(&frame, error))?;
-                } else if bytes != b"true" {
+            if trigger.is_some() && frame.as_str().ends_with("/$filter") {
+                read_step_hook_filter(&bytes).map_err(|error| invalid_frame(&frame, error))?;
+            } else if trigger.is_some() && frame.as_str().ends_with("/$error") {
+                if bytes != b"true" {
                     return Err(invalid_frame(&frame, "step hook error checkpoint"));
                 }
             } else if expected.is_none() {
@@ -735,15 +751,25 @@ fn verify_with_target(
         }
     }
 
-    let prefix_obligations = store
-        .list_obligation_frames(input.source_run_id)?
-        .into_iter()
-        .filter(|frame| {
-            checkpoint_obligations.remove(frame)
-                || resolve_frame(input.old_ir, frame)
-                    .is_some_and(|(opcode, trigger)| in_prefix(frame, opcode, trigger))
-        })
-        .collect();
+    let mut prefix_obligations = Vec::new();
+    for frame in store.list_obligation_frames(input.source_run_id)? {
+        if checkpoint_obligations.remove(&frame) {
+            prefix_obligations.push(frame);
+        } else if let Some((opcode, trigger)) = resolve_frame(input.old_ir, &frame)
+            && in_prefix(&frame, opcode, trigger)
+        {
+            if !same_registration(input.old_ir, input.new_ir, &opcode.path, &opcode.op) {
+                return Err(MigrationError::PrefixDivergence {
+                    step: opcode.path.clone(),
+                    detail: format!(
+                        "obligation registered at frame `{}` is missing or changed in target IR",
+                        frame.as_str()
+                    ),
+                });
+            }
+            prefix_obligations.push(frame);
+        }
+    }
     if let Some(frame) = checkpoint_obligations.first() {
         return Err(invalid_frame(
             frame,
@@ -1058,10 +1084,15 @@ pub(crate) fn resolve_frame<'a>(
 
     let mut hooks = ir.opcodes.iter().enumerate().filter(|(_, op)| {
         op.op == "hook"
-            && (is_descendant(&body_path, &op.path) || checkpoint.is_some() && op.path == body_path)
+            && (is_descendant(&body_path, &op.path)
+                || (checkpoint.is_some() || phase.is_none()) && op.path == body_path)
     });
     let (hook_index, hook) = hooks.next()?;
     let event = hook.operands["event"].as_str()?;
+    // Only a decision hook keeps a checkpoint of its own registrations.
+    if checkpoint.is_none() && opcode.path == hook.path && event != "on_decision_requested" {
+        return None;
+    }
     epoch_frame_path(ir, body)?;
     let trigger_index = lookup(epoch_frame_path(ir, trigger)?)?;
     let step = &ir.opcodes[trigger_index];
@@ -1152,7 +1183,7 @@ fn epoch_frame_path(ir: &Ir, raw: &str) -> Option<String> {
             (None, None) => {}
             (Some(owner), Some(index)) => {
                 let bound = if owner.op == "monitor" {
-                    "max_events"
+                    "max_events_upper"
                 } else {
                     "upper_bound"
                 };
@@ -1248,26 +1279,74 @@ mod tests {
     }
 
     #[test]
+    fn decision_hook_registration_frame_requires_its_decision() {
+        let ir = frame_ir(json!([
+            {"path": "notice", "op": "hook", "operands": {
+                "event": "on_decision_requested", "target": "request", "workflow": "issue"
+            }},
+            {"path": "request", "op": "decide", "operands": {}},
+            {"path": "other", "op": "decide", "operands": {}}
+        ]));
+        let frame = FrameKey::new("fk1:request/$hook/notice").unwrap();
+        let (hook, decision) = resolve_frame(&ir, &frame).unwrap();
+        assert_eq!(hook.path, "notice");
+        assert_eq!(decision.unwrap().path, "request");
+        for path in ["fk1:other/$hook/notice", "fk1:$drain/$hook/notice"] {
+            assert!(resolve_frame(&ir, &FrameKey::new(path).unwrap()).is_none());
+        }
+    }
+
+    #[test]
     fn drain_frames_validate_for_and_monitor_epoch_bounds() {
-        for (opcode, bound) in [("for", "upper_bound"), ("monitor", "max_events")] {
-            let ir = frame_ir(json!([
-                {"path": "container", "op": opcode, "operands": {bound: 2}},
-                {"path": "container/body/notice", "op": "hook", "operands": {
-                    "event": "on_drain", "workflow": "issue"
-                }},
-                {"path": "container/body/notice/ping", "op": "call", "operands": {}}
-            ]));
-            for (container, valid) in [
-                ("container@1", true),
-                ("container@2", false),
-                ("container", false),
-            ] {
-                let frame = FrameKey::new(format!("fk1:$drain/$hook/{container}/body/notice/ping"))
-                    .unwrap();
+        let for_ir = frame_ir(json!([
+            {"path": "container", "op": "for", "operands": {"upper_bound": 2}},
+            {"path": "container/body/notice", "op": "hook", "operands": {
+                "event": "on_drain", "workflow": "issue"
+            }},
+            {"path": "container/body/notice/ping", "op": "call", "operands": {}}
+        ]));
+        let monitor_ir = afl_ir::compile(
+            "monitor.afl",
+            r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+
+workflow watch_pr {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits { max_active_wall: 10m, max_wall: 20m }
+  monitor issue_watch {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 2
+    on_exhaust: escalate("exhausted")
+    on_event(ev) {
+      hook notice on_drain() for watch_pr {
+        let ping = ev.title
+      }
+    }
+  }
+  outputs { done: true }
+}
+"#,
+        )
+        .unwrap()
+        .ir;
+        for (ir, container, path) in [
+            (&for_ir, "container", "body/notice/ping"),
+            (&monitor_ir, "issue_watch", "on_event/notice/ping"),
+        ] {
+            for (epoch, valid) in [("@1", true), ("@2", false), ("", false)] {
+                let frame =
+                    FrameKey::new(format!("fk1:$drain/$hook/{container}{epoch}/{path}")).unwrap();
                 assert_eq!(
-                    resolve_frame(&ir, &frame).is_some(),
+                    resolve_frame(ir, &frame).is_some(),
                     valid,
-                    "{opcode}: {container}"
+                    "{container}{epoch}"
                 );
             }
         }
@@ -1280,7 +1359,7 @@ mod tests {
                 "event": "on_decision_requested", "target": "request", "workflow": "issue"
             }},
             {"path": "notice/ping", "op": "call", "operands": {}},
-            {"path": "request", "op": "grant", "operands": {"authority": {"all_of": ["owners"]}}}
+            {"path": "request", "op": "grant", "operands": {"authority": {"kind": "all_of", "group": "owners"}}}
         ]));
         let frame = FrameKey::new("fk1:request/$hook/notice/ping").unwrap();
         assert_eq!(

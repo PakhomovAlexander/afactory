@@ -202,13 +202,24 @@ fn refused(error: impl ToString) -> Failure {
     }
 }
 
+pub(super) fn io_unavailable(error: &io::Error) -> bool {
+    error.kind() != io::ErrorKind::InvalidData
+        && error.raw_os_error() != Some(nix::errno::Errno::ELOOP as i32)
+}
+
 /// Refuse what a file is or holds, and report every other error as an unavailable host.
 fn io_failure(error: io::Error) -> Failure {
-    let refusal = error.kind() == io::ErrorKind::InvalidData
-        || error.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32);
     Failure {
-        unavailable: !refusal,
+        unavailable: io_unavailable(&error),
         ..refused(error)
+    }
+}
+
+fn failure(error: Failure) -> reducer::Error {
+    if error.unavailable {
+        reducer::Error::HostUnavailable(error.message)
+    } else {
+        reducer::Error::Reference(error.message)
     }
 }
 
@@ -359,14 +370,12 @@ impl State {
         let path = self.object(kind, id)?;
         match host::write_new(&path, bytes) {
             Ok(()) => Ok(()),
-            Err(_)
-                if self
-                    .verified_object(kind, id)
-                    .is_ok_and(|saved| saved == bytes) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
+            Err(error) => match self.verified_object(kind, id) {
+                Ok(saved) if saved == bytes => Ok(()),
+                Ok(_) => Err(refused(format!("{kind} bytes do not match"))),
+                Err(check) if !check.unavailable => Err(check),
+                Err(_) => Err(error),
+            },
         }
     }
 
@@ -418,8 +427,7 @@ impl LoadedPin {
         let lock = expected_closure.map_or(LockMode::Require, LockMode::Pinned);
         let loaded = package::load(&source, lock).map_err(|error| {
             let (exit, message) = (super::load_exit(&error), error.to_string());
-            let unavailable =
-                matches!(error, super::LoadError::Source(error) if io_failure(error).unavailable);
+            let unavailable = error.io_error().is_some_and(io_unavailable);
             Failure {
                 exit,
                 message,
@@ -1337,8 +1345,67 @@ pub(super) fn restart(args: &Restart) -> i32 {
 
 #[cfg(test)]
 mod start_error_tests {
-    use super::{TerminalOutcome, invalid, refused, terminal_reducer_error};
+    use super::{
+        LoadedPin, LockMode, TerminalOutcome, digest, fs, invalid, package, refused,
+        terminal_reducer_error,
+    };
     use afl_engine::reducer::Error;
+
+    #[test]
+    fn pin_reopen_distinguishes_package_io_from_bad_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fixture.afl");
+        let artifact = dir.path().join("packages/fixture/1/payload");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(
+            &source,
+            "afl 1\nimport \"@ext/fixture@1\" as ext\nworkflow fixture { outputs { done: true } }\n",
+        )
+        .unwrap();
+        fs::write(
+            artifact.with_file_name("afl-package.toml"),
+            format!(
+                "schema = 'afl-package/1'\npackage = '@ext/fixture@1'\n[[artifacts]]\npath = 'payload'\ndigest = '{}'\n",
+                digest(b"payload")
+            ),
+        )
+        .unwrap();
+        fs::write(&artifact, b"payload").unwrap();
+        let loaded = package::load(&source, LockMode::Generate).unwrap();
+        let expected = loaded.closure_digest();
+        let lock = dir.path().join("afl.lock");
+        let fail = || {
+            let unused = dir.path().join("unused");
+            let Err(error) = LoadedPin::load(
+                source.clone(),
+                unused.clone(),
+                unused,
+                None,
+                Some(expected),
+                |_| panic!("trust verification preceded package verification"),
+            ) else {
+                panic!("expected the package load to fail");
+            };
+            error
+        };
+
+        let missing_lock = fail();
+        assert!(
+            missing_lock.unavailable && missing_lock.message.starts_with("cannot read afl.lock:")
+        );
+        fs::write(&lock, loaded.lock_bytes()).unwrap();
+        fs::remove_file(&artifact).unwrap();
+        let missing_artifact = fail();
+        assert!(
+            missing_artifact.unavailable
+                && missing_artifact
+                    .message
+                    .starts_with("cannot read artifact ")
+        );
+        fs::write(&artifact, b"different").unwrap();
+        let mismatch = fail();
+        assert!(!mismatch.unavailable && mismatch.message.starts_with("artifact digest mismatch"));
+    }
 
     #[test]
     fn a_refusal_after_start_admission_names_the_recorded_run() {

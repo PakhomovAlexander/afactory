@@ -568,6 +568,272 @@ fn restart_checks_the_body_of_a_copied_cleanup_registration() {
 }
 
 #[test]
+fn restart_checks_the_body_of_a_copied_top_level_obligation() {
+    let source = r#"afl 1
+workflow teardown {
+  limits { max_wall: 5m, max_active_wall: 5m }
+  obligation finish(on: always) {
+    let witness = true
+  }
+  outputs { done: true }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let old = compile(dir.path(), source);
+    let new = compile(
+        dir.path(),
+        &source.replace("witness = true", "witness = false"),
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let empty = json!({});
+    old.start(&mut store, "source", &empty, &empty).unwrap();
+    new.start(&mut store, "pin-fixture", &empty, &empty)
+        .unwrap();
+    let frame = FrameKey::new("fk1:finish").unwrap();
+    assert_eq!(
+        store.obligation_settled("source", &frame).unwrap(),
+        Some(true)
+    );
+    let old_pin = store.run("source").unwrap().unwrap();
+    let new_pin = store.run("pin-fixture").unwrap().unwrap();
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &old_pin.pin_digest,
+        new_pin_digest: &old_pin.pin_digest,
+        old_ir: old.ir(),
+        old_pin_bytes: &old_pin.bytes,
+        source_execution: None,
+        new_ir: old.ir(),
+        new_pin_bytes: &old_pin.bytes,
+        from_step: "finish/witness",
+        active_fence: None,
+    };
+    verify_migration(&store, &input).unwrap();
+    let result = verify_migration(
+        &store,
+        &VerificationInput {
+            new_pin_digest: &new_pin.pin_digest,
+            new_ir: new.ir(),
+            new_pin_bytes: &new_pin.bytes,
+            ..input
+        },
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(MigrationError::PrefixDivergence { step, detail })
+                if step == "finish" && detail.contains("obligation registered")
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn restart_verifies_decision_hook_registration_checkpoints() {
+    use std::collections::BTreeSet;
+
+    use afl_engine::approval::{KeyQuorum, Proof, RunContext, TrustAnchor, VerifiedTrust};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    const REQUESTER: &str = "principal:requester@example.test";
+    const OWNER: &str = "principal:owner@example.test";
+    let requester_key = SigningKey::from_bytes(&[11; 32]);
+    let owner_key = SigningKey::from_bytes(&[22; 32]);
+    let public_key = |key: &SigningKey| {
+        format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(key.verifying_key().as_bytes())
+        )
+    };
+    let sign = |signer: &str, bytes: &[u8]| Proof {
+        signer: signer.into(),
+        signature: format!(
+            "ed25519:{}",
+            URL_SAFE_NO_PAD.encode(requester_key.sign(bytes).to_bytes())
+        ),
+    };
+    let quorum = || KeyQuorum {
+        threshold: 1,
+        keys: [("fixture".into(), public_key(&requester_key))].into(),
+    };
+    let body = format!(
+        r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2027-06-01T00:00:00Z"
+[principals."{REQUESTER}"]
+pubkey = "{}"
+[principals."{OWNER}"]
+pubkey = "{}"
+[owners]
+maintainers = ["{OWNER}"]
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+[workflows.teardown]
+repositories = ["local/example"]
+allowed_ops = ["@std/control@1.decide@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+        public_key(&requester_key),
+        public_key(&owner_key),
+    );
+    let signature = sign("fixture", &VerifiedTrust::signing_bytes(&body).unwrap()).signature;
+    let trust = VerifiedTrust::verify(
+        &format!(
+            r#"root_signatures = [{{ signer = "fixture", signature = "{signature}" }}]
+policy_admin_signatures = [{{ signer = "fixture", signature = "{signature}" }}]
+{body}"#
+        ),
+        &TrustAnchor {
+            minimum_serial: 1,
+            roots: quorum(),
+            policy_admins: quorum(),
+        },
+        0,
+    )
+    .unwrap();
+
+    let source = r#"afl 1
+workflow teardown {
+  inputs { ticket: Text }
+  limits { max_wall: 10m, max_active_wall: 5m }
+  hook requested on_decision_requested(target: gate) for teardown {
+    obligation finish(on: always) {
+      let witness = true
+    }
+  }
+  step gate = decide(
+    choice: ["approve", "reject"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.maintainers,
+    expires: 105s,
+    bind: [in.ticket]
+  )
+  require gate is "approve" else cancel("declined")
+  outputs { done: true }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let old = compile(dir.path(), source);
+    let new = compile(
+        dir.path(),
+        &source.replace("witness = true", "witness = false"),
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let inputs = json!({"ticket": "42"});
+    let policy = json!({"maintainers": [OWNER]});
+    for (program, id) in [(&old, "old-pin"), (&new, "new-pin")] {
+        // The run cannot pass its decision without a signer; it only records the pin.
+        assert!(program.start(&mut store, id, &inputs, &policy).is_err());
+    }
+    let old_pin = store.run("old-pin").unwrap().unwrap();
+    let new_pin = store.run("new-pin").unwrap().unwrap();
+    let run = RunContext {
+        pin_digest: old_pin.pin_digest.clone(),
+        trust_digest: trust.digest().into(),
+        trust_serial: trust.serial(),
+        workflow: "teardown".into(),
+        run_id: "source".into(),
+        repository: "local/example".into(),
+        inputs_digest: format!(
+            "sha256:{}",
+            af_contracts::hex::encode(&Sha256::digest(serde_json::to_vec(&inputs).unwrap()))
+        ),
+        on_behalf_of: REQUESTER.into(),
+        started_by: REQUESTER.into(),
+    };
+    let revoked = BTreeSet::new();
+    let challenge =
+        approval::issue_auth_challenge(&mut store, run.clone(), &trust, &revoked, 0).unwrap();
+    let proof = sign(REQUESTER, &challenge.signing_bytes().unwrap());
+    approval::admit_requester(
+        &mut store,
+        &run,
+        challenge.nonce(),
+        &proof,
+        &trust,
+        &revoked,
+        0,
+    )
+    .unwrap();
+    let admission = approval::Admission {
+        trust: &trust,
+        revoked: &revoked,
+        now_ms: 0,
+    };
+    assert!(matches!(
+        old.replay_admitted(
+            &mut store,
+            &run.run_id,
+            &inputs,
+            &policy,
+            &json!({}),
+            &admission,
+        ),
+        Ok(Outcome::Waiting(_))
+    ));
+
+    let frame = FrameKey::new("fk1:gate/$hook/requested").unwrap();
+    let checkpoint = store.checkpoint(&run.run_id, &frame).unwrap().unwrap();
+    let input = VerificationInput {
+        source_run_id: &run.run_id,
+        old_pin_digest: &old_pin.pin_digest,
+        new_pin_digest: &old_pin.pin_digest,
+        old_ir: old.ir(),
+        old_pin_bytes: &old_pin.bytes,
+        source_execution: None,
+        new_ir: old.ir(),
+        new_pin_bytes: &old_pin.bytes,
+        from_step: "$outputs",
+        active_fence: None,
+    };
+    let report = verify_migration(&store, &input).unwrap();
+    assert!(
+        report
+            .prefix_checkpoints_to_copy
+            .iter()
+            .any(|path| path == frame.as_str())
+    );
+
+    store.record_run("missing-obligation", &old_pin).unwrap();
+    store
+        .record_checkpoint("missing-obligation", &frame, &checkpoint)
+        .unwrap();
+    assert!(matches!(
+        verify_migration(
+            &store,
+            &VerificationInput {
+                source_run_id: "missing-obligation",
+                ..input.clone()
+            },
+        ),
+        Err(MigrationError::InvalidEffectReplay(detail))
+            if detail.contains("checkpoint registers a missing obligation")
+    ));
+
+    let result = verify_migration(
+        &store,
+        &VerificationInput {
+            new_pin_digest: &new_pin.pin_digest,
+            new_pin_bytes: &new_pin.bytes,
+            new_ir: new.ir(),
+            ..input
+        },
+    );
+    assert!(
+        matches!(&result, Err(MigrationError::PrefixDivergence { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn a_trapping_cleanup_fails_an_otherwise_successful_run() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
