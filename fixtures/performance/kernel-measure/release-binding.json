@@ -1,9 +1,9 @@
 {
   "artifacts": {
-    "fixtures/performance/kernel-measure/code-policy-measures.toml": "sha256:35e078d239ed40445f77e31a17290b82bc7fc9fdbac7f06c0e4fad359dd3e0e9",
-    "fixtures/performance/kernel-measure/inventory.json": "sha256:e28bcb22312b5f125ea2d3cda0d65131a842788927533be91f603342e748f04c"
+    "fixtures/performance/kernel-measure/code-policy-measures.toml": "sha256:88fd3ec2a260351859bba4f308bf41131c5f38930eb8426308a272592d7d849c",
+    "fixtures/performance/kernel-measure/inventory.json": "sha256:bd449bffc016530459c9ffc7b4260359e06452f9e4ea3d391afaed643245affc"
   },
   "integration": null,
-  "release_contract": "sha256:7a166a33bc3de25942e37155da8db53e51b0653c133d0b88f57cc994e5b227a3",
+  "release_contract": "sha256:a009fbf8e855115e29590220895aef08338b6bf27e80cc14a8d7fb70296d648e",
   "schema": "af.perf-kernel-release-binding/2"
 }
