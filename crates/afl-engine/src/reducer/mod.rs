@@ -36,7 +36,7 @@ pub use replay::SourceExecution;
 pub(crate) use replay::VERIFY_GOAL;
 
 pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
-    opcode == "decide" || opcode == "grant" && !operands["authority"]["all_of"].is_null()
+    opcode == "decide" || opcode == "grant" && operands["authority"]["kind"] == "all_of"
 }
 
 #[derive(Debug, thiserror::Error)]

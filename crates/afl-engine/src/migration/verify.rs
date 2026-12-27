@@ -675,15 +675,25 @@ pub(super) fn verify(
         }
     }
 
-    let prefix_obligations = store
-        .list_obligation_frames(input.source_run_id)?
-        .into_iter()
-        .filter(|frame| {
-            checkpoint_obligations.remove(frame)
-                || resolve_frame(input.old_ir, frame)
-                    .is_some_and(|(opcode, trigger)| in_prefix(opcode, trigger))
-        })
-        .collect();
+    let mut prefix_obligations = Vec::new();
+    for frame in store.list_obligation_frames(input.source_run_id)? {
+        if checkpoint_obligations.remove(&frame) {
+            prefix_obligations.push(frame);
+        } else if let Some((opcode, trigger)) = resolve_frame(input.old_ir, &frame)
+            && in_prefix(opcode, trigger)
+        {
+            if !same_registration(input.old_ir, input.new_ir, &opcode.path, "obligation") {
+                return Err(MigrationError::PrefixDivergence {
+                    step: opcode.path.clone(),
+                    detail: format!(
+                        "obligation registered at frame `{}` is missing or changed in target IR",
+                        frame.as_str()
+                    ),
+                });
+            }
+            prefix_obligations.push(frame);
+        }
+    }
     if let Some(frame) = checkpoint_obligations.first() {
         return Err(invalid_frame(
             frame,
@@ -961,11 +971,10 @@ pub(crate) fn resolve_frame<'a>(
     let body_path = epoch_frame_path(ir, body)?;
     let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
 
-    let mut hooks = ir
-        .opcodes
-        .iter()
-        .enumerate()
-        .filter(|(_, op)| op.op == "hook" && is_descendant(&body_path, &op.path));
+    let mut hooks = ir.opcodes.iter().enumerate().filter(|(_, op)| {
+        op.op == "hook"
+            && (is_descendant(&body_path, &op.path) || trigger != "$drain" && op.path == body_path)
+    });
     let (hook_index, hook) = hooks.next()?;
     if hooks.next().is_some() || hook.operands["workflow"] != ir.workflow_id {
         return None;
@@ -1036,7 +1045,7 @@ fn epoch_frame_path(ir: &Ir, raw: &str) -> Option<String> {
             (None, None) => {}
             (Some(owner), Some(index)) => {
                 let bound = if owner.op == "monitor" {
-                    "max_events"
+                    "max_events_upper"
                 } else {
                     "upper_bound"
                 };
@@ -1132,26 +1141,74 @@ mod tests {
     }
 
     #[test]
+    fn decision_hook_registration_frame_requires_its_decision() {
+        let ir = frame_ir(json!([
+            {"path": "notice", "op": "hook", "operands": {
+                "event": "on_decision_requested", "target": "request", "workflow": "issue"
+            }},
+            {"path": "request", "op": "decide", "operands": {}},
+            {"path": "other", "op": "decide", "operands": {}}
+        ]));
+        let frame = FrameKey::new("fk1:request/$hook/notice").unwrap();
+        let (hook, decision) = resolve_frame(&ir, &frame).unwrap();
+        assert_eq!(hook.path, "notice");
+        assert_eq!(decision.unwrap().path, "request");
+        for path in ["fk1:other/$hook/notice", "fk1:$drain/$hook/notice"] {
+            assert!(resolve_frame(&ir, &FrameKey::new(path).unwrap()).is_none());
+        }
+    }
+
+    #[test]
     fn drain_frames_validate_for_and_monitor_epoch_bounds() {
-        for (opcode, bound) in [("for", "upper_bound"), ("monitor", "max_events")] {
-            let ir = frame_ir(json!([
-                {"path": "container", "op": opcode, "operands": {bound: 2}},
-                {"path": "container/body/notice", "op": "hook", "operands": {
-                    "event": "on_drain", "workflow": "issue"
-                }},
-                {"path": "container/body/notice/ping", "op": "call", "operands": {}}
-            ]));
-            for (container, valid) in [
-                ("container@1", true),
-                ("container@2", false),
-                ("container", false),
-            ] {
-                let frame = FrameKey::new(format!("fk1:$drain/$hook/{container}/body/notice/ping"))
-                    .unwrap();
+        let for_ir = frame_ir(json!([
+            {"path": "container", "op": "for", "operands": {"upper_bound": 2}},
+            {"path": "container/body/notice", "op": "hook", "operands": {
+                "event": "on_drain", "workflow": "issue"
+            }},
+            {"path": "container/body/notice/ping", "op": "call", "operands": {}}
+        ]));
+        let monitor_ir = afl_ir::compile(
+            "monitor.afl",
+            r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+
+workflow watch_pr {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    issue_number: Int
+  }
+  limits { max_active_wall: 10m, max_wall: 20m }
+  monitor issue_watch {
+    watch: github.fetch_issue@2(repo: in.repo, issue_number: in.issue_number, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 2
+    on_exhaust: escalate("exhausted")
+    on_event(ev) {
+      hook notice on_drain() for watch_pr {
+        let ping = ev.title
+      }
+    }
+  }
+  outputs { done: true }
+}
+"#,
+        )
+        .unwrap()
+        .ir;
+        for (ir, container, path) in [
+            (&for_ir, "container", "body/notice/ping"),
+            (&monitor_ir, "issue_watch", "on_event/notice/ping"),
+        ] {
+            for (epoch, valid) in [("@1", true), ("@2", false), ("", false)] {
+                let frame =
+                    FrameKey::new(format!("fk1:$drain/$hook/{container}{epoch}/{path}")).unwrap();
                 assert_eq!(
-                    resolve_frame(&ir, &frame).is_some(),
+                    resolve_frame(ir, &frame).is_some(),
                     valid,
-                    "{opcode}: {container}"
+                    "{container}{epoch}"
                 );
             }
         }
@@ -1164,7 +1221,7 @@ mod tests {
                 "event": "on_decision_requested", "target": "request", "workflow": "issue"
             }},
             {"path": "notice/ping", "op": "call", "operands": {}},
-            {"path": "request", "op": "grant", "operands": {"authority": {"all_of": ["owners"]}}}
+            {"path": "request", "op": "grant", "operands": {"authority": {"kind": "all_of", "group": "owners"}}}
         ]));
         let frame = FrameKey::new("fk1:request/$hook/notice/ping").unwrap();
         assert_eq!(
