@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{
     Checkpoint, Cleanup, Control, DrainHook, Error, Obligation, Program, Reducer, Result,
-    RunBinding, State, Step, check_teardown_registration,
+    RunBinding, State, Step, check_teardown_registration, decision_request_trigger,
     execution::{AdmittedExecution, ExecutionPolicy},
     record_teardown_failure, terminal_kind,
 };
@@ -184,11 +184,18 @@ impl Reducer<'_> {
         // Follow the order of `Program::reduce`: a body can register more teardown work.
         loop {
             let result = if let Some(DrainHook { path, mut captured }) = drain_hooks.next() {
-                check_teardown_registration(ops, &path, "hook")?;
-                let filter = ops
+                let hook = ops
                     .iter()
-                    .find(|op| op.path == path)
-                    .map(|op| &op.operands["filter"])
+                    .find(|op| op.path == path && op.opcode == "hook")
+                    .ok_or_else(|| Error::Reference(path.clone()))?;
+                if !hook.operands["target"].is_null()
+                    && hook.operands["target"] != replay.source.binding.run.workflow
+                {
+                    continue;
+                }
+                let filter = hook
+                    .operands
+                    .get("filter")
                     .filter(|filter| !filter.is_null());
                 let fires = match filter {
                     Some(filter) => self.eval(filter, &captured).map(|value| value == true),
@@ -304,7 +311,7 @@ impl Reducer<'_> {
         // A completed container checkpoint can hide the call being validated.
         // Descend only into containers that can enclose the exact runtime frame.
         if let Some(tail) = target.strip_prefix(frame.as_str()) {
-            if step.opcode == "decide"
+            if decision_request_trigger(step.opcode, step.operands)
                 && let Some(body) = tail.strip_prefix("/$hook/")
             {
                 let step_id = step.path.rsplit('/').next().expect("decision path");
@@ -728,6 +735,39 @@ signature = "ed25519:{signature}"
         );
 
         let notice = "chosen/body/notice";
+        if drain {
+            let source = input.source_execution.unwrap();
+            let mut replay_ir: Ir =
+                serde_json::from_value(serde_json::to_value(ir).unwrap()).unwrap();
+            replay_ir
+                .opcodes
+                .iter_mut()
+                .find(|op| op.path == notice)
+                .unwrap()
+                .operands["target"] = json!("other");
+            assert!(matches!(
+                source.check_consumer(&store, &replay_ir, &[], &request),
+                Err(Error::Reference(name)) if name == "main_failure"
+            ));
+
+            replay_ir.opcodes = serde_json::from_value(json!([
+                {"path": "notice", "op": "hook", "operands": {
+                    "event": "on_decision_requested", "target": "issue", "workflow": "teardown"
+                }},
+                {"path": "notice/probe", "op": "let", "operands": {}},
+                {"path": "issue", "op": "grant", "operands": {"authority": {"all_of": ["owners"]}}}
+            ]))
+            .unwrap();
+            let grant_target = EffectRequest {
+                frame: FrameKey::new("fk1:issue/$hook/notice/probe").unwrap(),
+                ..request.clone()
+            };
+            // The opcode error proves replay reached the target inside the grant's hook.
+            assert!(matches!(
+                source.check_consumer(&store, &replay_ir, &[], &grant_target),
+                Err(Error::Invalid("source effect opcode"))
+            ));
+        }
         let mut target_ir: Ir = serde_json::from_value(serde_json::to_value(ir).unwrap()).unwrap();
         for removed in [false, true] {
             if removed {

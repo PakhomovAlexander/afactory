@@ -291,7 +291,12 @@ impl Reducer<'_> {
                 .as_ref()
                 != Some(key)
             {
-                return Err(Error::Invalid("grant receipt is not the current decision"));
+                // Another process settled this grant, for example by its expiry. Replay that.
+                return Err(if store.checkpoint(&key.run_id, &frame)?.is_some() {
+                    crate::storage::Error::StaleDecision.into()
+                } else {
+                    Error::Invalid("grant receipt is not the current decision")
+                });
             }
             let (prepared, status) = approval::inspect(store, key)?;
             prepared.check_consumer(consumer, &exec.run, admission.trust)?;

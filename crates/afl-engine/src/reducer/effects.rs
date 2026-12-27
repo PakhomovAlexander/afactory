@@ -840,7 +840,7 @@ impl Reducer<'_> {
                 &response.receipt,
                 &exec.run,
                 admission,
-                !settled,
+                !matches!(status, DecisionStatus::Consumed { .. }),
             )?;
             if !approved && !settled {
                 let signed = canonical(&response.receipt)?;
@@ -948,7 +948,14 @@ impl Reducer<'_> {
             let (prepared, _) = approval::inspect(store, &key)?;
             let response = match recorded_response(store, &key)? {
                 Some(response) => Some(response),
-                None => exec.host.decision(&prepared)?,
+                None => {
+                    let response = exec.host.decision(&prepared);
+                    if store.checkpoint(&exec.run.run_id, &frame)?.is_some() {
+                        // The frame will replay the committed transition and registrations.
+                        return Err(Error::DecisionRequired(path.into()));
+                    }
+                    response?
+                }
             };
             if let Some(response) = response {
                 if value["choice"] != response.choice {
@@ -1175,6 +1182,7 @@ impl Reducer<'_> {
         let Some(Journal {
             store,
             execution: Some(exec),
+            in_teardown,
             ..
         }) = journal
         else {
@@ -1381,6 +1389,7 @@ impl Reducer<'_> {
             }
             _ => Ok(()),
         };
+        let in_teardown = *in_teardown;
         let outcome = validation.and_then(|()| {
             let bytes = canonical(&value)?;
             Ok((bytes, result(step, &call, value)?))
@@ -1397,7 +1406,14 @@ impl Reducer<'_> {
                 } else {
                     store.note_unknown(&effect.key)?;
                 }
-                if !launch && adapter.is_some() {
+                if adapter.is_some()
+                    && (!launch
+                        || in_teardown
+                            && matches!(
+                                store.effect(&effect.key)?,
+                                Some((_, EffectState::Ambiguous))
+                            ))
+                {
                     // The recorded effect decides on resume, also if another process completed it.
                     return Err(Error::UncertainDispatch {
                         frame: frame.as_str().into(),

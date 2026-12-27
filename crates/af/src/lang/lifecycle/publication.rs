@@ -155,7 +155,7 @@ impl GitHubPublication<'_> {
         }
         private_path(directory, true)?;
         for program in [&self.config.gh, &self.config.git] {
-            verify_program(program).map_err(host_error)?;
+            verify_program(program).map_err(failure)?;
         }
         if self.config.gh.file_name().is_none_or(|name| name != "gh") {
             return Err(reducer::Error::Invalid("publication gh executable name"));
@@ -230,7 +230,7 @@ impl GitHubPublication<'_> {
             .as_ref()
             .ok_or(reducer::Error::Invalid("merge registration"))?;
         let repo = &merge.git_repository;
-        if !repo.is_absolute() || fs::canonicalize(repo).ok().as_ref() != Some(repo) {
+        if !repo.is_absolute() || &fs::canonicalize(repo).map_err(host_error)? != repo {
             return Err(reducer::Error::Invalid("publication Git object repository"));
         }
         let pr_number = number(invocation, "pr_number")?;
@@ -261,9 +261,9 @@ impl GitHubPublication<'_> {
             .ok_or(reducer::Error::Invalid("GitHub PR body"))?;
         let envelope = RunReport::from_body(body).map_err(publication_error)?;
         let opening_pin = LoadedPin::reopen(self.state, envelope.pin_digest(), self.host, false)
-            .map_err(host_error)?;
-        let source = read_text(&opening_pin.pin.source).map_err(host_error)?;
-        let ir = opening_pin.publication_ir().map_err(host_error)?;
+            .map_err(failure)?;
+        let source = read_text(&opening_pin.pin.source).map_err(failure)?;
+        let ir = opening_pin.publication_ir().map_err(failure)?;
         let live = timing.sample().map_err(publication_error)?;
         let report = envelope
             .verify(&Verification {
@@ -341,7 +341,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
         let (login, directory) = self.config.account(call.operation)?;
         private_path(directory, true)?;
         for program in [&self.config.gh, &self.config.git] {
-            verify_program(program).map_err(host_error)?;
+            verify_program(program).map_err(failure)?;
         }
         if self.config.gh.file_name().is_none_or(|name| name != "gh") {
             return Err(reducer::Error::Invalid("publication gh executable name"));
@@ -412,7 +412,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
         };
         let open_pin = if call.call.operation == OPEN {
             let run = approval::read_run(store, &approval.key.run_id, admission.trust)?;
-            let bytes = self.state.get("pin", &run.pin_digest).map_err(host_error)?;
+            let bytes = self.state.get("pin", &run.pin_digest).map_err(failure)?;
             Some(serde_json::from_str::<Pin>(&bytes)?)
         } else {
             None
@@ -420,7 +420,10 @@ impl PublicationAdapter for GitHubPublication<'_> {
         let open = self.config.open.as_ref().zip(open_pin.as_ref());
         let sign = |bytes: &[u8]| {
             let (config, _) = open.ok_or(Error::Report)?;
-            private_path(&config.signing_key, false).map_err(|_| Error::Report)?;
+            private_path(&config.signing_key, false).map_err(|error| match error {
+                reducer::Error::HostUnavailable(_) => Error::Host(Box::new(error)),
+                _ => Error::Report,
+            })?;
             sign_report(&config.signing_key, bytes)
         };
         let publisher = open.map(|(_, pin)| Publisher {
@@ -456,7 +459,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
 
 fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
     let invalid = || reducer::Error::Invalid("private AFL publication credentials");
-    if !path.is_absolute() || fs::canonicalize(path).map_err(|_| invalid())? != path {
+    if !path.is_absolute() || fs::canonicalize(path).map_err(host_error)? != path {
         return Err(invalid());
     }
     #[cfg(not(test))]
@@ -467,18 +470,18 @@ fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
             && metadata.uid() == nix::unistd::geteuid().as_raw()
             && metadata.mode() & 0o077 == 0
         {
-            host::check_root_directories(parent).map_err(host_error)?;
+            host::check_root_directories(parent).map_err(failure)?;
         } else {
-            host::check_root_directories(path).map_err(host_error)?;
+            host::check_root_directories(path).map_err(failure)?;
         }
     }
     let metadata = if directory {
-        fs::symlink_metadata(path).map_err(|_| invalid())?
+        fs::symlink_metadata(path).map_err(host_error)?
     } else {
         open_regular(path)
-            .map_err(host_error)?
+            .map_err(failure)?
             .metadata()
-            .map_err(|_| invalid())?
+            .map_err(host_error)?
     };
     if (directory && !metadata.is_dir())
         || metadata.uid() != nix::unistd::geteuid().as_raw()
@@ -502,8 +505,16 @@ fn number(call: &Call<'_>, key: &str) -> reducer::Result<i64> {
         .ok_or(reducer::Error::Invalid("GitHub publication number"))
 }
 
-fn host_error(error: super::Failure) -> reducer::Error {
-    reducer::Error::Reference(error.message)
+fn host_error(error: std::io::Error) -> reducer::Error {
+    reducer::Error::HostUnavailable(error.to_string())
+}
+
+fn failure(error: super::Failure) -> reducer::Error {
+    if error.unavailable {
+        reducer::Error::HostUnavailable(error.message)
+    } else {
+        reducer::Error::Reference(error.message)
+    }
 }
 
 fn publication_error(error: Error) -> reducer::Error {
@@ -514,5 +525,69 @@ fn publication_error(error: Error) -> reducer::Error {
         Error::Deadline => reducer::Error::Deadline,
         Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
         error => reducer::Error::Reference(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn unavailable_credentials_can_be_retried_but_a_noncanonical_path_is_invalid() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("credentials");
+        assert!(matches!(
+            private_path(&path, true),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        private_path(&path, true).unwrap();
+
+        let alias = root.join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(matches!(
+            private_path(&alias, true),
+            Err(reducer::Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_objects_and_programs_can_be_retried_but_refused_ones_cannot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = State(root.clone());
+        let id = digest(b"pin");
+        let get = || state.get("pin", &id).map_err(failure);
+        assert!(matches!(get(), Err(reducer::Error::HostUnavailable(_))));
+        fs::write(state.object("pin", &id).unwrap(), "changed").unwrap();
+        assert!(matches!(get(), Err(reducer::Error::Reference(_))));
+        fs::write(state.object("pin", &id).unwrap(), "pin").unwrap();
+        assert_eq!(get().unwrap(), "pin");
+
+        let program = root.join("gh");
+        let verify = |path: &Path| verify_program(path).map_err(failure);
+        assert!(matches!(
+            verify(&program),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        fs::write(&program, "").unwrap();
+        assert!(matches!(
+            verify(&program),
+            Err(reducer::Error::Reference(_))
+        ));
+
+        let link = root.join("link");
+        symlink(&program, &link).unwrap();
+        assert!(matches!(
+            read_text(&link).map_err(failure),
+            Err(reducer::Error::Reference(_))
+        ));
+        assert!(matches!(
+            read_text(&root.join("missing")).map_err(failure),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
     }
 }
