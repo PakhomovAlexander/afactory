@@ -1399,8 +1399,8 @@ finally:
                 break;
             }
             if wd_stop.load(Ordering::SeqCst) {
-                let grace = *stop_grace_deadline
-                    .get_or_insert_with(|| now + Duration::from_millis(250));
+                let grace =
+                    *stop_grace_deadline.get_or_insert_with(|| now + Duration::from_millis(250));
                 if now >= grace {
                     let _ = nix::sys::signal::kill(
                         nix::unistd::Pid::from_raw(child_pid as i32),
