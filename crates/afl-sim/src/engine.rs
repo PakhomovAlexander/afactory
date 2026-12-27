@@ -118,7 +118,9 @@ impl<'a> Plan<'a> {
                 shared.report.reason = reason;
                 shared.report.detail = detail;
                 shared.report.error_code = code.map(|code| match code {
-                    FailureCode::Diagnostic(code) | FailureCode::Connector(code) => code,
+                    FailureCode::Diagnostic(code)
+                    | FailureCode::Connector(code)
+                    | FailureCode::HookConnector(code) => code,
                     FailureCode::Budget => "E0701".into(),
                 });
             }
@@ -306,6 +308,7 @@ impl Stop {
 enum FailureCode {
     Diagnostic(String),
     Connector(String),
+    HookConnector(String),
     Budget,
 }
 
@@ -508,7 +511,12 @@ impl<'a> Execution<'a> {
                 ..
             } => fail("E0701", detail.unwrap_or_default()),
             Stop::Terminal {
-                code: Some(FailureCode::Diagnostic(code) | FailureCode::Connector(code)),
+                code:
+                    Some(
+                        FailureCode::Diagnostic(code)
+                        | FailureCode::Connector(code)
+                        | FailureCode::HookConnector(code),
+                    ),
                 detail,
                 ..
             } => fail(
@@ -738,12 +746,19 @@ impl<'a> Execution<'a> {
                 .iterations
                 .as_ref()
                 .map(|iterations| std::mem::replace(&mut self.iterations, iterations.clone()));
-            let result = self.block(&hook.path, &mut scope).await;
+            let mut result = self.block(&hook.path, &mut scope).await;
             self.grants = previous;
             if let Some(iterations) = previous_iterations {
                 self.iterations = iterations;
             }
             self.in_hook = false;
+            if let Err(Stop::Terminal {
+                code: Some(code), ..
+            }) = &mut result
+                && let FailureCode::Connector(connector_code) = code
+            {
+                *code = FailureCode::HookConnector(std::mem::take(connector_code));
+            }
             result?;
         }
         Ok(())
@@ -779,6 +794,7 @@ impl<'a> Execution<'a> {
                     return Ok(flow);
                 }
                 Err(expiry @ Stop::OptionalExpired(_)) => return Err(expiry),
+                Err(exit @ Stop::AmbiguousEffect(_)) => return Err(exit),
                 Err(
                     exit @ Stop::Terminal {
                         status: Status::Cancelled | Status::Escalated,

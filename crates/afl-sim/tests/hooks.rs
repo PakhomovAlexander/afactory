@@ -555,6 +555,95 @@ workflow denied_vote {
 }
 
 #[test]
+fn consumer_bound_denial_runs_completion_hooks_and_reaches_require() {
+    let source = DRAIN_WORKFLOW
+        .replace("  limits", "  inputs { proceed: Bool = true }\n  limits")
+        .replace("on_drain()", "on_step_complete(target: vote)")
+        .replace(
+            "ENDING",
+            r#"step vote = decide(
+    choice: ["yes", "no"]
+    authorized_choices: ["yes"]
+    quorum: 1 of policy.owners
+    exclude: [run.started_by]
+    expires: 1s
+    bind: [in.proceed]
+  )
+  require false else cancel("workflow denied vote")"#,
+        );
+    let mut ir = compile("hooks.afl", &source).unwrap().ir;
+    let vote = ir.opcodes.iter_mut().find(|op| op.op == "decide").unwrap();
+    vote.operands["consumer_binding"] = json!({ "op_id": "@std/memory@1.kv.get@1", "args": {} });
+    let report = simulate(
+        &ir,
+        json!({
+            "vote": { "decision": "no", "signers": ["principal:owner"] },
+            "finish/read": { "found": true, "value": { "some": "ready" }, "version": 1 }
+        }),
+        "cancelled",
+    );
+    assert!(report.passed, "{}", report.failure_summary());
+    assert_eq!(report.detail(), Some("workflow denied vote"));
+}
+
+#[test]
+fn ambiguous_mutations_skip_error_hooks() {
+    let source = DRAIN_WORKFLOW
+        .replace("on_drain()", "on_error(target: work)")
+        .replace(
+            "ENDING",
+            r#"step work = call kv.get(key: "primary", timeout: 1s)"#,
+        );
+    let mut ir = compile("hooks.afl", &source).unwrap().ir;
+    let work = ir.opcodes.iter_mut().find(|op| op.path == "work").unwrap();
+    work.operands["operation"] = json!("@af/git@1.open_pr@1");
+    work.operands["timing"]["reconcile_timeout_ms"] = json!(0);
+    let report = simulate(&ir, json!({ "work": { "latency_ms": 1_001 } }), "escalated");
+    assert!(report.passed, "{}", report.failure_summary());
+    assert_eq!(report.detail(), Some("work: AmbiguousEffect"));
+}
+
+#[test]
+fn optional_parallel_arms_propagate_hook_connector_failures() {
+    for event in ["on_step_complete", "on_exhaust"] {
+        let source = DRAIN_WORKFLOW
+            .replace("on_drain()", &format!("{event}(target: work)"))
+            .replace(
+                "ENDING",
+                r#"step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#,
+            );
+        let mut ir = compile("hooks.afl", &source).unwrap().ir;
+        let index = ir.opcodes.iter().position(|op| op.path == "work").unwrap();
+        // Run the compiled revise step under an optional arm deadline.
+        for op in &mut ir.opcodes {
+            if op.path == "work" || op.path.starts_with("work/") {
+                op.path.insert_str(0, "fan/");
+            }
+        }
+        ir.opcodes.insert(
+            index,
+            serde_json::from_value(json!({
+                "path": "fan",
+                "op": "parallel",
+                "operands": {
+                    "max_concurrency": 1,
+                    "fail_fast": false,
+                    "arms": [{ "path": "fan/work", "grace_ms": 5_000 }]
+                }
+            }))
+            .unwrap(),
+        );
+        let mocks = hook_mock(&ir, json!({ "error": "read_failed" }));
+        let report = simulate(&ir, mocks, "failed");
+        assert!(report.passed, "{event}: {}", report.failure_summary());
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(report["error_code"], "read_failed", "{event}: {report}");
+    }
+}
+
+#[test]
 fn later_exhaust_hooks_share_target_filter_and_capture_rules() {
     let source = r#"afl 1
 import "@af/calendar@1" as cal
