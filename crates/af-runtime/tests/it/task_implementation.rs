@@ -1002,14 +1002,20 @@ fn forced_lease_expiry_mid_check_attempt_never_omits_check_receipt_and_recovers_
         unbound_allowed: Default::default(),
         contract: PipelineContractV1 {
             inputs: BTreeMap::from([
-                ("source".into(), port(SOURCE_TREE_V1, PortAffinityV1::Unbound {})),
+                (
+                    "source".into(),
+                    port(SOURCE_TREE_V1, PortAffinityV1::Unbound {}),
+                ),
                 (
                     "requirements".into(),
                     port("af/Requirements@1", PortAffinityV1::Unbound {}),
                 ),
             ]),
             outputs: BTreeMap::from([
-                ("report".into(), port("af/ImplementationReport@1", same("source"))),
+                (
+                    "report".into(),
+                    port("af/ImplementationReport@1", same("source")),
+                ),
                 ("candidate".into(), port(CANDIDATE_TREE_V1, same("source"))),
             ]),
         },
@@ -1033,8 +1039,7 @@ fn forced_lease_expiry_mid_check_attempt_never_omits_check_receipt_and_recovers_
     evaluate.contract.outputs =
         BTreeMap::from([("result".into(), port(TASK_EVALUATION_V1, same("source")))]);
     evaluate.effects = BTreeSet::from(["read-source".into()]);
-    evaluate.evidence =
-        BTreeMap::from([("result".into(), BTreeSet::from([policy_id.clone()]))]);
+    evaluate.evidence = BTreeMap::from([("result".into(), BTreeSet::from([policy_id.clone()]))]);
     evaluate.roles = BTreeSet::from(["evaluate".into()]);
     evaluate.worker_input_type = Some("af/EvaluationInput@1".into());
     evaluate.worker_output_type = Some(TASK_EVALUATION_V1.into());
@@ -1111,8 +1116,14 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
         packages.push((
             manifest.name.clone(),
             BTreeMap::from([
-                ("worker.toml".into(), toml::to_string(&manifest).unwrap().into_bytes()),
-                ("input.schema.json".into(), serde_json::to_vec(&input_schema).unwrap()),
+                (
+                    "worker.toml".into(),
+                    toml::to_string(&manifest).unwrap().into_bytes(),
+                ),
+                (
+                    "input.schema.json".into(),
+                    serde_json::to_vec(&input_schema).unwrap(),
+                ),
                 (
                     format!("outputs/{output_port}.schema.json"),
                     serde_json::to_vec(&output_schema).unwrap(),
@@ -1160,7 +1171,9 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
         )
         .unwrap()
         .0;
-    let (plan, graph) = compiler.compile(&cas, &revision, &pipeline_def.name).unwrap();
+    let (plan, graph) = compiler
+        .compile(&cas, &revision, &pipeline_def.name)
+        .unwrap();
     let plan_id = cas
         .put_artifact(
             EXECUTION_PLAN_V6,
@@ -1254,7 +1267,10 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
             }
             fault_injected.store(true, Ordering::Release);
             while !cancellation.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
-                assert!(Instant::now() < until, "writer_lost cancellation never fired");
+                assert!(
+                    Instant::now() < until,
+                    "writer_lost cancellation never fired"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             lock.execute_batch("ROLLBACK").unwrap();
@@ -1299,7 +1315,10 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
         if let Ok(next) = store.take_task_lease(&cas, &task.task_id, "successor-writer", 60_000) {
             break next;
         }
-        assert!(Instant::now() < until, "expired lease never became available");
+        assert!(
+            Instant::now() < until,
+            "expired lease never became available"
+        );
         std::thread::sleep(Duration::from_millis(25));
     };
     store.recover_task_attempts(&cas, &successor).unwrap();
@@ -1311,7 +1330,10 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
             .into_iter()
             .find(|row| row.reservation.node == "root.nodes.check")
             .expect("abandoned check attempt must be accounted");
-        assert_eq!(abandoned_check.abandoned, Some(TaskAbandonCause::WriterLost));
+        assert_eq!(
+            abandoned_check.abandoned,
+            Some(TaskAbandonCause::WriterLost)
+        );
         assert!(matches!(
             abandoned_check.result,
             Some(TaskAttemptResultV1::Abandoned { .. })
@@ -1330,8 +1352,7 @@ print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'
     let check_receipt_id = &check_output.outputs["result"].artifact_ids[0];
     let check_envelope = cas.get_artifact(check_receipt_id).unwrap();
     assert_eq!(check_envelope.artifact_type, TASK_CHECK_RECEIPT_V2);
-    let check_receipt: TaskCheckReceiptV2 =
-        serde_json::from_value(check_envelope.payload).unwrap();
+    let check_receipt: TaskCheckReceiptV2 = serde_json::from_value(check_envelope.payload).unwrap();
     assert_eq!(check_receipt.outcome, ReceiptOutcomeV1::Passed);
     assert!(
         check_receipt.checks.contains_key("pagination"),

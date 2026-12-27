@@ -1186,7 +1186,13 @@ fn forced_lease_expiry_mid_attempt_fences_shared_writer_and_recovers_on_successo
         .unwrap();
     let prepared = f
         .store
-        .reserve_and_bind_task_attempt(&f.cas, &lease, "root.nodes.write", &context_id, &f.authority)
+        .reserve_and_bind_task_attempt(
+            &f.cas,
+            &lease,
+            "root.nodes.write",
+            &context_id,
+            &f.authority,
+        )
         .unwrap();
     f.store
         .start_task_attempt(&f.cas, &lease, &prepared, &f.authority)

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
@@ -1079,9 +1080,25 @@ def authoritative_junit_paths(out):
     )
 
 
+def _remove_isolated_subdir(out_dir, name):
+    """Remove an isolated subdirectory under `out_dir` without following symlinks and
+    without silently swallowing cleanup errors."""
+    target = out_dir / name
+    if target.parent != out_dir:
+        raise ValueError(f'isolated subdirectory escapes evidence root: {target}')
+    if target.is_symlink():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+    elif target.exists():
+        target.unlink()
+
+
 def write_junit_sidecar(out, plan, kind, junit_paths, *, run_id=None, run_attempt=None, shard_id=None):
     """Stamp `(run_id, run_attempt, plan_sha256, shard_id)` and authoritative JUnit digests
     into `out/junit-manifest.json`."""
+    if kind not in CLASSES:
+        raise ValueError(f'unknown test class for JUnit sidecar: {kind!r}')
     out_dir = Path(out).resolve()
     files = []
     seen_names = set()
@@ -1113,7 +1130,14 @@ def write_junit_sidecar(out, plan, kind, junit_paths, *, run_id=None, run_attemp
         'isolated_dirs': [NESTED_FIXTURES_DIR, str(FIRST_FAILURE_DIAGNOSTICS_DIR)],
         'junit_files': files,
     }
-    write(out_dir / JUNIT_SIDECAR_FILENAME, sidecar)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    handle, partial = tempfile.mkstemp(prefix='.junit-manifest-', dir=out_dir)
+    os.close(handle)
+    try:
+        Path(partial).write_text(json.dumps(sidecar, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        os.replace(partial, out_dir / JUNIT_SIDECAR_FILENAME)
+    finally:
+        Path(partial).unlink(missing_ok=True)
     return sidecar
 
 
@@ -1123,8 +1147,12 @@ def verify_junit_sidecar(sidecar, junit_paths, *, out=None, expected_plan=None,
     """Verify `junit-manifest.json` provenance metadata, authoritative file set, and digests."""
     paths = [Path(p) for p in junit_paths]
     inferred_out = out
-    if inferred_out is None and isinstance(sidecar, (str, Path)):
-        inferred_out = Path(sidecar).resolve().parent
+    if isinstance(sidecar, (str, Path)):
+        sidecar_path = Path(sidecar)
+        if sidecar_path.is_symlink() or not sidecar_path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit sidecar refused: {sidecar}')
+        if inferred_out is None:
+            inferred_out = sidecar_path.resolve().parent
     root_dir = _infer_evidence_root(paths, inferred_out)
     seen_names = set()
     for path in paths:
@@ -1200,6 +1228,8 @@ def verify_junit_inventory_parity(junit_paths, inventory, kind, *, out=None, sid
     for path in paths:
         if is_isolated_junit_path(path, root_dir):
             raise ValueError(f'isolated JUnit path refused as authoritative evidence: {path}')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit path refused as authoritative evidence: {path}')
     if sidecar is not None:
         verify_junit_sidecar(
             sidecar, paths, out=root_dir, expected_plan=expected_plan, expected_class=kind,
@@ -1539,15 +1569,17 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         raise ValueError(f'{kind} is NOT RUN in this plan')
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    for path in [*out.glob('*.xml'), out / 'receipt.json', out / 'report.json',
+    for path in [*out.glob('*.xml'), out / 'plan.json', out / 'inventory.json',
+                 out / 'receipt.json', out / 'report.json',
                  out / 'rust-skipped.json', out / JUNIT_SIDECAR_FILENAME]:
         path.unlink(missing_ok=True)
     nested_dir = out / NESTED_FIXTURES_DIR
-    diagnostics_root = out / DIAGNOSTICS_DIR
     first_failure_dir = out / FIRST_FAILURE_DIAGNOSTICS_DIR
-    shutil.rmtree(nested_dir, ignore_errors=True)
-    shutil.rmtree(diagnostics_root, ignore_errors=True)
-    nested_dir.mkdir(parents=True, exist_ok=True)
+    _remove_isolated_subdir(out, NESTED_FIXTURES_DIR)
+    _remove_isolated_subdir(out, DIAGNOSTICS_DIR)
+    nested_dir.mkdir(exist_ok=False)
+    if nested_dir.is_symlink() or not nested_dir.is_dir() or nested_dir.resolve().parent != out:
+        raise ValueError(f'unsafe nested fixture directory: {nested_dir}')
     python_env_updates = {
         'AF_GATE_OUTER_ACTIVE': '1',
         'AF_NESTED_FIXTURE_JUNIT_DIR': str(nested_dir),
@@ -1588,7 +1620,10 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
                 call([sys.executable, 'scripts/nextest-gate.py', '--workspace', '--locked',
                       '--profile', 'ci', '--test-threads', str(threads), *arguments], label)
         finally:
+            if shared.is_symlink():
+                raise ValueError(f'{label}: symlink shared JUnit refused: {shared}')
             if shared.is_file():
+                destination.unlink(missing_ok=True)
                 shutil.copyfile(shared, destination)
         if not destination.is_file():
             raise ValueError(f'{label}: no JUnit execution evidence')
@@ -1856,10 +1891,12 @@ def main():
                 stream.write(aggregate_summary(value))
     elif args.command == 'report':
         plan = read(args.plan)
-        sidecar_path = Path(args.sidecar).resolve() if args.sidecar else None
+        sidecar_path = Path(args.sidecar) if args.sidecar else None
         out_parent = Path(args.output).resolve().parent
         if sidecar_path is not None:
-            evidence_root = sidecar_path.parent
+            if sidecar_path.is_symlink() or not sidecar_path.is_file():
+                raise ValueError(f'non-regular or symlink JUnit sidecar refused: {sidecar_path}')
+            evidence_root = sidecar_path.resolve().parent
         else:
             junit_paths = [Path(p).resolve() for p in args.junit]
             under_out = bool(junit_paths) and all(
@@ -1871,7 +1908,7 @@ def main():
                 evidence_root = _infer_evidence_root(args.junit) or _step_above_isolated_dir(junit_paths[0].parent)
             if not args.replay and evidence_root is not None:
                 candidate = evidence_root / JUNIT_SIDECAR_FILENAME
-                if candidate.is_file():
+                if candidate.is_symlink() or candidate.is_file():
                     sidecar_path = candidate
         if sidecar_path is not None:
             raw_source_run = args.source_run.strip()
@@ -1905,6 +1942,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, KeyError, OSError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f'test-classes: {error}', file=sys.stderr)
         sys.exit(1)

@@ -846,6 +846,13 @@ fn shared_store_and_sqlite_contention_renews_via_dedicated_connection_during_exe
     let stop_contention = AtomicBool::new(false);
     let shared = af_store::SharedEventStore::new(&mut f.store);
 
+    struct StopContention<'a>(&'a AtomicBool);
+    impl Drop for StopContention<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let renewed = std::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             while !stop_contention.load(Ordering::Acquire) {
@@ -855,24 +862,26 @@ fn shared_store_and_sqlite_contention_renews_via_dedicated_connection_during_exe
                 std::thread::sleep(Duration::from_millis(150));
             }
         });
-        let result = af_runtime::task::lease::with_heartbeat_supervised(
-            &shared,
-            &f.cas,
-            &lease,
-            HeartbeatControl {
-                cancellation: Some(&cancellation),
-                writer_lost: Some(&writer_lost),
-                timing,
-            },
-            || {
-                let held = shared.lock().unwrap();
-                wait_until_unix_ms(original + 700);
-                drop(held);
-                let store = shared.lock().unwrap();
-                store.task_lease_state(&lease).map_err(|e| e.to_string())
-            },
-        );
-        stop_contention.store(true, Ordering::Release);
+        let result = {
+            let _stop = StopContention(&stop_contention);
+            af_runtime::task::lease::with_heartbeat_supervised(
+                &shared,
+                &f.cas,
+                &lease,
+                HeartbeatControl {
+                    cancellation: Some(&cancellation),
+                    writer_lost: Some(&writer_lost),
+                    timing,
+                },
+                || {
+                    let held = shared.lock().unwrap();
+                    wait_until_unix_ms(original + 700);
+                    drop(held);
+                    let store = shared.lock().unwrap();
+                    store.task_lease_state(&lease).map_err(|e| e.to_string())
+                },
+            )
+        };
         contender.join().unwrap();
         result
     })

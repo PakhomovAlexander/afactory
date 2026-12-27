@@ -3124,6 +3124,156 @@ class JUnitIsolation(unittest.TestCase):
             self.assertFalse(outer_nested.exists(), 'test leaked nested JUnit into ambient outer dir')
             self.assertFalse(outer_diag.exists(), 'test leaked diagnostics into ambient outer dir')
 
+    def test_run_class_unlinks_symlinked_isolated_dirs_without_touching_external_targets(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='f' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'out'
+            out.mkdir()
+            nextest_run = root / 'nextest-run'
+            outside_nested = root / 'outside-nested'
+            outside_diag = root / 'outside-diag'
+            outside_plan = root / 'outside-plan.json'
+            outside_nested.mkdir()
+            outside_diag.mkdir()
+            nested_sentinel = outside_nested / 'keep.txt'
+            diag_sentinel = outside_diag / 'keep.txt'
+            nested_sentinel.write_text('nested-sentinel', encoding='utf-8')
+            diag_sentinel.write_text('diag-sentinel', encoding='utf-8')
+            outside_plan.write_text('{"sentinel": true}\n', encoding='utf-8')
+
+            (out / 'nested-fixtures').symlink_to(outside_nested)
+            (out / 'diagnostics').symlink_to(outside_diag)
+            (out / 'plan.json').symlink_to(outside_plan)
+
+            def stub_call(command, label, stage='tests'):
+                if label == 'class-build':
+                    tc.write(out / 'nextest-list.json', {})
+                elif label == 'rust-uix':
+                    shared = nextest_run / 'store/ci/junit.xml'
+                    self._write_junit(shared, [
+                        ('af::it', 'cli_surface::alpha', False),
+                        ('af::it', 'cli_surface::beta', False),
+                    ], skipped=[('af::it', 'cli_surface::ignored_one')])
+
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            env.update({
+                'AF_GATE_NEXTEST_RUN': str(nextest_run),
+                'GITHUB_RUN_ID': '889001',
+                'GITHUB_RUN_ATTEMPT': '1',
+                'AF_TEST_SHARD_ID': '0',
+            })
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=inventory), \
+                    mock.patch.object(tc, 'call', stub_call):
+                tc.run_class(plan, 'uix', out, 2)
+
+            # External targets behind symlinks must never be modified or deleted.
+            self.assertEqual(nested_sentinel.read_text(encoding='utf-8'), 'nested-sentinel')
+            self.assertEqual(diag_sentinel.read_text(encoding='utf-8'), 'diag-sentinel')
+            self.assertEqual(outside_plan.read_text(encoding='utf-8'), '{"sentinel": true}\n')
+            # Isolated dirs in `out` must be unlinked/replaced cleanly.
+            self.assertTrue((out / 'nested-fixtures').is_dir())
+            self.assertFalse((out / 'nested-fixtures').is_symlink())
+            self.assertFalse((out / 'diagnostics').exists())
+            self.assertFalse((out / 'diagnostics').is_symlink())
+            self.assertFalse((out / 'plan.json').is_symlink())
+            self.assertTrue((out / 'receipt.json').is_file())
+
+    def test_sidecar_parity_and_report_cli_refuse_symlinks_fail_closed(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='a' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'out'
+            out.mkdir()
+            rust_xml = out / 'rust.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            tc.write(out / 'plan.json', plan)
+
+            # write_junit_sidecar atomically replaces a pre-existing symlink without touching its target.
+            external_sidecar = root / 'external-sidecar.json'
+            external_sidecar.write_text('{"untouched": true}\n', encoding='utf-8')
+            sidecar_path = out / tc.JUNIT_SIDECAR_FILENAME
+            sidecar_path.symlink_to(external_sidecar)
+            tc.write_junit_sidecar(out, plan, 'uix', [rust_xml], run_id='901', run_attempt='1', shard_id='0')
+            self.assertEqual(external_sidecar.read_text(encoding='utf-8'), '{"untouched": true}\n')
+            self.assertFalse(sidecar_path.is_symlink())
+            self.assertTrue(sidecar_path.is_file())
+
+            with self.assertRaisesRegex(ValueError, 'unknown test class'):
+                tc.write_junit_sidecar(out, plan, 'unknown', [rust_xml])
+
+            # verify_junit_inventory_parity refuses symlinked JUnit even without a sidecar.
+            external_xml = root / 'external.xml'
+            self._write_junit(external_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            symlink_xml = out / 'linked.xml'
+            symlink_xml.symlink_to(external_xml)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                tc.verify_junit_inventory_parity([symlink_xml], inventory, 'uix', out=out)
+            symlink_xml.unlink()
+
+            # verify_junit_sidecar and `report` CLI refuse a symlinked junit-manifest.json
+            # both via explicit --sidecar and via auto-discovery.
+            valid_copy = root / 'valid-sidecar.json'
+            valid_copy.write_bytes(sidecar_path.read_bytes())
+            sidecar_path.unlink()
+            sidecar_path.symlink_to(valid_copy)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                tc.verify_junit_sidecar(sidecar_path, [rust_xml], out=out, expected_plan=plan)
+
+            for extra_args in (['--sidecar', str(sidecar_path)], []):
+                res = subprocess.run(
+                    [
+                        sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                        '--plan', str(out / 'plan.json'),
+                        '--junit', str(rust_xml),
+                        '--source-run', '901/1',
+                        '--source-sha', 'a' * 40,
+                        '--output', str(out / 'report.json'),
+                        *extra_args,
+                    ],
+                    cwd=ROOT, capture_output=True, text=True, timeout=60,
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn('symlink', res.stderr)
+
+            # rust_run refuses a symlinked shared junit.xml fail-closed.
+            nextest_run = root / 'nextest-run'
+            shared = nextest_run / 'store/ci/junit.xml'
+            shared.parent.mkdir(parents=True, exist_ok=True)
+            out2 = root / 'out2'
+
+            def symlink_shared_call(command, label, stage='tests'):
+                if label == 'class-build':
+                    tc.write(out2 / 'nextest-list.json', {})
+                elif label == 'rust-uix':
+                    shared.symlink_to(external_xml)
+
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            env.update({'AF_GATE_NEXTEST_RUN': str(nextest_run)})
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=inventory), \
+                    mock.patch.object(tc, 'call', symlink_shared_call):
+                with self.assertRaisesRegex(ValueError, 'symlink shared JUnit refused'):
+                    tc.run_class(plan, 'uix', out2, 2)
+            self.assertFalse((out2 / 'receipt.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
