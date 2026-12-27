@@ -619,16 +619,21 @@ impl Publication<'_> {
         &self,
         store: &Store,
         prepared: &PreparedDecision,
-        admission: &Admission<'_>,
+        live: &LiveAdmission<'_>,
         remote: &mut impl Remote,
     ) -> Result<()> {
+        let admission = live.admission();
         let run =
             approval::requester::read_root_run(store, &prepared.key()?.run_id, admission.trust)?;
         let current = self
-            .current(store, &run, admission, remote)
+            .current(store, &run, &admission, remote)
             .map_err(binding_error)?;
         self.check_base(remote).map_err(binding_error)?;
-        check_consumer(prepared, &current, &run, admission)
+        check_consumer(prepared, &current, &run, &admission)?;
+        if let Target::Merge { report, .. } = self.target {
+            report.check_opening_authority(live)?;
+        }
+        Ok(())
     }
 }
 
@@ -688,7 +693,7 @@ pub struct PendingConsumer<'a> {
     pub store: &'a Store,
     pub call: crate::reducer::execution::PublicationCall<'a>,
     pub prepared: &'a PreparedDecision,
-    pub admission: Admission<'a>,
+    pub admission: LiveAdmission<'a>,
 }
 
 impl PendingConsumer<'_> {
@@ -859,6 +864,9 @@ impl Publication<'_> {
         };
         let merge_actor = if let Some(pr) = &current.pr {
             check_consumer(&prepared, &current, &run, &preflight.admission())?;
+            if let Target::Merge { report, .. } = self.target {
+                report.check_opening_authority(&preflight)?;
+            }
             check_pending_expiry(store, preflight.now_ms)?;
             remote.check_merge(pr)?;
             timing.sample()?;
@@ -869,14 +877,14 @@ impl Publication<'_> {
         let check = |store: &Store, sample: &LiveAdmission<'_>| -> Result<()> {
             let admission = sample.admission();
             check_consumer(&prepared, &current, &run, &admission)?;
+            if let Target::Merge { report, .. } = self.target {
+                report.check_opening_authority(sample)?;
+            }
             check_pending_expiry(store, admission.now_ms)?;
             if !prepared.verify(choice, approval.signed, &run, &admission)? {
                 return Err(Error::Invalid("publication approval"));
             }
             prepared.check_observed_issuance(sample.observed_utc_ms)?;
-            if let Target::Merge { report, .. } = self.target {
-                report.check_opening_authority(sample)?;
-            }
             Ok(())
         };
         let observation_started = Instant::now();

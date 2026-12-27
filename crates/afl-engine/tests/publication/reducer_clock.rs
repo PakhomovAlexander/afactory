@@ -302,9 +302,16 @@ fn recorded_merge_checks_binding_and_opening_authority_before_expiry() {
         now_ms: prepared.expires_at_ms(),
         ..setup.admission()
     };
-    let publish = |store: &mut Store, service: &mut Service| {
-        publish_fixed(
-            &target,
+    let live = |now_ms, revoked: &BTreeSet<String>| LiveAdmission {
+        trust: &setup.trust,
+        revoked: revoked.clone(),
+        now_ms,
+        observed_utc_ms: now_ms,
+    };
+    let sample_expired = || Ok(live(expired.now_ms, expired.revoked));
+    let expired_timing = PublicationTiming::new(&sample_expired, None);
+    let publish = |store: &mut Store, service: &mut Service, timing: &PublicationTiming<'_>| {
+        target.publish(
             store,
             Approval {
                 key: &key,
@@ -314,18 +321,12 @@ fn recorded_merge_checks_binding_and_opening_authority_before_expiry() {
             &expired,
             None,
             &mut GitHub::new(REPO, service),
+            timing,
         )
     };
     let prepare_relative =
         |store: &mut Store, service: &mut Service, revoked: &BTreeSet<String>| {
-            let sample = || {
-                Ok(LiveAdmission {
-                    trust: &setup.trust,
-                    revoked: revoked.clone(),
-                    now_ms: expired.now_ms,
-                    observed_utc_ms: expired.now_ms,
-                })
-            };
+            let sample = || Ok(live(expired.now_ms, revoked));
             target.prepare_relative(
                 store,
                 spec.clone(),
@@ -346,13 +347,50 @@ fn recorded_merge_checks_binding_and_opening_authority_before_expiry() {
         "{error:?}"
     );
     assert!(matches!(
-        publish(&mut store, &mut service),
+        publish(&mut store, &mut service, &expired_timing),
         Err(PublicationError::Approval(approval::Error::PendingExpired))
     ));
+    let revoked = BTreeSet::from([CI.into()]);
     assert!(matches!(
-        prepare_relative(&mut store, &mut service, &BTreeSet::from([CI.into()])),
+        prepare_relative(&mut store, &mut service, &revoked),
         Err(PublicationError::Approval(approval::Error::Excluded))
     ));
+    assert!(matches!(
+        target.check_pending_consumer(
+            &store,
+            &prepared,
+            &live(expired.now_ms, &revoked),
+            &mut GitHub::new(REPO, &mut service),
+        ),
+        Err(PublicationError::Approval(approval::Error::Excluded))
+    ));
+    for late_revocation in [false, true] {
+        service.checks = late_revocation;
+        let reads = Cell::new(0);
+        let sample = || {
+            let read = reads.get() + 1;
+            reads.set(read);
+            // Let preflight finish before the next sample sees expiry and revocation.
+            if late_revocation && read <= 3 {
+                Ok(live(expired.now_ms - 1, expired.revoked))
+            } else {
+                Ok(live(expired.now_ms, &revoked))
+            }
+        };
+        let result = publish(
+            &mut store,
+            &mut service,
+            &PublicationTiming::new(&sample, None),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(PublicationError::Approval(approval::Error::Excluded))
+            ),
+            "late revocation={late_revocation}: {result:?}"
+        );
+    }
+    service.checks = false;
 
     let middle = git(directory.path(), &["rev-parse", "candidate^"]);
     for (state, head, base) in [
@@ -368,7 +406,7 @@ fn recorded_merge_checks_binding_and_opening_authority_before_expiry() {
         for result in [
             prepare(&mut store, &mut service, &expired).map(drop),
             prepare_relative(&mut store, &mut service, expired.revoked).map(drop),
-            publish(&mut store, &mut service).map(drop),
+            publish(&mut store, &mut service, &expired_timing).map(drop),
         ] {
             assert!(
                 matches!(

@@ -967,7 +967,7 @@ impl Reducer<'_> {
                             deadline,
                         },
                         prepared: &prepared,
-                        admission: live.admission(),
+                        admission: live,
                     })?;
                     // The host may have answered slowly, and another process may have voted.
                     let now_ms = timing.sample().map_err(publication_error)?.now_ms;

@@ -630,6 +630,15 @@ workflow teardown {
 
 #[test]
 fn restart_verifies_decision_hook_registration_checkpoints() {
+    check_decision_hook_registrations(false);
+}
+
+#[test]
+fn unsatisfiable_decision_keeps_its_hook_obligation() {
+    check_decision_hook_registrations(true);
+}
+
+fn check_decision_hook_registrations(revoke_owner: bool) {
     use std::collections::BTreeSet;
 
     use afl_engine::approval::{KeyQuorum, Proof, RunContext, TrustAnchor, VerifiedTrust};
@@ -782,6 +791,35 @@ workflow teardown {
 
     let frame = FrameKey::new("fk1:gate/$hook/requested").unwrap();
     let checkpoint = store.checkpoint(&run.run_id, &frame).unwrap().unwrap();
+    if revoke_owner {
+        let obligation = FrameKey::new("fk1:gate/$hook/requested/finish").unwrap();
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &obligation).unwrap(),
+            Some(false)
+        );
+        let revoked = BTreeSet::from([OWNER.into()]);
+        let admission = approval::Admission {
+            revoked: &revoked,
+            ..admission
+        };
+        assert_eq!(
+            old.replay_admitted(
+                &mut store,
+                &run.run_id,
+                &inputs,
+                &policy,
+                &json!({}),
+                &admission,
+            )
+            .unwrap(),
+            Outcome::Escalated("decide_unsatisfiable_escalated".into())
+        );
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &obligation).unwrap(),
+            Some(true)
+        );
+        return;
+    }
     let input = VerificationInput {
         source_run_id: &run.run_id,
         old_pin_digest: &old_pin.pin_digest,
