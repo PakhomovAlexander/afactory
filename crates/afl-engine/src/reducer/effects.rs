@@ -319,6 +319,7 @@ impl Reducer<'_> {
         if publication::owns_effect(&run.pin_digest, effect) {
             return check_publication_arguments(step, &frame, &arguments, effect);
         }
+        bind_invocation_filesystem_trust(step, state, &mut arguments)?;
         verify_filesystem_bindings(&arguments, state)?;
         let recorded_bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
         if let Some(recorded_args) = recorded_bound.get("business_args") {
@@ -429,6 +430,147 @@ fn authenticate_entry_provenance(
     Ok((kind, evidence_digest, max_trust_static))
 }
 
+fn collect_expr_refs(expr: &Value, refs: &mut BTreeSet<String>) {
+    match expr {
+        Value::Object(map) => {
+            if let Some(r) = map.get("ref").and_then(Value::as_str) {
+                refs.insert(r.to_owned());
+            }
+            for value in map.values() {
+                collect_expr_refs(value, refs);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_expr_refs(item, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bind_invocation_filesystem_trust(
+    step: Step<'_>,
+    state: &State,
+    arguments: &mut Value,
+) -> Result<()> {
+    let has_fs = arguments
+        .get("context")
+        .and_then(|ctx| ctx.get("filesystem"))
+        .is_some();
+    if !has_fs {
+        return Ok(());
+    }
+    let mut input_attestations = Vec::new();
+    let mut invocation_meet_rank = trust_rank("Top")?;
+    if let Some(input_spec) = step.operands.get("args").and_then(|a| a.get("input")) {
+        if let Some(compiled_trust) = input_spec.get("trust").and_then(Value::as_str) {
+            invocation_meet_rank =
+                invocation_meet_rank.min(trust_rank(valid_trust_label(compiled_trust)?)?);
+        }
+        let mut refs = BTreeSet::new();
+        if let Some(expr) = input_spec.get("expression") {
+            collect_expr_refs(expr, &mut refs);
+        }
+        if refs.is_empty() {
+            let input_val = arguments.get("input").cloned().unwrap_or(Value::Null);
+            let (provenance_kind, evidence_digest, max_trust) =
+                authenticate_entry_provenance("$literal", &input_val, state)?;
+            let source_trust = input_spec
+                .get("trust")
+                .and_then(Value::as_str)
+                .map(valid_trust_label)
+                .transpose()?
+                .unwrap_or(max_trust);
+            let effective_source_trust =
+                trust_from_rank(trust_rank(source_trust)?.min(trust_rank(max_trust)?));
+            invocation_meet_rank = invocation_meet_rank.min(trust_rank(effective_source_trust)?);
+            input_attestations.push(json!({
+                "producer_ref": "$literal",
+                "provenance_kind": provenance_kind,
+                "evidence_digest": evidence_digest,
+                "source_trust": effective_source_trust,
+            }));
+        } else {
+            for producer_ref in refs {
+                let val = state.values.get(&producer_ref).ok_or(Error::Invalid(
+                    "filesystem invocation input producer missing from Store state",
+                ))?;
+                let (provenance_kind, evidence_digest, max_trust) =
+                    authenticate_entry_provenance(&producer_ref, val, state)?;
+                invocation_meet_rank = invocation_meet_rank.min(trust_rank(max_trust)?);
+                input_attestations.push(json!({
+                    "producer_ref": producer_ref,
+                    "provenance_kind": provenance_kind,
+                    "evidence_digest": evidence_digest,
+                    "source_trust": max_trust,
+                }));
+            }
+        }
+    }
+    if let Some(compiled_eff) = step
+        .operands
+        .get("filesystem_effective_trust")
+        .and_then(Value::as_str)
+    {
+        invocation_meet_rank =
+            invocation_meet_rank.min(trust_rank(valid_trust_label(compiled_eff)?)?);
+    }
+
+    let Some(fs_obj) = arguments
+        .get_mut("context")
+        .and_then(|ctx| ctx.get_mut("filesystem"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let ctx_effective = valid_trust_label(string(
+        fs_obj
+            .get("effective_trust")
+            .ok_or(Error::Invalid("filesystem binding missing effective_trust"))?,
+    )?)?;
+    let effective_rank = trust_rank(ctx_effective)?.min(invocation_meet_rank);
+    let effective_trust = trust_from_rank(effective_rank);
+    let output_trust = meet_trust(effective_trust, "TaskOutput")?;
+    let cwd_val = fs_obj
+        .get("cwd")
+        .cloned()
+        .ok_or(Error::Invalid("filesystem binding missing cwd"))?;
+    let entries = fs_obj
+        .get("entries")
+        .cloned()
+        .ok_or(Error::Invalid("filesystem binding missing entries"))?;
+
+    fs_obj.insert("effective_trust".into(), json!(effective_trust));
+    fs_obj.insert("output_trust".into(), json!(output_trust));
+    let evidence_payload = if input_attestations.is_empty() {
+        fs_obj.remove("input_attestations");
+        json!({
+            "cwd": cwd_val,
+            "entries": entries,
+            "effective_trust": effective_trust,
+            "output_trust": output_trust,
+        })
+    } else {
+        fs_obj.insert(
+            "input_attestations".into(),
+            Value::Array(input_attestations.clone()),
+        );
+        json!({
+            "cwd": cwd_val,
+            "entries": entries,
+            "input_attestations": input_attestations,
+            "effective_trust": effective_trust,
+            "output_trust": output_trust,
+        })
+    };
+    fs_obj.insert(
+        "trust_evidence_ref".into(),
+        json!(hash(&canonical(&evidence_payload)?)),
+    );
+    Ok(())
+}
+
 fn verify_filesystem_bindings(arguments: &Value, state: &State) -> Result<()> {
     let Some(fs_val) = arguments
         .get("context")
@@ -491,9 +633,59 @@ fn verify_filesystem_bindings(arguments: &Value, state: &State) -> Result<()> {
         }
         entries_meet_rank = entries_meet_rank.min(trust_rank(source_trust)?);
     }
+    let input_attestations_val = fs_obj.get("input_attestations");
+    if arguments.get("input").is_some() && input_attestations_val.is_none() {
+        return Err(Error::Invalid(
+            "filesystem binding missing input_attestations for agent invocation input",
+        ));
+    }
+    if let Some(input_atts) = input_attestations_val {
+        let list = input_atts.as_array().ok_or(Error::Invalid(
+            "filesystem input_attestations must be an array",
+        ))?;
+        if list.is_empty() {
+            return Err(Error::Invalid(
+                "filesystem input_attestations must not be empty",
+            ));
+        }
+        for att in list {
+            let producer_ref = string(&att["producer_ref"])?;
+            let source_trust = valid_trust_label(string(&att["source_trust"])?)?;
+            let source_val = if producer_ref == "$literal" {
+                arguments.get("input").cloned().unwrap_or(Value::Null)
+            } else {
+                state
+                    .values
+                    .get(producer_ref)
+                    .cloned()
+                    .ok_or(Error::Invalid(
+                        "filesystem invocation input producer missing from Store state",
+                    ))?
+            };
+            let (provenance_kind, evidence_digest, max_trust) =
+                authenticate_entry_provenance(producer_ref, &source_val, state)?;
+            if trust_rank(source_trust)? > trust_rank(max_trust)? {
+                return Err(Error::Invalid(
+                    "filesystem invocation input source_trust exceeds authenticated Store provenance",
+                ));
+            }
+            let expected_att = json!({
+                "producer_ref": producer_ref,
+                "provenance_kind": provenance_kind,
+                "evidence_digest": evidence_digest,
+                "source_trust": source_trust,
+            });
+            if att != &expected_att {
+                return Err(Error::Invalid(
+                    "filesystem invocation input attestation mismatch",
+                ));
+            }
+            entries_meet_rank = entries_meet_rank.min(trust_rank(source_trust)?);
+        }
+    }
     if trust_rank(effective_trust)? > entries_meet_rank {
         return Err(Error::Invalid(
-            "filesystem effective_trust exceeds recomputed entry trust meet",
+            "filesystem effective_trust exceeds recomputed entry and input trust meet",
         ));
     }
     let expected_output_trust = meet_trust(effective_trust, "TaskOutput")?;
@@ -502,12 +694,22 @@ fn verify_filesystem_bindings(arguments: &Value, state: &State) -> Result<()> {
             "filesystem output_trust violates mandatory TaskOutput cap",
         ));
     }
-    let expected_fs_ref = hash(&canonical(&json!({
-        "cwd": cwd_val,
-        "entries": entries,
-        "effective_trust": effective_trust,
-        "output_trust": output_trust,
-    }))?);
+    let expected_payload = match input_attestations_val {
+        Some(input_atts) => json!({
+            "cwd": cwd_val,
+            "entries": entries,
+            "input_attestations": input_atts,
+            "effective_trust": effective_trust,
+            "output_trust": output_trust,
+        }),
+        None => json!({
+            "cwd": cwd_val,
+            "entries": entries,
+            "effective_trust": effective_trust,
+            "output_trust": output_trust,
+        }),
+    };
+    let expected_fs_ref = hash(&canonical(&expected_payload)?);
     if recorded_fs_ref != expected_fs_ref {
         return Err(Error::Invalid("filesystem trust_evidence_ref mismatch"));
     }
@@ -1115,6 +1317,7 @@ impl Reducer<'_> {
         };
         let frame = state.frame(step.path)?;
         let mut arguments = self.values(&step.operands["args"], &nested)?;
+        bind_invocation_filesystem_trust(step, &nested, &mut arguments)?;
         if (operation == super::bench::RUN_PATCH || operation == super::bench::EVALUATE_DELTA)
             && let Some(root) =
                 super::bench_root_from_args(&step.operands["args"], &nested.bench_roots)
@@ -2606,6 +2809,64 @@ mod git_sha_tests {
         let mut tampered = valid_args.clone();
         tampered["context"]["filesystem"]["trust_evidence_ref"] = json!("sha256:tampered");
         assert!(verify_filesystem_bindings(&tampered, &state).is_err());
+
+        // Reusing a VerifiedOp RepoTree context with an Untrusted invocation input must meet
+        // effective_trust and output_trust down to Untrusted and authenticate input provenance.
+        let mut mixed_state = verified_state.clone();
+        mixed_state
+            .values
+            .insert("user_prompt".into(), json!("untrusted user text"));
+        mixed_state
+            .value_trust
+            .insert("user_prompt".into(), "Untrusted".into());
+        let mut invoked_args = build_args("VerifiedOp", "verified_op", "VerifiedOp", "TaskOutput");
+        invoked_args["input"] = json!("untrusted user text");
+        // Context-only evidence (missing input_attestations) must be rejected on replay.
+        assert!(verify_filesystem_bindings(&invoked_args, &mixed_state).is_err());
+
+        let opcode = afl_ir::Opcode {
+            path: "a1".into(),
+            op: "call".into(),
+            operands: json!({
+                "operation": "@std/agent@1.run@1",
+                "args": {
+                    "input": {
+                        "trust": "Untrusted",
+                        "expression": { "ref": "user_prompt" }
+                    }
+                },
+                "filesystem_effective_trust": "Untrusted",
+                "filesystem_output_trust": "Untrusted",
+            }),
+            span: None,
+        };
+        bind_invocation_filesystem_trust(Step::from(&opcode), &mixed_state, &mut invoked_args)
+            .expect("invocation filesystem trust binding should succeed");
+        assert_eq!(
+            invoked_args["context"]["filesystem"]["effective_trust"],
+            json!("Untrusted")
+        );
+        assert_eq!(
+            invoked_args["context"]["filesystem"]["output_trust"],
+            json!("Untrusted")
+        );
+        verify_filesystem_bindings(&invoked_args, &mixed_state)
+            .expect("recomputed invocation meet with authenticated input must pass");
+
+        // Forging VerifiedOp effective_trust despite Untrusted input must be rejected.
+        let mut forged_mixed = invoked_args.clone();
+        forged_mixed["context"]["filesystem"]["effective_trust"] = json!("VerifiedOp");
+        forged_mixed["context"]["filesystem"]["output_trust"] = json!("TaskOutput");
+        let forged_payload = json!({
+            "cwd": forged_mixed["context"]["filesystem"]["cwd"],
+            "entries": forged_mixed["context"]["filesystem"]["entries"],
+            "input_attestations": forged_mixed["context"]["filesystem"]["input_attestations"],
+            "effective_trust": "VerifiedOp",
+            "output_trust": "TaskOutput",
+        });
+        forged_mixed["context"]["filesystem"]["trust_evidence_ref"] =
+            json!(hash(&canonical(&forged_payload).unwrap()));
+        assert!(verify_filesystem_bindings(&forged_mixed, &mixed_state).is_err());
     }
 
     #[test]

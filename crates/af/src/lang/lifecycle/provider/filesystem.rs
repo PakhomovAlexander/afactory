@@ -1858,13 +1858,14 @@ for p in ro_profiles:
         pass
 
 # 3. Host admission directory /etc/af, real host persistent credentials, and unrelated
-#    host /usr files MUST NOT be exposed
+#    host /usr and /usr/lib files MUST NOT be exposed
 if os.path.exists("/etc/af"):
     sys.exit(15)
 if host_secret_path and os.path.exists(host_secret_path):
     sys.exit(18)
-if unrelated_usr_path and os.path.exists(unrelated_usr_path):
-    sys.exit(21)
+for unrelated in [p for p in unrelated_usr_path.split(",") if p]:
+    if os.path.exists(unrelated):
+        sys.exit(21)
 
 # 4. Direct external network MUST be blocked by --unshare-net
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1958,24 +1959,77 @@ const ADMITTED_RUNTIME_BINS: &[&str] = &[
 ];
 
 #[cfg(target_os = "linux")]
+fn normalize_merged_usr_path(path: &Path, lib_is_symlink: bool, lib64_is_symlink: bool) -> PathBuf {
+    if lib64_is_symlink && let Ok(rest) = path.strip_prefix("/lib64") {
+        return Path::new("/usr/lib64").join(rest);
+    }
+    if lib_is_symlink && let Ok(rest) = path.strip_prefix("/lib") {
+        return Path::new("/usr/lib").join(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(target_os = "linux")]
 fn bind_ro_file_and_target(
     cmd: &mut std::process::Command,
     path: &Path,
     seen: &mut BTreeSet<PathBuf>,
+    lib_is_symlink: bool,
+    lib64_is_symlink: bool,
 ) {
     if !path.exists() {
         return;
     }
-    if seen.insert(path.to_path_buf()) {
-        cmd.arg("--ro-bind").arg(path).arg(path);
+    let norm = normalize_merged_usr_path(path, lib_is_symlink, lib64_is_symlink);
+    if seen.insert(norm.clone()) {
+        cmd.arg("--ro-bind").arg(&norm).arg(&norm);
     }
-    if let Ok(canon) = fs::canonicalize(path)
-        && canon != path
-        && canon.exists()
-        && seen.insert(canon.clone())
-    {
-        cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+    if let Ok(canon) = fs::canonicalize(path) {
+        let norm_canon = normalize_merged_usr_path(&canon, lib_is_symlink, lib64_is_symlink);
+        if norm_canon != norm && norm_canon.exists() && seen.insert(norm_canon.clone()) {
+            cmd.arg("--ro-bind").arg(&norm_canon).arg(&norm_canon);
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_ldd_shared_libs(binaries: &[PathBuf]) -> Vec<PathBuf> {
+    if binaries.is_empty() {
+        return Vec::new();
+    }
+    let ldd = Path::new("/usr/bin/ldd");
+    if !ldd.is_file() {
+        return Vec::new();
+    }
+    let mut cmd = std::process::Command::new(ldd);
+    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    for bin in binaries {
+        cmd.arg(bin);
+    }
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut libs = BTreeSet::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let candidate = if let Some((_, rhs)) = trimmed.split_once("=>") {
+            rhs.trim().split_whitespace().next()
+        } else if trimmed.starts_with('/') {
+            trimmed.split_whitespace().next()
+        } else {
+            None
+        };
+        if let Some(p) = candidate
+            && p.starts_with('/')
+        {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                libs.insert(pb);
+            }
+        }
+    }
+    libs.into_iter().collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -1999,15 +2053,13 @@ fn append_minimal_linux_runtime_binds(
         "/usr",
         "--dir",
         "/usr/bin",
-        "--ro-bind-try",
+        "--dir",
         "/usr/lib",
-        "/usr/lib",
-        "--ro-bind-try",
-        "/usr/lib64",
+        "--dir",
         "/usr/lib64",
         "--ro-bind-try",
-        "/usr/lib32",
-        "/usr/lib32",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.cache",
         "--ro-bind-try",
         "/usr/share/ca-certificates",
         "/usr/share/ca-certificates",
@@ -2020,6 +2072,9 @@ fn append_minimal_linux_runtime_binds(
         "--ro-bind-try",
         "/usr/libexec/git-core",
         "/usr/libexec/git-core",
+        "--ro-bind-try",
+        "/usr/lib/git-core",
+        "/usr/lib/git-core",
     ]);
     if bin_is_symlink {
         cmd.args(["--symlink", "usr/bin", "/bin"]);
@@ -2029,31 +2084,137 @@ fn append_minimal_linux_runtime_binds(
     if lib_is_symlink {
         cmd.args(["--symlink", "usr/lib", "/lib"]);
     } else {
-        cmd.args(["--ro-bind-try", "/lib", "/lib"]);
+        cmd.args(["--dir", "/lib"]);
     }
     if lib64_is_symlink {
         cmd.args(["--symlink", "usr/lib64", "/lib64"]);
     } else {
-        cmd.args(["--ro-bind-try", "/lib64", "/lib64"]);
+        cmd.args(["--dir", "/lib64"]);
     }
-    for name in ADMITTED_RUNTIME_BINS {
-        bind_ro_file_and_target(cmd, &Path::new("/usr/bin").join(name), seen);
-        if !bin_is_symlink {
-            bind_ro_file_and_target(cmd, &Path::new("/bin").join(name), seen);
+
+    // Bind ONLY the active Python 3 stdlib directory (never all of /usr/lib).
+    let mut ldd_inputs: Vec<PathBuf> = Vec::new();
+    if let Ok(py_canon) = fs::canonicalize("/usr/bin/python3")
+        && let Some(py_ver) = py_canon.file_name().and_then(|n| n.to_str())
+    {
+        for py_dir in [
+            PathBuf::from("/usr/lib").join(py_ver),
+            PathBuf::from("/usr/lib/python3"),
+            PathBuf::from("/usr/lib/x86_64-linux-gnu").join(py_ver),
+            PathBuf::from("/usr/lib/aarch64-linux-gnu").join(py_ver),
+        ] {
+            if py_dir.is_dir() && seen.insert(py_dir.clone()) {
+                cmd.arg("--ro-bind").arg(&py_dir).arg(&py_dir);
+            }
+        }
+        // Include Python's C-extension SSL/hashlib modules in ldd discovery so libssl/libcrypto
+        // are explicitly bound by exact file path.
+        let dynload = PathBuf::from("/usr/lib").join(py_ver).join("lib-dynload");
+        if let Ok(entries) = fs::read_dir(&dynload) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && (name.starts_with("_ssl")
+                        || name.starts_with("_hashlib")
+                        || name.starts_with("_ctypes")
+                        || name.starts_with("_sqlite3"))
+                {
+                    ldd_inputs.push(p);
+                }
+            }
         }
     }
-    bind_ro_file_and_target(cmd, program, seen);
+
+    for name in ADMITTED_RUNTIME_BINS {
+        let p = Path::new("/usr/bin").join(name);
+        if p.exists() {
+            bind_ro_file_and_target(cmd, &p, seen, lib_is_symlink, lib64_is_symlink);
+            ldd_inputs.push(p);
+        }
+        if !bin_is_symlink {
+            let bp = Path::new("/bin").join(name);
+            if bp.exists() {
+                bind_ro_file_and_target(cmd, &bp, seen, lib_is_symlink, lib64_is_symlink);
+                ldd_inputs.push(bp);
+            }
+        }
+    }
+    if program.exists() {
+        bind_ro_file_and_target(cmd, program, seen, lib_is_symlink, lib64_is_symlink);
+        ldd_inputs.push(program.to_path_buf());
+    }
+
+    // Bind exact shared libraries discovered via ldd plus core dlopen'd NSS/GCC libraries.
+    for lib in collect_ldd_shared_libs(&ldd_inputs) {
+        bind_ro_file_and_target(cmd, &lib, seen, lib_is_symlink, lib64_is_symlink);
+    }
+    for arch_dir in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+    ] {
+        for extra in [
+            "libnss_files.so.2",
+            "libnss_dns.so.2",
+            "libresolv.so.2",
+            "libgcc_s.so.1",
+            "libstdc++.so.6",
+            "libssl.so.3",
+            "libcrypto.so.3",
+        ] {
+            let p = Path::new(arch_dir).join(extra);
+            if p.exists() {
+                bind_ro_file_and_target(cmd, &p, seen, lib_is_symlink, lib64_is_symlink);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn find_unrelated_usr_probe_file(program: &Path, ro_binds: &[&Path]) -> Option<PathBuf> {
+fn find_unrelated_usr_probe_files(program: &Path, ro_binds: &[&Path]) -> Vec<PathBuf> {
     let canon_prog = fs::canonicalize(program).ok();
     let is_excluded = |candidate: &Path| {
         candidate == program
             || canon_prog.as_deref() == Some(candidate)
             || ro_binds.iter().any(|b| candidate.starts_with(b))
     };
-    for root in [
+    let find_first_in = |roots: &[&str]| -> Option<PathBuf> {
+        for root in roots {
+            let root_path = Path::new(root);
+            if root_path.is_file()
+                && !is_excluded(root_path)
+                && fs::File::open(root_path).is_ok()
+            {
+                return Some(root_path.to_path_buf());
+            }
+            let Ok(entries) = fs::read_dir(root_path) else {
+                continue;
+            };
+            for entry in entries.flatten().take(32) {
+                let path = entry.path();
+                if path.is_file() && !is_excluded(&path) && fs::File::open(&path).is_ok() {
+                    return Some(path);
+                }
+                if path.is_dir()
+                    && let Ok(sub) = fs::read_dir(&path)
+                {
+                    for sub_entry in sub.flatten().take(16) {
+                        let sub_path = sub_entry.path();
+                        if sub_path.is_file()
+                            && !is_excluded(&sub_path)
+                            && fs::File::open(&sub_path).is_ok()
+                        {
+                            return Some(sub_path);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let mut found = Vec::new();
+    if let Some(p) = find_first_in(&[
         "/usr/share/common-licenses",
         "/usr/share/doc",
         "/usr/include",
@@ -2061,31 +2222,21 @@ fn find_unrelated_usr_probe_file(program: &Path, ro_binds: &[&Path]) -> Option<P
         "/usr/local/etc",
         "/usr/share/man",
         "/usr/sbin",
-    ] {
-        let Ok(entries) = fs::read_dir(root) else {
-            continue;
-        };
-        for entry in entries.flatten().take(32) {
-            let path = entry.path();
-            if path.is_file() && !is_excluded(&path) && fs::File::open(&path).is_ok() {
-                return Some(path);
-            }
-            if path.is_dir()
-                && let Ok(sub) = fs::read_dir(&path)
-            {
-                for sub_entry in sub.flatten().take(16) {
-                    let sub_path = sub_entry.path();
-                    if sub_path.is_file()
-                        && !is_excluded(&sub_path)
-                        && fs::File::open(&sub_path).is_ok()
-                    {
-                        return Some(sub_path);
-                    }
-                }
-            }
-        }
+    ]) {
+        found.push(p);
     }
-    None
+    if let Some(p) = find_first_in(&[
+        "/usr/lib/os-release",
+        "/usr/lib/systemd",
+        "/usr/lib/apt",
+        "/usr/lib/dpkg",
+        "/usr/lib/udev",
+        "/usr/lib/tmpfiles.d",
+        "/usr/lib/mime",
+    ]) {
+        found.push(p);
+    }
+    found
 }
 
 pub(super) fn build_native_cli_confined_command(
@@ -2235,9 +2386,11 @@ pub(super) fn build_native_cli_confined_command(
             .as_ref()
             .map(|m| m.host_secret_path.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let unrelated_usr_path = find_unrelated_usr_probe_file(program, confinement.ro_binds)
+        let unrelated_usr_path = find_unrelated_usr_probe_files(program, confinement.ro_binds)
+            .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .collect::<Vec<_>>()
+            .join(",");
         let mut probe_cmd = build_base_bwrap();
         probe_cmd
             .arg("--")
@@ -2684,11 +2837,49 @@ fn materialize_dir_ref(
         ));
     }
 
+    // Validate the COMPLETE descriptor BEFORE filtering: NFC normalization and component-level
+    // case-folded alias detection across every directory prefix and leaf path so distinct
+    // spellings (e.g. `Repo/a` vs `repo/b`, or `Repo` vs `repo/a`) are always rejected even
+    // when omitted by a `paths` filter.
+    let mut folded_components: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for entry in &descriptor.entries {
+        if !afl_ir::is_nfc_path(&entry.path) {
+            return Err(Error::AgentDiagnostic(format!(
+                "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry path `{}` must be NFC-normalized",
+                entry.path
+            )));
+        }
+        let segments: Vec<&str> = entry.path.split('/').collect();
+        let mut orig_prefix = String::new();
+        let mut folded_prefix = String::new();
+        for (idx, seg) in segments.iter().enumerate() {
+            let is_dir = idx + 1 < segments.len();
+            if idx > 0 {
+                orig_prefix.push('/');
+                folded_prefix.push('/');
+            }
+            orig_prefix.push_str(seg);
+            folded_prefix.push_str(&afl_ir::unicode_case_fold(seg));
+            match folded_components.get(&folded_prefix) {
+                Some((existing_orig, existing_is_dir)) => {
+                    if existing_orig != &orig_prefix || !is_dir || !*existing_is_dir {
+                        return Err(Error::AgentDiagnostic(format!(
+                            "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision between `{existing_orig}` and `{orig_prefix}`"
+                        )));
+                    }
+                }
+                None => {
+                    folded_components
+                        .insert(folded_prefix.clone(), (orig_prefix.clone(), is_dir));
+                }
+            }
+        }
+    }
+
     fs::create_dir_all(target_root).map_err(|_| {
         Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to create dir_ref root".into())
     })?;
     let mut selected_paths = BTreeSet::new();
-    let mut folded_seen = BTreeSet::new();
     let mut selected = Vec::new();
     let mut matched_filters = filters.map(|list| vec![false; list.len()]);
     for entry in &descriptor.entries {
@@ -2714,24 +2905,6 @@ fn materialize_dir_ref(
         };
         if !matches_filter {
             continue;
-        }
-        if !afl_ir::is_nfc_path(&entry.path) {
-            return Err(Error::AgentDiagnostic(format!(
-                "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry path `{}` must be NFC-normalized",
-                entry.path
-            )));
-        }
-        let folded_path: String = entry
-            .path
-            .split('/')
-            .map(afl_ir::unicode_case_fold)
-            .collect::<Vec<_>>()
-            .join("/");
-        if !folded_seen.insert(folded_path) {
-            return Err(Error::AgentDiagnostic(format!(
-                "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision on `{}`",
-                entry.path
-            )));
         }
         selected_paths.insert(entry.path.as_str());
         selected.push(entry);
@@ -3892,14 +4065,14 @@ for bad_req in (
     #[cfg(target_os = "linux")]
     #[test]
     fn native_sandbox_excludes_unrelated_host_usr_files() {
-        let Some(unrelated) = find_unrelated_usr_probe_file(Path::new("/usr/bin/true"), &[]) else {
-            return;
-        };
-        assert!(unrelated.starts_with("/usr/"));
-        assert!(unrelated.is_file());
-        if !Path::new("/usr/bin/bwrap").is_file() {
+        let unrelated_list = find_unrelated_usr_probe_files(Path::new("/usr/bin/true"), &[]);
+        if unrelated_list.is_empty() || !Path::new("/usr/bin/bwrap").is_file() {
             return;
         }
+        assert!(
+            unrelated_list.iter().any(|p| p.starts_with("/usr/lib/")),
+            "expected at least one unrelated /usr/lib probe file, got {unrelated_list:?}"
+        );
         let scratch = tempfile::tempdir().unwrap();
         let ws_root = scratch.path().join("ws");
         fs::create_dir_all(&ws_root).unwrap();
@@ -3924,16 +4097,96 @@ for bad_req in (
                 "--",
                 "/usr/bin/python3",
                 "-c",
-                "import os, sys; sys.exit(0 if not os.path.exists(sys.argv[1]) else 42)",
-            ])
-            .arg(&unrelated);
+                "import os, sys; bad = [p for p in sys.argv[1:] if os.path.exists(p)]; sys.exit(0 if not bad else 42)",
+            ]);
+        for unrelated in &unrelated_list {
+            cmd.arg(unrelated);
+        }
         let out = cmd.output().expect("minimal bwrap probe should run");
         assert!(
             out.status.success(),
-            "unrelated host /usr file {} was exposed inside minimal sandbox (status={:?}, stderr={})",
-            unrelated.display(),
+            "unrelated host /usr or /usr/lib file in {:?} was exposed inside minimal sandbox (status={:?}, stderr={})",
+            unrelated_list,
             out.status.code(),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn dir_ref_rejects_case_folded_directory_aliases_even_when_filtered_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = af_store::Store::open(dir.path().join("store")).unwrap();
+        let blob_a = store.put_blob(b"alpha").unwrap();
+        let blob_b = store.put_blob(b"beta").unwrap();
+        let blob_c = store.put_blob(b"gamma").unwrap();
+        let entries = vec![
+            DirRefEntry {
+                path: "Repo/a.txt".into(),
+                kind: "file".into(),
+                blob: Some(blob_a.as_str().into()),
+                size_bytes: Some(5),
+                target: None,
+            },
+            DirRefEntry {
+                path: "keep/c.txt".into(),
+                kind: "file".into(),
+                blob: Some(blob_c.as_str().into()),
+                size_bytes: Some(5),
+                target: None,
+            },
+            DirRefEntry {
+                path: "repo/b.txt".into(),
+                kind: "file".into(),
+                blob: Some(blob_b.as_str().into()),
+                size_bytes: Some(4),
+                target: None,
+            },
+        ];
+        let mut h = Sha256::new();
+        for e in &entries {
+            h.update(e.path.as_bytes());
+            h.update([0]);
+            h.update(e.kind.as_bytes());
+            h.update([0]);
+            h.update(e.blob.as_deref().unwrap_or("").as_bytes());
+            h.update([0]);
+        }
+        let root_digest = format!(
+            "sha256:{}",
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let desc = DirRefDescriptor {
+            schema: "af/DirRef@1".into(),
+            root_digest: root_digest.clone(),
+            entries,
+        };
+        let desc_bytes = serde_json::to_vec(&desc).unwrap();
+        let desc_blob = store.put_blob(&desc_bytes).unwrap();
+        let dir_ref = json!({
+            "schema": "af/DirRef@1",
+            "descriptor_blob": desc_blob.as_str(),
+            "root_digest": root_digest,
+        });
+        let target = dir.path().join("out");
+        let mut total = 0u64;
+        // Even when `paths` only selects `keep`, the directory alias `Repo/a.txt` vs `repo/b.txt`
+        // in the complete descriptor must be rejected.
+        let filters = vec!["keep".to_string()];
+        let err = extract_dir_ref(
+            &store,
+            &dir_ref,
+            Some(&filters),
+            &target,
+            1024 * 1024,
+            &mut total,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("case-folded collision"),
+            "unexpected error: {err}"
         );
     }
 }

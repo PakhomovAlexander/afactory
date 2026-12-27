@@ -1606,7 +1606,11 @@ impl<'s> Compiler<'s> {
             "read_only": read_only, "tools": tools,
         });
         if fs_access != "none" {
+            let invocation_fs_effective = completion.meet(scope.pc);
             operands["filesystem_access"] = json!(fs_access);
+            operands["filesystem_effective_trust"] = json!(invocation_fs_effective.as_str());
+            operands["filesystem_output_trust"] =
+                json!(invocation_fs_effective.meet(Trust::TaskOutput).as_str());
         }
         if !agent_memories.is_empty() {
             operands["memory"] = json!(agent_memories);
