@@ -327,6 +327,8 @@ struct MonitorHost<'a> {
     settlement_unavailable: bool,
     decision_response: Mutex<Option<DecisionResponse>>,
     decision_advance_ms: u64,
+    revoked_principals: BTreeSet<String>,
+    decision_hook: Option<&'a dyn Fn()>,
     publication_requested: Option<Cell<bool>>,
 }
 
@@ -352,6 +354,8 @@ impl<'a> MonitorHost<'a> {
             settlement_unavailable: false,
             decision_response: Mutex::new(None),
             decision_advance_ms: 0,
+            revoked_principals: BTreeSet::new(),
+            decision_hook: None,
             publication_requested: None,
         }
     }
@@ -406,7 +410,7 @@ impl Host for MonitorHost<'_> {
         if self.publication_requested.as_ref().is_some_and(Cell::get) {
             return Err(ReduceError::HostUnavailable("revocations".into()));
         }
-        Ok(BTreeSet::new())
+        Ok(self.revoked_principals.clone())
     }
 
     fn cancellation(&self) -> &AtomicBool {
@@ -438,6 +442,9 @@ impl Host for MonitorHost<'_> {
     }
 
     fn decision(&self, _prepared: &approval::PreparedDecision) -> Result<Option<DecisionResponse>> {
+        if let Some(hook) = self.decision_hook {
+            hook();
+        }
         let response = self.decision_response.lock().unwrap().take();
         if self.decision_advance_ms != 0 {
             self.advance_ms(self.decision_advance_ms);
@@ -1736,20 +1743,64 @@ workflow watch_pr {
 
 #[test]
 fn approval_freshness_rejects_expiry_between_raw_utc_and_conservative_utc_hi() {
-    check_approval_expiry(false, false);
+    check_approval_expiry(false, ApprovalResume::OnResume);
 }
 
 #[test]
 fn decision_expiring_between_clock_samples_finishes_teardown() {
-    check_approval_expiry(true, false);
+    check_approval_expiry(false, ApprovalResume::DuringResponse);
 }
 
 #[test]
 fn structural_decision_expiring_during_host_response_is_cancelled() {
-    check_approval_expiry(true, true);
+    check_approval_expiry(true, ApprovalResume::DuringResponse);
 }
 
-fn check_approval_expiry(cross_during_resume: bool, structural: bool) {
+#[test]
+fn revoked_approver_does_not_mask_decision_expiry() {
+    for structural in [true, false] {
+        check_approval_expiry(
+            structural,
+            ApprovalResume::Revoked {
+                advance_ms: 100_000,
+                expected: Outcome::Cancelled("decide_expired".into()),
+            },
+        );
+    }
+}
+
+#[test]
+fn revoked_approver_escalates_before_decision_expiry() {
+    for structural in [true, false] {
+        check_approval_expiry(
+            structural,
+            ApprovalResume::Revoked {
+                advance_ms: 1,
+                expected: Outcome::Escalated("decide_unsatisfiable_escalated".into()),
+            },
+        );
+    }
+}
+
+#[test]
+fn endorsement_consumed_while_the_host_is_asked_is_reconciled() {
+    check_approval_expiry(false, ApprovalResume::ConcurrentEndorsement);
+}
+
+#[test]
+fn revoked_approver_does_not_mask_decision_binding_error() {
+    check_approval_expiry(false, ApprovalResume::MismatchedSpec);
+}
+
+enum ApprovalResume {
+    OnResume,
+    DuringResponse,
+    Revoked { advance_ms: u64, expected: Outcome },
+    MismatchedSpec,
+    ConcurrentEndorsement,
+}
+
+fn check_approval_expiry(structural: bool, resume: ApprovalResume) {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
     let bob = SigningKey::from_bytes(&[33; 32]);
@@ -1888,23 +1939,24 @@ workflow gated_tag {
     };
     let obligation_frame = FrameKey::new("fk1:finish").unwrap();
     let cleanup_frame = FrameKey::new(format!("fk1:{}", path_to("cleanup_witness"))).unwrap();
-    let cases: &[(&str, bool, bool)] = if cross_during_resume && structural {
-        &[
+    let cases: &[(&str, bool, bool)] = match &resume {
+        ApprovalResume::DuringResponse if structural => &[
             ("run-expiry-between-samples", false, true),
             ("run-expiry-during-empty-decision", false, false),
-        ]
-    } else if cross_during_resume {
-        &[
+        ],
+        ApprovalResume::DuringResponse => &[
             ("run-expiry-between-samples", false, true),
             ("run-expiry-during-empty-decision", false, false),
             ("run-expiry-during-empty-endorsement", true, false),
-        ]
-    } else {
-        &[
+        ],
+        ApprovalResume::OnResume => &[
             ("run-approval-slew", false, true),
             ("run-expired-consumer-no-response", true, false),
             ("run-expired-consumer-with-response", true, true),
-        ]
+        ],
+        ApprovalResume::Revoked { .. } => &[("run-revoked-approver", false, false)],
+        ApprovalResume::MismatchedSpec => &[("run-mismatched-spec", false, false)],
+        ApprovalResume::ConcurrentEndorsement => &[("run-concurrent-endorsement", true, false)],
     };
     for &(run_id, checkpoint_choice, supply_response) in cases {
         let run = admit_run(
@@ -1921,10 +1973,67 @@ workflow gated_tag {
         let execute = |store: &mut Store, host: &MonitorHost<'_>| {
             program.execute(store, &run.run_id, &inputs, &policy, &pin, host)
         };
+        if matches!(resume, ApprovalResume::MismatchedSpec) {
+            approval::prepare(
+                &mut store,
+                &approval::DecisionSpec {
+                    run_id: run.run_id.clone(),
+                    frame: FrameKey::new(format!("fk1:{}", path_to("gate"))).unwrap(),
+                    step_id: "gate".into(),
+                    expires_at_ms: NOW_MS + 105_000,
+                    choices: BTreeSet::from(["approve".into(), "reject".into()]),
+                    authorized_choices: BTreeSet::from(["approve".into()]),
+                    quorum: approval::Quorum {
+                        group: "maintainers".into(),
+                        k: 1,
+                    },
+                    require_groups: BTreeSet::new(),
+                    all_of_groups: BTreeSet::new(),
+                    exclude_principals: BTreeSet::new(),
+                    prompt_digest: digest_of('1'),
+                    consumer: approval::Consumer {
+                        frame: FrameKey::new(format!("fk1:{}", path_to("tag"))).unwrap(),
+                        op_id: "@af/git@1.tag@1".into(),
+                        args: BTreeMap::new(),
+                        git: None,
+                        memory_snapshots: Vec::new(),
+                    },
+                },
+                &approval::Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW_MS,
+                },
+            )
+            .unwrap();
+            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            host.revoked_principals.insert(bob_principal.into());
+            host.advance_ms(100_000);
+            assert!(matches!(
+                execute(&mut store, &host),
+                Err(ReduceError::Approval(approval::Error::Binding))
+            ));
+            continue;
+        }
         let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
         let Outcome::Waiting(key) = execute(&mut store, &host).unwrap() else {
             panic!("expected a waiting decision");
         };
+        if let ApprovalResume::Revoked {
+            advance_ms,
+            expected,
+        } = &resume
+        {
+            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+            host.revoked_principals.insert(bob_principal.into());
+            host.advance_ms(*advance_ms);
+            assert_eq!(&execute(&mut store, &host).unwrap(), expected);
+            assert_eq!(
+                host.notify.call_frames(),
+                [format!("fk1:{}", path_to("finish_notice"))]
+            );
+            continue;
+        }
         let (prepared, _) = approval::inspect(&store, &key).unwrap();
         let signing_bytes = prepared.signing_bytes("approve").unwrap();
         let response = || DecisionResponse {
@@ -1942,6 +2051,51 @@ workflow gated_tag {
                 Err(ReduceError::DecisionRequired(path)) if path == "gate"
             ));
         }
+        if matches!(resume, ApprovalResume::ConcurrentEndorsement) {
+            let tag_frame = format!("fk1:{}", path_to("tag"));
+            let consume = || {
+                let mut concurrent_store = Store::open(&store_path).unwrap();
+                let host = MonitorHost::new(
+                    &trust,
+                    &pin,
+                    vec![],
+                    vec![Err(ReduceError::Invalid("tag dispatch interrupted"))],
+                );
+                *host.decision_response.lock().unwrap() = Some(response());
+                let sent = execute(&mut concurrent_store, &host);
+                assert!(
+                    matches!(
+                        &sent,
+                        Err(ReduceError::UncertainDispatch { frame, .. }) if *frame == tag_frame
+                    ),
+                    "{sent:?}"
+                );
+            };
+            let mut host = MonitorHost::new(
+                &trust,
+                &pin,
+                vec![],
+                vec![Err(ReduceError::Invalid("tag reconciliation interrupted"))],
+            );
+            host.decision_hook = Some(&consume);
+            host.decision_advance_ms = 100_000;
+            let asked = execute(&mut store, &host);
+            assert!(
+                matches!(&asked, Err(ReduceError::DecisionRequired(path)) if path == path_to("gate")),
+                "{asked:?}"
+            );
+            assert!(host.notify.call_frames().is_empty());
+            host.decision_hook = None;
+            assert!(matches!(
+                execute(&mut store, &host),
+                Err(ReduceError::UncertainDispatch { frame, .. }) if frame == tag_frame
+            ));
+            assert_eq!(
+                host.notify.call_frames(),
+                [format!("reconcile:{tag_frame}")]
+            );
+            continue;
+        }
         let mut host = MonitorHost::new(
             &trust,
             &pin,
@@ -1949,7 +2103,7 @@ workflow gated_tag {
             vec![Err(ReduceError::Invalid("obligation interrupted"))],
         );
         // Conservative UTC has expired the decision while raw UTC is still inside its TTL.
-        if cross_during_resume {
+        if matches!(resume, ApprovalResume::DuringResponse) {
             // Cross the deadline after preparation and before verification.
             host.decision_advance_ms = 100_000;
         } else {

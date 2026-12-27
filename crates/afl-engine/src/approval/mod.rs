@@ -829,13 +829,13 @@ fn prepare_inner(
             }
             if ttl_ms.is_some() {
                 current.check_consumer(&spec.consumer, &run, admission.trust)?;
-                if status != DecisionStatus::Denied {
-                    current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
-                }
                 if status == DecisionStatus::Pending {
                     current.check_observed_issuance(issued_at_ms)?;
                 }
                 current.check_pending_expiry(&status, admission.now_ms)?;
+                if status != DecisionStatus::Denied {
+                    current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
+                }
             }
             Ok(Some(current))
         };

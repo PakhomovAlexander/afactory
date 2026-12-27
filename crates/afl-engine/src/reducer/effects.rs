@@ -672,8 +672,15 @@ impl Reducer<'_> {
                 memory_snapshots: Vec::new(),
             },
         };
-        match exec.with_admission(store, |_, admission, _| {
-            Ok(approval::check_spec_quorum(&spec, &exec.run, admission)?)
+        match exec.with_admission(store, |store, admission, _| {
+            // Recovery validates the recorded binding and expiry before checking quorum.
+            if store
+                .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+                .is_none()
+            {
+                approval::check_spec_quorum(&spec, &exec.run, admission)?;
+            }
+            Ok(())
         }) {
             Ok(()) => {}
             Err(Error::Approval(approval::Error::Unsatisfiable)) => {
@@ -779,6 +786,15 @@ impl Reducer<'_> {
         exec.with_admission(store, |store, admission, _| {
             let (_, status) = approval::inspect(store, &key)?;
             prepared.check_pending_expiry(&status, admission.now_ms)?;
+            // Preparation skips the quorum check for a recorded denial.
+            if status == DecisionStatus::Denied {
+                match approval::check_spec_quorum(&spec, &exec.run, admission) {
+                    Err(approval::Error::Unsatisfiable) => {
+                        return Ok(super::decision::unsatisfiable());
+                    }
+                    result => result?,
+                }
+            }
             let Some(response) = response else {
                 return Err(Error::Waiting(key));
             };
@@ -896,23 +912,23 @@ impl Reducer<'_> {
                 nonce: string(&value["$nonce"])?.into(),
             };
             let (prepared, status) = approval::inspect(store, &key)?;
-            let decision_now = |store: &mut Store| {
-                if publication.is_some() {
-                    Ok(timing.sample().map_err(publication_error)?.now_ms)
+            let check_expiry = |store: &mut Store| -> Result<()> {
+                let now_ms = if publication.is_some() {
+                    timing.sample().map_err(publication_error)?.now_ms
                 } else {
-                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))
-                }
+                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?
+                };
+                let (_, status) = approval::inspect(store, &key)?;
+                Ok(prepared.check_pending_expiry(&status, now_ms)?)
             };
             if status == DecisionStatus::Pending {
-                prepared.check_pending_expiry(&status, decision_now(store)?)?;
+                check_expiry(store)?;
             }
             let Some(response) = (match recorded_response(store, &key)? {
                 Some(response) => Some(response),
                 None => exec.host.decision(&prepared)?,
             }) else {
-                let now_ms = decision_now(store)?;
-                let (_, status) = approval::inspect(store, &key)?;
-                prepared.check_pending_expiry(&status, now_ms)?;
+                check_expiry(store)?;
                 return Err(Error::DecisionRequired(path.into()));
             };
             if value["choice"] != response.choice {
