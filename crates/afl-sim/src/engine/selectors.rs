@@ -25,7 +25,7 @@ impl Occurrence {
 }
 
 pub(super) fn path(ir_path: &str, iterations: &BTreeMap<String, Occurrence>) -> String {
-    render(ir_path, |prefix| {
+    render(ir_path, false, |prefix| {
         iterations.get(prefix).map(|occurrence| {
             let mut segment = format!("@{}", occurrence.epoch);
             if let Some(item) = &occurrence.item {
@@ -37,7 +37,19 @@ pub(super) fn path(ir_path: &str, iterations: &BTreeMap<String, Occurrence>) -> 
     })
 }
 
-fn render(ir_path: &str, mut epoch: impl FnMut(&str) -> Option<String>) -> String {
+pub(super) fn frame(ir_path: &str, iterations: &BTreeMap<String, Occurrence>) -> String {
+    render(ir_path, true, |prefix| {
+        iterations
+            .get(prefix)
+            .map(|occurrence| format!("@{}", occurrence.epoch))
+    })
+}
+
+fn render(
+    ir_path: &str,
+    preserve_arms: bool,
+    mut epoch: impl FnMut(&str) -> Option<String>,
+) -> String {
     let mut prefix = String::new();
     let mut rendered = Vec::new();
     for segment in ir_path.split('/') {
@@ -52,7 +64,9 @@ fn render(ir_path: &str, mut epoch: impl FnMut(&str) -> Option<String>) -> Strin
             segment
         };
         // The internal on_event handler belongs to its monitor epoch.
-        if !visible.starts_with('$') && visible != "on_event" {
+        if (preserve_arms && segment.starts_with("$arm"))
+            || (!visible.starts_with('$') && visible != "on_event")
+        {
             rendered.push(format!("{visible}{}", epoch(&prefix).unwrap_or_default()));
         }
     }
@@ -124,7 +138,7 @@ fn specificity(selector: &str) -> (usize, std::cmp::Reverse<usize>) {
 }
 
 pub(super) fn template(plan: &Plan<'_>, op: &afl_ir::Opcode) -> String {
-    render(&op.path, |p| {
+    render(&op.path, false, |p| {
         if p == op.path {
             if op.op == "monitor" && op.operands["mode"] == "on_diff" {
                 return Some("#poll@*".into());

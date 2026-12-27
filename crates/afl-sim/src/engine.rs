@@ -412,7 +412,11 @@ impl<'a> Execution<'a> {
         let mut scope = Object::from([
             (
                 "run".into(),
-                json!({"started_by": meta.started_by, "requested_by": meta.requested_by}),
+                json!({
+                    "id": "sim_run",
+                    "started_by": meta.started_by,
+                    "requested_by": meta.requested_by,
+                }),
             ),
             ("$owners".into(), json!(self.owners())),
             ("policy".into(), json!(self.suite.policy)),
@@ -656,7 +660,7 @@ impl<'a> Execution<'a> {
         eval(
             &value["expression"],
             scope,
-            &selectors::path(path, &self.iterations),
+            &selectors::frame(path, &self.iterations),
         )
     }
 
@@ -700,6 +704,17 @@ impl<'a> Execution<'a> {
         target: &str,
         percent: Option<u64>,
     ) -> StepResult<()> {
+        self.fire_hooks_with_scope(event, target, percent, None)
+            .await
+    }
+
+    async fn fire_hooks_with_scope(
+        &mut self,
+        event: &str,
+        target: &str,
+        percent: Option<u64>,
+        live_scope: Option<&Object>,
+    ) -> StepResult<()> {
         if self.in_hook {
             return Ok(());
         }
@@ -730,9 +745,40 @@ impl<'a> Execution<'a> {
                 scope.insert("$hook_percent".into(), json!(percent));
             }
             let iterations = captured.iterations.as_ref().unwrap_or(&self.iterations);
-            let frame = selectors::path(&hook.path, iterations);
-            if !args["filter"].is_null() && eval(&args["filter"], &scope, &frame)? != true {
-                continue;
+            let frame = selectors::frame(&hook.path, iterations);
+            if !args["filter"].is_null() {
+                if !scope.contains_key("$settled") {
+                    let mut settled = serde_json::Map::new();
+                    for path in scope
+                        .keys()
+                        .chain(live_scope.into_iter().flat_map(|scope| scope.keys()))
+                    {
+                        if !self
+                            .plan
+                            .ops
+                            .get(path.as_str())
+                            .is_some_and(|op| op.is_step() || op.op == "decide")
+                        {
+                            continue;
+                        }
+                        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                        settled.insert(path.clone(), Value::Bool(true));
+                        if parent.is_empty()
+                            || hook
+                                .path
+                                .strip_prefix(parent)
+                                .is_some_and(|suffix| suffix.starts_with('/'))
+                        {
+                            settled.insert(name.into(), Value::Bool(true));
+                        }
+                    }
+                    scope.insert("$hook_settled".into(), Value::Object(settled));
+                }
+                let matched = eval(&args["filter"], &scope, &frame)? == true;
+                scope.remove("$hook_settled");
+                if !matched {
+                    continue;
+                }
             }
             if percent.is_some() {
                 self.shared
@@ -787,10 +833,12 @@ impl<'a> Execution<'a> {
                 return self.step_inner(op, scope).await;
             }
             let name = op.path.rsplit('/').next().expect("step has a name");
-            self.fire_hooks("on_step_start", name, None).await?;
+            self.fire_hooks_with_scope("on_step_start", name, None, Some(scope))
+                .await?;
             let primary = match self.step_inner(op, scope).await {
                 Ok(flow) => {
-                    self.fire_hooks("on_step_complete", name, None).await?;
+                    self.fire_hooks_with_scope("on_step_complete", name, None, Some(scope))
+                        .await?;
                     return Ok(flow);
                 }
                 Err(expiry @ Stop::OptionalExpired(_)) => return Err(expiry),
@@ -804,7 +852,9 @@ impl<'a> Execution<'a> {
                 ) => return Err(exit),
                 Err(error) => error,
             };
-            let hook = self.fire_hooks("on_error", name, None).await;
+            let hook = self
+                .fire_hooks_with_scope("on_error", name, None, Some(scope))
+                .await;
             self.finish_hook(Err(primary), hook, "error hook")
         })
     }
@@ -868,6 +918,7 @@ impl<'a> Execution<'a> {
             }
             "let" => self.value(args, scope, path)?,
             "require" => {
+                let frame = selectors::frame(path, &self.iterations);
                 if eval(&args["condition"], scope, &frame)? == true {
                     return Ok(Flow::Next);
                 }
@@ -892,10 +943,13 @@ impl<'a> Execution<'a> {
                 };
                 return Err(terminal(status, None, detail.as_str().map(str::to_owned)));
             }
-            "branch" | "match" => match self.dispatch(op, scope, &frame).await? {
-                Flow::Emit(value) if !path.ends_with("/$exit") => value,
-                flow => return Ok(flow),
-            },
+            "branch" | "match" => {
+                let frame = selectors::frame(path, &self.iterations);
+                match self.dispatch(op, scope, &frame).await? {
+                    Flow::Emit(value) if !path.ends_with("/$exit") => value,
+                    flow => return Ok(flow),
+                }
+            }
             "revise" | "for" | "for_each" => self.iterate(op, scope).await?,
             "subflow" => {
                 let arguments = self.values(&args["args"], scope, path)?;
@@ -920,6 +974,7 @@ impl<'a> Execution<'a> {
         watch: &Value,
         scope: &Object,
         frame: &str,
+        eval_frame: &str,
     ) -> StepResult<(Value, &'a crate::Mock)> {
         let timing = &watch["timing"];
         let timeout = number(&timing["timeout_ms"]);
@@ -936,7 +991,7 @@ impl<'a> Execution<'a> {
                 }
             }
             if let Some(expected) = &mock.expect_input
-                && self.values(&watch["arguments"], scope, frame)? != *expected
+                && self.values(&watch["arguments"], scope, eval_frame)? != *expected
             {
                 return Err(
                     fail("E0803", format!("{frame}: monitor watch arguments differ")).into(),
@@ -1008,6 +1063,7 @@ impl<'a> Execution<'a> {
             max_polls.min(max_events) - 1
         };
         let monitor_frame = selectors::path(path, &self.iterations);
+        let monitor_eval_frame = selectors::frame(path, &self.iterations);
         let watch = &args["watch"];
         let ev_key = text(&args["event_binding"]);
 
@@ -1076,12 +1132,16 @@ impl<'a> Execution<'a> {
                 self.advance(wait, false).await?;
                 self.check_limits()?;
             }
-            let watch_frame = if on_diff {
-                format!("{monitor_frame}#poll@{poll}")
+            let poll_suffix = if on_diff {
+                format!("#poll@{poll}")
             } else {
-                format!("{monitor_frame}@{poll}")
+                format!("@{poll}")
             };
-            let (value, mock) = self.monitor_watch(watch, scope, &watch_frame).await?;
+            let watch_frame = format!("{monitor_frame}{poll_suffix}");
+            let watch_eval_frame = format!("{monitor_eval_frame}{poll_suffix}");
+            let (value, mock) = self
+                .monitor_watch(watch, scope, &watch_frame, &watch_eval_frame)
+                .await?;
             let mut nested = scope.clone();
             nested.insert("$settled".into(), json!(mock.settled_observations));
             if on_diff {
@@ -1092,7 +1152,7 @@ impl<'a> Execution<'a> {
                 if quiet {
                     if args["until_uses_event"] == false
                         && !args["until"].is_null()
-                        && eval(&args["until"], &nested, &watch_frame)? == true
+                        && eval(&args["until"], &nested, &watch_eval_frame)? == true
                     {
                         return Ok(());
                     }
@@ -1125,7 +1185,13 @@ impl<'a> Execution<'a> {
             self.iterations.remove(path);
             body_result?;
 
-            if !args["until"].is_null() && eval(&args["until"], &nested, &event_frame)? == true {
+            if !args["until"].is_null()
+                && eval(
+                    &args["until"],
+                    &nested,
+                    &format!("{monitor_eval_frame}@{epoch}"),
+                )? == true
+            {
                 return Ok(());
             }
             epoch += 1;
@@ -1201,7 +1267,9 @@ impl<'a> Execution<'a> {
                 });
             }
         }
-        let result = self.fire_hooks("on_exhaust", name, None).await;
+        let result = self
+            .fire_hooks_with_scope("on_exhaust", name, None, Some(scope))
+            .await;
         self.hooks.truncate(registered_before);
         result
     }

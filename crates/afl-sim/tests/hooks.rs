@@ -55,6 +55,63 @@ fn hook_mock(ir: &Ir, response: Value) -> Value {
     json!({ (&call.path): response })
 }
 
+const STEP_FILTER_WORKFLOW: &str = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow step_filter {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: Untrusted }
+  hook seen on_step_complete(FILTER) for step_filter {
+    step read = call kv.get(key: "seen", timeout: 1s)
+  }
+  step seed = call ready()
+}
+"#;
+
+#[test]
+fn step_hook_filters_can_observe_completed_steps_and_run_id() {
+    for filter in [r#"settled("seed")"#, "run.id == run.id"] {
+        let ir = compile("hooks.afl", &STEP_FILTER_WORKFLOW.replace("FILTER", filter))
+            .unwrap()
+            .ir;
+        let mocks = hook_mock(&ir, json!({ "found": false, "value": null, "version": 0 }));
+        let report = simulate(&ir, mocks, "succeeded");
+        assert!(report.passed, "{filter}: {:?}", report.failure_summary());
+    }
+}
+
+#[test]
+fn hook_filter_frame_keys_keep_arm_segments_out_of_mock_selectors() {
+    let mut ir = compile(
+        "hooks.afl",
+        &STEP_FILTER_WORKFLOW.replace("FILTER", "frame_key() == frame_key()"),
+    )
+    .unwrap()
+    .ir;
+    let hook = ir.opcodes.iter().position(|op| op.op == "hook").unwrap();
+    ir.opcodes[hook].operands["filter"]["rhs"] = json!({ "literal": "fk1:choose/$arm0/seen" });
+
+    // Put the compiled hook and trigger in an executable branch arm.
+    for op in &mut ir.opcodes {
+        if matches!(op.path.split('/').next(), Some("seen" | "seed")) {
+            op.path = format!("choose/$arm0/{}", op.path);
+        }
+    }
+    let mut branch = ir.opcodes[hook].clone();
+    branch.op = "branch".into();
+    branch.path = "choose".into();
+    branch.operands = json!({
+        "subject": { "expression": { "literal": true } },
+        "arms": [{ "guard": { "fallback": true }, "body": "choose/$arm0" }]
+    });
+    ir.opcodes.insert(hook, branch);
+
+    let mocks = json!({
+        "choose/seen/read": { "found": false, "value": null, "version": 0 }
+    });
+    let report = simulate(&ir, mocks, "succeeded");
+    assert!(report.passed, "{:?}", report.failure_summary());
+}
+
 #[test]
 fn drain_hook_failure_fails_an_otherwise_successful_run() {
     let ir = drain_ir("");
