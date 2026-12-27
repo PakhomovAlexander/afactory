@@ -268,6 +268,26 @@ pub(crate) fn check_concurrent_loop_hook_accesses(
     Ok(())
 }
 
+pub(crate) fn hook_write(accesses: &[MemoryAccess]) -> Option<Span> {
+    accesses
+        .iter()
+        .find(|access| access.kind != MemoryAccessKind::Read)
+        .map(|access| access.span)
+}
+
+pub(crate) fn check_hook_write_in_arm(scope: &Scope, write: Option<Span>) -> Result<()> {
+    if (scope.concurrent_depth > 0 || scope.optional_arm)
+        && let Some(span) = write
+    {
+        return Err(error(
+            "E0407",
+            span,
+            "step hook memory writes are forbidden inside concurrent or optional arms",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_hook_accesses(
     scope_accesses: &[MemoryAccess],
     hooks: &[Vec<MemoryAccess>],

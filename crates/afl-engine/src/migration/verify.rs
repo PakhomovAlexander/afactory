@@ -12,6 +12,7 @@ use crate::publication::{self, GateEvidence};
 use crate::reducer::{
     SourceExecution, Step, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
     check_structural_checkpoint, completed_call_value, is_step_hook_event, read_call_checkpoint,
+    read_step_hook_filter,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -598,7 +599,13 @@ pub(super) fn verify(
             )));
         };
         if in_prefix(&frame, opcode, trigger) {
-            if expected.is_none() {
+            if trigger.is_some() && opcode.op == "hook" {
+                if frame.as_str().ends_with("/$filter") {
+                    read_step_hook_filter(&bytes).map_err(|error| invalid_frame(&frame, error))?;
+                } else if bytes != b"true" {
+                    return Err(invalid_frame(&frame, "step hook error checkpoint"));
+                }
+            } else if expected.is_none() {
                 check_structural_checkpoint(&bytes)
                     .map_err(|error| invalid_frame(&frame, error))?;
             }
@@ -919,6 +926,10 @@ pub(crate) fn resolve_frame<'a>(
     let step_hook = event != "on_decision_requested";
     let trigger_index = lookup(epoch_frame_path(ir, trigger, step_hook)?)?;
     let step = &ir.opcodes[trigger_index];
+    let checkpoint = body
+        .rsplit_once('/')
+        .filter(|(_, suffix)| step_hook && matches!(*suffix, "$filter" | "$error"));
+    let body = checkpoint.map_or(body, |(path, _)| path);
     let body_path = epoch_frame_path(ir, body, step_hook)?;
     let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
     let valid_trigger = if step_hook {
@@ -930,12 +941,20 @@ pub(crate) fn resolve_frame<'a>(
         return None;
     }
 
-    let mut hooks = ir
-        .opcodes
-        .iter()
-        .enumerate()
-        .filter(|(_, op)| op.op == "hook" && is_descendant(&body_path, &op.path));
+    let mut hooks = ir.opcodes.iter().enumerate().filter(|(_, op)| {
+        op.op == "hook"
+            && (is_descendant(&body_path, &op.path) || checkpoint.is_some() && op.path == body_path)
+    });
     let (hook_index, hook) = hooks.next()?;
+    if let Some((_, suffix)) = checkpoint
+        && (opcode.path != hook.path
+            || match suffix {
+                "$filter" => hook.operands["filter"].is_null(),
+                _ => event != "on_error",
+            })
+    {
+        return None;
+    }
     if hooks.next().is_some()
         || hook_index >= trigger_index
         || hook.operands["event"] != event

@@ -455,6 +455,12 @@ fn cutover_copies_step_hook_checkpoints_and_replays_effect_bindings() {
                 store.record_checkpoint("source", &frame, &bytes).unwrap();
             }
         }
+        if event == "on_error" {
+            let evidence = FrameKey::new(format!("{finish}/$error")).unwrap();
+            store
+                .record_checkpoint("source", &evidence, b"true")
+                .unwrap();
+        }
         let effect = fetch_effect_at("source", &pin, &ir, &format!("{finish}/send"), "captured");
         assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
         store
@@ -486,6 +492,173 @@ fn cutover_copies_step_hook_checkpoints_and_replays_effect_bindings() {
         }
         assert_eq!(store.checkpoint("target", &suffix).unwrap(), None);
         assert!(store.list_run_effects("target").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cutover_preserves_matching_and_skipped_step_filters() {
+    use afl_engine::reducer::{Error, Outcome, Program};
+    use afl_ir::package::{self, LockMode};
+
+    let (dir, mut store) = make_store();
+    let path = dir.path().join("workflow.afl");
+    std::fs::write(
+        &path,
+        r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow inherited_filter {
+  inputs { original: Identifier, items: List<Text> }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  hook stopping on_step_complete(run.id != in.original) for inherited_filter {
+    step trap = for item in in.items acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }
+  step work = call ready()
+  let later = work
+  outputs { done: later }
+}
+"#,
+    )
+    .unwrap();
+    let generated = package::load(&path, LockMode::Generate).unwrap();
+    std::fs::write(dir.path().join("afl.lock"), generated.lock_bytes()).unwrap();
+    let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
+    let program = Program::compile(&loaded, "workflow.afl").unwrap();
+    let ir = program.ir();
+    let hook = ir.opcodes.iter().find(|op| op.op == "hook").unwrap();
+    let filter = FrameKey::new(format!(
+        "fk1:work/$on_step_complete/$hook/{}/$filter",
+        hook.path
+    ))
+    .unwrap();
+    for (source, target, matched) in [("first", "second", false), ("third", "fourth", true)] {
+        let original = if matched { target } else { source };
+        let expect = |result: Result<Outcome, Error>| {
+            if matched {
+                assert!(matches!(
+                    result,
+                    Err(Error::Invalid("for source exceeds max_items"))
+                ));
+            } else {
+                assert_eq!(result.unwrap(), Outcome::Succeeded(json!({"done": true})));
+            }
+        };
+        expect(program.start(
+            &mut store,
+            source,
+            &json!({"original": original, "items": ["a", "b"]}),
+            &json!({}),
+        ));
+        let pin = store.run(source).unwrap().unwrap();
+        let input = VerificationInput {
+            source_run_id: source,
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: None,
+            new_ir: ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "later",
+            active_fence: None,
+        };
+        let request = CutoverRequest {
+            migration_id: format!("migration-{source}"),
+            source_run_id: source.into(),
+            target_run_id: target.into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: "later".into(),
+            fence_owner_id: "owner".into(),
+        };
+        execute_cutover(
+            &mut store,
+            &request,
+            &input,
+            TargetRunAdmission::structural(target, pin.clone()),
+            100,
+        )
+        .unwrap();
+        expect(program.resume(&mut store, target));
+        let decision = if matched {
+            b"true".as_slice()
+        } else {
+            b"false".as_slice()
+        };
+        assert_eq!(
+            store.checkpoint(target, &filter).unwrap().as_deref(),
+            Some(decision)
+        );
+    }
+}
+
+#[test]
+fn binding_replay_refuses_step_hooks_without_their_phase() {
+    for event in ["on_error", "on_step_complete", "on_step_start"] {
+        let (_dir, mut store) = make_store();
+        let mut ir = step_hook_ir(event, false);
+        if event == "on_step_start" {
+            ir.opcodes.retain(|op| !op.path.starts_with("fetch/body/"));
+            let index = ir.opcodes.iter().position(|op| op.path == "fetch").unwrap();
+            ir.opcodes[index].op = "call".into();
+            ir.opcodes[index].operands = json!({"operation": FETCH});
+            ir.opcodes.insert(
+                index,
+                serde_json::from_value(json!({
+                    "path": "fetch/approval", "op": "decide", "operands": {}
+                }))
+                .unwrap(),
+            );
+            ir.ir_digest.clear();
+            ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+        }
+        let fixture = AdmittedFixture::new(&ir.workflow_id);
+        let pin = fixture.pin(&ir);
+        let source = fixture.run(&ir, &pin, "source");
+        fixture.admit(&mut store, &source);
+        if event == "on_error" {
+            store
+                .record_checkpoint(
+                    "source",
+                    &FrameKey::new("fk1:fetch").unwrap(),
+                    &fetch_checkpoint("captured"),
+                )
+                .unwrap();
+        }
+        let effect = fetch_effect_at(
+            "source",
+            &pin,
+            &ir,
+            &format!("fk1:fetch/${event}/$hook/finish/send"),
+            "captured",
+        );
+        assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+        store
+            .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+            .unwrap();
+        store
+            .record_checkpoint("source", &effect.frame, &fetch_checkpoint("captured"))
+            .unwrap();
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: &ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: Some(fixture.source(&source)),
+            new_ir: &ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        };
+        assert!(
+            matches!(
+                verify_migration(&store, &input),
+                Err(MigrationError::InvalidEffectReplay(detail)) if detail.contains("source step hook phase")
+            ),
+            "{event}"
+        );
     }
 }
 

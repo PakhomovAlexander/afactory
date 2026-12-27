@@ -34,6 +34,73 @@ fn marker(program: &Program, step: &str, event: &str) -> String {
 }
 
 #[test]
+fn root_step_hooks_expire_before_cleanup_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow cleanup_hooks {
+  limits { max_wall: 5m, max_active_wall: 5m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  hook starting on_step_start(target: read) for cleanup_hooks {
+    let marker = true
+  }
+  cleanup(on: always) {
+    step read = call log.recent(limit: 1, timeout: 1s)
+  }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let empty = json!({});
+    let read = program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.path.ends_with("/read"))
+        .unwrap();
+    assert_eq!(
+        program.start(&mut store, "run", &empty, &empty).unwrap(),
+        Outcome::Succeeded(empty)
+    );
+    assert!(checkpointed(&store, "run", &format!("fk1:{}", read.path)));
+    assert!(!checkpointed(
+        &store,
+        "run",
+        &marker(&program, &read.path, "on_step_start")
+    ));
+}
+
+#[test]
+fn root_step_hook_filters_have_a_declaration_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow framed_filter {
+  hook starting on_step_start(frame_key() == frame_key()) for framed_filter {
+    let marker = true
+  }
+  step work = call ready()
+  outputs { done: work }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let empty = json!({});
+    assert_eq!(
+        program.start(&mut store, "run", &empty, &empty).unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    assert!(checkpointed(
+        &store,
+        "run",
+        &marker(&program, "work", "on_step_start")
+    ));
+}
+
+#[test]
 fn step_hooks_run_in_order_with_targets_and_filters() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(

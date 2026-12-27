@@ -7,7 +7,8 @@ use afl_ir::{Ir, OwnerGroups};
 
 use super::{
     Checkpoint, Cleanup, Control, Error, Program, Reducer, Result, RunBinding, State, Step,
-    execution::AdmittedExecution, is_step_hook_event, record_teardown_failure,
+    effects::inline_approval, execution::AdmittedExecution, is_step_hook_event,
+    read_step_hook_filter, record_teardown_failure, step_hook_in_scope,
 };
 use crate::{
     approval, publication,
@@ -35,6 +36,49 @@ pub(super) struct BindingReplay<'a> {
     pub(super) obligations: RefCell<Vec<FrameKey>>,
     pub(super) cleanups: RefCell<Vec<Cleanup>>,
     pub(super) hooks: RefCell<Vec<(String, String, State)>>,
+}
+
+impl BindingReplay<'_> {
+    fn supports_step_hook(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        frame: &FrameKey,
+        event: &str,
+    ) -> Result<bool> {
+        let run_id = &self.source.binding.run.run_id;
+        if step.opcode == "call"
+            && let Some(approval) = inline_approval(ops, step)
+        {
+            let Some(bytes) = self
+                .store
+                .checkpoint(run_id, &state.frame(approval.path)?)?
+            else {
+                return Ok(false);
+            };
+            if !matches!(Checkpoint::decode(&bytes)?.control, Control::Bind(value) if value["choice"] == "approve")
+            {
+                return Ok(false);
+            }
+        }
+        if event == "on_step_start" {
+            return Ok(true);
+        }
+        if let Some(bytes) = self.store.checkpoint(run_id, frame)? {
+            return Ok(event == "on_step_complete"
+                && !matches!(
+                    Checkpoint::decode(&bytes)?.control,
+                    Control::Cancelled(_) | Control::Escalated(_)
+                ));
+        }
+        let completed = step.opcode == "call"
+            && self.effects.iter().any(|effect| {
+                &effect.request.frame == frame && matches!(effect.state, EffectState::Completed(_))
+            });
+        // The error phase also needs an occurrence checkpoint from the live reducer.
+        Ok(completed == (event == "on_step_complete"))
+    }
 }
 
 impl SourceExecution<'_> {
@@ -94,6 +138,7 @@ impl Reducer<'_> {
             Err(error) if error.stops_teardown() => return Err(error),
             terminal => terminal,
         };
+        // Returning from the root block has expired its step registrations before teardown.
         let replay = self.replay.as_ref().expect("binding replay");
         let run_id = &replay.source.binding.run.run_id;
         for frame in replay.obligations.borrow().iter() {
@@ -161,19 +206,16 @@ impl Reducer<'_> {
             if let Some((event, body)) = hook {
                 let step_id = step.path.rsplit('/').next().expect("step path");
                 let decision = event == "on_decision_requested";
+                if !decision && !replay.supports_step_hook(ops, step, state, frame, event)? {
+                    return Err(Error::Invalid("source step hook phase"));
+                }
                 let hooks = replay.hooks.borrow().clone();
                 for (path, kind, mut captured) in hooks {
                     if kind != event {
                         continue;
                     }
                     let registration = captured.frame(&path)?;
-                    if !decision
-                        && let Some((scope, _)) = registration.as_str().rsplit_once('/')
-                        && !frame
-                            .as_str()
-                            .strip_prefix(scope)
-                            .is_some_and(|tail| tail.starts_with('/'))
-                    {
+                    if !decision && !step_hook_in_scope(&registration, frame) {
                         continue;
                     }
                     let prefix = registration
@@ -186,9 +228,39 @@ impl Reducer<'_> {
                     {
                         if decision {
                             self.decision_hook(ops, &path, captured, frame, step_id, &mut None)?;
-                        } else if self.hook_matches(ops, &path, &captured, step_id)? {
+                        } else {
+                            let hook = ops
+                                .iter()
+                                .find(|op| op.path == path && op.opcode == "hook")
+                                .ok_or(Error::Invalid("registered step hook"))?;
+                            if !hook.operands["target"].is_null()
+                                && hook.operands["target"] != step_id
+                            {
+                                continue;
+                            }
                             captured.hook_trigger =
                                 Some(FrameKey::new(format!("{}/${event}", frame.as_str()))?);
+                            let run_id = &replay.source.binding.run.run_id;
+                            if !hook.operands["filter"].is_null() {
+                                let filter = captured.frame(&format!("{path}/$filter"))?;
+                                let bytes = replay
+                                    .store
+                                    .checkpoint(run_id, &filter)?
+                                    .ok_or(Error::Invalid("missing step hook filter checkpoint"))?;
+                                if !read_step_hook_filter(&bytes)? {
+                                    continue;
+                                }
+                            }
+                            if event == "on_error" {
+                                let evidence = captured.frame(&format!("{path}/$error"))?;
+                                if replay.store.checkpoint(run_id, &evidence)?.as_deref()
+                                    != Some(b"true")
+                                {
+                                    return Err(Error::Invalid(
+                                        "missing step hook error checkpoint",
+                                    ));
+                                }
+                            }
                             if !matches!(
                                 self.block(ops, &path, &mut captured, &mut None)?,
                                 Control::Next

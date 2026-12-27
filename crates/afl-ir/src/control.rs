@@ -26,6 +26,13 @@ enum ExitMode {
     Revise,
 }
 
+pub(crate) struct StepHook<'s> {
+    event: &'s str,
+    target: Option<&'s str>,
+    write: Option<Span>,
+    continuation: Option<Trust>,
+}
+
 impl<'s> Compiler<'s> {
     pub(crate) fn edge(&mut self, from: &str, to: &str) {
         self.edges.push(Edge {
@@ -40,6 +47,7 @@ impl<'s> Compiler<'s> {
         prefix: &str,
         statements: &'s [Statement<'s>],
     ) -> Result<Bound> {
+        let hook_count = self.step_hooks.len();
         let mut bound = Bound::default();
         let mut previous: Option<String> = None;
         for (index, stmt) in statements.iter().enumerate() {
@@ -78,7 +86,7 @@ impl<'s> Compiler<'s> {
                 }
                 StatementKind::Step { name, step } => {
                     let path = join(prefix, name.kind);
-                    let (value, cost) = self.step(scope, &path, step)?;
+                    let (value, cost) = self.step_with_hooks(scope, &path, step)?;
                     bind(scope, name, value)?;
                     let approval = format!("{path}/approval");
                     let entry = if self.spans.contains_key(&approval) {
@@ -161,7 +169,7 @@ impl<'s> Compiler<'s> {
                     nested.restrict_decisions = true;
                     nested.loop_depth += 1;
                     self.emit(&path, "cleanup", json!({"on": "always"}), stmt.span)?;
-                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    let (_, cost, _) = self.detached_block(&mut nested, &path, body)?;
                     bound = bound.add(cost, stmt.span)?;
                     continue;
                 }
@@ -198,7 +206,7 @@ impl<'s> Compiler<'s> {
                         json!({"name": name.kind, "on": on_mode}),
                         stmt.span,
                     )?;
-                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    let (_, cost, _) = self.detached_block(&mut nested, &path, body)?;
                     scope.obligations.insert(name.kind.to_owned());
                     bound = bound.add(cost, stmt.span)?;
                     continue;
@@ -212,6 +220,7 @@ impl<'s> Compiler<'s> {
                 } => {
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
+                    nested.dependent_continuation = false;
                     nested.restrict_decisions = true;
                     nested.loop_depth += 1;
                     nested.memory_accesses.clear();
@@ -262,7 +271,20 @@ impl<'s> Compiler<'s> {
                         operands["filter"] = predicate;
                     }
                     self.emit(&path, "hook", operands, stmt.span)?;
-                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    let (_, cost, _) = self.detached_block(&mut nested, &path, body)?;
+                    if matches!(
+                        event.kind,
+                        "on_step_start" | "on_step_complete" | "on_error"
+                    ) {
+                        self.step_hooks.push(StepHook {
+                            event: event.kind,
+                            target,
+                            write: crate::memory::hook_write(&nested.memory_accesses),
+                            continuation: (event.kind != "on_error"
+                                && nested.dependent_continuation)
+                                .then_some(nested.pc),
+                        });
+                    }
                     self.hook_bounds.insert(path, cost);
                     scope.hook_accesses.push(nested.memory_accesses);
                     scope.hook_accesses.extend(nested.hook_accesses);
@@ -275,8 +297,52 @@ impl<'s> Compiler<'s> {
             previous = Some(exit);
             bound = bound.add(cost, stmt.span)?;
         }
+        self.step_hooks.truncate(hook_count);
         crate::memory::check_hook_accesses(&scope.memory_accesses, &scope.hook_accesses)?;
         Ok(bound)
+    }
+
+    fn detached_block(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        body: &'s Block<'s>,
+    ) -> Result<(Option<Value>, Bound, bool)> {
+        let hooks = std::mem::take(&mut self.step_hooks);
+        let result = self.block(scope, path, body);
+        self.step_hooks = hooks;
+        result
+    }
+
+    fn step_with_hooks(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        step: &'s Step<'s>,
+    ) -> Result<(Value, Bound)> {
+        self.apply_step_hooks(scope, path, true)?;
+        let result = self.step(scope, path, step)?;
+        let approval = join(path, "approval");
+        if self.spans.contains_key(&approval) {
+            self.apply_step_hooks(scope, &approval, true)?;
+            self.apply_step_hooks(scope, &approval, false)?;
+        }
+        self.apply_step_hooks(scope, path, false)?;
+        Ok(result)
+    }
+
+    fn apply_step_hooks(&self, scope: &mut Scope, path: &str, before: bool) -> Result<()> {
+        let target = path.rsplit('/').next().expect("step path");
+        for hook in self.step_hooks.iter().filter(|hook| {
+            (hook.event == "on_step_start") == before
+                && hook.target.is_none_or(|name| name == target)
+        }) {
+            crate::memory::check_hook_write_in_arm(scope, hook.write)?;
+            if let Some(pc) = hook.continuation {
+                scope.depend_on(pc);
+            }
+        }
+        Ok(())
     }
 
     fn prove_choice(&mut self, scope: &mut Scope, condition: &'s Expression<'s>) -> Result<()> {
@@ -696,7 +762,8 @@ impl<'s> Compiler<'s> {
             nested.deferred_outbox = true;
             nested.concurrent_depth = scope.concurrent_depth + 1;
             nested.optional_arm = scope.optional_arm || arm.kind.optional.is_some();
-            let (mut value, mut cost) = self.step(&mut nested, &arm_path, &arm.kind.step)?;
+            let (mut value, mut cost) =
+                self.step_with_hooks(&mut nested, &arm_path, &arm.kind.step)?;
             if !value.ty.bindable() {
                 return Err(error(
                     "E0502",

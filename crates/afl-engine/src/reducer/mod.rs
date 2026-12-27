@@ -1064,6 +1064,26 @@ pub(crate) fn is_step_hook_event(event: &str) -> bool {
     matches!(event, "on_step_start" | "on_step_complete" | "on_error")
 }
 
+pub(crate) fn read_step_hook_filter(bytes: &[u8]) -> Result<bool> {
+    match bytes {
+        b"true" => Ok(true),
+        b"false" => Ok(false),
+        _ => Err(Error::Invalid("step hook filter checkpoint")),
+    }
+}
+
+fn step_hook_in_scope(registration: &FrameKey, trigger: &FrameKey) -> bool {
+    registration
+        .as_str()
+        .rsplit_once('/')
+        .is_none_or(|(scope, _)| {
+            trigger
+                .as_str()
+                .strip_prefix(scope)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+}
+
 fn check_cleanup_ancestry<'a>(path: &str, mut ops: impl Iterator<Item = Step<'a>>) -> Result<()> {
     if ops.any(|op| {
         !matches!(op.opcode, "branch" | "match" | "parallel")
@@ -1118,6 +1138,10 @@ impl Reducer<'_> {
             entry.decision_hooks.truncate(hook_count);
             if !prefix.is_empty() {
                 entry.event_hooks.truncate(event_hook_count);
+            } else {
+                entry
+                    .event_hooks
+                    .retain(|(_, event, _)| !is_step_hook_event(event));
             }
         }
         result
@@ -1323,23 +1347,15 @@ impl Reducer<'_> {
 
         let target = step.path.rsplit('/').next().unwrap_or(step.path);
         let fire = |event: &str, state: &State, journal: &mut Option<Journal<'_, '_>>| {
-            if journal
-                .as_ref()
-                .is_some_and(|entry| entry.event_hooks.iter().any(|(_, kind, _)| kind == event))
-            {
-                let trigger = FrameKey::new(format!("{}/${event}", key.as_str()))?;
-                self.fire_hooks(ops, event, target, &trigger, state, journal)?;
-            }
-            Ok::<(), Error>(())
+            self.fire_step_hooks(ops, event, &key, target, state, journal)
         };
 
         let approval = if step.opcode == "call"
             && journal.as_ref().is_some_and(|entry| {
-                entry.execution.is_some()
-                    && entry
-                        .event_hooks
-                        .iter()
-                        .any(|(_, event, _)| event == "on_step_start")
+                entry
+                    .event_hooks
+                    .iter()
+                    .any(|(_, event, _)| is_step_hook_event(event))
             })
             && effects::inline_approval(ops, step).is_some()
         {
@@ -1347,23 +1363,19 @@ impl Reducer<'_> {
             nested.path = step.path.into();
             nested.exit_bench_roots.clear();
             match self.call_state(ops, step, &mut nested, journal) {
-                Ok(None) => Ok(Some(Ok(nested))),
-                Ok(Some(exit)) => Ok(Some(Err(exit))),
-                Err(error) => cancel_pending_expiry(Err(error)).map(|exit| Some(Err(exit))),
+                Ok(None) => Some(Ok(nested)),
+                Ok(Some(exit)) => Some(Err(exit)),
+                Err(error) => Some(Err(cancel_pending_expiry(Err(error))?)),
             }
         } else {
-            Ok(None)
+            None
         };
-        let result = match approval {
-            Ok(approval) => {
-                if !matches!(&approval, Some(Err(_))) {
-                    // Hook bodies replay their own checkpoints even when the step is stored.
-                    fire("on_step_start", state, journal)?;
-                }
-                self.checkpointed_frame(ops, step, state, journal, &key, approval)
-            }
-            Err(error) => Err(error),
-        };
+        if matches!(&approval, Some(Err(_))) {
+            return self.checkpointed_frame(ops, step, state, journal, &key, approval);
+        }
+        // Hook bodies replay their own checkpoints even when the step is stored.
+        fire("on_step_start", state, journal)?;
+        let result = self.checkpointed_frame(ops, step, state, journal, &key, approval);
         match &result {
             Ok(Control::Cancelled(_) | Control::Escalated(_)) => {}
             Ok(_) => {
@@ -1379,6 +1391,86 @@ impl Reducer<'_> {
             _ => {}
         }
         result
+    }
+
+    fn fire_step_hooks(
+        &self,
+        ops: &[Step<'_>],
+        event: &str,
+        frame: &FrameKey,
+        target: &str,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        let Some(entry) = journal
+            .as_ref()
+            .filter(|entry| entry.event_hooks.iter().any(|(_, kind, _)| kind == event))
+        else {
+            return Ok(());
+        };
+        let hooks = entry.event_hooks.clone();
+        let trigger = FrameKey::new(format!("{}/${event}", frame.as_str()))?;
+        for (path, kind, mut captured) in hooks {
+            if kind != event {
+                continue;
+            }
+            let registration = captured.frame(&path)?;
+            if !step_hook_in_scope(&registration, frame) {
+                continue;
+            }
+            let hook = ops
+                .iter()
+                .find(|op| op.path == path && op.opcode == "hook")
+                .ok_or(Error::Invalid("registered step hook"))?;
+            if !hook.operands["target"].is_null() && hook.operands["target"] != target {
+                continue;
+            }
+            let entry = journal.as_mut().expect("step hook journal");
+            captured.path.clone_from(&path);
+            if !hook.operands["filter"].is_null() {
+                let declaration = registration
+                    .as_str()
+                    .strip_prefix("fk1:")
+                    .expect("frame key");
+                let filter =
+                    FrameKey::new(format!("{}/$hook/{declaration}/$filter", trigger.as_str()))?;
+                let matched = if let Some(bytes) = entry.store.checkpoint(entry.run_id, &filter)? {
+                    read_step_hook_filter(&bytes)?
+                } else {
+                    let matched = self.hook_matches(ops, &path, &captured, target)?;
+                    let bytes = if matched {
+                        b"true".as_slice()
+                    } else {
+                        b"false".as_slice()
+                    };
+                    entry
+                        .store
+                        .record_checkpoint(entry.run_id, &filter, bytes)?;
+                    matched
+                };
+                if !matched {
+                    continue;
+                }
+            }
+            captured.hook_trigger = Some(trigger.clone());
+            if event == "on_error" {
+                let evidence = captured.frame(&format!("{path}/$error"))?;
+                entry
+                    .store
+                    .record_checkpoint(entry.run_id, &evidence, b"true")?;
+            }
+            captured.settled.extend(state.settled.iter().cloned());
+            captured
+                .settled_obligations
+                .extend(state.settled_obligations.iter().cloned());
+            if !matches!(
+                self.block(ops, &path, &mut captured, journal)?,
+                Control::Next
+            ) {
+                return Err(Error::Invalid("step hook exit"));
+            }
+        }
+        Ok(())
     }
 
     fn checkpointed_frame(
@@ -2386,6 +2478,74 @@ mod checkpoint_tests {
                     "{run_id}: {path}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_trapping_inline_approval_precedes_the_call_hooks() {
+        let program = teardown_program(vec![
+            teardown_op(
+                "start",
+                "hook",
+                json!({"event": "on_step_start", "target": "work"}),
+            ),
+            teardown_op(
+                "start/marker",
+                "let",
+                json!({"expression": {"literal": true}}),
+            ),
+            teardown_op(
+                "failed",
+                "hook",
+                json!({"event": "on_error", "target": "work"}),
+            ),
+            teardown_op(
+                "failed/marker",
+                "let",
+                json!({"expression": {"literal": true}}),
+            ),
+            teardown_op(
+                "approved",
+                "hook",
+                json!({"event": "on_step_complete", "target": "approval"}),
+            ),
+            teardown_op(
+                "approved/trap",
+                "let",
+                json!({"expression": {"ref": "missing"}}),
+            ),
+            teardown_op(
+                "work/approval",
+                "decide",
+                json!({"consumer_binding": {"op_id": "test"}}),
+            ),
+            teardown_op("work", "call", json!({"operation": "test"})),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        let header = program.header(&empty, &empty).unwrap();
+        store.record_run("run", &header).unwrap();
+        store.record_checkpoint(
+            "run",
+            &FrameKey::new("fk1:work/approval").unwrap(),
+            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":{"choice":"approve"}}}"#,
+        ).unwrap();
+
+        assert!(matches!(
+            program.resume(&mut store, "run"),
+            Err(Error::Reference(name)) if name == "missing"
+        ));
+        for frame in [
+            "fk1:work/$on_step_start/$hook/start/marker",
+            "fk1:work/$on_error/$hook/failed/marker",
+        ] {
+            assert!(
+                store
+                    .checkpoint("run", &FrameKey::new(frame).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 

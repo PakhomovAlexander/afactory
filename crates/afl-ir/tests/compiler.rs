@@ -17,6 +17,63 @@ fn reject(source: &str, expected: &str) {
     );
 }
 
+#[test]
+fn step_hook_memory_writes_require_an_unbarriered_target() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_write {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 1h, max_wall: 1h }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  hook record EVENT(target: TARGET) for hook_write {
+    step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)
+  }
+  REGION
+  step outside = call ready()
+}
+"#;
+    for event in ["on_step_start", "on_step_complete", "on_error"] {
+        for region in [
+            "step batch = parallel(max_concurrency: 2) { work: call ready(), peer: call ready() }",
+            "step batch = parallel(max_concurrency: 2) { work: optional(grace: 1s) call ready(), peer: call ready() }",
+            "step batch = for_each item in in.items with (max_items: 2, parallel: 2) {\n  step work = call ready()\n  yield work\n}",
+        ] {
+            let source = source.replace("EVENT", event).replace("REGION", region);
+            reject(&source.replace("TARGET", "work"), "E0407");
+            verify(&source.replace("TARGET", "outside"));
+        }
+    }
+}
+
+#[test]
+fn step_hook_guards_taint_the_same_continuation_as_require() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_guard {
+  inputs { proceed: Bool }
+  limits { max_active_wall: 5m, max_wall: 5m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  HOOK
+  step work = call ready()
+  GUARD
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+  step later = call ready()
+}
+"#;
+    let require = r#"require in.proceed else cancel("stop")"#;
+    reject(
+        &source.replace("HOOK", "").replace("GUARD", require),
+        "E0401",
+    );
+    for event in ["on_step_start", "on_step_complete"] {
+        let hook =
+            |target| format!("hook gate {event}(target: {target}) for hook_guard {{ {require} }}");
+        let source = source.replace("GUARD", "");
+        reject(&source.replace("HOOK", &hook("work")), "E0401");
+        verify(&source.replace("HOOK", &hook("later")));
+    }
+}
+
 fn tagged() -> String {
     MISSING.replace(
         "choice: [\"ok\"]",
