@@ -212,16 +212,16 @@ impl LocalGit<'_> {
         let local = self
             .state
             .object(&self.artifacts().kind("patch"), reference.digest)?;
-        match fs::symlink_metadata(local) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        let missing = match fs::symlink_metadata(local) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => error,
             Err(error) => return Err(io_failure(error)),
             Ok(_) => return self.artifacts().read_reference("patch", PATCH, value),
-        }
+        };
         let directory = self
             .config
             .patch_directory
             .as_ref()
-            .ok_or_else(|| refused("no AFL local patch directory is configured"))?;
+            .ok_or_else(|| io_failure(missing))?;
         canonical(directory)?;
         #[cfg(not(test))]
         host::check_root_directories(&directory.join("patch"))?;
@@ -303,14 +303,21 @@ impl LocalGit<'_> {
         Ok((tree_ref, patch_ref))
     }
 
-    fn checkout(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
+    fn checkout(
+        &self,
+        call: &Call<'_>,
+        deadline: Instant,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         let repository = &self.config.repository;
         canonical(repository).map_err(binding_error)?;
         let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
+        let branch = field(call, "branch")?;
+        *started = true;
         let (base, git_tree_sha, pack) = source
             .capture_branch_pack(
                 &self.config.git,
-                field(call, "branch")?,
+                branch,
                 MAX_PACK,
                 deadline,
                 call.cancellation,
@@ -352,7 +359,7 @@ impl LocalGit<'_> {
         )
     }
 
-    fn execute(&self, call: &Call<'_>) -> reducer::Result<Value> {
+    fn execute(&self, call: &Call<'_>, started: &mut bool) -> reducer::Result<Value> {
         self.authorize(call)?;
         let deadline = Instant::now()
             .checked_add(call.timeout)
@@ -361,7 +368,7 @@ impl LocalGit<'_> {
         match call.operation {
             CHECKOUT => {
                 verify_program(&self.config.git).map_err(binding_error)?;
-                self.checkout(call, deadline)
+                self.checkout(call, deadline, started)
             }
             SEAL => {
                 let patch = self
@@ -375,6 +382,7 @@ impl LocalGit<'_> {
                     ));
                 }
                 verify_program(&self.config.git).map_err(binding_error)?;
+                *started = true;
                 let (tree, diff) = overlay.snapshot(
                     pack,
                     Some((&parent, &diff)),
@@ -390,11 +398,12 @@ impl LocalGit<'_> {
                     "diff_ref": diff_ref, "diff_digest": tree.diff_ref,
                     "changed_paths": publication_paths(&tree)}))
             }
-            CHECK => self.check(
+            CHECK => self.run_check(
                 field(call, "tree_ref")?,
                 field(call, "profile")?,
                 deadline,
                 call,
+                started,
             ),
             RELEASE => {
                 let bytes = self
@@ -423,6 +432,17 @@ impl LocalGit<'_> {
         deadline: Instant,
         call: &Call<'_>,
     ) -> reducer::Result<Value> {
+        self.run_check(tree_ref, profile_name, deadline, call, &mut false)
+    }
+
+    fn run_check(
+        &self,
+        tree_ref: &str,
+        profile_name: &str,
+        deadline: Instant,
+        call: &Call<'_>,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         let (tree, diff, pack, overlay) = self.load_tree(tree_ref)?;
         let profile = self
             .config
@@ -438,6 +458,7 @@ impl LocalGit<'_> {
             #[cfg(not(test))]
             host::check_root_directories(&vendor.join("artifact")).map_err(binding_error)?;
         }
+        *started = true;
         let check =
             overlay.check_snapshot(pack, &tree, &diff, profile, deadline, call.cancellation)?;
         if !check.complete {
@@ -597,9 +618,22 @@ pub(super) fn snapshot_descriptor(tree: &OverlayTree) -> Result<SnapshotDescript
 
 impl Adapter for LocalGit<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
-        let value = self.execute(call)?;
-        let receipt = self.receipt(effect).map_err(binding_error)?;
-        host::write_new(&receipt, &serde_json::to_vec(&value)?).map_err(binding_error)?;
+        let mut started = false;
+        let (value, receipt, bytes) = self
+            .execute(call, &mut started)
+            .and_then(|value| {
+                let receipt = self.receipt(effect).map_err(binding_error)?;
+                let bytes = serde_json::to_vec(&value)?;
+                Ok((value, receipt, bytes))
+            })
+            .map_err(|error| {
+                if started {
+                    error
+                } else {
+                    reducer::Error::NotDispatched(Box::new(error))
+                }
+            })?;
+        host::write_new(&receipt, &bytes).map_err(binding_error)?;
         #[cfg(test)]
         if [
             (SEAL, "stop-after-local-seal"),
@@ -618,9 +652,7 @@ impl Adapter for LocalGit<'_> {
         let path = self.receipt(effect).map_err(binding_error)?;
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Observation::Unknown),
-            Err(_) => Err(reducer::Error::Invalid(
-                "AFL local effect receipt is unavailable",
-            )),
+            Err(error) => Err(binding_error(io_failure(error))),
             Ok(_) => {
                 let bytes = read(&path, MAX_RECEIPT).map_err(binding_error)?;
                 Ok(Observation::Completed(serde_json::from_slice(&bytes)?))
@@ -706,6 +738,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_local_patches_are_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = State(root.clone());
+        let reference = ArtifactRef {
+            digest: &digest(b"patch"),
+            media_type: PATCH,
+            size: 5,
+        };
+        for patch_directory in [None, Some(root.clone())] {
+            let config = Configuration {
+                repository: root.join("repo"),
+                git: root.join("git"),
+                branches: BTreeSet::new(),
+                changed_paths: BTreeSet::new(),
+                patch_directory,
+                profiles: BTreeMap::new(),
+            };
+            let git = LocalGit {
+                config: &config,
+                state: &state,
+                run: "fixture",
+            };
+            assert!(matches!(
+                git.patch(&reference.to_string()).map_err(binding_error),
+                Err(reducer::Error::HostUnavailable(_))
+            ));
+            for invalid in [
+                ArtifactRef {
+                    media_type: "application/octet-stream",
+                    ..reference
+                },
+                ArtifactRef {
+                    size: MAX_DIFF as u64 + 1,
+                    ..reference
+                },
+            ] {
+                assert!(matches!(
+                    git.patch(&invalid.to_string()).map_err(binding_error),
+                    Err(reducer::Error::Reference(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn local_git_path_errors_are_resumable() {
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("blocked");
@@ -752,7 +830,140 @@ mod tests {
             local_launch_lock: None,
         };
         assert!(matches!(
-            git.checkout(&call, Instant::now() + call.timeout),
+            git.checkout(&call, Instant::now() + call.timeout, &mut false),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn local_git_dispatch_distinguishes_corrupt_and_unavailable_patches() {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().join("state"));
+        fs::create_dir(&state.0).unwrap();
+        let config = Configuration {
+            repository: dir.path().join("repo"),
+            git: dir.path().join("git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            state: &state,
+            run: "fixture",
+        };
+        let patch_digest = digest(b"patch");
+        let patch_path = state
+            .object(&git.artifacts().kind("patch"), &patch_digest)
+            .unwrap();
+        fs::write(&patch_path, b"Patch").unwrap();
+        let frame = FrameKey::new("fk1:seal").unwrap();
+        let pin = config.declaration("local/example", SEAL).unwrap();
+        let call = Call {
+            frame: &frame,
+            operation: SEAL,
+            arguments: &json!({"patch_ref": format!("artifact:{patch_digest}@text/x-patch:5")}),
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: "seal".into(),
+            },
+            run_id: git.run.into(),
+            frame: frame.clone(),
+            idempotency_key: "seal".into(),
+            consumer: ConsumerBinding {
+                op_id: SEAL.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        assert!(matches!(
+            git.dispatch(&call, &effect),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(&*error, reducer::Error::Reference(message) if message == "AFL local artifact digest mismatch")
+        ));
+
+        fs::remove_file(patch_path).unwrap();
+        fs::remove_dir(&state.0).unwrap();
+        fs::write(&state.0, b"not a directory").unwrap();
+        assert!(matches!(
+            git.dispatch(&call, &effect),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_local_receipt_metadata_is_resumable() {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().join("state"));
+        fs::write(&state.0, b"not a directory").unwrap();
+        let config = Configuration {
+            repository: dir.path().join("repo"),
+            git: dir.path().join("git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            state: &state,
+            run: "fixture",
+        };
+        let pin = config.declaration("local/example", SEAL).unwrap();
+        let id = digest(b"seal");
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: id.clone(),
+            },
+            run_id: git.run.into(),
+            frame: FrameKey::new("fk1:seal").unwrap(),
+            idempotency_key: id,
+            consumer: ConsumerBinding {
+                op_id: SEAL.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let call = Call {
+            frame: &effect.frame,
+            operation: SEAL,
+            arguments: &Value::Null,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let error = fs::symlink_metadata(git.receipt(&effect).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        assert!(matches!(
+            git.reconcile(&call, &effect),
             Err(reducer::Error::HostUnavailable(_))
         ));
     }

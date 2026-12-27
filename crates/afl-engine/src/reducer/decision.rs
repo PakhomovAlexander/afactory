@@ -147,13 +147,18 @@ impl Reducer<'_> {
         };
 
         let entry = journal.as_mut().expect("decision journal");
-        if !entry.decision_hooks.is_empty() {
+        let prepared = if entry.decision_hooks.is_empty() {
+            prepare(entry, true)
+        } else {
             // Validate the exact subject and quorum before running hooks. Delay
             // writing the pending record so status cannot expose a partial request.
-            let expiry = match prepare(entry, false) {
+            let stopped = match prepare(entry, false) {
                 Ok(_) => None,
-                Err(Error::Approval(approval::Error::Unsatisfiable)) => return Ok(None),
-                Err(error @ Error::Approval(approval::Error::PendingExpiry(..))) => Some(error),
+                Err(
+                    error @ Error::Approval(
+                        approval::Error::PendingExpiry(..) | approval::Error::Unsatisfiable,
+                    ),
+                ) => Some(error),
                 Err(error) => return Err(error),
             };
             for (path, captured) in entry.decision_hooks.clone() {
@@ -165,7 +170,7 @@ impl Reducer<'_> {
                 let key = FrameKey::new(format!("{}/$hook/{hook_path}", spec.frame.as_str()))?;
                 let entry = journal.as_mut().expect("decision journal");
                 let saved = entry.store.checkpoint(entry.run_id, &key)?;
-                if expiry.is_some() {
+                if stopped.is_some() {
                     if let Some(bytes) = saved {
                         entry.restore_registrations(&bytes)?;
                     }
@@ -180,11 +185,14 @@ impl Reducer<'_> {
                     entry.store.record_checkpoint(entry.run_id, &key, &bytes)?;
                 }
             }
-            if let Some(error) = expiry {
-                return Err(error);
+            if let Some(error) = stopped {
+                Err(error)
+            } else {
+                // The hooks have already registered their teardown work.
+                prepare(journal.as_mut().expect("decision journal"), true)
             }
-        }
-        match prepare(journal.as_mut().expect("decision journal"), true) {
+        };
+        match prepared {
             Ok(prepared) => Ok(Some(prepared)),
             Err(Error::Approval(approval::Error::Unsatisfiable)) => Ok(None),
             Err(error) => Err(error),

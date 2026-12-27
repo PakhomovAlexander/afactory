@@ -229,10 +229,7 @@ impl GitHubPublication<'_> {
             .merge
             .as_ref()
             .ok_or(reducer::Error::Invalid("merge registration"))?;
-        let repo = &merge.git_repository;
-        if !repo.is_absolute() || &fs::canonicalize(repo).map_err(host_error)? != repo {
-            return Err(reducer::Error::Invalid("publication Git object repository"));
-        }
+        let repo = merge_repository(&merge.git_repository)?;
         let pr_number = number(invocation, "pr_number")?;
         if !invocation.arguments["review_summary"].is_null() {
             return Err(reducer::Error::Invalid(
@@ -506,8 +503,13 @@ fn number(call: &Call<'_>, key: &str) -> reducer::Result<i64> {
         .ok_or(reducer::Error::Invalid("GitHub publication number"))
 }
 
-fn host_error(error: std::io::Error) -> reducer::Error {
-    reducer::Error::HostUnavailable(error.to_string())
+fn merge_repository(path: &Path) -> reducer::Result<&Path> {
+    if !path.is_absolute()
+        || fs::canonicalize(path).map_err(|error| failure(io_failure(error)))? != path
+    {
+        return Err(reducer::Error::Invalid("publication Git object repository"));
+    }
+    Ok(path)
 }
 
 fn publication_error(error: Error) -> reducer::Error {
@@ -515,6 +517,7 @@ fn publication_error(error: Error) -> reducer::Error {
         Error::Approval(error) => reducer::Error::Approval(error),
         Error::Store(error) => reducer::Error::Store(error),
         Error::Host(error) => *error,
+        error @ Error::Git => reducer::Error::HostUnavailable(error.to_string()),
         Error::Deadline => reducer::Error::Deadline,
         Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
         error => reducer::Error::Reference(error.to_string()),
@@ -526,6 +529,41 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, symlink};
 
     use super::*;
+
+    #[test]
+    fn git_process_failure_is_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let subject = Subject {
+            repository: "org/app".into(),
+            base_branch: "main".into(),
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+        };
+        let Err(error) = inspect_diff(&dir.path().join("missing"), &subject) else {
+            panic!("Git inspection succeeded with an absent repository");
+        };
+        assert!(matches!(error, Error::Git));
+        assert!(matches!(
+            publication_error(error),
+            reducer::Error::HostUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn merge_repository_distinguishes_a_missing_path_from_a_symlink_loop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        assert!(matches!(
+            merge_repository(&repo),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        symlink(&repo, &repo).unwrap();
+        assert!(matches!(
+            merge_repository(&repo),
+            Err(reducer::Error::Reference(_))
+        ));
+    }
 
     #[test]
     fn unavailable_credentials_can_be_retried_but_a_noncanonical_path_is_invalid() {

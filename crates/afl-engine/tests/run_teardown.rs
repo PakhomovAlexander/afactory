@@ -26,6 +26,59 @@ fn try_compile(dir: &Path, source: &str) -> reducer::Result<Program> {
 }
 
 #[test]
+fn verified_refusal_allows_teardown_only_after_fresh_dispatch() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let refusal = || Error::NotDispatched(Box::new(Error::Invalid("patch digest mismatch")));
+    let error = refusal().into_dispatch_error(&frame, true);
+    assert!(!error.stops_teardown());
+    assert!(matches!(error, Error::Invalid("patch digest mismatch")));
+
+    let error = refusal().into_dispatch_error(&frame, false);
+    assert!(error.stops_teardown());
+    assert!(matches!(error, Error::UncertainDispatch { .. }));
+}
+
+#[test]
+fn unclassified_dispatch_refusals_stop_teardown() {
+    for source in [
+        Error::Invalid("patch digest mismatch"),
+        Error::HostUnavailable("stored patch".into()),
+    ] {
+        assert!(Error::NotDispatched(Box::new(source)).stops_teardown());
+    }
+}
+
+#[test]
+fn nested_dispatch_refusals_are_uncertain() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let refusal = Error::NotDispatched(Box::new(Error::HostUnavailable("stored patch".into())));
+    let error = Error::NotDispatched(Box::new(refusal)).into_dispatch_error(&frame, true);
+    assert!(error.stops_teardown());
+    assert!(matches!(error, Error::UncertainDispatch { .. }));
+}
+
+#[test]
+fn dispatch_refusal_with_unavailable_host_is_uncertain() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let error = Error::NotDispatched(Box::new(Error::HostUnavailable("stored patch".into())))
+        .into_dispatch_error(&frame, true);
+    assert!(error.stops_teardown());
+    assert!(matches!(error, Error::UncertainDispatch { .. }));
+}
+
+#[test]
+fn ordinary_dispatch_error_is_uncertain() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let error = Error::Invalid("adapter failure").into_dispatch_error(&frame, true);
+    assert!(error.stops_teardown());
+    assert!(matches!(
+        error,
+        Error::UncertainDispatch { frame, source }
+            if frame == "fk1:patch" && matches!(*source, Error::Invalid("adapter failure"))
+    ));
+}
+
+#[test]
 fn compile_refuses_a_cleanup_an_unused_obligation_would_skip() {
     let dir = tempfile::tempdir().unwrap();
     let result = try_compile(
@@ -630,6 +683,15 @@ workflow teardown {
 
 #[test]
 fn restart_verifies_decision_hook_registration_checkpoints() {
+    check_decision_hook_registrations(false);
+}
+
+#[test]
+fn unsatisfiable_decision_keeps_its_hook_obligation() {
+    check_decision_hook_registrations(true);
+}
+
+fn check_decision_hook_registrations(revoke_owner: bool) {
     use std::collections::BTreeSet;
 
     use afl_engine::approval::{KeyQuorum, Proof, RunContext, TrustAnchor, VerifiedTrust};
@@ -782,6 +844,35 @@ workflow teardown {
 
     let frame = FrameKey::new("fk1:gate/$hook/requested").unwrap();
     let checkpoint = store.checkpoint(&run.run_id, &frame).unwrap().unwrap();
+    if revoke_owner {
+        let obligation = FrameKey::new("fk1:gate/$hook/requested/finish").unwrap();
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &obligation).unwrap(),
+            Some(false)
+        );
+        let revoked = BTreeSet::from([OWNER.into()]);
+        let admission = approval::Admission {
+            revoked: &revoked,
+            ..admission
+        };
+        assert_eq!(
+            old.replay_admitted(
+                &mut store,
+                &run.run_id,
+                &inputs,
+                &policy,
+                &json!({}),
+                &admission,
+            )
+            .unwrap(),
+            Outcome::Escalated("decide_unsatisfiable_escalated".into())
+        );
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &obligation).unwrap(),
+            Some(true)
+        );
+        return;
+    }
     let input = VerificationInput {
         source_run_id: &run.run_id,
         old_pin_digest: &old_pin.pin_digest,

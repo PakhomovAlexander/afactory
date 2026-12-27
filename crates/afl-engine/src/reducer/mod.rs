@@ -71,6 +71,9 @@ pub enum Error {
     WatchReadFailed(String),
     #[error("AFL call outcome is unresolved at {0}")]
     UnknownOutcome(String),
+    /// The adapter verified that dispatch started no external work.
+    #[error("AFL adapter refused before dispatch: {0}")]
+    NotDispatched(#[source] Box<Error>),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
     UncertainDispatch { frame: String, source: Box<Error> },
     #[error("{message}")]
@@ -101,6 +104,18 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Classifies a failure at an adapter call that can have an unresolved outcome.
+    /// Pass `fresh_dispatch` only when this attempt invoked dispatch.
+    pub fn into_dispatch_error(self, frame: &FrameKey, fresh_dispatch: bool) -> Self {
+        match self {
+            Self::NotDispatched(source) if fresh_dispatch && !source.stops_teardown() => *source,
+            source => Self::UncertainDispatch {
+                frame: frame.as_str().into(),
+                source: Box::new(source),
+            },
+        }
+    }
+
     /// Returns whether this error prevents teardown from proceeding.
     pub fn stops_teardown(&self) -> bool {
         if let Self::ObservedProviderUsage { source, .. } = self {
@@ -125,6 +140,7 @@ impl Error {
                 | Self::WaitingMonitor(_)
                 | Self::Suspended(_)
                 | Self::DecisionRequired(_)
+                | Self::NotDispatched(_)
                 | Self::HostUnavailable(_)
                 | Self::Store(_)
                 | Self::Json(_)
@@ -143,6 +159,20 @@ impl Error {
                 | Self::PinMismatch
                 | Self::SettlementUnavailable(_)
         )
+    }
+
+    fn confirms_unknown_outcome(&self, expected: &FrameKey) -> bool {
+        match self {
+            Self::UnknownOutcome(frame) => frame == expected.as_str(),
+            Self::UncertainDispatch { frame, source } if frame == expected.as_str() => {
+                let refusal = match source.as_ref() {
+                    Self::NotDispatched(source) => source.as_ref(),
+                    source => source,
+                };
+                !refusal.stops_teardown() && !matches!(refusal, Self::WatchReadFailed(_))
+            }
+            _ => false,
+        }
     }
 }
 
@@ -461,6 +491,11 @@ impl Program {
             .checkpoint(run_id, &teardown_frame)?
             .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
             .transpose()?;
+        let body_failure_key = teardown_failure_key(&FrameKey::new("fk1:$body")?)?;
+        let saved_body_failure = store
+            .checkpoint(run_id, &body_failure_key)?
+            .map(|bytes| serde_json::from_slice::<(Option<FrameKey>, String)>(&bytes))
+            .transpose()?;
         let mut journal = Some(Journal {
             store,
             run_id,
@@ -474,13 +509,38 @@ impl Program {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
+            failed_call: None,
+            saved_body_call: saved_body_failure
+                .as_ref()
+                .and_then(|(frame, _)| frame.as_ref()),
+            reconciled_body_call: false,
         });
         let reducer = Reducer::default();
         let mut first_failure = None;
         let mut failures = Vec::new();
-        let result = match reducer.block(&ops, "", &mut state, &mut journal) {
+        let mut terminal = reducer.block(&ops, "", &mut state, &mut journal);
+        let entry = journal.as_ref().expect("run journal");
+        if let Err(error) = &terminal
+            && error.stops_teardown()
+            && let Some((Some(frame), message)) = &saved_body_failure
+            && entry.failed_call.as_ref() == Some(frame)
+            && entry.reconciled_body_call
+            && error.confirms_unknown_outcome(frame)
+        {
+            terminal = Err(Error::TeardownFailure {
+                frame: frame.clone(),
+                message: message.clone(),
+            });
+        }
+        let mut body_failure = None;
+        let result = match terminal {
             Err(error) if error.stops_teardown() => Err(error),
             terminal => (|| {
+                if saved_body_failure.is_none()
+                    && let Err(error) = &terminal
+                {
+                    body_failure = Some(error.to_string());
+                }
                 let terminal_kind = terminal_kind(&terminal);
                 let drain_frame = FrameKey::new("fk1:$drain")?;
                 let mut handled_failures = BTreeSet::new();
@@ -594,8 +654,13 @@ impl Program {
         if let Err(error) = &result
             && error.stops_teardown()
         {
-            // Only an interrupted teardown must remember which frames trapped.
-            let store = &mut *journal.as_mut().expect("run journal").store;
+            // Only an interrupted teardown needs to remember the failures.
+            let entry = journal.as_mut().expect("run journal");
+            let store = &mut *entry.store;
+            if let Some(message) = body_failure {
+                let bytes = serde_json::to_vec(&(&entry.failed_call, message))?;
+                store.record_checkpoint(run_id, &body_failure_key, &bytes)?;
+            }
             for (index, (frame, message, registrations)) in failures.iter().enumerate() {
                 let (key, bytes) = if index == 0 && saved_failure.is_none() {
                     (
@@ -1230,6 +1295,9 @@ struct Journal<'a, 'host> {
     barriers: Vec<BarrierScope>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
     in_teardown: bool,
+    failed_call: Option<FrameKey>,
+    saved_body_call: Option<&'a FrameKey>,
+    reconciled_body_call: bool,
 }
 
 impl Journal<'_, '_> {
@@ -1908,7 +1976,7 @@ impl Reducer<'_> {
         };
         let (control, expiry) = match result {
             Err(Error::Approval(approval::Error::PendingExpiry(decision, now_ms))) => (
-                Control::Cancelled("decide_expired".into()),
+                Ok(Control::Cancelled("decide_expired".into())),
                 Some((*decision, now_ms)),
             ),
             Err(
@@ -1929,10 +1997,18 @@ impl Reducer<'_> {
                     undo_attempt(entry);
                     return self.checkpointed_frame(ops, step, state, journal, key, approval);
                 }
-                return Err(error);
+                (Err(error), None)
             }
-            result => (result?, None),
+            result => (result, None),
         };
+        let control = control.inspect_err(|_| {
+            if step.opcode == "call"
+                && let Some(entry) = journal.as_mut()
+                && !entry.in_teardown
+            {
+                entry.failed_call.get_or_insert_with(|| key.clone());
+            }
+        })?;
         if matches!(control, Control::Cancelled(_) | Control::Escalated(_))
             && state.hook_trigger.is_none()
             && state.decision_hook.is_none()
@@ -3442,6 +3518,84 @@ mod checkpoint_tests {
     }
 
     #[test]
+    fn a_memory_idempotency_conflict_does_not_stop_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        for (run_id, cancel) in [("success", false), ("cancelled", true)] {
+            let always = json!({"on": "always"});
+            let mut ops = vec![
+                teardown_op("remaining", "cleanup", always.clone()),
+                teardown_op(
+                    "remaining/witness",
+                    "let",
+                    json!({"expression": {"literal": true}}),
+                ),
+                teardown_op("conflict", "cleanup", always),
+            ];
+            for path in ["conflict/first", "conflict/second"] {
+                let arm = format!("{path}/arm");
+                ops.push(teardown_op(
+                    path,
+                    "parallel",
+                    json!({"arms": [{"path": arm}]}),
+                ));
+                ops.push(teardown_op(&arm, "let", Value::Null));
+            }
+            if cancel {
+                ops.push(teardown_op(
+                    "stop",
+                    "abort",
+                    json!({"expression": {"literal": "requested"}}),
+                ));
+            }
+            let program = teardown_program(ops);
+            store
+                .record_run(run_id, &program.header(&empty, &empty).unwrap())
+                .unwrap();
+
+            // Replay the completed arms so each barrier commits its deferred write.
+            for (step, value) in [("first", b'1'), ("second", b'2')] {
+                let frame = FrameKey::new(format!("fk1:conflict/{step}/arm")).unwrap();
+                let outbox: BarrierOutbox = serde_json::from_value(json!({
+                    "kv_puts": [[run_id, "shared", format!("sha256:{}", "0".repeat(64)),
+                        "kv", frame, 0, b"\"key\"", [value]]],
+                    "event_appends": [],
+                }))
+                .unwrap();
+                let bytes = serde_json::to_vec(&json!({
+                    "schema": CHECKPOINT_SCHEMA,
+                    "control": {"transition": "bind", "value": true},
+                    "deferred_writes": outbox,
+                }))
+                .unwrap();
+                store.record_checkpoint(run_id, &frame, &bytes).unwrap();
+            }
+
+            let result = program.resume(&mut store, run_id);
+            let witness = FrameKey::new("fk1:remaining/witness").unwrap();
+            assert!(store.checkpoint(run_id, &witness).unwrap().is_some());
+            for (step, committed) in [("first", true), ("second", false)] {
+                let frame = FrameKey::new(format!("fk1:conflict/{step}")).unwrap();
+                assert_eq!(
+                    store.checkpoint(run_id, &frame).unwrap().is_some(),
+                    committed
+                );
+            }
+            if cancel {
+                assert_eq!(result.unwrap(), Outcome::Cancelled("requested".into()));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Store(storage::Error::Conflict(
+                        "memory kv_put idempotency key"
+                    )))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn structural_checkpoint_decoder_rejects_positional_records() {
         for (case, bytes) in [
             (
@@ -3526,6 +3680,17 @@ mod checkpoint_tests {
             serde_json::to_vec(&checkpoint).unwrap().as_slice(),
             v6.as_slice()
         );
+
+        for bytes in [
+            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"cleanups":[]}"#,
+            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"cleanups":[]}"#,
+        ] {
+            assert!(matches!(
+                Checkpoint::decode(bytes),
+                Err(Error::Invalid("checkpoint schema"))
+            ));
+        }
 
         let mut wire = json!({
             "schema": CHECKPOINT_SCHEMA_WITH_CLEANUPS,
@@ -4061,6 +4226,9 @@ workflow fold_roots {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
+            failed_call: None,
+            saved_body_call: None,
+            reconciled_body_call: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
@@ -4087,6 +4255,9 @@ workflow fold_roots {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
+            failed_call: None,
+            saved_body_call: None,
+            reconciled_body_call: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)

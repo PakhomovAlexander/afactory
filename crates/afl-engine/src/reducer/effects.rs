@@ -996,7 +996,7 @@ impl Reducer<'_> {
                             deadline,
                         },
                         prepared: &prepared,
-                        admission: live.admission(),
+                        admission: live,
                     })?;
                     // The host may have answered slowly, and another process may have voted.
                     let now_ms = timing.sample().map_err(publication_error)?.now_ms;
@@ -1190,6 +1190,8 @@ impl Reducer<'_> {
             store,
             execution: Some(exec),
             in_teardown,
+            saved_body_call,
+            reconciled_body_call,
             ..
         }) = journal
         else {
@@ -1305,10 +1307,7 @@ impl Reducer<'_> {
                         } else {
                             store.note_unknown(&effect.key)?;
                         }
-                        return Err(Error::UncertainDispatch {
-                            frame: frame.as_str().into(),
-                            source: Box::new(source),
-                        });
+                        return Err(source.into_dispatch_error(&frame, true));
                     }
                 }
             }
@@ -1322,14 +1321,22 @@ impl Reducer<'_> {
                 {
                     call.timeout = call.timeout.min(Duration::from_millis(timeout));
                 }
+                let resuming_body_call = *saved_body_call == Some(&frame);
+                *reconciled_body_call |= resuming_body_call;
                 match adapter.reconcile_with_usage(&call, &effect) {
                     Ok((Observation::Completed(value), usage)) => (value, usage),
-                    Ok((Observation::Unknown | Observation::ReadFailed, _)) => {
+                    Ok((observation @ (Observation::Unknown | Observation::ReadFailed), _)) => {
                         store.note_unknown(&effect.key)?;
                         if let Some((_, EffectState::Completed(bytes))) =
                             store.effect(&effect.key)?
                         {
                             return result(step, &call, serde_json::from_slice(&bytes)?);
+                        }
+                        if resuming_body_call && matches!(observation, Observation::ReadFailed) {
+                            return Err(Error::UncertainDispatch {
+                                frame: frame.as_str().into(),
+                                source: Box::new(Error::WatchReadFailed(frame.as_str().into())),
+                            });
                         }
                         return Err(Error::UnknownOutcome(frame.as_str().into()));
                     }
@@ -1343,10 +1350,11 @@ impl Reducer<'_> {
                         if source.stops_teardown()
                             && !matches!(
                                 source,
-                                Error::Approval(
-                                    approval::Error::PendingExpired
-                                        | approval::Error::PendingExpiry(..)
-                                )
+                                Error::NotDispatched(_)
+                                    | Error::Approval(
+                                        approval::Error::PendingExpired
+                                            | approval::Error::PendingExpiry(..)
+                                    )
                             )
                         {
                             return Err(source);
@@ -2128,10 +2136,7 @@ pub(super) fn dispatch_watch_call(
                 },
                 Err(source) => {
                     store.note_unknown(&effect.key)?;
-                    return Err(Error::UncertainDispatch {
-                        frame: poll_frame.as_str().into(),
-                        source: Box::new(source),
-                    });
+                    return Err(source.into_dispatch_error(&poll_frame, dispatch));
                 }
             };
             if usage.is_some_and(|amount| {

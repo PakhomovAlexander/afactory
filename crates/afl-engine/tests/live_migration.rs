@@ -1297,6 +1297,132 @@ fn nested_teardown_input<'a>(program: &'a Program, pin: &'a RunHeader) -> Verifi
 }
 
 #[test]
+fn restarted_cleanup_shares_the_memory_of_the_run() {
+    assert_restarted_registration_memory("cleanup(on: always)", None);
+}
+
+#[test]
+fn restarted_obligation_shares_the_memory_of_the_run() {
+    assert_restarted_registration_memory("obligation finish(on: always)", Some("finish"));
+}
+
+fn assert_restarted_registration_memory(registration: &str, obligation: Option<&str>) {
+    use afl_engine::storage::MemoryScopeKey;
+
+    let source = r#"afl 1
+workflow restart_memory {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  policy { org_ns: Text }
+  memory local_kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory entity_kv : KeyValue<Text, Text> {
+    scope: entity("example")
+    min_trust: Untrusted
+  }
+  step write_prefix = call local_kv.put(key: "prefix", value: "before", timeout: 1m)
+  step picked = branch true {
+    true => {
+      REGISTER {
+        step local_write = call local_kv.put(key: "teardown", value: "written", timeout: 1m)
+        step entity_write = call entity_kv.put(key: "teardown", value: "written", timeout: 1m)
+      }
+      emit true
+    }
+    else => { emit false }
+  }
+  let restart_here = picked
+  step body_write = call local_kv.put(key: "body", value: "after", timeout: 1m)
+  outputs { done: restart_here }
+}
+"#;
+    let program = nested_teardown_program(&source.replace("REGISTER", registration));
+    let (_seed_dir, mut seed) = make_store();
+    let (_dir, mut store) = make_store();
+    let expected = Outcome::Succeeded(json!({"done": true}));
+    assert_eq!(
+        program
+            .start(&mut seed, "source", &json!({}), &json!({"org_ns": "acme"}))
+            .unwrap(),
+        expected
+    );
+    let pin = seed.run("source").unwrap().unwrap();
+
+    // Stage the source at the branch checkpoint, before any teardown runs.
+    store.record_run("source", &pin).unwrap();
+    for path in [
+        "fk1:local_kv",
+        "fk1:entity_kv",
+        "fk1:write_prefix",
+        "fk1:picked",
+    ] {
+        let frame = FrameKey::new(path).unwrap();
+        let bytes = seed.checkpoint("source", &frame).unwrap().unwrap();
+        store.record_checkpoint("source", &frame, &bytes).unwrap();
+    }
+    if let Some(name) = obligation {
+        let frame = FrameKey::new(format!("fk1:picked/$arm0/{name}")).unwrap();
+        store
+            .register_obligation("source", name, &frame, "always")
+            .unwrap();
+    }
+    let source_scope = MemoryScopeKey::for_run("source").unwrap();
+    store
+        .memory_kv_put(&source_scope, "local_kv", br#""prefix""#, br#""before""#)
+        .unwrap();
+    let input = VerificationInput {
+        from_step: "restart_here",
+        ..nested_teardown_input(&program, &pin)
+    };
+    execute_cutover(
+        &mut store,
+        &CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: input.from_step.into(),
+            fence_owner_id: "owner".into(),
+        },
+        &input,
+        TargetRunAdmission::structural("target", pin.clone()),
+        100,
+    )
+    .unwrap();
+    assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+    let frame = FrameKey::new("fk1:picked").unwrap();
+    assert_eq!(
+        store.checkpoint("target", &frame).unwrap(),
+        store.checkpoint("source", &frame).unwrap()
+    );
+
+    // A restart copies the memory declaration, so the main body and the teardown of the
+    // restarted run continue with the rows written before it.
+    let rows = store.memory_kv_entries(&source_scope, "local_kv").unwrap();
+    let keys: Vec<_> = rows.iter().map(|(key, _)| key.as_slice()).collect();
+    assert_eq!(
+        keys,
+        [br#""body""#.as_slice(), br#""prefix""#, br#""teardown""#]
+    );
+    let target_scope = MemoryScopeKey::for_run("target").unwrap();
+    assert!(
+        store
+            .memory_kv_entries(&target_scope, "local_kv")
+            .unwrap()
+            .is_empty()
+    );
+    let entity_scope = MemoryScopeKey::for_entity("acme", br#""example""#).unwrap();
+    let shared = store
+        .memory_kv_get(&entity_scope, "entity_kv", br#""teardown""#)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared.value, br#""written""#);
+    assert_eq!(shared.version, 1);
+}
+
+#[test]
 fn restart_replays_nested_obligation_and_drain_hook_once() {
     let (_dir, mut store) = make_store();
     let program = nested_teardown_program(NESTED_TEARDOWN_SOURCE);

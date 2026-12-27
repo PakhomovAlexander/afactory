@@ -743,10 +743,7 @@ impl Reducer<'_> {
                     Ok(SuspendInitiateOutcome::Suspended) => {}
                     Err(source) => {
                         entry.store.note_unknown(&effect.key)?;
-                        return Err(Error::UncertainDispatch {
-                            frame: call.frame.as_str().into(),
-                            source: Box::new(source),
-                        });
+                        return Err(source.into_dispatch_error(call.frame, true));
                     }
                 }
             } else if identity.reconcile_timeout_ms > 0 {
