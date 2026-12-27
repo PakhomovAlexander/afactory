@@ -900,6 +900,7 @@ impl Reducer<'_> {
             .transpose()?;
         let has_grant = !step.operands["grant"].is_null();
         let endorsed = &step.operands["endorse_with"];
+        let mut missing_endorsement = None;
         let endorsement = if endorsed.is_null() {
             if call.pin.kind == DispatchKind::RemoteMutation && !has_grant {
                 return Err(Error::Invalid("remote mutation requires signed approval"));
@@ -918,30 +919,25 @@ impl Reducer<'_> {
                     .into(),
                 nonce: string(&value["$nonce"])?.into(),
             };
-            let (prepared, status) = approval::inspect(store, &key)?;
-            let check_expiry = |store: &mut Store| -> Result<()> {
-                let now_ms = if publication.is_some() {
-                    timing.sample().map_err(publication_error)?.now_ms
-                } else {
-                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?
-                };
-                let (_, status) = approval::inspect(store, &key)?;
-                Ok(prepared.check_pending_expiry(&status, now_ms)?)
-            };
-            if status == DecisionStatus::Pending {
-                check_expiry(store)?;
-            }
-            let Some(response) = (match recorded_response(store, &key)? {
+            let (prepared, _) = approval::inspect(store, &key)?;
+            let response = match recorded_response(store, &key)? {
                 Some(response) => Some(response),
                 None => exec.host.decision(&prepared)?,
-            }) else {
-                check_expiry(store)?;
-                return Err(Error::DecisionRequired(path.into()));
             };
-            if value["choice"] != response.choice {
-                return Err(Error::Invalid("decision choice changed"));
+            if let Some(response) = response {
+                if value["choice"] != response.choice {
+                    return Err(Error::Invalid("decision choice changed"));
+                }
+                Some((key, response))
+            } else if publication.is_some() {
+                let now_ms = timing.sample().map_err(publication_error)?.now_ms;
+                let (prepared, status) = approval::inspect(store, &key)?;
+                prepared.check_pending_expiry(&status, now_ms)?;
+                return Err(Error::DecisionRequired(path.into()));
+            } else {
+                missing_endorsement = Some((key, path, value));
+                None
             }
-            Some((key, response))
         };
         let is_suspend_wait = step.operands["timing"]["execution_mode"] == "suspend_wait";
         if is_suspend_wait && call.placement.is_some() {
@@ -976,17 +972,17 @@ impl Reducer<'_> {
             )?;
             return result(step, &call, value);
         }
-        let adapter = if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
-            None
-        } else {
-            let (adapter, declaration) = exec.host.adapter(&call)?;
+        if missing_endorsement.is_none()
+            && builtin_review(operation).is_none()
+            && builtin_bench(operation).is_none()
+        {
+            let (_, declaration) = exec.host.adapter(&call)?;
             if declaration != call.pin {
                 return Err(Error::Invalid(
                     "live adapter differs from pinned declaration",
                 ));
             }
-            Some(adapter)
-        };
+        }
         let key = operation_key(exec, &frame, operation, call.pin)?;
         let effect_id = key.effect_id.clone();
         let existing_effect = store.effect(&key)?;
@@ -1016,7 +1012,27 @@ impl Reducer<'_> {
         }
         let consumer = consumer(&call, &step.operands["args"], || {
             subject.map_or_else(|| exec.host.git_subject(&call), Ok)
-        })?;
+        });
+        if let Some((key, path, value)) = missing_endorsement {
+            let now_ms = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
+            let (prepared, status) = approval::inspect(store, &key)?;
+            if status == DecisionStatus::Pending {
+                let consumer = consumer.map_err(|error| match error {
+                    Error::Invalid("live Git subject differs from compiled arguments") => {
+                        approval::Error::Binding.into()
+                    }
+                    error => error,
+                })?;
+                prepared.check_consumer(&consumer, &exec.run, exec.host.trust())?;
+                let choice = value["choice"].as_str().ok_or(approval::Error::Binding)?;
+                prepared
+                    .signing_bytes(choice)
+                    .map_err(|_| approval::Error::Binding)?;
+                prepared.check_pending_expiry(&status, now_ms)?;
+            }
+            return Err(Error::DecisionRequired(path.into()));
+        }
+        let consumer = consumer?;
         let effect = EffectRequest {
             key,
             run_id: exec.run.run_id.clone(),
@@ -1028,7 +1044,6 @@ impl Reducer<'_> {
             attempt: call.pin.ceiling,
             run: exec.run_ceiling,
         };
-        let _ = adapter;
         if has_grant
             && let Some(exit) =
                 self.enforce_grant_for_call(ops, step, &nested, &arguments, &effect, journal)?

@@ -42,6 +42,31 @@ workflow teardown {
 }
 
 #[test]
+fn a_cleanup_in_an_expression_does_not_parse() {
+    let source = r#"afl 1
+workflow teardown {
+  inputs { first: Bool }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  let picked = branch in.first {
+    true => { emit "cleanup" }
+    else => { emit "fallback" }
+  }
+  outputs { picked: picked }
+}
+"#;
+    assert!(afl_ir::compile("workflow.afl", source).is_ok());
+    let with_cleanup = source.replace(
+        r#"emit "cleanup""#,
+        "cleanup(on: always) { let witness = true }\n      emit \"cleanup\"",
+    );
+    let error = format!(
+        "{:?}",
+        afl_ir::compile("workflow.afl", &with_cleanup).unwrap_err()
+    );
+    assert!(error.contains("in a pure block"), "{error}");
+}
+
+#[test]
 fn only_a_pending_decision_reaches_terminal_expiry() {
     let pending = DecisionStatus::Pending;
     assert!(approval::check_pending_expiry(&pending, 20, 30, 29).is_ok());
