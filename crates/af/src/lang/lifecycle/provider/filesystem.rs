@@ -4358,7 +4358,9 @@ for bad_req in (
         ]);
         let filters = ["a/x"];
         let err = materialize_dir_ref(&desc, Some(&filters), Some(artifacts.path()), target.path())
-            .expect_err("symlink ancestor conflict must be rejected even when symlink is filtered out");
+            .expect_err(
+                "symlink ancestor conflict must be rejected even when symlink is filtered out",
+            );
         assert!(
             err.to_string().contains("symlink ancestor"),
             "unexpected error: {err}"
@@ -4392,9 +4394,13 @@ for bad_req in (
             },
         ]);
         let rev_filters = ["A/x"];
-        let rev_err =
-            materialize_dir_ref(&rev_desc, Some(&rev_filters), Some(artifacts.path()), target.path())
-                .expect_err("reversed child-before-symlink ancestor conflict must be rejected");
+        let rev_err = materialize_dir_ref(
+            &rev_desc,
+            Some(&rev_filters),
+            Some(artifacts.path()),
+            target.path(),
+        )
+        .expect_err("reversed child-before-symlink ancestor conflict must be rejected");
         assert!(
             rev_err.to_string().contains("case-folded collision")
                 || rev_err.to_string().contains("symlink ancestor"),

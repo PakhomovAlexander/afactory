@@ -460,10 +460,7 @@ fn resolve_producer_root<'a>(producer_ref: &'a str, state: &State) -> &'a str {
 pub(super) fn call_result_trust(step: Step<'_>, state: &State) -> Result<String> {
     let op = step.operands["operation"].as_str().unwrap_or("");
     let is_agent = op.starts_with("agent.")
-        || matches!(
-            op,
-            "@std/agent@1.run@1" | "@std/agent@1.triage_untrusted@1"
-        )
+        || matches!(op, "@std/agent@1.run@1" | "@std/agent@1.triage_untrusted@1")
         || !step.operands["harness"].is_null();
     if !is_agent {
         return Ok("VerifiedOp".into());
@@ -3013,9 +3010,8 @@ mod git_sha_tests {
 
         // (2) First agent with VerifiedOp context + Untrusted input must persist Untrusted,
         //     and the second agent consuming its output must meet down to Untrusted on replay.
-        let agent1_untrusted_trust =
-            call_result_trust(Step::from(&opcode), &mixed_state)
-                .expect("untrusted-input agent1 call_result_trust should succeed");
+        let agent1_untrusted_trust = call_result_trust(Step::from(&opcode), &mixed_state)
+            .expect("untrusted-input agent1 call_result_trust should succeed");
         assert_eq!(agent1_untrusted_trust, "Untrusted");
         let mut untrusted_chain_state = mixed_state.clone();
         untrusted_chain_state
