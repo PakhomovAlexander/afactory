@@ -538,10 +538,11 @@ impl<'s> Compiler<'s> {
         if matches!(name, "eq" | "ne") && lhs.ty != rhs.ty {
             // Prefer the union representation so the concrete operand selects an arm.
             // Break ties between mutually accepting types independently of operand order.
+            let key = |ty: &Type| json!(ty).to_string();
             let prefer_left = match (lhs.ty.contains_union(), rhs.ty.contains_union()) {
                 (true, false) => true,
                 (false, true) => false,
-                _ => json!(lhs.ty).to_string() <= json!(rhs.ty).to_string(),
+                _ => key(&lhs.ty) <= key(&rhs.ty),
             };
             if lhs.ty.accepts(&rhs.ty) && (!rhs.ty.accepts(&lhs.ty) || prefer_left) {
                 rhs = Self::coerce(rhs, &lhs.ty);
