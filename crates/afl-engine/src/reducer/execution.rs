@@ -1293,7 +1293,10 @@ impl Execution<'_> {
         ))
     }
 
-    fn record_clock(&self, store: &mut Store) -> Result<(RunClock, (i64, ClockEvidence))> {
+    pub(super) fn record_clock(
+        &self,
+        store: &mut Store,
+    ) -> Result<(RunClock, (i64, ClockEvidence))> {
         // Persist the observation before any refusal, including a wall deadline.
         store.update_run_clock(
             &self

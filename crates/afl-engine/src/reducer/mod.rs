@@ -1555,8 +1555,16 @@ impl Reducer<'_> {
                     &key,
                     &bytes,
                 )?;
-            } else {
-                entry.store.record_checkpoint(entry.run_id, &key, &bytes)?;
+            } else if let Err(error) = entry.store.record_checkpoint(entry.run_id, &key, &bytes) {
+                if matches!(error, storage::Error::Conflict("checkpoint"))
+                    && let Some(saved) = entry.store.checkpoint(entry.run_id, &key)?
+                    && let Ok(Some(reason)) = checkpoint_cancellation(&saved)
+                    && reason == "decide_expired"
+                {
+                    undo_attempt(entry);
+                    return self.frame(ops, step, state, journal);
+                }
+                return Err(error.into());
             }
             state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);

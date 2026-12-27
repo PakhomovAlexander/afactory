@@ -351,10 +351,16 @@ impl Reducer<'_> {
                 };
                 // Recheck cancellation and requester authority before recording the
                 // child's result. The last reducer frame may have started while live.
+                let cancelled = || {
+                    exec.host
+                        .cancellation()
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                };
                 let (settled_at_ms, live) =
                     match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
                         Ok(at) => (at, true),
-                        Err(Error::Deadline) => (exec.settlement_time()?, false),
+                        Err(Error::Deadline) if cancelled() => (exec.settlement_time()?, false),
+                        Err(Error::Deadline) => (exec.record_clock(store)?.0.utc_upper_ms, false),
                         Err(error) => return Err(error),
                     };
                 let deadline = scope
@@ -363,11 +369,7 @@ impl Reducer<'_> {
                     .local_active_deadline(id)
                     .unwrap_or(i64::MAX)
                     .min(record.propagated_deadline_ms);
-                let expired_or_cancelled = settled_at_ms >= deadline
-                    || exec
-                        .host
-                        .cancellation()
-                        .load(std::sync::atomic::Ordering::SeqCst);
+                let expired_or_cancelled = settled_at_ms >= deadline || cancelled();
                 let reduced = child_completion(reduced, live, expired_or_cancelled)?;
                 let (terminal, status, outputs, summary) = match reduced {
                     Ok(Outcome::Succeeded(outputs)) => {
