@@ -1459,7 +1459,7 @@ finally:
     if let Some(mut stderr) = child.stderr.take() {
         let _ = stderr.read_to_string(&mut stderr_text);
     }
-    let status = child.wait().ok();
+    let status = af_process::reap::wait(&mut child).ok();
     watchdog_done.store(true, Ordering::SeqCst);
     let _ = watchdog.join();
     // Settle ONLY authenticated terminal provider usage from a cleanly completed response.
@@ -1800,7 +1800,7 @@ def forward(sig, _frame):
         pass
 signal.signal(signal.SIGTERM, forward)
 signal.signal(signal.SIGINT, forward)
-rc = proc.wait()
+rc = proc.wait(timeout=None)
 try:
     srv.close()
 except OSError:
@@ -2006,7 +2006,7 @@ fn collect_ldd_shared_libs(binaries: &[PathBuf]) -> Vec<PathBuf> {
     for bin in binaries {
         cmd.arg(bin);
     }
-    let Ok(output) = cmd.output() else {
+    let Ok(output) = af_process::reap::output(&mut cmd) else {
         return Vec::new();
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
