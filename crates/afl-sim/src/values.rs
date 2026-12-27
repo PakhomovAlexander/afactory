@@ -172,7 +172,12 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
         return Ok(json!({ "some": eval(value, scope, frame)? }));
     }
     if expr["frame_key"] == true {
-        return Ok(json!(format!("fk1:{frame}")));
+        // Durable frame keys name an iteration by its epoch only, without the item.
+        let segments: Vec<_> = frame
+            .split('/')
+            .map(|segment| segment.split('#').next().unwrap_or(segment))
+            .collect();
+        return Ok(json!(format!("fk1:{}", segments.join("/"))));
     }
     if let Some(fields) = expr["record"].as_object() {
         return fields

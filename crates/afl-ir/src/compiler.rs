@@ -114,7 +114,7 @@ pub(crate) fn path_text(path: &Path<'_>) -> String {
         .join(".")
 }
 
-fn within(path: &str, parent: &str) -> bool {
+pub(crate) fn within(path: &str, parent: &str) -> bool {
     path.strip_prefix(parent)
         .is_some_and(|tail| tail.starts_with('/'))
 }

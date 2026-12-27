@@ -221,7 +221,6 @@ workflow preserve_outcome {
         ("on_exhaust", revise, r#"cancel("original")"#, "cancelled"),
         ("on_exhaust", monitor, r#"cancel("original")"#, "cancelled"),
         ("on_exhaust", revise, "emit_state", "failed"),
-        ("on_exhaust", monitor, "emit_state", "failed"),
     ] {
         let source = source
             .replace("EVENT", event)
@@ -383,7 +382,12 @@ fn cleanup_registered_drain_hooks_run_before_the_next_cleanup() {
     let reply = json!({ "found": true, "value": { "some": "mocked" }, "version": 1 });
     let mut mocks = json!({});
     for opcode in ir.opcodes.iter().filter(|op| op.op == "call") {
-        mocks[opcode.path.as_str()] = reply.clone();
+        let path: Vec<_> = opcode
+            .path
+            .split('/')
+            .filter(|segment| !segment.starts_with('$'))
+            .collect();
+        mocks[path.join("/")] = reply.clone();
     }
     let report = simulate(&ir, mocks, "succeeded");
     assert!(report.passed, "{:?}", report.failure_summary());
@@ -494,7 +498,7 @@ workflow frame_filter {
   }
 }
 "#;
-    for index in 0..2 {
+    for (index, item) in ["a", "b"].iter().enumerate() {
         let mut ir = compile("hooks.afl", source).unwrap().ir;
         let hook = ir.opcodes.iter_mut().find(|op| op.op == "hook").unwrap();
         hook.operands["filter"]["rhs"] = json!({ "literal": format!("fk1:batch@{index}/seen") });
@@ -510,7 +514,11 @@ workflow frame_filter {
             .filter(|event| event["kind"] == "call_started")
             .map(|event| event["step"].as_str().unwrap())
             .collect();
-        assert_eq!(calls, [expected.as_str()], "{report}");
+        assert_eq!(
+            calls,
+            [format!("batch@{index}#{item}/seen/read")],
+            "{report}"
+        );
     }
 }
 

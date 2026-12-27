@@ -241,8 +241,22 @@ fn retries_mock_failures_and_charges_each_latency_and_backoff() {
 #[test]
 fn exhausts_wall_active_and_invocation_caps_without_an_extra_dispatch() {
     for (wall, active, attempts, calls, elapsed, detail) in [
-        (7, 100, 3, 1, 7, "max_wall_ms exceeded"),
-        (100, 9, 3, 2, 9, "max_active_wall_ms exceeded"),
+        (
+            7,
+            100,
+            3,
+            1,
+            7,
+            "max_wall_ms exceeded with max_active_wall 100ms and max_wall 7ms",
+        ),
+        (
+            100,
+            9,
+            3,
+            2,
+            9,
+            "max_active_wall_ms exceeded with max_active_wall 9ms and max_wall 100ms",
+        ),
         (100, 100, 1, 1, 3, "agent attempt bound exceeded"),
     ] {
         let report = failed_agent("transient", wall, active, attempts, "E0701");

@@ -5,7 +5,7 @@ use serde_json::{Value as Json, json};
 
 use crate::compiler::{
     Compiler, check_range, duration, expect, integer, only, properties, required, string,
-    type_range,
+    type_range, within,
 };
 use crate::expression::{literal_value, unify};
 use crate::model::{Bound, Edge, Scope};
@@ -287,6 +287,7 @@ impl<'s> Compiler<'s> {
                         )
                     {
                         let continuation = if (nested.dependent_continuation || exits)
+                            && (event.kind != "on_exhaust" || self.has_guard(&path))
                             && let Some((mut compiler, mut control)) = continuation_check
                         {
                             control.pc = Trust::Top;
@@ -405,13 +406,19 @@ impl<'s> Compiler<'s> {
             } else {
                 Trust::Top
             };
-            if let Ok((_, _, exits)) =
-                compiler.hook_block(&mut control, &join(parent, name.kind), body)
-                && (control.dependent_continuation || exits)
-            {
+            let path = join(parent, name.kind);
+            if compiler.hook_block(&mut control, &path, body).is_ok() && compiler.has_guard(&path) {
                 scope.depend_on(control.pc.meet(filter_trust));
             }
         }
+    }
+
+    /// Whether the compiled hook can decide to end the run. A call in an exhaustion hook does not
+    /// restrict the steps after its trigger.
+    fn has_guard(&self, hook: &str) -> bool {
+        self.opcodes.iter().any(|op| {
+            within(&op.path, hook) && matches!(op.op.as_str(), "require" | "escalate" | "abort")
+        })
     }
 
     fn step_with_hooks(

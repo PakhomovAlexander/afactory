@@ -140,15 +140,16 @@ fn inline_approval_completion_hook_guards_the_consuming_call() {
     let source = r#"afl 1
 import "@af/bench@1" as bench
 workflow approval_guard {
-  inputs { proceed: Bool }
+  policy { allowed_metrics: List<Identifier> }
+  inputs { proceed: Bool, metric: Identifier within policy.allowed_metrics }
   limits { max_active_wall: 1m, max_wall: 2m }
   HOOK
   step observed = call bench.run_suite@1(
     repo_ref: "acme/repo"
     branch: "main"
-    metric: "latency"
+    metric: in.metric
     timeout: 1s
-  ) with approval(policy.owners, exclude: [run.started_by], expires: 1s)
+  ) with approval(policy.owners, quorum: 1, exclude: [run.started_by], expires: 1s)
 }
 "#;
     verify(&source.replace("HOOK", ""));
@@ -3363,7 +3364,7 @@ fn monitor_handler_hooks_charge_each_event() {
 import "@af/calendar@1" as cal
 import "@std/notify@1" as notify
 workflow monitor_hooks {
-  limits { max_active_wall: 6s, max_wall: 9s }
+  limits { max_active_wall: 7s, max_wall: 10s }
   monitor watch_event {
     watch: cal.event_status@1(event_id: "observed", timeout: 1s)
     mode: on_tick
@@ -3384,12 +3385,12 @@ workflow monitor_hooks {
     let drain = r#"hook finish on_drain() for monitor_hooks {
         step alert = call notify.send@1(recipient: policy.owners, message: "drain", timeout: 1s)
       }"#;
-    for handler in [exhaust, drain] {
-        let source = source.replace("HANDLER", handler);
-        reject(
-            &source.replace("max_active_wall: 6s", "max_active_wall: 5999ms"),
-            "E0701",
-        );
+    for (handler, active) in [(exhaust, "6s"), (drain, "7s")] {
+        let source = source
+            .replace("HANDLER", handler)
+            .replace("max_active_wall: 7s", &format!("max_active_wall: {active}"));
+        let below = if active == "7s" { "6999ms" } else { "5999ms" };
+        reject(&source.replace(active, below), "E0701");
         verify(&source);
     }
 }
