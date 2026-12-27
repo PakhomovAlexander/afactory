@@ -548,12 +548,47 @@ class MacosReleasePoolController:
         }
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Strip trailing YAML `# ...` comment while preserving `#` inside quotes or tokens."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == '#' and (idx == 0 or line[idx - 1].isspace()):
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _strip_yaml_comments(text: str) -> str:
+    return '\n'.join(_strip_yaml_comment(line) for line in text.splitlines())
+
+
 def _extract_workflow_jobs(workflow_text: str) -> dict[str, str]:
-    """Extract top-level `jobs:` blocks from a GitHub Actions workflow without external YAML deps."""
+    """Extract top-level `jobs:` blocks from a GitHub Actions workflow without external YAML deps.
+
+    Detects job indentation dynamically under `jobs:` (supporting 2-space, 4-space, etc.)
+    and strips YAML `#` comments from extracted blocks.
+    """
     lines = workflow_text.splitlines()
     jobs_start: int | None = None
     for idx, line in enumerate(lines):
-        if re.match(r'^jobs:\s*(?:#.*)?$', line):
+        clean = _strip_yaml_comment(line)
+        if re.match(r'^jobs:\s*$', clean):
             jobs_start = idx + 1
             break
     if jobs_start is None:
@@ -561,16 +596,125 @@ def _extract_workflow_jobs(workflow_text: str) -> dict[str, str]:
 
     jobs: dict[str, list[str]] = {}
     current_job: str | None = None
-    for line in lines[jobs_start:]:
-        if line and not line[0].isspace() and not line.startswith('#'):
+    job_indent: int | None = None
+    job_header_re = re.compile(r'^([A-Za-z0-9_-]+):\s*(?:\{.*\}|)$')
+    for raw_line in lines[jobs_start:]:
+        clean = _strip_yaml_comment(raw_line)
+        if not clean.strip():
+            if current_job is not None:
+                jobs[current_job].append('')
+            continue
+        indent = len(clean) - len(clean.lstrip(' '))
+        if indent == 0:
             break
-        m = re.match(r'^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$', line)
-        if m:
+        if job_indent is None:
+            m = job_header_re.match(clean.lstrip(' '))
+            if not m:
+                continue
+            job_indent = indent
             current_job = m.group(1)
-            jobs[current_job] = [line]
-        elif current_job is not None:
-            jobs[current_job].append(line)
+            jobs[current_job] = [clean]
+            continue
+        if indent < job_indent:
+            break
+        if indent == job_indent:
+            m = job_header_re.match(clean.lstrip(' '))
+            if m:
+                current_job = m.group(1)
+                jobs[current_job] = [clean]
+                continue
+        if current_job is not None:
+            jobs[current_job].append(clean)
     return {name: '\n'.join(block) for name, block in jobs.items()}
+
+
+def _extract_job_runs_on_clauses(job_block: str) -> list[str]:
+    """Extract job-level `runs-on` value clauses (scalar, list, or mapping) from a job block."""
+    lines = [_strip_yaml_comment(line) for line in job_block.splitlines()]
+    clauses: list[str] = []
+    if not lines:
+        return clauses
+
+    # Handle single-line flow job mapping if present (e.g. `mac: { runs-on: macos-release }`).
+    header_m = re.match(r'^\s*[A-Za-z0-9_-]+:\s*(\{.*\})\s*$', lines[0])
+    if header_m:
+        inline_m = re.search(r'\bruns-on\s*:\s*([^,}]+|\{[^}]*\}|\[[^\]]*\])', header_m.group(1))
+        if inline_m:
+            clauses.append(inline_m.group(1).strip())
+        return clauses
+
+    prop_indent: int | None = None
+    for line in lines[1:]:
+        if line.strip():
+            prop_indent = len(line) - len(line.lstrip(' '))
+            break
+    if prop_indent is None:
+        return clauses
+
+    idx = 1
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.strip():
+            idx += 1
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+        if indent == prop_indent:
+            m = re.match(r'^runs-on\s*:(.*)$', line[indent:])
+            if m:
+                rest = m.group(1).strip()
+                clause_lines: list[str] = [rest] if rest else []
+                idx += 1
+                while idx < len(lines):
+                    cont = lines[idx]
+                    if not cont.strip():
+                        idx += 1
+                        continue
+                    cont_indent = len(cont) - len(cont.lstrip(' '))
+                    cont_stripped = cont.lstrip(' ')
+                    if cont_indent > prop_indent or (
+                        cont_indent == prop_indent
+                        and not rest
+                        and (cont_stripped.startswith('- ') or cont_stripped == '-')
+                    ):
+                        clause_lines.append(cont_stripped)
+                        idx += 1
+                    else:
+                        break
+                clauses.append('\n'.join(clause_lines))
+                continue
+        idx += 1
+    return clauses
+
+
+def _validate_runs_on_macos_release(wf_name: str, job_name: str, clause: str) -> None:
+    """Fail closed unless a `runs-on` clause referencing `macos-release` is strictly gated."""
+    if 'macos-release' not in clause.lower():
+        return
+    exprs = re.findall(r'\$\{\{.*?\}\}', clause, flags=re.DOTALL)
+    static_part = re.sub(r'\$\{\{.*?\}\}', '', clause, flags=re.DOTALL)
+    static_lower = static_part.lower()
+
+    _require(
+        'macos-release' not in static_lower,
+        f'NT-13: {wf_name} job {job_name!r} hardcodes unconditional runs-on macos-release without fallback',
+    )
+    _require(
+        'self-hosted' not in static_lower and not re.search(r'\bgroup\s*:', static_lower),
+        f'NT-13: {wf_name} job {job_name!r} statically binds self-hosted/group in runs-on, '
+        'blocking hosted macOS fallback',
+    )
+
+    matching_exprs = [e for e in exprs if 'macos-release' in e.lower()]
+    _require(
+        bool(matching_exprs),
+        f'NT-13: {wf_name} job {job_name!r} references macos-release outside a gated ${{{{ ... }}}} expression',
+    )
+    for expr in matching_exprs:
+        _require(
+            'AF_ENABLE_DEDICATED_MACOS' in expr and _has_hosted_macos_runner(expr),
+            f'NT-13: {wf_name} job {job_name!r} runs-on expression uses macos-release without '
+            'AF_ENABLE_DEDICATED_MACOS and hosted macOS fallback inside the expression',
+        )
 
 
 def _has_hosted_macos_runner(text: str) -> bool:
@@ -641,8 +785,9 @@ def verify_macos_workflow_failover_contract(repo_root: Path = REPO_ROOT) -> dict
         and 'release:' in release_jobs['check'],
         'NT-13: release.yml check job must invoke validate.yml with release input',
     )
+    clean_release_text = _strip_yaml_comments(release_text)
     _require(
-        'release_policy.py --matrix' in release_text or 'aarch64-apple-darwin' in release_text,
+        'release_policy.py --matrix' in clean_release_text or 'aarch64-apple-darwin' in clean_release_text,
         'NT-13: release.yml must wire release_policy.py --matrix (or explicit macOS target)',
     )
 
@@ -652,19 +797,12 @@ def verify_macos_workflow_failover_contract(repo_root: Path = REPO_ROOT) -> dict
         p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in ('.yml', '.yaml')
     )
     macos_release_workflows: list[str] = []
-    unconditional_runs_on_re = re.compile(
-        r'^\s+runs-on\s*:\s*(?:\[\s*)?["\']?macos-release["\']?\s*(?:\]\s*)?(?:#.*)?$',
-        re.MULTILINE,
-    )
     for wf_path in all_workflows:
-        wf_text = wf_path.read_text(encoding='utf-8')
-        if 'macos-release' not in wf_text:
+        raw_wf_text = wf_path.read_text(encoding='utf-8')
+        wf_text = _strip_yaml_comments(raw_wf_text)
+        if 'macos-release' not in wf_text.lower():
             continue
         macos_release_workflows.append(wf_path.name)
-        _require(
-            not unconditional_runs_on_re.search(wf_text),
-            f'NT-13: {wf_path.name} hardcodes unconditional runs-on: macos-release without fallback',
-        )
         _require(
             'AF_ENABLE_DEDICATED_MACOS' in wf_text,
             f'NT-13: {wf_path.name} references macos-release without AF_ENABLE_DEDICATED_MACOS switch',
@@ -673,10 +811,17 @@ def verify_macos_workflow_failover_contract(repo_root: Path = REPO_ROOT) -> dict
             _has_hosted_macos_runner(wf_text),
             f'NT-13: {wf_path.name} references macos-release without hosted macos-15/macos-latest fallback',
         )
-        wf_jobs = _extract_workflow_jobs(wf_text)
+        wf_jobs = _extract_workflow_jobs(raw_wf_text)
+        if re.search(r'^jobs:\s*$', wf_text, re.MULTILINE):
+            _require(
+                bool(wf_jobs),
+                f'NT-13: {wf_path.name} declares jobs: referencing macos-release but no jobs could be parsed',
+            )
         for jname, jblock in wf_jobs.items():
-            if 'macos-release' not in jblock:
+            if 'macos-release' not in jblock.lower():
                 continue
+            for clause in _extract_job_runs_on_clauses(jblock):
+                _validate_runs_on_macos_release(wf_path.name, jname, clause)
             _require(
                 'AF_ENABLE_DEDICATED_MACOS' in jblock and _has_hosted_macos_runner(jblock),
                 f'NT-13: {wf_path.name} job {jname!r} uses macos-release without AF_ENABLE_DEDICATED_MACOS hosted fallback',
@@ -881,6 +1026,10 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
             ):
                 if not trusted_ref:
                     denials.append('runner_group_denied:macos-release_requires_trusted_ref')
+                elif runner_group != 'macos-release':
+                    denials.append(
+                        f'runner_group_denied:trusted_build_cannot_use_unrecognized_{runner_group}'
+                    )
             elif trusted_ref or attestation_requested:
                 if (
                     norm_runner_group in UNTRUSTED_PR_RUNNER_GROUPS
@@ -913,6 +1062,10 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
                 if not trusted_ref:
                     if cache_namespace in TRUSTED_CACHE_NAMESPACES:
                         denials.append(f'cache_write_denied:{cache_namespace}_requires_trusted_writer')
+                    elif attestation_requested:
+                        denials.append(
+                            f'cache_write_denied:attestation_issuer_cannot_write_{cache_namespace}'
+                        )
                     elif cache_namespace not in UNTRUSTED_CACHE_NAMESPACES:
                         denials.append(
                             f'cache_write_denied:unrecognized_namespace_{cache_namespace}_requires_trusted_writer'
@@ -927,8 +1080,16 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
                 or norm_runner_group.startswith('macos-release')
                 or attestation_requested
             )
-            if cache_op == 'restore' and is_trusted_consumer and cache_namespace not in TRUSTED_CACHE_NAMESPACES:
-                denials.append(f'cache_restore_denied:trusted_build_cannot_consume_{cache_namespace}')
+            if cache_op == 'restore':
+                if is_trusted_consumer:
+                    if cache_namespace not in TRUSTED_CACHE_NAMESPACES:
+                        denials.append(
+                            f'cache_restore_denied:trusted_build_cannot_consume_{cache_namespace}'
+                        )
+                elif cache_namespace not in (TRUSTED_CACHE_NAMESPACES + UNTRUSTED_CACHE_NAMESPACES):
+                    denials.append(
+                        f'cache_restore_denied:unrecognized_namespace_{cache_namespace}'
+                    )
 
     # Layer 3: Attestation issuance trust boundary (must be workflow_run on refs/heads/main from immutable trusted SHA).
     if attestation_requested:
@@ -946,12 +1107,12 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
     return (len(denials) == 0), denials
 
 
-def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
-    """Execute NT-14 3-layer trust-boundary denial checks."""
+def _nt14_canonical_cases() -> list[tuple[str, dict[str, Any], bool, str | None]]:
+    """Return canonical NT-14 3-layer trust-boundary test cases."""
     main_sha = 'a' * 40
     candidate_sha = 'b' * 40
 
-    cases = [
+    return [
         (
             'pr_requests_macos_release_runner',
             {
@@ -1178,7 +1339,63 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
             False,
             'cache_write_denied:trusted_writer_cannot_write_arbitrary-untrusted-bucket',
         ),
+        (
+            'trusted_release_denied_macos_release_prefix_spoof',
+            {
+                'event': 'push',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'runner_group': 'macos-release-pr',
+            },
+            False,
+            'runner_group_denied:trusted_build_cannot_use_unrecognized_macos-release-pr',
+        ),
+        (
+            'trusted_release_denied_macos_release_case_mismatch',
+            {
+                'event': 'push',
+                'ref': 'refs/tags/v0.16.0',
+                'is_fork': False,
+                'runner_group': 'MACOS-RELEASE',
+            },
+            False,
+            'runner_group_denied:trusted_build_cannot_use_unrecognized_MACOS-RELEASE',
+        ),
+        (
+            'attestation_workflow_run_denied_untrusted_cache_write',
+            {
+                'event': 'workflow_run',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'source_is_fork': False,
+                'attestation_requested': True,
+                'orchestration_ref': main_sha,
+                'trusted_main_sha': main_sha,
+                'cache_op': 'write',
+                'cache_namespace': 'untrusted-pr',
+            },
+            False,
+            'cache_write_denied:attestation_issuer_cannot_write_untrusted-pr',
+        ),
+        (
+            'untrusted_pr_denied_unrecognized_cache_restore',
+            {
+                'event': 'pull_request',
+                'ref': 'refs/pull/999/merge',
+                'is_fork': True,
+                'runner_group': 'ubuntu-pr',
+                'cache_op': 'restore',
+                'cache_namespace': 'arbitrary-unrecognized-cache',
+            },
+            False,
+            'cache_restore_denied:unrecognized_namespace_arbitrary-unrecognized-cache',
+        ),
     ]
+
+
+def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
+    """Execute NT-14 3-layer trust-boundary denial checks."""
+    cases = _nt14_canonical_cases()
 
     outcomes: list[dict[str, Any]] = []
     for name, req, expected_allow, expected_denial in cases:
@@ -1537,6 +1754,133 @@ def validate_catalog() -> None:
             raise DrillContractError(f'{drill.drill_id} references unknown builtin drill {drill.builtin_drill!r}')
 
 
+def _validate_passing_builtin_evidence(
+    drill_id: str,
+    builtin_name: str,
+    builtin: dict[str, Any],
+) -> None:
+    """Fail closed unless a passing built-in drill receipt carries canonical invariant evidence."""
+    if builtin_name == 'macos_host_loss_failover':
+        scenarios = builtin.get('scenarios_verified')
+        if not _is_strict_int(scenarios) or scenarios < 8:
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires scenarios_verified >= 8, got {scenarios!r}'
+            )
+        dropped = builtin.get('dropped_required_tests')
+        if not _is_strict_int(dropped) or dropped != 0:
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires dropped_required_tests == 0, got {dropped!r}'
+            )
+        if builtin.get('unwiped_pr_reuse_refused') is not True:
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires unwiped_pr_reuse_refused=True'
+            )
+        rollback_pool = builtin.get('rollback_pool')
+        if not isinstance(rollback_pool, str) or not _has_hosted_macos_runner(rollback_pool):
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires hosted macOS rollback_pool, got {rollback_pool!r}'
+            )
+        wf = builtin.get('workflow_checks')
+        if not isinstance(wf, dict):
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} missing workflow_checks dict'
+            )
+        scanned = wf.get('workflows_scanned')
+        if not _is_strict_int(scanned) or scanned < 3:
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires workflow_checks.workflows_scanned >= 3, '
+                f'got {scanned!r}'
+            )
+        for wf_flag in (
+            'validate_macos_jobs_present',
+            'validate_classes_concurrency_capped',
+            'validate_lint_requires_macos_on_release',
+            'afl_macos_15_present',
+            'release_calls_validate_and_matrix',
+            'macos_release_fallback_verified',
+        ):
+            if wf.get(wf_flag) is not True:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} requires workflow_checks.{wf_flag}=True'
+                )
+        checked_wfs = wf.get('macos_release_workflows_checked')
+        if not isinstance(checked_wfs, list) or not all(isinstance(w, str) and w for w in checked_wfs):
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires workflow_checks.macos_release_workflows_checked '
+                'to be a list of workflow filenames'
+            )
+        return
+
+    if builtin_name == 'untrusted_pr_trust_boundary':
+        canonical_cases = _nt14_canonical_cases()
+        cases_verified = builtin.get('cases_verified')
+        if not _is_strict_int(cases_verified) or cases_verified < len(canonical_cases):
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires cases_verified >= {len(canonical_cases)}, '
+                f'got {cases_verified!r}'
+            )
+        outcomes = builtin.get('outcomes')
+        if not isinstance(outcomes, list) or len(outcomes) != cases_verified:
+            raise DrillContractError(
+                f'drill {drill_id} builtin {builtin_name} requires outcomes list matching cases_verified '
+                f'({cases_verified})'
+            )
+        outcomes_by_case: dict[str, dict[str, Any]] = {}
+        for item in outcomes:
+            if not isinstance(item, dict):
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} has malformed outcome entry'
+                )
+            case_name = item.get('case')
+            allowed = item.get('allowed')
+            denials = item.get('denials')
+            if not isinstance(case_name, str) or not case_name:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} outcome missing non-empty case name'
+                )
+            if case_name in outcomes_by_case:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} contains duplicate outcome case {case_name!r}'
+                )
+            if not isinstance(allowed, bool):
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} outcome {case_name!r} missing boolean allowed'
+                )
+            if not isinstance(denials, list) or not all(isinstance(d, str) and d for d in denials):
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} outcome {case_name!r} denials must be a list of strings'
+                )
+            if allowed and denials:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} outcome {case_name!r} allowed=True with non-empty denials'
+                )
+            if not allowed and not denials:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} outcome {case_name!r} allowed=False with empty denials'
+                )
+            outcomes_by_case[case_name] = item
+
+        for name, _req, expected_allow, expected_denial in canonical_cases:
+            recorded = outcomes_by_case.get(name)
+            if recorded is None:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} missing canonical outcome case {name!r}'
+                )
+            if recorded['allowed'] != expected_allow:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} outcome {name!r} allowed={recorded["allowed"]} '
+                    f'(expected {expected_allow})'
+                )
+            if expected_denial is not None and expected_denial not in recorded['denials']:
+                raise DrillContractError(
+                    f'drill {drill_id} builtin {builtin_name} outcome {name!r} missing expected denial '
+                    f'{expected_denial!r}'
+                )
+        return
+
+    raise DrillContractError(f'drill {drill_id} references unsupported builtin drill {builtin_name!r}')
+
+
 def validate_report(
     report: dict[str, Any],
     *,
@@ -1677,6 +2021,8 @@ def validate_report(
                 )
             if not isinstance(builtin.get('passed'), bool):
                 raise DrillContractError(f'drill {did} builtin missing boolean passed field')
+            if builtin['passed'] is True:
+                _validate_passing_builtin_evidence(did, canonical.builtin_drill, builtin)
             builtin_passed = builtin['passed']
 
         has_evidence = bool(selectors) or builtin is not None

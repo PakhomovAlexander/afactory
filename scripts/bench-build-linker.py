@@ -641,6 +641,30 @@ def summarize_timings(
     }
 
 
+def _guard_clean_target_dir(
+    validated_target: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+    home_dir: Path | None = None,
+) -> None:
+    """Refuse destructive `--clean` deletion of repo_root, $HOME, filesystem root, or their ancestors."""
+    resolved_target = validated_target.expanduser().resolve()
+    if resolved_target == resolved_target.parent:
+        raise BenchmarkContractError(
+            f'refusing --clean on filesystem root ({resolved_target})'
+        )
+    resolved_repo = repo_root.expanduser().resolve()
+    if resolved_target == resolved_repo or _is_relative_to(resolved_repo, resolved_target):
+        raise BenchmarkContractError(
+            f'refusing --clean on repo_root or its ancestor ({resolved_target})'
+        )
+    resolved_home = (home_dir if home_dir is not None else Path.home()).expanduser().resolve()
+    if resolved_target == resolved_home or _is_relative_to(resolved_home, resolved_target):
+        raise BenchmarkContractError(
+            f'refusing --clean on $HOME or its ancestor ({resolved_target})'
+        )
+
+
 def run_cargo_timings(
     *,
     mode: str,
@@ -658,6 +682,8 @@ def run_cargo_timings(
         repo_root=repo_root,
         allow_external=allow_external_target_dir,
     )
+    if clean_first:
+        _guard_clean_target_dir(validated_target, repo_root=repo_root)
     cargo = shutil.which('cargo')
     if not cargo:
         raise BenchmarkContractError('cargo not found on PATH')
@@ -860,7 +886,14 @@ def build_linker_rustflags(
     repo_root: Path = REPO_ROOT,
     shim_dir: Path | None = None,
 ) -> list[str]:
-    """Build deterministic RUSTFLAGS for a linker benchmark cell."""
+    """Build deterministic RUSTFLAGS for a linker benchmark cell.
+
+    `release-lto` LTO and codegen-unit settings are intentionally applied via
+    `build_linker_profile_env` (`CARGO_PROFILE_RELEASE_LTO=thin` and
+    `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`) rather than global `RUSTFLAGS`,
+    so Cargo embeds bitcode for release target units without colliding with
+    `-C embed-bitcode=no` on host build scripts, proc-macros, or non-LTO rlibs.
+    """
     if threads < 1:
         raise BenchmarkContractError(f'linker threads must be >= 1, got {threads}')
     if profile not in SUPPORTED_PROFILES:
@@ -877,9 +910,19 @@ def build_linker_rustflags(
             f'--remap-path-prefix={repo_root}=/af-src',
         ]
     )
-    if profile == 'release-lto':
-        flags.extend(['-C lto=thin', '-C codegen-units=1'])
     return flags
+
+
+def build_linker_profile_env(profile: str) -> dict[str, str]:
+    """Build Cargo profile environment overrides for a linker benchmark profile."""
+    if profile not in SUPPORTED_PROFILES:
+        raise BenchmarkContractError(f'unsupported profile: {profile}')
+    if profile == 'release-lto':
+        return {
+            'CARGO_PROFILE_RELEASE_LTO': 'thin',
+            'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '1',
+        }
+    return {}
 
 
 def evaluate_production_switch_gate(
@@ -1440,6 +1483,9 @@ def run_linker_benchmarks(
                 )
                 env = os.environ.copy()
                 env.pop('CARGO_ENCODED_RUSTFLAGS', None)
+                env.pop('CARGO_PROFILE_RELEASE_LTO', None)
+                env.pop('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', None)
+                env.update(build_linker_profile_env(profile))
                 env['CARGO_TARGET_DIR'] = str(cell_target)
                 env['RUSTFLAGS'] = rustflags
                 env['PATH'] = f"{shim_dir}:{env.get('PATH', '')}"

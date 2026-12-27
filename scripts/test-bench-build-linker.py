@@ -443,13 +443,25 @@ class BenchBuildLinkerTests(unittest.TestCase):
         self.assertIn('-C link-arg=-fuse-ld=lld', dbg_flags)
         self.assertIn('-C link-arg=-Wl,--threads=2', dbg_flags)
         self.assertNotIn('-C lto=thin', dbg_flags)
+        self.assertNotIn('-C codegen-units=1', dbg_flags)
+        self.assertEqual(BENCH.build_linker_profile_env('debug-test'), {})
 
         rel_flags = BENCH.build_linker_rustflags(
             linker_info=info, threads=4, profile='release-lto', shim_dir=Path('/fake/shim')
         )
         self.assertIn('-C link-arg=-B/fake/shim', rel_flags)
-        self.assertIn('-C lto=thin', rel_flags)
         self.assertIn('-C link-arg=-Wl,--threads=4', rel_flags)
+        # LTO/codegen-units MUST NOT be injected into global RUSTFLAGS (would collide with
+        # Cargo's `-C embed-bitcode=no` on host build.rs / proc-macro / non-LTO rlibs).
+        self.assertFalse(any('-C lto' in f for f in rel_flags), rel_flags)
+        self.assertFalse(any('-C codegen-units' in f for f in rel_flags), rel_flags)
+        self.assertEqual(
+            BENCH.build_linker_profile_env('release-lto'),
+            {
+                'CARGO_PROFILE_RELEASE_LTO': 'thin',
+                'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '1',
+            },
+        )
 
         with self.assertRaises(BENCH.BenchmarkContractError):
             BENCH.validate_report({'schema': 'wrong/1', 'generated_at': '2026-12-23T00:00:00Z'})
@@ -867,8 +879,16 @@ class BenchBuildLinkerTests(unittest.TestCase):
                     calls.append(list(cmd))
                     self.assertIn('--message-format=json', cmd)
                     self.assertNotIn('CARGO_ENCODED_RUSTFLAGS', env)
+                    self.assertNotIn('-C lto', env.get('RUSTFLAGS', ''))
+                    self.assertNotIn('-C codegen-units', env.get('RUSTFLAGS', ''))
                     cell = Path(env['CARGO_TARGET_DIR'])
                     is_debug = 'test' in cmd
+                    if is_debug:
+                        self.assertNotIn('CARGO_PROFILE_RELEASE_LTO', env)
+                        self.assertNotIn('CARGO_PROFILE_RELEASE_CODEGEN_UNITS', env)
+                    else:
+                        self.assertEqual(env.get('CARGO_PROFILE_RELEASE_LTO'), 'thin')
+                        self.assertEqual(env.get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS'), '1')
                     prof_dir = cell / ('debug' if is_debug else 'release')
                     deps = prof_dir / 'deps'
                     fp = prof_dir / '.fingerprint'
@@ -1007,7 +1027,14 @@ class BenchBuildLinkerTests(unittest.TestCase):
             # even when ambient CARGO_ENCODED_RUSTFLAGS is set in the environment.
             runner_ok, calls_ok = _make_fake_runner()
             with (
-                mock.patch.dict(os.environ, {'CARGO_ENCODED_RUSTFLAGS': '-C\x1fopt-level=0'}),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        'CARGO_ENCODED_RUSTFLAGS': '-C\x1fopt-level=0',
+                        'CARGO_PROFILE_RELEASE_LTO': 'fat',
+                        'CARGO_PROFILE_RELEASE_CODEGEN_UNITS': '16',
+                    },
+                ),
                 mock.patch.object(BENCH, 'discover_linker', return_value=fake_lld_info),
                 mock.patch.object(BENCH, '_run_with_maxrss', side_effect=runner_ok),
                 mock.patch.object(
@@ -1199,6 +1226,174 @@ class BenchBuildLinkerTests(unittest.TestCase):
                 self.assertEqual(shim_link.resolve(), expected_target.resolve())
                 self.assertIn(f'-C link-arg=-B{shim_dir}', seen_env[lk]['RUSTFLAGS'])
                 self.assertTrue(seen_env[lk]['PATH'].startswith(f'{shim_dir}:'))
+                self.assertEqual(seen_env[lk].get('CARGO_PROFILE_RELEASE_LTO'), 'thin')
+                self.assertEqual(seen_env[lk].get('CARGO_PROFILE_RELEASE_CODEGEN_UNITS'), '1')
+                self.assertNotIn('-C lto', seen_env[lk]['RUSTFLAGS'])
+
+    def test_run_cargo_timings_clean_refuses_repo_root_home_and_ancestors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / 'home'
+            fake_repo = fake_home / 'projects' / 'af'
+            fake_repo.mkdir(parents=True)
+            sentinel_repo = fake_repo / 'Cargo.toml'
+            sentinel_repo.write_text('[workspace]\n', encoding='utf-8')
+            sentinel_home = fake_home / '.bashrc'
+            sentinel_home.write_text('# keep\n', encoding='utf-8')
+
+            # Safe paths inside `<repo_root>/target` pass the clean guard.
+            BENCH._guard_clean_target_dir(
+                fake_repo / 'target' / 'bench-build-linker',
+                repo_root=fake_repo,
+                home_dir=fake_home,
+            )
+            BENCH._guard_clean_target_dir(
+                fake_repo / 'target',
+                repo_root=fake_repo,
+                home_dir=fake_home,
+            )
+
+            # repo_root, $HOME, their ancestors, and `/` MUST fail closed — even with allow_external=True.
+            for dangerous in (fake_repo, fake_repo.parent, fake_home, Path('/')):
+                with self.assertRaises(BENCH.BenchmarkContractError):
+                    BENCH._guard_clean_target_dir(
+                        dangerous,
+                        repo_root=fake_repo,
+                        home_dir=fake_home,
+                    )
+                with (
+                    mock.patch.object(BENCH.Path, 'home', return_value=fake_home),
+                    mock.patch.object(BENCH.shutil, 'rmtree') as mock_rmtree,
+                ):
+                    with self.assertRaises(BENCH.BenchmarkContractError):
+                        BENCH.run_cargo_timings(
+                            mode='build',
+                            target_dir=dangerous,
+                            repo_root=fake_repo,
+                            clean_first=True,
+                            allow_external_target_dir=True,
+                        )
+                    mock_rmtree.assert_not_called()
+
+            self.assertTrue(sentinel_repo.exists())
+            self.assertTrue(sentinel_home.exists())
+
+    def test_run_linker_benchmarks_real_workspace_with_lib_proc_macro_and_build_rs(self):
+        """Non-mocked regression test: release-lto must succeed with lib, proc-macro, and build.rs."""
+        cargo = BENCH.shutil.which('cargo')
+        self.assertIsNotNone(cargo, 'cargo must be available on PATH')
+        lld_info = BENCH.discover_linker('rust-lld')
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / 'ws'
+            (ws / 'dep-lib' / 'src').mkdir(parents=True)
+            (ws / 'dep-macro' / 'src').mkdir(parents=True)
+            (ws / 'app' / 'src').mkdir(parents=True)
+
+            toolchain_toml = REPO_ROOT / 'rust-toolchain.toml'
+            if toolchain_toml.is_file():
+                (ws / 'rust-toolchain.toml').write_text(
+                    toolchain_toml.read_text(encoding='utf-8'), encoding='utf-8'
+                )
+
+            (ws / 'Cargo.toml').write_text(
+                '[workspace]\n'
+                'members = ["dep-lib", "dep-macro", "app"]\n'
+                'resolver = "2"\n',
+                encoding='utf-8',
+            )
+            (ws / 'dep-lib' / 'Cargo.toml').write_text(
+                '[package]\nname = "dep-lib"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding='utf-8',
+            )
+            (ws / 'dep-lib' / 'src' / 'lib.rs').write_text(
+                'pub fn answer() -> u32 { 40 }\n',
+                encoding='utf-8',
+            )
+            (ws / 'dep-macro' / 'Cargo.toml').write_text(
+                '[package]\nname = "dep-macro"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[lib]\nproc-macro = true\n',
+                encoding='utf-8',
+            )
+            (ws / 'dep-macro' / 'src' / 'lib.rs').write_text(
+                'extern crate proc_macro;\n'
+                'use proc_macro::TokenStream;\n'
+                '#[proc_macro]\n'
+                'pub fn bonus(_input: TokenStream) -> TokenStream {\n'
+                '    "2u32".parse().unwrap()\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (ws / 'app' / 'Cargo.toml').write_text(
+                '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\ndep-lib = { path = "../dep-lib" }\ndep-macro = { path = "../dep-macro" }\n',
+                encoding='utf-8',
+            )
+            (ws / 'app' / 'build.rs').write_text(
+                'fn main() {\n'
+                '    println!("cargo:rustc-env=APP_BUILD_TAG=ok");\n'
+                '}\n',
+                encoding='utf-8',
+            )
+            (ws / 'app' / 'src' / 'main.rs').write_text(
+                'fn compute() -> u32 { dep_lib::answer() + dep_macro::bonus!() }\n'
+                'fn main() {\n'
+                '    println!("{} {}", env!("APP_BUILD_TAG"), compute());\n'
+                '}\n'
+                '#[cfg(test)]\n'
+                'mod tests {\n'
+                '    #[test]\n'
+                '    fn checks_compute() { assert_eq!(super::compute(), 42); }\n'
+                '}\n',
+                encoding='utf-8',
+            )
+
+            gen = subprocess.run(
+                [cargo, 'generate-lockfile', '--offline'],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+
+            if sys.platform == 'linux' and lld_info.get('available'):
+                bench = BENCH.run_linker_benchmarks(
+                    linkers=['rust-lld'],
+                    threads_list=[2],
+                    profiles=['debug-test', 'release-lto'],
+                    target_dir=ws / 'target' / 'bench-build-linker',
+                    package='app',
+                    bin_name='app',
+                    iterations=2,
+                    repo_root=ws,
+                )
+                by_prof = {r['profile']: r for r in bench['results']}
+                for prof in ('debug-test', 'release-lto'):
+                    cell = by_prof[prof]
+                    self.assertEqual(cell['status'], 'measured', cell)
+                    self.assertTrue(cell['fresh_link_verified'], cell)
+                    self.assertTrue(cell['reproducible'], cell)
+                    self.assertEqual(len(cell['sha256_digests']), 2, cell)
+                    self.assertGreater(cell['binary_bytes'], 0, cell)
+                self.assertTrue(by_prof['debug-test']['debuginfo']['fidelity_ok'], by_prof['debug-test'])
+            else:
+                # Non-Linux hosts (e.g. macOS): still verify release-lto Cargo profile env compiles
+                # lib + proc-macro + build.rs without `-C embed-bitcode=no` vs `-C lto` conflict.
+                env = os.environ.copy()
+                env.pop('CARGO_ENCODED_RUSTFLAGS', None)
+                env.update(BENCH.build_linker_profile_env('release-lto'))
+                env['CARGO_TARGET_DIR'] = str(ws / 'target' / 'bench-build-linker')
+                env['RUSTFLAGS'] = f'--remap-path-prefix={ws}=/af-src'
+                proc = subprocess.run(
+                    [cargo, 'build', '--locked', '--release', '-p', 'app', '--bin', 'app'],
+                    cwd=str(ws),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == '__main__':

@@ -127,6 +127,92 @@ class NegativeDrillsContractTests(unittest.TestCase):
             )
             good_res = DRILLS.verify_macos_workflow_failover_contract(root)
             self.assertIn('dedicated-bad.yml', good_res['macos_release_workflows_checked'])
+
+            # 4b. Multi-label inline list, multi-line YAML list, object/group syntax, static self-hosted
+            # + expression, and fake env/comment decoys MUST ALL fail closed.
+            for label, bad_yaml in (
+                (
+                    'inline-list-with-decoy-env',
+                    'name: BadList\non: push\njobs:\n  mac:\n'
+                    '    env:\n      NOTE: "AF_ENABLE_DEDICATED_MACOS macos-15"\n'
+                    '    runs-on: [self-hosted, macos-release]\n'
+                    '    steps:\n      - run: echo hi\n',
+                ),
+                (
+                    'multiline-list-with-decoy-env',
+                    'name: BadMultiList\non: push\njobs:\n  mac:\n'
+                    '    env:\n      NOTE: "AF_ENABLE_DEDICATED_MACOS macos-15"\n'
+                    '    runs-on:\n      - self-hosted\n      - macos-release\n'
+                    '    steps:\n      - run: echo hi\n',
+                ),
+                (
+                    'inline-object-group',
+                    'name: BadObj\non: push\njobs:\n  mac:\n'
+                    '    env:\n      NOTE: "AF_ENABLE_DEDICATED_MACOS macos-15"\n'
+                    '    runs-on: { group: macos-release }\n'
+                    '    steps:\n      - run: echo hi\n',
+                ),
+                (
+                    'multiline-object-group',
+                    'name: BadMultiObj\non: push\njobs:\n  mac:\n'
+                    '    env:\n      NOTE: "AF_ENABLE_DEDICATED_MACOS macos-15"\n'
+                    '    runs-on:\n      group: macos-release\n'
+                    '    steps:\n      - run: echo hi\n',
+                ),
+                (
+                    'static-self-hosted-blocks-hosted-fallback',
+                    'name: BadMixed\non: push\njobs:\n  mac:\n'
+                    '    runs-on:\n'
+                    '      - self-hosted\n'
+                    "      - ${{ vars.AF_ENABLE_DEDICATED_MACOS == 'true' && 'macos-release' || 'macos-15' }}\n"
+                    '    steps:\n      - run: echo hi\n',
+                ),
+                (
+                    'unconditional-expression-with-decoy-env',
+                    'name: BadExpr\non: push\njobs:\n  mac:\n'
+                    '    env:\n      NOTE: "AF_ENABLE_DEDICATED_MACOS macos-15"\n'
+                    "    runs-on: ${{ 'macos-release' }}\n"
+                    '    steps:\n      - run: echo hi\n',
+                ),
+                (
+                    'comment-decoy-with-unconditional-runs-on',
+                    'name: BadComment\non: push\njobs:\n  mac:\n'
+                    '    # AF_ENABLE_DEDICATED_MACOS macos-15\n'
+                    '    runs-on: macos-release\n'
+                    '    steps:\n      - run: echo hi\n',
+                ),
+                (
+                    'four-space-indented-unconditional-group',
+                    'name: Bad4Space\non: push\njobs:\n    mac:\n'
+                    '        env:\n            NOTE: "AF_ENABLE_DEDICATED_MACOS macos-15"\n'
+                    '        runs-on:\n            group: macos-release\n'
+                    '        steps:\n            - run: echo hi\n',
+                ),
+            ):
+                bad_wf.write_text(bad_yaml, encoding='utf-8')
+                with self.assertRaises(DRILLS.DrillContractError, msg=f'expected fail for {label}'):
+                    DRILLS.verify_macos_workflow_failover_contract(root)
+
+            # 4c. 4-space-indented workflow with properly gated runs-on expression PASSES.
+            bad_wf.write_text(
+                'name: Good4Space\non: push\njobs:\n    mac:\n'
+                "        runs-on: ${{ vars.AF_ENABLE_DEDICATED_MACOS == 'true' && 'macos-release' || 'macos-15' }}\n"
+                '        steps:\n            - run: echo hi\n',
+                encoding='utf-8',
+            )
+            good4_res = DRILLS.verify_macos_workflow_failover_contract(root)
+            self.assertIn('dedicated-bad.yml', good4_res['macos_release_workflows_checked'])
+
+            # 4d. Benign YAML comment mentioning macos-release in an unrelated job MUST NOT cause a false failure.
+            bad_wf.write_text(
+                'name: BenignComment\non: push\njobs:\n  linux:\n'
+                '    # Note: macos-release is intentionally unused here\n'
+                '    runs-on: ubuntu-latest\n'
+                '    steps:\n      - run: echo hi\n',
+                encoding='utf-8',
+            )
+            comment_res = DRILLS.verify_macos_workflow_failover_contract(root)
+            self.assertNotIn('dedicated-bad.yml', comment_res['macos_release_workflows_checked'])
             bad_wf.unlink()
 
             # 5. Dropping aarch64-apple-darwin / macos-15 from afl-native-reference.yml MUST fail closed.
@@ -179,7 +265,8 @@ class NegativeDrillsContractTests(unittest.TestCase):
     def test_nt14_untrusted_pr_three_layer_trust_boundary(self):
         res = DRILLS.drill_untrusted_pr_trust_boundary()
         self.assertTrue(res['passed'])
-        self.assertEqual(res['cases_verified'], 18)
+        self.assertGreaterEqual(res['cases_verified'], 18)
+        self.assertEqual(res['cases_verified'], len(DRILLS._nt14_canonical_cases()))
 
         main_sha = 'a' * 40
         # Verify orchestration ref drift on workflow_run fails closed.
@@ -211,11 +298,18 @@ class NegativeDrillsContractTests(unittest.TestCase):
         self.assertFalse(allowed_missing_src_fork)
         self.assertIn('attestation_denied:requires_trusted_workflow_run_issuer', denials_missing_src_fork)
 
-        # Trusted release ref MUST NOT run on untrusted PR runner groups or unrecognized pools.
+        # Trusted release ref MUST NOT run on untrusted PR runner groups, prefix-spoofed/case-mangled
+        # macos-release names, or unrecognized pools.
         for bad_pool, expected_prefix in (
             ('macos-pr', 'runner_group_denied:trusted_build_cannot_use_untrusted_pr_pool_macos-pr'),
             ('ubuntu-pr', 'runner_group_denied:trusted_build_cannot_use_untrusted_pr_pool_ubuntu-pr'),
             ('custom-pool', 'runner_group_denied:trusted_build_cannot_use_unrecognized_custom-pool'),
+            ('macos-release-pr', 'runner_group_denied:trusted_build_cannot_use_unrecognized_macos-release-pr'),
+            (
+                'macos-release-untrusted',
+                'runner_group_denied:trusted_build_cannot_use_unrecognized_macos-release-untrusted',
+            ),
+            ('MACOS-RELEASE', 'runner_group_denied:trusted_build_cannot_use_unrecognized_MACOS-RELEASE'),
         ):
             ok_pool, den_pool = DRILLS.evaluate_trust_boundary_request(
                 {
@@ -225,8 +319,56 @@ class NegativeDrillsContractTests(unittest.TestCase):
                     'runner_group': bad_pool,
                 }
             )
-            self.assertFalse(ok_pool)
+            self.assertFalse(ok_pool, f'expected denial for trusted ref runner_group={bad_pool!r}')
             self.assertIn(expected_prefix, den_pool)
+
+        # Trusted attestation workflow_run MUST NOT write to untrusted cache namespaces.
+        for untrusted_ns in DRILLS.UNTRUSTED_CACHE_NAMESPACES:
+            ok_att_write, den_att_write = DRILLS.evaluate_trust_boundary_request(
+                {
+                    'event': 'workflow_run',
+                    'ref': 'refs/heads/main',
+                    'is_fork': False,
+                    'source_is_fork': False,
+                    'attestation_requested': True,
+                    'orchestration_ref': main_sha,
+                    'trusted_main_sha': main_sha,
+                    'cache_op': 'write',
+                    'cache_namespace': untrusted_ns,
+                }
+            )
+            self.assertFalse(ok_att_write, f'attestation workflow_run must not write {untrusted_ns!r}')
+            self.assertIn(
+                f'cache_write_denied:attestation_issuer_cannot_write_{untrusted_ns}',
+                den_att_write,
+            )
+
+        # Untrusted PR cache restore MUST enforce allowlist (reject unrecognized, permit allowlisted).
+        ok_pr_bad_restore, den_pr_bad_restore = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'pull_request',
+                'ref': 'refs/pull/42/merge',
+                'is_fork': True,
+                'runner_group': 'ubuntu-pr',
+                'cache_op': 'restore',
+                'cache_namespace': 'unrecognized-cache-ns',
+            }
+        )
+        self.assertFalse(ok_pr_bad_restore)
+        self.assertIn('cache_restore_denied:unrecognized_namespace_unrecognized-cache-ns', den_pr_bad_restore)
+
+        for allowed_pr_ns in ('untrusted-pr', 'cargo-mirror'):
+            ok_pr_restore, den_pr_restore = DRILLS.evaluate_trust_boundary_request(
+                {
+                    'event': 'pull_request',
+                    'ref': 'refs/pull/42/merge',
+                    'is_fork': True,
+                    'runner_group': 'ubuntu-pr',
+                    'cache_op': 'restore',
+                    'cache_namespace': allowed_pr_ns,
+                }
+            )
+            self.assertTrue(ok_pr_restore, den_pr_restore)
 
         # Trusted writer MUST NOT write to untrusted or unrecognized cache namespaces.
         for bad_ns in ('untrusted-pr', 'arbitrary-bucket'):
@@ -475,6 +617,12 @@ class NegativeDrillsContractTests(unittest.TestCase):
             self.assertTrue(rep['all_passed'], rep)
             self.assertTrue(rep['drills'][0]['selectors'][0]['passed'])
 
+    def _valid_nt13_builtin(self) -> dict:
+        return DRILLS.drill_macos_host_loss_failover(repo_root=REPO_ROOT)
+
+    def _valid_nt14_builtin(self) -> dict:
+        return DRILLS.drill_untrusted_pr_trust_boundary()
+
     def test_report_schema_validation_fails_closed_on_tampering(self):
         valid_partial = {
             'schema': DRILLS.REPORT_SCHEMA,
@@ -492,13 +640,32 @@ class NegativeDrillsContractTests(unittest.TestCase):
                     'title': 't',
                     'passed': True,
                     'selectors': [],
-                    'builtin': {'drill': 'macos_host_loss_failover', 'passed': True},
+                    'builtin': self._valid_nt13_builtin(),
                 }
             ],
         }
         DRILLS.validate_report(valid_partial, require_all_14=False)
         with self.assertRaises(DRILLS.DrillContractError):
             DRILLS.validate_report(valid_partial, require_all_14=True)
+
+        # Bare NT-13 stub claiming passed=True without invariant evidence MUST fail closed.
+        stub_nt13 = json.loads(json.dumps(valid_partial))
+        stub_nt13['drills'][0]['builtin'] = {'drill': 'macos_host_loss_failover', 'passed': True}
+        with self.assertRaises(DRILLS.DrillContractError):
+            DRILLS.validate_report(stub_nt13, require_all_14=False)
+
+        # Genuinely failed NT-13 builtin with passed=False and error string validates as a failing report.
+        failed_nt13 = json.loads(json.dumps(valid_partial))
+        failed_nt13['passed_drills'] = 0
+        failed_nt13['failed_drills'] = 1
+        failed_nt13['all_passed'] = False
+        failed_nt13['drills'][0]['passed'] = False
+        failed_nt13['drills'][0]['builtin'] = {
+            'drill': 'macos_host_loss_failover',
+            'passed': False,
+            'error': 'simulated failure',
+        }
+        DRILLS.validate_report(failed_nt13, require_all_14=False)
 
         bad_summary = {**valid_partial, 'all_passed': False}
         with self.assertRaises(DRILLS.DrillContractError):
@@ -571,7 +738,12 @@ class NegativeDrillsContractTests(unittest.TestCase):
                         'duration_s': 0.01,
                     }
                 )
-            builtin = {'drill': d.builtin_drill, 'passed': True} if d.builtin_drill else None
+            if d.builtin_drill == 'macos_host_loss_failover':
+                builtin = self._valid_nt13_builtin()
+            elif d.builtin_drill == 'untrusted_pr_trust_boundary':
+                builtin = self._valid_nt14_builtin()
+            else:
+                builtin = None
             drill_entries.append(
                 {
                     'drill_id': d.drill_id,
@@ -696,6 +868,52 @@ class NegativeDrillsContractTests(unittest.TestCase):
         bad_blockers['drills'][0]['blockers'] = ['B9']
         with self.assertRaises(DRILLS.DrillContractError):
             DRILLS.validate_report(bad_blockers, require_all_14=True)
+
+        # 15. Tampered NT-13 builtin invariant evidence MUST fail closed.
+        for mutate_label, mutate_fn in (
+            ('nt13_dropped_required_tests', lambda b: b.__setitem__('dropped_required_tests', 4)),
+            ('nt13_unwiped_pr_reuse_false', lambda b: b.__setitem__('unwiped_pr_reuse_refused', False)),
+            ('nt13_scenarios_zero', lambda b: b.__setitem__('scenarios_verified', 0)),
+            ('nt13_missing_workflow_checks', lambda b: b.pop('workflow_checks')),
+            (
+                'nt13_fallback_unverified',
+                lambda b: b['workflow_checks'].__setitem__('macos_release_fallback_verified', False),
+            ),
+            ('nt13_bad_rollback_pool', lambda b: b.__setitem__('rollback_pool', 'ubuntu-latest')),
+        ):
+            tampered_nt13 = json.loads(json.dumps(wt_rep))
+            mutate_fn(tampered_nt13['drills'][12]['builtin'])
+            with self.assertRaises(DRILLS.DrillContractError, msg=f'expected fail for {mutate_label}'):
+                DRILLS.validate_report(tampered_nt13, require_all_14=True)
+
+        # 16. Tampered NT-14 builtin invariant evidence MUST fail closed.
+        for mutate_label, mutate_fn in (
+            ('nt14_cases_zero', lambda b: (b.__setitem__('cases_verified', 0), b.__setitem__('outcomes', []))),
+            ('nt14_count_mismatch', lambda b: b['outcomes'].pop()),
+            (
+                'nt14_duplicate_case_padding',
+                lambda b: b['outcomes'].__setitem__(0, dict(b['outcomes'][1])),
+            ),
+            (
+                'nt14_flipped_allowed',
+                lambda b: (
+                    b['outcomes'][0].__setitem__('allowed', True),
+                    b['outcomes'][0].__setitem__('denials', []),
+                ),
+            ),
+            (
+                'nt14_missing_expected_denial',
+                lambda b: b['outcomes'][0].__setitem__('denials', ['unrelated_denial']),
+            ),
+            (
+                'nt14_bare_stub',
+                lambda b: (b.clear(), b.update({'drill': 'untrusted_pr_trust_boundary', 'passed': True})),
+            ),
+        ):
+            tampered_nt14 = json.loads(json.dumps(wt_rep))
+            mutate_fn(tampered_nt14['drills'][13]['builtin'])
+            with self.assertRaises(DRILLS.DrillContractError, msg=f'expected fail for {mutate_label}'):
+                DRILLS.validate_report(tampered_nt14, require_all_14=True)
 
     def test_cli_list_run_builtin_and_only_nt13_worktree_roundtrip(self):
         env = os.environ.copy()
