@@ -3,15 +3,21 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
-    io::{ErrorKind, Read, Write},
-    net::{IpAddr, TcpStream, ToSocketAddrs},
+    io::Read,
     path::{Component, Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Instant,
+};
+#[cfg(target_os = "linux")]
+use std::{
+    io::{ErrorKind, Write},
+    net::{IpAddr, TcpStream, ToSocketAddrs},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use af_connector::Error;
@@ -30,6 +36,7 @@ const DIR_REF_MEDIA: &str = "application/vnd.afl.fs-dir+json";
 pub(super) struct MaterializedWorkspace {
     _root: TempDir,
     pub(super) root_path: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) cwd: PathBuf,
     expected_digest: String,
 }
@@ -133,6 +140,7 @@ pub(super) fn build_confined_command(
 // (path_prefix, upstream_host) routes, requiring a random per-attempt bearer nonce and
 // enforcing strict per-attempt request/byte/token accounting.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) enum MediatedPathMatch {
     /// Exact normalized path match (no descendant segments allowed).
     Exact(&'static str),
@@ -169,6 +177,7 @@ impl MediatedPathMatch {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct MediatedRoute {
     pub(super) method: &'static str,
     pub(super) path: MediatedPathMatch,
@@ -557,6 +566,7 @@ fn parse_broker_usage_settlement(
     Some(tot)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct CredentialMediation<'a> {
     pub(super) host_secret_path: &'a Path,
     pub(super) placeholder_token: String,
@@ -589,6 +599,7 @@ pub(super) fn generate_attempt_broker_token() -> Result<String, Error> {
     Ok(format!("af-broker-{hex}"))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct NativeCliConfinement<'a> {
     pub(super) ro_binds: &'a [&'a Path],
     pub(super) ro_bind_mappings: &'a [(PathBuf, PathBuf)],
@@ -2445,6 +2456,7 @@ pub(super) fn build_native_cli_confined_command(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn build_confined_command_raw(
     program: &Path,
     workspace: &MaterializedWorkspace,
