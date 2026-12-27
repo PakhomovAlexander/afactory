@@ -17,6 +17,56 @@ fn reject(source: &str, expected: &str) {
     );
 }
 
+#[test]
+fn annotated_tuple_resolves_empty_literals() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_tuple {
+  let pair: (List<Int>, Optional<Text>) = ([], none)
+}
+"#,
+    );
+    assert_eq!(
+        artifact.ir.opcodes[0].operands["ty"],
+        serde_json::json!({
+            "kind": "tuple",
+            "value": [
+                {"kind": "list", "value": {"kind": "scalar", "value": "Int"}},
+                {"kind": "optional", "value": {"kind": "scalar", "value": "Text"}}
+            ]
+        })
+    );
+}
+
+#[test]
+fn annotation_preserves_the_inferred_type_of_empty_indexing() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_index {
+  let inferred = [][0]
+  let x: Int = [][0]
+}
+"#,
+    );
+    let ops = &artifact.ir.opcodes;
+    assert_eq!(ops[0].operands["ty"], serde_json::json!({"kind": "empty"}));
+    assert_eq!(ops[0].operands, ops[1].operands);
+}
+
+#[test]
+fn branch_literals_follow_git_name_rules() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow branch_names {
+  let branch_name: git.Branch = "feature/-v1"
+}
+"#;
+    verify(source);
+    for name in ["HEAD", "-feature"] {
+        reject(&source.replace("feature/-v1", name), "E0201");
+    }
+}
+
 fn tagged() -> String {
     MISSING.replace(
         "choice: [\"ok\"]",

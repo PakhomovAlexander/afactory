@@ -50,15 +50,24 @@ fn refined_string_inputs_follow_their_domain() {
         "slug": "release-2",
         "date": "2000-02-29"
     });
-    let mut inputs = vec![(valid.clone(), true)];
+    let mut nested_hyphen = valid.clone();
+    nested_hyphen["branch_name"] = json!("feature/-v1");
+    let mut inputs = vec![(valid.clone(), true), (nested_hyphen, true)];
+    let longest_label = format!("a@{}.org", "é".repeat(57));
     let longest_local = format!("{}@example.org", "é".repeat(32));
-    for email in ["É.a!#$%&'*+/=?^_`{|}~-@example.org", longest_local.as_str()] {
+    for email in [
+        "É.a!#$%&'*+/=?^_`{|}~-@example.org",
+        longest_label.as_str(),
+        longest_local.as_str(),
+    ] {
         let mut case = valid.clone();
         case["email"] = json!(email);
         inputs.push((case, true));
     }
     let too_long_local = format!("{}a@example.org", "é".repeat(32));
+    let too_long_idn_label = format!("a@{}.org", "é".repeat(58));
     for (field, invalid) in [
+        ("branch_name", "HEAD"),
         ("branch_name", "-feature"),
         ("branch_name", "feature.lock"),
         ("email", "user@"),
@@ -68,6 +77,7 @@ fn refined_string_inputs_follow_their_domain() {
         ("email", "a..b@example.org"),
         ("email", "ab.@example.org"),
         ("email", too_long_local.as_str()),
+        ("email", too_long_idn_label.as_str()),
         ("slug", "Release"),
         ("date", "1900-02-29"),
     ] {
