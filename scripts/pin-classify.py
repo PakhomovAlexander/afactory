@@ -2,7 +2,7 @@
 """Independently controlled trusted Pin diff classifier and changed-Pin verifier (B7).
 
 Designed to run strictly from the trusted base branch checkout (e.g. pull_request_target
-at github.event.pull_request.base.sha or merge_group at base_sha), inspecting candidate
+at github.sha or merge_group at merge_group.base_sha), inspecting candidate
 commits ONLY as immutable Git objects via `git diff --raw --no-renames --no-ext-diff -z`
 and `git cat-file blob` — never checking out or executing candidate code.
 

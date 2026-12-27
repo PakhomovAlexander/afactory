@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.parse
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -887,7 +888,14 @@ def _evaluate_pr_reports(snapshot):
     return {"state": "failure", "reasons": [f"unsupported event_kind: {event_kind!r}"]}
 
 
-def evaluate_gate_verdict(snapshot, *, previous_state=None, event_generation=None, trigger_job_status=None):
+def evaluate_gate_verdict(
+    snapshot,
+    *,
+    previous_state=None,
+    event_generation=None,
+    trigger_job_status=None,
+    expected_head_sha=None,
+):
     """Deterministically evaluate `ci / gate-verdict` for PR or merge_group with generation fencing."""
     mode = parse_verdict_mode(snapshot.get("mode"))
     repo = snapshot.get("repository", "")
@@ -898,6 +906,9 @@ def evaluate_gate_verdict(snapshot, *, previous_state=None, event_generation=Non
         raise ValueError("gate verdict requires a full commit head_sha")
     if event_kind not in ("pull_request", "merge_group"):
         raise ValueError(f"unsupported event_kind: {event_kind!r}")
+    eff_expected = expected_head_sha or snapshot.get("expected_head_sha") or ""
+    if eff_expected and not SHA_RE.fullmatch(eff_expected):
+        raise ValueError(f"invalid expected_head_sha: {eff_expected!r}")
 
     if mode == "disabled":
         return {
@@ -913,6 +924,28 @@ def evaluate_gate_verdict(snapshot, *, previous_state=None, event_generation=Non
             "conclusion": None,
             "stale_generation_rejected": False,
             "reasons": ["AF_ENABLE_CANONICAL_VERDICT=false (rollback mode; legacy checks active)"],
+        }, previous_state
+
+    if snapshot.get("head_sha_drifted") or (eff_expected and head_sha != eff_expected):
+        return {
+            "schema": VERDICT_SCHEMA,
+            "check_name": CHECK_RUN_NAME,
+            "enabled": True,
+            "mode": mode,
+            "repository": repo,
+            "event_kind": event_kind,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "expected_head_sha": eff_expected or None,
+            "head_sha_drifted": True,
+            "status": "skipped",
+            "conclusion": None,
+            "publish_allowed": False,
+            "stale_generation_rejected": False,
+            "reasons": [
+                f"live candidate head_sha ({head_sha}) drifted from expected concurrency SHA "
+                f"({eff_expected or 'unknown'}); skipping publish"
+            ],
         }, previous_state
 
     # Check fence BEFORE advancing if an explicit older generation arrived late.
@@ -1213,13 +1246,42 @@ def _is_pin_surface_path(path):
     return False
 
 
-def _check_base_ancestry(repo, run_base_sha, target_base_sha, *, api_caller=None, check_pin_surface=False):
-    """Verify whether `run_base_sha` is equal to or a true ancestor of `target_base_sha`.
+def _compare_touched_pin_surface(compare):
+    files = compare.get("files")
+    if isinstance(files, list):
+        if len(files) >= 300:
+            return True
+        for entry in files:
+            if not isinstance(entry, dict):
+                return True
+            if _is_pin_surface_path(entry.get("filename")) or _is_pin_surface_path(
+                entry.get("previous_filename")
+            ):
+                return True
+        return False
+    return bool(compare.get("pin_surface_changed"))
 
-    When `main` advances from M1 to M2 after a `pull_request_target` workflow ran on M1,
-    `compare/M1...M2` reports `status in ("ahead", "identical")` with M1 as an ancestor of M2.
-    Diverged/behind/retargeted bases fail closed. When `check_pin_surface=True`, also detect
-    whether M1..M2 modified pin, changelog, release key, or trusted policy paths.
+
+def _check_base_ancestry(
+    repo,
+    run_base_sha,
+    target_base_sha,
+    *,
+    base_ref="",
+    api_caller=None,
+    check_pin_surface=False,
+):
+    """Verify whether `run_base_sha` has valid base-branch ancestry with `target_base_sha`.
+
+    Handles both normal base-branch advancement directions on `pull_request_target`:
+    1. `run_base_sha` (`M1`) is an ancestor of `target_base_sha` (`M2`): `compare/M1...M2`
+       returns `status in ("ahead", "identical")`. When `check_pin_surface=True`, detects
+       whether `M1..M2` modified pin, changelog, release key, or trusted policy paths.
+    2. `run_base_sha` (`github.sha`, `M2`) is ahead of a lagging cached `live_pr["base"]["sha"]`
+       (`M1`): `compare/M2...M1` returns `status == "behind"` (`M1` is an ancestor of `M2`).
+       We additionally verify `compare/M2...{base_ref}` returns `status in ("ahead", "identical")`
+       proving `M2` lies on the live base branch, and check `M2..base_ref` for pin-surface edits.
+    Diverged/retargeted/unverified bases fail closed.
     """
     if not target_base_sha or run_base_sha == target_base_sha:
         return {"valid": True, "pin_surface_changed": False}
@@ -1230,27 +1292,30 @@ def _check_base_ancestry(repo, run_base_sha, target_base_sha, *, api_caller=None
         compare = caller(f"repos/{repo}/compare/{run_base_sha}...{target_base_sha}")
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return {"valid": False, "pin_surface_changed": True}
-    if not isinstance(compare, dict) or compare.get("status") not in ("ahead", "identical"):
+    if not isinstance(compare, dict):
         return {"valid": False, "pin_surface_changed": True}
-    pin_surface_changed = False
-    if check_pin_surface:
-        files = compare.get("files")
-        if isinstance(files, list):
-            if len(files) >= 300:
-                pin_surface_changed = True
-            else:
-                for entry in files:
-                    if not isinstance(entry, dict):
-                        pin_surface_changed = True
-                        break
-                    if _is_pin_surface_path(entry.get("filename")) or _is_pin_surface_path(
-                        entry.get("previous_filename")
-                    ):
-                        pin_surface_changed = True
-                        break
-        elif compare.get("pin_surface_changed"):
-            pin_surface_changed = True
-    return {"valid": True, "pin_surface_changed": pin_surface_changed}
+    status = compare.get("status")
+    if status in ("ahead", "identical"):
+        pin_surface_changed = _compare_touched_pin_surface(compare) if check_pin_surface else False
+        return {"valid": True, "pin_surface_changed": pin_surface_changed}
+    if status == "behind" and compare.get("ahead_by") in (None, 0):
+        normalized_ref = (base_ref or "").removeprefix("refs/heads/").strip()
+        if not normalized_ref:
+            return {"valid": False, "pin_surface_changed": True}
+        encoded_ref = urllib.parse.quote(normalized_ref, safe="")
+        try:
+            ref_compare = caller(f"repos/{repo}/compare/{run_base_sha}...{encoded_ref}")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            return {"valid": False, "pin_surface_changed": True}
+        if not isinstance(ref_compare, dict) or ref_compare.get("status") not in ("ahead", "identical"):
+            return {"valid": False, "pin_surface_changed": True}
+        pin_surface_changed = (
+            _compare_touched_pin_surface(ref_compare)
+            if (check_pin_surface and ref_compare.get("status") == "ahead")
+            else False
+        )
+        return {"valid": True, "pin_surface_changed": pin_surface_changed}
+    return {"valid": False, "pin_surface_changed": True}
 
 
 def _normalize_pr_state(live_pr):
@@ -1328,6 +1393,7 @@ def _latest_pr_target_run(
                 repo,
                 run.get("head_sha") or "",
                 pr_base_sha or "",
+                base_ref=pr_base_ref,
                 api_caller=caller,
                 check_pin_surface=check_pin_surface,
             )
@@ -1530,18 +1596,25 @@ def _collect_merge_group_snapshot(
             entry["direct_commits"].add(sha)
 
     covered_shas = set()
+    stack = []
     for info in qualified_prs.values():
-        covered_shas.update(info["direct_commits"])
-        stack = [info["head_sha"]] if info["head_sha"] in commits_by_sha else []
-        while stack:
-            cur = stack.pop()
-            if cur in covered_shas:
-                continue
-            covered_shas.add(cur)
-            for parent in commits_by_sha[cur].get("parents") or []:
-                psha = parent.get("sha") if isinstance(parent, dict) else None
-                if psha in commits_by_sha and psha not in covered_shas:
-                    stack.append(psha)
+        for sha in info["direct_commits"]:
+            if sha in commits_by_sha:
+                stack.append(sha)
+            else:
+                covered_shas.add(sha)
+        head = info["head_sha"]
+        if head in commits_by_sha:
+            stack.append(head)
+    while stack:
+        cur = stack.pop()
+        if cur in covered_shas:
+            continue
+        covered_shas.add(cur)
+        for parent in commits_by_sha[cur].get("parents") or []:
+            psha = parent.get("sha") if isinstance(parent, dict) else None
+            if psha in commits_by_sha and psha not in covered_shas:
+                stack.append(psha)
 
     # Spine merge commits are covered ONLY when every non-first parent is covered (and first parent
     # is base_sha or covered). Unattributed merge commits remain unmapped and fail closed.
@@ -1974,13 +2047,28 @@ def collect_live_snapshot(
     event_name="",
     fast_path_enabled=False,
     mode="shadow",
+    expected_head_sha=None,
     api_caller=None,
     artifact_loader=None,
 ):
     caller = api_caller or _gh_api_json
     loader = artifact_loader or (lambda r, rid, name, fn: _download_json_artifact(r, rid, name, fn, api_caller=caller))
+    if expected_head_sha and not SHA_RE.fullmatch(expected_head_sha):
+        raise ValueError(f"invalid expected_head_sha: {expected_head_sha!r}")
     payload = json.loads(Path(event_path).read_bytes().decode("utf-8"))
     target = _resolve_event_target(repo, payload, event_name=event_name, api_caller=caller)
+
+    if expected_head_sha and target["head_sha"] != expected_head_sha:
+        return {
+            "repository": repo,
+            "event_kind": target["kind"],
+            "base_sha": target.get("base_sha") or ((target.get("live_pr") or {}).get("base") or {}).get("sha") or "",
+            "head_sha": target["head_sha"],
+            "expected_head_sha": expected_head_sha,
+            "head_sha_drifted": True,
+            "mode": mode,
+            "fast_path_enabled": fast_path_enabled,
+        }
 
     if target["kind"] == "merge_group":
         mg_head = target["head_sha"]
@@ -2127,6 +2215,20 @@ def _select_patchable_check_run(check_runs, target_status):
     return None
 
 
+def _extra_active_managed_check_runs(check_runs, selected_id):
+    """Return any extra active managed `ci / gate-verdict` check-runs beyond `selected_id`."""
+    return sorted(
+        [
+            cr
+            for cr in check_runs
+            if _is_managed_check_run(cr)
+            and cr.get("status") != "completed"
+            and cr["id"] != selected_id
+        ],
+        key=lambda cr: cr["id"],
+    )
+
+
 def publish_check_run(
     repo,
     verdict,
@@ -2137,7 +2239,9 @@ def publish_check_run(
     recheck_live_generation=False,
     api_caller=None,
 ):
-    """Publish `ci / gate-verdict` via GitHub Checks API (no-op if disabled or stale)."""
+    """Publish `ci / gate-verdict` via GitHub Checks API (no-op if disabled, drifted, or stale)."""
+    if verdict.get("head_sha_drifted"):
+        return {"published": False, "reason": "head_sha_drifted"}
     if not verdict.get("enabled") or not verdict.get("publish_allowed"):
         return {"published": False, "reason": "disabled_or_fenced"}
     caller = api_caller or _gh_api_json
@@ -2215,12 +2319,41 @@ def publish_check_run(
             method="PATCH",
             body=patch_body,
         )
-        return {
+        reconciled_ids = []
+        extra_active = _extra_active_managed_check_runs(existing_runs, patch_target["id"])
+        for extra in extra_active:
+            if verdict["status"] == "completed" and verdict.get("conclusion") is not None:
+                reconcile_body = patch_body
+            else:
+                reconcile_output = {
+                    "title": f"Superseded duplicate {CHECK_RUN_NAME} check-run",
+                    "summary": f"Superseded by active {CHECK_RUN_NAME} check-run #{patch_target['id']}.",
+                }
+                if isinstance(gen_state, dict):
+                    reconcile_output["text"] = encode_generation_state_marker(gen_state)
+                reconcile_body = {
+                    "name": CHECK_RUN_NAME,
+                    "status": "completed",
+                    "conclusion": "neutral",
+                    "output": reconcile_output,
+                }
+                if gen is not None:
+                    reconcile_body["external_id"] = f"af-gate-verdict:gen:{gen}"
+            caller(
+                f"repos/{repo}/check-runs/{extra['id']}",
+                method="PATCH",
+                body=reconcile_body,
+            )
+            reconciled_ids.append(extra["id"])
+        result = {
             "published": True,
             "method": "PATCH",
             "check_run_id": response.get("id", patch_target["id"]),
             "payload": patch_body,
         }
+        if reconciled_ids:
+            result["reconciled_check_run_ids"] = reconciled_ids
+        return result
     response = caller(f"repos/{repo}/check-runs", method="POST", body=payload)
     return {
         "published": True,
@@ -2245,6 +2378,11 @@ def main(argv=None):
         p.add_argument("--trigger-job-status", default=None, help="optional workflow_job status")
         p.add_argument("--mode", default=None, help="override AF_ENABLE_CANONICAL_VERDICT (disabled|shadow|enforcing)")
         p.add_argument("--fast-path-enabled", default=None, help="override AF_ENABLE_PIN_FAST_PATH")
+        p.add_argument(
+            "--expected-head-sha",
+            default="",
+            help="expected candidate head SHA serialized by the concurrency group; no-op if live target drifted",
+        )
         p.add_argument("--output", help="write af.gate-verdict/1 JSON to path")
         if cmd == "publish":
             p.add_argument("--dry-run", action="store_true", help="do not call GitHub Checks API")
@@ -2305,6 +2443,10 @@ def main(argv=None):
         if args.fast_path_enabled is not None
         else parse_bool(os.environ.get("AF_ENABLE_PIN_FAST_PATH"), default=False)
     )
+    expected_head_sha = (args.expected_head_sha or "").strip() or None
+    if expected_head_sha and not SHA_RE.fullmatch(expected_head_sha):
+        raise ValueError(f"invalid --expected-head-sha: {expected_head_sha!r}")
+
     if args.snapshot:
         snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
         if args.mode is not None:
@@ -2315,7 +2457,12 @@ def main(argv=None):
         if not args.repo:
             raise ValueError("live collection requires --repo or GITHUB_REPOSITORY")
         snapshot = collect_live_snapshot(
-            args.repo, args.event, event_name=args.event_name, fast_path_enabled=fast_path, mode=mode
+            args.repo,
+            args.event,
+            event_name=args.event_name,
+            fast_path_enabled=fast_path,
+            mode=mode,
+            expected_head_sha=expected_head_sha,
         )
     else:
         raise ValueError("specify either --snapshot or --event")
@@ -2323,10 +2470,15 @@ def main(argv=None):
     previous_state = None
     state_path = Path(args.state_file) if args.state_file else None
     target_repo = args.repo or snapshot.get("repository", "")
+    drifted = bool(
+        snapshot.get("head_sha_drifted")
+        or (expected_head_sha and snapshot.get("head_sha") != expected_head_sha)
+    )
     if state_path and state_path.exists():
         previous_state = json.loads(state_path.read_text(encoding="utf-8"))
     elif (
-        args.command == "publish"
+        not drifted
+        and args.command == "publish"
         and not args.dry_run
         and args.event
         and target_repo
@@ -2339,8 +2491,9 @@ def main(argv=None):
         previous_state=previous_state,
         event_generation=args.event_generation,
         trigger_job_status=args.trigger_job_status,
+        expected_head_sha=expected_head_sha,
     )
-    if state_path and new_state is not None:
+    if state_path and new_state is not None and not verdict.get("head_sha_drifted"):
         state_path.parent.mkdir(parents=True, exist_ok=True)
         state_path.write_text(json.dumps(new_state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 

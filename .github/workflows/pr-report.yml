@@ -183,7 +183,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Fetch pull request commits as Git objects only
@@ -199,7 +199,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           AFL_VERDICT: ${{ needs.afl-report.outputs.verdict }}
           AFL_SIGNED_SHA256: ${{ needs.afl-report.outputs.afl_signed_sha256 }}
@@ -213,11 +213,12 @@ jobs:
               ;;
           esac
           gh api "repos/$REPO/pulls/$NUMBER" > "$RUNNER_TEMP/live-pr.json"
-          python3 -I - "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/live-pr.json" "$RUNNER_TEMP/live-event.json" "$RUNNER_TEMP/live-body.md" "$RUNNER_TEMP/receipt-meta.env" "$AFL_VERDICT" "$AFL_SIGNED_SHA256" <<'PY'
+          python3 -I - "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/live-pr.json" "$RUNNER_TEMP/live-event.json" "$RUNNER_TEMP/live-body.md" "$RUNNER_TEMP/receipt-meta.env" "$AFL_VERDICT" "$AFL_SIGNED_SHA256" "$BASE_SHA" <<'PY'
           import hashlib, importlib.util, json, pathlib, sys
           event = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
           live = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
           afl_verdict, afl_signed_sha256 = sys.argv[6], sys.argv[7]
+          checked_base_sha = sys.argv[8] if len(sys.argv) > 8 and sys.argv[8] else event['pull_request']['base']['sha']
           ev_pr = event['pull_request']
           if live['number'] != ev_pr['number']:
               raise SystemExit('PR number differs from event payload')
@@ -242,9 +243,9 @@ jobs:
                   raise SystemExit('signed AFL envelope changed after afl-report verification')
           elif afl_mod.MARKER in live_body:
               raise SystemExit('unverified AFL run report marker appeared after afl-report check')
-          # Base branch may advance while PR report runs; pin checked-out event base.sha for diff check.
+          # Pin checked-out trusted base commit (`github.sha`) for diff check and receipt binding.
           checked_pr = dict(live)
-          checked_pr['base'] = {**live['base'], 'sha': ev_pr['base']['sha']}
+          checked_pr['base'] = {**live['base'], 'sha': checked_base_sha}
           live_event = {'pull_request': checked_pr, 'repository': event.get('repository', {})}
           pathlib.Path(sys.argv[3]).write_text(json.dumps(live_event), encoding='utf-8')
           pathlib.Path(sys.argv[4]).write_text(live_body, encoding='utf-8', newline='')

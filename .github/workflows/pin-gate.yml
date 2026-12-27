@@ -1,7 +1,7 @@
 # Independently controlled trusted Pin diff classifier and changed-Pin verifier (B7).
 #
-# Runs strictly from the trusted base branch checkout (`pull_request_target` at base SHA or
-# `merge_group` at base SHA). Candidate commits are fetched as Git objects only and are never
+# Runs strictly from the trusted base branch checkout (`pull_request_target` at `github.sha` or
+# `merge_group` at `merge_group.base_sha`). Candidate commits are fetched as Git objects only and are never
 # checked out or executed. Every changed release pin undergoes unconditional minisign and
 # published GitHub Release asset reconciliation regardless of `AF_ENABLE_PIN_FAST_PATH`,
 # which controls only whether extra workspace build steps are skipped for proven pin-only diffs.
@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Fetch candidate commit as Git objects only (never checked out or run)
@@ -69,11 +69,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           AF_ENABLE_PIN_FAST_PATH: ${{ vars.AF_ENABLE_PIN_FAST_PATH || 'false' }}
           AF_PIN_PUBLISHED_REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.sha }}
         run: |
           set -euo pipefail
           python3 -I scripts/pin-classify.py \
             --event "$GITHUB_EVENT_PATH" \
             --event-name "$GITHUB_EVENT_NAME" \
+            --base "$BASE_SHA" \
             --published-repo "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" \

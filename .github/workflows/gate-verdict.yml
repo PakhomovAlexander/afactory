@@ -78,10 +78,12 @@ jobs:
           AF_ENABLE_CANONICAL_VERDICT: ${{ vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow' }}
           AF_ENABLE_PIN_FAST_PATH: ${{ vars.AF_ENABLE_PIN_FAST_PATH || 'false' }}
           EVENT_NAME: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ needs.resolve-candidate.outputs.candidate_sha }}
         run: |
           set -euo pipefail
           python3 -I scripts/publish-gate-verdict.py publish \
             --event "$GITHUB_EVENT_PATH" \
             --event-name "$EVENT_NAME" \
             --repo "$GITHUB_REPOSITORY" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
             --output "$RUNNER_TEMP/gate-verdict.json"
