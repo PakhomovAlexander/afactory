@@ -1198,6 +1198,55 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         verified_full = ra.verify_producing_jobs(full_jobs, req_full, 1)
         self.assertEqual(len(verified_full), len(req_full))
 
+        # 6. Fast-profile run where GitHub Actions reports unselected conditional telemetry smokes
+        #    as conclusion='skipped' with empty labels -> MUST succeed; if perf IS selected or an
+        #    unselected conditional job failed, verify_producing_jobs MUST still fail closed.
+        fast_with_skipped_smokes = {
+            1: [
+                *linux_only_jobs[1],
+                {'id': 20, 'name': 'validation / base (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 21, 'name': 'validation / class functional (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 22, 'name': 'validation / class e2e (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 23, 'name': 'validation / class uix (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 25, 'name': 'validation / check (macos-latest)', 'status': 'completed', 'conclusion': 'success',
+                 'labels': ['macos-latest']},
+                {'id': 26, 'name': 'validation / telemetry-build-smoke', 'status': 'completed', 'conclusion': 'skipped',
+                 'labels': []},
+                {'id': 27, 'name': 'validation / telemetry-runtime-smoke', 'status': 'completed', 'conclusion': 'skipped',
+                 'labels': []},
+            ]
+        }
+        req_fast, _, matrix_fast = ra.derive_producer_job_inputs(
+            fast_with_skipped_smokes, 1, TARGETS, ['functional', 'e2e', 'uix']
+        )
+        self.assertNotIn('validation / telemetry-build-smoke', req_fast)
+        self.assertNotIn('validation / telemetry-runtime-smoke', req_fast)
+        self.assertEqual(
+            matrix_fast,
+            {'Linux': ['e2e', 'functional', 'uix'], 'macOS': ['e2e', 'functional', 'uix']},
+        )
+        verified_fast = ra.verify_producing_jobs(fast_with_skipped_smokes, req_fast, 1)
+        self.assertEqual(len(verified_fast), len(req_fast))
+
+        # Unselected conditional job with conclusion='failure' MUST still be retained and fail closed.
+        fast_failed_unselected = {
+            1: [
+                *(j for j in fast_with_skipped_smokes[1] if j['id'] != 26),
+                {'id': 26, 'name': 'validation / telemetry-build-smoke', 'status': 'completed', 'conclusion': 'failure',
+                 'labels': ['ubuntu-latest']},
+            ]
+        }
+        req_failed_unselected, _, _ = ra.derive_producer_job_inputs(
+            fast_failed_unselected, 1, TARGETS, ['functional', 'e2e', 'uix']
+        )
+        self.assertIn('validation / telemetry-build-smoke', req_failed_unselected)
+        with self.assertRaisesRegex(ra.AttestationError, 'job_not_successful'):
+            ra.verify_producing_jobs(fast_failed_unselected, req_failed_unselected, 1)
+
     def test_resolve_candidate_prs_hydrates_labels_from_pulls_endpoint(self):
         # GitHub's GET /actions/runs/{id} returns pull_requests stubs WITHOUT `labels`.
         calls = []

@@ -318,6 +318,7 @@ def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_target
         raise AttestationError(f'invalid required_platforms: {required_platforms!r}')
 
     all_names = set()
+    observed_by_name = {}
     latest_by_name = {}
     for attempt in range(1, current_attempt + 1):
         jobs = jobs_by_attempt.get(attempt)
@@ -328,8 +329,10 @@ def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_target
         for job in jobs:
             if not isinstance(job, dict) or not isinstance(job.get('name'), str) or not job['name']:
                 raise AttestationError(f'malformed job entry in attempt {attempt}')
-            all_names.add(job['name'])
-            latest_by_name[job['name']] = (attempt, job)
+            name = job['name']
+            all_names.add(name)
+            observed_by_name.setdefault(name, []).append(job)
+            latest_by_name[name] = (attempt, job)
     if not all_names:
         raise AttestationError('no producing jobs observed across attempts')
 
@@ -426,7 +429,31 @@ def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_target
         raise AttestationError(
             'no_verified_platform_classes: no platform completed base, check, and required class validation jobs'
         )
-    return sorted(all_names | required_validation_names), job_id_by_target, verified_matrix
+
+    # GitHub Actions returns unselected conditional validation jobs (telemetry smokes on
+    # non-perf runs, container-probes on non-e2e runs) with conclusion='skipped'. Exclude
+    # them only when unselected AND skipped in every observed attempt; any failed/executed
+    # job or skipped required job is always retained so verification fails closed.
+    unselected_conditional_base_names = set()
+    if 'e2e' not in selected:
+        unselected_conditional_base_names.add('container-probes')
+    if 'perf' not in selected:
+        unselected_conditional_base_names.update(('telemetry-build-smoke', 'telemetry-runtime-smoke'))
+
+    retained_observed_names = set()
+    for name in all_names:
+        base_name = (
+            name[len(VALIDATION_CALLER_PREFIX):]
+            if name.startswith(VALIDATION_CALLER_PREFIX)
+            else name
+        )
+        if (base_name in unselected_conditional_base_names
+                and all(j.get('status') == 'completed' and j.get('conclusion') == 'skipped'
+                        for j in observed_by_name[name])):
+            continue
+        retained_observed_names.add(name)
+
+    return sorted(retained_observed_names | required_validation_names), job_id_by_target, verified_matrix
 
 
 def resolve_candidate_prs(run_metadata, repository, candidate_sha, *, api_get=None):
