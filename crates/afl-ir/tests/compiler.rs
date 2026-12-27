@@ -139,18 +139,24 @@ workflow coercion_trust {{
 }
 
 #[test]
-fn widening_a_none_reference_preserves_continuation_trust() {
-    let artifact = verify(
-        r#"afl 1
-workflow none_coercion_trust {
-  inputs { flag: Bool }
-  let n = branch in.flag {
-    true => { emit none }
-    else => { emit none }
-  }
-  let widened: Optional<Int | Text> = n
+fn widening_an_empty_reference_preserves_continuation_trust() {
+    for (empty, target) in [("none", "Optional<Int | Text>"), ("[]", "List<Int | Text>")] {
+        let artifact = verify(&format!(
+            r#"afl 1
+workflow empty_coercion_trust {{
+  inputs {{ flag: Bool }}
+  let n = branch in.flag {{
+    true => {{ emit {empty} }}
+    else => {{ emit {empty} }}
+  }}
+  let widened: {target} = n
   let later = true
-  outputs { continued: later }
+  outputs {{ continued: later }}
+}}
+"#
+        ));
+        assert_eq!(artifact.ir.outputs[0]["value"]["trust"], "Top", "{empty}");
+    }
 }
 "#,
     );

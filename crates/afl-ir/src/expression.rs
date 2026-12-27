@@ -746,7 +746,11 @@ fn coercion_can_fail(from: &Type, to: &Type) -> bool {
                 != 1
         }
         (_, Type::Union(variants)) => union_coercion_can_fail(from, variants),
-        (Type::Optional(item), Type::Optional(_)) if **item == Type::Empty => false,
+        (Type::List(item), Type::List(_)) | (Type::Optional(item), Type::Optional(_))
+            if **item == Type::Empty =>
+        {
+            false
+        }
         (Type::List(from), Type::List(to)) | (Type::Optional(from), Type::Optional(to)) => {
             coercion_can_fail(from, to)
         }
