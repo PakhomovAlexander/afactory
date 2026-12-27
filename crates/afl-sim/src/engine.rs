@@ -440,12 +440,46 @@ impl<'a> Execution<'a> {
         let max_cost_usd = self.resolve_cost_limit(self.limits(), &scope)?;
         self.shared.borrow_mut().max_cost_usd = max_cost_usd;
         let mut result = self.block("", &mut scope).await.map(|_| ());
-        self.hooks = std::mem::take(&mut self.shared.borrow_mut().drain_hooks);
-        let drain = self
-            .fire_hooks("on_drain", &self.plan.ir.workflow_id, None)
-            .await;
+        let drain_hooks = std::mem::take(&mut self.shared.borrow_mut().drain_hooks);
         self.hooks.clear();
-        result = result.and(drain);
+        for hook in drain_hooks {
+            self.hooks.push(hook);
+            let drain = self
+                .fire_hooks("on_drain", &self.plan.ir.workflow_id, None)
+                .await;
+            self.hooks.clear();
+            let drain = match drain {
+                Err(Stop::Invalid(failure)) => {
+                    // A later terminal outcome can supersede the status, but the case still fails.
+                    let code = FailureCode::Diagnostic(failure.code.into());
+                    self.shared.borrow_mut().report.failures.push(failure);
+                    Err(Stop::Terminal {
+                        status: Status::Failed,
+                        reason: None,
+                        detail: None,
+                        code: Some(code),
+                    })
+                }
+                drain => drain,
+            };
+            // Preserve the first ordinary terminal outcome, including connector failures.
+            if result.is_ok()
+                || matches!(drain, Err(Stop::AmbiguousEffect(_)))
+                || matches!(
+                    drain,
+                    Err(Stop::Terminal {
+                        code: Some(FailureCode::Budget),
+                        ..
+                    })
+                )
+            {
+                if let Err(Stop::Invalid(failure)) = result {
+                    self.shared.borrow_mut().report.failures.push(failure);
+                    result = Ok(());
+                }
+                result = select_result(result, drain);
+            }
+        }
         loop {
             let cleanup = self.shared.borrow_mut().cleanups.pop();
             let Some(mut cleanup) = cleanup else { break };

@@ -1019,7 +1019,7 @@ struct Journal<'a, 'host> {
 }
 
 #[derive(Clone, Copy)]
-struct Step<'a> {
+pub(crate) struct Step<'a> {
     path: &'a str,
     opcode: &'a str,
     operands: &'a Value,
@@ -1036,7 +1036,7 @@ impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
 }
 
 impl Step<'_> {
-    fn is_step(&self) -> bool {
+    pub(crate) fn is_step(&self) -> bool {
         !self
             .path
             .rsplit('/')
@@ -1056,6 +1056,10 @@ impl Step<'_> {
                     | "subflow"
             )
     }
+}
+
+pub(crate) fn is_step_hook_event(event: &str) -> bool {
+    matches!(event, "on_step_start" | "on_step_complete" | "on_error")
 }
 
 fn check_cleanup_ancestry<'a>(path: &str, mut ops: impl Iterator<Item = Step<'a>>) -> Result<()> {
@@ -1141,13 +1145,14 @@ impl Reducer<'_> {
                 if state.hook_trigger.is_some() || state.decision_hook.is_some() {
                     continue;
                 }
+                let step_event = is_step_hook_event(event);
                 if let Some(replay) = &self.replay
-                    && event == "on_decision_requested"
+                    && (event == "on_decision_requested" || step_event)
                 {
                     replay
                         .hooks
                         .borrow_mut()
-                        .push((step.path.into(), state.clone()));
+                        .push((step.path.into(), event.into(), state.clone()));
                 }
                 if let Some(journal) = journal.as_mut() {
                     if event == "on_decision_requested" {
@@ -1159,14 +1164,7 @@ impl Reducer<'_> {
                             path: step.path.into(),
                             captured: state.clone(),
                         });
-                    } else if matches!(
-                        event,
-                        "on_exhaust"
-                            | "on_timeout"
-                            | "on_step_start"
-                            | "on_step_complete"
-                            | "on_error"
-                    ) {
+                    } else if step_event || matches!(event, "on_exhaust" | "on_timeout") {
                         journal.event_hooks.push((
                             step.path.into(),
                             event.to_owned(),
@@ -1318,7 +1316,7 @@ impl Reducer<'_> {
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
         if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
-            return self.checkpointed_frame(ops, step, state, journal, &key);
+            return self.checkpointed_frame(ops, step, state, journal, &key, None);
         }
 
         let target = step.path.rsplit('/').next().unwrap_or(step.path);
@@ -1333,11 +1331,40 @@ impl Reducer<'_> {
             Ok::<(), Error>(())
         };
 
-        // Hook bodies replay their own checkpoints, including when the step is already stored.
-        fire("on_step_start", state, journal)?;
-        let result = self.checkpointed_frame(ops, step, state, journal, &key);
+        let approval = if step.opcode == "call"
+            && journal.as_ref().is_some_and(|entry| {
+                entry.execution.is_some()
+                    && entry
+                        .event_hooks
+                        .iter()
+                        .any(|(_, event, _)| event == "on_step_start")
+            })
+            && effects::inline_approval(ops, step).is_some()
+        {
+            let mut nested = state.clone();
+            nested.path = step.path.into();
+            nested.exit_bench_roots.clear();
+            match self.call_state(ops, step, &mut nested, journal) {
+                Ok(None) => Ok(Some(Ok(nested))),
+                Ok(Some(exit)) => Ok(Some(Err(exit))),
+                Err(error) => cancel_pending_expiry(Err(error)).map(|exit| Some(Err(exit))),
+            }
+        } else {
+            Ok(None)
+        };
+        let result = match approval {
+            Ok(approval) => {
+                if !matches!(&approval, Some(Err(_))) {
+                    // Hook bodies replay their own checkpoints even when the step is stored.
+                    fire("on_step_start", state, journal)?;
+                }
+                self.checkpointed_frame(ops, step, state, journal, &key, approval)
+            }
+            Err(error) => Err(error),
+        };
         match &result {
-            Ok(control) if !matches!(control, Control::Cancelled(_)) => {
+            Ok(Control::Cancelled(_) | Control::Escalated(_)) => {}
+            Ok(_) => {
                 fire("on_step_complete", state, journal)?;
             }
             Err(error) if !error.stops_teardown() => {
@@ -1359,6 +1386,7 @@ impl Reducer<'_> {
         state: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
         key: &FrameKey,
+        approval: Option<std::result::Result<State, Control>>,
     ) -> Result<Control> {
         if let Some(replay) = &self.replay
             && let Some(control) = self.replay_frame(replay, ops, step, state, key)?
@@ -1369,6 +1397,9 @@ impl Reducer<'_> {
             && let Some(bytes) = journal.store.checkpoint(journal.run_id, key)?
         {
             let checkpoint = Checkpoint::decode(&bytes)?;
+            if let Some(Err(exit)) = approval {
+                return Ok(exit);
+            }
             if let (Some(outbox), Some(barrier)) =
                 (checkpoint.deferred_writes, journal.barriers.last_mut())
             {
@@ -1396,7 +1427,13 @@ impl Reducer<'_> {
         let mut child = state.clone();
         child.path = step.path.into();
         child.exit_bench_roots.clear();
-        let control = self.step(ops, step, &mut child, journal)?;
+        let control = match approval {
+            Some(Ok(approved)) => {
+                cancel_pending_expiry(self.effect(ops, step, &child, journal, Some(approved)))
+            }
+            Some(Err(exit)) => Ok(exit),
+            None => self.step(ops, step, &mut child, journal),
+        }?;
         state.exit_bench_roots = child.exit_bench_roots;
         if let Some(journal) = journal {
             let deferred_writes = if let (Some((kv_before, ev_before)), Some(barrier)) =
@@ -1600,18 +1637,13 @@ impl Reducer<'_> {
             "grant" | "call" | "decide" => {
                 let result = match opcode {
                     "grant" => self.grant_step(ops, step, state, journal),
-                    "call" => self.effect(ops, step, state, journal),
+                    "call" => self.effect(ops, step, state, journal, None),
                     _ if args["consumer_binding"].is_null() => {
                         self.structural_decision(ops, step, state, journal)
                     }
                     _ => self.decision(ops, step, state, journal),
                 };
-                match result {
-                    Err(Error::Approval(approval::Error::PendingExpired)) => {
-                        Control::Cancelled("decide_expired".into())
-                    }
-                    result => result?,
-                }
+                cancel_pending_expiry(result)?
             }
             _ => return Err(Error::Unavailable(opcode.into())),
         })
@@ -1995,6 +2027,15 @@ fn bind_emit(control: Control) -> Control {
 
 fn string(value: &Value) -> Result<&str> {
     value.as_str().ok_or(Error::Invalid("text value"))
+}
+
+fn cancel_pending_expiry(result: Result<Control>) -> Result<Control> {
+    match result {
+        Err(Error::Approval(approval::Error::PendingExpired)) => {
+            Ok(Control::Cancelled("decide_expired".into()))
+        }
+        result => result,
+    }
 }
 
 fn failure_exit(action: &str, reason: &str) -> Result<Control> {
@@ -2420,6 +2461,89 @@ mod checkpoint_tests {
                 Some(true)
             );
         }
+    }
+
+    #[test]
+    fn inherited_step_hook_checkpoints_are_reused_on_resume() {
+        use crate::migration::{
+            CutoverRequest, TargetRunAdmission, VerificationInput, execute_cutover,
+        };
+
+        let hook = |path, event| {
+            teardown_op(
+                path,
+                "hook",
+                json!({"event": event, "workflow": "teardown"}),
+            )
+        };
+        let witness = |path| teardown_op(path, "let", json!({"expression": {"ref": "run.id"}}));
+        let mut program = teardown_program(vec![
+            hook("start", "on_step_start"),
+            witness("start/value"),
+            hook("finish", "on_step_complete"),
+            witness("finish/value"),
+            teardown_op(
+                "work",
+                "branch",
+                json!({"subject": {"expression": {"literal": true}}, "arms": []}),
+            ),
+            witness("after"),
+        ]);
+        program.ir.ir_digest.clear();
+        program.ir.ir_digest = afl_ir::source_digest(&serde_json::to_string(&program.ir).unwrap());
+        program.closure_digest = afl_ir::source_digest("teardown fixture");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        let expected = Outcome::Succeeded(json!({}));
+        assert_eq!(
+            program.start(&mut store, "source", &empty, &empty).unwrap(),
+            expected
+        );
+        let header = store.run("source").unwrap().unwrap();
+        let boundary = FrameKey::new("fk1:after").unwrap();
+        let mut checkpoints = store.list_checkpoints("source").unwrap();
+        assert_eq!(checkpoints.len(), 4);
+        checkpoints.retain(|(frame, _)| frame != &boundary);
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &header.pin_digest,
+            new_pin_digest: &header.pin_digest,
+            old_ir: &program.ir,
+            old_pin_bytes: &header.bytes,
+            source_execution: None,
+            new_ir: &program.ir,
+            new_pin_bytes: &header.bytes,
+            from_step: "after",
+            active_fence: None,
+        };
+        let request = CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: header.pin_digest.clone(),
+            new_pin_digest: header.pin_digest.clone(),
+            from_step: "after".into(),
+            fence_owner_id: "owner".into(),
+        };
+        execute_cutover(
+            &mut store,
+            &request,
+            &input,
+            TargetRunAdmission::structural("target", header.clone()),
+            100,
+        )
+        .unwrap();
+        assert_eq!(store.list_checkpoints("target").unwrap(), checkpoints);
+        assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+        let mut resumed = store.list_checkpoints("target").unwrap();
+        assert_eq!(resumed.len(), 4);
+        resumed.retain(|(frame, _)| frame != &boundary);
+        assert_eq!(resumed, checkpoints);
+        assert_ne!(
+            store.checkpoint("target", &boundary).unwrap(),
+            store.checkpoint("source", &boundary).unwrap()
+        );
     }
 
     #[test]

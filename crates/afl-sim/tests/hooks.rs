@@ -64,6 +64,71 @@ fn drain_hook_failure_fails_an_otherwise_successful_run() {
 }
 
 #[test]
+fn failing_drain_hook_does_not_skip_later_hooks() {
+    let ir = drain_ir(
+        r#"
+  hook later on_drain() for drain_test {
+    step witness = call kv.get(key: "second", timeout: 1s)
+  }
+"#,
+    );
+    let mocks = hook_mock(&ir, json!({ "found": false, "value": null, "version": 0 }));
+    let mut with_witness = mocks.clone();
+    let witness = ir
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.path.ends_with("/witness"))
+        .unwrap();
+    with_witness[witness.path.as_str()] = json!({ "error": "read_failed" });
+    let report = simulate(&ir, with_witness, "escalated");
+    assert!(report.passed, "{:?}", report.failure_summary());
+    assert_eq!(report.detail(), Some("drain fixture value differs"));
+
+    let report = simulate(&ir, mocks, "escalated");
+    assert!(!report.passed, "the later drain hook must require its mock");
+    assert_eq!(report.detail(), Some("drain fixture value differs"));
+}
+
+#[test]
+fn workflow_step_hooks_do_not_run_during_teardown() {
+    let mut ir = drain_ir(
+        r#"
+  hook starting on_step_start() for drain_test {
+    step probe = call kv.get(key: "unexpected", timeout: 1s)
+  }
+"#,
+    );
+    let mocks = hook_mock(
+        &ir,
+        json!({ "found": true, "value": { "some": "mocked" }, "version": 1 }),
+    );
+    let report = simulate(&ir, mocks.clone(), "succeeded");
+    assert!(report.passed, "{:?}", report.failure_summary());
+
+    // Exercise the same teardown body as a cleanup with no drain hooks.
+    let hook = ir
+        .opcodes
+        .iter_mut()
+        .find(|op| op.op == "hook" && op.operands["event"] == "on_drain")
+        .unwrap();
+    hook.op = "cleanup".into();
+    hook.operands = json!({ "on": "always" });
+    let report = simulate(&ir, mocks, "succeeded");
+    assert!(report.passed, "{:?}", report.failure_summary());
+}
+
+#[test]
+fn missing_drain_mock_fails_a_cancelled_case() {
+    let ir = drain_ir(r#"require false else cancel("original")"#);
+    let report = simulate(&ir, json!({}), "cancelled");
+    assert!(
+        !report.passed,
+        "a cancelled case must report a missing drain mock"
+    );
+    assert_eq!(report.detail(), Some("original"));
+}
+
+#[test]
 fn drain_hook_reports_runtime_arithmetic_failure() {
     let source = r#"afl 1
 workflow drain_arithmetic {

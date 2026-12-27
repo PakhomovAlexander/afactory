@@ -10,8 +10,8 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
-    check_structural_checkpoint, completed_call_value, read_call_checkpoint,
+    SourceExecution, Step, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
+    check_structural_checkpoint, completed_call_value, is_step_hook_event, read_call_checkpoint,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -318,9 +318,12 @@ pub(super) fn verify(
     let mut ordinary_checkpoints = BTreeMap::new();
     let mut review_results = BTreeMap::new();
     let mut seen_completed = BTreeSet::new();
-    let in_prefix = |op: &Opcode, trigger: Option<&Opcode>| {
+    let in_prefix = |frame: &FrameKey, op: &Opcode, trigger: Option<&Opcode>| {
         prefix_paths.contains(&op.path)
-            && trigger.is_none_or(|decision| prefix_paths.contains(&decision.path))
+            && trigger.is_none_or(|step| {
+                prefix_paths.contains(&step.path)
+                    && !(post_step_hook(frame) && is_descendant(input.from_step, &step.path))
+            })
     };
     for eff in &effects {
         match &eff.state {
@@ -345,7 +348,7 @@ pub(super) fn verify(
                     && matches!(operation, Some(publication::OPEN | publication::MERGE));
                 if publication {
                     let invalid = |detail: &dyn std::fmt::Display| invalid_frame(frame, detail);
-                    if !in_prefix(opcode, trigger)
+                    if !in_prefix(frame, opcode, trigger)
                         || opcode.op != "call"
                         || opcode.operands["operation"] != eff.request.consumer.op_id
                     {
@@ -391,7 +394,7 @@ pub(super) fn verify(
                     if run != *source.binding.run || run.workflow != input.old_ir.workflow_id {
                         return Err(invalid_frame(frame, "source workflow binding"));
                     }
-                    if trigger.is_some() || verification || in_prefix(opcode, trigger) {
+                    if trigger.is_some() || verification || in_prefix(frame, opcode, trigger) {
                         source
                             .check_consumer(store, input.old_ir, &effects, &eff.request)
                             .map_err(|error| invalid_frame(frame, error))?;
@@ -405,8 +408,10 @@ pub(super) fn verify(
                     )
                     .map_err(|error| invalid_frame(frame, error))?;
                     if verification {
-                        review_results
-                            .insert(frame.clone(), (value.clone(), in_prefix(opcode, trigger)));
+                        review_results.insert(
+                            frame.clone(),
+                            (value.clone(), in_prefix(frame, opcode, trigger)),
+                        );
                     }
                     let checkpoint = call_checkpoint(opcode, value)
                         .map_err(|error| invalid_frame(frame, error))?;
@@ -422,7 +427,7 @@ pub(super) fn verify(
                 {
                     // Grant issuance records its own checkpoint and effect atomically.
                     continue;
-                } else if in_prefix(opcode, trigger) {
+                } else if in_prefix(frame, opcode, trigger) {
                     let source = input.source_execution.ok_or_else(|| {
                         invalid_frame(
                             frame,
@@ -517,7 +522,7 @@ pub(super) fn verify(
                     read_call_checkpoint(bytes).map_err(|error| invalid_frame(frame, error))?;
                 call_checkpoint(opcode, value.clone())
                     .map_err(|error| invalid_frame(frame, error))?;
-                entry.insert((value, in_prefix(opcode, trigger)));
+                entry.insert((value, in_prefix(frame, opcode, trigger)));
             }
         }
     }
@@ -592,7 +597,7 @@ pub(super) fn verify(
                 input.old_ir.workflow_id
             )));
         };
-        if in_prefix(opcode, trigger) {
+        if in_prefix(&frame, opcode, trigger) {
             if expected.is_none() {
                 check_structural_checkpoint(&bytes)
                     .map_err(|error| invalid_frame(&frame, error))?;
@@ -605,7 +610,7 @@ pub(super) fn verify(
     // could dispatch again under a different effect identity.
     for frame in &completed_frames {
         if !resolve_frame(input.old_ir, frame)
-            .is_some_and(|(opcode, trigger)| in_prefix(opcode, trigger))
+            .is_some_and(|(opcode, trigger)| in_prefix(frame, opcode, trigger))
         {
             let detail = "completed effect must be in the checkpointed migration prefix";
             if has_hook_path(input.old_ir, frame) {
@@ -637,7 +642,7 @@ pub(super) fn verify(
         .into_iter()
         .filter(|frame| {
             resolve_frame(input.old_ir, frame)
-                .is_some_and(|(opcode, trigger)| in_prefix(opcode, trigger))
+                .is_some_and(|(opcode, trigger)| in_prefix(frame, opcode, trigger))
         })
         .collect();
 
@@ -687,16 +692,29 @@ pub(crate) fn infer_from_frames(
         .filter(|frame| frame.as_str() != "fk1:$cli_terminal")
         .filter_map(|frame| resolve_frame(old_ir, frame).map(|(opcode, _)| opcode.path.clone()))
         .collect();
-    let completed_steps: BTreeSet<&str> = completed
-        .iter()
-        .filter_map(|frame| resolve_frame(old_ir, frame))
-        .flat_map(|(opcode, trigger)| std::iter::once(opcode).chain(trigger))
-        .map(|opcode| opcode.path.as_str())
-        .collect();
+    let mut completed_steps = BTreeSet::new();
+    let mut completed_bodies = BTreeSet::new();
+    for frame in completed {
+        if let Some((opcode, trigger)) = resolve_frame(old_ir, frame) {
+            completed_steps.insert(opcode.path.as_str());
+            if let Some(trigger) = trigger {
+                completed_steps.insert(trigger.path.as_str());
+                if post_step_hook(frame) {
+                    completed_bodies.insert(trigger.path.as_str());
+                }
+            }
+        }
+    }
     let completed_prefix_len = old_ir
         .opcodes
         .iter()
-        .rposition(|op| completed_steps.contains(op.path.as_str()))
+        .rposition(|op| {
+            completed_steps.contains(op.path.as_str())
+                || op
+                    .path
+                    .match_indices('/')
+                    .any(|(index, _)| completed_bodies.contains(&op.path[..index]))
+        })
         .map_or(0, |index| index + 1);
 
     let divergence = old_ir
@@ -879,7 +897,7 @@ fn find_step_index(opcodes: &[Opcode], step_path: &str) -> Option<usize> {
     opcodes.iter().position(|op| op.path == step_path)
 }
 
-/// Resolves the body and, for a registered hook, its triggering decision.
+/// Resolves the body and, for a registered hook, its triggering step.
 /// Callers retain the original frame for checkpoint and effect identity.
 pub(crate) fn resolve_frame<'a>(
     ir: &'a Ir,
@@ -894,11 +912,21 @@ pub(crate) fn resolve_frame<'a>(
         }
         return Some((&ir.opcodes[lookup(path)?], None));
     };
-    let trigger_index = lookup(epoch_frame_path(ir, trigger)?)?;
-    let decision = &ir.opcodes[trigger_index];
-    let body_path = epoch_frame_path(ir, body)?;
+    let (trigger, event) = trigger
+        .rsplit_once("/$")
+        .filter(|(_, event)| is_step_hook_event(event))
+        .unwrap_or((trigger, "on_decision_requested"));
+    let step_hook = event != "on_decision_requested";
+    let trigger_index = lookup(epoch_frame_path(ir, trigger, step_hook)?)?;
+    let step = &ir.opcodes[trigger_index];
+    let body_path = epoch_frame_path(ir, body, step_hook)?;
     let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
-    if decision.op != "decide" {
+    let valid_trigger = if step_hook {
+        Step::from(step).is_step()
+    } else {
+        step.op == "decide"
+    };
+    if !valid_trigger {
         return None;
     }
 
@@ -910,18 +938,18 @@ pub(crate) fn resolve_frame<'a>(
     let (hook_index, hook) = hooks.next()?;
     if hooks.next().is_some()
         || hook_index >= trigger_index
-        || hook.operands["event"] != "on_decision_requested"
+        || hook.operands["event"] != event
         || hook.operands["workflow"] != ir.workflow_id
-        || in_hook(ir, &decision.path)
+        || in_hook(ir, &step.path)
     {
         return None;
     }
-    let step_id = decision.path.rsplit('/').next()?;
+    let step_id = step.path.rsplit('/').next()?;
     if !hook.operands["target"].is_null() && hook.operands["target"] != step_id {
         return None;
     }
     if let Some((scope, _)) = hook.path.rsplit_once('/') {
-        if !is_descendant(&decision.path, scope) {
+        if !is_descendant(&step.path, scope) {
             return None;
         }
         // Captured state and the trigger must share the registration scope's iteration.
@@ -934,12 +962,20 @@ pub(crate) fn resolve_frame<'a>(
             return None;
         }
     }
-    Some((opcode, Some(decision)))
+    Some((opcode, Some(step)))
+}
+
+fn post_step_hook(frame: &FrameKey) -> bool {
+    frame
+        .as_str()
+        .split_once("/$hook/")
+        .and_then(|(trigger, _)| trigger.rsplit_once("/$"))
+        .is_some_and(|(_, event)| is_step_hook_event(event) && event != "on_step_start")
 }
 
 // Runtime frames use the reducer's actual epoch spelling. An epoch belongs
-// to an enclosing loop, never to an arbitrary segment or a leaf decision.
-fn epoch_frame_path(ir: &Ir, raw: &str) -> Option<String> {
+// to an enclosing loop, never to an arbitrary segment or a leaf step.
+fn epoch_frame_path(ir: &Ir, raw: &str, step_hook: bool) -> Option<String> {
     let mut path = String::new();
     let mut segments = raw.split('/').peekable();
     while let Some(segment) = segments.next() {
@@ -960,10 +996,10 @@ fn epoch_frame_path(ir: &Ir, raw: &str) -> Option<String> {
             path.push('/');
         }
         path.push_str(component);
-        let owner = ir
-            .opcodes
-            .iter()
-            .find(|op| op.path == path && matches!(op.op.as_str(), "revise" | "for_each"));
+        let owner = ir.opcodes.iter().find(|op| {
+            op.path == path
+                && (matches!(op.op.as_str(), "revise" | "for_each") || step_hook && op.op == "for")
+        });
         match (owner.filter(|_| segments.peek().is_some()), epoch) {
             (None, None) => {}
             (Some(owner), Some(index))

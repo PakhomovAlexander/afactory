@@ -817,6 +817,7 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
+        approved: Option<State>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
         if operation == crate::subrun::SUBRUN_OP_ID {
@@ -825,10 +826,16 @@ impl Reducer<'_> {
         if journal.as_ref().is_none_or(|j| j.execution.is_none()) {
             return Err(Error::AdapterUnavailable(operation.into()));
         }
-        let mut nested = state.clone();
-        if let Some(exit) = self.call_state(ops, step, &mut nested, journal)? {
-            return Ok(exit);
-        }
+        let nested = match approved {
+            Some(nested) => nested,
+            None => {
+                let mut nested = state.clone();
+                if let Some(exit) = self.call_state(ops, step, &mut nested, journal)? {
+                    return Ok(exit);
+                }
+                nested
+            }
+        };
 
         let Some(Journal {
             store,

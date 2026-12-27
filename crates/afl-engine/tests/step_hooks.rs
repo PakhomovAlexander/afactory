@@ -247,6 +247,42 @@ workflow cancelled_step {
 }
 
 #[test]
+fn escalation_does_not_fire_the_completion_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow escalated_step {
+  inputs { items: List<Text>, proceed: Bool }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  hook completed on_step_complete(target: work) for escalated_step {
+    let marker = "completed"
+  }
+  step work = for item in in.items acc kept: Text = "" with (max_items: 1) {
+    require in.proceed else escalate("stop")
+    emit kept + item
+  }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let inputs = json!({"items": ["a"], "proceed": false});
+    let expected = Outcome::Escalated("stop".into());
+    assert_eq!(
+        program
+            .start(&mut store, "run", &inputs, &json!({}))
+            .unwrap(),
+        expected
+    );
+    assert_eq!(program.resume(&mut store, "run").unwrap(), expected);
+    assert!(!checkpointed(
+        &store,
+        "run",
+        &marker(&program, "work", "on_step_complete")
+    ));
+}
+
+#[test]
 fn refuses_budget_threshold_hooks_before_any_step_runs() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(

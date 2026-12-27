@@ -7,7 +7,7 @@ use afl_ir::{Ir, OwnerGroups};
 
 use super::{
     Checkpoint, Cleanup, Control, Error, Program, Reducer, Result, RunBinding, State, Step,
-    execution::AdmittedExecution, record_teardown_failure,
+    execution::AdmittedExecution, is_step_hook_event, record_teardown_failure,
 };
 use crate::{
     approval, publication,
@@ -34,7 +34,7 @@ pub(super) struct BindingReplay<'a> {
     pub(super) target: &'a EffectRequest,
     pub(super) obligations: RefCell<Vec<FrameKey>>,
     pub(super) cleanups: RefCell<Vec<Cleanup>>,
-    pub(super) hooks: RefCell<Vec<(String, State)>>,
+    pub(super) hooks: RefCell<Vec<(String, String, State)>>,
 }
 
 impl SourceExecution<'_> {
@@ -147,13 +147,35 @@ impl Reducer<'_> {
         // A completed container checkpoint can hide the call being validated.
         // Descend only into containers that can enclose the exact runtime frame.
         if let Some(tail) = target.strip_prefix(frame.as_str()) {
-            if step.opcode == "decide"
-                && let Some(body) = tail.strip_prefix("/$hook/")
-            {
-                let step_id = step.path.rsplit('/').next().expect("decision path");
+            let hook = tail.split_once("/$hook/").and_then(|(suffix, body)| {
+                if suffix.is_empty() && step.opcode == "decide" {
+                    return Some(("on_decision_requested", body));
+                }
+                let event = suffix.strip_prefix("/$")?;
+                (step.is_step()
+                    && state.hook_trigger.is_none()
+                    && state.decision_hook.is_none()
+                    && is_step_hook_event(event))
+                .then_some((event, body))
+            });
+            if let Some((event, body)) = hook {
+                let step_id = step.path.rsplit('/').next().expect("step path");
+                let decision = event == "on_decision_requested";
                 let hooks = replay.hooks.borrow().clone();
-                for (path, captured) in hooks {
+                for (path, kind, mut captured) in hooks {
+                    if kind != event {
+                        continue;
+                    }
                     let registration = captured.frame(&path)?;
+                    if !decision
+                        && let Some((scope, _)) = registration.as_str().rsplit_once('/')
+                        && !frame
+                            .as_str()
+                            .strip_prefix(scope)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                    {
+                        continue;
+                    }
                     let prefix = registration
                         .as_str()
                         .strip_prefix("fk1:")
@@ -162,12 +184,25 @@ impl Reducer<'_> {
                         .strip_prefix(prefix)
                         .is_some_and(|tail| tail.starts_with('/'))
                     {
-                        self.decision_hook(ops, &path, captured, frame, step_id, &mut None)?;
+                        if decision {
+                            self.decision_hook(ops, &path, captured, frame, step_id, &mut None)?;
+                        } else if self.hook_matches(ops, &path, &captured, step_id)? {
+                            captured.hook_trigger =
+                                Some(FrameKey::new(format!("{}/${event}", frame.as_str()))?);
+                            if !matches!(
+                                self.block(ops, &path, &mut captured, &mut None)?,
+                                Control::Next
+                            ) {
+                                return Err(Error::Invalid("step hook exit"));
+                            }
+                        }
                     }
                 }
-                return Err(Error::Invalid(
-                    "source decision hook was not reached during binding replay",
-                ));
+                return Err(Error::Invalid(if decision {
+                    "source decision hook was not reached during binding replay"
+                } else {
+                    "source step hook was not reached during binding replay"
+                }));
             }
             if tail.starts_with(['/', '@']) {
                 if step.opcode == "call" {
@@ -219,7 +254,10 @@ impl Reducer<'_> {
                 let bytes = approval::encoding::canonical(&value)?;
                 return super::effects::replay_result(step, &bytes).map(Some);
             }
-            if state.decision_hook.is_some() || step.operands["operation"] == VERIFY_GOAL {
+            if state.decision_hook.is_some()
+                || state.hook_trigger.is_some()
+                || step.operands["operation"] == VERIFY_GOAL
+            {
                 self.replay_call(replay, ops, step, state, &effect.request)?;
                 return super::effects::replay_result(step, bytes).map(Some);
             }

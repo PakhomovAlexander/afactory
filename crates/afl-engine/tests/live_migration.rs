@@ -286,7 +286,16 @@ fn effect_req(run_id: &str, frame: &str, effect_id: &str, idem: &str) -> EffectR
 }
 
 fn fetch_effect(run_id: &str, header: &RunHeader, ir: &Ir, cmd: &str) -> EffectRequest {
-    let frame = "fk1:fetch";
+    fetch_effect_at(run_id, header, ir, "fk1:fetch", cmd)
+}
+
+fn fetch_effect_at(
+    run_id: &str,
+    header: &RunHeader,
+    ir: &Ir,
+    frame: &str,
+    cmd: &str,
+) -> EffectRequest {
     let id = digest(
         &af_contracts::canonical_json::canonicalize(&json!([
             "afl/effect@1",
@@ -312,6 +321,172 @@ fn fetch_checkpoint(value: &str) -> Vec<u8> {
         "control": {"transition": "bind", "value": value}
     }))
     .unwrap()
+}
+
+fn step_hook_ir(event: &str, scoped: bool) -> Ir {
+    let scope = if scoped { "scope/" } else { "" };
+    let mut ir = sample_ir("step_hooks", "captured", "publish");
+    let mut call = ir.opcodes.remove(0);
+    call.path = format!("{scope}finish/send");
+    let fetch = format!("{scope}fetch");
+    let body = format!("{fetch}/body");
+    call.operands["args"]["cmd"]["expression"] = json!({"ref": "message"});
+    let opcode = |path: &str, op: &str, operands: Value| {
+        serde_json::from_value(json!({"path": path, "op": op, "operands": operands})).unwrap()
+    };
+    let work_ref = if event == "on_error" {
+        "missing"
+    } else {
+        "message"
+    };
+    ir.opcodes = vec![
+        opcode(
+            "message",
+            "let",
+            json!({"expression": {"literal": "captured"}}),
+        ),
+        opcode(
+            "start",
+            "hook",
+            json!({"event": "on_step_start", "workflow": ir.workflow_id}),
+        ),
+        opcode(
+            "start/witness",
+            "let",
+            json!({"expression": {"ref": "message"}}),
+        ),
+        opcode(
+            &format!("{scope}finish"),
+            "hook",
+            json!({"event": event, "workflow": ir.workflow_id, "target": "fetch"}),
+        ),
+        opcode(
+            &format!("{scope}finish/witness"),
+            "let",
+            json!({"expression": {"ref": "message"}}),
+        ),
+        call,
+        opcode(
+            &fetch,
+            "branch",
+            json!({
+                "subject": {"expression": {"literal": true}},
+                "arms": [{"body": body, "guard": {"literal": true}}],
+            }),
+        ),
+        opcode(
+            &format!("{body}/work"),
+            "let",
+            json!({"expression": {"ref": work_ref}}),
+        ),
+        opcode(
+            &format!("{body}/end"),
+            "emit",
+            json!({"expression": {"ref": format!("{body}/work")}}),
+        ),
+        ir.opcodes.pop().unwrap(),
+    ];
+    if scoped {
+        ir.opcodes
+            .insert(3, opcode("scope", "subflow", json!({"args": {}})));
+        ir.edges[0].from = "scope".into();
+    }
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+    ir
+}
+
+#[test]
+fn cutover_copies_step_hook_checkpoints_and_replays_effect_bindings() {
+    for (event, scoped) in [
+        ("on_step_complete", false),
+        ("on_error", false),
+        ("on_step_complete", true),
+    ] {
+        let (_dir, mut store) = make_store();
+        let ir = step_hook_ir(event, scoped);
+        let fixture = AdmittedFixture::new(&ir.workflow_id);
+        let pin = fixture.pin(&ir);
+        let source = fixture.run(&ir, &pin, "source");
+        fixture.admit(&mut store, &source);
+
+        let fetch = if scoped { "scope/fetch" } else { "fetch" };
+        let start =
+            FrameKey::new(format!("fk1:{fetch}/$on_step_start/$hook/start/witness")).unwrap();
+        let registration = if scoped { "scope/finish" } else { "finish" };
+        let finish = format!("fk1:{fetch}/${event}/$hook/{registration}");
+        let witness = FrameKey::new(format!("{finish}/witness")).unwrap();
+        let suffix = FrameKey::new("fk1:publish/$on_step_start/$hook/start/witness").unwrap();
+        let bytes = fetch_checkpoint("captured");
+        for frame in [&start, &witness] {
+            store.record_checkpoint("source", frame, &bytes).unwrap();
+        }
+
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: &ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: Some(fixture.source(&source)),
+            new_ir: &ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        };
+        let inner_cut = verify_migration(
+            &store,
+            &VerificationInput {
+                from_step: &format!("{fetch}/body/work"),
+                ..input.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inner_cut.prefix_checkpoints_to_copy,
+            [start.as_str().to_owned()]
+        );
+
+        if event == "on_step_complete" {
+            for frame in [
+                FrameKey::new(format!("fk1:{fetch}")).unwrap(),
+                suffix.clone(),
+            ] {
+                store.record_checkpoint("source", &frame, &bytes).unwrap();
+            }
+        }
+        let effect = fetch_effect_at("source", &pin, &ir, &format!("{finish}/send"), "captured");
+        assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+        store
+            .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+            .unwrap();
+        store
+            .record_checkpoint("source", &effect.frame, &bytes)
+            .unwrap();
+        assert_eq!(
+            infer_restart_step(&store, "source", &ir, &ir).unwrap(),
+            "publish"
+        );
+        let request = CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: "publish".into(),
+            fence_owner_id: "owner".into(),
+        };
+        let target = fixture.run(&ir, &pin, "target");
+        execute_cutover(&mut store, &request, &input, fixture.target(&target), 100).unwrap();
+        for frame in [&start, &witness, &effect.frame] {
+            assert_eq!(
+                store.checkpoint("target", frame).unwrap().as_deref(),
+                Some(bytes.as_slice())
+            );
+        }
+        assert_eq!(store.checkpoint("target", &suffix).unwrap(), None);
+        assert!(store.list_run_effects("target").unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -507,6 +682,41 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
         store.reserve_effect(&stale_eff),
         Err(StoreError::RunFenced)
     ));
+}
+
+#[test]
+fn verify_refuses_misbound_step_hook_checkpoints() {
+    let ir = step_hook_ir("on_step_complete", false);
+    let pin = header(&ir);
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    for path in [
+        "fk1:fetch/$on_error/$hook/finish/witness",
+        "fk1:publish/$on_step_complete/$hook/finish/witness",
+        "fk1:fetch/body/work/$on_step_start/$hook/start/witness",
+    ] {
+        let (_dir, mut store) = make_store();
+        store.record_run("source", &pin).unwrap();
+        let frame = FrameKey::new(path).unwrap();
+        store
+            .record_checkpoint("source", &frame, &fetch_checkpoint("captured"))
+            .unwrap();
+        assert!(matches!(
+            verify_migration(&store, &input),
+            Err(MigrationError::InvalidEffectReplay(detail))
+                if detail == format!("{path}: unbound replay checkpoint")
+        ));
+    }
 }
 
 #[test]

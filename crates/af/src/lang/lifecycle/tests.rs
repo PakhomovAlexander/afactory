@@ -1615,6 +1615,8 @@ workflow unavailable {
     assert_eq!(migrated["source_run_id"], source_run_id);
     let target_run_id = migrated["target_run_id"].as_str().unwrap();
     assert_ne!(target_run_id, source_run_id);
+    // A run that had ended before the restart keeps its own outcome.
+    assert_eq!(f.json(&["status", source_run_id], 0, None), failed);
     let target_status = f.json(&["status", target_run_id], 0, None);
     assert_eq!(target_status["run_id"], target_run_id);
     assert_eq!(target_status["pin_digest"], pin);
@@ -6066,6 +6068,10 @@ workflow unavailable {
         fs::write(state.0.join("stop-after-cutover-reconciling"), []).unwrap();
         assert_eq!(f.run(&args, None).status.code(), Some(99));
         let interrupted = store.active_migration_for_source(&run).unwrap().unwrap();
+        assert_eq!(
+            f.json(&["status", &run], 0, None)["status"],
+            "waiting_decision"
+        );
         let migrated = f.json(&args, 0, None);
         assert_eq!(migrated["migration_id"], interrupted.migration_id);
         assert_eq!(migrated["fence_epoch"], interrupted.fence_epoch + 1);
@@ -6244,6 +6250,10 @@ workflow gated {
         )
         .unwrap();
 
+        let waiting = f.json(&["status", &source_run], 0, None);
+        assert_eq!(waiting["status"], "waiting_decision");
+        assert_eq!(waiting["pending_decisions"].as_array().unwrap().len(), 1);
+
         // First migration preserves run_clock across cutover.
         let migrated_1 = f.json(
             &[
@@ -6258,6 +6268,12 @@ workflow gated {
             None,
         );
         let target_1 = migrated_1["target_run_id"].as_str().unwrap().to_owned();
+        let replaced = f.json(&["status", &source_run], 0, None);
+        validate("status-v1", &replaced);
+        assert_eq!(replaced["status"], "cancelled");
+        assert_eq!(replaced["reason"], format!("continued as {target_1}"));
+        assert_eq!(replaced["active_frames"], json!([]));
+        assert_eq!(replaced["pending_decisions"], json!([]));
         let (boot_1, elapsed_1, utc_1): (String, i64, i64) = db
             .query_row(
                 "SELECT boot_id, elapsed_ms, utc_upper_ms FROM run_clocks WHERE run_id = ?1",
