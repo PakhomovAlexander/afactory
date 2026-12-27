@@ -514,11 +514,12 @@ fn signed_local_git_refuses_missing_mapping_and_mismatched_patch() {
             .unwrap()
             .contains("patch bytes differ")
     );
-    assert_eq!(counts(&f, &run), (2, 0, 0, 1));
+    // The cleanup released the worktree.
+    assert_eq!(counts(&f, &run), (3, 0, 0, 2));
     let resumed = f.json(&["resume", &run], 1, None);
     assert_eq!(resumed["status"], "failed");
     assert_eq!(resumed["reason"], failed["reason"]);
-    assert_eq!(counts(&f, &run), (2, 0, 0, 1));
+    assert_eq!(counts(&f, &run), (3, 0, 0, 2));
     repo.assert_intact(&f);
     eprintln!("AFL_LOCAL_GIT mismatched_patch start_exit=1 resume_exit=1 {failed} {resumed}");
 }
