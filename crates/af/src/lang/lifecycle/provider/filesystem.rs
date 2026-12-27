@@ -4154,7 +4154,7 @@ for bad_req in (
         };
         // Even when `paths` only selects `keep`, the directory alias `Repo/a.txt` vs `repo/b.txt`
         // in the complete descriptor must be rejected.
-        let filters = vec!["keep".to_string()];
+        let filters = ["keep"];
         let err = materialize_dir_ref(&desc, Some(&filters), Some(artifacts.path()), target.path())
             .expect_err("case-folded directory alias must be rejected even when filtered out");
         assert!(
