@@ -26,6 +26,59 @@ fn try_compile(dir: &Path, source: &str) -> reducer::Result<Program> {
 }
 
 #[test]
+fn verified_refusal_allows_teardown_only_after_fresh_dispatch() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let refusal = || Error::NotDispatched(Box::new(Error::Invalid("patch digest mismatch")));
+    let error = refusal().into_dispatch_error(&frame, true);
+    assert!(!error.stops_teardown());
+    assert!(matches!(error, Error::Invalid("patch digest mismatch")));
+
+    let error = refusal().into_dispatch_error(&frame, false);
+    assert!(error.stops_teardown());
+    assert!(matches!(error, Error::UncertainDispatch { .. }));
+}
+
+#[test]
+fn unclassified_dispatch_refusals_stop_teardown() {
+    for source in [
+        Error::Invalid("patch digest mismatch"),
+        Error::HostUnavailable("stored patch".into()),
+    ] {
+        assert!(Error::NotDispatched(Box::new(source)).stops_teardown());
+    }
+}
+
+#[test]
+fn nested_dispatch_refusals_are_uncertain() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let refusal = Error::NotDispatched(Box::new(Error::HostUnavailable("stored patch".into())));
+    let error = Error::NotDispatched(Box::new(refusal)).into_dispatch_error(&frame, true);
+    assert!(error.stops_teardown());
+    assert!(matches!(error, Error::UncertainDispatch { .. }));
+}
+
+#[test]
+fn dispatch_refusal_with_unavailable_host_is_uncertain() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let error = Error::NotDispatched(Box::new(Error::HostUnavailable("stored patch".into())))
+        .into_dispatch_error(&frame, true);
+    assert!(error.stops_teardown());
+    assert!(matches!(error, Error::UncertainDispatch { .. }));
+}
+
+#[test]
+fn ordinary_dispatch_error_is_uncertain() {
+    let frame = FrameKey::new("fk1:patch").unwrap();
+    let error = Error::Invalid("adapter failure").into_dispatch_error(&frame, true);
+    assert!(error.stops_teardown());
+    assert!(matches!(
+        error,
+        Error::UncertainDispatch { frame, source }
+            if frame == "fk1:patch" && matches!(*source, Error::Invalid("adapter failure"))
+    ));
+}
+
+#[test]
 fn compile_refuses_a_cleanup_an_unused_obligation_would_skip() {
     let dir = tempfile::tempdir().unwrap();
     let result = try_compile(

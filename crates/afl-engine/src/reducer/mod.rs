@@ -71,6 +71,9 @@ pub enum Error {
     WatchReadFailed(String),
     #[error("AFL call outcome is unresolved at {0}")]
     UnknownOutcome(String),
+    /// The adapter verified that dispatch started no external work.
+    #[error("AFL adapter refused before dispatch: {0}")]
+    NotDispatched(#[source] Box<Error>),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
     UncertainDispatch { frame: String, source: Box<Error> },
     #[error("{message}")]
@@ -101,6 +104,18 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Classifies a failure at an adapter call that can have an unresolved outcome.
+    /// Pass `fresh_dispatch` only when this attempt invoked dispatch.
+    pub fn into_dispatch_error(self, frame: &FrameKey, fresh_dispatch: bool) -> Self {
+        match self {
+            Self::NotDispatched(source) if fresh_dispatch && !source.stops_teardown() => *source,
+            source => Self::UncertainDispatch {
+                frame: frame.as_str().into(),
+                source: Box::new(source),
+            },
+        }
+    }
+
     /// Returns whether this error prevents teardown from proceeding.
     pub fn stops_teardown(&self) -> bool {
         if let Self::ObservedProviderUsage { source, .. } = self {
@@ -118,6 +133,7 @@ impl Error {
                 | Self::WaitingMonitor(_)
                 | Self::Suspended(_)
                 | Self::DecisionRequired(_)
+                | Self::NotDispatched(_)
                 | Self::HostUnavailable(_)
                 | Self::Store(_)
                 | Self::Json(_)
