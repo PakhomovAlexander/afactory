@@ -1725,7 +1725,7 @@ mod symlink_graph_tests {
             git_tree_sha,
             diff_ref: digest(&diff_bytes),
             changed_paths: vec!["del.txt".into(), quoted_rel.into(), "mod.txt".into()],
-            history_mode: "exact_commit".into(),
+            history_mode: "full".into(),
             shallow_roots: Vec::new(),
             repo_slug: Some(repo_slug.into()),
             origin_issuer: Some(format!("local-git:{repo_slug}")),
