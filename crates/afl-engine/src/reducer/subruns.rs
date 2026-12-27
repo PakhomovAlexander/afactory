@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn forwards_optional_union_in_external_form() {
-        use super::Program;
+        use crate::reducer::Program;
         use serde_json::json;
 
         let source = r#"afl 1

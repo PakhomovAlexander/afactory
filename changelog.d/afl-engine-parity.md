@@ -3,3 +3,6 @@
 - `within` on workflow inputs matches URI prefixes and list subsets with the simulator's rules.
 - Matching, comparing and allowlisting union and optional values, also from the policy file, give the
   same answer in a real run as in simulation, which now refuses the same `Identifier` inputs.
+- Union, `Bytes`, `Size`, `Uri` and `Principal` inputs are checked alike in a real run and in simulation, and
+  a malformed value is refused when the run starts instead of at the step that uses it.
+- A restart compares inputs whose default depends on the run, and refuses when they would change.

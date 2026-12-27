@@ -840,6 +840,9 @@ fn validate_input_scalar(value: &Value, ty: &Value) -> std::result::Result<(), &
         Some("Int" | "Bool" | "Text" | "Size") => afl_ir::runtime::typed(value, ty, true)
             .then_some(())
             .ok_or("input type"),
+        Some("Principal") if !value.as_str().is_some_and(afl_ir::runtime::principal) => {
+            Err("input type")
+        }
         Some("Uri") if !value.as_str().is_some_and(afl_ir::runtime::signing_uri) => {
             Err("input type")
         }

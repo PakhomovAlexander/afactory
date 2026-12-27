@@ -2309,9 +2309,12 @@ workflow gated_tag {
         let (prepared, _) = approval::inspect(&store, &key).unwrap();
         let signing_bytes = prepared.signing_bytes("approve").unwrap();
         if matches!(resume, ApprovalResume::TypedBindings) {
+            let signed = String::from_utf8_lossy(&signing_bytes);
             assert!(
-                String::from_utf8_lossy(&signing_bytes)
-                    .contains(r#""bindings":[{"$i64":"7"},{"$b64u":"AQI"},{"$i64":"2"}]"#)
+                signed.contains(
+                    r#"\"bindings\":[{\"$b64u\":\"AQI\"},{\"$i64\":\"2\"},{\"$i64\":\"7\"}]"#
+                ),
+                "{signed}"
             );
             let mut reopened = Store::open(&store_path).unwrap();
             let host = MonitorHost::new(&trust, &pin, vec![], vec![]);

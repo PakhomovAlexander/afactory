@@ -1,6 +1,10 @@
 use afl_sim::Suite;
 use serde_json::{Value, json};
 
+fn outputs(report: &afl_sim::CaseReport) -> Value {
+    serde_json::to_value(report).unwrap()["outputs"].take()
+}
+
 fn run(workflow: &str, inputs: impl IntoIterator<Item = Value>) -> Vec<afl_sim::CaseReport> {
     run_with_policy(workflow, json!({}), inputs)
 }
@@ -87,13 +91,13 @@ workflow narrow {
     let report = &reports[0];
     assert!(report.passed, "{}", report.failure_summary());
     assert_eq!(
-        report.outputs["result"],
+        outputs(report)["result"],
         json!({
             "type": {"kind": "list", "value": {"kind": "scalar", "value": "Text"}},
             "value": ["first", "second"]
         })
     );
-    assert_eq!(report.outputs["allowed"], true);
+    assert_eq!(outputs(report)["allowed"], true);
 }
 
 #[test]
@@ -253,7 +257,7 @@ workflow selections {{
         );
         if let Some(member) = member {
             assert_eq!(
-                report.outputs["selected"],
+                outputs(report)["selected"],
                 json!({"type": {"kind": "scalar", "value": member}, "value": input})
             );
         } else {

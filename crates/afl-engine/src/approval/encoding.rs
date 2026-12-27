@@ -48,7 +48,8 @@ impl Bindable {
             Self::Timestamp(value) => json!({"$ts_ms": value.to_string()}),
             Self::Bytes(value) => json!({"$b64u": URL_SAFE_NO_PAD.encode(value)}),
             Self::Principal(value) => {
-                principal(value)?;
+                let value = value.to_ascii_lowercase();
+                principal(&value)?;
                 json!({"$principal": value})
             }
             Self::Identifier(value) => {
@@ -287,7 +288,11 @@ mod tests {
             canonical(&encoded).unwrap()
         );
         for value in ["principal:ALICE", "PRINCIPAL:alice"] {
-            assert!(Bindable::Principal(value.into()).signing_bytes().is_err());
+            // The encoder writes the canonical spelling; stored bytes must already have it.
+            assert_eq!(
+                Bindable::Principal(value.into()).signing_bytes().unwrap(),
+                canonical(&encoded).unwrap()
+            );
             assert!(check_encoded(&json!({"$principal": value})).is_err());
         }
     }
