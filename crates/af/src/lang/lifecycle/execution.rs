@@ -1154,6 +1154,7 @@ impl BenchHarnessAdapter<'_> {
         Ok(Some(bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_trial(
         &self,
         call: &Call<'_>,
@@ -5381,6 +5382,7 @@ tokens = 0
                 dir.path(),
                 distinct_patch,
                 deadline,
+                &mut false,
             )
             .unwrap();
         assert!(retained_origin.len() < 4096);
@@ -5543,6 +5545,7 @@ tokens = 0
                 scratch.path(),
                 b"",
                 Instant::now() + Duration::from_secs(30),
+                &mut false,
             )
             .unwrap();
         let subject = afl_engine::publication::Subject {

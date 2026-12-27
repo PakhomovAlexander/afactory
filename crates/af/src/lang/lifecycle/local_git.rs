@@ -851,7 +851,7 @@ mod tests {
         assert!(matches!(
             git.dispatch(&call, &effect),
             Err(reducer::Error::NotDispatched(error))
-                if matches!(*error, reducer::Error::Reference(message) if message == "AFL local artifact digest mismatch")
+                if matches!(&*error, reducer::Error::Reference(message) if message == "AFL local artifact digest mismatch")
         ));
 
         fs::remove_file(patch_path).unwrap();

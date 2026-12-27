@@ -504,20 +504,23 @@ fn signed_local_git_refuses_missing_mapping_and_mismatched_patch() {
         b"wrong",
     )
     .unwrap();
-    let (run, failed) = signed_start(&f, &pin, 3);
+    // Nothing was started, so the refusal is final instead of an unknown outcome.
+    let (run, failed) = signed_start(&f, &pin, 1);
     let failed = failed.unwrap();
+    assert_eq!(failed["status"], "failed");
     assert!(
-        failed["error"]
+        failed["reason"]
             .as_str()
             .unwrap()
             .contains("patch bytes differ")
     );
     assert_eq!(counts(&f, &run), (2, 0, 0, 1));
-    let unknown = f.json(&["resume", &run], 3, None);
-    assert!(unknown["error"].as_str().unwrap().contains("unresolved"));
+    let resumed = f.json(&["resume", &run], 1, None);
+    assert_eq!(resumed["status"], "failed");
+    assert_eq!(resumed["reason"], failed["reason"]);
     assert_eq!(counts(&f, &run), (2, 0, 0, 1));
     repo.assert_intact(&f);
-    eprintln!("AFL_LOCAL_GIT mismatched_patch start_exit=3 resume_exit=3 {failed} {unknown}");
+    eprintln!("AFL_LOCAL_GIT mismatched_patch start_exit=1 resume_exit=1 {failed} {resumed}");
 }
 
 #[test]
