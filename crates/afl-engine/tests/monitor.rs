@@ -25,9 +25,10 @@ use afl_engine::{
         execution::{
             Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
             ExecutionPolicy, Host, Observation, OperationPin, PublicationAdapter, PublicationCall,
+            SuspendInitiateOutcome,
         },
     },
-    storage::{EffectRequest, EffectState, Error as StoreError, FrameKey, MonitorPhase, Store},
+    storage::{EffectRequest, EffectState, FrameKey, MonitorPhase, Store, SuspendWaitRecord},
 };
 use afl_ir::package::{self, LockMode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -254,7 +255,6 @@ fn admit_run(
 
 struct ScriptedAdapter {
     responses: Mutex<Vec<Result<Value>>>,
-    next_reconciliation: Mutex<Option<Result<Observation>>>,
     calls: Mutex<Vec<String>>,
     timeouts: Mutex<Vec<Duration>>,
     usage: Option<Allowance>,
@@ -264,7 +264,6 @@ impl ScriptedAdapter {
     fn new(responses: Vec<Result<Value>>) -> Self {
         Self {
             responses: Mutex::new(responses),
-            next_reconciliation: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             timeouts: Mutex::new(Vec::new()),
             usage: None,
@@ -299,22 +298,28 @@ impl Adapter for ScriptedAdapter {
     }
 
     fn reconcile(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Observation> {
-        let observation = self.next_reconciliation.lock().unwrap().take();
         let mut queue = self.responses.lock().unwrap();
-        if observation.is_none() && queue.is_empty() {
+        if queue.is_empty() {
             return Ok(Observation::Unknown);
         }
         self.calls
             .lock()
             .unwrap()
             .push(format!("reconcile:{}", call.frame.as_str()));
-        if let Some(observation) = observation {
-            return observation;
-        }
         match queue.remove(0) {
             Err(ReduceError::WatchReadFailed(_)) => Ok(Observation::ReadFailed),
             result => result.map(Observation::Completed),
         }
+    }
+
+    fn initiate_suspend_wait(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        _wait: &SuspendWaitRecord,
+    ) -> Result<SuspendInitiateOutcome> {
+        self.dispatch(call, effect)
+            .map(|_| SuspendInitiateOutcome::Suspended)
     }
 }
 
@@ -2649,168 +2654,164 @@ workflow refusal {
 }
 
 const INTERRUPTED_TEARDOWN_SOURCE: &str = r#"afl 1
+import "@af/github@2" as github
 import "@std/notify@1" as notify
 
 workflow refusal {
   limits { max_active_wall: 10m, max_wall: 20m }
-  obligation finish(on: always) {
+  obligation finish(on: error) {
     step notice = call notify.send@1(recipient: policy.maintainers, message: "obligation", timeout: 30s)
   }
-  step body_notice = call notify.send@1(recipient: policy.maintainers, message: "body", timeout: 30s)
+  BODY
   outputs { done: true }
 }
 "#;
 
-#[test]
-fn interrupted_teardown_preserves_the_refused_main_call() {
+/// Fails the main body, interrupts its teardown, and resumes with a host that would accept the
+/// failed step. The step must stay failed, untouched, while the teardown finishes.
+fn check_failed_body_stays_failed(
+    body: &str,
+    frame: &str,
+    refused_by_host: bool,
+    watch: Vec<Result<Value>>,
+    notify: Vec<Result<Value>>,
+    recorded: bool,
+) {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
     let trust =
         VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
-    let program = compile_program(dir.path(), INTERRUPTED_TEARDOWN_SOURCE);
+    let source = INTERRUPTED_TEARDOWN_SOURCE.replace("BODY", body);
+    let program = compile_program(dir.path(), &source);
     let pin = default_pin(100_500);
     let inputs = json!({});
     let policy = json!({"maintainers": [ALICE]});
     let path = dir.path().join("store.sqlite");
     let mut store = Store::create(&path).unwrap();
-    let run_id = "run-refused-interrupted";
+    let run_id = "run-failed-body";
     let run = admit_run(
         &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
     );
-    let execute = |store: &mut Store, host: &MonitorHost<'_>| {
-        program.execute(store, &run.run_id, &inputs, &policy, &pin, host)
-    };
-    let original = ReduceError::Invalid("body refused");
-    let expected = original.to_string();
-    let host = MonitorHost::new(
-        &trust,
-        &pin,
-        vec![],
-        vec![
-            Err(ReduceError::NotDispatched(Box::new(original))),
-            Err(ReduceError::Invalid("obligation interrupted")),
-        ],
-    );
-    assert!(matches!(
-        execute(&mut store, &host),
-        Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:finish/notice"
-    ));
     let obligation = FrameKey::new("fk1:finish").unwrap();
+    let record = FrameKey::new("fk1:$teardown/$body").unwrap();
+
+    let mut responses = notify;
+    responses.push(Err(ReduceError::Invalid("obligation interrupted")));
+    let host = MonitorHost::new(&trust, &pin, watch, responses);
+    if refused_by_host {
+        host.fail_authorize_at
+            .set(Some(Box::leak(frame.to_owned().into_boxed_str())));
+    }
+    let interrupted = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+    assert!(
+        matches!(&interrupted, Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:finish/notice"),
+        "{interrupted:?}"
+    );
     assert_eq!(
         store.obligation_settled(run_id, &obligation).unwrap(),
         Some(false)
     );
+    assert_eq!(
+        store.checkpoint(run_id, &record).unwrap().is_some(),
+        recorded
+    );
     drop(store);
 
+    // Any call at the failed step would now succeed.
     let mut store = Store::open(&path).unwrap();
-    let mut check_resumable = |observed, expected: String| {
-        let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
-        *host.notify.next_reconciliation.lock().unwrap() = Some(observed);
-        let error = execute(&mut store, &host).unwrap_err();
-        assert_eq!(format!("{error:?}"), expected);
-        assert_eq!(host.notify.call_frames(), ["reconcile:fk1:body_notice"]);
-        assert_eq!(
-            store.obligation_settled(run_id, &obligation).unwrap(),
-            Some(false)
-        );
-    };
-
-    for error in [
-        ReduceError::Store(StoreError::Conflict("lease lost")),
-        ReduceError::Store(StoreError::Conflict("approval decision conflict")),
-        ReduceError::Store(StoreError::Conflict("approval token conflict")),
-        ReduceError::Store(StoreError::Missing("fixture")),
-        ReduceError::HostUnavailable("body receipt".into()),
-        ReduceError::Deadline,
-        ReduceError::Approval(approval::Error::Binding),
-        ReduceError::Pool(afl_engine::pool::PoolError::WorkerNotReady {
-            pool: "fixture".into(),
-            reason: "offline".into(),
-        }),
-    ] {
-        let expected = format!("{error:?}");
-        check_resumable(Err(error), expected);
-    }
-    for (observed, source) in [
-        (Ok(Observation::ReadFailed), "fk1:body_notice"),
-        (
-            Err(ReduceError::WatchReadFailed("body receipt".into())),
-            "body receipt",
-        ),
-    ] {
-        let expected = ReduceError::UncertainDispatch {
-            frame: "fk1:body_notice".into(),
-            source: Box::new(ReduceError::WatchReadFailed(source.into())),
-        };
-        check_resumable(observed, format!("{expected:?}"));
-    }
-
-    // The main call's outcome is still unknown after a successful read.
-    let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
-    *host.notify.next_reconciliation.lock().unwrap() = Some(Ok(Observation::Unknown));
-    assert!(matches!(
-        execute(&mut store, &host),
-        Err(ReduceError::TeardownFailure { frame, message })
-            if frame.as_str() == "fk1:body_notice" && message == expected
-    ));
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("ready"))],
+        vec![Ok(json!({})), Ok(json!({}))],
+    );
+    let error = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap_err();
+    assert_eq!(host.watch.call_frames(), Vec::<String>::new());
     assert_eq!(
         host.notify.call_frames(),
-        ["reconcile:fk1:body_notice", "reconcile:fk1:finish/notice"]
+        ["reconcile:fk1:finish/notice"],
+        "{error:?}"
     );
     assert_eq!(
         store.obligation_settled(run_id, &obligation).unwrap(),
         Some(true)
+    );
+    assert_eq!(
+        matches!(&error, ReduceError::TeardownFailure { frame: failed, .. } if failed.as_str() == frame),
+        recorded,
+        "{error:?}"
+    );
+}
+
+fn refused_body() -> Result<Value> {
+    Err(ReduceError::NotDispatched(Box::new(ReduceError::Invalid(
+        "body refused",
+    ))))
+}
+
+const BODY_NOTICE: &str = r#"step body_notice = call notify.send@1(recipient: policy.maintainers, message: "body", timeout: 30s)"#;
+
+#[test]
+fn an_unauthorized_main_call_is_not_dispatched_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(BODY_NOTICE, "fk1:body_notice", true, vec![], vec![], true);
+}
+
+#[test]
+fn a_refused_main_call_is_not_repeated_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(
+        BODY_NOTICE,
+        "fk1:body_notice",
+        false,
+        vec![],
+        vec![refused_body()],
+        true,
     );
 }
 
 #[test]
-fn interrupted_teardown_resumes_when_the_main_call_is_rejected_again() {
-    let dir = private_tempdir();
-    let fixture = TrustFixture::new();
-    let trust =
-        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
-    let program = compile_program(dir.path(), INTERRUPTED_TEARDOWN_SOURCE);
-    let pin = default_pin(100_500);
-    let inputs = json!({});
-    let policy = json!({"maintainers": [ALICE]});
-    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
-    let run_id = "run-repeated-body-refusal";
-    let run = admit_run(
-        &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
-    );
-    let host = MonitorHost::new(
-        &trust,
-        &pin,
+fn a_refused_suspend_wait_does_not_suspend_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(
+        r#"step body_notice = call notify.send@1(recipient: policy.maintainers, message: "body", execution_mode: "suspend_wait", suspend_timeout: 5m, timeout: 30s)"#,
+        "fk1:body_notice",
+        false,
         vec![],
-        vec![
-            Err(ReduceError::Invalid("obligation interrupted")),
-            Ok(json!({})),
-        ],
+        vec![refused_body()],
+        true,
     );
-    let execute = |store: &mut Store| {
-        host.fail_authorize_at.set(Some("fk1:body_notice"));
-        program.execute(store, &run.run_id, &inputs, &policy, &pin, &host)
-    };
-    let obligation = FrameKey::new("fk1:finish").unwrap();
-    assert!(matches!(
-        execute(&mut store),
-        Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:finish/notice"
-    ));
-    assert_eq!(
-        store.obligation_settled(run_id, &obligation).unwrap(),
-        Some(false)
+}
+
+#[test]
+fn a_refused_monitor_poll_is_not_repeated_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(
+        r#"monitor issue_watch {
+    watch: github.fetch_issue@2(repo: "org/app", issue_number: 42, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 2
+    until: ev.title == "ready"
+    on_exhaust: escalate("issue never became ready")
+    on_event(ev) { let seen = ev.title }
+  }"#,
+        "fk1:issue_watch#poll@0",
+        false,
+        vec![refused_body()],
+        vec![],
+        true,
     );
-    assert!(matches!(
-        execute(&mut store),
-        Err(ReduceError::Invalid("one-time authorization failure"))
-    ));
-    assert_eq!(
-        host.notify.call_frames(),
-        ["fk1:finish/notice", "reconcile:fk1:finish/notice"]
-    );
-    assert_eq!(
-        store.obligation_settled(run_id, &obligation).unwrap(),
-        Some(true)
+}
+
+#[test]
+fn a_failed_expression_fails_again_without_a_record() {
+    check_failed_body_stays_failed(
+        "let large = 9223372036854775807\n  let overflow = large + 1",
+        "fk1:overflow",
+        false,
+        vec![],
+        vec![],
+        false,
     );
 }
 

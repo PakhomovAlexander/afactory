@@ -965,13 +965,13 @@ fn same_registration(old_ir: &Ir, new_ir: &Ir, path: &str, expected_op: &str) ->
     let contains = |op: &&Opcode| op.path == path || is_descendant(&op.path, path);
     let old = old_ir.opcodes.iter().filter(contains);
     let new = new_ir.opcodes.iter().filter(contains);
-    old_ir
-        .opcodes
-        .iter()
-        .any(|op| op.path == path && op.op == expected_op)
-        && old
-            .map(|op| (&op.path, &op.op, &op.operands))
-            .eq(new.map(|op| (&op.path, &op.op, &op.operands)))
+    old_ir.opcodes.iter().any(|op| {
+        op.path == path
+            && op.op == expected_op
+            && (expected_op != "hook" || op.operands["event"] == "on_drain")
+    }) && old
+        .map(|op| (&op.path, &op.op, &op.operands))
+        .eq(new.map(|op| (&op.path, &op.op, &op.operands)))
 }
 
 /// Resolves the body and the hook's required prefix opcode, if any.
