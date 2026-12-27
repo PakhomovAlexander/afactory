@@ -1908,6 +1908,384 @@ class GateVerdictTests(unittest.TestCase):
             res_afl_bad, _, _ = run_helper(tmp, base_ev, live_afl_tamper, "verified", signed_dig)
             self.assertNotEqual(res_afl_bad.returncode, 0)
 
+    def test_delayed_workflow_run_for_completed_same_attempt_does_not_wedge_verdict(self):
+        pr_body = "## What\nChange.\n\n## Why\nReason.\n"
+        pin42 = make_pin_receipt(base_sha=BASE_SHA, head_sha=HEAD_SHA, run_id=301, run_attempt=1)
+        rep42 = make_pr_report(
+            pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, body=pr_body, run_id=201, run_attempt=1
+        )["receipt"]
+
+        api_responses = {
+            "repos/fixture/repo/pulls/42": {
+                "number": 42, "state": "open", "base": {"sha": BASE_SHA, "ref": "main"},
+                "head": {"sha": HEAD_SHA, "ref": "feat/42"}, "body": pr_body, "draft": False, "labels": [],
+            },
+            f"repos/fixture/repo/actions/workflows/ci.yml/runs?head_sha={HEAD_SHA}&per_page=50&event=pull_request": {
+                "workflow_runs": [{
+                    "id": 100, "run_attempt": 1, "event": "pull_request",
+                    "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success",
+                }],
+            },
+            "repos/fixture/repo/actions/runs/100/attempts/1/jobs?per_page=100": {
+                "jobs": [
+                    {"name": "validation / lint", "status": "completed", "conclusion": "success"},
+                    {"name": "validation / check (ubuntu-latest)", "status": "completed", "conclusion": "success"},
+                ],
+            },
+            "repos/fixture/repo/actions/workflows/pin-gate.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 301, "run_attempt": 1, "event": "pull_request_target",
+                    "path": ".github/workflows/pin-gate.yml",
+                    "head_sha": BASE_SHA, "head_branch": "main",
+                    "status": "completed", "conclusion": "success",
+                    "display_title": f"Pin Gate #pr:42:{HEAD_SHA}",
+                }],
+            },
+            "repos/fixture/repo/actions/workflows/pr-report.yml/runs?event=pull_request_target&per_page=100": {
+                "workflow_runs": [{
+                    "id": 201, "run_attempt": 1, "event": "pull_request_target",
+                    "path": ".github/workflows/pr-report.yml",
+                    "head_sha": BASE_SHA, "head_branch": "main",
+                    "status": "completed", "conclusion": "success",
+                    "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                }],
+            },
+        }
+        artifacts = {
+            (301, "pin-gate-receipt-pr-42-301-1"): pin42,
+            (201, "pr-report-receipt-42-201-1"): rep42,
+        }
+
+        # Step 1: `completed` event finishes first and publishes completed/success at gen=1.
+        check_runs = []
+
+        def check_run_api(endpoint, *, method="GET", body=None):
+            if method == "GET" and "/check-runs?" in endpoint:
+                return {"total_count": len(check_runs), "check_runs": list(check_runs)}
+            if method == "POST" and endpoint == "repos/fixture/repo/check-runs":
+                cr = {"id": 900 + len(check_runs) + 1, "app": {"slug": "github-actions"}, **body}
+                check_runs.append(cr)
+                return cr
+            if method == "PATCH" and endpoint.startswith("repos/fixture/repo/check-runs/"):
+                cid = int(endpoint.rsplit("/", 1)[1])
+                for cr in check_runs:
+                    if cr["id"] == cid:
+                        cr.update(body)
+                        return cr
+                raise AssertionError(f"missing check-run {cid}")
+            raise AssertionError(f"unexpected {method} {endpoint}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            completed_ev = Path(tmp) / "pg-completed.json"
+            completed_ev.write_text(json.dumps({
+                "action": "completed",
+                "workflow_run": {
+                    "id": 301, "run_attempt": 1, "event": "pull_request_target",
+                    "name": "Pin Gate", "path": ".github/workflows/pin-gate.yml",
+                    "head_sha": BASE_SHA, "status": "completed", "conclusion": "success",
+                    "display_title": f"Pin Gate #pr:42:{HEAD_SHA}",
+                },
+            }))
+            snap_done = pgv.collect_live_snapshot(
+                "fixture/repo", completed_ev, event_name="workflow_run", mode="enforcing",
+                api_caller=lambda ep, **kw: api_responses[ep],
+                artifact_loader=lambda r, rid, name, fn: artifacts.get((rid, name)),
+            )
+            v1, st1 = pgv.evaluate_gate_verdict(snap_done)
+            self.assertEqual(v1["status"], "completed")
+            self.assertEqual(v1["conclusion"], "success")
+            self.assertEqual(st1["generation"], 1)
+            pub1 = pgv.publish_check_run(
+                "fixture/repo", v1, gen_state=st1, previous_state=None,
+                recheck_live_generation=True, api_caller=check_run_api,
+            )
+            self.assertTrue(pub1["published"])
+            self.assertEqual(len(check_runs), 1)
+
+            # Step 2: Delayed `requested` and `in_progress` workflow_run webhooks for the EXACT SAME
+            # completed (run_id, run_attempt) across CI, Pin Gate, and PR report MUST NOT bump
+            # generation or POST a superseding in_progress check-run!
+            delayed_cases = [
+                ("Pin Gate", ".github/workflows/pin-gate.yml", "pull_request_target", 301, BASE_SHA, f"Pin Gate #pr:42:{HEAD_SHA}", None),
+                ("PR report", ".github/workflows/pr-report.yml", "pull_request_target", 201, BASE_SHA, f"PR report #pr:42:{HEAD_SHA}", None),
+                ("CI", ".github/workflows/ci.yml", "pull_request", 100, HEAD_SHA, "feat: change", [{"number": 42, "head": {"sha": HEAD_SHA}}]),
+            ]
+            for wf_name, wf_path, wf_ev, rid, sha, title, prs in delayed_cases:
+                for action, status in (("requested", "queued"), ("in_progress", "in_progress")):
+                    ev_file = Path(tmp) / f"delayed-{rid}-{action}.json"
+                    wf_payload = {
+                        "id": rid, "run_attempt": 1, "event": wf_ev,
+                        "name": wf_name, "path": wf_path,
+                        "head_sha": sha, "status": status, "conclusion": None,
+                        "display_title": title,
+                    }
+                    if prs is not None:
+                        wf_payload["pull_requests"] = prs
+                    ev_file.write_text(json.dumps({"action": action, "workflow_run": wf_payload}))
+                    snap_delayed = pgv.collect_live_snapshot(
+                        "fixture/repo", ev_file, event_name="workflow_run", mode="enforcing",
+                        api_caller=lambda ep, **kw: api_responses[ep],
+                        artifact_loader=lambda r, run_id, name, fn: artifacts.get((run_id, name)),
+                    )
+                    v_del, st_del = pgv.evaluate_gate_verdict(snap_delayed, previous_state=st1)
+                    self.assertEqual(v_del["status"], "completed", f"{wf_name}/{action} wedged verdict")
+                    self.assertEqual(v_del["conclusion"], "success", f"{wf_name}/{action} altered conclusion")
+                    self.assertEqual(st_del["generation"], 1, f"{wf_name}/{action} bumped generation")
+                    self.assertFalse(v_del["invalidated_prior_success"])
+                    pub_del = pgv.publish_check_run(
+                        "fixture/repo", v_del, gen_state=st_del, previous_state=st1,
+                        recheck_live_generation=True, api_caller=check_run_api,
+                    )
+                    self.assertTrue(pub_del["published"])
+                    self.assertEqual(pub_del["method"], "PATCH")
+                    self.assertEqual(len(check_runs), 1)
+                    self.assertEqual(check_runs[0]["status"], "completed")
+                    self.assertEqual(check_runs[0]["conclusion"], "success")
+
+            # Step 3: True rerun (run_attempt=2 > live attempt=1) MUST still invalidate across all three workflows!
+            for wf_name, wf_path, wf_ev, rid, sha, title, prs in delayed_cases:
+                ev_file = Path(tmp) / f"rerun-{rid}.json"
+                wf_payload = {
+                    "id": rid, "run_attempt": 2, "event": wf_ev,
+                    "name": wf_name, "path": wf_path,
+                    "head_sha": sha, "status": "queued", "conclusion": None,
+                    "display_title": title,
+                }
+                if prs is not None:
+                    wf_payload["pull_requests"] = prs
+                ev_file.write_text(json.dumps({"action": "requested", "workflow_run": wf_payload}))
+                snap_rerun = pgv.collect_live_snapshot(
+                    "fixture/repo", ev_file, event_name="workflow_run", mode="enforcing",
+                    api_caller=lambda ep, **kw: api_responses[ep],
+                    artifact_loader=lambda r, run_id, name, fn: artifacts.get((run_id, name)),
+                )
+                v_rr, st_rr = pgv.evaluate_gate_verdict(snap_rerun, previous_state=st1)
+                self.assertEqual(v_rr["status"], "in_progress", f"{wf_name} rerun did not invalidate")
+                self.assertIsNone(v_rr["conclusion"])
+                self.assertEqual(st_rr["generation"], 2)
+                self.assertTrue(v_rr["invalidated_prior_success"])
+
+        # Step 4: merge_group delayed workflow_run for completed CI, Pin Gate, and included PR report
+        # MUST NOT wedge the completed merge_group verdict.
+        mg_head = "8" * 40
+        mg_snap = {
+            "repository": "fixture/repo",
+            "event_kind": "merge_group",
+            "base_sha": BASE_SHA,
+            "head_sha": mg_head,
+            "mode": "enforcing",
+            "fast_path_enabled": False,
+            "pin_gate": {
+                "run_id": 401, "run_attempt": 1, "status": "completed", "conclusion": "success",
+                "receipt": {
+                    **make_pin_receipt(base_sha=BASE_SHA, head_sha=mg_head, run_id=401, run_attempt=1),
+                    "event_name": "merge_group",
+                    "pr_number": None,
+                },
+            },
+            "ci_run": make_ci_run(event="merge_group", head_sha=mg_head, run_id=402, run_attempt=1),
+            "merge_group": {
+                "base_sha": BASE_SHA,
+                "base_ref": "main",
+                "head_sha": mg_head,
+                "head_ref": f"gh-readonly-queue/main/pr-42-{BASE_SHA}",
+                "included_prs": [{
+                    "number": 42,
+                    "base_sha": BASE_SHA,
+                    "head_sha": HEAD_SHA,
+                    "body_sha256": pgv.body_sha256(pr_body),
+                    "state": "OPEN",
+                    "pr_report": {
+                        "run_id": 201, "run_attempt": 1, "status": "completed", "conclusion": "success",
+                        "receipt": rep42,
+                    },
+                }],
+                "unmapped_commits": [],
+            },
+        }
+        v_mg1, st_mg1 = pgv.evaluate_gate_verdict(mg_snap)
+        self.assertEqual(v_mg1["conclusion"], "success")
+        mg_delayed_triggers = [
+            {"workflow_path": ".github/workflows/ci.yml", "workflow_name": "CI", "run_id": 402, "run_attempt": 1, "status": "in_progress", "event": "merge_group", "head_sha": mg_head},
+            {"workflow_path": ".github/workflows/pin-gate.yml", "workflow_name": "Pin Gate", "run_id": 401, "run_attempt": 1, "status": "queued", "event": "merge_group", "head_sha": mg_head},
+            {"workflow_path": ".github/workflows/pr-report.yml", "workflow_name": "PR report", "run_id": 201, "run_attempt": 1, "status": "in_progress", "event": "pull_request_target", "pr_number": 42, "target_head_sha": HEAD_SHA},
+        ]
+        for tj in mg_delayed_triggers:
+            snap_with_tj = dict(mg_snap, trigger_job=tj)
+            v_mg_del, st_mg_del = pgv.evaluate_gate_verdict(snap_with_tj, previous_state=st_mg1)
+            self.assertEqual(v_mg_del["status"], "completed")
+            self.assertEqual(v_mg_del["conclusion"], "success")
+            self.assertEqual(st_mg_del["generation"], st_mg1["generation"])
+
+    def test_latest_pr_target_run_paginates_lazily_and_never_probes_legacy_runs(self):
+        rep42 = make_pr_report(pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, run_id=950, run_attempt=1)["receipt"]
+
+        def make_legacy_run(rid, *, prs=None):
+            run = {
+                "id": rid, "run_attempt": 1, "event": "pull_request_target",
+                "path": ".github/workflows/pr-report.yml",
+                "head_sha": BASE_SHA, "head_branch": "main",
+                "status": "completed", "conclusion": "success",
+                "display_title": "PR report",
+            }
+            if prs is not None:
+                run["pull_requests"] = prs
+            return run
+
+        # 1. Early return on page 1: when page 1 has the matching trusted run, NEVER fetch page 2+
+        #    and call artifact_loader ONLY once (for the exact matched run).
+        page_calls = []
+        artifact_calls = []
+
+        def api_page1_hit(endpoint, **kw):
+            page_calls.append(endpoint)
+            if endpoint == "repos/fixture/repo/actions/workflows/pr-report.yml/runs?event=pull_request_target&per_page=100":
+                runs = [
+                    {
+                        "id": 950, "run_attempt": 1, "event": "pull_request_target",
+                        "path": ".github/workflows/pr-report.yml",
+                        "head_sha": BASE_SHA, "head_branch": "main",
+                        "status": "completed", "conclusion": "success",
+                        "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                    },
+                    *[make_legacy_run(949 - i) for i in range(99)],
+                ]
+                return {"total_count": 500, "workflow_runs": runs}
+            raise AssertionError(f"should not fetch beyond page 1: {endpoint}")
+
+        def loader_track(repo, rid, name, fn):
+            artifact_calls.append((rid, name))
+            return rep42 if rid == 950 else None
+
+        hit = pgv._latest_pr_target_run(
+            "fixture/repo",
+            "pr-report.yml",
+            pr_number=42,
+            pr_head_sha=HEAD_SHA,
+            pr_base_sha=BASE_SHA,
+            pr_base_ref="main",
+            artifact_prefix="pr-report-receipt-42-",
+            artifact_file="pr-report-receipt.json",
+            api_caller=api_page1_hit,
+            artifact_loader=loader_track,
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["run_id"], 950)
+        self.assertEqual(hit["receipt"], rep42)
+        self.assertEqual(len(page_calls), 1)
+        self.assertEqual(artifact_calls, [(950, "pr-report-receipt-42-950-1")])
+
+        # 2. Match on page 2: page 1 has 100 unrelated/pre-step-10 runs, page 2 has the match.
+        #    Must fetch only pages 1 and 2 (not page 3+) and invoke artifact_loader ONLY for the match.
+        page_calls.clear()
+        artifact_calls.clear()
+        rep_p2 = make_pr_report(pr_number=42, base_sha=BASE_SHA, head_sha=HEAD_SHA, run_id=820, run_attempt=1)["receipt"]
+
+        def api_page2_hit(endpoint, **kw):
+            page_calls.append(endpoint)
+            if endpoint.endswith("&per_page=100"):
+                return {"total_count": 500, "workflow_runs": [make_legacy_run(1000 - i) for i in range(100)]}
+            if endpoint.endswith("&page=2"):
+                runs = [
+                    make_legacy_run(850),
+                    {
+                        "id": 820, "run_attempt": 1, "event": "pull_request_target",
+                        "path": ".github/workflows/pr-report.yml",
+                        "head_sha": BASE_SHA, "head_branch": "main",
+                        "status": "completed", "conclusion": "success",
+                        "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                    },
+                    *[make_legacy_run(819 - i) for i in range(98)],
+                ]
+                return {"total_count": 500, "workflow_runs": runs}
+            raise AssertionError(f"should not fetch beyond page 2: {endpoint}")
+
+        hit2 = pgv._latest_pr_target_run(
+            "fixture/repo",
+            "pr-report.yml",
+            pr_number=42,
+            pr_head_sha=HEAD_SHA,
+            pr_base_sha=BASE_SHA,
+            pr_base_ref="main",
+            artifact_prefix="pr-report-receipt-42-",
+            artifact_file="pr-report-receipt.json",
+            api_caller=api_page2_hit,
+            artifact_loader=lambda r, rid, name, fn: (artifact_calls.append((rid, name)), rep_p2 if rid == 820 else None)[1],
+        )
+        self.assertIsNotNone(hit2)
+        self.assertEqual(hit2["run_id"], 820)
+        self.assertEqual(len(page_calls), 2)
+        self.assertEqual(artifact_calls, [(820, "pr-report-receipt-42-820-1")])
+
+        # 3. Rollout / newly opened PR with only historical pre-step-10 runs (including a stale-SHA
+        #    legacy run referencing pull_requests=[{"number": 42}]):
+        #    MUST make ZERO artifact calls, MUST NOT bind the stale-SHA legacy run, and MUST return None
+        #    so gate-verdict stays in_progress instead of falsely failing!
+        page_calls.clear()
+        artifact_calls.clear()
+
+        def api_only_legacy(endpoint, **kw):
+            page_calls.append(endpoint)
+            if endpoint.endswith("&per_page=100"):
+                runs = [
+                    make_legacy_run(700, prs=[{"number": 42}]),
+                    *[make_legacy_run(699 - i) for i in range(99)],
+                ]
+                return {"total_count": 200, "workflow_runs": runs}
+            if endpoint.endswith("&page=2"):
+                return {"total_count": 200, "workflow_runs": [make_legacy_run(599 - i) for i in range(100)]}
+            raise AssertionError(f"should stop at total_count=200: {endpoint}")
+
+        miss = pgv._latest_pr_target_run(
+            "fixture/repo",
+            "pr-report.yml",
+            pr_number=42,
+            pr_head_sha=HEAD_SHA,
+            pr_base_sha=BASE_SHA,
+            pr_base_ref="main",
+            artifact_prefix="pr-report-receipt-42-",
+            artifact_file="pr-report-receipt.json",
+            api_caller=api_only_legacy,
+            artifact_loader=lambda r, rid, name, fn: (artifact_calls.append((rid, name)), None)[1],
+        )
+        self.assertIsNone(miss)
+        self.assertEqual(len(page_calls), 2)
+        self.assertEqual(artifact_calls, [])
+
+        # Confirm gate-verdict reports in_progress (not failure!) when pr_report is None.
+        v_wait, _ = pgv.evaluate_gate_verdict(make_pr_snapshot(pr_report=None))
+        self.assertEqual(v_wait["status"], "in_progress")
+        self.assertIsNone(v_wait["conclusion"])
+
+        # 4. In-progress trusted run returns immediately without probing /artifacts.
+        artifact_calls.clear()
+        in_prog = pgv._latest_pr_target_run(
+            "fixture/repo",
+            "pr-report.yml",
+            pr_number=42,
+            pr_head_sha=HEAD_SHA,
+            pr_base_sha=BASE_SHA,
+            pr_base_ref="main",
+            artifact_prefix="pr-report-receipt-42-",
+            artifact_file="pr-report-receipt.json",
+            api_caller=lambda ep, **kw: {
+                "total_count": 1,
+                "workflow_runs": [{
+                    "id": 999, "run_attempt": 1, "event": "pull_request_target",
+                    "path": ".github/workflows/pr-report.yml",
+                    "head_sha": BASE_SHA, "head_branch": "main",
+                    "status": "in_progress", "conclusion": None,
+                    "display_title": f"PR report #pr:42:{HEAD_SHA}",
+                }],
+            },
+            artifact_loader=lambda r, rid, name, fn: (artifact_calls.append((rid, name)), None)[1],
+        )
+        self.assertIsNotNone(in_prog)
+        self.assertEqual(in_prog["run_id"], 999)
+        self.assertEqual(in_prog["status"], "in_progress")
+        self.assertIsNone(in_prog["receipt"])
+        self.assertEqual(artifact_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

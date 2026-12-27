@@ -220,12 +220,32 @@ def _extract_watermarks(snapshot, *, include_ci=True):
     return watermarks
 
 
+def _trigger_job_superseded_by_live_run(tj_key, live_run):
+    """Return True if `live_run` supersedes or has already completed `tj_key`.
+
+    A GitHub Actions `(run_id, run_attempt)` lifecycle is strictly monotonic: once the live API
+    reports that `(run_id, run_attempt)` has `status == "completed"`, any delayed `requested`,
+    `queued`, or `in_progress` webhook for the exact same `(run_id, run_attempt)` is stale and
+    must not invalidate the completed verdict. Reruns always increment `run_attempt`, producing
+    `tj_key > latest_key` and still invalidating prior success.
+    """
+    if not isinstance(live_run, dict) or live_run.get("run_id") is None or tj_key is None:
+        return False
+    latest_key = (int(live_run["run_id"]), int(live_run.get("run_attempt", 1)))
+    if tj_key < latest_key:
+        return True
+    if tj_key == latest_key and live_run.get("status") == "completed":
+        return True
+    return False
+
+
 def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfied):
-    """Determine whether an active workflow_job webhook invalidates a terminal verdict.
+    """Determine whether an active workflow_job/workflow_run webhook invalidates a terminal verdict.
 
     Returns (active, reason). Ignores non-in-progress statuses, CI jobs when
     `pin_fast_path_satisfied` renders CI non-required, jobs from non-required workflows,
-    and jobs from a stale commit SHA or superseded (older run_id/run_attempt) run.
+    and jobs from a stale commit SHA, superseded (older run_id/run_attempt) run, or an
+    exact `(run_id, run_attempt)` whose live run has already reached `status == "completed"`.
     """
     tj = snapshot.get("trigger_job") if isinstance(snapshot.get("trigger_job"), dict) else None
     effective_status = trigger_job_status if trigger_job_status is not None else (tj.get("status") if tj else None)
@@ -257,11 +277,8 @@ def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfi
             return False, None
         if tj.get("head_sha") and tj["head_sha"] != head_sha:
             return False, None
-        ci_run = snapshot.get("ci_run")
-        if isinstance(ci_run, dict) and ci_run.get("run_id") is not None and tj_key is not None:
-            latest_key = (int(ci_run["run_id"]), int(ci_run.get("run_attempt", 1)))
-            if tj_key < latest_key:
-                return False, None
+        if _trigger_job_superseded_by_live_run(tj_key, snapshot.get("ci_run")):
+            return False, None
         return True, f"active CI workflow_job ({effective_status}) invalidated terminal verdict"
 
     if wf_label == "Pin Gate":
@@ -278,11 +295,8 @@ def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfi
                 return False, None
             if tj.get("head_sha") and tj["head_sha"] != head_sha:
                 return False, None
-        pg_run = snapshot.get("pin_gate")
-        if isinstance(pg_run, dict) and pg_run.get("run_id") is not None and tj_key is not None:
-            latest_key = (int(pg_run["run_id"]), int(pg_run.get("run_attempt", 1)))
-            if tj_key < latest_key:
-                return False, None
+        if _trigger_job_superseded_by_live_run(tj_key, snapshot.get("pin_gate")):
+            return False, None
         return True, f"active Pin Gate workflow_job ({effective_status}) invalidated terminal verdict"
 
     if wf_label == "PR report":
@@ -294,11 +308,8 @@ def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfi
                 return False, None
             if tj.get("target_head_sha") and tj["target_head_sha"] != head_sha:
                 return False, None
-            rep_run = snapshot.get("pr_report")
-            if isinstance(rep_run, dict) and rep_run.get("run_id") is not None and tj_key is not None:
-                latest_key = (int(rep_run["run_id"]), int(rep_run.get("run_attempt", 1)))
-                if tj_key < latest_key:
-                    return False, None
+            if _trigger_job_superseded_by_live_run(tj_key, snapshot.get("pr_report")):
+                return False, None
             return True, f"active PR report workflow_job ({effective_status}) invalidated terminal verdict"
         if event_kind == "merge_group":
             mg = snapshot.get("merge_group") or {}
@@ -309,11 +320,8 @@ def _evaluate_trigger_job(snapshot, trigger_job_status, *, pin_fast_path_satisfi
                 if isinstance(inc, dict) and inc.get("number") == int(tj_pr):
                     if tj.get("target_head_sha") and tj["target_head_sha"] != inc.get("head_sha"):
                         return False, None
-                    rep_run = inc.get("pr_report")
-                    if isinstance(rep_run, dict) and rep_run.get("run_id") is not None and tj_key is not None:
-                        latest_key = (int(rep_run["run_id"]), int(rep_run.get("run_attempt", 1)))
-                        if tj_key < latest_key:
-                            return False, None
+                    if _trigger_job_superseded_by_live_run(tj_key, inc.get("pr_report")):
+                        return False, None
                     return True, f"active PR report workflow_job ({effective_status}) invalidated terminal verdict"
             return False, None
 
@@ -1288,7 +1296,6 @@ def _latest_pr_target_run(
     caller = api_caller or _gh_api_json
     loader = artifact_loader or (lambda r, rid, name, fn: _download_json_artifact(r, rid, name, fn, api_caller=caller))
     wf_path = f".github/workflows/{workflow_file}"
-    all_runs = []
     per_page = 100
     for page in range(1, 11):
         suffix = "" if page == 1 else f"&page={page}"
@@ -1296,31 +1303,27 @@ def _latest_pr_target_run(
             f"repos/{repo}/actions/workflows/{workflow_file}/runs?event=pull_request_target&per_page={per_page}{suffix}"
         )
         batch = data.get("workflow_runs") or []
-        all_runs.extend(batch)
-        if len(batch) < per_page:
-            break
-    candidates = sorted(
-        all_runs,
-        key=lambda r: (int(r["id"]), int(r.get("run_attempt", 1))),
-        reverse=True,
-    )
-    for run in candidates:
-        if run.get("event") not in (None, "pull_request_target"):
-            continue
-        if run.get("path") and run.get("path") != wf_path:
-            continue
-        if pr_base_ref and run.get("head_branch") and run.get("head_branch") != pr_base_ref:
-            continue
-        run_attempt = int(run.get("run_attempt", 1))
-        artifact_name = f"{artifact_prefix}{run['id']}-{run_attempt}"
-        kind, title_pr, title_head = parse_trusted_run_title(
-            run.get("display_title", ""),
-            workflow_path=run.get("path") or wf_path,
-            event=run.get("event") or "pull_request_target",
+        candidates = sorted(
+            batch,
+            key=lambda r: (int(r["id"]), int(r.get("run_attempt", 1))),
+            reverse=True,
         )
-        if kind == "pr":
-            if title_pr != pr_number or title_head != pr_head_sha:
+        for run in candidates:
+            if run.get("event") not in (None, "pull_request_target"):
                 continue
+            if run.get("path") and run.get("path") != wf_path:
+                continue
+            if pr_base_ref and run.get("head_branch") and run.get("head_branch") != pr_base_ref:
+                continue
+            kind, title_pr, title_head = parse_trusted_run_title(
+                run.get("display_title", ""),
+                workflow_path=run.get("path") or wf_path,
+                event=run.get("event") or "pull_request_target",
+            )
+            if kind != "pr" or title_pr != pr_number or title_head != pr_head_sha:
+                continue
+            run_attempt = int(run.get("run_attempt", 1))
+            artifact_name = f"{artifact_prefix}{run['id']}-{run_attempt}"
             anc = _check_base_ancestry(
                 repo,
                 run.get("head_sha") or "",
@@ -1328,7 +1331,11 @@ def _latest_pr_target_run(
                 api_caller=caller,
                 check_pin_surface=check_pin_surface,
             )
-            receipt = loader(repo, run["id"], artifact_name, artifact_file)
+            receipt = (
+                None
+                if run.get("status") in IN_PROGRESS_STATUSES
+                else loader(repo, run["id"], artifact_name, artifact_file)
+            )
             return {
                 "run_id": run["id"],
                 "run_attempt": run_attempt,
@@ -1340,55 +1347,11 @@ def _latest_pr_target_run(
                 "base_advance_touched_pin_surface": anc["pin_surface_changed"],
                 "receipt": receipt,
             }
-        if kind == "mg":
-            continue
-        # Legacy fallback (before trusted run-name): require explicit PR binding and verified base ancestry.
-        pr_nums = {
-            item.get("number")
-            for item in (run.get("pull_requests") or [])
-            if isinstance(item, dict)
-        }
-        receipt = loader(repo, run["id"], artifact_name, artifact_file)
-        if isinstance(receipt, dict):
-            if receipt.get("pr_number") == pr_number and receipt.get("head_sha") == pr_head_sha:
-                anc = _check_base_ancestry(
-                    repo,
-                    run.get("head_sha") or "",
-                    pr_base_sha or "",
-                    api_caller=caller,
-                    check_pin_surface=check_pin_surface,
-                )
-                return {
-                    "run_id": run["id"],
-                    "run_attempt": run_attempt,
-                    "status": run.get("status"),
-                    "conclusion": run.get("conclusion"),
-                    "run_head_sha": run.get("head_sha"),
-                    "run_head_branch": run.get("head_branch"),
-                    "base_ancestry_valid": anc["valid"],
-                    "base_advance_touched_pin_surface": anc["pin_surface_changed"],
-                    "receipt": receipt,
-                }
-            continue
-        if pr_number in pr_nums:
-            anc = _check_base_ancestry(
-                repo,
-                run.get("head_sha") or "",
-                pr_base_sha or "",
-                api_caller=caller,
-                check_pin_surface=check_pin_surface,
-            )
-            return {
-                "run_id": run["id"],
-                "run_attempt": run_attempt,
-                "status": run.get("status"),
-                "conclusion": run.get("conclusion"),
-                "run_head_sha": run.get("head_sha"),
-                "run_head_branch": run.get("head_branch"),
-                "base_ancestry_valid": anc["valid"],
-                "base_advance_touched_pin_surface": anc["pin_surface_changed"],
-                "receipt": None,
-            }
+        total_count = data.get("total_count")
+        if len(batch) < per_page:
+            break
+        if isinstance(total_count, int) and page * per_page >= total_count:
+            break
     return None
 
 
