@@ -1629,8 +1629,7 @@ mod symlink_graph_tests {
     }
 
     #[test]
-    fn materialize_sealed_repo_tree_verifies_changed_paths_with_siblings_deletions_and_quoted_names()
-    {
+    fn materialize_sealed_repo_tree_verifies_changed_paths_with_siblings_and_quoted_names() {
         let root = tempfile::tempdir().unwrap();
         let src_repo = root.path().join("src");
         fs::create_dir_all(&src_repo).unwrap();
