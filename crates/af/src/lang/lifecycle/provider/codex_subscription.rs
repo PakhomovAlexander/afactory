@@ -499,6 +499,10 @@ impl Subscription<'_> {
                 "-c",
                 "features.shell_snapshot=false",
                 "-c",
+                "features.unified_exec=false",
+                "-c",
+                "features.unified_exec_tty=false",
+                "-c",
                 "features.hooks=false",
                 "-c",
                 "features.apps=false",
@@ -518,6 +522,26 @@ impl Subscription<'_> {
                 } else {
                     "features.code_mode_host=false"
                 },
+                "--disable",
+                "shell_snapshot",
+                "--disable",
+                "unified_exec",
+                "--disable",
+                "unified_exec_tty",
+            ])
+            .args(if allow_filesystem {
+                &[][..]
+            } else {
+                &[
+                    "--disable",
+                    "shell_tool",
+                    "--disable",
+                    "code_mode",
+                    "--disable",
+                    "code_mode_host",
+                ][..]
+            })
+            .args([
                 "exec",
                 "--json",
                 "--ephemeral",
@@ -994,7 +1018,7 @@ impl Transcript {
                 }
                 (
                     Some("item.started" | "item.updated" | "item.completed"),
-                    Some("reasoning" | "agent_message"),
+                    Some("reasoning" | "agent_message" | "tool_call"),
                 ) if !turn.completed => {}
                 (
                     Some("item.started" | "item.updated" | "item.completed"),
@@ -1396,6 +1420,38 @@ fn transcript_rejects_item_events_after_turn_completed() {
         "\n"
     );
     assert!(Transcript::parse(mid_turn_error.as_bytes(), false).invalid);
+
+    // Intermediate tool_call events emitted by codex-cli >= 0.179.0 before turn.completed
+    // are tolerated, while post-turn tool_call events remain invalid.
+    let in_turn_tool_call = concat!(
+        r#"{"type":"thread.started","thread_id":"t1"}"#,
+        "\n",
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.started","item":{"id":"item_1","type":"tool_call"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"tool_call"}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"accepted\":true}"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":6}}"#,
+        "\n"
+    );
+    let parsed_tool_call = Transcript::parse(in_turn_tool_call.as_bytes(), false);
+    assert!(!parsed_tool_call.invalid && parsed_tool_call.completed);
+    assert_eq!(parsed_tool_call.usage, Some((12, 6)));
+
+    let post_turn_tool_call = concat!(
+        r#"{"type":"turn.started"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"accepted\":true}"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":6}}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"id":"item_2","type":"tool_call"}}"#,
+        "\n"
+    );
+    assert!(Transcript::parse(post_turn_tool_call.as_bytes(), false).invalid);
 }
 
 #[cfg(test)]
