@@ -138,8 +138,11 @@ impl Reducer<'_> {
             Err(error) if error.stops_teardown() => return Err(error),
             terminal => terminal,
         };
-        // Returning from the root block has expired its step registrations before teardown.
         let replay = self.replay.as_ref().expect("binding replay");
+        replay
+            .hooks
+            .borrow_mut()
+            .retain(|(_, event, _)| !is_step_hook_event(event));
         let run_id = &replay.source.binding.run.run_id;
         for frame in replay.obligations.borrow().iter() {
             if replay
@@ -394,20 +397,35 @@ mod tests {
 
     #[test]
     fn binding_replay_descends_into_completed_for_fold() {
-        check_binding_replay(false, false);
+        check_binding_replay(ReplayCase::Fold);
     }
 
     #[test]
     fn binding_replay_restores_cleanups_and_continues_past_a_trap() {
-        check_binding_replay(true, false);
+        check_binding_replay(ReplayCase::Cleanup);
     }
 
     #[test]
     fn binding_replay_gives_cleanups_live_obligation_settlement() {
-        check_binding_replay(true, true);
+        check_binding_replay(ReplayCase::SettledCleanup);
     }
 
-    fn check_binding_replay(with_cleanups: bool, with_obligations: bool) {
+    #[test]
+    fn binding_replay_rejects_a_root_step_hook_effect_during_cleanup() {
+        check_binding_replay(ReplayCase::ExpiredHook);
+    }
+
+    enum ReplayCase {
+        Fold,
+        Cleanup,
+        SettledCleanup,
+        ExpiredHook,
+    }
+
+    fn check_binding_replay(case: ReplayCase) {
+        let with_cleanups = matches!(case, ReplayCase::Cleanup | ReplayCase::SettledCleanup);
+        let with_obligations = matches!(case, ReplayCase::SettledCleanup);
+        let expired_hook = matches!(case, ReplayCase::ExpiredHook);
         let source_afl = r#"afl 1
 import "@std/notify@1" as notify
 
@@ -449,6 +467,27 @@ workflow fold_replay {
                 }))
                 .unwrap(),
             );
+        }
+        if expired_hook {
+            let mut call = ir
+                .opcodes
+                .iter()
+                .find(|op| op.path == "total/ping")
+                .cloned()
+                .unwrap();
+            call.path = "starting/ping".into();
+            call.operands["args"]["message"]["expression"] = json!({"literal": "b"});
+            ir.opcodes = serde_json::from_value(json!([
+                {"path": "starting", "op": "hook", "operands": {
+                    "event": "on_step_start", "target": "read", "workflow": "fold_replay"
+                }},
+                call,
+                {"path": "finish", "op": "cleanup", "operands": {"on": "always"}},
+                {"path": "finish/read", "op": "branch", "operands": {
+                    "subject": {"expression": {"literal": true}}, "arms": []
+                }}
+            ]))
+            .unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::create(dir.path().join("fold_replay.sqlite")).unwrap();
@@ -603,7 +642,9 @@ workflow fold_replay {
             )
             .unwrap();
 
-        let target_frame = FrameKey::new(if with_cleanups {
+        let target_frame = FrameKey::new(if expired_hook {
+            "fk1:finish/read/$on_step_start/$hook/starting/ping"
+        } else if with_cleanups {
             "fk1:finish/ping"
         } else {
             "fk1:total@1/ping"
@@ -660,10 +701,25 @@ workflow fold_replay {
                 target: &target,
                 obligations: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
-                hooks: RefCell::new(Vec::new()),
+                hooks: RefCell::new(if expired_hook {
+                    // Exercise teardown with a registration already present at root entry.
+                    vec![("starting".into(), "on_step_start".into(), state.clone())]
+                } else {
+                    Vec::new()
+                }),
             }),
         };
-        reducer.replay_to_consumer(&ops, &mut state).unwrap();
+        let result = reducer.replay_to_consumer(&ops, &mut state);
+        if expired_hook {
+            assert!(matches!(
+                result,
+                Err(Error::Invalid(
+                    "source step hook was not reached during binding replay"
+                ))
+            ));
+            return;
+        }
+        result.unwrap();
         if with_obligations {
             assert!(
                 state

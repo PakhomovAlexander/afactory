@@ -74,6 +74,30 @@ workflow hook_guard {
     }
 }
 
+#[test]
+fn trusted_step_hook_guards_preserve_trust_for_later_writes() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_guard {
+  inputs { enabled: Bool }
+  policy { allowed: Bool }
+  limits { max_active_wall: 5m, max_wall: 5m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  hook gate EVENT(FILTER) for hook_guard {
+    require policy.allowed else cancel("stop")
+  }
+  step work = call ready()
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+}
+"#;
+    for event in ["on_step_start", "on_step_complete"] {
+        let source = source.replace("EVENT", event);
+        verify(&source.replace("FILTER", ""));
+        verify(&source.replace("FILTER", "true"));
+        reject(&source.replace("FILTER", "in.enabled"), "E0401");
+    }
+}
+
 fn tagged() -> String {
     MISSING.replace(
         "choice: [\"ok\"]",

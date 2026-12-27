@@ -26,6 +26,7 @@ enum ExitMode {
     Revise,
 }
 
+#[derive(Clone)]
 pub(crate) struct StepHook<'s> {
     event: &'s str,
     target: Option<&'s str>,
@@ -225,6 +226,10 @@ impl<'s> Compiler<'s> {
                     nested.loop_depth += 1;
                     nested.memory_accesses.clear();
                     nested.hook_accesses.clear();
+                    // Save the compiler state for a separate continuation analysis.
+                    let continuation_check =
+                        matches!(event.kind, "on_step_start" | "on_step_complete")
+                            .then(|| (self.clone(), nested.clone()));
                     let mut target = None;
                     let mut predicate = Json::Null;
                     match filter {
@@ -271,18 +276,32 @@ impl<'s> Compiler<'s> {
                         operands["filter"] = predicate;
                     }
                     self.emit(&path, "hook", operands, stmt.span)?;
-                    let (_, cost, _) = self.detached_block(&mut nested, &path, body)?;
+                    let (_, cost, exits) = self.detached_block(&mut nested, &path, body)?;
                     if matches!(
                         event.kind,
                         "on_step_start" | "on_step_complete" | "on_error"
                     ) {
+                        let continuation = if (nested.dependent_continuation || exits)
+                            && let Some((mut compiler, mut control)) = continuation_check
+                        {
+                            control.pc = Trust::Top;
+                            let filter_trust = if let Some(HookFilter::Expression(expr)) = filter {
+                                compiler
+                                    .expected_expr(&mut control, expr, &Type::scalar("Bool"))?
+                                    .trust
+                            } else {
+                                Trust::Top
+                            };
+                            compiler.detached_block(&mut control, &path, body)?;
+                            Some(control.pc.meet(filter_trust))
+                        } else {
+                            None
+                        };
                         self.step_hooks.push(StepHook {
                             event: event.kind,
                             target,
                             write: crate::memory::hook_write(&nested.memory_accesses),
-                            continuation: (event.kind != "on_error"
-                                && nested.dependent_continuation)
-                                .then_some(nested.pc),
+                            continuation,
                         });
                     }
                     self.hook_bounds.insert(path, cost);

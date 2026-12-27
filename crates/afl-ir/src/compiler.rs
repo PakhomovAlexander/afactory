@@ -125,6 +125,7 @@ pub(crate) fn expect(value: &Value, ty: &Type, span: Span) -> Result<()> {
     ))
 }
 
+#[derive(Clone)]
 pub(crate) struct Subflow<'s> {
     pub params: &'s [Node<Field<'s>>],
     pub result: &'s TypeNode<'s>,
@@ -134,6 +135,7 @@ pub(crate) struct Subflow<'s> {
 
 type TypeNode<'s> = afl_lang::ast::Type<'s>;
 
+#[derive(Clone)]
 pub(crate) struct Compiler<'s> {
     pub imports: BTreeMap<&'s str, String>,
     pub defaults: BTreeMap<String, Props<'s>>,
