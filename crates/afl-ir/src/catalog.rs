@@ -14,12 +14,15 @@ pub(crate) const PODCAST: &str = "@af/podcast@1";
 pub(crate) const RELEASE: &str = "@af/release@1";
 pub(crate) const ISSUE_SYNC_REF: &str = "@ext/issue_sync_ref@1";
 pub(crate) const EXEC: &str = "@std/exec@1";
+pub(crate) const FS: &str = "@std/fs@1";
 pub(crate) const NOTIFY: &str = "@std/notify@1";
 pub(crate) const TYPES: &str = "@std/types@1";
 
 pub(crate) const REPO: &str = "@af/git@1.RepoSlug";
 pub(crate) const SHA: &str = "@af/git@1.Sha";
 pub(crate) const BRANCH: &str = "@af/git@1.Branch";
+pub(crate) const REPO_TREE: &str = "@af/git@1.RepoTree";
+pub(crate) const DIR_REF: &str = "@std/fs@1.DirRef";
 pub(crate) const EMAIL: &str = "@std/types@1.Email";
 pub(crate) const SLUG: &str = "@std/types@1.Slug";
 
@@ -36,6 +39,7 @@ pub(crate) const PACKAGES: &[&str] = &[
     RELEASE,
     ISSUE_SYNC_REF,
     EXEC,
+    FS,
     NOTIFY,
     TYPES,
 ];
@@ -52,7 +56,9 @@ pub(crate) fn deferred(name: &str) -> bool {
 
 pub(crate) fn domain(package: &str, name: &str) -> Option<Type> {
     match (package, name) {
-        (GIT, "RepoSlug" | "Sha" | "Branch") | (TYPES, "Url" | "Slug" | "DateIso" | "Email") => {
+        (GIT, "RepoSlug" | "Sha" | "Branch" | "RepoTree")
+        | (FS, "DirRef")
+        | (TYPES, "Url" | "Slug" | "DateIso" | "Email") => {
             Some(Type::scalar(&format!("{package}.{name}")))
         }
         _ => schema(&format!("{package}/{name}")),
@@ -279,11 +285,29 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
         )
         .observer(&["author", "editors"])
         .monitor_watch(),
+        (GIT, "snapshot_repo", "1") => {
+            let mut op = Op::new(
+                &[
+                    ("repo", REPO),
+                    ("branch", BRANCH),
+                    ("commit_sha", SHA),
+                    ("history", "Text"),
+                ],
+                &[
+                    ("tree_ref", REPO_TREE),
+                    ("commit_sha", SHA),
+                    ("git_tree_sha", SHA),
+                ],
+            )
+            .observer(&["tree_ref", "commit_sha", "git_tree_sha"]);
+            op.optional = &["branch", "commit_sha", "history"];
+            op
+        }
         (GIT, "checkout_worktree", "1") => Op::new(
             &[("repo", REPO), ("branch", BRANCH), ("issue_number", "Int")],
             &[
                 ("worktree_ref", "ArtifactRef"),
-                ("tree_ref", "ArtifactRef"),
+                ("tree_ref", REPO_TREE),
                 ("base_sha", SHA),
                 ("empty_diff_ref", "ArtifactRef"),
                 ("empty_diff_digest", "Digest"),
@@ -347,7 +371,7 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
                 ("commit_sha", SHA),
                 ("diff_ref", "ArtifactRef"),
                 ("diff_digest", "Digest"),
-                ("tree_ref", "ArtifactRef"),
+                ("tree_ref", REPO_TREE),
                 ("changed_paths", "[]Text"),
             ],
         ),

@@ -35,7 +35,8 @@ fn fail(code: &'static str, message: impl Into<String>) -> Failure {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Suite {
-    schema: SuiteSchema,
+    #[serde(rename = "schema")]
+    _schema: SuiteSchema,
     pub scenario: String,
     mocks_mode: Mode,
     policy: Object,
@@ -45,8 +46,6 @@ pub struct Suite {
 
 #[derive(Deserialize)]
 enum SuiteSchema {
-    #[serde(rename = "afl/sim-suite@1")]
-    V1,
     #[serde(rename = "afl/sim-suite@2")]
     V2,
 }
@@ -145,6 +144,7 @@ enum AttestationStatus {
 struct Mock {
     expect_input: Option<Object>,
     expect_mounts: Option<Object>,
+    expect_filesystem: Option<Object>,
     latency_ms: Option<u64>,
     present: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_value")]
@@ -300,17 +300,6 @@ pub struct CaseReport {
 impl Suite {
     pub fn parse(source: &str) -> Result<Self> {
         let suite: Self = serde_json::from_str(source).map_err(|e| fail("E0801", e.to_string()))?;
-        if matches!(suite.schema, SuiteSchema::V1)
-            && suite
-                .cases
-                .iter()
-                .any(|case| case.cumulative_diff_proofs.is_some())
-        {
-            return Err(fail(
-                "E0801",
-                "cumulative_diff_proofs requires afl/sim-suite@2",
-            ));
-        }
         for case in &suite.cases {
             if let Some(fixtures) = &case.cumulative_diff_proofs {
                 engine::cumulative_diff::validate_fixtures(fixtures)?;
@@ -602,7 +591,7 @@ workflow watch_event {
     fn simulate_monitor(source: &str, mocks: Value, expect: Value) -> CaseReport {
         let suite = Suite::parse(
             &serde_json::json!({
-                "schema": "afl/sim-suite@1", "scenario": "watch_event", "mocks_mode": "strict",
+                "schema": "afl/sim-suite@2", "scenario": "watch_event", "mocks_mode": "strict",
                 "policy": {}, "trust": {"owners": {}},
                 "cases": [{
                     "name": "monitor", "inputs": {}, "mocks": mocks, "expect": expect,

@@ -308,6 +308,12 @@ impl Reducer<'_> {
                     Err(error) => return Err(error.into()),
                 }
                 run.run_id.clone_from(id);
+                exec.host.delegate_subrun_inputs(
+                    &exec.run.run_id,
+                    id,
+                    &exec.run.repository,
+                    inputs,
+                )?;
                 let mut ancestors = scope.ancestors.clone();
                 ancestors.push(target.into());
                 child_state.values.insert(

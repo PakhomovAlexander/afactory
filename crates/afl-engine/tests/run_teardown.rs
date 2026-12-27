@@ -196,6 +196,7 @@ fn run_with_obligations(proceed: bool, bad_checkpoint: bool) -> reducer::Result<
         "decision_hook": null,
         "bench_roots": {},
         "exit_bench_roots": {},
+        "value_trust": {},
     });
     // Restore obligations from a completed frame, in registration order.
     let obligations = ["finish", "trap"].map(|name| {
@@ -209,7 +210,7 @@ fn run_with_obligations(proceed: bool, bad_checkpoint: bool) -> reducer::Result<
         })
     });
     let checkpoint = json!({
-        "schema": "afl/structural-checkpoint@6",
+        "schema": "afl/structural-checkpoint@7",
         "control": {"transition": "bind", "value": true},
         "obligations": obligations,
     });
@@ -370,7 +371,7 @@ fn a_second_store_handle_restores_the_completed_branch_cleanup() {
     let frame = FrameKey::new("fk1:picked").unwrap();
     let branch = first.checkpoint("seed", &frame).unwrap().unwrap();
     let schema = serde_json::from_str(include_str!(
-        "../../../schemas/afl-structural-checkpoint-v7.json"
+        "../../../schemas/afl-structural-checkpoint-v8.json"
     ))
     .unwrap();
     let record: Value = serde_json::from_slice(&branch).unwrap();

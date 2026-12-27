@@ -75,6 +75,10 @@ struct PatchArgs {
     patch_ref: String,
 }
 
+fn default_history_mode() -> String {
+    "full".to_owned()
+}
+
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayTree {
@@ -85,6 +89,14 @@ pub struct OverlayTree {
     pub git_tree_sha: String,
     pub diff_ref: String,
     pub changed_paths: Vec<String>,
+    #[serde(default = "default_history_mode")]
+    pub history_mode: String,
+    #[serde(default)]
+    pub shallow_roots: Vec<String>,
+    #[serde(default)]
+    pub repo_slug: Option<String>,
+    #[serde(default)]
+    pub origin_issuer: Option<String>,
 }
 
 struct Candidate {
@@ -219,7 +231,15 @@ impl Overlay {
         let repository = run.unpack(pack)?;
         repository.restore(tree, diff)?;
         let candidate = repository.seal(false)?;
-        if &candidate.tree != tree || candidate.diff != diff {
+        if candidate.tree.schema != tree.schema
+            || candidate.tree.base_tree_ref != tree.base_tree_ref
+            || candidate.tree.base_sha != tree.base_sha
+            || candidate.tree.commit_sha != tree.commit_sha
+            || candidate.tree.git_tree_sha != tree.git_tree_sha
+            || candidate.tree.diff_ref != tree.diff_ref
+            || candidate.tree.changed_paths != tree.changed_paths
+            || candidate.diff != diff
+        {
             return Err(Error::InvalidResult);
         }
         Ok(repository.directory)
@@ -525,7 +545,7 @@ impl Repository<'_> {
 
     fn restore(&self, tree: &OverlayTree, diff: &[u8]) -> Result<(), Error> {
         let scope = &self.run.overlay.scope;
-        if tree.schema != "afl-local-tree/1"
+        if tree.schema != "afl/repo-tree@2"
             || tree.base_tree_ref != scope.base_tree_ref
             || tree.base_sha != scope.base_sha
             || tree.diff_ref != digest(diff)
@@ -727,13 +747,17 @@ impl Repository<'_> {
             (commit_sha, diff)
         };
         let tree = OverlayTree {
-            schema: "afl-local-tree/1".into(),
+            schema: "afl/repo-tree@2".into(),
             base_tree_ref: self.run.overlay.scope.base_tree_ref.clone(),
             base_sha: base_sha.clone(),
             commit_sha,
             git_tree_sha,
             diff_ref: digest(&diff),
             changed_paths,
+            history_mode: default_history_mode(),
+            shallow_roots: Vec::new(),
+            repo_slug: None,
+            origin_issuer: None,
         };
         let tree_bytes = serde_json::to_vec(&tree).map_err(|_| Error::InvalidResult)?;
         Ok(Candidate {

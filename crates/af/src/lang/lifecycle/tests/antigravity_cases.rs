@@ -55,7 +55,7 @@ for arg in "$@"; do
     prev="$arg"
 done
 [ -n "$settings_file" ] && [ -f "$settings_file" ] || exit 47
-for denied in '"read_file(*)"' '"view_file(*)"' '"grep_search(*)"' '"find_by_name(*)"' '"list_dir(*)"' '"command(*)"' '"write_file(*)"'; do
+for denied in '"read_file(*)"' '"command(*)"' '"write_file(*)"' '"mcp(*)"' '"read_url(*)"' '"execute_url(*)"'; do
     grep -Fq "$denied" "$settings_file" || exit 46
 done
 agy_home="$HOME/.gemini/antigravity-cli"
@@ -256,11 +256,15 @@ fn antigravity_rejects_model_substitution_overruns_invalid_schema_and_auth_leaks
         let f = Fixture::new();
         let pin = configure(&f, mode);
         let (_, error) = signed_start(&f, &pin, 3);
+        let expected = match mode {
+            "overrun" | "input_overrun" => "E_TOKEN_CEILING_EXCEEDED",
+            _ => "InvalidResult",
+        };
         assert!(
             error["error"]
                 .as_str()
-                .is_some_and(|msg| msg.contains("InvalidResult")),
-            "mode={mode} error={error}"
+                .is_some_and(|msg| msg.contains(expected)),
+            "mode={mode} expected={expected} error={error}"
         );
         assert_eq!(dispatches(&f), "critic\n", "mode={mode}");
     }

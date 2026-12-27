@@ -34,6 +34,51 @@ pub(super) fn prepare(
     local_git: Option<&LocalGit<'_>>,
 ) -> Result<(), Error> {
     let mut include = Vec::new();
+    if let Some(fs) = arguments
+        .get("context")
+        .and_then(|ctx| ctx.get("filesystem"))
+        .and_then(Value::as_object)
+    {
+        let cwd = fs.get("cwd").and_then(Value::as_str).unwrap_or(".");
+        let mut lines = vec![
+            "[AF WORKSPACE]".to_owned(),
+            "workspace_root: \".\"".to_owned(),
+            format!("cwd: {cwd:?}"),
+            "mode: read_only".to_owned(),
+            "entries:".to_owned(),
+        ];
+        if let Some(entries) = fs.get("entries").and_then(Value::as_object) {
+            for (path, entry) in entries {
+                let kind = entry
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let access = entry
+                    .get("access")
+                    .and_then(Value::as_str)
+                    .unwrap_or("read_only");
+                let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
+                lines.push(format!(
+                    "  - {path}: kind={kind} access={access} ref={source}"
+                ));
+            }
+        }
+        let header = lines.join("\n");
+        if let Some(max_tokens) = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("max_tokens"))
+            .and_then(Value::as_u64)
+        {
+            let header_tokens = (header.len() as u64).div_ceil(4);
+            if header_tokens > max_tokens {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: pinned workspace header exceeds context max_tokens"
+                        .into(),
+                ));
+            }
+        }
+        include.push(json!(header));
+    }
     if let Some(role) = arguments.get("role") {
         include.push(json!(format!(
             "Reviewer role: {}",

@@ -394,10 +394,16 @@ impl Program {
     fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
+        state
+            .value_trust
+            .insert("env".into(), "PolicyLiteral".into());
         if !policy.is_object() {
             return Err(Error::Invalid("policy bindings"));
         }
         state.values.insert("policy".into(), policy.clone());
+        state
+            .value_trust
+            .insert("policy".into(), "PolicyLiteral".into());
         let mut bound = serde_json::Map::new();
         let inputs = inputs.as_object().ok_or(Error::Invalid("input bindings"))?;
         for field in &ir.inputs {
@@ -416,6 +422,7 @@ impl Program {
             return Err(Error::Invalid("unknown input binding"));
         }
         state.values.insert("in".into(), Value::Object(bound));
+        state.value_trust.insert("in".into(), "Untrusted".into());
         Ok(state)
     }
 
@@ -855,6 +862,10 @@ struct State {
     /// Transient benchmark roots produced by the most recent terminal block exit
     /// (`continue`, `break`, `emit`, `yield`), keyed relative to `"$exit"`.
     exit_bench_roots: BTreeMap<String, String>,
+    /// Immutable Store-derived trust ceilings for bound values (`in`, `policy`, `env`,
+    /// `decide` endorsements, `call` outputs, `agent.run` outputs, and derived bindings)
+    /// used to authenticate filesystem provenance on live execution and replay.
+    value_trust: BTreeMap<String, String>,
 }
 
 impl State {
@@ -946,8 +957,8 @@ struct Checkpoint {
     cleanups: Vec<Cleanup>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
-const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@7";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@7";
+const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@8";
 /// Frame that records a failure when teardown must be resumed.
 pub const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
 
@@ -1507,6 +1518,32 @@ impl Reducer<'_> {
                         }
                         _ => {}
                     }
+                    let step_trust: String = match step.opcode {
+                        "decide" => "HumanSigned".into(),
+                        "call" => effects::call_result_trust(*step, state)?,
+                        "let" | "context" => {
+                            if let Some(eff) = step.operands["effective_trust"].as_str() {
+                                eff.to_owned()
+                            } else if let Some(eff) = value
+                                .get("filesystem")
+                                .and_then(|f| f.get("effective_trust"))
+                                .and_then(Value::as_str)
+                            {
+                                eff.to_owned()
+                            } else if let Some(root) = step.operands["expression"]
+                                .get("ref")
+                                .and_then(Value::as_str)
+                                .map(|r| r.split('.').next().unwrap_or(r))
+                                .and_then(|k| state.value_trust.get(k))
+                            {
+                                root.clone()
+                            } else {
+                                "PolicyLiteral".into()
+                            }
+                        }
+                        _ => "TaskOutput".into(),
+                    };
+                    state.value_trust.insert(step.path.into(), step_trust);
                     state.values.insert(step.path.into(), value);
                     let short = step.path.rsplit('/').next().unwrap_or(step.path);
                     state.settled.insert(short.to_owned());
@@ -2613,19 +2650,19 @@ mod checkpoint_tests {
         for (case, bytes) in [
             (
                 "positional",
-                br#"["afl/structural-checkpoint@6",{"transition":"bind","value":"replayed"}]"#.as_slice(),
+                br#"["afl/structural-checkpoint@7",{"transition":"bind","value":"replayed"}]"#.as_slice(),
             ),
             (
                 "positional-control",
-                br#"{"schema":"afl/structural-checkpoint@6","control":["bind",["replayed"]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":["bind",["replayed"]]}"#,
             ),
             (
                 "positional-outbox",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
             ),
             (
                 "positional-write",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},
                      "deferred_writes":{"event_appends":[],"kv_puts":[
                        ["run","idem","sha256:0000000000000000000000000000000000000000000000000000000000000000",
                         "kv","fk1:result",0,[1],[2]]
@@ -2633,16 +2670,16 @@ mod checkpoint_tests {
             ),
             (
                 "positional-hook-state",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
-                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{}]}]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},
+                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{},{}]}]}"#,
             ),
             (
                 "duplicate-field",
-                br#"{"schema":"afl/structural-checkpoint@6","schema":"afl/structural-checkpoint@6","control":{"transition":"next"}}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#,
             ),
             (
                 "unknown-field",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"other":true}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"other":true}"#,
             ),
         ] {
             let result = Checkpoint::decode(bytes);
@@ -2661,10 +2698,11 @@ mod checkpoint_tests {
                               "drain_hooks":[{"path":"hook","captured":{
                                 "values":{},"settled":[],"obligation_frames":{},"settled_obligations":[],
                                 "path":"hook","epochs":[["loop",0]],"hook_trigger":null,
-                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{}
+                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{},
+                                "value_trust":{}
                               }}],
                               "exit_bench_roots":{"":"fk1:suite"},
-                              "schema":"afl/structural-checkpoint@6"} "#;
+                              "schema":"afl/structural-checkpoint@7"} "#;
         let checkpoint = Checkpoint::decode(canonical).unwrap();
         assert!(matches!(checkpoint.control, Control::Bind(value) if value == json!(["replayed"])));
         assert!(checkpoint.deferred_writes.is_some());
@@ -2674,30 +2712,33 @@ mod checkpoint_tests {
             Some("fk1:suite")
         );
 
-        let obsolete_v5 =
-            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#;
-        assert!(matches!(
-            Checkpoint::decode(obsolete_v5),
-            Err(Error::Invalid("checkpoint schema"))
-        ));
-        let bad_roots = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"exit_bench_roots":[]}"#;
+        for obsolete in [
+            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
+        ] {
+            assert!(matches!(
+                Checkpoint::decode(obsolete),
+                Err(Error::Invalid("checkpoint schema"))
+            ));
+        }
+        let bad_roots = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"exit_bench_roots":[]}"#;
         assert!(Checkpoint::decode(bad_roots).is_err());
     }
 
     #[test]
     fn structural_checkpoint_versions_track_nested_cleanups() {
-        let v6 = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"}}"#;
-        let checkpoint = Checkpoint::decode(v6).unwrap();
+        let v7 = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#;
+        let checkpoint = Checkpoint::decode(v7).unwrap();
         assert!(checkpoint.cleanups.is_empty());
         assert_eq!(
             serde_json::to_vec(&checkpoint).unwrap().as_slice(),
-            v6.as_slice()
+            v7.as_slice()
         );
 
         for bytes in [
-            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@8","control":{"transition":"next"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@8","control":{"transition":"next"},"cleanups":[]}"#,
             br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"cleanups":[]}"#,
-            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"cleanups":[]}"#,
         ] {
             assert!(matches!(
                 Checkpoint::decode(bytes),
@@ -2720,7 +2761,7 @@ mod checkpoint_tests {
             Err(Error::Invalid("checkpoint schema"))
         ));
         wire["schema"] = json!(CHECKPOINT_SCHEMA_WITH_CLEANUPS);
-        wire["cleanups"][0]["captured"] = json!([{}, [], {}, [], "", [], null, null, {}, {}]);
+        wire["cleanups"][0]["captured"] = json!([{}, [], {}, [], "", [], null, null, {}, {}, {}]);
         assert!(matches!(
             decode(&wire),
             Err(Error::Invalid("checkpoint object encoding"))

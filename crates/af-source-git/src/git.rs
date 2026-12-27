@@ -582,6 +582,167 @@ impl Repo {
         self.capture_commit_objects((origin, base), limit, cancellation, true)
     }
 
+    /// Capture an exact branch or commit snapshot honoring the requested history mode
+    /// (`"none"`, `"shallow:<N>"`, or `"full"`). Returns `(commit_sha, git_tree_sha, shallow_roots, pack)`.
+    pub fn capture_repo_snapshot(
+        mut self,
+        git: &Path,
+        selector: (Option<&str>, Option<&str>),
+        history_depth: Option<usize>,
+        limit: usize,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(String, String, Vec<String>, Vec<u8>), GitError> {
+        let (branch, commit_sha) = selector;
+        self.program = git.to_owned();
+        self.deadline = Some(deadline);
+        let commit = match (branch, commit_sha) {
+            (Some(b), None) => {
+                let mut resolve = self.command();
+                resolve
+                    .args(["show-ref", "--verify", "--hash", "--"])
+                    .arg(format!("refs/heads/{b}"));
+                parse_object_id(
+                    &self.capture_pack_command(
+                        &mut resolve,
+                        None,
+                        "show-ref",
+                        limit,
+                        cancellation,
+                    )?,
+                    "show-ref",
+                )?
+            }
+            (None, Some(sha)) => {
+                if !matches!(sha.len(), 40 | 64)
+                    || !sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(GitError::MalformedTreeDiff {
+                        detail: "expected a full Git commit ID".into(),
+                    });
+                }
+                sha.to_owned()
+            }
+            _ => {
+                return Err(GitError::MalformedTreeDiff {
+                    detail: "snapshot_repo requires exactly one of branch or commit_sha".into(),
+                });
+            }
+        };
+        let objects = self.object_repository()?;
+        let command = || {
+            let mut command = self.command();
+            command
+                .current_dir(objects.git_dir())
+                .arg("--git-dir")
+                .arg(objects.git_dir())
+                .envs(objects.environment());
+            command
+        };
+        let mut show = command();
+        show.args([
+            "show",
+            "--no-patch",
+            "--no-notes",
+            "--no-show-signature",
+            "--format=%H%n%T",
+            &format!("{commit}^{{commit}}"),
+            "--",
+        ]);
+        let output = self.capture_pack_command(&mut show, None, "show", limit, cancellation)?;
+        let mut lines = output.split(|byte| *byte == b'\n');
+        if parse_object_id(lines.next().unwrap_or_default(), "show")? != commit {
+            return Err(GitError::MalformedTreeDiff {
+                detail: "object does not identify an exact commit".into(),
+            });
+        }
+        let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+
+        let shallow_roots = match history_depth {
+            Some(0) => {
+                // history = "none": stop ancestry at the selected commit itself.
+                vec![commit.clone()]
+            }
+            Some(depth) => {
+                // history = "shallow:<depth>": compute the longest ancestry depth from `commit`
+                // across EVERY merge/diamond path (not shortest distance) so no exposed path
+                // exceeds `depth` generations. Any commit whose maximum depth reaches `depth`
+                // becomes a shallow boundary, cutting off all of its parents.
+                let mut max_depth: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::from([(commit.clone(), 1usize)]);
+                let mut parents_cache: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                let mut queue = std::collections::VecDeque::from([(commit.clone(), 1usize)]);
+                while let Some((c, d)) = queue.pop_front() {
+                    if max_depth.get(&c).copied().unwrap_or(0) > d {
+                        continue;
+                    }
+                    if d >= depth {
+                        continue;
+                    }
+                    let parents = if let Some(cached) = parents_cache.get(&c) {
+                        cached.clone()
+                    } else {
+                        let mut rev = command();
+                        rev.args(["rev-list", "--parents", "-n", "1", &c]);
+                        let out = self.capture_pack_command(
+                            &mut rev,
+                            None,
+                            "rev-list",
+                            limit,
+                            cancellation,
+                        )?;
+                        let text =
+                            std::str::from_utf8(&out).map_err(|_| GitError::MalformedTreeDiff {
+                                detail: "non-UTF8 rev-list output".into(),
+                            })?;
+                        let ps: Vec<String> = text
+                            .split_whitespace()
+                            .skip(1)
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        parents_cache.insert(c.clone(), ps.clone());
+                        ps
+                    };
+                    let next_d = d + 1;
+                    for parent in parents {
+                        let prev = max_depth.get(&parent).copied().unwrap_or(0);
+                        if next_d > prev {
+                            max_depth.insert(parent.clone(), next_d);
+                            queue.push_back((parent, next_d));
+                        }
+                    }
+                }
+                max_depth
+                    .into_iter()
+                    .filter_map(|(c, d)| (d >= depth).then_some(c))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+
+        if !shallow_roots.is_empty() {
+            let mut shallow_text = String::new();
+            for root in &shallow_roots {
+                shallow_text.push_str(root);
+                shallow_text.push('\n');
+            }
+            fs::write(objects.git_dir().join("shallow"), shallow_text).map_err(GitError::Io)?;
+        }
+        let mut pack = command();
+        pack.args(["pack-objects", "--stdout", "--revs"]);
+        let bytes = self.capture_pack_command(
+            &mut pack,
+            Some(format!("{commit}\n").into_bytes()),
+            "pack-objects",
+            limit,
+            cancellation,
+        )?;
+        Ok((commit, tree, shallow_roots, bytes))
+    }
+
     fn capture_commit_objects(
         &self,
         (origin, base): (&str, &str),
