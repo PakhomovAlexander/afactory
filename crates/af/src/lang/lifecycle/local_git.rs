@@ -1705,7 +1705,9 @@ mod symlink_graph_tests {
         .trim()
         .to_owned();
 
-        let state = State(root.path().join("state"));
+        let state_dir = root.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state = State(state_dir);
         let run = "run-sealed-materialize";
         let repo_slug = "org/repo";
         let lg = LocalGit {
