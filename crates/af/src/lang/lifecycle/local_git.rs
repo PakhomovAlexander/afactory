@@ -777,19 +777,29 @@ impl LocalGit<'_> {
                     "E_FILESYSTEM_MOUNT_ERROR: reconstructed sealed tree does not match declared git_tree_sha",
                 ));
             }
-            let changed_out =
-                String::from_utf8(run_git(&["diff", "--cached", "--name-only"], None)?).map_err(
-                    |_| {
-                        reducer::Error::Invalid(
-                            "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 diff --name-only output",
-                        )
-                    },
-                )?;
-            let mut actual_changed: Vec<String> = changed_out
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
+            let changed_bytes = run_git(
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "-z",
+                    "--name-only",
+                    &tree.base_sha,
+                ],
+                None,
+            )?;
+            let mut actual_changed = Vec::new();
+            for raw in changed_bytes
+                .split(|b| *b == 0)
+                .filter(|slice| !slice.is_empty())
+            {
+                let path = std::str::from_utf8(raw).map_err(|_| {
+                    reducer::Error::Invalid(
+                        "E_FILESYSTEM_MOUNT_ERROR: non-UTF8 diff --name-only output",
+                    )
+                })?;
+                actual_changed.push(path.to_owned());
+            }
             actual_changed.sort();
             let mut declared_changed = tree.changed_paths.clone();
             declared_changed.sort();
@@ -1616,5 +1626,149 @@ mod symlink_graph_tests {
         safe_multi_hop.insert("x/b".into(), "../z".into());
         safe_multi_hop.insert("x/a".into(), "b/file.txt".into());
         assert!(validate_symlink_graph(&safe_multi_hop).is_ok());
+    }
+
+    #[test]
+    fn materialize_sealed_repo_tree_verifies_changed_paths_with_siblings_deletions_and_quoted_names()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let src_repo = root.path().join("src");
+        fs::create_dir_all(&src_repo).unwrap();
+        let git_ok = |dir: &Path, args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "AFL")
+                .env("GIT_AUTHOR_EMAIL", "afl@example.invalid")
+                .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_NAME", "AFL")
+                .env("GIT_COMMITTER_EMAIL", "afl@example.invalid")
+                .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+                .output()
+                .expect("git should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        git_ok(&src_repo, &["init", "-q"]);
+        fs::write(src_repo.join("keep.txt"), b"unchanged sibling\n").unwrap();
+        fs::write(src_repo.join("mod.txt"), b"before\n").unwrap();
+        fs::write(src_repo.join("del.txt"), b"remove me\n").unwrap();
+        git_ok(&src_repo, &["add", "."]);
+        git_ok(&src_repo, &["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8(git_ok(&src_repo, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let pack_out = std::process::Command::new("git")
+            .current_dir(&src_repo)
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = pack_out.stdin.as_ref().unwrap();
+            writeln!(stdin, "{base_sha}").unwrap();
+        }
+        let pack_bytes = pack_out.wait_with_output().unwrap().stdout;
+
+        // Apply modification, deletion, and a filename requiring Git C-quoting (quote + UTF-8).
+        fs::write(src_repo.join("mod.txt"), b"after\n").unwrap();
+        fs::remove_file(src_repo.join("del.txt")).unwrap();
+        let quoted_rel = "dir/quote \"name\" caf\u{00e9}.txt";
+        fs::create_dir_all(src_repo.join("dir")).unwrap();
+        fs::write(src_repo.join(quoted_rel), b"quoted content\n").unwrap();
+        git_ok(&src_repo, &["add", "-A"]);
+        let diff_bytes = git_ok(&src_repo, &["diff", "--cached", "--binary", &base_sha]);
+        let git_tree_sha = String::from_utf8(git_ok(&src_repo, &["write-tree"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let sealed_commit = String::from_utf8(git_ok(
+            &src_repo,
+            &[
+                "commit-tree",
+                &git_tree_sha,
+                "-p",
+                &base_sha,
+                "-m",
+                "AFL sealed snapshot",
+            ],
+        ))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        let state = host::State::open(root.path().join("state")).unwrap();
+        let run = "run-sealed-materialize";
+        let repo_slug = "org/repo";
+        let lg = LocalGit {
+            state: &state,
+            run,
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        let pack_ref = digest(&pack_bytes);
+        let diff_ref = digest(&diff_bytes);
+        let pack_path = state
+            .object(&lg.artifacts().kind("pack"), &pack_ref)
+            .unwrap();
+        host::write_new(&pack_path, &pack_bytes).unwrap();
+        let diff_path = state
+            .object(&lg.artifacts().kind("diff"), &diff_ref)
+            .unwrap();
+        host::write_new(&diff_path, &diff_bytes).unwrap();
+        let tree_val = json!({
+            "schema": REPO_TREE_SCHEMA,
+            "base_sha": base_sha,
+            "commit_sha": sealed_commit,
+            "git_tree_sha": git_tree_sha,
+            "pack_ref": pack_ref,
+            "diff_ref": diff_ref,
+            "changed_paths": ["del.txt", quoted_rel, "mod.txt"],
+        });
+        let tree_bytes = canonical(&tree_val).unwrap();
+        let tree_digest = digest(&tree_bytes);
+        let tree_ref = artifact_ref(&tree_digest, REPO_TREE_MEDIA, tree_bytes.len());
+        let tree_path = state
+            .object(&lg.artifacts().kind("tree"), &tree_digest)
+            .unwrap();
+        host::write_new(&tree_path, &tree_bytes).unwrap();
+        let origin_bytes = canonical(&json!({
+            "schema": "afl/repo-tree-origin@1",
+            "run_id": run,
+            "tree_ref": tree_ref,
+            "repo_slug": repo_slug,
+            "origin_issuer": format!("local-git:{repo_slug}"),
+        }))
+        .unwrap();
+        let origin_path = state
+            .object(&lg.artifacts().kind("origin"), &tree_digest)
+            .unwrap();
+        host::write_new(&origin_path, &origin_bytes).unwrap();
+
+        let target = root.path().join("mounted");
+        lg.materialize_repo_tree(&tree_ref, &target, None, 1024 * 1024)
+            .expect("sealed RepoTree with sibling, deletion, and quoted filename must materialize");
+        assert_eq!(
+            fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "unchanged sibling\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("mod.txt")).unwrap(),
+            "after\n"
+        );
+        assert!(!target.join("del.txt").exists());
+        assert_eq!(
+            fs::read_to_string(target.join(quoted_rel)).unwrap(),
+            "quoted content\n"
+        );
     }
 }

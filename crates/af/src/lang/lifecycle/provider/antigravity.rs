@@ -586,6 +586,12 @@ impl Antigravity<'_> {
                 )
                 .into());
             }
+            if let Some(tool) = &transcript.disallowed_tool {
+                return Err(Error::AgentDiagnostic(format!(
+                    "E_DISALLOWED_TOOL: Antigravity attempted disallowed tool `{tool}` during confined filesystem execution"
+                ))
+                .into());
+            }
             if !clean_turn
                 && !transcript.init_seen
                 && !transcript.completed
@@ -762,6 +768,7 @@ struct Transcript {
     completed: bool,
     invalid: bool,
     usage_ambiguous: bool,
+    disallowed_tool: Option<String>,
     conversation_id: Option<String>,
     usage: Option<(u64, u64)>,
     reply: Option<String>,
@@ -822,6 +829,13 @@ impl Transcript {
                                     .pointer("/tool_info/error/message")
                                     .and_then(Value::as_str)
                                     .is_some_and(|msg| msg.contains("Permission denied"));
+                            if allow_filesystem {
+                                if turn.disallowed_tool.is_none() {
+                                    turn.disallowed_tool =
+                                        Some(tool_name.unwrap_or("unknown").to_owned());
+                                }
+                                turn.invalid = true;
+                            }
                             match (step_index, state, denied) {
                                 (Some(idx), Some("ACTIVE"), _) => {
                                     pending_tool_steps.insert(idx);
@@ -1062,6 +1076,40 @@ mod tests {
                         .to_string()
                         .contains("E_FILESYSTEM_INTEGRITY_VIOLATION")
                 );
+            }
+            other => panic!("expected ObservedProviderUsage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disallowed_tool_denied_by_cli_still_fails_with_e_disallowed_tool_and_preserves_usage() {
+        let denied_write_then_ok = concat!(
+            r#"{"event":"init","conversation_id":"conv-fs-1","init":{"model":"gemini-4-neon-low"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"write_file"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"write_file","tool_info":{"error":{"type":"TOOL_ERROR","message":"permission check failed: Permission denied for write_file."}}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n"
+        );
+        let parsed = Transcript::parse(denied_write_then_ok.as_bytes(), "gemini-4-neon-low", true);
+        assert!(parsed.invalid);
+        assert_eq!(parsed.disallowed_tool.as_deref(), Some("write_file"));
+        assert_eq!(parsed.usage, Some((100, 20)));
+        let confirmed = parsed.usage.map(|(i, o)| Allowance {
+            cost_microusd: 0,
+            tokens: i + o,
+        });
+        let err: reducer::Result<Value> = Err(Error::AgentDiagnostic(format!(
+            "E_DISALLOWED_TOOL: Antigravity attempted disallowed tool `{}` during confined filesystem execution",
+            parsed.disallowed_tool.unwrap()
+        ))
+        .into());
+        match super::super::with_observed_usage(err, confirmed) {
+            Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+                assert_eq!(usage.tokens, 120);
+                assert!(source.to_string().contains("E_DISALLOWED_TOOL"));
             }
             other => panic!("expected ObservedProviderUsage, got {other:?}"),
         }
