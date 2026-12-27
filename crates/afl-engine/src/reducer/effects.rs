@@ -2838,7 +2838,6 @@ mod git_sha_tests {
                 "filesystem_effective_trust": "Untrusted",
                 "filesystem_output_trust": "Untrusted",
             }),
-            span: None,
         };
         bind_invocation_filesystem_trust(Step::from(&opcode), &mixed_state, &mut invoked_args)
             .expect("invocation filesystem trust binding should succeed");

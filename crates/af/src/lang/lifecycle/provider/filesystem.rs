@@ -4110,76 +4110,53 @@ for bad_req in (
 
     #[test]
     fn dir_ref_rejects_case_folded_directory_aliases_even_when_filtered_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = af_store::Store::open(dir.path().join("store")).unwrap();
-        let blob_a = store.put_blob(b"alpha").unwrap();
-        let blob_b = store.put_blob(b"beta").unwrap();
-        let blob_c = store.put_blob(b"gamma").unwrap();
-        let entries = vec![
-            DirRefEntry {
-                path: "Repo/a.txt".into(),
+        let artifacts = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let blob = digest(b"hello");
+        fs::write(
+            artifacts.path().join(blob.strip_prefix("sha256:").unwrap()),
+            b"hello",
+        )
+        .unwrap();
+        let entries: Vec<DirEntry> = ["Repo/a.txt", "keep/c.txt", "repo/b.txt"]
+            .iter()
+            .map(|p| DirEntry {
+                path: (*p).into(),
                 kind: "file".into(),
-                blob: Some(blob_a.as_str().into()),
-                size_bytes: Some(5),
+                mode: "0644".into(),
+                sha256: Some(blob.clone()),
+                size: Some(5),
                 target: None,
-            },
-            DirRefEntry {
-                path: "keep/c.txt".into(),
-                kind: "file".into(),
-                blob: Some(blob_c.as_str().into()),
-                size_bytes: Some(5),
-                target: None,
-            },
-            DirRefEntry {
-                path: "repo/b.txt".into(),
-                kind: "file".into(),
-                blob: Some(blob_b.as_str().into()),
-                size_bytes: Some(4),
-                target: None,
-            },
-        ];
+            })
+            .collect();
         let mut h = Sha256::new();
         for e in &entries {
             h.update(e.path.as_bytes());
             h.update([0]);
             h.update(e.kind.as_bytes());
             h.update([0]);
-            h.update(e.blob.as_deref().unwrap_or("").as_bytes());
+            h.update(e.mode.as_bytes());
             h.update([0]);
+            if let Some(sha) = &e.sha256 {
+                h.update(sha.as_bytes());
+            }
+            h.update([0]);
+            if let Some(size) = e.size {
+                h.update(size.to_le_bytes());
+            }
+            h.update([0, 0xff]);
         }
-        let root_digest = format!(
-            "sha256:{}",
-            h.finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        let desc = DirRefDescriptor {
-            schema: "af/DirRef@1".into(),
-            root_digest: root_digest.clone(),
+        let root_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let desc = DirDescriptor {
+            schema: "afl/fs-dir@1".into(),
+            root_digest: format!("sha256:{root_hex}"),
             entries,
         };
-        let desc_bytes = serde_json::to_vec(&desc).unwrap();
-        let desc_blob = store.put_blob(&desc_bytes).unwrap();
-        let dir_ref = json!({
-            "schema": "af/DirRef@1",
-            "descriptor_blob": desc_blob.as_str(),
-            "root_digest": root_digest,
-        });
-        let target = dir.path().join("out");
-        let mut total = 0u64;
         // Even when `paths` only selects `keep`, the directory alias `Repo/a.txt` vs `repo/b.txt`
         // in the complete descriptor must be rejected.
         let filters = vec!["keep".to_string()];
-        let err = extract_dir_ref(
-            &store,
-            &dir_ref,
-            Some(&filters),
-            &target,
-            1024 * 1024,
-            &mut total,
-        )
-        .unwrap_err();
+        let err = materialize_dir_ref(&desc, Some(&filters), Some(artifacts.path()), target.path())
+            .expect_err("case-folded directory alias must be rejected even when filtered out");
         assert!(
             err.to_string().contains("case-folded collision"),
             "unexpected error: {err}"
