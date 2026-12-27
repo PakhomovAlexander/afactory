@@ -39,6 +39,29 @@ workflow empty_tuple {
 }
 
 #[test]
+fn empty_tuple_literal_selects_a_unique_union_member() {
+    let source = r#"afl 1
+workflow union_tuple {
+  let pair: (List<Int>, Bool) | Text = ([], true)
+}
+"#;
+    let artifact = verify(source);
+    let value = &artifact.ir.opcodes[0].operands;
+    assert_eq!(
+        value["expression"]["coerce"]["from"],
+        value["ty"]["value"][0]
+    );
+    reject(&source.replace("| Text", "| (List<Text>, Bool)"), "E0201");
+    reject(
+        &source.replace(
+            "  let pair: (List<Int>, Bool) | Text = ([], true)",
+            "  let inferred = ([], true)\n  let pair: (List<Int>, Bool) | Text = inferred",
+        ),
+        "E0201",
+    );
+}
+
+#[test]
 fn annotation_preserves_the_inferred_type_of_empty_indexing() {
     let artifact = verify(
         r#"afl 1
@@ -51,6 +74,87 @@ workflow empty_index {
     let ops = &artifact.ir.opcodes;
     assert_eq!(ops[0].operands["ty"], serde_json::json!({"kind": "empty"}));
     assert_eq!(ops[0].operands, ops[1].operands);
+}
+
+#[test]
+fn union_comparisons_coerce_the_right_operand_in_both_orders() {
+    let artifact = verify(
+        r#"afl 1
+workflow union_compare {
+  inputs { a: Text | Int, b: Int | Text }
+  let eq_ab = in.a == in.b
+  let eq_ba = in.b == in.a
+  let ne_ab = in.a != in.b
+  let ne_ba = in.b != in.a
+}
+"#,
+    );
+    for (path, op, lhs, rhs) in [
+        ("eq_ab", "eq", "in.a", "in.b"),
+        ("eq_ba", "eq", "in.b", "in.a"),
+        ("ne_ab", "ne", "in.a", "in.b"),
+        ("ne_ba", "ne", "in.b", "in.a"),
+    ] {
+        let opcode = artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == path)
+            .unwrap();
+        let expression = &opcode.operands["expression"];
+        assert_eq!(expression["binary"], op);
+        assert_eq!(expression["lhs"]["ref"], lhs);
+        assert_eq!(expression["rhs"]["coerce"]["expression"]["ref"], rhs);
+    }
+}
+
+#[test]
+fn only_fallible_union_coercions_taint_the_continuation() {
+    for (target, trust) in [
+        (
+            "List<Int | Text> | List<Int | Identifier> | Bool",
+            "Untrusted",
+        ),
+        ("List<Int | Text> | Bool", "Top"),
+        ("List<Int> | List<Int | Text> | Bool", "Top"),
+    ] {
+        let artifact = verify(&format!(
+            r#"afl 1
+workflow coercion_trust {{
+  inputs {{ raw: List<Int> | Bool }}
+  let selected = branch true {{
+    true => {{
+      let widened: {target} = in.raw
+      emit true
+    }}
+    else => {{ emit false }}
+  }}
+  let later = true
+  outputs {{ continued: later }}
+}}
+"#
+        ));
+        assert_eq!(artifact.ir.outputs[0]["value"]["trust"], trust);
+    }
+}
+
+#[test]
+fn widening_a_none_reference_preserves_continuation_trust() {
+    let artifact = verify(
+        r#"afl 1
+workflow none_coercion_trust {
+  inputs { flag: Bool }
+  let n = branch in.flag {
+    true => { emit none }
+    else => { emit none }
+  }
+  let widened: Optional<Int | Text> = n
+  let later = true
+  outputs { continued: later }
+}
+"#,
+    );
+    assert_eq!(artifact.ir.outputs[0]["value"]["trust"], "Top");
 }
 
 #[test]
@@ -363,6 +467,49 @@ workflow supported_names {
         &source.replace("policy.prefixes\n", "policy.people\n"),
         "E0201",
     );
+}
+
+#[test]
+fn subflow_emits_use_the_declared_result_type() {
+    let artifact = verify(
+        r#"afl 1
+subflow names() -> List<Int> {
+  emit []
+}
+subflow as_text(x: Identifier | Text) -> Text {
+  emit branch true {
+    true => { emit x }
+    else => { emit "fallback" }
+  }
+}
+workflow subflow_results {
+  inputs { raw: Identifier | Text }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  step listed = call names()
+  step converted = call as_text(x: in.raw)
+  outputs { list_out: listed, text_out: converted }
+}
+"#,
+    );
+    let emit = |path: &str| {
+        &artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == path && op.op == "emit")
+            .unwrap()
+            .operands
+    };
+    let int_list = serde_json::json!({"kind": "list", "value": {"kind": "scalar", "value": "Int"}});
+    let text = serde_json::json!({"kind": "scalar", "value": "Text"});
+    assert_eq!(emit("listed/$exit")["ty"], int_list);
+    let branch = emit("converted/$exit");
+    assert_eq!(branch["ty"], text);
+    let arms = branch["expression"]["dispatch"].as_array().unwrap();
+    let nested = arms.iter().find(|op| op["op"] == "emit").unwrap();
+    assert_eq!(nested["operands"]["expression"]["coerce"]["type"], text);
+    assert_eq!(artifact.ir.outputs[0]["value"]["ty"], int_list);
+    assert_eq!(artifact.ir.outputs[1]["value"]["ty"], text);
 }
 
 #[test]

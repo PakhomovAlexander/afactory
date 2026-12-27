@@ -138,8 +138,14 @@ impl<'s> Compiler<'s> {
                     (path.clone(), path, Bound::default())
                 }
                 StatementKind::Dispatch(dispatch) => {
-                    let (_, bound) =
-                        self.dispatch(scope, &path, dispatch, stmt.span, ExitMode::Statement)?;
+                    let (_, bound) = self.dispatch(
+                        scope,
+                        &path,
+                        dispatch,
+                        stmt.span,
+                        ExitMode::Statement,
+                        None,
+                    )?;
                     (path.clone(), path, bound)
                 }
                 StatementKind::Cleanup {
@@ -322,6 +328,16 @@ impl<'s> Compiler<'s> {
         path: &str,
         block: &'s Block<'s>,
     ) -> Result<(Option<Value>, Bound, bool)> {
+        self.block_with_result(scope, path, block, None)
+    }
+
+    pub(crate) fn block_with_result(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        block: &'s Block<'s>,
+        result: Option<&Type>,
+    ) -> Result<(Option<Value>, Bound, bool)> {
         let bound = self.statements(scope, path, &block.kind.statements)?;
         let Some(exit) = &block.kind.exit else {
             return Ok((None, bound, false));
@@ -329,7 +345,7 @@ impl<'s> Compiler<'s> {
         let exit_path = join(path, "$exit");
         let (value, extra, terminal) = match &exit.kind {
             Exit::Emit(expr) | Exit::Yield(expr) => {
-                let value = self.expr(scope, expr)?;
+                let mut value = self.expr_with_result(scope, expr, result)?;
                 if !value.ty.bindable() {
                     return Err(error(
                         "E0502",
@@ -343,6 +359,10 @@ impl<'s> Compiler<'s> {
                         exit.span,
                         "arm-local EntryHandle cannot escape its concurrent arm",
                     ));
+                }
+                if let Some(ty) = result {
+                    value = Self::expected_value(scope, value, ty, expr.span)?;
+                    set_result_type(&mut value, ty);
                 }
                 let op = if matches!(exit.kind, Exit::Yield(_)) {
                     "yield"
@@ -385,8 +405,14 @@ impl<'s> Compiler<'s> {
                 (None, Bound::default(), true)
             }
             Exit::ReviseDispatch(dispatch) => {
-                let (value, cost) =
-                    self.dispatch(scope, &exit_path, dispatch, exit.span, ExitMode::Revise)?;
+                let (value, cost) = self.dispatch(
+                    scope,
+                    &exit_path,
+                    dispatch,
+                    exit.span,
+                    ExitMode::Revise,
+                    None,
+                )?;
                 (value, cost, true)
             }
         };
@@ -401,6 +427,7 @@ impl<'s> Compiler<'s> {
         dispatch: &'s Dispatch<'s>,
         span: Span,
         mode: ExitMode,
+        result_type: Option<&Type>,
     ) -> Result<(Option<Value>, Bound)> {
         let subject = self.expr(scope, &dispatch.subject)?;
         let mut fallthrough = scope.pc.meet(subject.trust);
@@ -456,7 +483,8 @@ impl<'s> Compiler<'s> {
                     json!({"fallback": true})
                 }
             };
-            let (value, cost, terminal) = self.block(&mut nested, &arm_path, body)?;
+            let (value, cost, terminal) =
+                self.block_with_result(&mut nested, &arm_path, body, result_type)?;
             if let Some((pc, state)) = nested.back_edge {
                 scope.join_back_edge(pc, state);
             }
@@ -593,6 +621,7 @@ impl<'s> Compiler<'s> {
         scope: &mut Scope,
         dispatch: &'s Dispatch<'s>,
         span: Span,
+        result_type: Option<&Type>,
     ) -> Result<Value> {
         // Pure expressions carry their own nested IR so their identity is independent
         // of source byte offsets and the enclosing statement can still short circuit.
@@ -603,7 +632,14 @@ impl<'s> Compiler<'s> {
         let mut pure = scope.clone();
         pure.dependent_continuation = false;
         pure.pure = true;
-        let (value, _) = self.dispatch(&mut pure, &path, dispatch, span, ExitMode::Value)?;
+        let (value, _) = self.dispatch(
+            &mut pure,
+            &path,
+            dispatch,
+            span,
+            ExitMode::Value,
+            result_type,
+        )?;
         let ops = self.opcodes.split_off(op_start);
         let edges = self.edges.split_off(edge_start);
         let mut result = value.expect("value dispatch is total");
@@ -624,7 +660,7 @@ impl<'s> Compiler<'s> {
         match &step.kind {
             StepKind::Dispatch(dispatch) => {
                 let (value, bound) =
-                    self.dispatch(scope, path, dispatch, step.span, ExitMode::Value)?;
+                    self.dispatch(scope, path, dispatch, step.span, ExitMode::Value, None)?;
                 Ok((value.expect("value dispatch is total"), bound))
             }
             StepKind::Parallel {
@@ -1133,6 +1169,17 @@ fn bind(scope: &mut Scope, name: &Name<'_>, value: Value) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn set_result_type(value: &mut Value, ty: &Type) {
+    value.ty.clone_from(ty);
+    if let Some(fields) = ty.fields() {
+        for (name, field) in &mut value.fields {
+            if let Some(ty) = fields.get(name) {
+                set_result_type(field, ty);
+            }
+        }
+    }
 }
 
 fn under_pc(mut value: Value, pc: Trust) -> Value {
