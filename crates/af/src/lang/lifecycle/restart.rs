@@ -8,7 +8,10 @@ use afl_engine::{
         begin_cutover, begin_inferred_cutover, commit_cutover, enter_reconciling,
         infer_restart_step, recover_migration, verify_committed_migration, verify_migration,
     },
-    reducer::{SourceExecution, execution::ExecutionPolicy, reconcile_cutover_effects},
+    reducer::{
+        SourceExecution, execution::ExecutionPolicy, is_teardown_failure_frame,
+        reconcile_cutover_effects,
+    },
     storage::{CutoverState, Error as StoreError, MigrationRecord, RunFenceStatus, Store},
 };
 use clap::Args;
@@ -158,20 +161,33 @@ fn preview_restart<'a>(
 }
 
 fn execute(args: &Restart) -> Result<()> {
+    execute_in(args, State::locate(false)?)
+}
+
+fn execute_in(args: &Restart, state: State) -> Result<()> {
     let (source_run_id, explicit_step) = match args.run_id.as_deref() {
         Some(run_id) => (run_id, Some(args.from.as_str())),
         None => (args.from.as_str(), args.step.as_deref()),
     };
 
-    let state = State::locate(false)?;
     let mut store = match &args.store {
         Some(path) => Store::open(path).map_err(refused)?,
         None => state.store(false)?,
     };
-    let host = host::Host::load()?;
     if store.run(source_run_id).map_err(refused)?.is_none() {
         return Err(refused("run was not found"));
     }
+    if store
+        .list_checkpoints(source_run_id)
+        .map_err(refused)?
+        .iter()
+        .any(|(frame, _)| is_teardown_failure_frame(frame))
+    {
+        return Err(refused(MigrationError::InvalidCheckpointLineage(
+            "source has a recorded teardown failure".into(),
+        )));
+    }
+    let host = host::Host::load()?;
     let (old_context, old_pin) = load_run_pin(
         &state,
         &mut store,
@@ -743,5 +759,72 @@ signature = "ed25519:{signature}"
 "#
         );
         VerifiedTrust::verify(&document, &anchor, 0).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+    use afl_engine::{
+        reducer::TEARDOWN_FAILURE_FRAME,
+        storage::{FrameKey, RunHeader},
+    };
+
+    #[test]
+    fn restart_refuses_recorded_teardown_failure_without_mutating_the_store() {
+        assert_teardown_restart_refused(
+            TEARDOWN_FAILURE_FRAME,
+            br#"["fk1:cleanup","cleanup trapped",null]"#,
+        );
+    }
+
+    #[test]
+    fn restart_refuses_scoped_teardown_failure_without_mutating_the_store() {
+        assert_teardown_restart_refused("fk1:$teardown/scope/cleanup", b"null");
+    }
+
+    fn assert_teardown_restart_refused(frame: &str, bytes: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let path = state.store_path();
+        let run = "run-fixture";
+        let mut store = Store::create(&path).unwrap();
+        let header = RunHeader {
+            pin_digest: digest(b"source pin"),
+            bytes: Vec::new(),
+        };
+        store.record_run(run, &header).unwrap();
+        let frame = FrameKey::new(frame).unwrap();
+        store.record_checkpoint(run, &frame, bytes).unwrap();
+        drop(store);
+        let before = std::fs::read(&path).unwrap();
+        for dry_run in [false, true] {
+            let args = Restart {
+                run_id: None,
+                pin: digest(b"target pin"),
+                from: run.into(),
+                step: None,
+                store: None,
+                dry_run,
+                allow_unsafe_local_trust: false,
+                json: true,
+            };
+            let error = execute_in(&args, State(dir.path().into())).unwrap_err();
+            assert_eq!(error.exit, 3);
+            assert_eq!(
+                error.message,
+                MigrationError::InvalidCheckpointLineage(
+                    "source has a recorded teardown failure".into(),
+                )
+                .to_string()
+            );
+            // Closing the Store flushes any changes, including migration records.
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let store = Store::open(&path).unwrap();
+            assert!(matches!(
+                store.run_fence_status(run).unwrap(),
+                RunFenceStatus::Unfenced
+            ));
+        }
     }
 }

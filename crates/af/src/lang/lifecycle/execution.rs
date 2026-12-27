@@ -2572,6 +2572,8 @@ impl BoundExecution {
             antigravity,
             claude_subscriptions,
             publication,
+            #[cfg(test)]
+            publication_revocation_file: None,
             clock_contracts,
             settlement_sources: &self.settlement_sources,
             response,
@@ -2611,6 +2613,8 @@ pub(super) struct Runtime<'a> {
         ),
     >,
     publication: Option<publication::GitHubPublication<'a>>,
+    #[cfg(test)]
+    publication_revocation_file: Option<&'a Path>,
     clock_contracts: BTreeMap<&'a str, ClockContract>,
     settlement_sources: &'a BTreeMap<String, PathBuf>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
@@ -2804,10 +2808,18 @@ impl Host for Runtime<'_> {
 
     fn revoked(&self) -> reducer::Result<BTreeSet<String>> {
         if self.publication.is_some() {
-            return self
-                .host
-                .publication_revocations()
-                .map_err(|error| reducer::Error::HostUnavailable(error.message));
+            #[cfg(test)]
+            let revocations = self.publication_revocation_file.map_or_else(
+                || self.host.publication_revocations(),
+                |path| {
+                    let host: host::Host =
+                        toml::from_str(&super::read_text(path)?).map_err(refused)?;
+                    Ok(host.revoked_principals)
+                },
+            );
+            #[cfg(not(test))]
+            let revocations = self.host.publication_revocations();
+            return revocations.map_err(binding_error);
         }
         Ok(self.host.revoked_principals.clone())
     }
@@ -2824,7 +2836,13 @@ impl Host for Runtime<'_> {
             self.trust,
             self.max_slew_ppm,
         )
-        .map_err(|error| reducer::Error::Compile(error.message))?;
+        .map_err(|error| {
+            if error.unavailable {
+                reducer::Error::HostUnavailable(error.message)
+            } else {
+                reducer::Error::Compile(error.message)
+            }
+        })?;
         Ok(PinnedSubrun {
             program: pin.program,
             policy: pin.policy,
@@ -3041,7 +3059,7 @@ impl Host for Runtime<'_> {
         match bytes.as_slice() {
             b"true" | b"true\n" => Ok(true),
             b"false" | b"false\n" => Ok(false),
-            _ => Err(unavailable()),
+            _ => Err(reducer::Error::Invalid("settlement source content")),
         }
     }
 
@@ -6852,13 +6870,6 @@ int main(int argc, char **argv) {
 
     #[test]
     fn clock_contract_binding_and_runtime_enforcement() {
-        use afl_engine::{
-            approval::{KeyQuorum, Proof, TrustAnchor},
-            reducer::clock::{RetentionCheckInput, check_retention_safety},
-        };
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use ed25519_dalek::{Signer, SigningKey};
-
         let watch_op = "@af/github@2.fetch_issue@2";
         let contract = ClockContract {
             max_clock_rate_error_ppm: 50_000,
@@ -6950,6 +6961,21 @@ int main(int argc, char **argv) {
                 .is_err()
         );
 
+        with_fixture_runtime(watch_op, Some(contract), None, |runtime| {
+            assert_runtime_clock_contract(&runtime, watch_op, contract);
+        });
+    }
+
+    fn with_fixture_runtime(
+        watch_op: &str,
+        contract: Option<ClockContract>,
+        publication: Option<&publication::Configuration>,
+        check: impl FnOnce(Runtime<'_>),
+    ) {
+        use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
         // Runtime::clock_contract surfaces the pinned contract and enforces retention safety.
         let key = SigningKey::from_bytes(&[7; 32]);
         let pubkey = format!(
@@ -7007,8 +7033,10 @@ protected_paths = []
         let trust = VerifiedTrust::verify(&doc, &anchor, 1_796_000_000_000).unwrap();
         let host = host::Host::default();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("settled");
-        let sources = BTreeMap::from([("issue_settled".into(), path.clone())]);
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("settled");
+        let admission = root.join("admission.toml");
+        let sources = BTreeMap::from([("issue_settled".into(), path)]);
         let state = State(dir.path().into());
         let runtime = Runtime {
             state: &state,
@@ -7033,25 +7061,61 @@ protected_paths = []
             subscriptions: BTreeMap::new(),
             antigravity: BTreeMap::new(),
             claude_subscriptions: BTreeMap::new(),
-            publication: None,
+            publication: publication.map(|config| publication::GitHubPublication {
+                config,
+                repository: "org/app",
+                local_git: None,
+                state: &state,
+                host: &host,
+            }),
+            publication_revocation_file: publication.map(|_| admission.as_path()),
             bench_harness: None,
-            clock_contracts: BTreeMap::from([(watch_op, contract)]),
+            clock_contracts: contract
+                .into_iter()
+                .map(|contract| (watch_op, contract))
+                .collect(),
             settlement_sources: &sources,
             response: None,
         };
+        check(runtime);
+    }
+
+    fn assert_runtime_clock_contract(
+        runtime: &Runtime<'_>,
+        watch_op: &str,
+        contract: ClockContract,
+    ) {
+        use afl_engine::reducer::clock::{RetentionCheckInput, check_retention_safety};
+
+        let path = &runtime.settlement_sources["issue_settled"];
+        let bad_pin = b"invalid child pin locator";
+        let child = digest(bad_pin);
+        assert!(matches!(
+            runtime.subrun(&child),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        runtime.state.put("pin", &child, bad_pin).unwrap();
+        assert!(matches!(
+            runtime.subrun(&child),
+            Err(reducer::Error::Compile(_))
+        ));
+
         assert!(matches!(
             runtime.settled_observation("issue_settled"),
             Err(reducer::Error::SettlementUnavailable(_))
         ));
         for (content, expected) in [("false\n", false), ("true", true)] {
-            fs::write(&path, content).unwrap();
+            fs::write(path, content).unwrap();
             assert_eq!(
                 runtime.settled_observation("issue_settled").unwrap(),
                 expected
             );
         }
-        fs::write(&path, "false\ntrailing").unwrap();
-        assert!(runtime.settled_observation("issue_settled").is_err());
+        fs::write(path, "false\ntrailing").unwrap();
+        assert!(matches!(
+            runtime.settled_observation("issue_settled"),
+            Err(reducer::Error::Invalid("settlement source content"))
+        ));
         assert_eq!(runtime.clock_contract(watch_op), Some(contract));
         assert_eq!(runtime.clock_contract("@std/notify@1.send@1"), None);
         let enforced = check_retention_safety(&RetentionCheckInput {
@@ -7065,5 +7129,35 @@ protected_paths = []
             contract: runtime.clock_contract(watch_op).unwrap(),
         });
         assert!(matches!(enforced, Err(reducer::Error::Deadline)));
+    }
+
+    #[test]
+    fn publication_revocation_refresh_distinguishes_admission_file_errors() {
+        let config = serde_json::from_value(json!({
+            "branches": ["main"],
+            "gh": "/usr/bin/gh",
+            "git": "/usr/bin/git",
+            "publisher_login": "publisher",
+            "publisher_key": "fixture"
+        }))
+        .unwrap();
+
+        with_fixture_runtime(
+            "@af/github@2.fetch_issue@2",
+            None,
+            Some(&config),
+            |runtime| {
+                let path = runtime.publication_revocation_file.unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::HostUnavailable(_))
+                ));
+                fs::write(path, b"[invalid").unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::Reference(_))
+                ));
+            },
+        );
     }
 }

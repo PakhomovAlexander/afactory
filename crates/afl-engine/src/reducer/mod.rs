@@ -36,7 +36,7 @@ pub use replay::SourceExecution;
 pub(crate) use replay::VERIFY_GOAL;
 
 pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
-    opcode == "decide" || opcode == "grant" && !operands["authority"]["all_of"].is_null()
+    opcode == "decide" || opcode == "grant" && operands["authority"]["kind"] == "all_of"
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +105,12 @@ impl Error {
     pub fn stops_teardown(&self) -> bool {
         if let Self::ObservedProviderUsage { source, .. } = self {
             return source.stops_teardown();
+        }
+        if matches!(
+            self,
+            Self::Pool(crate::pool::PoolError::WorkerFingerprintMismatch { .. })
+        ) {
+            return false;
         }
         matches!(
             self,
@@ -1029,7 +1035,16 @@ struct Checkpoint {
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
 const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@7";
-pub(crate) const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
+/// Frame that records a failure when teardown must be resumed.
+pub const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
+
+/// Identifies the first teardown failure checkpoint and frame-qualified follow-ups.
+pub fn is_teardown_failure_frame(frame: &FrameKey) -> bool {
+    frame
+        .as_str()
+        .strip_prefix(TEARDOWN_FAILURE_FRAME)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
 
 fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
     let path = frame
@@ -2596,6 +2611,33 @@ mod checkpoint_tests {
             };
             assert_eq!(error.stops_teardown(), stops_teardown);
         }
+    }
+
+    #[test]
+    fn worker_fingerprint_mismatch_allows_teardown() {
+        use crate::pool::PoolError;
+
+        let mismatch = Error::Pool(PoolError::WorkerFingerprintMismatch {
+            pool: "fixture".into(),
+            expected: "expected-worker".into(),
+            actual: "different-worker".into(),
+        });
+        assert!(!mismatch.stops_teardown());
+        let observed = Error::ObservedProviderUsage {
+            source: Box::new(mismatch),
+            usage: storage::Allowance {
+                cost_microusd: 1,
+                tokens: 1,
+            },
+        };
+        assert!(!observed.stops_teardown());
+        assert!(
+            Error::Pool(PoolError::WorkerNotReady {
+                pool: "fixture".into(),
+                reason: "offline".into(),
+            })
+            .stops_teardown()
+        );
     }
 
     fn teardown_op(path: &str, opcode: &str, operands: Value) -> afl_ir::Opcode {

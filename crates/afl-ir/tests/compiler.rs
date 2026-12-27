@@ -158,10 +158,6 @@ workflow empty_coercion_trust {{
         assert_eq!(artifact.ir.outputs[0]["value"]["trust"], "Top", "{empty}");
     }
 }
-"#,
-    );
-    assert_eq!(artifact.ir.outputs[0]["value"]["trust"], "Top");
-}
 
 #[test]
 fn branch_literals_follow_git_name_rules() {
