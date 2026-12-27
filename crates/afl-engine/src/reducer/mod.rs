@@ -1210,17 +1210,13 @@ impl Journal<'_, '_> {
         )
     }
 
-    fn checkpoint_registrations(
+    /// The registrations made since `start`, as a checkpoint without a result.
+    fn registrations(
         &self,
         (obligations, drain_hooks, cleanups): (usize, usize, usize),
-    ) -> Result<Option<Vec<u8>>> {
-        let obligations = &self.obligations[obligations..];
-        let drain_hooks = &self.drain_hooks[drain_hooks..];
+    ) -> Checkpoint {
         let cleanups = &self.cleanups[cleanups..];
-        if obligations.is_empty() && drain_hooks.is_empty() && cleanups.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(serde_json::to_vec(&Checkpoint {
+        Checkpoint {
             schema: if cleanups.is_empty() {
                 CHECKPOINT_SCHEMA
             } else {
@@ -1229,11 +1225,18 @@ impl Journal<'_, '_> {
             .into(),
             control: Control::Next,
             deferred_writes: None,
-            obligations: obligations.to_vec(),
-            drain_hooks: drain_hooks.to_vec(),
+            obligations: self.obligations[obligations..].to_vec(),
+            drain_hooks: self.drain_hooks[drain_hooks..].to_vec(),
             exit_bench_roots: BTreeMap::new(),
             cleanups: cleanups.to_vec(),
-        })?))
+        }
+    }
+
+    fn checkpoint_registrations(&self, start: (usize, usize, usize)) -> Result<Option<Vec<u8>>> {
+        if self.registration_counts() == start {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_vec(&self.registrations(start))?))
     }
 
     fn restore_registrations(&mut self, bytes: &[u8]) -> Result<()> {
@@ -1709,8 +1712,16 @@ impl Reducer<'_> {
                     &key,
                     &bytes,
                 )?;
-            } else {
-                entry.store.record_checkpoint(entry.run_id, &key, &bytes)?;
+            } else if let Err(error) = entry.store.record_checkpoint(entry.run_id, &key, &bytes) {
+                if matches!(error, storage::Error::Conflict("checkpoint"))
+                    && let Some(saved) = entry.store.checkpoint(entry.run_id, &key)?
+                    && let Ok(Some(reason)) = checkpoint_cancellation(&saved)
+                    && reason == "decide_expired"
+                {
+                    undo_attempt(entry);
+                    return self.frame(ops, step, state, journal);
+                }
+                return Err(error.into());
             }
             state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);

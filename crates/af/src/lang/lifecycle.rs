@@ -418,8 +418,10 @@ impl LoadedPin {
         let lock = expected_closure.map_or(LockMode::Require, LockMode::Pinned);
         let loaded = package::load(&source, lock).map_err(|error| {
             let (exit, message) = (super::load_exit(&error), error.to_string());
-            let unavailable =
-                matches!(error, super::LoadError::Source(error) if io_failure(error).unavailable);
+            let unavailable = match error {
+                super::LoadError::Source(error) => io_failure(error).unavailable,
+                _ => false,
+            };
             Failure {
                 exit,
                 message,

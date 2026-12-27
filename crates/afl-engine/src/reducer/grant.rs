@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{
-    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, Reducer, Result, State, Step, array,
+    Checkpoint, Control, Error, Journal, Reducer, Result, State, Step, array,
     effects::bindable,
     execution::{
         Adapter, Call, Observation, SuspendInitiateOutcome, SuspendResumeOutcome, recorded_response,
@@ -117,6 +117,9 @@ impl Reducer<'_> {
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
+        let start = journal
+            .as_ref()
+            .map_or((0, 0, 0), Journal::registration_counts);
         let args = step.operands;
         let grant_name = string(&args["name"])?;
         let scope_val = self.values(&args["scope"], state)?;
@@ -274,6 +277,10 @@ impl Reducer<'_> {
             }
             _ => return Err(Error::Invalid("grant authority kind")),
         };
+        let registrations = journal
+            .as_ref()
+            .ok_or(Error::Invalid("grant execution journal"))?
+            .registrations(start);
         let Some(Journal {
             store,
             execution: Some(exec),
@@ -386,7 +393,6 @@ impl Reducer<'_> {
                 expires_at_ms,
             };
             let checkpoint = Checkpoint {
-                schema: CHECKPOINT_SCHEMA.into(),
                 control: Control::Bind(json!({
                     "$grant_frame": frame.as_str(),
                     "name": grant_name,
@@ -395,11 +401,8 @@ impl Reducer<'_> {
                     "max_sends": max_sends,
                     "expires_at_ms": expires_at_ms,
                 })),
-                deferred_writes: None,
-                obligations: Vec::new(),
-                drain_hooks: Vec::new(),
-                exit_bench_roots: BTreeMap::new(),
-                cleanups: Vec::new(),
+                // The hooks of the decision request may have registered teardown work.
+                ..registrations
             };
             store.issue_grant(
                 &record,

@@ -1400,9 +1400,9 @@ impl Reducer<'_> {
             }
             Ok((bytes, transition))
         });
-        drop(pool_lease);
         match outcome {
             Ok((bytes, transition)) => {
+                drop(pool_lease);
                 store.complete_operation(&effect, bytes, usage)?;
                 Ok(transition)
             }
@@ -1412,19 +1412,19 @@ impl Reducer<'_> {
                 } else {
                     store.note_unknown(&effect.key)?;
                 }
-                if adapter.is_some()
-                    && (!launch
-                        || in_teardown
-                            && matches!(
-                                store.effect(&effect.key)?,
-                                Some((_, EffectState::Ambiguous))
-                            ))
-                {
-                    // The recorded effect decides on resume, also if another process completed it.
-                    return Err(Error::UncertainDispatch {
-                        frame: frame.as_str().into(),
-                        source: Box::new(err),
-                    });
+                if adapter.is_some() {
+                    let recorded = store.effect(&effect.key)?;
+                    if let Some((_, EffectState::Completed(bytes))) = recorded {
+                        return result(step, &call, serde_json::from_slice(&bytes)?);
+                    }
+                    if !launch
+                        || in_teardown && matches!(recorded, Some((_, EffectState::Ambiguous)))
+                    {
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(err),
+                        });
+                    }
                 }
                 Err(err)
             }
