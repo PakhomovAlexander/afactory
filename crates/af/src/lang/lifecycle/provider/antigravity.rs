@@ -1054,7 +1054,7 @@ mod tests {
             "E_FILESYSTEM_INTEGRITY_VIOLATION: workspace modified".into(),
         )
         .into());
-        match super::with_observed_usage(integrity_err, confirmed) {
+        match super::super::with_observed_usage(integrity_err, confirmed) {
             Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
                 assert_eq!(usage.tokens, 519);
                 assert!(
