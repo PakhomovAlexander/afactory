@@ -4315,7 +4315,7 @@ for bad_req in (
         let err = materialize_dir_ref(&desc, Some(&filters), Some(artifacts.path()), target.path())
             .expect_err("escaping symlink must be rejected even when filtered out");
         assert!(
-            err.to_string().contains("escapes mount root"),
+            err.to_string().contains("escaping multi-hop symlink"),
             "unexpected error: {err}"
         );
     }
