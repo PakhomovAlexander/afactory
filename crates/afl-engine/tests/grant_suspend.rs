@@ -2973,6 +2973,61 @@ fn grant_settled_during_the_answer(expired: bool) {
 }
 
 #[test]
+fn an_issued_unanimous_grant_keeps_the_registrations_of_its_request_hook() {
+    let dir = tempdir().unwrap();
+    let source = AUTHORITY_WORKFLOW
+        .replace(
+            "grant(policy.owners)",
+            "grant(authority: all of policy.approvers)",
+        )
+        .replace(
+            "  step tag_grant =",
+            r#"  hook requested on_decision_requested() for grant_authority {
+    obligation after_request(on: always) {
+      let witness = true
+    }
+  }
+  step tag_grant ="#,
+        );
+    let program = compile(dir.path(), &source);
+    let db_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    let host = MockHost::with_trust(make_trust(
+        "grant_authority",
+        "approvers",
+        &delegated("grant_authority", "approvers"),
+    ));
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    let (prepared, _) = approval::inspect(&store, &key).unwrap();
+    let votes = [(MAINTAINER, 4), (SECOND, 5)];
+    host.response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+    let obligation = FrameKey::new("fk1:tag_grant/$hook/requested/after_request").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            execute_grant(&program, &mut store, &host, &run).unwrap(),
+            RunOutcome::Succeeded(_)
+        ));
+        assert_eq!(
+            store.obligation_settled("run", &obligation).unwrap(),
+            Some(true)
+        );
+        drop(store);
+        store = Store::open(&db_path).unwrap();
+    }
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn unanimous_decision_commits_grant_and_checkpoint_with_single_receipt_use() {
     let dir = tempdir().unwrap();
     let source = AUTHORITY_WORKFLOW.replace(
