@@ -335,6 +335,21 @@ fn verify_with_target(
         }
     }
 
+    // A copied container checkpoint can depend on its body beyond the cut.
+    if source.run_id != target.run_id
+        && let Some(op) = input.old_ir.opcodes[old_cut_idx..].iter().find(|op| {
+            crate::reducer::reads_run_id(&op.operands)
+                && old_prefix
+                    .iter()
+                    .any(|ancestor| is_descendant(&op.path, &ancestor.path))
+        })
+    {
+        return Err(MigrationError::PrefixDivergence {
+            step: op.path.clone(),
+            detail: "run.id differs under the target run".into(),
+        });
+    }
+
     // Verify control edges within the committed prefix are preserved identically.
     let old_prefix_edges: BTreeSet<(&str, &str)> = input
         .old_ir

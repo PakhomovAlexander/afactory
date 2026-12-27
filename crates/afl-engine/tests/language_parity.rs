@@ -487,9 +487,7 @@ workflow metadata {
 #[test]
 fn run_metadata_defaults_are_checked_when_the_run_is_bound() {
     let dir = tempfile::tempdir().unwrap();
-    let program = compile(
-        dir.path(),
-        r#"afl 1
+    let source = r#"afl 1
 workflow metadata_defaults {
   inputs {
     label: Text within policy.labels = run.id
@@ -498,10 +496,10 @@ workflow metadata_defaults {
   policy { labels: List<Text> }
   outputs { label: in.label, requester: in.requester }
 }
-"#,
-    );
+"#;
+    let program = compile(dir.path(), source);
     let empty = json!({});
-    let policy = json!({"labels": ["allowed"]});
+    let policy = json!({"labels": ["allowed", "explicit", "unused"]});
     program.validate_bindings(&empty, &policy, &empty).unwrap();
     assert!(matches!(
         program.validate_bindings(&json!({"label": "refused"}), &policy, &empty),
@@ -509,18 +507,29 @@ workflow metadata_defaults {
     ));
 
     let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
-    let expected = Outcome::Succeeded(json!({"label": "allowed", "requester": null}));
+    let outcome = program.start(&mut store, "allowed", &empty, &policy);
+    assert!(matches!(outcome, Err(Error::Reference(_))), "{outcome:?}");
+    let outcome = program.resume(&mut store, "allowed");
+    assert!(matches!(outcome, Err(Error::Reference(_))), "{outcome:?}");
+    let inputs = json!({"requester": "principal:alice"});
+    let expected = Outcome::Succeeded(json!({"label": "explicit", "requester": "principal:alice"}));
     assert_eq!(
         program
-            .start(&mut store, "allowed", &empty, &policy)
+            .start(&mut store, "explicit", &inputs, &policy)
             .unwrap(),
         expected
     );
-    assert_eq!(program.resume(&mut store, "allowed").unwrap(), expected);
+    assert_eq!(program.resume(&mut store, "explicit").unwrap(), expected);
     assert!(matches!(
         program.start(&mut store, "refused", &empty, &policy),
         Err(Error::Invalid("input outside allowlist"))
     ));
+
+    let unused = compile(dir.path(), &source.replace(", requester: in.requester", ""));
+    assert_eq!(
+        unused.start(&mut store, "unused", &empty, &policy).unwrap(),
+        Outcome::Succeeded(json!({"label": "unused"}))
+    );
 }
 
 #[test]

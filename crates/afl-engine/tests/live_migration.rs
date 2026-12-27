@@ -413,6 +413,59 @@ fn cutover_rejects_a_changed_run_id_in_the_copied_prefix() {
 }
 
 #[test]
+fn cutover_rejects_a_run_id_read_after_the_cut_in_a_copied_subflow() {
+    let (_dir, mut store) = make_store();
+    let ir = afl_ir::compile(
+        "metadata.afl",
+        r#"afl 1
+subflow pick() -> Identifier {
+  let cursor = true
+  emit run.id
+}
+workflow run_metadata {
+  inputs { repo: Text }
+  step saved = call pick()
+  outputs { result: saved }
+}
+"#,
+    )
+    .unwrap()
+    .ir;
+    let pin = header(&ir);
+    store.record_run("source", &pin).unwrap();
+    store
+        .record_checkpoint(
+            "source",
+            &FrameKey::new("fk1:saved").unwrap(),
+            &fetch_checkpoint("source"),
+        )
+        .unwrap();
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "saved/cursor",
+        active_fence: None,
+    };
+    assert_eq!(
+        verify_migration(&store, &input)
+            .unwrap()
+            .prefix_checkpoints_to_copy,
+        ["fk1:saved"]
+    );
+    assert!(matches!(
+        input.verify_for_target(&store, "target"),
+        Err(MigrationError::PrefixDivergence { detail, .. })
+            if detail == "run.id differs under the target run"
+    ));
+}
+
+#[test]
 fn cutover_uses_explicit_inputs_without_an_execution_declaration() {
     assert_eq!(
         cutover_with_run_metadata("run.requested_by", false)

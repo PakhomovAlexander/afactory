@@ -404,13 +404,14 @@ impl Program {
                             member_ref_path(expression).as_deref(),
                             Some("run.started_by" | "run.requested_by")
                         );
-                    if !missing_structural_principal
-                        && !afl_ir::runtime::valid_evaluated_input(
-                            &value,
-                            &field["type"],
-                            validate_input_scalar,
-                        )
-                    {
+                    if missing_structural_principal {
+                        continue;
+                    }
+                    if !afl_ir::runtime::valid_evaluated_input(
+                        &value,
+                        &field["type"],
+                        validate_input_scalar,
+                    ) {
                         return Err(Error::Invalid("input type"));
                     }
                     value

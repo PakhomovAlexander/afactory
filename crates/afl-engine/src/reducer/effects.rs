@@ -1379,12 +1379,14 @@ impl Reducer<'_> {
                 }
             }
         };
+        let union_triage =
+            operation == super::bench::TRIAGE_UNTRUSTED && contains_union(call.result_type);
         let validation = match operation {
             super::bench::RUN_SUITE => super::bench::verify_run_suite(exec, &call, &mut value),
             super::bench::RUN_PATCH => {
                 super::bench::verify_run_patch(step, exec, &call, &mut value)
             }
-            super::bench::TRIAGE_UNTRUSTED => {
+            super::bench::TRIAGE_UNTRUSTED if !union_triage => {
                 super::bench::verify_triage_output(step, &call, &value, endorsement.is_some())
             }
             _ => Ok(()),
@@ -1392,7 +1394,11 @@ impl Reducer<'_> {
         let in_teardown = *in_teardown;
         let outcome = validation.and_then(|()| {
             let bytes = canonical(&value)?;
-            Ok((bytes, result(step, &call, value)?))
+            let transition = result(step, &call, value)?;
+            if union_triage && let Control::Bind(value) = &transition {
+                super::bench::verify_triage_output(step, &call, value, endorsement.is_some())?;
+            }
+            Ok((bytes, transition))
         });
         drop(pool_lease);
         match outcome {
@@ -1741,7 +1747,13 @@ fn result(step: Step<'_>, call: &Call<'_>, value: Value) -> Result<Control> {
 }
 
 pub(super) fn bind_result(step: Step<'_>, value: Value) -> Result<Control> {
-    bindable(&step.operands["result_type"], &value)?.signing_bytes()?;
+    let ty = &step.operands["result_type"];
+    let value = if contains_union(ty) {
+        afl_ir::runtime::normalize(value, ty, &Value::Null).map_err(Error::Invalid)?
+    } else {
+        value
+    };
+    bindable(ty, &value)?.signing_bytes()?;
     Ok(Control::Bind(value))
 }
 
@@ -2190,6 +2202,37 @@ mod tests {
                 bound.unwrap().signing_bytes().unwrap(),
                 br#"[{"$b64u":"AQI"},{"$i64":"2"}]"#.to_vec()
             );
+        }
+    }
+
+    #[test]
+    fn union_call_results_are_tagged_on_completion_and_replay() {
+        let int = json!({"kind": "scalar", "value": "Int"});
+        let expected = json!({"topic": {"type": int, "value": 7}});
+        for (other, topic, valid) in [
+            ("Text", json!(7), true),
+            ("Text", json!(false), false),
+            ("Size", json!(7), false),
+        ] {
+            let operands = json!({
+                "result_type": {"kind": "record", "value": {
+                    "topic": {"kind": "union", "value": [int, {"kind": "scalar", "value": other}]}
+                }}
+            });
+            let step = Step {
+                path: "triage",
+                opcode: "call",
+                operands: &operands,
+            };
+            let value = json!({"topic": topic});
+            let bytes = canonical(&value).unwrap();
+            for result in [bind_result(step, value), replay_result(step, &bytes)] {
+                if valid {
+                    assert!(matches!(result.unwrap(), Control::Bind(value) if value == expected));
+                } else {
+                    assert!(result.is_err());
+                }
+            }
         }
     }
 
