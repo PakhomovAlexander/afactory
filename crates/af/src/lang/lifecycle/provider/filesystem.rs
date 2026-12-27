@@ -2181,10 +2181,7 @@ fn find_unrelated_usr_probe_files(program: &Path, ro_binds: &[&Path]) -> Vec<Pat
     let find_first_in = |roots: &[&str]| -> Option<PathBuf> {
         for root in roots {
             let root_path = Path::new(root);
-            if root_path.is_file()
-                && !is_excluded(root_path)
-                && fs::File::open(root_path).is_ok()
-            {
+            if root_path.is_file() && !is_excluded(root_path) && fs::File::open(root_path).is_ok() {
                 return Some(root_path.to_path_buf());
             }
             let Ok(entries) = fs::read_dir(root_path) else {
@@ -2869,8 +2866,7 @@ fn materialize_dir_ref(
                     }
                 }
                 None => {
-                    folded_components
-                        .insert(folded_prefix.clone(), (orig_prefix.clone(), is_dir));
+                    folded_components.insert(folded_prefix.clone(), (orig_prefix.clone(), is_dir));
                 }
             }
         }
