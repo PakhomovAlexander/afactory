@@ -388,7 +388,7 @@ impl Program {
             .or_insert_with(|| json!({"id": run_id}));
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let teardown_frame = FrameKey::new(TEARDOWN_FAILURE_FRAME)?;
-        let mut saved_failure = store
+        let saved_failure = store
             .checkpoint(run_id, &teardown_frame)?
             .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
             .transpose()?;
@@ -412,18 +412,33 @@ impl Program {
             terminal => (|| {
                 let terminal_kind = terminal_kind(&terminal);
                 let drain_frame = FrameKey::new("fk1:$drain")?;
-                let mut skip_failed =
-                    |frame: &FrameKey, entry: &mut Journal<'_, '_>| -> Result<bool> {
-                        if let Some((saved_frame, _, registrations)) = &mut saved_failure
-                            && *saved_frame == *frame
-                        {
-                            if let Some(bytes) = registrations.take() {
-                                entry.restore_registrations(&bytes)?;
-                            }
-                            return Ok(true);
-                        }
-                        Ok(false)
+                let mut handled_failures = BTreeSet::new();
+                let skip_failed = |frame: &FrameKey,
+                                   entry: &mut Journal<'_, '_>,
+                                   handled: &mut BTreeSet<FrameKey>|
+                 -> Result<bool> {
+                    if handled.contains(frame) {
+                        return Ok(true);
+                    }
+                    let Some((saved_frame, _, registrations)) = &saved_failure else {
+                        return Ok(false);
                     };
+                    let registrations = if saved_frame == frame {
+                        registrations.clone()
+                    } else if let Some(bytes) = entry
+                        .store
+                        .checkpoint(run_id, &teardown_failure_key(frame)?)?
+                    {
+                        serde_json::from_slice(&bytes)?
+                    } else {
+                        return Ok(false);
+                    };
+                    if let Some(bytes) = registrations {
+                        entry.restore_registrations(&bytes)?;
+                    }
+                    handled.insert(frame.clone());
+                    Ok(true)
+                };
                 let mut drain_hooks =
                     std::mem::take(&mut journal.as_mut().expect("run journal").drain_hooks)
                         .into_iter();
@@ -432,7 +447,7 @@ impl Program {
                     let (frame, start, result) = if let Some(hook) = drain_hooks.next() {
                         check_teardown_registration(&ops, &hook.path, "hook")?;
                         let frame = hook.captured.frame(&hook.path)?;
-                        if skip_failed(&frame, entry)? {
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
                             continue;
                         }
                         let start = entry.registration_counts();
@@ -456,7 +471,7 @@ impl Program {
                         }
                         check_teardown_registration(&ops, &obligation.path, "obligation")?;
                         let frame = obligation.frame.clone();
-                        if skip_failed(&frame, entry)? {
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
                             continue;
                         }
                         let start = entry.registration_counts();
@@ -465,7 +480,7 @@ impl Program {
                         (frame, start, result)
                     } else if let Some(Cleanup { path, mut captured }) = entry.cleanups.pop() {
                         let frame = captured.frame(&path)?;
-                        if skip_failed(&frame, entry)? {
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
                             continue;
                         }
                         let start = entry.registration_counts();
@@ -479,11 +494,22 @@ impl Program {
                         if error.stops_teardown() {
                             return Err(error);
                         }
-                        if first_failure.is_none() {
-                            let entry = journal.as_mut().expect("run journal");
-                            let registrations = entry.checkpoint_registrations(start)?;
-                            first_failure = Some((frame, error, registrations));
-                        }
+                        let entry = journal.as_mut().expect("run journal");
+                        let registrations = entry.checkpoint_registrations(start)?;
+                        let (key, bytes) = if saved_failure.is_none() && first_failure.is_none() {
+                            (
+                                teardown_frame.clone(),
+                                serde_json::to_vec(&(&frame, error.to_string(), registrations))?,
+                            )
+                        } else {
+                            (
+                                teardown_failure_key(&frame)?,
+                                serde_json::to_vec(&registrations)?,
+                            )
+                        };
+                        entry.store.record_checkpoint(run_id, &key, &bytes)?;
+                        handled_failures.insert(frame);
+                        first_failure.get_or_insert(error);
                     }
                 }
                 let control = terminal?;
@@ -494,28 +520,13 @@ impl Program {
                             message: message.clone(),
                         });
                     }
-                    if let Some((_, error, _)) = first_failure.take() {
+                    if let Some(error) = first_failure {
                         return Err(error);
                     }
                 }
                 Ok(control)
             })(),
         };
-        if let Err(error) = &result
-            && error.stops_teardown()
-            && saved_failure.is_none()
-            && let Some((frame, failure, registrations)) = first_failure
-        {
-            journal
-                .as_mut()
-                .expect("run journal")
-                .store
-                .record_checkpoint(
-                    run_id,
-                    &teardown_frame,
-                    &serde_json::to_vec(&(frame, failure.to_string(), registrations))?,
-                )?;
-        }
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
@@ -843,6 +854,14 @@ struct Checkpoint {
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
 const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@7";
 pub(crate) const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
+
+fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
+    let path = frame
+        .as_str()
+        .strip_prefix("fk1:")
+        .expect("validated frame key");
+    Ok(FrameKey::new(format!("{TEARDOWN_FAILURE_FRAME}/{path}"))?)
+}
 
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
