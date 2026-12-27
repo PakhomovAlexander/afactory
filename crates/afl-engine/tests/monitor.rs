@@ -533,6 +533,51 @@ workflow watch_pr {
 "#;
 
 #[test]
+fn admitted_run_metadata_survives_reopening_the_store() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("metadata"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(
+        dir.path(),
+        r#"afl 1
+workflow metadata {
+  inputs {
+    id: Identifier = run.id
+    starter: Principal = run.started_by
+    requester: Principal = run.requested_by
+  }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  outputs {
+    direct: { id: run.id, starter: run.started_by, requester: run.requested_by }
+    bound: { id: in.id, starter: in.starter, requester: in.requester }
+  }
+}
+"#,
+    );
+    let pin = default_pin(100_500);
+    let empty = json!({});
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run_id = "run-metadata";
+    let run = admit_run(
+        &mut store, &fixture, &trust, &program, "metadata", run_id, &empty, &empty, &pin,
+    );
+    let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    let execute =
+        |store: &mut Store| program.execute(store, &run.run_id, &empty, &empty, &pin, &host);
+    let expected = Outcome::Succeeded(json!({
+        "direct": {"id": run_id, "starter": ALICE, "requester": ALICE},
+        "bound": {"id": run_id, "starter": ALICE, "requester": ALICE},
+    }));
+    assert_eq!(execute(&mut store).unwrap(), expected);
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(execute(&mut store).unwrap(), expected);
+}
+
+#[test]
 fn publication_sample_preserves_unavailable_revocations() {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();

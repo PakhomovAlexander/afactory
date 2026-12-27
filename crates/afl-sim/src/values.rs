@@ -255,16 +255,9 @@ pub(crate) fn arm_matches(
         return Ok(eval(&when["expression"], scope, frame)? == true);
     }
     if let Some(literal) = guard.get("literal") {
-        let literal = if let Some(ty) = literal.get("type")
-            && ty["kind"].is_string()
-            && let Some(value) = literal.get("value")
-            && literal.as_object().is_some_and(|fields| fields.len() == 2)
-        {
-            normalize(value.clone(), subject_type, ty)?
-        } else {
-            literal.clone()
-        };
-        return Ok(subject.get("choice").unwrap_or(subject) == &literal);
+        let subject = subject.get("choice").unwrap_or(subject);
+        return afl_ir::runtime::literal_matches(literal, subject, subject_type)
+            .map_err(|reason| fail("E0803", reason));
     }
     if let Some(guards) = guard["alternatives"].as_array() {
         for guard in guards {

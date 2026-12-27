@@ -81,9 +81,12 @@ workflow refined_inputs {
     );
 
     let longest_label = format!("a@{}.org", "é".repeat(63));
+    let longest_local = format!("{}@example.org", "é".repeat(32));
     for (run_id, email) in [
         ("hyphen", "A+tag@exam-ple.org"),
         ("unicode", longest_label.as_str()),
+        ("dot-atom", "É.a!#$%&'*+/=?^_`{|}~-@example.org"),
+        ("local-length", longest_local.as_str()),
     ] {
         let mut inputs = valid.clone();
         inputs["email"] = json!(email);
@@ -96,6 +99,7 @@ workflow refined_inputs {
     }
 
     let too_long_email = format!("{}@example.org", "a".repeat(243));
+    let too_long_local = format!("{}a@example.org", "é".repeat(32));
     let too_long_label = format!("a@{}.org", "a".repeat(64));
     let too_long_slug = "a".repeat(129);
     for (index, (field, invalid)) in [
@@ -110,6 +114,12 @@ workflow refined_inputs {
         ("email", "a@exam..org"),
         ("email", "a@b@example.org"),
         ("email", "a b@example.org"),
+        ("email", "a,b@example.org"),
+        ("email", "\"ab\"@example.org"),
+        ("email", ".ab@example.org"),
+        ("email", "a..b@example.org"),
+        ("email", "ab.@example.org"),
+        ("email", too_long_local.as_str()),
         ("email", "a\u{7f}@example.org"),
         ("email", too_long_email.as_str()),
         ("email", "a@exam/ple.org"),

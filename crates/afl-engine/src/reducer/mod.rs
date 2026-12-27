@@ -1968,16 +1968,8 @@ fn match_pattern(
     state: &mut State,
 ) -> Result<bool> {
     if let Some(literal) = guard.get("literal") {
-        if let Some(ty) = literal.get("type")
-            && ty["kind"].is_string()
-            && let Some(value) = literal.get("value")
-            && literal.as_object().is_some_and(|fields| fields.len() == 2)
-        {
-            let literal = afl_ir::runtime::normalize(value.clone(), subject_type, ty)
-                .map_err(Error::Invalid)?;
-            return Ok(&literal == subject);
-        }
-        return Ok(literal == subject);
+        return afl_ir::runtime::literal_matches(literal, subject, subject_type)
+            .map_err(Error::Invalid);
     }
     if let Some(patterns) = guard.get("alternatives") {
         for pattern in array(patterns)? {
