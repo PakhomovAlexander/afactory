@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, atomic::AtomicBool},
@@ -37,7 +37,8 @@ use sha2::{Digest, Sha256};
 
 use super::local_git::binding_error;
 use super::{
-    LoadedPin, Result, State, digest, host, local_git, open_regular, provider, publication, refused,
+    LoadedPin, Result, State, digest, host, io_failure, local_git, open_regular, provider,
+    publication, refused,
 };
 
 const BENCH_RUN_SUITE: &str = "@af/bench@1.run_suite@1";
@@ -180,7 +181,7 @@ impl CallbackGateway {
         #[cfg(not(test))]
         host::check_root_directories(&self.database)?;
         let file = open_regular(&self.database)?;
-        let metadata = file.metadata().map_err(refused)?;
+        let metadata = file.metadata().map_err(io_failure)?;
         if !cfg!(test) && (metadata.uid() != 0 || metadata.mode() & 0o022 != 0) {
             return Err(refused(
                 "AFL callback gateway requires a host-controlled database",
@@ -480,7 +481,7 @@ pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -
     #[cfg(not(test))]
     host::check_root_directories(executable)?;
     let mut file = open_regular(executable)?;
-    let metadata = file.metadata().map_err(refused)?;
+    let metadata = file.metadata().map_err(io_failure)?;
     if !cfg!(test) && metadata.uid() != 0 {
         return Err(refused(format!(
             "AFL connector requires a host-controlled executable: '{}' is owned by uid {}, expected uid 0",
@@ -505,7 +506,7 @@ pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
-        let len = file.read(&mut buffer).map_err(refused)?;
+        let len = file.read(&mut buffer).map_err(io_failure)?;
         if len == 0 {
             break;
         }
@@ -565,7 +566,7 @@ fn validate_bench_signing_key(
     if !path.is_absolute() {
         return Err(invalid());
     }
-    let canonical = fs::canonicalize(path).map_err(|_| invalid())?;
+    let canonical = fs::canonicalize(path).map_err(io_failure)?;
     if canonical != path {
         return Err(invalid());
     }
@@ -582,16 +583,14 @@ fn validate_bench_signing_key(
         }
     }
     let file = open_regular(&canonical)?;
-    let metadata = file.metadata().map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(io_failure)?;
     if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
         return Err(refused(
             "benchmark harness signing key must be owner-only (0600 or 0400)",
         ));
     }
     let mut raw = Vec::new();
-    file.take(129)
-        .read_to_end(&mut raw)
-        .map_err(|_| invalid())?;
+    file.take(129).read_to_end(&mut raw).map_err(io_failure)?;
     let seed: [u8; 32] = if raw.len() == 32 {
         raw.try_into().map_err(|_| invalid())?
     } else {
@@ -740,6 +739,22 @@ fn compute_trusted_report_digest(
     let canonical = afl_ir::binding::canonical(&preimage)
         .map_err(|_| reducer::Error::Invalid("invalid benchmark measurement report"))?;
     Ok(digest(canonical.as_bytes()))
+}
+
+fn binding_io_error(error: io::Error) -> reducer::Error {
+    binding_error(io_failure(error))
+}
+
+fn benchmark_file_error(
+    error: super::Failure,
+    detail: &'static str,
+    program_started: bool,
+) -> reducer::Error {
+    if !program_started && error.unavailable {
+        binding_error(error)
+    } else {
+        reducer::Error::Invalid(detail)
+    }
 }
 
 /// Host declaration for `@af/bench@1.run_suite@1` and `@af/bench@1.run_patch@1`.
@@ -1053,8 +1068,7 @@ impl BenchHarnessAdapter<'_> {
         // and derive both the SCM_RIGHTS FD (freshly opened at offset 0) and the mounted
         // patch path from this exact snapshot.
         let patch_inputs = call_dir.join(BENCH_PATCH_INPUTS);
-        fs::create_dir(&patch_inputs)
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark patch input dir"))?;
+        fs::create_dir(&patch_inputs).map_err(binding_io_error)?;
         let snapshot_path = patch_inputs.join(BENCH_INCREMENTAL_PATCH);
         {
             let mut snapshot_writer = fs::OpenOptions::new()
@@ -1062,18 +1076,17 @@ impl BenchHarnessAdapter<'_> {
                 .create_new(true)
                 .mode(0o600)
                 .open(&snapshot_path)
-                .map_err(|_| reducer::Error::Invalid("failed to create patch snapshot"))?;
+                .map_err(binding_io_error)?;
             snapshot_writer
                 .write_all(&bytes)
                 .and_then(|()| snapshot_writer.sync_all())
-                .map_err(|_| reducer::Error::Invalid("failed to write patch snapshot"))?;
+                .map_err(binding_io_error)?;
         }
         fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o400))
-            .map_err(|_| reducer::Error::Invalid("failed to lock patch snapshot"))?;
-        let canonical_snapshot = fs::canonicalize(&snapshot_path)
-            .map_err(|_| reducer::Error::Invalid("missing patch snapshot"))?;
+            .map_err(binding_io_error)?;
+        let canonical_snapshot = fs::canonicalize(&snapshot_path).map_err(binding_io_error)?;
         let snapshot_file = open_regular(&canonical_snapshot)
-            .map_err(|_| reducer::Error::Invalid("unreadable patch snapshot"))?;
+            .map_err(|error| benchmark_file_error(error, "unreadable patch snapshot", false))?;
         let mount_ref = if patch_ref.len() <= 128 {
             Some(patch_ref.to_owned())
         } else {
@@ -1102,18 +1115,32 @@ impl BenchHarnessAdapter<'_> {
             .join(format!("benchmark-diff-v1-{}", &key["sha256:".len()..]))
     }
 
-    fn prior_diff(path: &Path) -> reducer::Result<Option<Vec<u8>>> {
+    fn prior_diff(path: &Path, program_started: bool) -> reducer::Result<Option<Vec<u8>>> {
         match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(reducer::Error::Invalid("unreadable benchmark predecessor")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(benchmark_file_error(
+                    io_failure(error),
+                    "unreadable benchmark predecessor",
+                    program_started,
+                ));
+            }
             Ok(_) => {}
         }
         let mut bytes = Vec::new();
         open_regular(path)
-            .map_err(|_| reducer::Error::Invalid("invalid benchmark predecessor"))?
+            .map_err(|error| {
+                benchmark_file_error(error, "invalid benchmark predecessor", program_started)
+            })?
             .take(af_connector::MAX_DIFF as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| reducer::Error::Invalid("unreadable benchmark predecessor"))?;
+            .map_err(|error| {
+                benchmark_file_error(
+                    io_failure(error),
+                    "unreadable benchmark predecessor",
+                    program_started,
+                )
+            })?;
         if bytes.len() > af_connector::MAX_DIFF {
             return Err(reducer::Error::Invalid("oversized benchmark predecessor"));
         }
@@ -1134,11 +1161,12 @@ impl BenchHarnessAdapter<'_> {
         let prior_diff = if base == origin {
             None
         } else {
-            Self::prior_diff(&self.lineage_path(call, effect, base))?
+            Self::prior_diff(&self.lineage_path(call, effect, base), false)?
         };
         let pack_base = if prior_diff.is_some() { origin } else { base };
-        local_git::verify_program(&self.git)
-            .map_err(|_| reducer::Error::Invalid("invalid benchmark Git executable"))?;
+        local_git::verify_program(&self.git).map_err(|error| {
+            benchmark_file_error(error, "invalid benchmark Git executable", false)
+        })?;
         let capture_pack = |base| {
             af_source_git::Repo::open(repo, Path::new("/dev/null"))
                 .capture_commit_snapshot_pack(
@@ -1364,21 +1392,20 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let call_dir = tempfile::Builder::new()
             .prefix("af-bench-call-")
             .tempdir()
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark call dir"))?;
+            .map_err(binding_io_error)?;
         fs::set_permissions(call_dir.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|_| reducer::Error::Invalid("failed to secure benchmark call dir"))?;
-        let canonical_call_dir = fs::canonicalize(call_dir.path())
-            .map_err(|_| reducer::Error::Invalid("failed to canonicalize benchmark call dir"))?;
+            .map_err(binding_io_error)?;
+        let canonical_call_dir = fs::canonicalize(call_dir.path()).map_err(binding_io_error)?;
         let work_dir = canonical_call_dir.join("work");
         let artifact_out_dir = canonical_call_dir.join("artifact_out");
         fs::create_dir(&work_dir)
             .and_then(|()| fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700)))
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark work dir"))?;
+            .map_err(binding_io_error)?;
         fs::create_dir(&artifact_out_dir)
             .and_then(|()| {
                 fs::set_permissions(&artifact_out_dir, fs::Permissions::from_mode(0o700))
             })
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark artifact_out dir"))?;
+            .map_err(binding_io_error)?;
 
         // Enforce strict non-overlap between per-invocation writable dirs and the trusted
         // harness boundary (evaluator executable, candidate executable, & host-only signing key).
@@ -1411,8 +1438,9 @@ impl Adapter for BenchHarnessAdapter<'_> {
             let branch = call.arguments["branch"]
                 .as_str()
                 .ok_or(reducer::Error::Invalid("missing benchmark branch"))?;
-            local_git::verify_program(&self.git)
-                .map_err(|_| reducer::Error::Invalid("invalid benchmark Git executable"))?;
+            local_git::verify_program(&self.git).map_err(|error| {
+                benchmark_file_error(error, "invalid benchmark Git executable", false)
+            })?;
             let (commit, tree, pack) = af_source_git::Repo::open(&repo, Path::new("/dev/null"))
                 .capture_branch_snapshot_pack(
                     &self.git,
@@ -1610,8 +1638,12 @@ impl Adapter for BenchHarnessAdapter<'_> {
                     .mode(0o400)
                     .open(&path)
                     .and_then(|mut file| file.write_all(diff))
-                    .map_err(|_| {
-                        reducer::Error::Invalid("failed to stage cumulative benchmark diff")
+                    .map_err(|error| {
+                        benchmark_file_error(
+                            io_failure(error),
+                            "failed to stage cumulative benchmark diff",
+                            self.candidate_executable.is_some(),
+                        )
                     })?;
                 // Both evaluator input files share the patch mount's existing slot.
                 // The candidate's separate file mount still exposes only the incremental patch.
@@ -1646,8 +1678,12 @@ impl Adapter for BenchHarnessAdapter<'_> {
                         .mode(0o400)
                         .open(patch_inputs.join("tree.json"))
                         .and_then(|mut file| file.write_all(&descriptor.bytes))
-                        .map_err(|_| {
-                            reducer::Error::Invalid("failed to stage benchmark tree descriptor")
+                        .map_err(|error| {
+                            benchmark_file_error(
+                                io_failure(error),
+                                "failed to stage benchmark tree descriptor",
+                                self.candidate_executable.is_some(),
+                            )
                         })?;
                     let path = mount.guest_path().join("tree.json");
                     let path = path.to_str().ok_or(reducer::Error::Invalid(
@@ -1853,7 +1889,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
             if tree.base_sha != tree.commit_sha {
                 let path = self.lineage_path(call, effect, &tree.commit_sha);
                 if host::write_new(&path, &diff).is_err()
-                    && Self::prior_diff(&path)?.as_deref() != Some(diff.as_slice())
+                    && Self::prior_diff(&path, true)?.as_deref() != Some(diff.as_slice())
                 {
                     return Err(reducer::Error::Invalid(
                         "conflicting benchmark candidate lineage",
@@ -2572,8 +2608,6 @@ impl BoundExecution {
             antigravity,
             claude_subscriptions,
             publication,
-            #[cfg(test)]
-            publication_revocation_file: None,
             clock_contracts,
             settlement_sources: &self.settlement_sources,
             response,
@@ -2613,8 +2647,6 @@ pub(super) struct Runtime<'a> {
         ),
     >,
     publication: Option<publication::GitHubPublication<'a>>,
-    #[cfg(test)]
-    publication_revocation_file: Option<&'a Path>,
     clock_contracts: BTreeMap<&'a str, ClockContract>,
     settlement_sources: &'a BTreeMap<String, PathBuf>,
     response: Option<(&'a DecisionKey, DecisionResponse)>,
@@ -2808,18 +2840,7 @@ impl Host for Runtime<'_> {
 
     fn revoked(&self) -> reducer::Result<BTreeSet<String>> {
         if self.publication.is_some() {
-            #[cfg(test)]
-            let revocations = self.publication_revocation_file.map_or_else(
-                || self.host.publication_revocations(),
-                |path| {
-                    let host: host::Host =
-                        toml::from_str(&super::read_text(path)?).map_err(refused)?;
-                    Ok(host.revoked_principals)
-                },
-            );
-            #[cfg(not(test))]
-            let revocations = self.host.publication_revocations();
-            return revocations.map_err(binding_error);
+            return self.host.publication_revocations().map_err(binding_error);
         }
         Ok(self.host.revoked_principals.clone())
     }
@@ -3286,6 +3307,27 @@ mod tests {
     use super::*;
     use afl_engine::publication::{MERGE, OPEN};
     use serde_json::json;
+
+    #[test]
+    fn benchmark_host_file_errors_are_resumable_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("file");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let path = blocked.join("snapshot");
+        assert!(matches!(
+            BenchHarnessAdapter::prior_diff(&path, false),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            BenchHarnessAdapter::prior_diff(&path, true),
+            Err(reducer::Error::Invalid("unreadable benchmark predecessor"))
+        ));
+        assert!(
+            validate_bench_signing_key(&path, &[0; 32])
+                .unwrap_err()
+                .unavailable
+        );
+    }
 
     #[test]
     fn clock_rejects_invalid_calibration() {
@@ -7031,11 +7073,13 @@ protected_paths = []
             },
         };
         let trust = VerifiedTrust::verify(&doc, &anchor, 1_796_000_000_000).unwrap();
-        let host = host::Host::default();
+        let mut host = host::Host::default();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("settled");
-        let admission = root.join("admission.toml");
+        if publication.is_some() {
+            host.publication_revocation_file = Some(root.join("host/admission.toml"));
+        }
         let sources = BTreeMap::from([("issue_settled".into(), path)]);
         let state = State(dir.path().into());
         let runtime = Runtime {
@@ -7068,7 +7112,6 @@ protected_paths = []
                 state: &state,
                 host: &host,
             }),
-            publication_revocation_file: publication.map(|_| admission.as_path()),
             bench_harness: None,
             clock_contracts: contract
                 .into_iter()
@@ -7147,11 +7190,19 @@ protected_paths = []
             None,
             Some(&config),
             |runtime| {
-                let path = runtime.publication_revocation_file.unwrap();
+                let path = runtime.host.publication_revocation_file.as_ref().unwrap();
                 assert!(matches!(
                     runtime.revoked(),
                     Err(reducer::Error::HostUnavailable(_))
                 ));
+                let parent = path.parent().unwrap();
+                fs::write(parent, b"not a directory").unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::HostUnavailable(_))
+                ));
+                fs::remove_file(parent).unwrap();
+                fs::create_dir(parent).unwrap();
                 fs::write(path, b"[invalid").unwrap();
                 assert!(matches!(
                     runtime.revoked(),

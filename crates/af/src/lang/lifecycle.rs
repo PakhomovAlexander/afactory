@@ -325,18 +325,22 @@ struct State(PathBuf);
 impl State {
     fn locate(create: bool) -> Result<Self> {
         let path = crate::xdg_state_root().map_err(refused)?.join("afl");
+        Self::open(path, create)
+    }
+
+    fn open(path: PathBuf, create: bool) -> Result<Self> {
         if create {
             let parent = path.parent().expect("AFL state has a parent");
-            fs::create_dir_all(parent).map_err(refused)?;
+            fs::create_dir_all(parent).map_err(io_failure)?;
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
             match builder.create(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(refused(error)),
+                Err(error) => return Err(io_failure(error)),
             }
         }
-        let metadata = fs::symlink_metadata(&path).map_err(refused)?;
+        let metadata = fs::symlink_metadata(&path).map_err(io_failure)?;
         if !metadata.is_dir()
             || metadata.mode() & 0o077 != 0
             || metadata.uid() != nix::unistd::geteuid().as_raw()
@@ -1346,10 +1350,37 @@ pub(super) fn restart(args: &Restart) -> i32 {
 #[cfg(test)]
 mod start_error_tests {
     use super::{
-        LoadedPin, LockMode, TerminalOutcome, digest, fs, invalid, package, refused,
+        LoadedPin, LockMode, State, TerminalOutcome, digest, fs, invalid, package, refused,
         terminal_reducer_error,
     };
     use afl_engine::reducer::Error;
+
+    #[test]
+    fn state_io_failures_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("state");
+        fs::write(&parent, b"not a directory").unwrap();
+        let path = parent.join("afl");
+        for create in [false, true] {
+            assert!(matches!(
+                State::open(path.clone(), create),
+                Err(error) if error.unavailable
+            ));
+        }
+
+        let bytes = b"pin";
+        let id = digest(bytes);
+        assert!(
+            State(path.clone())
+                .put("pin", &id, bytes)
+                .unwrap_err()
+                .unavailable
+        );
+        fs::remove_file(&parent).unwrap();
+        let state = State::open(path, true).unwrap();
+        state.put("pin", &id, bytes).unwrap();
+        state.put("pin", &id, bytes).unwrap();
+    }
 
     #[test]
     fn pin_reopen_distinguishes_package_io_from_bad_content() {
