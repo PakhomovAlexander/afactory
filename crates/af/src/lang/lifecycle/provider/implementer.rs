@@ -26,7 +26,6 @@ use crate::lang::{
 
 const ALIAS: &str = "codex_sol";
 const MODEL: &str = "gpt-6.2-sol";
-const ROLE: &str = "AF Rust implementer scoped to isolated issue worktree";
 const RESULT: &str = "@af/git@1/PatchCandidate";
 // Proposal, at most one corrective proposal after a rejected diff, check, and reply.
 pub(super) const TURNS: u64 = 4;
@@ -77,7 +76,7 @@ impl Configuration {
     }
 
     pub(super) fn admit_subscription(&self, id: &str, settings: &Provider) -> super::Result<()> {
-        if id != ALIAS || settings.model != MODEL {
+        if id.is_empty() || settings.model != MODEL {
             return Err(refused("invalid AFL Codex implementer declaration"));
         }
         self.admit_directory()
@@ -145,7 +144,9 @@ impl Configuration {
             || ![APPLY, CHECK]
                 .iter()
                 .all(|name| call.tools.iter().any(|tool| tool == *name))
-            || call.arguments["role"] != ROLE
+            || !call.arguments["role"]
+                .as_str()
+                .is_some_and(|role| !role.trim().is_empty())
             || call.arguments["model"] != expected_model
             || call.result_type["kind"] != "schema"
             || call.result_type["value"][0] != RESULT
@@ -241,11 +242,15 @@ impl Configuration {
             deadline,
             call,
         )?;
+        let role = call.arguments["role"]
+            .as_str()
+            .filter(|role| !role.trim().is_empty())
+            .ok_or(Error::InvalidDeclaration)?;
         let include = arguments["context"]["include"]
             .as_array_mut()
             .ok_or(Error::InvalidDeclaration)?;
         include.extend([
-            json!(format!("Implementer role: {ROLE}")),
+            json!(format!("Implementer role: {role}")),
             json!(format!("Implementation input for round {}: {}", input.round, call.arguments["input"])),
             json!(format!("Context artifact requirements:\n{requirements}")),
             json!(format!("Context artifacts source_tree and prior_diff:\n{source}")),
