@@ -548,9 +548,6 @@ impl Subscription<'_> {
             .unwrap_or_default();
         let max_attempt_tokens = input_limit.saturating_add(config.max_output_tokens);
         let transcript = Transcript::parse(&capture.stdout, allow_filesystem);
-        if let Some(ws) = &workspace {
-            ws.verify_integrity()?;
-        }
         let usage = transcript.usage.and_then(|(input, output)| {
             Some(Allowance {
                 cost_microusd: 0,
@@ -586,6 +583,9 @@ impl Subscription<'_> {
             }
         };
         let result = (|| {
+            if let Some(ws) = &workspace {
+                ws.verify_integrity()?;
+            }
             if broker_usage.budget_exceeded || broker_usage.total_tokens > max_attempt_tokens {
                 return Err(Error::AgentDiagnostic(
                     "E_TOKEN_CEILING_EXCEEDED: mediated Codex broker usage exceeded the reserved Attempt ceiling"
@@ -1254,4 +1254,24 @@ fn shebang_precheck_skips_ambiguous_env_option_forms() {
     let missing = dir.path().join("env-missing");
     fs::write(&missing, "#!/usr/bin/env nonexistent_afl_interp_999\n").unwrap();
     assert!(check_shebang_resolvable(&missing).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_failure_preserves_confirmed_provider_usage() {
+    let confirmed = Some(Allowance {
+        cost_microusd: 0,
+        tokens: 412,
+    });
+    let integrity_err: reducer::Result<Value> = Err(Error::AgentDiagnostic(
+        "E_FILESYSTEM_INTEGRITY_VIOLATION: workspace modified".into(),
+    )
+    .into());
+    match super::with_observed_usage(integrity_err, confirmed) {
+        Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+            assert_eq!(usage.tokens, 412);
+            assert!(source.to_string().contains("E_FILESYSTEM_INTEGRITY_VIOLATION"));
+        }
+        other => panic!("expected ObservedProviderUsage, got {other:?}"),
+    }
 }

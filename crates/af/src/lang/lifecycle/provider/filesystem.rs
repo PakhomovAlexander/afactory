@@ -1816,7 +1816,8 @@ egress_sock = sys.argv[2]
 allowed_hosts_csv = sys.argv[3]
 mediated_flag = sys.argv[4]
 host_secret_path = sys.argv[5]
-ro_profiles = sys.argv[6:]
+unrelated_usr_path = sys.argv[6]
+ro_profiles = sys.argv[7:]
 
 def build_client_hello(sni_host):
     host_b = sni_host.encode("ascii")
@@ -1856,11 +1857,14 @@ for p in ro_profiles:
     except OSError:
         pass
 
-# 3. Host admission directory /etc/af and real host persistent credentials MUST NOT be exposed
+# 3. Host admission directory /etc/af, real host persistent credentials, and unrelated
+#    host /usr files MUST NOT be exposed
 if os.path.exists("/etc/af"):
     sys.exit(15)
 if host_secret_path and os.path.exists(host_secret_path):
     sys.exit(18)
+if unrelated_usr_path and os.path.exists(unrelated_usr_path):
+    sys.exit(21)
 
 # 4. Direct external network MUST be blocked by --unshare-net
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1944,6 +1948,146 @@ else:
 sys.exit(0)
 "#;
 
+#[cfg(target_os = "linux")]
+const ADMITTED_RUNTIME_BINS: &[&str] = &[
+    "python3", "sh", "bash", "dash", "env", "cat", "head", "tail", "wc", "ls", "find", "grep",
+    "rg", "sed", "awk", "gawk", "mawk", "sort", "uniq", "cut", "tr", "diff", "git", "dirname",
+    "basename", "realpath", "readlink", "stat", "test", "[", "true", "false", "echo", "printf",
+    "which", "pwd", "mkdir", "rm", "cp", "mv", "touch", "mktemp", "date", "sleep", "xargs", "jq",
+    "node",
+];
+
+#[cfg(target_os = "linux")]
+fn bind_ro_file_and_target(
+    cmd: &mut std::process::Command,
+    path: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+) {
+    if !path.exists() {
+        return;
+    }
+    if seen.insert(path.to_path_buf()) {
+        cmd.arg("--ro-bind").arg(path).arg(path);
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && canon != path
+        && canon.exists()
+        && seen.insert(canon.clone())
+    {
+        cmd.arg("--ro-bind").arg(&canon).arg(&canon);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn append_minimal_linux_runtime_binds(
+    cmd: &mut std::process::Command,
+    program: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+) {
+    let bin_is_symlink = fs::symlink_metadata("/bin")
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let lib_is_symlink = fs::symlink_metadata("/lib")
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let lib64_is_symlink = fs::symlink_metadata("/lib64")
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+
+    cmd.args([
+        "--dir",
+        "/usr",
+        "--dir",
+        "/usr/bin",
+        "--ro-bind-try",
+        "/usr/lib",
+        "/usr/lib",
+        "--ro-bind-try",
+        "/usr/lib64",
+        "/usr/lib64",
+        "--ro-bind-try",
+        "/usr/lib32",
+        "/usr/lib32",
+        "--ro-bind-try",
+        "/usr/share/ca-certificates",
+        "/usr/share/ca-certificates",
+        "--ro-bind-try",
+        "/usr/share/zoneinfo",
+        "/usr/share/zoneinfo",
+        "--ro-bind-try",
+        "/usr/share/terminfo",
+        "/usr/share/terminfo",
+        "--ro-bind-try",
+        "/usr/libexec/git-core",
+        "/usr/libexec/git-core",
+    ]);
+    if bin_is_symlink {
+        cmd.args(["--symlink", "usr/bin", "/bin"]);
+    } else {
+        cmd.args(["--dir", "/bin"]);
+    }
+    if lib_is_symlink {
+        cmd.args(["--symlink", "usr/lib", "/lib"]);
+    } else {
+        cmd.args(["--ro-bind-try", "/lib", "/lib"]);
+    }
+    if lib64_is_symlink {
+        cmd.args(["--symlink", "usr/lib64", "/lib64"]);
+    } else {
+        cmd.args(["--ro-bind-try", "/lib64", "/lib64"]);
+    }
+    for name in ADMITTED_RUNTIME_BINS {
+        bind_ro_file_and_target(cmd, &Path::new("/usr/bin").join(name), seen);
+        if !bin_is_symlink {
+            bind_ro_file_and_target(cmd, &Path::new("/bin").join(name), seen);
+        }
+    }
+    bind_ro_file_and_target(cmd, program, seen);
+}
+
+#[cfg(target_os = "linux")]
+fn find_unrelated_usr_probe_file(program: &Path, ro_binds: &[&Path]) -> Option<PathBuf> {
+    let canon_prog = fs::canonicalize(program).ok();
+    let is_excluded = |candidate: &Path| {
+        candidate == program
+            || canon_prog.as_deref() == Some(candidate)
+            || ro_binds.iter().any(|b| candidate.starts_with(b))
+    };
+    for root in [
+        "/usr/share/common-licenses",
+        "/usr/share/doc",
+        "/usr/include",
+        "/usr/local/lib",
+        "/usr/local/etc",
+        "/usr/share/man",
+        "/usr/sbin",
+    ] {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten().take(32) {
+            let path = entry.path();
+            if path.is_file() && !is_excluded(&path) && fs::File::open(&path).is_ok() {
+                return Some(path);
+            }
+            if path.is_dir()
+                && let Ok(sub) = fs::read_dir(&path)
+            {
+                for sub_entry in sub.flatten().take(16) {
+                    let sub_path = sub_entry.path();
+                    if sub_path.is_file()
+                        && !is_excluded(&sub_path)
+                        && fs::File::open(&sub_path).is_ok()
+                    {
+                        return Some(sub_path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn build_native_cli_confined_command(
     program: &Path,
     workspace: &MaterializedWorkspace,
@@ -2023,18 +2167,6 @@ pub(super) fn build_native_cli_confined_command(
                 "/proc",
                 "--dev",
                 "/dev",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/bin",
-                "/bin",
-                "--ro-bind-try",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
                 "--ro-bind-try",
                 "/etc/ssl",
                 "/etc/ssl",
@@ -2047,12 +2179,12 @@ pub(super) fn build_native_cli_confined_command(
                 "--ro-bind-try",
                 "/etc/group",
                 "/etc/group",
-            ])
-            .arg("--ro-bind")
-            .arg(&workspace.root_path)
-            .arg(&workspace.root_path);
-
+            ]);
             let mut seen = BTreeSet::new();
+            append_minimal_linux_runtime_binds(&mut cmd, program, &mut seen);
+            cmd.arg("--ro-bind")
+                .arg(&workspace.root_path)
+                .arg(&workspace.root_path);
             seen.insert(workspace.root_path.clone());
             let mut scratch_covered = false;
             for path in confinement.rw_binds {
@@ -2070,11 +2202,7 @@ pub(super) fn build_native_cli_confined_command(
                 if path.starts_with("/etc/af") {
                     continue;
                 }
-                if !path.starts_with("/usr/")
-                    && !path.starts_with("/bin/")
-                    && path.exists()
-                    && seen.insert(path.to_path_buf())
-                {
+                if path.exists() && seen.insert(path.to_path_buf()) {
                     cmd.arg("--ro-bind").arg(path).arg(path);
                 }
             }
@@ -2089,25 +2217,13 @@ pub(super) fn build_native_cli_confined_command(
             cmd.arg("--ro-bind")
                 .arg(&probe_script_path)
                 .arg(&probe_script_path);
-            if !program.starts_with("/usr/")
-                && !program.starts_with("/bin/")
-                && seen.insert(program.to_path_buf())
-            {
-                cmd.arg("--ro-bind").arg(program).arg(program);
-            }
-            if let Ok(canon_prog) = fs::canonicalize(program)
-                && !canon_prog.starts_with("/usr/")
-                && !canon_prog.starts_with("/bin/")
-                && seen.insert(canon_prog.clone())
-            {
-                cmd.arg("--ro-bind").arg(&canon_prog).arg(&canon_prog);
-            }
             cmd.arg("--chdir").arg(&workspace.cwd);
             cmd
         };
 
         // Fail-closed negative probe for workspace RO, persistent profile isolation, /etc/af
-        // exclusion, direct external network denial, and credential-mediated egress enforcement.
+        // exclusion, unrelated /usr file exclusion, direct external network denial, and
+        // credential-mediated egress enforcement.
         let allowed_hosts_csv = confinement.allowed_egress_hosts.join(",");
         let mediated_flag = if confinement.credential_mediation.is_some() {
             "1"
@@ -2119,6 +2235,9 @@ pub(super) fn build_native_cli_confined_command(
             .as_ref()
             .map(|m| m.host_secret_path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let unrelated_usr_path = find_unrelated_usr_probe_file(program, confinement.ro_binds)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut probe_cmd = build_base_bwrap();
         probe_cmd
             .arg("--")
@@ -2128,7 +2247,8 @@ pub(super) fn build_native_cli_confined_command(
             .arg(&egress_proxy.socket_path)
             .arg(&allowed_hosts_csv)
             .arg(mediated_flag)
-            .arg(&host_secret_path);
+            .arg(&host_secret_path)
+            .arg(&unrelated_usr_path);
         for (_, dst) in confinement.ro_bind_mappings {
             probe_cmd.arg(dst);
         }
@@ -2204,28 +2324,15 @@ fn build_confined_command_raw(
                 "/proc",
                 "--dev",
                 "/dev",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/bin",
-                "/bin",
-                "--ro-bind-try",
-                "/lib",
-                "/lib",
-                "--ro-bind-try",
-                "/lib64",
-                "/lib64",
-            ])
-            .arg("--ro-bind")
+            ]);
+        let mut seen = BTreeSet::new();
+        append_minimal_linux_runtime_binds(&mut cmd, program, &mut seen);
+        cmd.arg("--ro-bind")
             .arg(&workspace.root_path)
             .arg(&workspace.root_path)
             .arg("--bind")
             .arg(scratch)
             .arg(scratch);
-        if !program.starts_with("/usr/") && !program.starts_with("/bin/") {
-            cmd.arg("--ro-bind").arg(program).arg(program);
-        }
         cmd.arg("--chdir")
             .arg(&workspace.cwd)
             .arg("--")
@@ -3780,5 +3887,55 @@ for bad_req in (
         assert!(!snap.budget_exceeded);
         // Subsequent reservation fails closed because r2's reservation was retained.
         assert!(tracker.try_reserve(1000).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_sandbox_excludes_unrelated_host_usr_files() {
+        let Some(unrelated) = find_unrelated_usr_probe_file(Path::new("/usr/bin/true"), &[]) else {
+            return;
+        };
+        assert!(unrelated.starts_with("/usr/"));
+        assert!(unrelated.is_file());
+        if !Path::new("/usr/bin/bwrap").is_file() {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let ws_root = scratch.path().join("ws");
+        fs::create_dir_all(&ws_root).unwrap();
+        let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "--unshare-all",
+                "--unshare-net",
+                "--die-with-parent",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+            ]);
+        let mut seen = BTreeSet::new();
+        append_minimal_linux_runtime_binds(&mut cmd, Path::new("/usr/bin/python3"), &mut seen);
+        cmd.arg("--ro-bind")
+            .arg(&ws_root)
+            .arg(&ws_root)
+            .arg("--chdir")
+            .arg(&ws_root)
+            .args([
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                "import os, sys; sys.exit(0 if not os.path.exists(sys.argv[1]) else 42)",
+            ])
+            .arg(&unrelated);
+        let out = cmd.output().expect("minimal bwrap probe should run");
+        assert!(
+            out.status.success(),
+            "unrelated host /usr file {} was exposed inside minimal sandbox (status={:?}, stderr={})",
+            unrelated.display(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

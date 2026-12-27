@@ -525,9 +525,6 @@ impl Antigravity<'_> {
             .unwrap_or_default();
         let max_attempt_tokens = input_limit.saturating_add(config.max_output_tokens);
         let transcript = Transcript::parse(&capture.stdout, &config.model, allow_filesystem);
-        if let Some(ws) = &workspace {
-            ws.verify_integrity()?;
-        }
         remove_transcripts(
             &config.antigravity_home,
             transcript.conversation_id.as_deref(),
@@ -572,6 +569,9 @@ impl Antigravity<'_> {
             }
         };
         let result = (|| {
+            if let Some(ws) = &workspace {
+                ws.verify_integrity()?;
+            }
             if broker_usage.budget_exceeded || broker_usage.total_tokens > max_attempt_tokens {
                 return Err(Error::AgentDiagnostic(
                     "E_TOKEN_CEILING_EXCEEDED: mediated Antigravity broker usage exceeded the reserved Attempt ceiling"
@@ -1042,5 +1042,28 @@ mod tests {
             strip_markdown_json_fence("```json\n{\"blockers\":0,\"summary\":\"ok\"}\n```"),
             "{\"blockers\":0,\"summary\":\"ok\"}"
         );
+    }
+
+    #[test]
+    fn integrity_failure_preserves_confirmed_provider_usage() {
+        let confirmed = Some(Allowance {
+            cost_microusd: 0,
+            tokens: 519,
+        });
+        let integrity_err: reducer::Result<Value> = Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_INTEGRITY_VIOLATION: workspace modified".into(),
+        )
+        .into());
+        match super::with_observed_usage(integrity_err, confirmed) {
+            Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+                assert_eq!(usage.tokens, 519);
+                assert!(
+                    source
+                        .to_string()
+                        .contains("E_FILESYSTEM_INTEGRITY_VIOLATION")
+                );
+            }
+            other => panic!("expected ObservedProviderUsage, got {other:?}"),
+        }
     }
 }
