@@ -1225,6 +1225,27 @@ impl Journal<'_, '_> {
         )
     }
 
+    fn outbox_counts(&self) -> Option<(usize, usize)> {
+        let outbox = &self.barriers.last()?.outbox;
+        Some((outbox.kv_puts.len(), outbox.event_appends.len()))
+    }
+
+    /// The memory writes deferred to the enclosing barrier since `start`.
+    fn deferred_writes(
+        &self,
+        start: Option<(usize, usize)>,
+    ) -> Option<crate::storage::BarrierOutbox> {
+        let ((kv_puts, event_appends), barrier) = (start?, self.barriers.last()?);
+        let kv_puts = barrier.outbox.kv_puts[kv_puts..].to_vec();
+        let event_appends = barrier.outbox.event_appends[event_appends..].to_vec();
+        (!kv_puts.is_empty() || !event_appends.is_empty()).then_some(
+            crate::storage::BarrierOutbox {
+                kv_puts,
+                event_appends,
+            },
+        )
+    }
+
     /// The registrations made since `start`, as a checkpoint without a result.
     fn registrations(
         &self,
@@ -1679,22 +1700,8 @@ impl Reducer<'_> {
             result => (result?, None),
         };
         if let Some(entry) = journal {
-            let deferred_writes = if let (Some((kv_before, ev_before, _)), Some(barrier)) =
-                (barrier_snapshot, entry.barriers.last())
-            {
-                let kv_puts = barrier.outbox.kv_puts[kv_before..].to_vec();
-                let event_appends = barrier.outbox.event_appends[ev_before..].to_vec();
-                if kv_puts.is_empty() && event_appends.is_empty() {
-                    None
-                } else {
-                    Some(crate::storage::BarrierOutbox {
-                        kv_puts,
-                        event_appends,
-                    })
-                }
-            } else {
-                None
-            };
+            let deferred_writes =
+                entry.deferred_writes(barrier_snapshot.map(|(kv, events, _)| (kv, events)));
             let cleanups = entry.cleanups[cleanup_start..].to_vec();
             let checkpoint = Checkpoint {
                 schema: if cleanups.is_empty() {

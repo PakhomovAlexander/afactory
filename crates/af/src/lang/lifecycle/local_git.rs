@@ -214,7 +214,7 @@ impl LocalGit<'_> {
             .object(&self.artifacts().kind("patch"), reference.digest)?;
         match fs::symlink_metadata(local) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(refused(error)),
+            Err(error) => return Err(io_failure(error)),
             Ok(_) => return self.artifacts().read_reference("patch", PATCH, value),
         }
         let directory = self
@@ -305,7 +305,7 @@ impl LocalGit<'_> {
 
     fn checkout(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
         let repository = &self.config.repository;
-        canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
+        canonical(repository).map_err(binding_error)?;
         let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
         let (base, git_tree_sha, pack) = source
             .capture_branch_pack(
@@ -676,7 +676,7 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
     canonical(program)?;
     #[cfg(not(test))]
     host::check_root_directories(program)?;
-    let metadata = open_regular(program)?.metadata().map_err(refused)?;
+    let metadata = open_regular(program)?.metadata().map_err(io_failure)?;
     if !cfg!(test) && metadata.uid() != 0 {
         return Err(refused(format!(
             "AFL local executable must be host-controlled: '{}' is owned by uid {}, expected uid 0",
@@ -704,6 +704,58 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_git_path_errors_are_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let state = State(blocked.clone());
+        let config = Configuration {
+            repository: blocked.join("repo"),
+            git: blocked.join("git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            state: &state,
+            run: "fixture",
+        };
+        let reference = ArtifactRef {
+            digest: &digest(b"patch"),
+            media_type: PATCH,
+            size: 5,
+        };
+        assert!(matches!(
+            git.patch(&reference.to_string()).map_err(binding_error),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        let pin = config.declaration("local/example", CHECKOUT).unwrap();
+        let call = Call {
+            frame: &afl_engine::storage::FrameKey::new("fk1:checkout").unwrap(),
+            operation: CHECKOUT,
+            arguments: &json!({"branch": "main"}),
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        assert!(matches!(
+            git.checkout(&call, Instant::now() + call.timeout),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+    }
 
     #[test]
     fn missing_local_artifacts_are_resumable_and_corrupt_artifacts_are_terminal() {

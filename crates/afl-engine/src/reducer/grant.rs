@@ -120,6 +120,7 @@ impl Reducer<'_> {
         let start = journal
             .as_ref()
             .map_or((0, 0, 0), Journal::registration_counts);
+        let writes_start = journal.as_ref().and_then(Journal::outbox_counts);
         let args = step.operands;
         let grant_name = string(&args["name"])?;
         let scope_val = self.values(&args["scope"], state)?;
@@ -277,10 +278,16 @@ impl Reducer<'_> {
             }
             _ => return Err(Error::Invalid("grant authority kind")),
         };
-        let registrations = journal
-            .as_ref()
-            .ok_or(Error::Invalid("grant execution journal"))?
-            .registrations(start);
+        // The atomic checkpoint must equal the one `frame` writes for this step.
+        let registrations = {
+            let entry = journal
+                .as_ref()
+                .ok_or(Error::Invalid("grant execution journal"))?;
+            Checkpoint {
+                deferred_writes: entry.deferred_writes(writes_start),
+                ..entry.registrations(start)
+            }
+        };
         let Some(Journal {
             store,
             execution: Some(exec),
