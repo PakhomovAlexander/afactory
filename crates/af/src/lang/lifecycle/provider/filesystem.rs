@@ -4351,7 +4351,7 @@ for bad_req in (
                 path: "other.txt".into(),
                 kind: "file".into(),
                 mode: "0644".into(),
-                sha256: Some(blob),
+                sha256: Some(blob.clone()),
                 size: Some(2),
                 target: None,
             },
