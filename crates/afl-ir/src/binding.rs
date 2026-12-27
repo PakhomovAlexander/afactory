@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 /// The public version-three decision preimage. The caller resolves run and
@@ -76,7 +75,7 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
         }
         Some("empty") if value.is_null() => Ok(Value::Null),
         Some("optional") if value.is_null() => Ok(Value::Null),
-        Some("optional") => encode_v3(spec, value),
+        Some("optional") => encode_v3(spec, crate::runtime::unwrap_some(value).unwrap_or(value)),
         Some("list" | "tuple") => {
             let items = value.as_array().ok_or("expected decision sequence")?;
             if ty["kind"] == "tuple"
@@ -126,6 +125,7 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         "Bool" if value.is_boolean() => return Ok(value.clone()),
         "Text"
         | "@af/git@1.RepoSlug"
+        | "@af/git@1.Sha"
         | "@af/git@1.Branch"
         | "@std/types@1.Email"
         | "@std/types@1.Slug"
@@ -134,13 +134,14 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         {
             return Ok(value.clone());
         }
-        "Int" | "Duration" | "Timestamp" => {
+        "Int" | "Size" | "Duration" | "Timestamp" => {
             let integer = value
                 .as_i64()
+                .filter(|integer| ty != "Size" || *integer >= 0)
                 .ok_or("expected signed 64-bit decision value")?
                 .to_string();
             let key = match ty {
-                "Int" => "$i64",
+                "Int" | "Size" => "$i64",
                 "Duration" => "$dur_ms",
                 _ => "$ts_ms",
             };
@@ -148,14 +149,12 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         }
         "Bytes" => {
             let bytes = value.as_str().ok_or("expected decision byte string")?;
-            URL_SAFE_NO_PAD
-                .decode(bytes)
-                .map_err(|_| "invalid base64url decision bytes")?;
+            crate::runtime::decode_bytes(bytes).map_err(|_| "invalid base64url decision bytes")?;
             "$b64u"
         }
         "Principal" => "$principal",
         "Identifier" => "$ident",
-        "Digest" | "@af/git@1.Sha" => "$digest",
+        "Digest" => "$digest",
         "Uri" | "@std/types@1.Url" => {
             return Ok(
                 json!({"$uri": normalize_uri(value.as_str().ok_or("expected decision URI")?)?}),
@@ -487,6 +486,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_three_encodes_size_as_a_nonnegative_integer() {
+        let size = json!({"kind": "scalar", "value": "Size"});
+        assert_eq!(encode_v3(&size, &json!(0)), Ok(json!({"$i64": "0"})));
+        assert!(encode_v3(&size, &json!(-1)).is_err());
+        assert!(encode_v3(&size, &json!(1.5)).is_err());
+    }
+
+    #[test]
+    fn version_three_encodes_the_payload_of_a_present_optional() {
+        let optional = json!({
+            "kind": "optional", "value": {"kind": "scalar", "value": "Int"}
+        });
+        assert_eq!(
+            encode_v3(&optional, &json!({"some": 7})),
+            Ok(json!({"$i64": "7"}))
+        );
+        assert_eq!(encode_v3(&optional, &Value::Null), Ok(Value::Null));
     }
 
     #[test]

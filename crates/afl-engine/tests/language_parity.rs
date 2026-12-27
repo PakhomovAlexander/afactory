@@ -379,6 +379,7 @@ workflow allowlists {
         json!({"source": "https://other.test/data/today", "metrics": []}),
         json!({"source": "https://example.test/data/../private", "metrics": ["hits"]}),
         json!({"source": "https://example.test/data/%2e%2e/private", "metrics": []}),
+        json!({"source": "https:example.test/data/today", "metrics": []}),
         json!({"source": uri, "metrics": ["hits", "outside"]}),
     ] {
         assert!(matches!(
@@ -386,6 +387,13 @@ workflow allowlists {
             Err(Error::Invalid("input outside allowlist"))
         ));
     }
+
+    let mut policy = policy;
+    policy["etl_sources"] = json!(["https:example.test/data/"]);
+    assert!(matches!(
+        program.validate_bindings(&json!({"source": uri, "metrics": []}), &policy, &json!({}),),
+        Err(Error::Invalid("input outside allowlist"))
+    ));
 }
 
 #[test]
@@ -404,6 +412,8 @@ workflow prefix {
     let policy = json!({"etl_sources": ["https://example.test/data/"]});
     for (index, (source, allowed)) in [
         ("https://example.test/data/today", true),
+        ("https:example.test/data/today", false),
+        ("https:///example.test/data/today", false),
         ("https://example.test/database/today", false),
         ("https://example.test/data/%2e%2e/private", false),
         ("https://example.test/data/today%2fother", false),

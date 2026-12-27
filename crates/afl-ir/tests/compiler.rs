@@ -2413,9 +2413,7 @@ workflow bench_untrusted_branch_patch {
     reject(untrusted_branch_to_run_patch, "E0401");
 }
 
-#[test]
-fn triage_untrusted_enforces_endorsement_and_keeps_text_task_output() {
-    let source = r#"afl 1
+const TRIAGE_SOURCE: &str = r#"afl 1
 import "@std/types@1" as std
 import "@std/agent@1" as std_agent
 
@@ -2465,6 +2463,32 @@ workflow triage_flow {
     decision: next.choice
   }
 }"#;
+
+#[test]
+fn decision_binds_a_union_that_its_consumer_takes() {
+    let source = TRIAGE_SOURCE.replace("topic: Text", "topic: Identifier | Text");
+    let artifact = verify(&source);
+    let decision = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "approve")
+        .unwrap();
+    let topic = &decision.operands["consumer_binding"]["args"]["topic"];
+    assert_eq!(topic["type"]["kind"], "union");
+    assert_eq!(topic["expression"]["ref"], "in.topic");
+    reject(
+        &source.replace(
+            "in.topic, in.sponsor_fee_cents",
+            "in.episode_slug, in.sponsor_fee_cents",
+        ),
+        "E0506",
+    );
+}
+
+#[test]
+fn triage_untrusted_enforces_endorsement_and_keeps_text_task_output() {
+    let source = TRIAGE_SOURCE;
     let artifact = verify(source);
     let call = artifact
         .ir

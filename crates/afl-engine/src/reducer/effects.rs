@@ -1794,12 +1794,7 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
             "Int" => Bindable::Int(number()?),
             "Size" => Bindable::Int(value.as_i64().filter(|size| *size >= 0).ok_or(invalid)?),
             "Bytes" => {
-                use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-                Bindable::Bytes(
-                    URL_SAFE_NO_PAD
-                        .decode(string(value)?)
-                        .map_err(|_| invalid)?,
-                )
+                Bindable::Bytes(afl_ir::runtime::decode_bytes(string(value)?).map_err(|_| invalid)?)
             }
             "Duration" => Bindable::Duration(number()?),
             "Timestamp" => Bindable::Timestamp(number()?),

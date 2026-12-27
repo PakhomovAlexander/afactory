@@ -1,11 +1,19 @@
 //! Runtime value representations shared by the simulator and durable engine.
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 use crate::{
     binding::tagged,
     value::{ArtifactRef, is_digest},
 };
+
+/// Decode unpadded base64url with zero unused bits in the final sextet.
+pub fn decode_bytes(value: &str) -> Result<Vec<u8>, &'static str> {
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|_| "invalid base64url bytes")
+}
 
 pub fn principal(value: &str) -> bool {
     value.strip_prefix("principal:").is_some_and(|id| {
@@ -332,10 +340,14 @@ pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'stat
             } else {
                 (coercion_arm(variants, from)?, &value, from)
             };
-            if inner.is_null() && arm["kind"] != "optional" {
+            let inner = normalize(inner.clone(), arm, source_type)?;
+            // The producers validate scalar spellings. Check their presence and the member shape.
+            if (inner.is_null() && arm["kind"] != "optional")
+                || !typed_with(&inner, arm, true, &|value, _| !value.is_null())
+            {
                 return Err(error);
             }
-            Ok(tagged(arm, normalize(inner.clone(), arm, source_type)?))
+            Ok(tagged(arm, inner))
         }
         Some("optional") if !value.is_null() => {
             if let Some(inner) = unwrap_some(&value) {
@@ -390,10 +402,16 @@ pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'stat
 
 pub fn uri_within(value: &str, prefix: &str) -> bool {
     fn clean(s: &str) -> bool {
+        let has_authority = s
+            .split_once(':')
+            .and_then(|(_, tail)| tail.strip_prefix("//"))
+            .and_then(|tail| tail.split(['/', '?', '#']).next())
+            .is_some_and(|authority| !authority.trim().is_empty());
         let s = s.to_ascii_lowercase();
-        !["%2e", "%2f", "%5c", "\\"]
-            .iter()
-            .any(|bad| s.contains(bad))
+        has_authority
+            && !["%2e", "%2f", "%5c", "\\"]
+                .iter()
+                .any(|bad| s.contains(bad))
             && !s
                 .split(['/', '?', '#'])
                 .any(|segment| matches!(segment, "." | ".."))
@@ -520,6 +538,38 @@ pub fn decode_input(
         }
         _ => Err("unsupported input type"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bytes_require_canonical_base64url() {
+    assert!(decode_bytes("").unwrap().is_empty());
+    assert_eq!(decode_bytes("_w").unwrap(), [255]);
+    assert_eq!(decode_bytes("AQI").unwrap(), [1, 2]);
+    for invalid in ["A", "AR", "AQJ", "AQI=", "/w", "AQI\n"] {
+        assert!(decode_bytes(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn union_coercion_rejects_nested_null_outside_an_optional() {
+    let principal = json!({"kind": "scalar", "value": "Principal"});
+    let required = json!({"kind": "list", "value": principal});
+    let optional = json!({
+        "kind": "list", "value": {"kind": "optional", "value": principal}
+    });
+    let union =
+        |arm: &Value| json!({"kind": "union", "value": [arm, {"kind": "scalar", "value": "Bool"}]});
+    let missing = json!([null]);
+    assert_eq!(
+        normalize(missing.clone(), &union(&required), &required),
+        Err("missing or invalid union alternative")
+    );
+    assert_eq!(
+        normalize(missing.clone(), &union(&optional), &optional),
+        Ok(tagged(&optional, missing))
+    );
 }
 
 #[cfg(test)]

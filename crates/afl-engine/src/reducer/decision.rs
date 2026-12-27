@@ -328,3 +328,23 @@ pub(super) fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
         _ => Err(Error::Invalid("unsupported decision binding type")),
     }
 }
+
+#[cfg(test)]
+#[test]
+fn selected_git_sha_and_text_sign_as_text() {
+    let sha = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+    let text = json!({"kind": "scalar", "value": "Text"});
+    let union = json!({"kind": "union", "value": [sha, text]});
+    let value = json!("sha1:0123456789abcdef0123456789abcdef01234567");
+    let expected = serde_json::to_vec(&value).unwrap();
+    for arm in [sha, text] {
+        let tagged = afl_ir::binding::tagged(&arm, value.clone());
+        let engine = encode(&union, &tagged).unwrap().signing_bytes().unwrap();
+        let shared = afl_ir::binding::encode_v3(&union, &tagged).unwrap();
+        assert_eq!(
+            afl_ir::binding::canonical(&shared).unwrap().as_bytes(),
+            engine.as_slice()
+        );
+        assert_eq!(engine, expected);
+    }
+}
