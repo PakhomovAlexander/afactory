@@ -594,9 +594,11 @@ fn publication_checks_live_binding_before_expiry_without_a_vote() {
         )
         .unwrap();
     let key = prepared.key().unwrap();
-    let admission = Admission {
+    let live = LiveAdmission {
+        trust: &setup.trust,
+        revoked: BTreeSet::new(),
         now_ms: prepared.expires_at_ms(),
-        ..setup.admission()
+        observed_utc_ms: prepared.expires_at_ms(),
     };
     let changed_frame = FrameKey::new("fk1:other").unwrap();
     let changed = setup.open(&changed_frame, &gate);
@@ -604,11 +606,11 @@ fn publication_checks_live_binding_before_expiry_without_a_vote() {
         target.check_pending_consumer(
             &store,
             &prepared,
-            &admission,
+            &live,
             &mut GitHub::new(REPO, &mut service),
         )?;
         let (_, status) = approval::inspect(&store, &key)?;
-        Ok(prepared.check_pending_expiry(&status, admission.now_ms)?)
+        Ok(prepared.check_pending_expiry(&status, live.now_ms)?)
     };
     assert!(matches!(
         check(&changed),
