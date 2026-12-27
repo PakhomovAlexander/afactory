@@ -1460,6 +1460,19 @@ impl Reducer<'_> {
         let obligation_start = journal.as_ref().map_or(0, |entry| entry.obligations.len());
         let drain_hook_start = journal.as_ref().map_or(0, |entry| entry.drain_hooks.len());
         let cleanup_start = journal.as_ref().map_or(0, |entry| entry.cleanups.len());
+        // The checkpoint of another process restores its own registrations and writes.
+        let undo_attempt = |entry: &mut Journal<'_, '_>| {
+            entry.obligations.truncate(obligation_start);
+            entry.drain_hooks.truncate(drain_hook_start);
+            entry.cleanups.truncate(cleanup_start);
+            if let (Some((kv_before, ev_before, seq_before)), Some(barrier)) =
+                (barrier_snapshot, entry.barriers.last_mut())
+            {
+                barrier.outbox.kv_puts.truncate(kv_before);
+                barrier.outbox.event_appends.truncate(ev_before);
+                barrier.next_seq = seq_before;
+            }
+        };
         let mut child = state.clone();
         child.path = step.path.into();
         child.exit_bench_roots.clear();
@@ -1480,9 +1493,10 @@ impl Reducer<'_> {
                     ),
                 )),
             ) => {
-                if let Some(entry) = journal.as_ref()
+                if let Some(entry) = journal.as_mut()
                     && entry.store.checkpoint(entry.run_id, &key)?.is_some()
                 {
+                    undo_attempt(entry);
                     return self.frame(ops, step, state, journal);
                 }
                 return Err(error);
@@ -1528,16 +1542,7 @@ impl Reducer<'_> {
                     .expire_decision_with_checkpoint(&decision, now_ms, &key, &bytes)?
                 {
                     // Replay the checkpoint or the vote that won the transaction.
-                    entry.obligations.truncate(obligation_start);
-                    entry.drain_hooks.truncate(drain_hook_start);
-                    entry.cleanups.truncate(cleanup_start);
-                    if let (Some((kv_before, ev_before, seq_before)), Some(barrier)) =
-                        (barrier_snapshot, entry.barriers.last_mut())
-                    {
-                        barrier.outbox.kv_puts.truncate(kv_before);
-                        barrier.outbox.event_appends.truncate(ev_before);
-                        barrier.next_seq = seq_before;
-                    }
+                    undo_attempt(entry);
                     return self.frame(ops, step, state, journal);
                 }
             } else if let Some(outbox) = entry.pending_barrier_commit.take() {

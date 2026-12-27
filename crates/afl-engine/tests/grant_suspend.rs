@@ -2907,7 +2907,13 @@ fn expired_unanimous_grant_decision(expires_while_answering: bool) {
 }
 
 #[test]
-fn a_grant_issued_by_another_process_during_the_answer_is_replayed() {
+fn a_grant_settled_by_another_process_during_the_answer_is_replayed() {
+    for expired in [false, true] {
+        grant_settled_during_the_answer(expired);
+    }
+}
+
+fn grant_settled_during_the_answer(expired: bool) {
     let dir = tempdir().unwrap();
     let source = AUTHORITY_WORKFLOW.replace(
         "grant(policy.owners)",
@@ -2940,6 +2946,10 @@ fn a_grant_issued_by_another_process_during_the_answer_is_replayed() {
         .replace(Some(grant_response(&prepared, "approve", &votes)));
 
     let winner = new_host();
+    if expired {
+        winner.clock.borrow_mut().utc_upper_ms += 60_000;
+        host.answer_delay_ms.set(60_000);
+    }
     winner
         .response
         .replace(Some(grant_response(&prepared, "approve", &votes)));
@@ -2952,10 +2962,13 @@ fn a_grant_issued_by_another_process_during_the_answer_is_replayed() {
     })));
 
     let outcome = execute_grant(&program, &mut store, &host, &run).unwrap();
+    if expired {
+        assert_eq!(outcome, RunOutcome::Cancelled("decide_expired".into()));
+    }
     assert_eq!(Some(outcome), won.take());
     assert!(host.during_answer.borrow().is_none());
     let grant = FrameKey::new("fk1:tag_grant").unwrap();
-    assert!(store.grant("run", &grant).unwrap().is_some());
+    assert_eq!(store.grant("run", &grant).unwrap().is_some(), !expired);
     assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 0);
 }
 
