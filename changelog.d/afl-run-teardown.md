@@ -7,3 +7,4 @@
 - Keep AFL runs resumable after a lost clock reading, or a host file or stored object that cannot be read or written.
 - Restart AFL runs with registrations made in decision hooks, bounded loops, monitors, unanimous grants and settled obligations.
 - Issue an AFL grant in a parallel arm when its request hook writes to memory.
+- Fail an AFL run when a local adapter refuses a call before it started anything, such as a stored patch that does not match its digest.

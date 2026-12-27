@@ -2574,6 +2574,75 @@ workflow gated_tag {
 }
 
 #[test]
+fn only_a_verified_refusal_of_a_call_ends_the_run() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow refusal {
+  limits { max_active_wall: 10m, max_wall: 20m }
+  obligation finish(on: always) {
+    let witness = true
+  }
+  step notice = call notify.send@1(recipient: policy.maintainers, message: "body", timeout: 30s)
+  outputs { done: true }
+}
+"#;
+    let program = compile_program(dir.path(), source);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let obligation = FrameKey::new("fk1:finish").unwrap();
+    let refused = |source| ReduceError::NotDispatched(Box::new(source));
+    let mismatch = ReduceError::Invalid("stored patch does not match");
+    let unavailable = ReduceError::HostUnavailable("stored patch".into());
+    for (run_id, error, ends) in [
+        ("run-refused", refused(mismatch), true),
+        ("run-unavailable", refused(unavailable), false),
+        ("run-unknown", ReduceError::Invalid("lost"), false),
+    ] {
+        let mut store = Store::create(dir.path().join(format!("{run_id}.sqlite"))).unwrap();
+        let run = admit_run(
+            &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
+        );
+        // The second answer would confirm the call when a resume reconciles it.
+        let host = MonitorHost::new(&trust, &pin, vec![], vec![Err(error), Ok(json!({}))]);
+        let result = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+        assert_eq!(
+            store.obligation_settled(run_id, &obligation).unwrap(),
+            Some(ends)
+        );
+        if ends {
+            assert!(
+                matches!(
+                    result,
+                    Err(ReduceError::Invalid("stored patch does not match"))
+                ),
+                "{result:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(&result, Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:notice"),
+            "{result:?}"
+        );
+        assert_eq!(
+            program
+                .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+                .unwrap(),
+            Outcome::Succeeded(json!({"done": true}))
+        );
+        assert_eq!(
+            store.obligation_settled(run_id, &obligation).unwrap(),
+            Some(true)
+        );
+    }
+}
+
+#[test]
 fn an_unconfirmed_obligation_reconcile_can_resume() {
     check_unconfirmed_obligation(&[
         "dispatch interrupted",
