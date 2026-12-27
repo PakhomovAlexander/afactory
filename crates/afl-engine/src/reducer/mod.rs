@@ -678,34 +678,88 @@ fn check_structural_bindings(
     Ok(())
 }
 
-pub(crate) fn resolve_workflow_cost_cap(
-    ir: &Ir,
-    pin_bytes: &[u8],
-    admitted: Option<(&Value, &Value, &Value)>,
-) -> std::result::Result<Option<u64>, Error> {
-    let Some(limits) = ir
-        .opcodes
-        .iter()
-        .find(|op| op.path == "$limits" && op.op == "limits")
-        .map(|op| &op.operands)
-    else {
-        return Ok(None);
-    };
-    if limits.get("max_cost_usd_expr").is_none_or(Value::is_null) {
-        return Ok(limits["max_cost_usd"].as_u64());
+pub(crate) struct MigrationBindings<'a> {
+    pub ir: &'a Ir,
+    pub pin_bytes: &'a [u8],
+    pub run_id: &'a str,
+    pub admitted: Option<execution::AdmittedExecution<'a>>,
+}
+
+impl MigrationBindings<'_> {
+    fn bind(&self) -> Result<Option<State>> {
+        if let Ok(bindings) = serde_json::from_slice::<RunBindings>(self.pin_bytes)
+            && bindings.schema == "afl/structural-run@1"
+        {
+            return Program::bind_ir(
+                self.ir,
+                &bindings.inputs,
+                &bindings.policy,
+                &json!({}),
+                Some(RunBinding::Structural(self.run_id)),
+            )
+            .map(Some);
+        }
+        self.admitted
+            .map(|binding| {
+                Program::bind_ir(
+                    self.ir,
+                    binding.inputs,
+                    binding.policy,
+                    binding.env,
+                    Some(RunBinding::Admitted(binding.run)),
+                )
+            })
+            .transpose()
     }
-    let state = if let Ok(bindings) = serde_json::from_slice::<RunBindings>(pin_bytes)
-        && bindings.schema == "afl/structural-run@1"
-    {
-        Program::bind_ir(ir, &bindings.inputs, &bindings.policy, &json!({}), None)?
-    } else if let Some((inputs, policy, env)) = admitted {
-        Program::bind_ir(ir, inputs, policy, env, None)?
-    } else {
-        return Err(Error::Invalid(
+
+    pub(crate) fn check_restart_inputs(&self, target: &Self) -> std::result::Result<(), String> {
+        let has_run_default = self.ir.inputs.iter().chain(&target.ir.inputs).any(|field| {
+            reads_run(&field["default"]["expression"])
+                && !self.admitted.is_some_and(|binding| {
+                    field["name"]
+                        .as_str()
+                        .is_some_and(|name| binding.inputs.get(name).is_some())
+                })
+        });
+        if !has_run_default {
+            return Ok(());
+        }
+        let bind = |side: &str, bindings: &Self| {
+            bindings
+                .bind()
+                .map_err(|error| format!("could not bind {side} workflow inputs: {error}"))?
+                .ok_or_else(|| format!("missing authenticated {side} workflow bindings"))
+        };
+        let old = bind("source", self)?;
+        let new = bind("target", target)?;
+        for (name, value) in old.values["in"].as_object().expect("bound inputs") {
+            if new.values["in"].get(name) != Some(value) {
+                return Err(format!(
+                    "input `{name}` resolves to a different value under the target run"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_cost_cap(&self) -> Result<Option<u64>> {
+        let Some(limits) = self
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == "$limits" && op.op == "limits")
+            .map(|op| &op.operands)
+        else {
+            return Ok(None);
+        };
+        if limits.get("max_cost_usd_expr").is_none_or(Value::is_null) {
+            return Ok(limits["max_cost_usd"].as_u64());
+        }
+        let state = self.bind()?.ok_or(Error::Invalid(
             "dynamic max_cost_usd_expr requires authenticated bindings",
-        ));
-    };
-    execution::resolve_max_cost_usd(limits, &state)
+        ))?;
+        execution::resolve_max_cost_usd(limits, &state)
+    }
 }
 
 fn reads_run(expression: &Value) -> bool {

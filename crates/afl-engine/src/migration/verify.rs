@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    SourceExecution, Step, TEARDOWN_FAILURE_FRAME, VERIFY_GOAL, call_checkpoint,
+    MigrationBindings, SourceExecution, Step, TEARDOWN_FAILURE_FRAME, VERIFY_GOAL, call_checkpoint,
     check_call_checkpoint, check_structural_checkpoint, completed_call_value, is_step_hook_event,
     read_call_checkpoint, read_step_hook_filter,
 };
@@ -111,7 +111,7 @@ pub(super) fn verify(
     }
 
     // 2. Fence ownership check.
-    if let Some(expected) = input.active_fence {
+    let target_run_id = if let Some(expected) = input.active_fence {
         let record = store
             .migration(expected.migration_id)?
             .ok_or_else(|| MigrationError::MigrationNotFound(expected.migration_id.to_string()))?;
@@ -144,6 +144,7 @@ pub(super) fn verify(
                 actual_epoch: expected.fence_epoch,
             });
         }
+        Some(record.target_run_id)
     } else {
         if committed {
             return Err(MigrationError::PinIncompatible(
@@ -176,7 +177,8 @@ pub(super) fn verify(
                 });
             }
         }
-    }
+        None
+    };
 
     // 3. IR schema, workflow, and input compatibility.
     check_programs(input)?;
@@ -187,32 +189,47 @@ pub(super) fn verify(
         });
     }
     check_inputs_compatible(input)?;
-    let source_admitted = input
-        .source_execution
-        .as_ref()
-        .map(|src| (src.binding.inputs, src.binding.policy, src.binding.env));
+    let source_admitted = input.source_execution.map(|source| source.binding);
+    // A migrated run keeps the authenticated starter and requester.
+    let target_run = target_run_id
+        .as_deref()
+        .zip(source_admitted)
+        .map(|(id, source)| crate::approval::RunContext {
+            run_id: id.into(),
+            ..(*source.run).clone()
+        });
     let target_admitted = if pin_policy_and_env_identical(input.old_pin_bytes, input.new_pin_bytes)
     {
-        source_admitted
+        source_admitted.map(|mut binding| {
+            binding.run = target_run.as_ref().unwrap_or(binding.run);
+            binding
+        })
     } else {
         None
     };
-    let source_cap = crate::reducer::resolve_workflow_cost_cap(
-        input.old_ir,
-        input.old_pin_bytes,
-        source_admitted,
-    )
-    .map_err(|e| {
+    let source = MigrationBindings {
+        ir: input.old_ir,
+        pin_bytes: input.old_pin_bytes,
+        run_id: input.source_run_id,
+        admitted: source_admitted,
+    };
+    let target = MigrationBindings {
+        ir: input.new_ir,
+        pin_bytes: input.new_pin_bytes,
+        run_id: target_run_id.as_deref().unwrap_or(input.source_run_id),
+        admitted: target_admitted,
+    };
+    if target_run_id.is_some() {
+        source
+            .check_restart_inputs(&target)
+            .map_err(MigrationError::PinIncompatible)?;
+    }
+    let source_cap = source.resolve_cost_cap().map_err(|e| {
         MigrationError::PinIncompatible(format!(
             "could not resolve source workflow cost limit: {e}"
         ))
     })?;
-    let target_cap = crate::reducer::resolve_workflow_cost_cap(
-        input.new_ir,
-        input.new_pin_bytes,
-        target_admitted,
-    )
-    .map_err(|e| {
+    let target_cap = target.resolve_cost_cap().map_err(|e| {
         MigrationError::PinIncompatible(format!(
             "could not resolve target workflow cost limit: {e}"
         ))
