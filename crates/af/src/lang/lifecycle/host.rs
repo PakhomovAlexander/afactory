@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -34,6 +34,9 @@ pub(super) struct Host {
     pub(super) cluster: Option<super::cluster_slot::Configuration>,
     #[serde(default, rename = "simulation_repositories")]
     _simulation_repositories: Vec<afl_ir::trust::RepositoryCapture>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(super) publication_revocation_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -46,33 +49,49 @@ struct DevTrust {
 
 impl Host {
     pub(super) fn load() -> Result<Self> {
-        Ok(Self::read()?.unwrap_or_default())
+        Ok(Self::read(None)?.unwrap_or_default())
     }
 
     pub(super) fn publication_revocations(&self) -> Result<BTreeSet<String>> {
-        let mut current = Self::read()?
-            .ok_or_else(|| refused("publication host admission is unavailable"))?
+        #[cfg(test)]
+        let path = self.publication_revocation_file.as_deref();
+        #[cfg(not(test))]
+        let path = None;
+        let mut current = Self::read(path)?
+            .ok_or_else(|| {
+                io_failure(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "publication host admission is unavailable",
+                ))
+            })?
             .revoked_principals;
         current.extend(self.revoked_principals.iter().cloned());
         Ok(current)
     }
 
-    fn read() -> Result<Option<Self>> {
+    fn read(path: Option<&Path>) -> Result<Option<Self>> {
         #[cfg(test)]
-        if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
-            let file = File::open(path).map_err(refused)?;
+        if path.is_none()
+            && let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE")
+        {
+            let file = File::open(path).map_err(io_failure)?;
             return toml::from_str(&text(file)?).map(Some).map_err(refused);
         }
-        let path = match fs::canonicalize(HOST_ADMISSION) {
+        let canonical = match fs::canonicalize(path.unwrap_or(Path::new(HOST_ADMISSION))) {
             Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(None);
             }
-            Err(error) => return Err(refused(error)),
+            Err(error) => return Err(io_failure(error)),
         };
-        toml::from_str(&text(root_file(&path)?)?)
-            .map(Some)
-            .map_err(refused)
+        #[cfg(test)]
+        let file = match path {
+            Some(_) => super::open_regular(&canonical)?,
+            None => root_file(&canonical)?,
+        };
+        #[cfg(not(test))]
+        let file = root_file(&canonical)?;
+        toml::from_str(&text(file)?).map(Some).map_err(refused)
     }
 
     pub(super) fn actor(&self, unsafe_local: bool) -> Result<String> {
@@ -127,8 +146,18 @@ pub(super) fn root_file(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(path)
-        .map_err(refused)?;
-    let metadata = file.metadata().map_err(refused)?;
+        .map_err(|error| {
+            let failure = io_failure(error);
+            // Some special files, such as sockets, fail before descriptor metadata is available.
+            if failure.unavailable
+                && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_file())
+            {
+                refused(failure.message)
+            } else {
+                failure
+            }
+        })?;
+    let metadata = file.metadata().map_err(io_failure)?;
     if !metadata.is_file() {
         return Err(refused(format!(
             "host admission requires a root-controlled regular file; '{}' is not a regular file",
@@ -321,11 +350,35 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(refused)?;
-    file.write_all(bytes).map_err(refused)?;
-    file.as_file().sync_all().map_err(refused)?;
-    file.persist_noclobber(path).map_err(refused)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io_failure)?;
+    file.write_all(bytes).map_err(io_failure)?;
+    file.as_file().sync_all().map_err(io_failure)?;
+    file.persist_noclobber(path)
+        .map_err(|error| super::Failure {
+            message: error.to_string(),
+            ..io_failure(error.error)
+        })?;
     File::open(parent)
         .and_then(|directory| directory.sync_all())
-        .map_err(refused)
+        .map_err(io_failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_file_io_failures_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Path::new("/").join(dir.path().file_name().unwrap());
+        assert!(root_file(&missing).unwrap_err().unavailable);
+
+        let path = dir.path().join("missing/file");
+        assert!(write_new(&path, b"bytes").unwrap_err().unavailable);
+
+        let path = dir.path().join("existing");
+        write_new(&path, b"original").unwrap();
+        assert!(write_new(&path, b"replacement").unwrap_err().unavailable);
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
 }
