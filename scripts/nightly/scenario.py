@@ -46,7 +46,9 @@ def preemption_lock_path(preemption_lock=None):
     """Resolve the active release-train preemption lock path: explicit argument, then
     `AF_RELEASE_TRAIN_LOCK`, then the private per-user state lock path."""
     if preemption_lock is not None:
-        return str(preemption_lock).strip()
+        value = str(preemption_lock).strip()
+        require(bool(value), 'missing release preemption lock path')
+        return value
     env_value = os.environ.get(RELEASE_PREEMPTION_LOCK_ENV, '').strip()
     return env_value or default_preemption_lock_path()
 
@@ -131,8 +133,7 @@ def release_train_active(preemption_lock=None):
     preemption lock file (so nightly work yields and never starves release capacity).
     A crashed release process has its flock released by the kernel, so nightly resumes."""
     target = preemption_lock_path(preemption_lock)
-    if not target:
-        return False
+    require(bool(target), 'missing release preemption lock path')
     path = _validate_lock_target(target)
     dir_fd = _open_private_lock_dir(path.parent, create=False)
     if dir_fd is None:
@@ -463,6 +464,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        if args.preemption_lock is not None:
+            require(bool(args.preemption_lock.strip()), 'missing release preemption lock path')
         service = Service(args.service)
         if args.command == 'worker':
             print(service.worker(preemption_lock=args.preemption_lock))

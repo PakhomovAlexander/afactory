@@ -1281,6 +1281,32 @@ class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
             self.assertEqual(service.worker(backend=ResumeBackend(), preemption_lock=str(release_lock)), "done")
             self.assertEqual(ran, [(tag, nightly.OPS[0], False)])
 
+            # Explicit empty or whitespace `--preemption-lock` must fail closed (never fail open
+            # and silently disable release-train preemption), while omitting it with empty
+            # `AF_RELEASE_TRAIN_LOCK=""` still falls back to `default_preemption_lock_path()`.
+            for empty_lock in ("", "   "):
+                with self.subTest(empty_lock=repr(empty_lock)):
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        nightly.preemption_lock_path(empty_lock)
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        nightly.release_train_active(empty_lock)
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        with nightly.hold_release_train_lock(empty_lock):
+                            pass
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        service.worker(backend=mock.Mock(), preemption_lock=empty_lock)
+                    cli_empty = subprocess.run(
+                        [
+                            sys.executable, "-I", "-B", str(ROOT / "scripts/nightly/scenario.py"),
+                            "worker", "--service", str(service_file), "--preemption-lock", empty_lock,
+                        ],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertNotEqual(cli_empty.returncode, 0, cli_empty.stdout + cli_empty.stderr)
+                    self.assertIn("missing release preemption lock path", cli_empty.stderr)
+            with mock.patch.dict(os.environ, {nightly.RELEASE_PREEMPTION_LOCK_ENV: "", "XDG_STATE_HOME": str(xdg_state)}, clear=False):
+                self.assertEqual(nightly.preemption_lock_path(), nightly.default_preemption_lock_path())
+
             # 4. Systemd nightly worker unit disables PrivateTmp so it shares `/tmp` with
             # `host_lock.MACHINE_LOCK_NAME`, while `DEFAULT_RELEASE_PREEMPTION_LOCK` stays in
             # the private per-user state lock directory (never `/tmp/af-release-train.lock`).
