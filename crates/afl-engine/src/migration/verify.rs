@@ -349,7 +349,7 @@ pub(super) fn verify(
         prefix_paths.contains(&op.path)
             && trigger.is_none_or(|step| {
                 prefix_paths.contains(&step.path)
-                    && !(post_step_hook(frame) && is_descendant(input.from_step, &step.path))
+                    && !(post_step_hook(frame, step) && is_descendant(input.from_step, &step.path))
             })
     };
     for eff in &effects {
@@ -743,7 +743,7 @@ pub(crate) fn infer_from_frames(
             completed_steps.insert(opcode.path.as_str());
             if let Some(trigger) = trigger {
                 completed_steps.insert(trigger.path.as_str());
-                if post_step_hook(frame) {
+                if post_step_hook(frame, trigger) {
                     completed_bodies.insert(trigger.path.as_str());
                 }
             }
@@ -983,33 +983,36 @@ pub(crate) fn resolve_frame<'a>(
             && hook.operands["event"] == "on_drain")
             .then_some((opcode, Some(hook)));
     }
-    let (trigger, event) = trigger
+    let (trigger, phase) = trigger
         .rsplit_once("/$")
         .filter(|(_, event)| is_step_hook_event(event))
-        .unwrap_or((trigger, "on_decision_requested"));
-    let step_hook = event != "on_decision_requested";
-    let trigger_index = lookup(epoch_frame_path(ir, trigger, step_hook)?)?;
-    let step = &ir.opcodes[trigger_index];
+        .map_or((trigger, None), |(path, event)| (path, Some(event)));
     let checkpoint = body
         .rsplit_once('/')
-        .filter(|(_, suffix)| step_hook && matches!(*suffix, "$filter" | "$error"));
+        .filter(|(_, suffix)| phase.is_some() && matches!(*suffix, "$filter" | "$error"));
     let body = checkpoint.map_or(body, |(path, _)| path);
-    let body_path = epoch_frame_path(ir, body, step_hook)?;
+    let body_path = canonical_path(body);
     let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
-    let valid_trigger = if step_hook {
-        Step::from(step).is_step()
-    } else {
-        step.op == "decide"
-    };
-    if !valid_trigger {
-        return None;
-    }
 
     let mut hooks = ir.opcodes.iter().enumerate().filter(|(_, op)| {
         op.op == "hook"
             && (is_descendant(&body_path, &op.path) || checkpoint.is_some() && op.path == body_path)
     });
     let (hook_index, hook) = hooks.next()?;
+    let event = hook.operands["event"].as_str()?;
+    let allow_for = phase.is_some() || event == "on_exhaust";
+    epoch_frame_path(ir, body, allow_for)?;
+    let trigger_index = lookup(epoch_frame_path(ir, trigger, allow_for)?)?;
+    let step = &ir.opcodes[trigger_index];
+    let valid_trigger = match (phase, event) {
+        (Some(phase), event) if phase == event => Step::from(step).is_step(),
+        (None, "on_decision_requested") => step.op == "decide",
+        (None, "on_exhaust") => step.op == "revise",
+        _ => false,
+    };
+    let scope = hook.path.rsplit_once('/').map(|(scope, _)| scope);
+    let forward_exhaust =
+        event == "on_exhaust" && scope == step.path.rsplit_once('/').map(|(scope, _)| scope);
     if let Some((_, suffix)) = checkpoint
         && (opcode.path != hook.path
             || match suffix {
@@ -1020,8 +1023,8 @@ pub(crate) fn resolve_frame<'a>(
         return None;
     }
     if hooks.next().is_some()
-        || hook_index >= trigger_index
-        || hook.operands["event"] != event
+        || !valid_trigger
+        || hook_index >= trigger_index && !forward_exhaust
         || hook.operands["workflow"] != ir.workflow_id
         || in_hook(ir, &step.path)
     {
@@ -1031,7 +1034,7 @@ pub(crate) fn resolve_frame<'a>(
     if !hook.operands["target"].is_null() && hook.operands["target"] != step_id {
         return None;
     }
-    if let Some((scope, _)) = hook.path.rsplit_once('/') {
+    if let Some(scope) = scope {
         if !is_descendant(&step.path, scope) {
             return None;
         }
@@ -1048,17 +1051,19 @@ pub(crate) fn resolve_frame<'a>(
     Some((opcode, Some(step)))
 }
 
-fn post_step_hook(frame: &FrameKey) -> bool {
+fn post_step_hook(frame: &FrameKey, step: &Opcode) -> bool {
     frame
         .as_str()
         .split_once("/$hook/")
-        .and_then(|(trigger, _)| trigger.rsplit_once("/$"))
-        .is_some_and(|(_, event)| is_step_hook_event(event) && event != "on_step_start")
+        .is_some_and(|(trigger, _)| match trigger.rsplit_once("/$") {
+            Some((_, event)) if is_step_hook_event(event) => event != "on_step_start",
+            _ => step.op == "revise",
+        })
 }
 
 // Runtime frames use the reducer's actual epoch spelling. An epoch belongs
 // to an enclosing loop, never to an arbitrary segment or a leaf step.
-fn epoch_frame_path(ir: &Ir, raw: &str, step_hook: bool) -> Option<String> {
+fn epoch_frame_path(ir: &Ir, raw: &str, allow_for: bool) -> Option<String> {
     let mut path = String::new();
     let mut segments = raw.split('/').peekable();
     while let Some(segment) = segments.next() {
@@ -1081,7 +1086,7 @@ fn epoch_frame_path(ir: &Ir, raw: &str, step_hook: bool) -> Option<String> {
         path.push_str(component);
         let owner = ir.opcodes.iter().find(|op| {
             op.path == path
-                && (matches!(op.op.as_str(), "revise" | "for_each") || step_hook && op.op == "for")
+                && (matches!(op.op.as_str(), "revise" | "for_each") || allow_for && op.op == "for")
         });
         match (owner.filter(|_| segments.peek().is_some()), epoch) {
             (None, None) => {}

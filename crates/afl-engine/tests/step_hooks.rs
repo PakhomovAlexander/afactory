@@ -2,7 +2,7 @@ use std::{fs, path::Path};
 
 use afl_engine::{
     reducer::{Error, Outcome, Program},
-    storage::{FrameKey, Store},
+    storage::{Error as StoreError, FrameKey, Store},
 };
 use afl_ir::package::{self, LockMode};
 use serde_json::json;
@@ -205,6 +205,98 @@ workflow error_hooks {
 }
 
 #[test]
+fn terminal_memory_conflicts_fire_error_hooks_and_preserve_step_errors() {
+    for conflict_in_work in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let operation = if conflict_in_work {
+            r#"log.append_entry(idempotency_key: in.idem, entry: "work", timeout: 1s)"#
+        } else {
+            r#"notify.send@1(recipient: policy.maintainers, message: "fixture", timeout: 1s)"#
+        };
+        let program = compile(
+            dir.path(),
+            &r#"afl 1
+import "@std/notify@1" as notify
+workflow conflict_hooks {
+  inputs { idem: Identifier }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  step seed = call log.append_entry(idempotency_key: in.idem, entry: "seed", timeout: 1s)
+  hook failed on_error(target: work) for conflict_hooks {
+    let marker = true
+    step duplicate = call log.append_entry(idempotency_key: in.idem, entry: "hook", timeout: 1s)
+  }
+  step work = call WORK
+}
+"#
+            .replace("WORK", operation),
+        );
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let result = program.start(&mut store, "run", &json!({"idem": "reused"}), &json!({}));
+        if conflict_in_work {
+            assert!(matches!(
+                result,
+                Err(Error::Store(StoreError::Conflict(
+                    "memory event_log idempotency key"
+                )))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::AdapterUnavailable(op)) if op == "@std/notify@1.send@1"
+            ));
+        }
+        let frame = marker(&program, "work", "on_error");
+        assert!(checkpointed(&store, "run", &frame));
+        assert!(!checkpointed(
+            &store,
+            "run",
+            &frame.replace("/marker", "/duplicate")
+        ));
+    }
+}
+
+#[test]
+fn a_trapping_arm_hook_still_allows_its_sibling_to_run_without_fail_fast() {
+    for fail_fast in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let program = compile(
+            dir.path(),
+            &format!(
+                r#"afl 1
+subflow ready() -> Bool {{ emit true }}
+workflow parallel_hooks {{
+  inputs {{ items: List<Text> }}
+  limits {{ max_wall: 2m, max_active_wall: 2m }}
+  hook starting on_step_start(target: first) for parallel_hooks {{
+    step trap = for item in in.items acc kept: Text = "" with (max_items: 1) {{
+      emit kept + item
+    }}
+  }}
+  step joined = parallel(max_concurrency: 2, fail_fast: {fail_fast}) {{
+    first: call ready()
+    sibling: call ready()
+  }}
+  outputs {{ done: joined.sibling }}
+}}
+"#,
+            ),
+        );
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let result = program.start(&mut store, "run", &json!({"items": ["a", "b"]}), &json!({}));
+        assert!(matches!(
+            result,
+            Err(Error::Invalid("for source exceeds max_items"))
+        ));
+        assert!(!checkpointed(&store, "run", "fk1:joined/first"));
+        assert_eq!(
+            checkpointed(&store, "run", "fk1:joined/sibling"),
+            !fail_fast
+        );
+    }
+}
+
+#[test]
 fn a_trapping_completion_hook_does_not_repeat_its_body_on_resume() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
@@ -350,6 +442,52 @@ workflow escalated_step {
 }
 
 #[test]
+fn step_hook_exits_preserve_the_reason_without_running_error_hooks() {
+    for event in ["on_step_start", "on_step_complete"] {
+        for (action, expected) in [
+            ("cancel", Outcome::Cancelled("stop".into())),
+            ("escalate", Outcome::Escalated("stop".into())),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let program = compile(
+                dir.path(),
+                &format!(
+                    r#"afl 1
+subflow ready() -> Bool {{ emit true }}
+subflow outer() -> Bool {{
+  step work = call ready()
+  emit work
+}}
+workflow hook_exit {{
+  hook stopping {event}(target: work) for hook_exit {{
+    require false else {action}("stop")
+  }}
+  hook failed on_error() for hook_exit {{ let marker = true }}
+  step job = call outer()
+  outputs {{ done: job }}
+}}
+"#,
+                ),
+            );
+            let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+            let empty = json!({});
+            assert_eq!(
+                program.start(&mut store, "run", &empty, &empty).unwrap(),
+                expected
+            );
+            assert_eq!(program.resume(&mut store, "run").unwrap(), expected);
+            for step in ["job", "job/work"] {
+                assert!(!checkpointed(
+                    &store,
+                    "run",
+                    &marker(&program, step, "on_error")
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn refuses_budget_threshold_hooks_before_any_step_runs() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
@@ -420,6 +558,7 @@ fn forward_exhaust_hooks_use_bindings_available_at_the_trigger() {
 workflow forward_exhaust {
   inputs { enabled: Bool }
   let ready = "ready"
+  hook registered on_exhaust() for forward_exhaust { let marker = ready }
   step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
     continue { count: 1 }
   }
@@ -428,6 +567,7 @@ workflow forward_exhaust {
   hook unfiltered on_exhaust() for forward_exhaust { let marker = ready }
   hook filtered on_exhaust(in.enabled) for forward_exhaust { let marker = ready }
   hook missing_capture on_exhaust(target: search) for forward_exhaust { let marker = late }
+  let boundary = ready
 }
 "#,
     );
@@ -439,17 +579,33 @@ workflow forward_exhaust {
                 .unwrap(),
             Outcome::Succeeded(json!({}))
         );
+        let pin = store.run(run).unwrap().unwrap();
+        let report = afl_engine::migration::verify_migration(
+            &store,
+            &afl_engine::migration::VerificationInput {
+                source_run_id: run,
+                old_pin_digest: &pin.pin_digest,
+                new_pin_digest: &pin.pin_digest,
+                old_ir: program.ir(),
+                old_pin_bytes: &pin.bytes,
+                source_execution: None,
+                new_ir: program.ir(),
+                new_pin_bytes: &pin.bytes,
+                from_step: "boundary",
+                active_fence: None,
+            },
+        )
+        .unwrap();
         for (hook, fired) in [
+            ("registered", true),
             ("targeted", true),
             ("unfiltered", true),
             ("filtered", enabled),
             ("missing_capture", false),
         ] {
-            assert_eq!(
-                checkpointed(&store, run, &format!("fk1:search/$hook/{hook}/marker")),
-                fired,
-                "{hook}"
-            );
+            let frame = format!("fk1:search/$hook/{hook}/marker");
+            assert_eq!(checkpointed(&store, run, &frame), fired, "{hook}");
+            assert_eq!(report.prefix_checkpoints_to_copy.contains(&frame), fired);
         }
     }
 }

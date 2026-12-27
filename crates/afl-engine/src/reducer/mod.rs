@@ -102,6 +102,18 @@ impl Error {
         if let Self::ObservedProviderUsage { source, .. } = self {
             return source.stops_teardown();
         }
+        // An immutable Memory binding or receipt cannot change on resume.
+        if matches!(
+            self,
+            Self::Store(storage::Error::Conflict(
+                "memory contract mismatch"
+                    | "memory cas_put idempotency key"
+                    | "memory kv_put idempotency key"
+                    | "memory event_log idempotency key",
+            ))
+        ) {
+            return false;
+        }
         matches!(
             self,
             Self::Waiting(_)
@@ -1298,6 +1310,25 @@ struct Reducer<'a> {
     replay: Option<replay::BindingReplay<'a>>,
 }
 
+enum FrameError {
+    Step(Error),
+    Hook(Error),
+}
+
+impl From<Error> for FrameError {
+    fn from(error: Error) -> Self {
+        Self::Step(error)
+    }
+}
+
+impl FrameError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Step(error) | Self::Hook(error) => error,
+        }
+    }
+}
+
 impl Reducer<'_> {
     fn settle_obligation(
         &self,
@@ -1595,9 +1626,22 @@ impl Reducer<'_> {
         state: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
+        self.frame_with_hooks(ops, step, state, journal)
+            .map_err(FrameError::into_error)
+    }
+
+    fn frame_with_hooks(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> std::result::Result<Control, FrameError> {
         let key = state.frame(step.path)?;
         if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
-            return self.checkpointed_frame(ops, step, state, journal, &key, None);
+            return self
+                .checkpointed_frame(ops, step, state, journal, &key, None)
+                .map_err(FrameError::Step);
         }
 
         let target = step.path.rsplit('/').next().unwrap_or(step.path);
@@ -1626,26 +1670,35 @@ impl Reducer<'_> {
             None
         };
         if matches!(&approval, Some(Err(_))) {
-            return self.checkpointed_frame(ops, step, state, journal, &key, approval);
+            return self
+                .checkpointed_frame(ops, step, state, journal, &key, approval)
+                .map_err(FrameError::Step);
         }
         // Hook bodies replay their own checkpoints even when the step is stored.
-        fire("on_step_start", state, journal)?;
+        let start = fire("on_step_start", state, journal).map_err(FrameError::Hook)?;
+        if !matches!(start, Control::Next) {
+            return Ok(start);
+        }
         let result = self.checkpointed_frame(ops, step, state, journal, &key, approval);
         match &result {
             Ok(Control::Cancelled(_) | Control::Escalated(_)) => {}
             Ok(_) => {
-                fire("on_step_complete", state, journal)?;
+                let complete =
+                    fire("on_step_complete", state, journal).map_err(FrameError::Hook)?;
+                if !matches!(complete, Control::Next) {
+                    return Ok(complete);
+                }
             }
             Err(error) if !error.stops_teardown() => {
                 if let Err(hook_error) = fire("on_error", state, journal)
                     && hook_error.stops_teardown()
                 {
-                    return Err(hook_error);
+                    return Err(FrameError::Step(hook_error));
                 }
             }
             _ => {}
         }
-        result
+        result.map_err(FrameError::Step)
     }
 
     fn fire_step_hooks(
@@ -1656,12 +1709,12 @@ impl Reducer<'_> {
         target: &str,
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
-    ) -> Result<()> {
+    ) -> Result<Control> {
         let Some(entry) = journal
             .as_ref()
             .filter(|entry| entry.event_hooks.iter().any(|(_, kind, _)| kind == event))
         else {
-            return Ok(());
+            return Ok(Control::Next);
         };
         let hooks = entry.event_hooks.clone();
         let trigger = FrameKey::new(format!("{}/${event}", frame.as_str()))?;
@@ -1714,18 +1767,14 @@ impl Reducer<'_> {
                     .store
                     .record_checkpoint(entry.run_id, &evidence, b"true")?;
             }
-            captured.settled.extend(state.settled.iter().cloned());
-            captured
-                .settled_obligations
-                .extend(state.settled_obligations.iter().cloned());
-            if !matches!(
-                self.block(ops, &path, &mut captured, journal)?,
-                Control::Next
-            ) {
-                return Err(Error::Invalid("step hook exit"));
+            captured.inherit_settlement(state);
+            match self.block(ops, &path, &mut captured, journal)? {
+                Control::Next => {}
+                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
+                _ => return Err(Error::Invalid("step hook exit")),
             }
         }
-        Ok(())
+        Ok(Control::Next)
     }
 
     fn checkpointed_frame(
@@ -1961,6 +2010,7 @@ impl Reducer<'_> {
                 };
                 let mut arm_exit_roots = BTreeMap::new();
                 let arms_result: Result<std::result::Result<(), Control>> = (|| {
+                    let mut hook_trap = None;
                     for arm in array(&args["arms"])? {
                         let arm_path = string(&arm["path"])?;
                         let arm_step = ops
@@ -1968,7 +2018,24 @@ impl Reducer<'_> {
                             .find(|op| op.path == arm_path)
                             .ok_or(Error::Invalid("parallel arm"))?;
                         let mut arm_state = state.clone();
-                        let outcome = self.frame(ops, *arm_step, &mut arm_state, journal)?;
+                        let outcome =
+                            match self.frame_with_hooks(ops, *arm_step, &mut arm_state, journal) {
+                                Ok(outcome) => outcome,
+                                Err(FrameError::Hook(error))
+                                    if args["fail_fast"] == false && !error.stops_teardown() =>
+                                {
+                                    hook_trap.get_or_insert(error);
+                                    continue;
+                                }
+                                Err(error) => {
+                                    let error = error.into_error();
+                                    return Err(if error.stops_teardown() {
+                                        error
+                                    } else {
+                                        hook_trap.unwrap_or(error)
+                                    });
+                                }
+                            };
                         match outcome {
                             Control::Bind(value) => {
                                 let name = arm_path
@@ -1990,10 +2057,10 @@ impl Reducer<'_> {
                                 };
                                 results.insert(name.into(), value);
                             }
-                            exit => return Ok(Err(exit)),
+                            exit => return hook_trap.map_or(Ok(Err(exit)), Err),
                         }
                     }
-                    Ok(Ok(()))
+                    hook_trap.map_or(Ok(Ok(())), Err)
                 })();
                 state.exit_bench_roots = arm_exit_roots;
                 let barrier = if pushed_barrier {
@@ -2844,6 +2911,72 @@ mod checkpoint_tests {
         Program {
             ir,
             closure_digest: String::new(),
+        }
+    }
+
+    #[test]
+    fn parallel_preserves_a_hook_trap_when_a_sibling_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        let literal = json!({"expression": {"literal": "stop"}});
+        for (run, opcode, operands) in [
+            ("cancel", "abort", literal.clone()),
+            ("escalate", "escalate", literal.clone()),
+            (
+                "trap",
+                "let",
+                json!({"expression": {"ref": "sibling_trap"}}),
+            ),
+            ("pause", "let", literal.clone()),
+        ] {
+            let program = teardown_program(vec![
+                teardown_op(
+                    "completed",
+                    "hook",
+                    json!({"event": "on_step_complete", "target": "first"}),
+                ),
+                teardown_op(
+                    "completed/trap",
+                    "let",
+                    json!({"expression": {"ref": "first_hook_trap"}}),
+                ),
+                teardown_op(
+                    "joined",
+                    "parallel",
+                    json!({
+                        "fail_fast": false,
+                        "arms": [{"path": "joined/first"}, {"path": "joined/sibling"}]
+                    }),
+                ),
+                teardown_op("joined/first", "subflow", json!({"args": {}})),
+                teardown_op("joined/first/end", "emit", literal.clone()),
+                teardown_op("joined/sibling", "subflow", json!({"args": {}})),
+                teardown_op("joined/sibling/stop", opcode, operands),
+            ]);
+            let result = if run == "pause" {
+                store
+                    .record_run(run, &program.header(&empty, &empty).unwrap())
+                    .unwrap();
+                store
+                    .record_checkpoint(
+                        run,
+                        &FrameKey::new("fk1:joined/sibling/stop").unwrap(),
+                        br#"{"schema":"old","control":{"transition":"next"}}"#,
+                    )
+                    .unwrap();
+                program.resume(&mut store, run)
+            } else {
+                program.start(&mut store, run, &empty, &empty)
+            };
+            if run == "pause" {
+                assert!(matches!(result, Err(Error::Invalid("checkpoint schema"))));
+            } else {
+                assert!(
+                    matches!(&result, Err(Error::Reference(path)) if path == "first_hook_trap"),
+                    "{run}: {result:?}"
+                );
+            }
         }
     }
 

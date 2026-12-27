@@ -353,11 +353,11 @@ impl Reducer<'_> {
                                     ));
                                 }
                             }
-                            if !matches!(
-                                self.block(ops, &path, &mut captured, &mut None)?,
-                                Control::Next
-                            ) {
-                                return Err(Error::Invalid("step hook exit"));
+                            captured.inherit_settlement(state);
+                            match self.block(ops, &path, &mut captured, &mut None)? {
+                                Control::Next => {}
+                                Control::Cancelled(_) | Control::Escalated(_) => break,
+                                _ => return Err(Error::Invalid("step hook exit")),
                             }
                         }
                     }

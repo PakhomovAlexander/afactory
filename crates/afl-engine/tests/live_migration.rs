@@ -496,6 +496,162 @@ fn cutover_copies_step_hook_checkpoints_and_replays_effect_bindings() {
 }
 
 #[test]
+fn binding_replay_uses_settlement_at_the_step_hook_trigger() {
+    let (_dir, mut store) = make_store();
+    let mut ir = step_hook_ir("on_step_complete", false);
+    let fetch = ir.opcodes.iter().position(|op| op.path == "fetch").unwrap();
+    ir.opcodes.insert(
+        fetch,
+        serde_json::from_value(json!({
+            "path": "before", "op": "let", "operands": {"expression": {"literal": true}}
+        }))
+        .unwrap(),
+    );
+    let send = ir
+        .opcodes
+        .iter()
+        .position(|op| op.path == "finish/send")
+        .unwrap();
+    ir.opcodes.insert(
+        send,
+        serde_json::from_value(json!({
+            "path": "finish/check", "op": "require", "operands": {
+                "condition": {"settled": "before"},
+                "failure": {"action": "cancel", "reason": {"literal": "unsettled"}}
+            }
+        }))
+        .unwrap(),
+    );
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+    let fixture = AdmittedFixture::new(&ir.workflow_id);
+    let pin = fixture.pin(&ir);
+    let source = fixture.run(&ir, &pin, "source");
+    fixture.admit(&mut store, &source);
+    let effect = fetch_effect_at(
+        "source",
+        &pin,
+        &ir,
+        "fk1:fetch/$on_step_complete/$hook/finish/send",
+        "captured",
+    );
+    assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+    store
+        .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+        .unwrap();
+    let bytes = fetch_checkpoint("captured");
+    for frame in [FrameKey::new("fk1:fetch").unwrap(), effect.frame] {
+        store.record_checkpoint("source", &frame, &bytes).unwrap();
+    }
+    verify_migration(
+        &store,
+        &VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: &ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: Some(fixture.source(&source)),
+            new_ir: &ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn binding_replay_stops_at_step_hook_exits() {
+    for event in ["on_step_start", "on_step_complete", "on_error"] {
+        for action in ["cancel", "escalate"] {
+            let (_dir, mut store) = make_store();
+            let mut ir = step_hook_ir(event, false);
+            let send = ir
+                .opcodes
+                .iter()
+                .position(|op| op.path == "finish/send")
+                .unwrap();
+            let mut unreachable = ir.opcodes[send].clone();
+            unreachable.path = "finish/unreached".into();
+            ir.opcodes.insert(
+                send + 1,
+                serde_json::from_value(json!({
+                    "path": "finish/stop", "op": "require", "operands": {
+                        "condition": {"literal": false},
+                        "failure": {"action": action, "reason": {"literal": "stop"}}
+                    }
+                }))
+                .unwrap(),
+            );
+            ir.opcodes.insert(send + 2, unreachable);
+            ir.ir_digest.clear();
+            ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+            let fixture = AdmittedFixture::new(&ir.workflow_id);
+            let pin = fixture.pin(&ir);
+            let source = fixture.run(&ir, &pin, "source");
+            fixture.admit(&mut store, &source);
+            let hook_frame = format!("fk1:fetch/${event}/$hook/finish");
+            let evidence = match event {
+                "on_step_complete" => Some((
+                    FrameKey::new("fk1:fetch").unwrap(),
+                    fetch_checkpoint("captured"),
+                )),
+                "on_error" => Some((
+                    FrameKey::new(format!("{hook_frame}/$error")).unwrap(),
+                    b"true".to_vec(),
+                )),
+                _ => None,
+            };
+            if let Some((frame, bytes)) = evidence {
+                store.record_checkpoint("source", &frame, &bytes).unwrap();
+            }
+
+            let complete = |store: &mut Store, step: &str| {
+                let frame = format!("{hook_frame}/{step}");
+                let effect = fetch_effect_at("source", &pin, &ir, &frame, "captured");
+                assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+                store
+                    .record_reconciliation(
+                        &effect,
+                        &EffectState::Completed(br#""captured""#.to_vec()),
+                    )
+                    .unwrap();
+                store
+                    .record_checkpoint("source", &effect.frame, &fetch_checkpoint("captured"))
+                    .unwrap();
+                frame
+            };
+            let before = complete(&mut store, "send");
+            let input = VerificationInput {
+                source_run_id: "source",
+                old_pin_digest: &pin.pin_digest,
+                new_pin_digest: &pin.pin_digest,
+                old_ir: &ir,
+                old_pin_bytes: &pin.bytes,
+                source_execution: Some(fixture.source(&source)),
+                new_ir: &ir,
+                new_pin_bytes: &pin.bytes,
+                from_step: "publish",
+                active_fence: None,
+            };
+            let report = verify_migration(&store, &input).unwrap();
+            assert!(report.prefix_checkpoints_to_copy.contains(&before));
+            let after = complete(&mut store, "unreached");
+            let result = verify_migration(&store, &input);
+            assert!(
+                matches!(&result, Err(MigrationError::InvalidEffectReplay(detail))
+                    if detail.starts_with(after.as_str())
+                        && detail.contains("source step hook was not reached during binding replay")),
+                "{event}, {action}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cutover_preserves_matching_and_skipped_step_filters() {
     use afl_engine::reducer::{Error, Outcome, Program};
     use afl_ir::package::{self, LockMode};
