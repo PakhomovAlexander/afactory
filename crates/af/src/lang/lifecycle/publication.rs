@@ -517,7 +517,7 @@ fn publication_error(error: Error) -> reducer::Error {
         Error::Approval(error) => reducer::Error::Approval(error),
         Error::Store(error) => reducer::Error::Store(error),
         Error::Host(error) => *error,
-        error @ Error::Git { .. } => reducer::Error::HostUnavailable(error.to_string()),
+        error @ Error::Git => reducer::Error::HostUnavailable(error.to_string()),
         Error::Deadline => reducer::Error::Deadline,
         Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
         error => reducer::Error::Reference(error.to_string()),
@@ -542,7 +542,7 @@ mod tests {
         let Err(error) = inspect_diff(&dir.path().join("missing"), &subject) else {
             panic!("Git inspection succeeded with an absent repository");
         };
-        assert!(matches!(error, Error::Git { .. }));
+        assert!(matches!(error, Error::Git));
         assert!(matches!(
             publication_error(error),
             reducer::Error::HostUnavailable(_)
