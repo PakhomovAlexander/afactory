@@ -22,7 +22,7 @@ use crate::{
 };
 
 pub(crate) const VERIFY_GOAL: &str = "@af/review@1.verify_goal@1";
-const REACHED_CALL: &str = "completed the source call binding replay";
+pub(super) const REACHED_CALL: &str = "completed the source call binding replay";
 const UNREACHED_DECISION_HOOK: &str = "source decision hook was not reached during binding replay";
 
 /// Original execution inputs, policy, environment and owner groups authenticated
@@ -393,10 +393,10 @@ impl Reducer<'_> {
                         .as_str()
                         .strip_prefix("fk1:")
                         .expect("frame key");
-                    if body
+                    let contains_call = body
                         .strip_prefix(prefix)
-                        .is_some_and(|tail| tail.starts_with('/'))
-                    {
+                        .is_some_and(|tail| tail.starts_with('/'));
+                    if !decision || contains_call {
                         if decision {
                             self.decision_hook(ops, &path, captured, frame, step_id, &mut None)?;
                         } else {
@@ -419,6 +419,9 @@ impl Reducer<'_> {
                                     .checkpoint(run_id, &filter)?
                                     .ok_or(Error::Invalid("missing step hook filter checkpoint"))?;
                                 if !read_step_hook_filter(&bytes)? {
+                                    if contains_call {
+                                        break;
+                                    }
                                     continue;
                                 }
                             }
@@ -439,6 +442,9 @@ impl Reducer<'_> {
                                 _ => return Err(Error::Invalid("step hook exit")),
                             }
                         }
+                    }
+                    if !decision && contains_call {
+                        break;
                     }
                 }
                 if !decision {
@@ -520,6 +526,51 @@ impl Reducer<'_> {
         }
         Ok(None)
     }
+
+    pub(super) fn replay_exhaust_hooks(
+        &self,
+        replay: &BindingReplay<'_>,
+        ops: &[Step<'_>],
+        path: &str,
+        state: &State,
+        trigger: &FrameKey,
+    ) -> Result<()> {
+        let prefix = format!("{}/$hook/", trigger.as_str());
+        if !replay.target.frame.as_str().starts_with(&prefix) {
+            return Ok(());
+        }
+        let target = path.rsplit('/').next().expect("revise path");
+        let hooks = replay.hooks.borrow().clone();
+        for (path, kind, mut captured) in hooks
+            .into_iter()
+            .chain(Self::forward_exhaust_hooks(ops, path, state))
+        {
+            if kind != "on_exhaust" {
+                continue;
+            }
+            let hook = ops
+                .iter()
+                .find(|op| op.path == path && op.opcode == "hook")
+                .ok_or(Error::Invalid("registered exhaustion hook"))?;
+            if !hook.operands["target"].is_null() && hook.operands["target"] != target {
+                continue;
+            }
+            captured.path.clone_from(&path);
+            if !hook.operands["filter"].is_null()
+                && !self.hook_matches(ops, &path, &captured, target)?
+            {
+                continue;
+            }
+            captured.hook_trigger = Some(trigger.clone());
+            captured.inherit_settlement(state);
+            match self.block(ops, &path, &mut captured, &mut None)? {
+                Control::Next => {}
+                _ => return Err(Error::Invalid("event hook exit")),
+            }
+        }
+        Ok(())
+    }
+
     fn replay_call(
         &self,
         replay: &BindingReplay<'_>,

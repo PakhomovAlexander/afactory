@@ -143,6 +143,9 @@ impl Reducer<'_> {
             "@std/memory@1.kv.cas_put@1" => {
                 let idem_val = self.eval(&args["idempotency_key"]["expression"], state)?;
                 let idem = string(&idem_val)?;
+                if idem.is_empty() {
+                    return Err(Error::Invalid("memory idempotency key"));
+                }
                 let key = self.eval(&args["key"]["expression"], state)?;
                 let expected = self.eval(&args["expected_version"]["expression"], state)?;
                 let expected_version = expected
@@ -200,6 +203,9 @@ impl Reducer<'_> {
             "@std/memory@1.event_log.append_entry@1" => {
                 let idem_val = self.eval(&args["idempotency_key"]["expression"], state)?;
                 let idem = string(&idem_val)?;
+                if idem.is_empty() {
+                    return Err(Error::Invalid("memory idempotency key"));
+                }
                 let entry = self.eval(&args["entry"]["expression"], state)?;
                 let payload =
                     canonical(&entry).map_err(|_| Error::Invalid("memory event_log entry"))?;
@@ -257,6 +263,59 @@ mod tests {
         fs::write(dir.path().join("afl.lock"), generated.lock_bytes()).unwrap();
         let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
         Program::compile(&loaded, "workflow.afl").unwrap()
+    }
+
+    #[test]
+    fn empty_write_keys_are_terminal_step_errors() {
+        let mut program = compile_program(
+            r#"afl 1
+workflow empty_keys {
+  limits { max_active_wall: 1h, max_wall: 2h, max_cost_usd: 1 }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  memory kv : KeyValue<Identifier, Text> { scope: run, min_trust: Untrusted }
+  hook failed on_error(target: work) for empty_keys { let marker = true }
+  step work = call log.append_entry(idempotency_key: frame_key(), entry: "work", timeout: 1s)
+}
+"#,
+        );
+        let hook = program
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "hook")
+            .unwrap();
+        let witness =
+            crate::storage::FrameKey::new(format!("fk1:work/$on_error/$hook/{}/marker", hook.path))
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("empty_keys.sqlite")).unwrap();
+        let empty = json!({});
+        for (run, operation, memory) in [
+            ("append", "@std/memory@1.event_log.append_entry@1", "log"),
+            ("cas", "@std/memory@1.kv.cas_put@1", "kv"),
+        ] {
+            let work = program
+                .ir
+                .opcodes
+                .iter_mut()
+                .find(|op| op.path == "work")
+                .unwrap();
+            work.operands["operation"] = json!(operation);
+            work.operands["memory"] = json!(memory);
+            work.operands["args"] = json!({
+                "idempotency_key": {"expression": {"literal": ""}},
+                "entry": {"expression": {"literal": "work"}},
+                "key": {"expression": {"literal": "key"}},
+                "expected_version": {"expression": {"literal": 0}},
+                "value": {"expression": {"literal": "work"}}
+            });
+            let result = program.start(&mut store, run, &empty, &empty);
+            assert!(matches!(
+                result,
+                Err(Error::Invalid("memory idempotency key"))
+            ));
+            assert!(store.checkpoint(run, &witness).unwrap().is_some());
+        }
     }
 
     #[test]

@@ -82,6 +82,7 @@ workflow framed_filter {
   hook starting on_step_start(frame_key() == frame_key()) for framed_filter {
     let marker = true
   }
+  hook failed on_error(target: work) for framed_filter { let marker = true }
   step work = call ready()
   outputs { done: work }
 }
@@ -98,6 +99,26 @@ workflow framed_filter {
         "run",
         &marker(&program, "work", "on_step_start")
     ));
+
+    let header = store.run("run").unwrap().unwrap();
+    store.record_run("paused", &header).unwrap();
+    for (frame, bytes) in store.list_checkpoints("run").unwrap() {
+        if frame.as_str().starts_with("fk1:work/$on_step_start/") {
+            store.record_checkpoint("paused", &frame, &bytes).unwrap();
+        }
+    }
+    let blocker = rusqlite::Connection::open(dir.path().join("store.sqlite")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let error = program.resume(&mut store, "paused").unwrap_err();
+    assert!(matches!(error, Error::Store(_)) && error.stops_teardown());
+    let frame = marker(&program, "work", "on_error");
+    assert!(!checkpointed(&store, "paused", &frame));
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(
+        program.resume(&mut store, "paused").unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    assert!(!checkpointed(&store, "paused", &frame));
 }
 
 #[test]
@@ -549,6 +570,80 @@ workflow budget_threshold {
         Outcome::Succeeded(json!({"earlier": "ran"}))
     );
     assert!(checkpointed(&store, "notify", "fk1:earlier"));
+}
+
+#[test]
+fn revise_exhaustion_keeps_its_configured_exit() {
+    for (action, expected) in [
+        (
+            "cancel(\"original\")",
+            Some(Outcome::Cancelled("original".into())),
+        ),
+        (
+            "escalate(\"original\")",
+            Some(Outcome::Escalated("original".into())),
+        ),
+        ("emit_state", None),
+    ] {
+        for body in [
+            "require false else cancel(\"hook\")",
+            "require false else escalate(\"hook\")",
+            r#"step trap = for item in in.items acc kept: Text = "" with (max_items: 1) { emit kept + item }"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let program = compile(
+                dir.path(),
+                &r#"afl 1
+workflow exhaustion_order {
+  inputs { items: List<Text> }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  hook exhausted on_exhaust(target: search) for exhaustion_order {
+    let marker = true
+    BODY
+  }
+  hook failed on_error(target: search) for exhaustion_order { let marker = true }
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: ACTION) state {
+    continue { count: 1 }
+  }
+}
+"#
+                .replace("ACTION", action)
+                .replace("BODY", body),
+            );
+            let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+            let inputs = json!({"items": ["a", "b"]});
+            let result = program.start(&mut store, "run", &inputs, &json!({}));
+            if let Some(expected) = &expected {
+                assert_eq!(&result.unwrap(), expected);
+            } else {
+                assert!(result.is_err());
+            }
+            let frame = "fk1:search/$hook/exhausted/marker";
+            assert!(checkpointed(&store, "run", frame));
+            assert_eq!(
+                checkpointed(&store, "run", &marker(&program, "search", "on_error")),
+                expected.is_none()
+            );
+            let header = store.run("run").unwrap().unwrap();
+            store.record_run("paused", &header).unwrap();
+            store
+                .record_checkpoint(
+                    "paused",
+                    &FrameKey::new(frame).unwrap(),
+                    br#"{"schema":"old","control":{"transition":"next"}}"#,
+                )
+                .unwrap();
+            assert!(matches!(
+                program.resume(&mut store, "paused"),
+                Err(Error::Invalid("checkpoint schema"))
+            ));
+            assert!(!checkpointed(
+                &store,
+                "paused",
+                &marker(&program, "search", "on_error")
+            ));
+        }
+    }
 }
 
 #[test]

@@ -565,7 +565,12 @@ fn binding_replay_uses_settlement_at_the_step_hook_trigger() {
 #[test]
 fn binding_replay_stops_at_step_hook_exits() {
     for event in ["on_step_start", "on_step_complete", "on_error"] {
-        for action in ["cancel", "escalate"] {
+        for (action, separate_registration) in [
+            ("cancel", false),
+            ("escalate", false),
+            ("cancel", true),
+            ("escalate", true),
+        ] {
             let (_dir, mut store) = make_store();
             let mut ir = step_hook_ir(event, false);
             let send = ir
@@ -574,7 +579,12 @@ fn binding_replay_stops_at_step_hook_exits() {
                 .position(|op| op.path == "finish/send")
                 .unwrap();
             let mut unreachable = ir.opcodes[send].clone();
-            unreachable.path = "finish/unreached".into();
+            let registration = if separate_registration {
+                "later"
+            } else {
+                "finish"
+            };
+            unreachable.path = format!("{registration}/unreached");
             ir.opcodes.insert(
                 send + 1,
                 serde_json::from_value(json!({
@@ -585,7 +595,19 @@ fn binding_replay_stops_at_step_hook_exits() {
                 }))
                 .unwrap(),
             );
-            ir.opcodes.insert(send + 2, unreachable);
+            let mut after_stop = send + 2;
+            if separate_registration {
+                let mut later = ir
+                    .opcodes
+                    .iter()
+                    .find(|op| op.path == "finish")
+                    .unwrap()
+                    .clone();
+                later.path = registration.into();
+                ir.opcodes.insert(after_stop, later);
+                after_stop += 1;
+            }
+            ir.opcodes.insert(after_stop, unreachable);
             ir.ir_digest.clear();
             ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
 
@@ -608,9 +630,17 @@ fn binding_replay_stops_at_step_hook_exits() {
             if let Some((frame, bytes)) = evidence {
                 store.record_checkpoint("source", &frame, &bytes).unwrap();
             }
+            if separate_registration && event == "on_error" {
+                let evidence =
+                    FrameKey::new(format!("fk1:fetch/$on_error/$hook/{registration}/$error"))
+                        .unwrap();
+                store
+                    .record_checkpoint("source", &evidence, b"true")
+                    .unwrap();
+            }
 
-            let complete = |store: &mut Store, step: &str| {
-                let frame = format!("{hook_frame}/{step}");
+            let complete = |store: &mut Store, registration: &str, step: &str| {
+                let frame = format!("fk1:fetch/${event}/$hook/{registration}/{step}");
                 let effect = fetch_effect_at("source", &pin, &ir, &frame, "captured");
                 assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
                 store
@@ -624,7 +654,7 @@ fn binding_replay_stops_at_step_hook_exits() {
                     .unwrap();
                 frame
             };
-            let before = complete(&mut store, "send");
+            let before = complete(&mut store, "finish", "send");
             let input = VerificationInput {
                 source_run_id: "source",
                 old_pin_digest: &pin.pin_digest,
@@ -639,7 +669,7 @@ fn binding_replay_stops_at_step_hook_exits() {
             };
             let report = verify_migration(&store, &input).unwrap();
             assert!(report.prefix_checkpoints_to_copy.contains(&before));
-            let after = complete(&mut store, "unreached");
+            let after = complete(&mut store, registration, "unreached");
             let result = verify_migration(&store, &input);
             assert!(
                 matches!(&result, Err(MigrationError::InvalidEffectReplay(detail))
@@ -649,6 +679,77 @@ fn binding_replay_stops_at_step_hook_exits() {
             );
         }
     }
+}
+
+#[test]
+fn cutover_replays_a_completed_forward_exhaust_hook() {
+    let (_dir, mut store) = make_store();
+    let mut ir = step_hook_ir("on_exhaust", false);
+    let fetch = ir.opcodes.iter().position(|op| op.path == "fetch").unwrap();
+    ir.opcodes[fetch].op = "revise".into();
+    ir.opcodes[fetch].operands = json!({
+        "initial": {"expression": {"literal": "initial"}},
+        "max_iterations": {"expression": {"literal": 1}},
+        "upper_bound": 1, "on_exhaust": "emit_state"
+    });
+    ir.opcodes.retain(|op| !op.path.starts_with("fetch/body/"));
+    ir.opcodes.insert(
+        fetch + 1,
+        serde_json::from_value(json!({
+            "path": "fetch/next", "op": "continue",
+            "operands": {"expression": {"ref": "message"}}
+        }))
+        .unwrap(),
+    );
+    let publish = ir.opcodes.pop().unwrap();
+    ir.opcodes.sort_by_key(|op| op.path.starts_with("finish"));
+    ir.opcodes.push(publish);
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+    let fixture = AdmittedFixture::new(&ir.workflow_id);
+    let pin = fixture.pin(&ir);
+    let source = fixture.run(&ir, &pin, "source");
+    fixture.admit(&mut store, &source);
+    let frame = "fk1:fetch/$hook/finish/send";
+    let effect = fetch_effect_at("source", &pin, &ir, frame, "captured");
+    assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+    store
+        .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+        .unwrap();
+    let bytes = fetch_checkpoint("captured");
+    for key in [FrameKey::new("fk1:fetch").unwrap(), effect.frame] {
+        store.record_checkpoint("source", &key, &bytes).unwrap();
+    }
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: "source".into(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(fixture.source(&source)),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    let target = fixture.run(&ir, &pin, "target");
+    execute_cutover(&mut store, &request, &input, fixture.target(&target), 100).unwrap();
+    assert_eq!(
+        store
+            .checkpoint("target", &FrameKey::new(frame).unwrap())
+            .unwrap(),
+        Some(bytes)
+    );
 }
 
 #[test]

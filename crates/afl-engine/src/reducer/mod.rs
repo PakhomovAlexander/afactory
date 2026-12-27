@@ -1149,6 +1149,7 @@ struct BarrierScope {
     epoch: u64,
     next_seq: u64,
     outbox: BarrierOutbox,
+    hook_failed: Option<bool>,
 }
 
 impl BarrierScope {
@@ -1157,6 +1158,7 @@ impl BarrierScope {
             epoch,
             next_seq: 0,
             outbox: BarrierOutbox::default(),
+            hook_failed: None,
         }
     }
 
@@ -1165,6 +1167,7 @@ impl BarrierScope {
             epoch: parent.epoch,
             next_seq: parent.next_seq,
             outbox: BarrierOutbox::default(),
+            hook_failed: None,
         }
     }
 
@@ -1230,6 +1233,13 @@ struct Journal<'a, 'host> {
 }
 
 impl Journal<'_, '_> {
+    fn parallel_arm_hook_failed(&mut self) -> Option<&mut bool> {
+        self.barriers
+            .iter_mut()
+            .rev()
+            .find_map(|barrier| barrier.hook_failed.as_mut())
+    }
+
     fn registration_counts(&self) -> (usize, usize, usize) {
         (
             self.obligations.len(),
@@ -1367,25 +1377,6 @@ struct Reducer<'a> {
     replay: Option<replay::BindingReplay<'a>>,
 }
 
-enum FrameError {
-    Step(Error),
-    Hook(Error),
-}
-
-impl From<Error> for FrameError {
-    fn from(error: Error) -> Self {
-        Self::Step(error)
-    }
-}
-
-impl FrameError {
-    fn into_error(self) -> Error {
-        match self {
-            Self::Step(error) | Self::Hook(error) => error,
-        }
-    }
-}
-
 impl Reducer<'_> {
     fn settle_obligation(
         &self,
@@ -1503,7 +1494,7 @@ impl Reducer<'_> {
                 }
                 let step_event = is_step_hook_event(event);
                 if let Some(replay) = &self.replay {
-                    if event == "on_decision_requested" || step_event {
+                    if matches!(event, "on_decision_requested" | "on_exhaust") || step_event {
                         replay.hooks.borrow_mut().push((
                             step.path.into(),
                             event.into(),
@@ -1683,27 +1674,21 @@ impl Reducer<'_> {
         state: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
-        self.frame_with_hooks(ops, step, state, journal)
-            .map_err(FrameError::into_error)
-    }
-
-    fn frame_with_hooks(
-        &self,
-        ops: &[Step<'_>],
-        step: Step<'_>,
-        state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
-    ) -> std::result::Result<Control, FrameError> {
         let key = state.frame(step.path)?;
         if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
-            return self
-                .checkpointed_frame(ops, step, state, journal, &key, None)
-                .map_err(FrameError::Step);
+            return self.checkpointed_frame(ops, step, state, journal, &key, None);
         }
 
         let target = step.path.rsplit('/').next().unwrap_or(step.path);
         let fire = |event: &str, state: &State, journal: &mut Option<Journal<'_, '_>>| {
-            self.fire_step_hooks(ops, event, &key, target, state, journal)
+            let result = self.fire_step_hooks(ops, event, &key, target, state, journal);
+            if event != "on_error"
+                && !matches!(&result, Ok(Control::Next))
+                && let Some(failed) = journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
+            {
+                *failed = true;
+            }
+            result
         };
 
         let approval = if step.opcode == "call"
@@ -1727,12 +1712,10 @@ impl Reducer<'_> {
             None
         };
         if matches!(&approval, Some(Err(_))) {
-            return self
-                .checkpointed_frame(ops, step, state, journal, &key, approval)
-                .map_err(FrameError::Step);
+            return self.checkpointed_frame(ops, step, state, journal, &key, approval);
         }
         // Hook bodies replay their own checkpoints even when the step is stored.
-        let start = fire("on_step_start", state, journal).map_err(FrameError::Hook)?;
+        let start = fire("on_step_start", state, journal)?;
         if !matches!(start, Control::Next) {
             return Ok(start);
         }
@@ -1740,8 +1723,7 @@ impl Reducer<'_> {
         match &result {
             Ok(Control::Cancelled(_) | Control::Escalated(_)) => {}
             Ok(_) => {
-                let complete =
-                    fire("on_step_complete", state, journal).map_err(FrameError::Hook)?;
+                let complete = fire("on_step_complete", state, journal)?;
                 if !matches!(complete, Control::Next) {
                     return Ok(complete);
                 }
@@ -1750,12 +1732,12 @@ impl Reducer<'_> {
                 if let Err(hook_error) = fire("on_error", state, journal)
                     && hook_error.stops_teardown()
                 {
-                    return Err(FrameError::Step(hook_error));
+                    return Err(hook_error);
                 }
             }
             _ => {}
         }
-        result.map_err(FrameError::Step)
+        result
     }
 
     fn fire_step_hooks(
@@ -1930,6 +1912,17 @@ impl Reducer<'_> {
             }
             result => (result?, None),
         };
+        if matches!(control, Control::Cancelled(_) | Control::Escalated(_))
+            && state.hook_trigger.is_none()
+            && state.decision_hook.is_none()
+            && journal
+                .as_mut()
+                .and_then(Journal::parallel_arm_hook_failed)
+                .is_some_and(|failed| *failed)
+        {
+            // Replay the hook body to recover the exit's origin if the join is interrupted.
+            return Ok(control);
+        }
         if let Some(entry) = journal {
             let deferred_writes = if let (Some((kv_before, ev_before, _)), Some(barrier)) =
                 (barrier_snapshot, entry.barriers.last())
@@ -2064,7 +2057,7 @@ impl Reducer<'_> {
             "parallel" => {
                 let mut results = serde_json::Map::new();
                 let pushed_barrier = if let Some(journal) = journal.as_mut() {
-                    let scope = if let Some(parent) = journal.barriers.last() {
+                    let mut scope = if let Some(parent) = journal.barriers.last() {
                         BarrierScope::new_nested(parent)
                     } else {
                         let barrier_frame = state.frame(path)?;
@@ -2073,14 +2066,15 @@ impl Reducer<'_> {
                             .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
                         BarrierScope::new(epoch)
                     };
+                    scope.hook_failed = Some(false);
                     journal.barriers.push(scope);
                     true
                 } else {
                     false
                 };
                 let mut arm_exit_roots = BTreeMap::new();
+                let mut hook_failure = None;
                 let arms_result: Result<std::result::Result<(), Control>> = (|| {
-                    let mut hook_trap = None;
                     for arm in array(&args["arms"])? {
                         let arm_path = string(&arm["path"])?;
                         let arm_step = ops
@@ -2088,26 +2082,16 @@ impl Reducer<'_> {
                             .find(|op| op.path == arm_path)
                             .ok_or(Error::Invalid("parallel arm"))?;
                         let mut arm_state = state.clone();
-                        let outcome =
-                            match self.frame_with_hooks(ops, *arm_step, &mut arm_state, journal) {
-                                Ok(outcome) => outcome,
-                                Err(FrameError::Hook(error))
-                                    if args["fail_fast"] == false && !error.stops_teardown() =>
-                                {
-                                    hook_trap.get_or_insert(error);
-                                    continue;
-                                }
-                                Err(error) => {
-                                    let error = error.into_error();
-                                    return Err(if error.stops_teardown() {
-                                        error
-                                    } else {
-                                        hook_trap.unwrap_or(error)
-                                    });
-                                }
-                            };
+                        let outcome = self.frame(ops, *arm_step, &mut arm_state, journal);
+                        let from_hook = journal
+                            .as_mut()
+                            .and_then(Journal::parallel_arm_hook_failed)
+                            .is_some_and(std::mem::take);
+                        if matches!(&outcome, Err(error) if error.stops_teardown()) {
+                            return outcome.map(Err);
+                        }
                         match outcome {
-                            Control::Bind(value) => {
+                            Ok(Control::Bind(value)) => {
                                 let name = arm_path
                                     .rsplit('/')
                                     .next()
@@ -2127,16 +2111,34 @@ impl Reducer<'_> {
                                 };
                                 results.insert(name.into(), value);
                             }
-                            exit => return hook_trap.map_or(Ok(Err(exit)), Err),
+                            outcome if from_hook => {
+                                hook_failure.get_or_insert(outcome);
+                                if args["fail_fast"] != false {
+                                    break;
+                                }
+                            }
+                            outcome => return outcome.map(Err),
                         }
                     }
-                    hook_trap.map_or(Ok(Ok(())), Err)
+                    Ok(Ok(()))
                 })();
                 state.exit_bench_roots = arm_exit_roots;
                 let barrier = if pushed_barrier {
                     journal.as_mut().and_then(|j| j.barriers.pop())
                 } else {
                     None
+                };
+                let arms_result = match hook_failure {
+                    Some(outcome) if !matches!(&arms_result, Err(error) if error.stops_teardown()) =>
+                    {
+                        if let Some(failed) =
+                            journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
+                        {
+                            *failed = true;
+                        }
+                        outcome.map(Err)
+                    }
+                    _ => arms_result,
                 };
                 match arms_result? {
                     Ok(()) => {
@@ -2286,8 +2288,15 @@ impl Reducer<'_> {
                 _ => return Err(Error::Invalid("revise exit")),
             }
         }
-        self.fire_revise_exhaust_hooks(ops, path, state, journal)?;
-        match string(&args["on_exhaust"])? {
+        let action = string(&args["on_exhaust"])?;
+        if let Err(error) = self.fire_revise_exhaust_hooks(ops, path, state, journal)
+            && (action == "emit_state"
+                || error.stops_teardown()
+                || matches!(error, Error::Invalid(replay::REACHED_CALL)))
+        {
+            return Err(error);
+        }
+        match action {
             "emit_state" => {
                 state.exit_bench_roots.clear();
                 rekey_bench_roots(&state_roots, "$state", "$exit", &mut state.exit_bench_roots);
@@ -2326,8 +2335,14 @@ impl Reducer<'_> {
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<()> {
-        let (parent, target) = path.rsplit_once('/').unwrap_or(("", path));
+        let target = path.rsplit('/').next().expect("revise path");
         let trigger = state.frame(path)?;
+        if let Some(replay) = &self.replay
+            && state.hook_trigger.is_none()
+            && state.decision_hook.is_none()
+        {
+            return self.replay_exhaust_hooks(replay, ops, path, state, &trigger);
+        }
         let Some(entry) = journal
             .as_mut()
             .filter(|_| state.hook_trigger.is_none() && state.decision_hook.is_none())
@@ -2335,24 +2350,9 @@ impl Reducer<'_> {
             return self.fire_hooks(ops, "on_exhaust", target, &trigger, state, journal);
         };
         let registered = entry.event_hooks.len();
-        for hook in ops.iter().skip_while(|op| op.path != path).skip(1) {
-            if hook.opcode == "hook"
-                && hook.operands["event"] == "on_exhaust"
-                && hook.path.rsplit_once('/').map_or("", |(parent, _)| parent) == parent
-                && hook.operands["target"]
-                    .as_str()
-                    .is_none_or(|name| name == target)
-                && Ir::exhaust_hook_captures_bound(
-                    hook.path,
-                    ops.iter().map(|op| (op.path, op.operands)),
-                    |binding| state.values.contains_key(binding),
-                )
-            {
-                entry
-                    .event_hooks
-                    .push((hook.path.into(), "on_exhaust".into(), state.clone()));
-            }
-        }
+        entry
+            .event_hooks
+            .extend(Self::forward_exhaust_hooks(ops, path, state));
         // Exhaustion can see later sibling hooks whose captures are already bound.
         let ops: Vec<_> = ops
             .iter()
@@ -2373,6 +2373,31 @@ impl Reducer<'_> {
             .event_hooks
             .truncate(registered);
         result
+    }
+
+    fn forward_exhaust_hooks<'a>(
+        ops: &'a [Step<'a>],
+        path: &'a str,
+        state: &'a State,
+    ) -> impl Iterator<Item = (String, String, State)> + 'a {
+        let (parent, target) = path.rsplit_once('/').unwrap_or(("", path));
+        ops.iter()
+            .skip_while(move |op| op.path != path)
+            .skip(1)
+            .filter(move |hook| {
+                hook.opcode == "hook"
+                    && hook.operands["event"] == "on_exhaust"
+                    && hook.path.rsplit_once('/').map_or("", |(parent, _)| parent) == parent
+                    && hook.operands["target"]
+                        .as_str()
+                        .is_none_or(|name| name == target)
+                    && Ir::exhaust_hook_captures_bound(
+                        hook.path,
+                        ops.iter().map(|op| (op.path, op.operands)),
+                        |binding| state.values.contains_key(binding),
+                    )
+            })
+            .map(move |hook| (hook.path.into(), "on_exhaust".into(), state.clone()))
     }
 
     fn for_fold(
@@ -3073,6 +3098,62 @@ mod checkpoint_tests {
                     matches!(&result, Err(Error::Reference(path)) if path == "first_hook_trap"),
                     "{run}: {result:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_hook_failures_follow_parallel_fail_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        for (opcode, expression) in [
+            ("let", json!({"ref": "hook_trap"})),
+            ("abort", json!({"literal": "hook stop"})),
+            ("escalate", json!({"literal": "hook stop"})),
+        ] {
+            for fail_fast in [false, true] {
+                let run = format!("{opcode}-{fail_fast}");
+                let program = teardown_program(
+                    serde_json::from_value(json!([
+                        {"path": "starting", "op": "hook", "operands": {"event": "on_step_start", "target": "work"}},
+                        {"path": "starting/stop", "op": opcode, "operands": {"expression": expression}},
+                        {"path": "joined", "op": "parallel", "operands": {
+                            "fail_fast": fail_fast,
+                            "arms": [{"path": "joined/first"}, {"path": "joined/sibling"}]
+                        }},
+                        {"path": "joined/first", "op": "subflow", "operands": {"args": {}}},
+                        {"path": "joined/first/work", "op": "subflow", "operands": {"args": {}}},
+                        {"path": "joined/first/work/end", "op": "emit", "operands": {"expression": {"literal": true}}},
+                        {"path": "joined/first/end", "op": "emit", "operands": {"expression": {"ref": "joined/first/work"}}},
+                        {"path": "joined/sibling", "op": "subflow", "operands": {"args": {}}},
+                        {"path": "joined/sibling/end", "op": "emit", "operands": {"expression": {"literal": true}}}
+                    ]))
+                    .unwrap(),
+                );
+                let check = |store: &Store, result: Result<Outcome>| {
+                    match opcode {
+                        "let" => assert!(matches!(
+                            result,
+                            Err(Error::Reference(name)) if name == "hook_trap"
+                        )),
+                        "abort" => {
+                            assert_eq!(result.unwrap(), Outcome::Cancelled("hook stop".into()))
+                        }
+                        _ => assert_eq!(result.unwrap(), Outcome::Escalated("hook stop".into())),
+                    }
+                    assert_eq!(
+                        store
+                            .checkpoint(&run, &FrameKey::new("fk1:joined/sibling").unwrap())
+                            .unwrap()
+                            .is_some(),
+                        !fail_fast
+                    );
+                };
+                let result = program.start(&mut store, &run, &empty, &empty);
+                check(&store, result);
+                let result = program.resume(&mut store, &run);
+                check(&store, result);
             }
         }
     }
