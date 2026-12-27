@@ -1306,10 +1306,12 @@ pub(super) fn observe(args: &RunId, verb: &str) -> i32 {
         } else {
             store
                 .inspect_run_with(&context.run_id, |snapshot| {
-                    if let Some(outcome) = observed_outcome(&store, &snapshot)? {
-                        Ok(Status::terminal(&context, outcome))
-                    } else {
-                        decisions::observe(&store, Some(&snapshot), &context)
+                    // A run that was replaced before it ended has no outcome of its own.
+                    match observed_outcome(&store, &snapshot)? {
+                        Some(outcome) if !decisions::replaced(&store, &context)? => {
+                            Ok(Status::terminal(&context, outcome))
+                        }
+                        _ => decisions::observe(&store, Some(&snapshot), &context),
                     }
                 })
                 .map_err(refused)?

@@ -44,6 +44,14 @@ pub(super) fn status<'a>(
     }
 }
 
+/// Whether a committed restart continues this run under another id.
+pub(super) fn replaced(store: &Store, context: &RunContext) -> Result<bool> {
+    Ok(matches!(
+        store.run_fence_status(&context.run_id).map_err(refused)?,
+        RunFenceStatus::Migrated { .. }
+    ))
+}
+
 pub(super) fn observe<'a>(
     store: &Store,
     snapshot: Option<&RunSnapshot>,

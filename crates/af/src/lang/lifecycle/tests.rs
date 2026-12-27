@@ -7709,6 +7709,37 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
     assert_eq!(f.json(&["watch", run], 0, None)["status"], "cancelled");
 }
 
+#[test]
+fn status_names_the_continuation_of_a_run_restarted_after_an_interrupted_denial() {
+    let f = Fixture::new();
+    let checksum = digest(b"fixture");
+    f.write(
+        "inputs.json",
+        &json!({
+            "content": format!("artifact:{checksum}@text/plain:7"),
+            "checksum": checksum
+        })
+        .to_string(),
+    );
+    let pin = f.pin(DECISION, true);
+    let paused = f.json(&["start", &pin, "--inputs", "inputs.json"], 0, None);
+    let run = paused["run_id"].as_str().unwrap();
+    let receipt = denial_receipt(&f, &paused);
+    let denied = f.run_until(
+        &["decide", run, "--step", "allow", "--choice", "no"],
+        Some(&receipt),
+        true,
+    );
+    assert_eq!(denied.status.code(), Some(86));
+    let status = f.json(&["status", run], 0, None);
+    assert_eq!(status["reason"], approval::DECLINED);
+    let restarted = f.json(&["restart", run, "--pin", &pin, "--from", "allow"], 0, None);
+    let target = restarted["target_run_id"].as_str().unwrap();
+    let status = f.json(&["status", run], 0, None);
+    assert_eq!(status["status"], "cancelled");
+    assert_eq!(status["reason"], format!("continued as {target}"));
+}
+
 fn assert_denial_observation_refused(f: &Fixture, run: &str, reason: &str) {
     for command in ["status", "watch"] {
         let error = f.json(&[command, run], 3, None);
