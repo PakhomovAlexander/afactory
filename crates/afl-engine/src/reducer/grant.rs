@@ -301,7 +301,9 @@ impl Reducer<'_> {
         let response = match key.as_ref().zip(consumer.as_ref()) {
             Some((key, consumer)) => exec.with_admission(store, |store, admission, _| {
                 let (prepared, status) = inspect(store, key, consumer, admission)?;
-                prepared.check_pending_expiry(&status, admission.now_ms)?;
+                prepared
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(key, admission.now_ms))?;
                 if status != crate::storage::DecisionStatus::Pending {
                     return Ok(None);
                 }
@@ -315,12 +317,24 @@ impl Reducer<'_> {
         exec.with_admission(store, |store, admission, _| {
             let endorsement = if let Some((key, consumer)) = key.as_ref().zip(consumer.as_ref()) {
                 let (prepared, status) = inspect(store, key, consumer, admission)?;
-                prepared.check_pending_expiry(&status, admission.now_ms)?;
+                prepared
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(key, admission.now_ms))?;
                 match status {
                     crate::storage::DecisionStatus::Denied => {
                         return Ok(Control::Cancelled(approval::DECLINED.into()));
                     }
                     crate::storage::DecisionStatus::Pending => {}
+                    // Another process issued this grant while the host was answering.
+                    crate::storage::DecisionStatus::Consumed { effect, .. }
+                        if effect.effect_id == issue_id(&exec.run.run_id, &frame)?
+                            && store.grant(&exec.run.run_id, &frame)?.is_some() =>
+                    {
+                        let bytes = store
+                            .checkpoint(&exec.run.run_id, &frame)?
+                            .ok_or(Error::Invalid("grant checkpoint"))?;
+                        return Ok(Checkpoint::decode(&bytes)?.control);
+                    }
                     _ => return Err(Error::Invalid("grant decision already settled")),
                 }
                 let Some(response) = response else {
@@ -337,11 +351,7 @@ impl Reducer<'_> {
                     return Ok(Control::Cancelled(approval::DECLINED.into()));
                 }
                 let receipt = prepared.verified_receipt(&response.receipt, &exec.run)?;
-                let effect_id = hash(&canonical(&json!([
-                    afl_ir::ISSUE_GRANT_OP,
-                    &exec.run.run_id,
-                    frame.as_str()
-                ]))?);
+                let effect_id = issue_id(&exec.run.run_id, &frame)?;
                 let effect = EffectRequest {
                     key: EffectKey {
                         authority_instance_id: "afl-core".into(),
@@ -890,6 +900,15 @@ fn reconcile_suspend_wait(
                 source: Box::new(source),
             })
     })
+}
+
+/// The identity of the effect that records the use of a grant's approval.
+fn issue_id(run_id: &str, frame: &FrameKey) -> Result<String> {
+    Ok(hash(&canonical(&json!([
+        afl_ir::ISSUE_GRANT_OP,
+        run_id,
+        frame.as_str()
+    ]))?))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
+    SourceExecution, TEARDOWN_FAILURE_FRAME, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
     check_structural_checkpoint, completed_call_value, read_call_checkpoint,
 };
 
@@ -309,6 +309,15 @@ pub(super) fn verify(
         });
     }
 
+    // A cutover cannot carry a run's pending teardown failure into the target.
+    if store
+        .checkpoint(input.source_run_id, &FrameKey::new(TEARDOWN_FAILURE_FRAME)?)?
+        .is_some()
+    {
+        return Err(MigrationError::InvalidCheckpointLineage(
+            "source has a recorded teardown failure".into(),
+        ));
+    }
     // 5. Zero un-reconciled in-flight effects on source_run_id.
     let effects = store.list_run_effects(input.source_run_id)?;
     let mut unreconciled = Vec::new();
@@ -594,8 +603,19 @@ pub(super) fn verify(
         };
         if in_prefix(opcode, trigger) {
             if expected.is_none() {
-                check_structural_checkpoint(&bytes)
-                    .map_err(|error| invalid_frame(&frame, error))?;
+                for (path, expected_op) in check_structural_checkpoint(&bytes)
+                    .map_err(|error| invalid_frame(&frame, error))?
+                {
+                    if !same_registration(input.old_ir, input.new_ir, &path, expected_op) {
+                        return Err(MigrationError::PrefixDivergence {
+                            step: path,
+                            detail: format!(
+                                "{expected_op} registered by checkpoint `{}` is missing or changed in target IR",
+                                frame.as_str()
+                            ),
+                        });
+                    }
+                }
             }
             prefix_checkpoints.insert(frame, bytes);
         }
@@ -879,7 +899,21 @@ fn find_step_index(opcodes: &[Opcode], step_path: &str) -> Option<usize> {
     opcodes.iter().position(|op| op.path == step_path)
 }
 
-/// Resolves the body and, for a registered hook, its triggering decision.
+fn same_registration(old_ir: &Ir, new_ir: &Ir, path: &str, expected_op: &str) -> bool {
+    let contains = |op: &&Opcode| op.path == path || is_descendant(&op.path, path);
+    let old = old_ir.opcodes.iter().filter(contains);
+    let new = new_ir.opcodes.iter().filter(contains);
+    old_ir
+        .opcodes
+        .iter()
+        .any(|op| op.path == path && op.op == expected_op)
+        && old
+            .map(|op| (&op.path, &op.op, &op.operands))
+            .eq(new.map(|op| (&op.path, &op.op, &op.operands)))
+}
+
+/// Resolves the body and the hook's required prefix opcode, if any.
+/// A drain trigger is synthetic, so its required prefix opcode is the hook registration.
 /// Callers retain the original frame for checkpoint and effect identity.
 pub(crate) fn resolve_frame<'a>(
     ir: &'a Ir,
@@ -894,13 +928,8 @@ pub(crate) fn resolve_frame<'a>(
         }
         return Some((&ir.opcodes[lookup(path)?], None));
     };
-    let trigger_index = lookup(epoch_frame_path(ir, trigger)?)?;
-    let decision = &ir.opcodes[trigger_index];
     let body_path = epoch_frame_path(ir, body)?;
     let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
-    if decision.op != "decide" {
-        return None;
-    }
 
     let mut hooks = ir
         .opcodes
@@ -908,10 +937,18 @@ pub(crate) fn resolve_frame<'a>(
         .enumerate()
         .filter(|(_, op)| op.op == "hook" && is_descendant(&body_path, &op.path));
     let (hook_index, hook) = hooks.next()?;
-    if hooks.next().is_some()
+    if hooks.next().is_some() || hook.operands["workflow"] != ir.workflow_id {
+        return None;
+    }
+    if trigger == "$drain" {
+        return (hook.operands["event"] == "on_drain").then_some((opcode, Some(hook)));
+    }
+
+    let trigger_index = lookup(epoch_frame_path(ir, trigger)?)?;
+    let decision = &ir.opcodes[trigger_index];
+    if decision.op != "decide"
         || hook_index >= trigger_index
         || hook.operands["event"] != "on_decision_requested"
-        || hook.operands["workflow"] != ir.workflow_id
         || in_hook(ir, &decision.path)
     {
         return None;

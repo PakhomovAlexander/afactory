@@ -148,7 +148,9 @@
             "yield",
             "continue",
             "break",
-            "abort"
+            "abort",
+            "grant",
+            "obligation"
           ]
         },
         "operands": {

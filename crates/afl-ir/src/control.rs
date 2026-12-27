@@ -159,6 +159,7 @@ impl<'s> Compiler<'s> {
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
+                    nested.deferred_outbox = false;
                     nested.loop_depth += 1;
                     self.emit(&path, "cleanup", json!({"on": "always"}), stmt.span)?;
                     let (_, cost, _) = self.block(&mut nested, &path, body)?;
@@ -190,6 +191,7 @@ impl<'s> Compiler<'s> {
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
+                    nested.deferred_outbox = false;
                     nested.loop_depth += 1;
                     let path = join(prefix, name.kind);
                     self.emit(

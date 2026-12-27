@@ -418,6 +418,25 @@ impl Store {
         next_poll_at: Option<&MonitorPollSchedule>,
         terminal: Option<(MonitorOutcome, Option<&str>)>,
     ) -> Result<MonitorEpochState> {
+        self.complete_monitor_phase2_with_checkpoint(
+            run_id,
+            frame_key,
+            expected_diff_epoch,
+            next_poll_at,
+            terminal,
+            None,
+        )
+    }
+
+    pub(crate) fn complete_monitor_phase2_with_checkpoint(
+        &mut self,
+        run_id: &str,
+        frame_key: &FrameKey,
+        expected_diff_epoch: u64,
+        next_poll_at: Option<&MonitorPollSchedule>,
+        terminal: Option<(MonitorOutcome, Option<&str>)>,
+        checkpoint: Option<(&FrameKey, &[u8])>,
+    ) -> Result<MonitorEpochState> {
         non_empty(run_id, "run ID")?;
         let next_diff_epoch = expected_diff_epoch
             .checked_add(1)
@@ -471,6 +490,15 @@ impl Store {
         )?;
         if updated != 1 {
             return Err(Error::Conflict("monitor phase2 completion transition"));
+        }
+        if let Some((frame, bytes)) = checkpoint {
+            if !matches!(
+                super::migration::run_fence_status_tx(&tx, run_id)?,
+                super::RunFenceStatus::Unfenced
+            ) {
+                return Err(Error::RunFenced);
+            }
+            super::insert_checkpoint(&tx, run_id, frame, bytes)?;
         }
         let state = read_epoch(&tx, run_id, frame_key)?.ok_or(Error::Missing("monitor epoch"))?;
         tx.commit()?;

@@ -385,6 +385,8 @@ struct MockHost {
     changed_tag_declaration: Option<OperationPin>,
     response: RefCell<Option<DecisionResponse>>,
     answer_delay_ms: Cell<i64>,
+    /// Runs once while the host is being asked for a decision.
+    during_answer: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl MockHost {
@@ -410,6 +412,7 @@ impl MockHost {
             changed_tag_declaration: None,
             response: RefCell::new(None),
             answer_delay_ms: Cell::new(0),
+            during_answer: RefCell::new(None),
         }
     }
 }
@@ -457,6 +460,9 @@ impl Host for MockHost {
         _prepared: &approval::PreparedDecision,
     ) -> ReduceResult<Option<DecisionResponse>> {
         self.clock.borrow_mut().utc_upper_ms += self.answer_delay_ms.get();
+        if let Some(run) = self.during_answer.take() {
+            run();
+        }
         Ok(self
             .response
             .borrow()
@@ -2897,6 +2903,59 @@ fn expired_unanimous_grant_decision(expires_while_answering: bool) {
     );
     let grant = FrameKey::new("fk1:tag_grant").unwrap();
     assert!(store.grant("run", &grant).unwrap().is_none());
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_grant_issued_by_another_process_during_the_answer_is_replayed() {
+    let dir = tempdir().unwrap();
+    let source = AUTHORITY_WORKFLOW.replace(
+        "grant(policy.owners)",
+        "grant(authority: all of policy.approvers)",
+    );
+    let program = std::rc::Rc::new(compile(dir.path(), &source));
+    let db_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    let new_host = || {
+        MockHost::with_trust(make_trust(
+            "grant_authority",
+            "approvers",
+            &delegated("grant_authority", "approvers"),
+        ))
+    };
+    let host = new_host();
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    let (prepared, _) = approval::inspect(&store, &key).unwrap();
+    let votes = [(MAINTAINER, 4), (SECOND, 5)];
+    host.response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+
+    let winner = new_host();
+    winner
+        .response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+    let won = std::rc::Rc::new(RefCell::new(None));
+    let (other, other_run, result) = (program.clone(), run.clone(), won.clone());
+    host.during_answer.replace(Some(Box::new(move || {
+        let mut store = Store::open(&db_path).unwrap();
+        let outcome = execute_grant(&other, &mut store, &winner, &other_run).unwrap();
+        result.replace(Some(outcome));
+    })));
+
+    let outcome = execute_grant(&program, &mut store, &host, &run).unwrap();
+    assert_eq!(Some(outcome), won.take());
+    assert!(host.during_answer.borrow().is_none());
+    let grant = FrameKey::new("fk1:tag_grant").unwrap();
+    assert!(store.grant("run", &grant).unwrap().is_some());
     assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 0);
 }
 

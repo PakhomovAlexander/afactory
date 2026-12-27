@@ -375,11 +375,12 @@ impl Reducer<'_> {
                     .local_active_deadline(id)
                     .unwrap_or(i64::MAX)
                     .min(record.propagated_deadline_ms);
-                let reduced = if !live || settled_at_ms >= deadline {
-                    Err(Error::Deadline)
-                } else {
-                    reduced
-                };
+                let expired_or_cancelled = settled_at_ms >= deadline
+                    || exec
+                        .host
+                        .cancellation()
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                let reduced = child_completion(reduced, live, expired_or_cancelled)?;
                 let (terminal, status, outputs, summary) = match reduced {
                     Ok(Outcome::Succeeded(outputs)) => {
                         let summary = serde_json::to_string(&outputs)?;
@@ -444,6 +445,20 @@ impl Reducer<'_> {
     }
 }
 
+fn child_completion(
+    reduced: Result<super::Outcome>,
+    live: bool,
+    expired_or_cancelled: bool,
+) -> Result<Result<super::Outcome>> {
+    if expired_or_cancelled {
+        Ok(Err(Error::Deadline))
+    } else if !live || matches!(reduced, Err(Error::Deadline)) {
+        Err(Error::Deadline)
+    } else {
+        Ok(reduced)
+    }
+}
+
 fn finish(
     store: &mut Store,
     exec: &Execution<'_>,
@@ -469,4 +484,25 @@ fn finish(
             other => other.into(),
         })?;
     effects::bind_result(step, serde_json::to_value(completion.outcome)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_deadline_error_stays_resumable_after_a_live_check() {
+        assert!(matches!(
+            child_completion(Err(Error::Deadline), true, false),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            child_completion(Err(Error::Deadline), false, false),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            child_completion(Err(Error::Deadline), true, true),
+            Ok(Err(Error::Deadline))
+        ));
+    }
 }

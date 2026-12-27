@@ -568,9 +568,33 @@ impl Ir {
 }
 
 const IDENTITY_OPCODES: &[&str] = &[
-    "policy", "limits", "memory", "outputs", "context", "monitor", "let", "require", "escalate",
-    "decide", "call", "subflow", "branch", "match", "cleanup", "hook", "parallel", "revise", "for",
-    "for_each", "emit", "yield", "continue", "break", "abort",
+    "policy",
+    "limits",
+    "memory",
+    "outputs",
+    "context",
+    "monitor",
+    "let",
+    "require",
+    "escalate",
+    "decide",
+    "call",
+    "subflow",
+    "branch",
+    "match",
+    "cleanup",
+    "hook",
+    "parallel",
+    "revise",
+    "for",
+    "for_each",
+    "emit",
+    "yield",
+    "continue",
+    "break",
+    "abort",
+    "grant",
+    "obligation",
 ];
 
 fn monitor_operands(value: &Json) -> bool {

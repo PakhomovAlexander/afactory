@@ -2,6 +2,9 @@ use std::{fs, path::Path};
 
 use afl_engine::{
     approval::{self, Error as ApprovalError},
+    migration::{
+        CutoverRequest, MigrationError, TargetRunAdmission, VerificationInput, execute_cutover,
+    },
     reducer::{self, Error, Outcome, Program},
     storage::{DecisionStatus, FrameKey, Store},
 };
@@ -92,8 +95,13 @@ workflow teardown {
   let registered = true
   step unused = branch in.test_trap {
     true => {
-      let trap = in.value + 1
-      emit trap
+      obligation finish(on: always) {
+        let finished = true
+      }
+      obligation trap(on: always) {
+        let overflow = in.value + 1
+      }
+      emit 0
     }
     else => { emit 0 }
   }
@@ -112,16 +120,17 @@ fn run_with_obligations(proceed: bool, bad_checkpoint: bool) -> reducer::Result<
     let header = store.run("seed").unwrap().unwrap();
     store.record_run("test", &header).unwrap();
 
-    let trap_path = program
-        .ir()
-        .opcodes
-        .iter()
-        .find(|op| op.path.ends_with("/trap"))
-        .unwrap()
-        .path
-        .rsplit_once('/')
-        .unwrap()
-        .0;
+    let obligation_path = |name: &str| {
+        program
+            .ir()
+            .opcodes
+            .iter()
+            .find(|op| op.op == "obligation" && op.operands["name"] == name)
+            .unwrap()
+            .path
+            .as_str()
+    };
+    let trap_path = obligation_path("trap");
     let captured = json!({
         "values": {"in": inputs},
         "settled": [],
@@ -135,8 +144,9 @@ fn run_with_obligations(proceed: bool, bad_checkpoint: bool) -> reducer::Result<
         "exit_bench_roots": {},
     });
     // Restore obligations from a completed frame, in registration order.
-    let obligations = [("finish", "registered"), ("trap", trap_path)].map(|(name, path)| {
-        let frame = FrameKey::new(format!("fk1:{name}")).unwrap();
+    let obligations = ["finish", "trap"].map(|name| {
+        let path = obligation_path(name);
+        let frame = FrameKey::new(format!("fk1:{path}")).unwrap();
         store
             .register_obligation("test", name, &frame, "always")
             .unwrap();
@@ -157,7 +167,7 @@ fn run_with_obligations(proceed: bool, bad_checkpoint: bool) -> reducer::Result<
         )
         .unwrap();
     if bad_checkpoint {
-        let frame = FrameKey::new(format!("fk1:{trap_path}/trap")).unwrap();
+        let frame = FrameKey::new(format!("fk1:{trap_path}/overflow")).unwrap();
         store
             .record_checkpoint(
                 "test",
@@ -169,10 +179,9 @@ fn run_with_obligations(proceed: bool, bad_checkpoint: bool) -> reducer::Result<
 
     let result = program.resume(&mut store, "test");
     for (name, settled) in [("trap", false), ("finish", !bad_checkpoint)] {
+        let frame = FrameKey::new(format!("fk1:{}", obligation_path(name))).unwrap();
         assert_eq!(
-            store
-                .obligation_settled("test", &FrameKey::new(format!("fk1:{name}")).unwrap())
-                .unwrap(),
+            store.obligation_settled("test", &frame).unwrap(),
             Some(settled),
         );
     }
@@ -336,6 +345,166 @@ fn a_second_store_handle_restores_the_completed_branch_cleanup() {
         binding_value(&program, &second, "resumed", "fallback_witness"),
         None
     );
+}
+
+#[test]
+fn nested_obligations_drain_after_cleanup_and_after_an_outer_trap() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = BRANCH_CLEANUP_SOURCE
+        .replace(
+            "        let first_witness = first_local + 1",
+            "        obligation from_cleanup(on: always) { let witness = first_local + 1 }",
+        )
+        .replace(
+            "  outputs { picked: picked }",
+            r#"  obligation outer(on: always) {
+    obligation from_trap(on: always) { let witness = true }
+    let trap = in.n + 1
+  }
+  outputs { picked: picked }"#,
+        )
+        .replace("inputs { first: Bool }", "inputs { first: Bool, n: Int }");
+    let program = compile(dir.path(), &source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let check = |store: &Store, run_id: &str| {
+        for name in ["from_cleanup", "from_trap"] {
+            let op = program
+                .ir()
+                .opcodes
+                .iter()
+                .find(|op| op.op == "obligation" && op.operands["name"] == name)
+                .unwrap();
+            let frame = FrameKey::new(format!("fk1:{}", op.path)).unwrap();
+            assert_eq!(
+                store.obligation_settled(run_id, &frame).unwrap(),
+                Some(true)
+            );
+        }
+    };
+    assert!(matches!(
+        program.start(
+            &mut store,
+            "seed",
+            &json!({"first": true, "n": i64::MAX}),
+            &json!({}),
+        ),
+        Err(Error::ObligationUnsettled(name)) if name == "outer"
+    ));
+    check(&store, "seed");
+
+    let header = store.run("seed").unwrap().unwrap();
+    let frame = FrameKey::new("fk1:picked").unwrap();
+    let bytes = store.checkpoint("seed", &frame).unwrap().unwrap();
+    store.record_run("resumed", &header).unwrap();
+    store.record_checkpoint("resumed", &frame, &bytes).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert!(matches!(
+        program.resume(&mut store, "resumed"),
+        Err(Error::ObligationUnsettled(name)) if name == "outer"
+    ));
+    check(&store, "resumed");
+}
+
+#[test]
+fn restart_checks_the_body_of_a_copied_cleanup_registration() {
+    let changed = BRANCH_CLEANUP_SOURCE.replace("first_local + 1", "first_local + 2");
+    let removed = BRANCH_CLEANUP_SOURCE.replace(
+        "      cleanup(on: always) {\n        let first_witness = first_local + 1\n      }\n",
+        "",
+    );
+    for (case, source, compatible) in [
+        ("changed", changed.as_str(), false),
+        ("removed", removed.as_str(), false),
+        ("unchanged", BRANCH_CLEANUP_SOURCE, true),
+    ] {
+        let old_dir = tempfile::tempdir().unwrap();
+        let new_dir = tempfile::tempdir().unwrap();
+        let old = compile(old_dir.path(), BRANCH_CLEANUP_SOURCE);
+        let new = compile(new_dir.path(), source);
+        let mut store = Store::create(old_dir.path().join("store.sqlite")).unwrap();
+        let inputs = json!({"first": true});
+        let empty = json!({});
+        old.start(&mut store, "source", &inputs, &empty).unwrap();
+        new.start(&mut store, "pin-fixture", &inputs, &empty)
+            .unwrap();
+        let old_pin = store.run("source").unwrap().unwrap();
+        let new_pin = store.run("pin-fixture").unwrap().unwrap();
+        let from_step = old
+            .ir()
+            .opcodes
+            .iter()
+            .find(|op| op.path.ends_with("/first_local"))
+            .unwrap()
+            .path
+            .as_str();
+        let frame = FrameKey::new("fk1:picked").unwrap();
+        let branch = store.checkpoint("source", &frame).unwrap().unwrap();
+
+        if case == "removed" {
+            store.record_run("unverified", &new_pin).unwrap();
+            store
+                .record_checkpoint("unverified", &frame, &branch)
+                .unwrap();
+            assert!(
+                matches!(
+                    new.resume(&mut store, "unverified"),
+                    Err(Error::Reference(path)) if path.starts_with("picked/")
+                ),
+                "an absent cleanup opcode must fail at runtime"
+            );
+        }
+
+        let request = CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: old_pin.pin_digest.clone(),
+            new_pin_digest: new_pin.pin_digest.clone(),
+            from_step: from_step.into(),
+            fence_owner_id: "owner".into(),
+        };
+        let result = execute_cutover(
+            &mut store,
+            &request,
+            &VerificationInput {
+                source_run_id: "source",
+                old_pin_digest: &old_pin.pin_digest,
+                new_pin_digest: &new_pin.pin_digest,
+                old_ir: old.ir(),
+                old_pin_bytes: &old_pin.bytes,
+                source_execution: None,
+                new_ir: new.ir(),
+                new_pin_bytes: &new_pin.bytes,
+                from_step,
+                active_fence: None,
+            },
+            TargetRunAdmission::structural("target", new_pin.clone()),
+            100,
+        );
+        if compatible {
+            result.unwrap();
+            assert_eq!(
+                new.resume(&mut store, "target").unwrap(),
+                Outcome::Succeeded(json!({"picked": 41}))
+            );
+            assert_eq!(
+                binding_value(&new, &store, "target", "first_witness"),
+                Some(json!(42))
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(MigrationError::PrefixDivergence { ref detail, .. })
+                        if detail.contains("cleanup registered by checkpoint")
+                ),
+                "{case}: {result:?}"
+            );
+            assert!(store.run("target").unwrap().is_none());
+        }
+    }
 }
 
 #[test]

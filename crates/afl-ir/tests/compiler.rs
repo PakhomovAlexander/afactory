@@ -1675,6 +1675,21 @@ workflow simple_v4 {
 }
 
 #[test]
+fn an_obligation_is_part_of_the_identity_ir() {
+    let artifact = verify(
+        r#"afl 1
+workflow obliged {
+  obligation release(on: always) { let witness = true }
+  outputs { ok: true }
+}
+"#,
+    );
+    let current = serde_json::to_string(&artifact.ir).unwrap();
+    let parsed = afl_ir::Ir::parse_identity(&current).unwrap();
+    assert!(parsed.opcodes.iter().any(|op| op.op == "obligation"));
+}
+
+#[test]
 fn monitor_grant_round_trips_in_ir_v4_and_v3_is_refused() {
     let artifact = verify(include_str!(
         "../../afl-lang/tests/fixtures/podcast-episode.afl"
