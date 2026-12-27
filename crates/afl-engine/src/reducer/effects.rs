@@ -1183,6 +1183,8 @@ impl Reducer<'_> {
             store,
             execution: Some(exec),
             in_teardown,
+            saved_body_call,
+            reconciled_body_call,
             ..
         }) = journal
         else {
@@ -1312,14 +1314,22 @@ impl Reducer<'_> {
                 {
                     call.timeout = call.timeout.min(Duration::from_millis(timeout));
                 }
+                let resuming_body_call = *saved_body_call == Some(&frame);
+                *reconciled_body_call |= resuming_body_call;
                 match adapter.reconcile_with_usage(&call, &effect) {
                     Ok((Observation::Completed(value), usage)) => (value, usage),
-                    Ok((Observation::Unknown | Observation::ReadFailed, _)) => {
+                    Ok((observation @ (Observation::Unknown | Observation::ReadFailed), _)) => {
                         store.note_unknown(&effect.key)?;
                         if let Some((_, EffectState::Completed(bytes))) =
                             store.effect(&effect.key)?
                         {
                             return result(step, &call, serde_json::from_slice(&bytes)?);
+                        }
+                        if resuming_body_call && matches!(observation, Observation::ReadFailed) {
+                            return Err(Error::UncertainDispatch {
+                                frame: frame.as_str().into(),
+                                source: Box::new(Error::WatchReadFailed(frame.as_str().into())),
+                            });
                         }
                         return Err(Error::UnknownOutcome(frame.as_str().into()));
                     }

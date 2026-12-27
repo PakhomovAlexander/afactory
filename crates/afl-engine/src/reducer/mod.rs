@@ -158,6 +158,20 @@ impl Error {
                 | Self::SettlementUnavailable(_)
         )
     }
+
+    fn confirms_unknown_outcome(&self, expected: &FrameKey) -> bool {
+        match self {
+            Self::UnknownOutcome(frame) => frame == expected.as_str(),
+            Self::UncertainDispatch { frame, source } if frame == expected.as_str() => {
+                let refusal = match source.as_ref() {
+                    Self::NotDispatched(source) => source.as_ref(),
+                    source => source,
+                };
+                !refusal.stops_teardown() && !matches!(refusal, Self::WatchReadFailed(_))
+            }
+            _ => false,
+        }
+    }
 }
 
 fn terminal_kind(terminal: &Result<Control>) -> &'static str {
@@ -488,16 +502,22 @@ impl Program {
             pending_barrier_commit: None,
             in_teardown: false,
             failed_call: None,
+            saved_body_call: saved_body_failure
+                .as_ref()
+                .and_then(|(frame, _)| frame.as_ref()),
+            reconciled_body_call: false,
         });
         let reducer = Reducer::default();
         let mut first_failure = None;
         let mut failures = Vec::new();
         let mut terminal = reducer.block(&ops, "", &mut state, &mut journal);
+        let entry = journal.as_ref().expect("run journal");
         if let Err(error) = &terminal
             && error.stops_teardown()
-            && !matches!(error, Error::Store(_))
             && let Some((Some(frame), message)) = &saved_body_failure
-            && journal.as_ref().expect("run journal").failed_call.as_ref() == Some(frame)
+            && entry.failed_call.as_ref() == Some(frame)
+            && entry.reconciled_body_call
+            && error.confirms_unknown_outcome(frame)
         {
             terminal = Err(Error::TeardownFailure {
                 frame: frame.clone(),
@@ -1265,6 +1285,8 @@ struct Journal<'a, 'host> {
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
     in_teardown: bool,
     failed_call: Option<FrameKey>,
+    saved_body_call: Option<&'a FrameKey>,
+    reconciled_body_call: bool,
 }
 
 impl Journal<'_, '_> {
@@ -3586,6 +3608,8 @@ workflow fold_roots {
             pending_barrier_commit: None,
             in_teardown: false,
             failed_call: None,
+            saved_body_call: None,
+            reconciled_body_call: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
@@ -3613,6 +3637,8 @@ workflow fold_roots {
             pending_barrier_commit: None,
             in_teardown: false,
             failed_call: None,
+            saved_body_call: None,
+            reconciled_body_call: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)
