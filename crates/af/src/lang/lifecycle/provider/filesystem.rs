@@ -4445,7 +4445,9 @@ for bad_req in (
         let target = tempfile::tempdir().unwrap();
         let ok_blob = digest(b"ok");
         fs::write(
-            artifacts.path().join(ok_blob.strip_prefix("sha256:").unwrap()),
+            artifacts
+                .path()
+                .join(ok_blob.strip_prefix("sha256:").unwrap()),
             b"ok",
         )
         .unwrap();

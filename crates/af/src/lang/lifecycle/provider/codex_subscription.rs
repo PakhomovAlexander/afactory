@@ -863,9 +863,7 @@ fn is_disallowed_code_mode_primitive_name(name: &str) -> bool {
         "http",
         "fetch",
     ];
-    WRITE_OR_EGRESS_KEYWORDS
-        .iter()
-        .any(|kw| lower.contains(kw))
+    WRITE_OR_EGRESS_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 fn detect_code_mode_write_primitive(item: &Value) -> Option<String> {
@@ -876,7 +874,14 @@ fn detect_code_mode_write_primitive(item: &Value) -> Option<String> {
     {
         return Some("code_mode_execution:file_change".into());
     }
-    for key in ["tool", "tool_name", "primitive", "operation", "name", "action"] {
+    for key in [
+        "tool",
+        "tool_name",
+        "primitive",
+        "operation",
+        "name",
+        "action",
+    ] {
         if let Some(name) = item.get(key).and_then(Value::as_str)
             && is_disallowed_code_mode_primitive_name(name)
         {
@@ -891,7 +896,14 @@ fn detect_code_mode_write_primitive(item: &Value) -> Option<String> {
                 {
                     return Some(format!("code_mode_execution:{name}"));
                 }
-                for key in ["tool", "tool_name", "primitive", "operation", "name", "action"] {
+                for key in [
+                    "tool",
+                    "tool_name",
+                    "primitive",
+                    "operation",
+                    "name",
+                    "action",
+                ] {
                     if let Some(name) = entry.get(key).and_then(Value::as_str)
                         && is_disallowed_code_mode_primitive_name(name)
                     {
@@ -1444,7 +1456,10 @@ fn transcript_classifies_disallowed_items_and_code_mode_writes_and_preserves_usa
             r#"{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":30}}"#,
         );
         let parsed = Transcript::parse(jsonl.as_bytes(), true);
-        assert!(!parsed.invalid, "item_type={item_type} must not mark invalid");
+        assert!(
+            !parsed.invalid,
+            "item_type={item_type} must not mark invalid"
+        );
         assert!(parsed.completed);
         assert_eq!(parsed.disallowed_tool.as_deref(), Some(item_type));
         assert_eq!(parsed.usage, Some((120, 30)));
