@@ -81,8 +81,10 @@ fn failing_drain_hook_does_not_skip_later_hooks() {
         .unwrap();
     with_witness[witness.path.as_str()] = json!({ "error": "read_failed" });
     let report = simulate(&ir, with_witness, "escalated");
-    assert!(report.passed, "{:?}", report.failure_summary());
+    assert!(!report.passed, "the later drain failure must be recorded");
     assert_eq!(report.detail(), Some("drain fixture value differs"));
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["failures"][0]["code"], "E0804");
 
     let report = simulate(&ir, mocks, "escalated");
     assert!(!report.passed, "the later drain hook must require its mock");
@@ -115,6 +117,178 @@ fn workflow_step_hooks_do_not_run_during_teardown() {
     hook.operands = json!({ "on": "always" });
     let report = simulate(&ir, mocks, "succeeded");
     assert!(report.passed, "{:?}", report.failure_summary());
+}
+
+#[test]
+fn step_cancellation_and_escalation_do_not_fire_error_hooks() {
+    for (action, status) in [("cancel", "cancelled"), ("escalate", "escalated")] {
+        let source = DRAIN_WORKFLOW
+            .replace(
+                "  limits",
+                "  inputs { items: List<Text> = [\"a\"] }\n  limits",
+            )
+            .replace("on_drain()", "on_error(target: work)")
+            .replace(
+                "ENDING",
+                &format!(
+                    r#"step work = for item in in.items acc kept: Text = "" with (max_items: 1) {{
+    require false else {action}("original")
+    emit kept + item
+  }}"#
+                ),
+            );
+        let ir = compile("hooks.afl", &source).unwrap().ir;
+        let reply = json!({ "found": true, "value": { "some": "mocked" }, "version": 1 });
+        let report = simulate(&ir, hook_mock(&ir, reply), status);
+        assert_eq!(report.detail(), Some("original"));
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(report["status"], status);
+        let hook_calls = report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["step"] == "finish/read")
+            .count();
+        assert_eq!(hook_calls, 0, "{action}");
+    }
+}
+
+#[test]
+fn drain_budget_failure_preserves_a_prior_terminal_outcome() {
+    let source = r#"afl 1
+workflow drain_bound {
+  inputs { items: List<Text> = ["a", "b"] }
+  hook finish on_drain() for drain_bound {
+    step work = for item in in.items acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }
+  ENDING
+}
+"#;
+    for (ending, status) in [
+        (r#"require false else cancel("original")"#, "cancelled"),
+        ("", "failed"),
+    ] {
+        let ir = compile("hooks.afl", &source.replace("ENDING", ending))
+            .unwrap()
+            .ir;
+        let report = simulate(&ir, json!({}), status);
+        if ending.is_empty() {
+            assert!(report.passed, "{:?}", report.failure_summary());
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["error_code"], "E0701");
+        } else {
+            assert_eq!(report.detail(), Some("original"));
+            let report = serde_json::to_value(report).unwrap();
+            assert_eq!(report["status"], "cancelled");
+            assert!(report["reason"].is_null());
+            assert!(report["error_code"].is_null());
+            assert_eq!(report["failures"][0]["code"], "E0701");
+        }
+    }
+}
+
+#[test]
+fn drain_reports_both_its_failure_and_a_crossed_wall_limit() {
+    let mut ir = drain_ir(r#"require false else cancel("original")"#);
+    let limits = ir
+        .opcodes
+        .iter_mut()
+        .find(|op| op.path == "$limits")
+        .unwrap();
+    limits.operands["max_active_wall_ms"] = json!(1);
+    let mocks = hook_mock(&ir, json!({ "error": "read_failed", "latency_ms": 2 }));
+    let report = simulate(&ir, mocks, "cancelled");
+    assert_eq!(report.detail(), Some("original"));
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["status"], "cancelled");
+    assert!(report["error_code"].is_null());
+    assert_eq!(report["failures"][0]["code"], "E0804");
+    assert_eq!(report["failures"][1]["code"], "E0701");
+}
+
+#[test]
+fn drain_diagnostics_remain_visible_after_a_cleanup_budget_failure() {
+    let source = DRAIN_WORKFLOW
+        .replace(
+            "  limits",
+            "  inputs { items: List<Text> = [\"a\", \"b\"] }\n  limits",
+        )
+        .replace(
+            "ENDING",
+            r#"cleanup(on: always) {
+    step work = for item in in.items acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }"#,
+        );
+    let ir = compile("hooks.afl", &source).unwrap().ir;
+    let report = serde_json::to_value(simulate(&ir, json!({}), "failed")).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_code"], "E0701");
+    assert_eq!(report["failures"][0]["code"], "E0803");
+}
+
+#[test]
+fn hooks_declared_inside_hook_bodies_are_not_registered() {
+    let source = r#"afl 1
+subflow identity(value: Text) -> Text { emit value }
+workflow nested_hooks {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  hook starting on_step_start(target: work) for nested_hooks {
+    step read = call kv.get(key: "start", timeout: 1s)
+    hook nested on_drain() for nested_hooks {
+      step unexpected = call kv.get(key: "nested", timeout: 1s)
+    }
+  }
+  step work = call identity(value: "done")
+}
+"#;
+    let ir = compile("hooks.afl", source).unwrap().ir;
+    let mocks = hook_mock(&ir, json!({ "found": false, "value": null, "version": 0 }));
+    let report = simulate(&ir, mocks, "succeeded");
+    assert!(report.passed, "{:?}", report.failure_summary());
+}
+
+#[test]
+fn drain_runs_once_before_cleanup() {
+    let source = DRAIN_WORKFLOW.replace("ENDING", "").replace(
+        "  hook finish",
+        r#"  cleanup(on: always) {
+    step release = call kv.get(key: "cleanup", timeout: 1s)
+  }
+  hook finish"#,
+    );
+    let ir = compile("hooks.afl", &source).unwrap().ir;
+    let cleanup = ir
+        .opcodes
+        .iter()
+        .find(|op| op.path.ends_with("/release"))
+        .unwrap();
+    let reply = json!({ "found": true, "value": { "some": "mocked" }, "version": 1 });
+    let mut mocks = hook_mock(&ir, reply.clone());
+    mocks[cleanup.path.as_str()] = reply;
+    let report = simulate(&ir, mocks, "succeeded");
+    assert!(report.passed, "{:?}", report.failure_summary());
+    let report = serde_json::to_value(report).unwrap();
+    let events: Vec<_> = report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["step"] == "finish/read" || event["step"] == cleanup.path.as_str())
+        .collect();
+    let kind = &events.first().expect("teardown calls")["kind"];
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|event| &event["kind"] == kind)
+        .map(|event| event["step"].as_str().unwrap())
+        .collect();
+    assert_eq!(calls, ["finish/read", cleanup.path.as_str()]);
 }
 
 #[test]
@@ -194,6 +368,81 @@ fn drain_preserves_existing_outcomes_and_reasons() {
     let report = simulate(&ir, mocks, "failed");
     assert!(report.passed, "{:?}", report.failure_summary());
     assert_eq!(report.detail(), original.detail());
+}
+
+#[test]
+fn later_exhaust_hooks_share_target_filter_and_capture_rules() {
+    let source = r#"afl 1
+import "@af/calendar@1" as cal
+workflow forward_exhaust {
+  inputs { enabled: Bool = true }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  let ready = "targeted"
+  TRIGGER
+  let late = "late"
+  hook targeted on_exhaust(target: search) for forward_exhaust {
+    step read = call kv.get(key: ready, timeout: 1s)
+  }
+  hook unfiltered on_exhaust() for forward_exhaust {
+    step read = call kv.get(key: "unfiltered", timeout: 1s)
+  }
+  hook filtered on_exhaust(in.enabled) for forward_exhaust {
+    step read = call kv.get(key: "filtered", timeout: 1s)
+  }
+  hook missing_capture on_exhaust(target: search) for forward_exhaust {
+    step read = call kv.get(key: late, timeout: 1s)
+  }
+}
+"#;
+    let revise = r#"step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#;
+    let monitor = r#"monitor search {
+    watch: cal.event_status@1(event_id: "observed", timeout: 1s)
+    mode: on_tick
+    every: 1s
+    max_events: 1
+    on_exhaust: cancel("exhausted")
+  }"#;
+    for (trigger, status) in [(revise, "succeeded"), (monitor, "cancelled")] {
+        for enabled in [false, true] {
+            let source = source
+                .replace("TRIGGER", trigger)
+                .replace("Bool = true", &format!("Bool = {enabled}"));
+            let mut ir = compile("hooks.afl", &source).unwrap().ir;
+            let reply = json!({ "found": false, "value": null, "version": 0 });
+            let mut mocks = json!({ "targeted/read": &reply, "unfiltered/read": &reply });
+            if enabled {
+                mocks["filtered/read"] = reply;
+            }
+            if let Some(watch) = ir.opcodes.iter_mut().find(|op| op.op == "monitor") {
+                // This fixture only needs a successful poll to reach exhaustion.
+                watch.operands["watch"]["return_type"] =
+                    json!({ "kind": "scalar", "value": "Int" });
+                mocks["search@0"] = json!({ "value": 0 });
+            }
+            let report = simulate(&ir, mocks, status);
+            assert!(report.passed, "{:?}", report.failure_summary());
+            let report = serde_json::to_value(report).unwrap();
+            let events = report["events"].as_array().unwrap();
+            for (step, fired) in [
+                ("targeted/read", true),
+                ("unfiltered/read", true),
+                ("filtered/read", enabled),
+                ("missing_capture/read", false),
+            ] {
+                assert_eq!(
+                    events.iter().any(|event| event["step"] == step),
+                    fired,
+                    "{status}, enabled={enabled}: {step}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

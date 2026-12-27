@@ -3043,6 +3043,25 @@ workflow parent_wf {{
         &ok.replace("child_max_wall: 600s", "child_max_wall: 60s"),
         "E0701",
     );
+
+    let overflow = ok.replace(
+        "child_admission_wait: 60s",
+        "child_admission_wait: 18446744073709551615ms",
+    );
+    for (source, message) in [
+        (
+            overflow.replace("max_wall: 690s", "max_wall: 119s"),
+            "max_active_wall (120000ms) exceeds max_wall (119000ms)",
+        ),
+        (
+            overflow,
+            "wall wait bound overflow with max_active_wall 120000ms and max_wall 690000ms",
+        ),
+    ] {
+        let errors = compile("test.afl", &source).unwrap_err();
+        assert_eq!(errors.diagnostics[0].code, "E0701", "{errors:#?}");
+        assert_eq!(errors.diagnostics[0].message, message);
+    }
 }
 
 #[test]
@@ -3275,6 +3294,88 @@ workflow drain_epochs {
     reject(
         &source.replace("max_active_wall: 1m", "max_active_wall: 5s"),
         "E0701",
+    );
+}
+
+#[test]
+fn targeted_exhaust_hooks_charge_each_possible_target_execution() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow exhaust_epochs {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 2s, max_wall: 2s }
+  hook exhausted on_exhaust(target: search) for exhaust_epochs {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step batch = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(source);
+}
+
+#[test]
+fn targeted_exhaust_hooks_add_bounds_for_all_matching_targets() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow exhaust_targets {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 4s, max_wall: 4s }
+  hook exhausted on_exhaust(target: search) for exhaust_targets {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step first = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+  step second = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 4s", "max_active_wall: 3999ms"),
+        "E0701",
+    );
+    verify(source);
+}
+
+#[test]
+fn subflow_exhaust_hook_bound_ignores_targets_outside_the_subflow() {
+    verify(
+        r#"afl 1
+import "@std/notify@1" as notify
+subflow scoped() -> Int {
+  limits { max_active_wall: 1s, max_wall: 1s }
+  hook exhausted on_exhaust(target: search) for scoped_exhaust {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  emit search.count
+}
+workflow scoped_exhaust {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  step result = call scoped()
+}
+"#,
     );
 }
 

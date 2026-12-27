@@ -431,12 +431,10 @@ impl Program {
         admission: Option<&approval::Admission<'_>>,
         execution: Option<&execution::Execution<'_>>,
     ) -> Result<Outcome> {
-        if self
-            .ir
-            .opcodes
-            .iter()
-            .any(|op| op.op == "hook" && op.operands["event"] == "on_budget_threshold")
-        {
+        if self.ir.opcodes.iter().any(|op| {
+            (op.op == "hook" && op.operands["event"] == "on_budget_threshold")
+                || (op.op == "decide" && op.path.rsplit('/').next() == Some("$budget_pause"))
+        }) {
             return Err(Error::Unavailable("on_budget_threshold".into()));
         }
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
@@ -2151,16 +2149,7 @@ impl Reducer<'_> {
                 _ => return Err(Error::Invalid("revise exit")),
             }
         }
-        let target_name = path.rsplit('/').next().unwrap_or(path);
-        let trigger_frame = state.frame(path)?;
-        self.fire_hooks(
-            ops,
-            "on_exhaust",
-            target_name,
-            &trigger_frame,
-            state,
-            journal,
-        )?;
+        self.fire_revise_exhaust_hooks(ops, path, state, journal)?;
         match string(&args["on_exhaust"])? {
             "emit_state" => {
                 state.exit_bench_roots.clear();
@@ -2191,6 +2180,62 @@ impl Reducer<'_> {
                 )
             }
         }
+    }
+
+    fn fire_revise_exhaust_hooks(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        let (parent, target) = path.rsplit_once('/').unwrap_or(("", path));
+        let trigger = state.frame(path)?;
+        let Some(entry) = journal
+            .as_mut()
+            .filter(|_| state.hook_trigger.is_none() && state.decision_hook.is_none())
+        else {
+            return self.fire_hooks(ops, "on_exhaust", target, &trigger, state, journal);
+        };
+        let registered = entry.event_hooks.len();
+        for hook in ops.iter().skip_while(|op| op.path != path).skip(1) {
+            if hook.opcode == "hook"
+                && hook.operands["event"] == "on_exhaust"
+                && hook.path.rsplit_once('/').map_or("", |(parent, _)| parent) == parent
+                && hook.operands["target"]
+                    .as_str()
+                    .is_none_or(|name| name == target)
+                && Ir::exhaust_hook_captures_bound(
+                    hook.path,
+                    ops.iter().map(|op| (op.path, op.operands)),
+                    |binding| state.values.contains_key(binding),
+                )
+            {
+                entry
+                    .event_hooks
+                    .push((hook.path.into(), "on_exhaust".into(), state.clone()));
+            }
+        }
+        // Exhaustion can see later sibling hooks whose captures are already bound.
+        let ops: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|op| {
+                op.opcode != "hook"
+                    || op.operands["event"] != "on_exhaust"
+                    || entry
+                        .event_hooks
+                        .iter()
+                        .any(|(path, _, _)| path.as_str() == op.path)
+            })
+            .collect();
+        let result = self.fire_hooks(&ops, "on_exhaust", target, &trigger, state, journal);
+        journal
+            .as_mut()
+            .expect("run journal")
+            .event_hooks
+            .truncate(registered);
+        result
     }
 
     fn for_fold(

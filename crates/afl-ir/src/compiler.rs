@@ -648,6 +648,13 @@ impl<'s> Compiler<'s> {
         )?;
         let active = duration(required(props, "max_active_wall", limit_span, "E0701")?)?;
         let wall = duration(required(props, "max_wall", limit_span, "E0701")?)?;
+        if active > wall {
+            return Err(error(
+                "E0701",
+                limit_span,
+                format!("max_active_wall ({active}ms) exceeds max_wall ({wall}ms)"),
+            ));
+        }
         let max_subrun_depth = props
             .get("max_subrun_depth")
             .map(|value| {
@@ -815,14 +822,15 @@ impl<'s> Compiler<'s> {
             .checked_add(bound.child_admission_wait_ms)
             .and_then(|v| v.checked_add(bound.child_suspended_ms))
             .and_then(|v| v.checked_add(bound.parent_slot_reacquire_wait_ms))
-            .ok_or_else(|| error("E0701", limit_span, "wall wait bound overflow"))?;
-        if active > wall {
-            return Err(error(
-                "E0701",
-                limit_span,
-                format!("max_active_wall ({active}ms) exceeds max_wall ({wall}ms)"),
-            ));
-        }
+            .ok_or_else(|| {
+                error(
+                    "E0701",
+                    limit_span,
+                    format!(
+                        "wall wait bound overflow with max_active_wall {active}ms and max_wall {wall}ms"
+                    ),
+                )
+            })?;
         if active < bound.active_ms
             || active
                 .checked_add(total_wait_ms)
@@ -870,6 +878,27 @@ impl<'s> Compiler<'s> {
             return Ok(bound);
         }
         let step_count = bound.steps;
+        let loop_epochs = |path: &str| {
+            self.opcodes
+                .iter()
+                .filter(|parent| {
+                    matches!(parent.op.as_str(), "for_each" | "for" | "revise")
+                        && path
+                            .strip_prefix(&parent.path)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                        && (prefix.is_empty()
+                            || parent
+                                .path
+                                .strip_prefix(prefix)
+                                .is_some_and(|tail| tail.starts_with('/')))
+                })
+                .try_fold(1u64, |count, parent| {
+                    let epochs = parent.operands["upper_bound"]
+                        .as_u64()
+                        .expect("compiled loop bound");
+                    count.checked_mul(epochs)
+                })
+        };
         for op in self.opcodes.iter().filter(|op| {
             op.op == "hook"
                 && (prefix.is_empty()
@@ -910,19 +939,33 @@ impl<'s> Compiler<'s> {
                 }
                 ("on_budget_threshold", _) => 1,
                 ("on_exhaust", Some(target)) => {
-                    if workflow.is_some()
-                        && !self.opcodes.iter().any(|op| {
-                            matches!(op.op.as_str(), "monitor" | "revise" | "grant")
-                                && op.path.rsplit('/').next() == Some(target)
-                        })
-                    {
+                    let mut fires = None::<u64>;
+                    let overflow = || error("E0701", span, "exhaust hook firing bound overflows");
+                    for target in self.opcodes.iter().filter(|op| {
+                        matches!(op.op.as_str(), "monitor" | "revise" | "grant")
+                            && op.path.rsplit('/').next() == Some(target)
+                            && (prefix.is_empty()
+                                || op
+                                    .path
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|tail| tail.starts_with('/')))
+                    }) {
+                        let epochs = loop_epochs(&target.path).ok_or_else(overflow)?;
+                        fires = Some(
+                            fires
+                                .unwrap_or(0)
+                                .checked_add(epochs)
+                                .ok_or_else(overflow)?,
+                        );
+                    }
+                    if workflow.is_some() && fires.is_none() {
                         return Err(error(
                             "E0301",
                             span,
                             "on_exhaust hook target must identify a monitor, revise or grant",
                         ));
                     }
-                    1
+                    fires.unwrap_or(1)
                 }
                 (_, target) => {
                     if workflow.is_some()
@@ -940,30 +983,9 @@ impl<'s> Compiler<'s> {
             // An iteration can register a drain hook even if it executes no
             // calls of its own. Account for every enclosing loop's epochs.
             let fires = if event == "on_drain" {
-                let registrations = self
-                    .opcodes
-                    .iter()
-                    .filter(|parent| {
-                        matches!(parent.op.as_str(), "for_each" | "for" | "revise")
-                            && op
-                                .path
-                                .strip_prefix(&parent.path)
-                                .is_some_and(|tail| tail.starts_with('/'))
-                            && (prefix.is_empty()
-                                || parent
-                                    .path
-                                    .strip_prefix(prefix)
-                                    .is_some_and(|tail| tail.starts_with('/')))
-                    })
-                    .try_fold(1u64, |count, parent| {
-                        let epochs = parent.operands["upper_bound"]
-                            .as_u64()
-                            .expect("compiled loop bound");
-                        count.checked_mul(epochs)
-                    })
-                    .ok_or_else(|| {
-                        error("E0701", span, "drain hook registration bound overflows")
-                    })?;
+                let registrations = loop_epochs(&op.path).ok_or_else(|| {
+                    error("E0701", span, "drain hook registration bound overflows")
+                })?;
                 fires.max(registrations)
             } else {
                 fires
@@ -971,6 +993,37 @@ impl<'s> Compiler<'s> {
             bound = bound.add(self.hook_bounds[&op.path].multiply(fires, span)?, span)?;
         }
         Ok(bound)
+    }
+}
+
+impl Ir {
+    /// Check whether a forward exhaustion hook can capture its external bindings.
+    pub fn exhaust_hook_captures_bound<'a>(
+        hook: &str,
+        opcodes: impl IntoIterator<Item = (&'a str, &'a Json)>,
+        bound: impl Fn(&str) -> bool,
+    ) -> bool {
+        fn within(path: &str, parent: &str) -> bool {
+            path.strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with('/'))
+        }
+        fn references_bound(value: &Json, hook: &str, bound: &impl Fn(&str) -> bool) -> bool {
+            if let Some(path) = value.get("ref").and_then(Json::as_str) {
+                let root = path.split('.').next().unwrap_or(path);
+                return within(root, hook) || root.starts_with("$expression") || bound(root);
+            }
+            match value {
+                Json::Object(fields) => fields
+                    .iter()
+                    .all(|(key, value)| key == "literal" || references_bound(value, hook, bound)),
+                Json::Array(items) => items.iter().all(|item| references_bound(item, hook, bound)),
+                _ => true,
+            }
+        }
+        opcodes
+            .into_iter()
+            .filter(|(path, _)| *path == hook || within(path, hook))
+            .all(|(_, operands)| references_bound(operands, hook, &bound))
     }
 }
 

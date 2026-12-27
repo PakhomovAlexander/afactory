@@ -442,42 +442,23 @@ impl<'a> Execution<'a> {
         let mut result = self.block("", &mut scope).await.map(|_| ());
         let drain_hooks = std::mem::take(&mut self.shared.borrow_mut().drain_hooks);
         self.hooks.clear();
+        let limits_before_drain = self.check_limits().is_ok();
+        let mut drain_exceeded_limits = false;
         for hook in drain_hooks {
             self.hooks.push(hook);
             let drain = self
                 .fire_hooks("on_drain", &self.plan.ir.workflow_id, None)
                 .await;
             self.hooks.clear();
-            let drain = match drain {
-                Err(Stop::Invalid(failure)) => {
-                    // A later terminal outcome can supersede the status, but the case still fails.
-                    let code = FailureCode::Diagnostic(failure.code.into());
-                    self.shared.borrow_mut().report.failures.push(failure);
-                    Err(Stop::Terminal {
-                        status: Status::Failed,
-                        reason: None,
-                        detail: None,
-                        code: Some(code),
-                    })
-                }
-                drain => drain,
-            };
-            // Preserve the first ordinary terminal outcome, including connector failures.
-            if result.is_ok()
-                || matches!(drain, Err(Stop::AmbiguousEffect(_)))
-                || matches!(
-                    drain,
-                    Err(Stop::Terminal {
-                        code: Some(FailureCode::Budget),
-                        ..
-                    })
-                )
+            if let Err(error) = drain {
+                self.record_drain_failure(&mut result, error);
+            }
+            if limits_before_drain
+                && !drain_exceeded_limits
+                && let Err(error) = self.check_limits()
             {
-                if let Err(Stop::Invalid(failure)) = result {
-                    self.shared.borrow_mut().report.failures.push(failure);
-                    result = Ok(());
-                }
-                result = select_result(result, drain);
+                drain_exceeded_limits = true;
+                self.record_drain_failure(&mut result, error);
             }
         }
         loop {
@@ -490,10 +471,53 @@ impl<'a> Execution<'a> {
             result = select_result(result, outcome.map(|_| ()));
         }
         self.in_hook = false;
-        select_result(result, self.check_limits())?;
+        // A wall limit crossed during drain has already been recorded.
+        if drain_exceeded_limits {
+            result?;
+        } else {
+            select_result(result, self.check_limits())?;
+        }
         self.shared.borrow_mut().report.outputs =
             scope.remove("$outputs").map_or_else(Object::new, object);
         Ok(())
+    }
+
+    fn record_drain_failure(&self, result: &mut StepResult<()>, error: Stop) {
+        if result.is_ok() {
+            *result = Err(match error {
+                Stop::Invalid(failure) => {
+                    let code = FailureCode::Diagnostic(failure.code.into());
+                    self.shared.borrow_mut().report.failures.push(failure);
+                    Stop::Terminal {
+                        status: Status::Failed,
+                        reason: None,
+                        detail: None,
+                        code: Some(code),
+                    }
+                }
+                error => error,
+            });
+            return;
+        }
+        let failure = match error {
+            Stop::Invalid(failure) => failure,
+            Stop::Terminal {
+                code: Some(FailureCode::Budget),
+                detail,
+                ..
+            } => fail("E0701", detail.unwrap_or_default()),
+            Stop::Terminal {
+                code: Some(FailureCode::Diagnostic(code) | FailureCode::Connector(code)),
+                detail,
+                ..
+            } => fail(
+                "E0804",
+                format!("drain hook failed ({code}): {}", detail.unwrap_or_default()),
+            ),
+            Stop::AmbiguousEffect(frame) => fail("E0804", format!("{frame}: AmbiguousEffect")),
+            Stop::Terminal { code: None, .. } | Stop::OptionalExpired(_) => return,
+        };
+        self.shared.borrow_mut().report.failures.push(failure);
     }
 
     // Gate 6 permits no limits opcode only for a zero-bound workflow.
@@ -707,6 +731,13 @@ impl<'a> Execution<'a> {
                     return Ok(flow);
                 }
                 Err(expiry @ Stop::OptionalExpired(_)) => return Err(expiry),
+                Err(
+                    exit @ Stop::Terminal {
+                        status: Status::Cancelled | Status::Escalated,
+                        code: None,
+                        ..
+                    },
+                ) => return Err(exit),
                 Err(error) => error,
             };
             if let Err(hook_error) = self.fire_hooks("on_error", name, None).await {
@@ -737,6 +768,9 @@ impl<'a> Execution<'a> {
         let value = match op.op.as_str() {
             "policy" | "limits" | "memory" => return Ok(Flow::Next),
             "hook" => {
+                if self.in_hook {
+                    return Ok(Flow::Next);
+                }
                 let drain = args["event"] == "on_drain";
                 let hook = Hook {
                     op,
@@ -1082,13 +1116,34 @@ impl<'a> Execution<'a> {
         name: &str,
         scope: &Object,
     ) -> StepResult<()> {
-        // Include matching hooks declared later in the same block.
+        if self.in_hook {
+            return Ok(());
+        }
+        // Later hooks in the same block can fire with the trigger's current bindings.
         let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
         let registered_before = self.hooks.len();
-        for sibling in self.plan.blocks.get(parent).into_iter().flatten().copied() {
+        for sibling in self
+            .plan
+            .blocks
+            .get(parent)
+            .into_iter()
+            .flatten()
+            .skip_while(|sibling| sibling.path != path)
+            .skip(1)
+            .copied()
+        {
+            let target = sibling.operands["target"].as_str();
             if sibling.op == "hook"
                 && sibling.operands["event"] == "on_exhaust"
-                && sibling.operands["target"].as_str() == Some(name)
+                && target.is_none_or(|target| target == name)
+                && Ir::exhaust_hook_captures_bound(
+                    &sibling.path,
+                    self.plan
+                        .ops
+                        .values()
+                        .map(|op| (op.path.as_str(), &op.operands)),
+                    |binding| scope.contains_key(binding),
+                )
                 && !self.hooks.iter().any(|hook| hook.op.path == sibling.path)
             {
                 self.hooks.push(Hook {

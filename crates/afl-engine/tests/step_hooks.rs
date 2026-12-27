@@ -375,6 +375,86 @@ workflow unsupported_hook {
 }
 
 #[test]
+fn refuses_budget_pauses_before_any_step_and_accepts_notify() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"afl 1
+subflow identity(value: Text) -> Text { emit value }
+workflow budget_threshold {
+  step earlier = call identity(value: "ran")
+  limits {
+    max_wall: 2m
+    max_active_wall: 1m
+    max_cost_usd: 1
+    on_budget_threshold: { percent: 85, action: notify }
+  }
+  outputs { earlier: earlier }
+}
+"#;
+    let pause = source.replace(
+        "action: notify",
+        "action: pause_for_decide, quorum: 1 of policy.owners, expires: 1s",
+    );
+    let program = compile(dir.path(), &pause);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let empty = json!({});
+    assert!(matches!(
+        program.start(&mut store, "pause", &empty, &empty),
+        Err(Error::Unavailable(event)) if event == "on_budget_threshold"
+    ));
+    assert!(!checkpointed(&store, "pause", "fk1:earlier"));
+
+    let program = compile(dir.path(), source);
+    assert_eq!(
+        program.start(&mut store, "notify", &empty, &empty).unwrap(),
+        Outcome::Succeeded(json!({"earlier": "ran"}))
+    );
+    assert!(checkpointed(&store, "notify", "fk1:earlier"));
+}
+
+#[test]
+fn forward_exhaust_hooks_use_bindings_available_at_the_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow forward_exhaust {
+  inputs { enabled: Bool }
+  let ready = "ready"
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  let late = "late"
+  hook targeted on_exhaust(target: search) for forward_exhaust { let marker = ready }
+  hook unfiltered on_exhaust() for forward_exhaust { let marker = ready }
+  hook filtered on_exhaust(in.enabled) for forward_exhaust { let marker = ready }
+  hook missing_capture on_exhaust(target: search) for forward_exhaust { let marker = late }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    for (run, enabled) in [("enabled", true), ("disabled", false)] {
+        assert_eq!(
+            program
+                .start(&mut store, run, &json!({"enabled": enabled}), &json!({}))
+                .unwrap(),
+            Outcome::Succeeded(json!({}))
+        );
+        for (hook, fired) in [
+            ("targeted", true),
+            ("unfiltered", true),
+            ("filtered", enabled),
+            ("missing_capture", false),
+        ] {
+            assert_eq!(
+                checkpointed(&store, run, &format!("fk1:search/$hook/{hook}/marker")),
+                fired,
+                "{hook}"
+            );
+        }
+    }
+}
+
+#[test]
 fn completion_hooks_fire_for_steps_inside_a_subflow() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
