@@ -35,6 +35,10 @@ use expression::{array, boolean};
 pub use replay::SourceExecution;
 pub(crate) use replay::VERIFY_GOAL;
 
+pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
+    opcode == "decide" || opcode == "grant" && !operands["authority"]["all_of"].is_null()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid {0} in AFL execution")]
@@ -925,20 +929,20 @@ impl Checkpoint {
 
 pub(crate) fn check_structural_checkpoint(
     bytes: &[u8],
-) -> Result<impl Iterator<Item = (String, &'static str)>> {
+) -> Result<impl Iterator<Item = (String, &'static str, Option<FrameKey>)>> {
     let checkpoint = Checkpoint::decode(bytes)?;
     let cleanups = checkpoint
         .cleanups
         .into_iter()
-        .map(|cleanup| (cleanup.path, "cleanup"));
+        .map(|cleanup| (cleanup.path, "cleanup", None));
     let obligations = checkpoint
         .obligations
         .into_iter()
-        .map(|obligation| (obligation.path, "obligation"));
+        .map(|obligation| (obligation.path, "obligation", Some(obligation.frame)));
     let drain_hooks = checkpoint
         .drain_hooks
         .into_iter()
-        .map(|hook| (hook.path, "hook"));
+        .map(|hook| (hook.path, "hook", None));
     Ok(cleanups.chain(obligations).chain(drain_hooks))
 }
 

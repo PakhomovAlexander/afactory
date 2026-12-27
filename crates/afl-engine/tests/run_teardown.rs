@@ -4,6 +4,7 @@ use afl_engine::{
     approval::{self, Error as ApprovalError},
     migration::{
         CutoverRequest, MigrationError, TargetRunAdmission, VerificationInput, execute_cutover,
+        verify_migration,
     },
     reducer::{self, Error, Outcome, Program},
     storage::{DecisionStatus, FrameKey, Store},
@@ -414,14 +415,24 @@ fn restart_checks_the_body_of_a_copied_cleanup_registration() {
         "      cleanup(on: always) {\n        let first_witness = first_local + 1\n      }\n",
         "",
     );
+    let with_obligation = BRANCH_CLEANUP_SOURCE.replace(
+        "      emit first_local",
+        "      obligation finish(on: always) { let finished = true }\n      emit first_local",
+    );
     for (case, source, compatible) in [
         ("changed", changed.as_str(), false),
         ("removed", removed.as_str(), false),
         ("unchanged", BRANCH_CLEANUP_SOURCE, true),
+        ("obligation", with_obligation.as_str(), true),
     ] {
         let old_dir = tempfile::tempdir().unwrap();
         let new_dir = tempfile::tempdir().unwrap();
-        let old = compile(old_dir.path(), BRANCH_CLEANUP_SOURCE);
+        let old_source = if case == "obligation" {
+            source
+        } else {
+            BRANCH_CLEANUP_SOURCE
+        };
+        let old = compile(old_dir.path(), old_source);
         let new = compile(new_dir.path(), source);
         let mut store = Store::create(old_dir.path().join("store.sqlite")).unwrap();
         let inputs = json!({"first": true});
@@ -465,26 +476,75 @@ fn restart_checks_the_body_of_a_copied_cleanup_registration() {
             from_step: from_step.into(),
             fence_owner_id: "owner".into(),
         };
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &old_pin.pin_digest,
+            new_pin_digest: &new_pin.pin_digest,
+            old_ir: old.ir(),
+            old_pin_bytes: &old_pin.bytes,
+            source_execution: None,
+            new_ir: new.ir(),
+            new_pin_bytes: &new_pin.bytes,
+            from_step,
+            active_fence: None,
+        };
+        if case == "obligation" {
+            let mut checkpoint: Value = serde_json::from_slice(&branch).unwrap();
+            let invalid_epoch = checkpoint["obligations"][0]["frame"]
+                .as_str()
+                .unwrap()
+                .replacen("fk1:picked/", "fk1:picked@99/", 1);
+            for (run_id, invalid_frame) in [
+                ("mismatched-obligation", format!("fk1:{from_step}")),
+                ("invalid-obligation-epoch", invalid_epoch),
+            ] {
+                let invalid_frame = FrameKey::new(invalid_frame).unwrap();
+                checkpoint["obligations"][0]["frame"] = json!(invalid_frame);
+                store.record_run(run_id, &old_pin).unwrap();
+                store
+                    .register_obligation(run_id, "finish", &invalid_frame, "always")
+                    .unwrap();
+                store
+                    .record_checkpoint(run_id, &frame, &serde_json::to_vec(&checkpoint).unwrap())
+                    .unwrap();
+                let result = verify_migration(
+                    &store,
+                    &VerificationInput {
+                        source_run_id: run_id,
+                        ..input.clone()
+                    },
+                );
+                assert!(
+                    matches!(&result, Err(MigrationError::InvalidEffectReplay(detail))
+                        if detail.starts_with(invalid_frame.as_str())),
+                    "{run_id}: {result:?}"
+                );
+            }
+        }
         let result = execute_cutover(
             &mut store,
             &request,
-            &VerificationInput {
-                source_run_id: "source",
-                old_pin_digest: &old_pin.pin_digest,
-                new_pin_digest: &new_pin.pin_digest,
-                old_ir: old.ir(),
-                old_pin_bytes: &old_pin.bytes,
-                source_execution: None,
-                new_ir: new.ir(),
-                new_pin_bytes: &new_pin.bytes,
-                from_step,
-                active_fence: None,
-            },
+            &input,
             TargetRunAdmission::structural("target", new_pin.clone()),
             100,
         );
         if compatible {
             result.unwrap();
+            if case == "obligation" {
+                let obligation = old
+                    .ir()
+                    .opcodes
+                    .iter()
+                    .find(|op| op.op == "obligation")
+                    .unwrap();
+                let frame = FrameKey::new(format!("fk1:{}", obligation.path)).unwrap();
+                for run_id in ["source", "target"] {
+                    assert_eq!(
+                        store.obligation_settled(run_id, &frame).unwrap(),
+                        Some(true)
+                    );
+                }
+            }
             assert_eq!(
                 new.resume(&mut store, "target").unwrap(),
                 Outcome::Succeeded(json!({"picked": 41}))
