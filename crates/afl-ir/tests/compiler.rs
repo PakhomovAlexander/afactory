@@ -186,14 +186,15 @@ workflow arm_exhaust {
             "step batch = for_each item in policy.items with (max_items: 2, parallel: 2) {{\n  step work = {revise}\n  yield work.count\n}}"
         ),
     ] {
-        for statements in [format!("{hook}\n  {region}"), format!("{region}\n  {hook}")] {
-            let source = source.replace("REGION", &statements);
-            reject(&source.replace("HOOK_BODY", write), "E0407");
-            reject(
-                &source.replace("HOOK_BODY", r#"require in.proceed else cancel("stop")"#),
-                "E0401",
-            );
-            verify(&source.replace("HOOK_BODY", "let witness = true"));
+        let guard = r#"require in.proceed else cancel("stop")"#;
+        let earlier = source.replace("REGION", &format!("{hook}\n  {region}"));
+        reject(&earlier.replace("HOOK_BODY", write), "E0407");
+        reject(&earlier.replace("HOOK_BODY", guard), "E0401");
+        verify(&earlier.replace("HOOK_BODY", "let witness = true"));
+        // A hook declared later fires only for a loop in its own block.
+        let later = source.replace("REGION", &format!("{region}\n  {hook}"));
+        for body in [write, guard, "let witness = true"] {
+            verify(&later.replace("HOOK_BODY", body));
         }
     }
 }
@@ -3702,19 +3703,21 @@ workflow scoped_start {
     let approval = r#"afl 1
 import "@af/bench@1" as bench
 import "@std/notify@1" as notify
-subflow scoped() -> Bool {
+subflow scoped(metric: Identifier) -> Bool {
   limits { max_active_wall: 2s, max_wall: 3s }
   step work = call bench.run_suite@1(
-    repo_ref: "acme/repo", branch: "main", metric: "latency", timeout: 1s
+    repo_ref: "acme/repo", branch: "main", metric: metric, timeout: 1s
   ) with approval(policy.owners, quorum: 1, exclude: [run.started_by], expires: 1s)
   emit true
 }
 workflow scoped_start {
-  limits { max_active_wall: 1m, max_wall: 1m }
+  policy { allowed_metrics: List<Identifier> }
+  inputs { metric: Identifier within policy.allowed_metrics }
+  limits { max_active_wall: 1m, max_wall: 2m }
   hook requested on_decision_requested(target: work) for scoped_start {
     step alert = call notify.send@1(recipient: policy.owners, message: "requested", timeout: 1s)
   }
-  step local = call scoped()
+  step local = call scoped(metric: in.metric)
 }
 "#;
     reject(

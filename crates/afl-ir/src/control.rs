@@ -39,7 +39,6 @@ pub(crate) struct StepHook<'s> {
 pub(crate) struct ForwardExhaustScope<'s> {
     parent: String,
     later: &'s [Statement<'s>],
-    scope: Scope,
 }
 
 impl<'s> Compiler<'s> {
@@ -81,7 +80,6 @@ impl<'s> Compiler<'s> {
                 self.forward_exhaust_scopes.push(ForwardExhaustScope {
                     parent: prefix.into(),
                     later: &statements[index + 1..],
-                    scope: scope.clone(),
                 });
             }
             let path = join(prefix, &format!("${index}"));
@@ -428,11 +426,12 @@ impl<'s> Compiler<'s> {
             }
         }
 
-        // Analyze forward hooks using the bindings in their enclosing block.
-        for (enclosing, stmt) in self
+        // A hook declared later fires only for a trigger in its own block.
+        for stmt in self
             .forward_exhaust_scopes
             .iter()
-            .flat_map(|enclosing| enclosing.later.iter().map(move |stmt| (enclosing, stmt)))
+            .filter(|forward| forward.parent == parent)
+            .flat_map(|forward| forward.later)
         {
             let StatementKind::Hook {
                 name,
@@ -453,11 +452,7 @@ impl<'s> Compiler<'s> {
                 continue;
             }
             let mut compiler = self.clone();
-            let mut control = hook_scope(if enclosing.parent == parent {
-                &*scope
-            } else {
-                &enclosing.scope
-            });
+            let mut control = hook_scope(scope);
             control.pc = Trust::Top;
             let filter_trust = if let Some(HookFilter::Expression(expr)) = filter {
                 let Ok(value) = compiler.expected_expr(&mut control, expr, &Type::scalar("Bool"))
@@ -468,7 +463,7 @@ impl<'s> Compiler<'s> {
             } else {
                 Trust::Top
             };
-            let path = join(&enclosing.parent, name.kind);
+            let path = join(parent, name.kind);
             let guard = continues && compiler.has_guard(&control, &path, body);
             if (guard || check_writes) && compiler.hook_block(&mut control, &path, body).is_ok() {
                 if check_writes {
