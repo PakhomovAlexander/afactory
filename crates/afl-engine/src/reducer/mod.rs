@@ -1093,35 +1093,32 @@ impl Reducer<'_> {
                         }
                         _ => {}
                     }
-                    let step_trust = match step.opcode {
-                        "decide" => "HumanSigned",
-                        "call" => {
-                            let op = step.operands["operation"].as_str().unwrap_or("");
-                            if op.starts_with("agent.") {
-                                "TaskOutput"
-                            } else {
-                                "VerifiedOp"
-                            }
-                        }
+                    let step_trust: String = match step.opcode {
+                        "decide" => "HumanSigned".into(),
+                        "call" => effects::call_result_trust(step, state)?,
                         "let" | "context" => {
                             if let Some(eff) = step.operands["effective_trust"].as_str() {
-                                eff
+                                eff.to_owned()
+                            } else if let Some(eff) = value
+                                .get("filesystem")
+                                .and_then(|f| f.get("effective_trust"))
+                                .and_then(Value::as_str)
+                            {
+                                eff.to_owned()
                             } else if let Some(root) = step.operands["expression"]
                                 .get("ref")
                                 .and_then(Value::as_str)
                                 .map(|r| r.split('.').next().unwrap_or(r))
                                 .and_then(|k| state.value_trust.get(k))
                             {
-                                root.as_str()
+                                root.clone()
                             } else {
-                                "PolicyLiteral"
+                                "PolicyLiteral".into()
                             }
                         }
-                        _ => "TaskOutput",
+                        _ => "TaskOutput".into(),
                     };
-                    state
-                        .value_trust
-                        .insert(step.path.into(), step_trust.to_owned());
+                    state.value_trust.insert(step.path.into(), step_trust);
                     state.values.insert(step.path.into(), value);
                     let short = step.path.rsplit('/').next().unwrap_or(step.path);
                     state.settled.insert(short.to_owned());

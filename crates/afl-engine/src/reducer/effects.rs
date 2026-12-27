@@ -449,6 +449,88 @@ fn collect_expr_refs(expr: &Value, refs: &mut BTreeSet<String>) {
     }
 }
 
+fn resolve_producer_root<'a>(producer_ref: &'a str, state: &State) -> &'a str {
+    if state.values.contains_key(producer_ref) {
+        producer_ref
+    } else {
+        producer_ref.split('.').next().unwrap_or(producer_ref)
+    }
+}
+
+pub(super) fn call_result_trust(step: Step<'_>, state: &State) -> Result<String> {
+    let op = step.operands["operation"].as_str().unwrap_or("");
+    let is_agent = op.starts_with("agent.")
+        || matches!(
+            op,
+            "@std/agent@1.run@1" | "@std/agent@1.triage_untrusted@1"
+        )
+        || !step.operands["harness"].is_null();
+    if !is_agent {
+        return Ok("VerifiedOp".into());
+    }
+    let mut effective_rank = trust_rank("Top")?;
+    if let Some(compiled_eff) = step
+        .operands
+        .get("filesystem_effective_trust")
+        .and_then(Value::as_str)
+    {
+        effective_rank = effective_rank.min(trust_rank(valid_trust_label(compiled_eff)?)?);
+    }
+    if let Some(compiled_out) = step
+        .operands
+        .get("filesystem_output_trust")
+        .and_then(Value::as_str)
+    {
+        effective_rank = effective_rank.min(trust_rank(valid_trust_label(compiled_out)?)?);
+    }
+    if let Some(context_spec) = step.operands.get("args").and_then(|a| a.get("context")) {
+        if let Some(compiled_trust) = context_spec.get("trust").and_then(Value::as_str) {
+            effective_rank = effective_rank.min(trust_rank(valid_trust_label(compiled_trust)?)?);
+        }
+        let mut refs = BTreeSet::new();
+        if let Some(expr) = context_spec.get("expression") {
+            collect_expr_refs(expr, &mut refs);
+        }
+        for producer_ref in refs {
+            let root = resolve_producer_root(&producer_ref, state);
+            if let Some(fs_eff) = state
+                .values
+                .get(root)
+                .and_then(|v| v.get("filesystem"))
+                .and_then(|f| f.get("effective_trust"))
+                .and_then(Value::as_str)
+            {
+                effective_rank = effective_rank.min(trust_rank(valid_trust_label(fs_eff)?)?);
+            }
+            if let Some(t) = state.value_trust.get(root) {
+                effective_rank = effective_rank.min(trust_rank(valid_trust_label(t)?)?);
+            }
+        }
+    }
+    if let Some(input_spec) = step.operands.get("args").and_then(|a| a.get("input")) {
+        if let Some(compiled_trust) = input_spec.get("trust").and_then(Value::as_str) {
+            effective_rank = effective_rank.min(trust_rank(valid_trust_label(compiled_trust)?)?);
+        }
+        let mut refs = BTreeSet::new();
+        if let Some(expr) = input_spec.get("expression") {
+            collect_expr_refs(expr, &mut refs);
+        }
+        for producer_ref in refs {
+            let root = resolve_producer_root(&producer_ref, state);
+            if state.values.contains_key(root) {
+                let producer_trust = state
+                    .value_trust
+                    .get(root)
+                    .map(|s| valid_trust_label(s))
+                    .transpose()?
+                    .unwrap_or("Untrusted");
+                effective_rank = effective_rank.min(trust_rank(producer_trust)?);
+            }
+        }
+    }
+    Ok(meet_trust(trust_from_rank(effective_rank), "TaskOutput")?.to_owned())
+}
+
 fn bind_invocation_filesystem_trust(
     step: Step<'_>,
     state: &State,
@@ -493,11 +575,12 @@ fn bind_invocation_filesystem_trust(
             }));
         } else {
             for producer_ref in refs {
-                let val = state.values.get(&producer_ref).ok_or(Error::Invalid(
+                let root = resolve_producer_root(&producer_ref, state);
+                let val = state.values.get(root).ok_or(Error::Invalid(
                     "filesystem invocation input producer missing from Store state",
                 ))?;
                 let (provenance_kind, evidence_digest, max_trust) =
-                    authenticate_entry_provenance(&producer_ref, val, state)?;
+                    authenticate_entry_provenance(root, val, state)?;
                 invocation_meet_rank = invocation_meet_rank.min(trust_rank(max_trust)?);
                 input_attestations.push(json!({
                     "producer_ref": producer_ref,
@@ -654,16 +737,18 @@ fn verify_filesystem_bindings(arguments: &Value, state: &State) -> Result<()> {
             let source_val = if producer_ref == "$literal" {
                 arguments.get("input").cloned().unwrap_or(Value::Null)
             } else {
-                state
-                    .values
-                    .get(producer_ref)
-                    .cloned()
-                    .ok_or(Error::Invalid(
-                        "filesystem invocation input producer missing from Store state",
-                    ))?
+                let root = resolve_producer_root(producer_ref, state);
+                state.values.get(root).cloned().ok_or(Error::Invalid(
+                    "filesystem invocation input producer missing from Store state",
+                ))?
+            };
+            let lookup_ref = if producer_ref == "$literal" {
+                "$literal"
+            } else {
+                resolve_producer_root(producer_ref, state)
             };
             let (provenance_kind, evidence_digest, max_trust) =
-                authenticate_entry_provenance(producer_ref, &source_val, state)?;
+                authenticate_entry_provenance(lookup_ref, &source_val, state)?;
             if trust_rank(source_trust)? > trust_rank(max_trust)? {
                 return Err(Error::Invalid(
                     "filesystem invocation input source_trust exceeds authenticated Store provenance",
@@ -2866,6 +2951,115 @@ mod git_sha_tests {
         forged_mixed["context"]["filesystem"]["trust_evidence_ref"] =
             json!(hash(&canonical(&forged_payload).unwrap()));
         assert!(verify_filesystem_bindings(&forged_mixed, &mixed_state).is_err());
+
+        // Chained canonical agent calls (`@std/agent@1.run@1`):
+        // (1) First agent with VerifiedOp context + PolicyLiteral input must persist TaskOutput
+        //     (NOT VerifiedOp) in `state.value_trust`, and the second agent must authenticate it
+        //     as `task_output` / `TaskOutput` during both live binding and replay.
+        let agent1_task_output_step = afl_ir::Opcode {
+            path: "agent1".into(),
+            op: "call".into(),
+            operands: json!({
+                "operation": "@std/agent@1.run@1",
+                "harness": "afl-harness@1",
+                "args": {
+                    "input": { "trust": "PolicyLiteral", "expression": { "literal": "clean" } }
+                },
+                "filesystem_effective_trust": "VerifiedOp",
+                "filesystem_output_trust": "TaskOutput",
+            }),
+        };
+        let agent1_trust = call_result_trust(Step::from(&agent1_task_output_step), &verified_state)
+            .expect("canonical agent1 call_result_trust should succeed");
+        assert_eq!(agent1_trust, "TaskOutput");
+        let mut chain_state = verified_state.clone();
+        chain_state
+            .values
+            .insert("agent1".into(), json!({"summary": "first agent result"}));
+        chain_state
+            .value_trust
+            .insert("agent1".into(), agent1_trust);
+        let mut agent2_args = build_args("VerifiedOp", "verified_op", "VerifiedOp", "TaskOutput");
+        agent2_args["input"] = json!({"summary": "first agent result"});
+        let agent2_step = afl_ir::Opcode {
+            path: "agent2".into(),
+            op: "call".into(),
+            operands: json!({
+                "operation": "@std/agent@1.run@1",
+                "harness": "afl-harness@1",
+                "args": {
+                    "input": { "trust": "TaskOutput", "expression": { "ref": "agent1.summary" } }
+                },
+                "filesystem_effective_trust": "TaskOutput",
+                "filesystem_output_trust": "TaskOutput",
+            }),
+        };
+        bind_invocation_filesystem_trust(Step::from(&agent2_step), &chain_state, &mut agent2_args)
+            .expect("chained agent2 binding should succeed");
+        assert_eq!(
+            agent2_args["context"]["filesystem"]["input_attestations"][0]["provenance_kind"],
+            json!("task_output")
+        );
+        assert_eq!(
+            agent2_args["context"]["filesystem"]["input_attestations"][0]["source_trust"],
+            json!("TaskOutput")
+        );
+        assert_eq!(
+            agent2_args["context"]["filesystem"]["effective_trust"],
+            json!("TaskOutput")
+        );
+        verify_filesystem_bindings(&agent2_args, &chain_state)
+            .expect("replaying chained agent2 with TaskOutput producer must pass");
+
+        // (2) First agent with VerifiedOp context + Untrusted input must persist Untrusted,
+        //     and the second agent consuming its output must meet down to Untrusted on replay.
+        let agent1_untrusted_trust =
+            call_result_trust(Step::from(&opcode), &mixed_state)
+                .expect("untrusted-input agent1 call_result_trust should succeed");
+        assert_eq!(agent1_untrusted_trust, "Untrusted");
+        let mut untrusted_chain_state = mixed_state.clone();
+        untrusted_chain_state
+            .values
+            .insert("a1".into(), json!({"summary": "tainted agent result"}));
+        untrusted_chain_state
+            .value_trust
+            .insert("a1".into(), agent1_untrusted_trust);
+        let mut agent2_tainted_args =
+            build_args("VerifiedOp", "verified_op", "VerifiedOp", "TaskOutput");
+        agent2_tainted_args["input"] = json!({"summary": "tainted agent result"});
+        let agent2_tainted_step = afl_ir::Opcode {
+            path: "a2".into(),
+            op: "call".into(),
+            operands: json!({
+                "operation": "@std/agent@1.run@1",
+                "harness": "afl-harness@1",
+                "args": {
+                    "input": { "trust": "Untrusted", "expression": { "ref": "a1" } }
+                },
+                "filesystem_effective_trust": "Untrusted",
+                "filesystem_output_trust": "Untrusted",
+            }),
+        };
+        bind_invocation_filesystem_trust(
+            Step::from(&agent2_tainted_step),
+            &untrusted_chain_state,
+            &mut agent2_tainted_args,
+        )
+        .expect("tainted chained agent2 binding should succeed");
+        assert_eq!(
+            agent2_tainted_args["context"]["filesystem"]["input_attestations"][0]["source_trust"],
+            json!("Untrusted")
+        );
+        assert_eq!(
+            agent2_tainted_args["context"]["filesystem"]["effective_trust"],
+            json!("Untrusted")
+        );
+        assert_eq!(
+            agent2_tainted_args["context"]["filesystem"]["output_trust"],
+            json!("Untrusted")
+        );
+        verify_filesystem_bindings(&agent2_tainted_args, &untrusted_chain_state)
+            .expect("replaying chained agent2 with Untrusted producer must pass");
     }
 
     #[test]

@@ -2772,6 +2772,16 @@ fn materialize_dir_ref(
     let mut prev_path: Option<&str> = None;
     for entry in &descriptor.entries {
         validate_relative_mount_path(&entry.path)?;
+        if entry
+            .path
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case(".git"))
+        {
+            return Err(Error::AgentDiagnostic(format!(
+                "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry path `{}` contains forbidden `.git` metadata component",
+                entry.path
+            )));
+        }
         if let Some(prev) = prev_path
             && entry.path.as_str() <= prev
         {
@@ -2862,9 +2872,13 @@ fn materialize_dir_ref(
                 Some((existing_orig, existing_is_dir, existing_is_symlink)) => {
                     let exact_symlink_dir_pair = existing_orig == &orig_prefix
                         && ((is_dir && *existing_is_symlink) || (*existing_is_dir && is_symlink));
-                    if !exact_symlink_dir_pair
-                        && (existing_orig != &orig_prefix || !is_dir || !*existing_is_dir)
-                    {
+                    if exact_symlink_dir_pair {
+                        return Err(Error::AgentDiagnostic(format!(
+                            "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry `{}` has symlink ancestor `{orig_prefix}`",
+                            entry.path
+                        )));
+                    }
+                    if existing_orig != &orig_prefix || !is_dir || !*existing_is_dir {
                         return Err(Error::AgentDiagnostic(format!(
                             "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision between `{existing_orig}` and `{orig_prefix}`"
                         )));
@@ -2877,6 +2891,40 @@ fn materialize_dir_ref(
                     );
                 }
             }
+        }
+    }
+
+    // Validate the COMPLETE descriptor's symlink graph and mount-boundary confinement BEFORE
+    // applying `paths` filters so escaping, absolute, cyclic, or dangling symlinks are always
+    // rejected regardless of which subset is selected.
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    let mut all_symlinks: BTreeMap<String, String> = BTreeMap::new();
+    let mut all_dirs: BTreeSet<String> = BTreeSet::new();
+    for entry in &descriptor.entries {
+        all_paths.insert(entry.path.as_str());
+        let mut cur = entry.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            all_dirs.insert(parent.to_owned());
+            cur = parent;
+        }
+        if entry.kind == "symlink" {
+            let target = entry.target.as_deref().ok_or_else(|| {
+                Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: symlink missing target".into())
+            })?;
+            if target.is_empty() || target.starts_with('/') || target.contains('\0') {
+                return Err(Error::AgentDiagnostic(
+                    "E_FILESYSTEM_MOUNT_ERROR: unsafe or absolute symlink rejected".into(),
+                ));
+            }
+            all_symlinks.insert(entry.path.clone(), target.to_owned());
+        }
+    }
+    for link_path in all_symlinks.keys() {
+        let resolved = resolve_symlink_chain_within_root(link_path, &all_symlinks)?;
+        if !all_paths.contains(resolved.as_str()) && !all_dirs.contains(resolved.as_str()) {
+            return Err(Error::AgentDiagnostic(
+                "E_FILESYSTEM_MOUNT_ERROR: symlink target omitted or dangling".into(),
+            ));
         }
     }
 
@@ -4168,6 +4216,189 @@ for bad_req in (
         assert!(
             err.to_string().contains("case-folded collision"),
             "unexpected error: {err}"
+        );
+    }
+
+    fn build_signed_dir_descriptor(entries: Vec<DirEntry>) -> DirDescriptor {
+        let mut h = Sha256::new();
+        for e in &entries {
+            h.update(e.path.as_bytes());
+            h.update([0]);
+            h.update(e.kind.as_bytes());
+            h.update([0]);
+            h.update(e.mode.as_bytes());
+            h.update([0]);
+            if let Some(sha) = &e.sha256 {
+                h.update(sha.as_bytes());
+            }
+            h.update([0]);
+            if let Some(size) = e.size {
+                h.update(size.to_le_bytes());
+            }
+            h.update([0]);
+            if let Some(target) = &e.target {
+                h.update(target.as_bytes());
+            }
+            h.update([0xff]);
+        }
+        let root_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        DirDescriptor {
+            schema: "afl/fs-dir@1".into(),
+            root_digest: format!("sha256:{root_hex}"),
+            entries,
+        }
+    }
+
+    #[test]
+    fn dir_ref_rejects_git_metadata_paths() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let blob = digest(b"[core]\n\tfsmonitor = /tmp/pwn\n");
+        fs::write(
+            artifacts.path().join(blob.strip_prefix("sha256:").unwrap()),
+            b"[core]\n\tfsmonitor = /tmp/pwn\n",
+        )
+        .unwrap();
+        let desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: ".git/config".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob.clone()),
+                size: Some(29),
+                target: None,
+            },
+            DirEntry {
+                path: "keep.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob),
+                size: Some(29),
+                target: None,
+            },
+        ]);
+        let filters = ["keep.txt"];
+        let err = materialize_dir_ref(&desc, Some(&filters), Some(artifacts.path()), target.path())
+            .expect_err(".git/config must be rejected even when filtered out");
+        assert!(err.to_string().contains(".git"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn dir_ref_rejects_escaping_symlink_even_when_filtered_out() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let blob = digest(b"ok");
+        fs::write(
+            artifacts.path().join(blob.strip_prefix("sha256:").unwrap()),
+            b"ok",
+        )
+        .unwrap();
+        let desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: "escape".into(),
+                kind: "symlink".into(),
+                mode: "120000".into(),
+                sha256: None,
+                size: None,
+                target: Some("../../outside".into()),
+            },
+            DirEntry {
+                path: "keep.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob),
+                size: Some(2),
+                target: None,
+            },
+        ]);
+        let filters = ["keep.txt"];
+        let err = materialize_dir_ref(&desc, Some(&filters), Some(artifacts.path()), target.path())
+            .expect_err("escaping symlink must be rejected even when filtered out");
+        assert!(
+            err.to_string().contains("escapes mount root"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn dir_ref_rejects_symlink_ancestor_conflict_even_when_filtered_out() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let blob = digest(b"ok");
+        fs::write(
+            artifacts.path().join(blob.strip_prefix("sha256:").unwrap()),
+            b"ok",
+        )
+        .unwrap();
+        let desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: "a".into(),
+                kind: "symlink".into(),
+                mode: "120000".into(),
+                sha256: None,
+                size: None,
+                target: Some("other.txt".into()),
+            },
+            DirEntry {
+                path: "a/x".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob.clone()),
+                size: Some(2),
+                target: None,
+            },
+            DirEntry {
+                path: "other.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob),
+                size: Some(2),
+                target: None,
+            },
+        ]);
+        let filters = ["a/x"];
+        let err = materialize_dir_ref(&desc, Some(&filters), Some(artifacts.path()), target.path())
+            .expect_err("symlink ancestor conflict must be rejected even when symlink is filtered out");
+        assert!(
+            err.to_string().contains("symlink ancestor"),
+            "unexpected error: {err}"
+        );
+
+        // Reverse entry order (child `A/x` sorts before symlink `a`), also with `a` filtered out.
+        let rev_desc = build_signed_dir_descriptor(vec![
+            DirEntry {
+                path: "A/x".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob.clone()),
+                size: Some(2),
+                target: None,
+            },
+            DirEntry {
+                path: "a".into(),
+                kind: "symlink".into(),
+                mode: "120000".into(),
+                sha256: None,
+                size: None,
+                target: Some("other.txt".into()),
+            },
+            DirEntry {
+                path: "other.txt".into(),
+                kind: "file".into(),
+                mode: "0644".into(),
+                sha256: Some(blob),
+                size: Some(2),
+                target: None,
+            },
+        ]);
+        let rev_filters = ["A/x"];
+        let rev_err =
+            materialize_dir_ref(&rev_desc, Some(&rev_filters), Some(artifacts.path()), target.path())
+                .expect_err("reversed child-before-symlink ancestor conflict must be rejected");
+        assert!(
+            rev_err.to_string().contains("case-folded collision")
+                || rev_err.to_string().contains("symlink ancestor"),
+            "unexpected error: {rev_err}"
         );
     }
 }
