@@ -291,6 +291,9 @@ pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'stat
     let spec = &ty["value"];
     let source = &from["value"];
     if from["kind"] == "union" && ty["kind"] != "union" {
+        if ty["kind"] == "optional" && accepts(spec, from) {
+            return Ok(json!({ "some": normalize(value, spec, from)? }));
+        }
         let (arm, inner) = source
             .as_array()
             .and_then(|arms| tagged_member(&value, arms))
@@ -517,4 +520,36 @@ pub fn decode_input(
         }
         _ => Err("unsupported input type"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn optional_coercion_preserves_a_union_value() {
+    let scalar = |name| json!({"kind": "scalar", "value": name});
+    let optional = |item| json!({"kind": "optional", "value": item});
+    for (member, other, payload) in [
+        (optional(scalar("Int")), scalar("Bool"), Value::Null),
+        (
+            optional(scalar("Identifier")),
+            scalar("Text"),
+            json!({"some": "alice"}),
+        ),
+    ] {
+        let from = json!({"kind": "union", "value": [member, other]});
+        let value = tagged(&member, payload);
+        let to = optional(from.clone());
+        assert_eq!(
+            normalize(value.clone(), &to, &from),
+            Ok(json!({"some": value}))
+        );
+    }
+
+    let member = optional(scalar("Identifier"));
+    let to = optional(scalar("Text"));
+    let from = json!({"kind": "union", "value": [member, to]});
+    let payload = json!({"some": "alice"});
+    assert_eq!(
+        normalize(tagged(&member, payload.clone()), &to, &from),
+        Ok(payload)
+    );
 }

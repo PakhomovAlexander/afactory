@@ -48,8 +48,7 @@ impl Bindable {
             Self::Timestamp(value) => json!({"$ts_ms": value.to_string()}),
             Self::Bytes(value) => json!({"$b64u": URL_SAFE_NO_PAD.encode(value)}),
             Self::Principal(value) => {
-                let value = value.to_ascii_lowercase();
-                principal(&value)?;
+                principal(value)?;
                 json!({"$principal": value})
             }
             Self::Identifier(value) => {
@@ -276,6 +275,22 @@ fn check_manifest(value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn principal_signing_requires_canonical_spelling() {
+        let encoded = json!({"$principal": "principal:alice"});
+        check_encoded(&encoded).unwrap();
+        assert_eq!(
+            Bindable::Principal("principal:alice".into())
+                .signing_bytes()
+                .unwrap(),
+            canonical(&encoded).unwrap()
+        );
+        for value in ["principal:ALICE", "PRINCIPAL:alice"] {
+            assert!(Bindable::Principal(value.into()).signing_bytes().is_err());
+            assert!(check_encoded(&json!({"$principal": value})).is_err());
+        }
+    }
 
     #[test]
     fn canonical_artifact_reference_and_digest_are_disjoint() {

@@ -1134,6 +1134,113 @@ workflow subrun_parent {{
     assert_eq!(store.run(&key.effect_id).unwrap().unwrap(), header);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_forwards_optional_union_inputs() {
+    use afl_engine::{reducer::execution::builtin_subrun, subrun::SUBRUN_OP_ID};
+
+    for interrupt in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let child_dir = path.join("child");
+        fs::create_dir(&child_dir).unwrap();
+        pinned(
+            &child_dir,
+            Some(
+                r#"afl 1
+workflow subrun_child {
+  inputs { x: Optional<Int> | Bool }
+  limits { max_active_wall: 10s, max_wall: 55s }
+  outputs { x: in.x }
+}
+"#,
+            ),
+        );
+        let child_pin = digest('a');
+        let program = pinned(
+            path,
+            Some(&format!(
+                r#"afl 1
+import "@std/control@1" as control
+workflow subrun_parent {{
+  inputs {{ x: Optional<Int> | Bool }}
+  limits {{ max_active_wall: 30s, max_wall: 2m, max_subrun_depth: 1 }}
+  step leaf = call control.spawn_subrun@1(
+    target: "subrun_child", pin_digest: "{child_pin}", inputs: {{ x: in.x }},
+    child_max_active_wall: 10s, child_max_wall: 55s,
+    child_admission_wait: 1s, parent_slot_reacquire_wait: 1s
+  )
+  outputs {{ status: leaf.status, summary: leaf.output_summary }}
+}}
+"#
+            )),
+        );
+        let fixture = Fixture::new();
+        fs::write(path.join("trust.toml"), fixture.trust_document()).unwrap();
+        let mut execution = pin(SUBRUN_OP_ID, 0);
+        execution
+            .operations
+            .insert(SUBRUN_OP_ID.into(), builtin_subrun(SUBRUN_OP_ID).unwrap());
+        let mode = if interrupt {
+            "subrun-interrupt"
+        } else {
+            "subrun-union"
+        };
+        let host = TestHost::new(path, &execution, mode);
+        let mut context = run(host.trust(), false);
+        context.workflow = "subrun_parent".into();
+        let inputs = json!({"x": 7});
+        let policy = json!({});
+        let context = program
+            .execution_context(context, &inputs, &policy, &execution)
+            .unwrap();
+        let db = path.join("store.sqlite");
+        let mut store = Store::create(&db).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &context,
+            &Admission {
+                trust: host.trust(),
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+        let execute = |store: &mut Store, host: &TestHost<'_>| {
+            program.execute(store, &context.run_id, &inputs, &policy, &execution, host)
+        };
+        let result = execute(&mut store, &host);
+        let result = if interrupt {
+            assert!(
+                matches!(&result, Err(ReduceError::PinMismatch)),
+                "{result:?}"
+            );
+            assert!(matches!(
+                store.list_run_effects(&context.run_id).unwrap().as_slice(),
+                [effect] if effect.state == EffectState::Reserved
+            ));
+            drop(store);
+            let mut reopened = Store::open(db).unwrap();
+            let successor = TestHost::new(path, &execution, "subrun-union");
+            execute(&mut reopened, &successor)
+        } else {
+            result
+        };
+        let RunOutcome::Succeeded(outputs) = result.unwrap() else {
+            panic!("parent did not return");
+        };
+        assert_eq!(outputs["status"], "succeeded");
+        let summary: Value = serde_json::from_str(outputs["summary"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            summary,
+            json!({"x": {
+                "type": {"kind": "optional", "value": {"kind": "scalar", "value": "Int"}},
+                "value": {"some": 7}
+            }})
+        );
+    }
+}
+
 impl Adapter for TestHost<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
         if call.operation == ISSUE_READ {

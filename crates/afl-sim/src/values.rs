@@ -120,9 +120,6 @@ pub(crate) fn validate_input_scalar(
 ) -> std::result::Result<(), &'static str> {
     let valid = match ty["value"].as_str() {
         Some("Identifier" | "Provider") => value.as_str().is_some_and(afl_ir::valid_identifier),
-        Some("Principal") => value
-            .as_str()
-            .is_some_and(|text| principal(&text.to_ascii_lowercase())),
         Some("Bytes") => value.as_str().is_some_and(is_base64url),
         Some("Uri") => value.as_str().is_some_and(afl_ir::runtime::signing_uri),
         Some("@std/types@1.Url") => value.as_str().is_some_and(afl_ir::runtime::signing_url),

@@ -214,9 +214,11 @@ workflow identifiers {
 #[test]
 fn union_input_selection_uses_durable_scalar_syntax() {
     for (ty, input, member) in [
-        ("Principal | Bytes", "principal:ALICE", Some("Principal")),
+        ("Principal | Bytes", "principal:alice", Some("Principal")),
         ("Principal | Bytes", "AQI", Some("Bytes")),
-        ("Principal | Bool", "principal:ALICE", Some("Principal")),
+        ("Principal | Bool", "principal:alice", Some("Principal")),
+        ("Principal | Bool", "principal:ALICE", None),
+        ("Principal | Bool", "PRINCIPAL:alice", None),
         ("Bytes | Bool", "hello", None),
         ("Bytes | Bool", "AQI=", None),
         ("Uri | Bool", "https://example.test/a b", None),
