@@ -14,11 +14,14 @@ use af_contracts::task::execution_summary::*;
 use af_contracts::task::feedback::{TASK_RETRY_FEEDBACK_V1, TaskRetryFeedbackV1};
 use af_contracts::task::pipeline::TaskOperatorV1;
 use af_contracts::task::plan::WorkerExecutionV4;
+use af_contracts::task::repair::{TASK_REPAIR_CONTEXT_V1, TaskRepairContextV1};
+use af_contracts::task::review::{RepairAssessmentV1, ReviewHistoryV1, VerificationOutcomeV1};
 use af_contracts::task::runtime::{
     TASK_RUNTIME_EVIDENCE_V1, TaskRuntimeEvidenceV1, TaskRuntimeSpanKindV1,
 };
 use af_contracts::task::usage::{DecimalU128, TaskUnknownUsageCauseV1};
 use af_contracts::task::verification::{TASK_CHECK_RECEIPT_V2, TaskCheckReceiptV2};
+use af_contracts::task::{REPAIR_ASSESSMENT_V1, REVIEW_HISTORY_V1};
 use af_graph::task::{CompiledNode, CompiledOperator};
 use af_store::store::task::execution::TaskAttemptAccounting;
 
@@ -358,51 +361,10 @@ fn entry(
     Ok((task, pipeline, counts))
 }
 
-#[derive(serde::Deserialize)]
-struct RepairContextBinding {
-    previous_snapshot_id: String,
-    continuation: RepairContinuationBinding,
-}
-
-#[derive(serde::Deserialize)]
-struct RepairContinuationBinding {
-    previous_subject_id: String,
-    current_subject_id: String,
-    prior_history_id: String,
-}
-
-#[derive(serde::Deserialize)]
-struct RepairHistoryBinding {
-    round_report_id: String,
-}
-
-#[derive(serde::Deserialize)]
-struct RepairAssessment {
-    #[serde(default)]
-    claims: BTreeMap<String, RepairClaim>,
-    finding_id: Option<String>,
-    outcome: Option<RepairOutcome>,
-    repair_context_id: String,
-    subject_id: String,
-}
-
-#[derive(serde::Deserialize)]
-struct RepairClaim {
-    outcome: RepairOutcome,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum RepairOutcome {
-    Positive,
-    #[serde(other)]
-    Other,
-}
-
 struct RepairProof {
     snapshot_id: String,
     round_id: String,
-    assessment: RepairAssessment,
+    assessment: RepairAssessmentV1,
 }
 
 fn repair_proofs(
@@ -420,74 +382,85 @@ fn repair_proofs(
         let Some(binding) = invocation.inputs.get("repair") else {
             continue;
         };
+        if binding.artifact_type != TASK_REPAIR_CONTEXT_V1 {
+            continue;
+        }
         let [context_id] = binding.artifact_ids.as_slice() else {
             continue;
         };
-        let Ok(context) = artifact::<RepairContextBinding>(cas, context_id, &binding.artifact_type)
+        let Ok(context) = artifact::<TaskRepairContextV1>(cas, context_id, TASK_REPAIR_CONTEXT_V1)
         else {
             continue;
         };
-        let link = context.continuation;
-        let Ok(Some(history)) = cas.get_optional_artifact(&link.prior_history_id) else {
+        if context.validate().is_err() {
+            continue;
+        }
+        let Ok(history) = artifact::<ReviewHistoryV1>(
+            cas,
+            &context.continuation.prior_history_id,
+            REVIEW_HISTORY_V1,
+        ) else {
             continue;
         };
-        let Ok(history) = serde_json::from_value::<RepairHistoryBinding>(history.payload) else {
+        if history.validate().is_err() {
+            continue;
+        }
+        let ReviewHistoryV1::Recorded {
+            subject_id: history_subject_id,
+            round_report_id,
+            ..
+        } = history
+        else {
             continue;
         };
+        if history_subject_id != context.continuation.previous_subject_id {
+            continue;
+        }
         let matches_round = evidence.round_ids.iter().zip(rounds).any(|(id, round)| {
-            id == &history.round_report_id
+            id == &round_report_id
                 && round.snapshot_id == context.previous_snapshot_id
-                && round.subject_id == link.previous_subject_id
+                && round.subject_id == context.continuation.previous_subject_id
         });
         if !matches_round {
             continue;
         }
-        proofs.extend(repair_output_proofs(
+        if let Some(proof) = repair_assessment_proof(
             cas,
             id,
-            context_id,
-            &link.current_subject_id,
-            &history.round_report_id,
-        ));
+            &context.continuation_id,
+            &context.continuation,
+            &round_report_id,
+        ) {
+            proofs.push(proof);
+        }
     }
     proofs
 }
 
-fn repair_output_proofs(
+fn repair_assessment_proof(
     cas: &Cas,
-    output_id: &str,
-    context_id: &str,
-    subject_id: &str,
+    assessment_id: &str,
+    continuation_id: &str,
+    continuation: &af_contracts::task::review::VerificationContinuationV1,
     round_id: &str,
-) -> Vec<RepairProof> {
-    let Ok(Some(output)) = cas.get_optional_artifact(output_id) else {
-        return Vec::new();
-    };
-    let assessments = if output.artifact_type == FIX_RECEIPT {
-        output
-            .input_artifacts
-            .iter()
-            .filter_map(|id| cas.get_optional_artifact(id).ok().flatten())
-            .collect::<Vec<_>>()
-    } else {
-        vec![output]
-    };
-    assessments
-        .into_iter()
-        .filter(|envelope| envelope.artifact_type == REPAIR_ASSESSMENT)
-        .filter_map(|envelope| {
-            let snapshot_id = envelope.subject_snapshot_id?;
-            let assessment: RepairAssessment = serde_json::from_value(envelope.payload).ok()?;
-            if assessment.repair_context_id != context_id || assessment.subject_id != subject_id {
-                return None;
-            }
-            Some(RepairProof {
-                snapshot_id,
-                round_id: round_id.to_owned(),
-                assessment,
-            })
-        })
-        .collect()
+) -> Option<RepairProof> {
+    let envelope = cas.get_optional_artifact(assessment_id).ok().flatten()?;
+    if envelope.artifact_type != REPAIR_ASSESSMENT_V1 {
+        return None;
+    }
+    let snapshot_id = envelope.subject_snapshot_id?;
+    let assessment: RepairAssessmentV1 = serde_json::from_value(envelope.payload).ok()?;
+    assessment
+        .validate_continuation(continuation_id, continuation)
+        .ok()?;
+    if snapshot_id != assessment.current_snapshot_id {
+        return None;
+    }
+    Some(RepairProof {
+        snapshot_id,
+        round_id: round_id.to_owned(),
+        assessment,
+    })
 }
 
 fn repair_verified(proofs: &[RepairProof], snapshot: &str, round: &str, finding_id: &str) -> bool {
@@ -496,20 +469,13 @@ fn repair_verified(proofs: &[RepairProof], snapshot: &str, round: &str, finding_
         .rev()
         .filter(|proof| proof.snapshot_id == snapshot && proof.round_id == round)
         .find_map(|proof| {
-            let assessment = &proof.assessment;
-            assessment
+            proof
+                .assessment
                 .claims
                 .get(finding_id)
                 .map(|claim| claim.outcome)
-                .or_else(|| {
-                    if assessment.finding_id.as_deref() == Some(finding_id) {
-                        assessment.outcome
-                    } else {
-                        None
-                    }
-                })
         })
-        == Some(RepairOutcome::Positive)
+        == Some(VerificationOutcomeV1::Positive)
 }
 
 /// The detail a report row prints beside the state: the state's own summary, then, for a
@@ -560,9 +526,6 @@ pub(super) fn recorded_rounds(
         .collect()
 }
 
-const REPAIR_ASSESSMENT: &str = "af/RepairAssessment@1";
-const FIX_RECEIPT: &str = "af/TaskFixReceipt@1";
-
 #[derive(Default)]
 struct ReportEvidence {
     round_ids: Vec<String>,
@@ -584,7 +547,7 @@ fn report_evidence(
                     TASK_REVIEW_ROUND_V1 if seen_rounds.insert(id.clone()) => {
                         evidence.round_ids.push(id.clone());
                     }
-                    REPAIR_ASSESSMENT | FIX_RECEIPT if receipt => {
+                    REPAIR_ASSESSMENT_V1 if receipt => {
                         evidence
                             .repair_outputs
                             .push((id.clone(), output.invocation_id.clone()));
@@ -1841,81 +1804,155 @@ fn raw_row(cells: impl IntoIterator<Item = String>) -> String {
 
 #[test]
 fn receipt_requires_assessment_for_the_same_context_subject_round_and_snapshot() {
+    use af_contracts::task::review::{
+        ClaimVerificationV1, RepairScopeV1, VerificationContinuationV1,
+    };
     use serde_json::json;
 
     let dir = tempfile::tempdir().unwrap();
     let cas = crate::providers::open_task_cas(dir.path().join("cas")).unwrap();
-    let context = cas.put_json(&json!("repair context")).unwrap();
-    let subject = cas.put_json(&json!("continuation subject")).unwrap();
+    let task_revision_id = cas.put_json(&json!("task revision")).unwrap();
+    let plan_id = cas.put_json(&json!("plan")).unwrap();
+    let prior_history_id = cas.put_json(&json!("prior history")).unwrap();
+    let previous_subject_id = cas.put_json(&json!("previous subject")).unwrap();
+    let current_subject_id = cas.put_json(&json!("current subject")).unwrap();
     let candidate = cas.put_json(&json!("candidate snapshot")).unwrap();
+    let policy_id = cas.put_json(&json!("policy")).unwrap();
+    let check_receipt_id = cas.put_json(&json!("check receipt")).unwrap();
+    let continuation_id = cas.put_json(&json!("continuation")).unwrap();
+    let view_pos = cas.put_json(&json!("view pos")).unwrap();
+    let view_neg = cas.put_json(&json!("view neg")).unwrap();
+    let view_inc = cas.put_json(&json!("view inc")).unwrap();
+    let attestation_id = cas.put_json(&json!("attestation")).unwrap();
+    let receipt_id = cas.put_json(&json!("verification receipt")).unwrap();
     let other = cas.put_json(&json!("unrelated identity")).unwrap();
     let producer = af_contracts::Producer::KernelOperation {
         run_id: af_store::store::task::task_run_id("repair-cli").unwrap(),
         node_id: None,
         operation_id: "receipt-regression".into(),
     };
-    let proofs_for = |payload| {
+    let continuation = VerificationContinuationV1 {
+        task_revision_id,
+        plan_id,
+        prior_history_id,
+        previous_subject_id,
+        current_subject_id: current_subject_id.clone(),
+        current_snapshot_id: candidate.clone(),
+        policy_id,
+        claims: BTreeMap::from([
+            ("fixed".into(), view_pos.clone()),
+            ("negative".into(), view_neg.clone()),
+            ("inconclusive".into(), view_inc.clone()),
+        ]),
+    };
+    let assessment = RepairAssessmentV1 {
+        continuation_id: continuation_id.clone(),
+        current_subject_id,
+        current_snapshot_id: candidate.clone(),
+        check_receipt_id,
+        scope: RepairScopeV1::TargetedFixes,
+        claims: BTreeMap::from([
+            (
+                "fixed".into(),
+                ClaimVerificationV1 {
+                    expected_view_id: view_pos,
+                    attestation_id: attestation_id.clone(),
+                    receipt_id: receipt_id.clone(),
+                    outcome: VerificationOutcomeV1::Positive,
+                },
+            ),
+            (
+                "negative".into(),
+                ClaimVerificationV1 {
+                    expected_view_id: view_neg,
+                    attestation_id: attestation_id.clone(),
+                    receipt_id: receipt_id.clone(),
+                    outcome: VerificationOutcomeV1::Negative,
+                },
+            ),
+            (
+                "inconclusive".into(),
+                ClaimVerificationV1 {
+                    expected_view_id: view_inc,
+                    attestation_id,
+                    receipt_id,
+                    outcome: VerificationOutcomeV1::Inconclusive,
+                },
+            ),
+        ]),
+    };
+    let proof_for = |assessment: &RepairAssessmentV1, subject_snapshot: Option<&str>| {
         let (assessment_id, _) = cas
             .put_artifact(
-                REPAIR_ASSESSMENT,
+                REPAIR_ASSESSMENT_V1,
                 producer.clone(),
                 Vec::new(),
-                Some(candidate.clone()),
-                payload,
+                subject_snapshot.map(str::to_owned),
+                serde_json::to_value(assessment).unwrap(),
             )
             .unwrap();
-        let (receipt_id, _) = cas
-            .put_artifact(
-                FIX_RECEIPT,
-                producer.clone(),
-                vec![assessment_id],
-                Some(candidate.clone()),
-                json!({}),
-            )
-            .unwrap();
-        repair_output_proofs(&cas, &receipt_id, &context, &subject, "first-round")
+        repair_assessment_proof(
+            &cas,
+            &assessment_id,
+            &continuation_id,
+            &continuation,
+            "first-round",
+        )
     };
-    let assessment = json!({
-        "repair_context_id": context,
-        "subject_id": subject,
-        "claims": {
-            "same-id": {"outcome": "positive"},
-            "other": {"outcome": "inconclusive"}
-        }
-    });
-    let proofs = proofs_for(assessment.clone());
-    assert!(repair_verified(
+    let proofs = vec![proof_for(&assessment, Some(&candidate)).unwrap()];
+    assert!(repair_verified(&proofs, &candidate, "first-round", "fixed"));
+    assert!(!repair_verified(
         &proofs,
         &candidate,
         "first-round",
-        "same-id"
+        "negative"
     ));
     assert!(!repair_verified(
         &proofs,
         &candidate,
         "first-round",
-        "other"
+        "inconclusive"
     ));
     assert!(!repair_verified(
         &proofs,
         &candidate,
         "second-round",
-        "same-id"
+        "fixed"
     ));
-    assert!(!repair_verified(&proofs, &other, "first-round", "same-id"));
+    assert!(!repair_verified(&proofs, &other, "first-round", "fixed"));
 
-    for field in ["repair_context_id", "subject_id"] {
-        let mut missing = assessment.clone();
-        missing.as_object_mut().unwrap().remove(field);
-        assert!(proofs_for(missing).is_empty(), "accepted missing {field}");
+    // Stale envelope snapshot or mismatched continuation/subject must be rejected.
+    assert!(proof_for(&assessment, Some(&other)).is_none());
+    assert!(proof_for(&assessment, None).is_none());
 
-        let mut mismatched = assessment.clone();
-        mismatched[field] = json!(other);
-        assert!(
-            proofs_for(mismatched).is_empty(),
-            "accepted mismatched {field}"
-        );
-    }
+    let mut wrong_continuation = assessment.clone();
+    wrong_continuation.continuation_id = other.clone();
+    assert!(proof_for(&wrong_continuation, Some(&candidate)).is_none());
+
+    let mut wrong_subject = assessment.clone();
+    wrong_subject.current_subject_id = other.clone();
+    assert!(proof_for(&wrong_subject, Some(&candidate)).is_none());
+
+    // A TaskFixReceipt alone (without RepairAssessmentV1) does not produce a proof.
+    let (fix_receipt_id, _) = cas
+        .put_artifact(
+            af_contracts::task::repair::TASK_FIX_RECEIPT_V1,
+            producer,
+            Vec::new(),
+            Some(candidate),
+            json!({}),
+        )
+        .unwrap();
+    assert!(
+        repair_assessment_proof(
+            &cas,
+            &fix_receipt_id,
+            &continuation_id,
+            &continuation,
+            "first-round",
+        )
+        .is_none()
+    );
 }
 
 #[cfg(test)]
