@@ -164,6 +164,8 @@ impl Program {
             )
         })?;
         let ops = &compilation.ir.opcodes;
+        // A branch or match used as an expression is a pure block, which the parser keeps free
+        // of cleanups, so every cleanup is a top-level opcode.
         for cleanup in ops.iter().filter(|op| op.op == "cleanup") {
             check_cleanup_ancestry(&cleanup.path, ops.iter().map(Step::from))?;
         }
