@@ -339,7 +339,10 @@ fn recorded_merge_checks_binding_and_opening_authority_before_expiry() {
     service.checks = false;
     let error = prepare(&mut store, &mut service, &expired).unwrap_err();
     assert!(
-        matches!(&error, PublicationError::Approval(approval::Error::PendingExpired)),
+        matches!(
+            &error,
+            PublicationError::Approval(approval::Error::PendingExpired)
+        ),
         "{error:?}"
     );
     assert!(matches!(

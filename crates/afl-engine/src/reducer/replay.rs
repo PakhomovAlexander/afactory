@@ -438,6 +438,7 @@ impl Reducer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reducer::Outcome;
     use crate::{
         approval::encoding::{canonical, hash},
         reducer::execution::{AdmittedExecution, ExecutionPolicy},
@@ -524,15 +525,17 @@ signature = "ed25519:{signature}"
 
     #[test]
     fn migration_verifies_a_completed_obligation_effect() {
-        verify_teardown_effect(false);
+        for on in ["error", "cancel", "escalate"] {
+            verify_teardown_effect(false, on);
+        }
     }
 
     #[test]
     fn migration_verifies_a_completed_drain_effect() {
-        verify_teardown_effect(true);
+        verify_teardown_effect(true, "error");
     }
 
-    fn verify_teardown_effect(drain: bool) {
+    fn verify_teardown_effect(drain: bool, on: &str) {
         use crate::migration::{MigrationError, VerificationInput, verify_migration};
 
         let trust = teardown_trust();
@@ -548,9 +551,20 @@ signature = "ed25519:{signature}"
         } else {
             (
                 "obligation",
-                json!({"name": "notice", "on": "error"}),
+                json!({"name": "notice", "on": on}),
                 "fk1:chosen/body/notice/when_pending/body/ping",
             )
+        };
+        let ending = match on {
+            "cancel" => {
+                json!({"path": "fail", "op": "abort", "operands": {"expression": {"literal": "stop"}}})
+            }
+            "escalate" => {
+                json!({"path": "fail", "op": "escalate", "operands": {"expression": {"literal": "stop"}}})
+            }
+            _ => {
+                json!({"path": "fail", "op": "let", "operands": {"expression": {"ref": "main_failure"}}})
+            }
         };
         let mut ir = afl_ir::compile(
             "teardown.afl",
@@ -584,7 +598,7 @@ signature = "ed25519:{signature}"
             }},
             {"path": "chosen/body/notice/when_pending/body/witness", "op": "let", "operands": {"expression": {"literal": true}}},
             {"path": "later", "op": "let", "operands": {"expression": {"literal": true}}},
-            {"path": "fail", "op": "let", "operands": {"expression": {"ref": "main_failure"}}}
+            ending
         ]))
         .unwrap();
         ir.ir_digest.clear();
@@ -668,10 +682,13 @@ signature = "ed25519:{signature}"
             revoked: &revoked,
             now_ms: 0,
         };
-        assert!(matches!(
-            program.replay_admitted(&mut store, &run.run_id, &empty, &empty, &empty, &admission),
-            Err(Error::Reference(name)) if name == "main_failure"
-        ));
+        let outcome =
+            program.replay_admitted(&mut store, &run.run_id, &empty, &empty, &empty, &admission);
+        match on {
+            "cancel" => assert_eq!(outcome.unwrap(), Outcome::Cancelled("stop".into())),
+            "escalate" => assert_eq!(outcome.unwrap(), Outcome::Escalated("stop".into())),
+            _ => assert!(matches!(outcome, Err(Error::Reference(name)) if name == "main_failure")),
+        }
         let branch = store
             .checkpoint(&run.run_id, &FrameKey::new("fk1:chosen").unwrap())
             .unwrap()
@@ -828,13 +845,14 @@ signature = "ed25519:{signature}"
         let registration = FrameKey::new(format!("fk1:{notice}")).unwrap();
         if !drain {
             store
-                .register_obligation("unverified", "notice", &registration, "error")
+                .register_obligation("unverified", "notice", &registration, on)
                 .unwrap();
         }
-        assert!(matches!(
-            target_program.resume(&mut store, "unverified"),
-            Err(Error::Reference(path)) if path == notice
-        ));
+        let outcome = target_program.resume(&mut store, "unverified");
+        assert!(
+            matches!(&outcome, Err(Error::Reference(path)) if path == notice),
+            "{on}: {outcome:?}"
+        );
         if !drain {
             assert_eq!(
                 store
