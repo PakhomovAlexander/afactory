@@ -385,13 +385,18 @@ impl Reducer<'_> {
                     }),
                 };
                 use super::Outcome;
+                // The reducer exposes an Identifier while the journal uses the durable ID.
+                let afl_run = RunContext {
+                    run_id: id.replacen(':', "_", 1),
+                    ..child_exec.run.clone()
+                };
                 let reduced = child
                     .program
                     .bind_with_run(
                         inputs,
                         &child.policy,
                         &child.env,
-                        RunBinding::Admitted(&child_exec.run),
+                        RunBinding::Admitted(&afl_run),
                     )
                     .and_then(|mut state| {
                         state.values.insert(

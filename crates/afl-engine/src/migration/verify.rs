@@ -40,6 +40,17 @@ pub struct VerificationInput<'a> {
     pub active_fence: Option<ExpectedFence<'a>>,
 }
 
+impl VerificationInput<'_> {
+    /// Verify an unfenced migration against a proposed target run ID without writing to the Store.
+    pub fn verify_for_target(
+        &self,
+        store: &Store,
+        target_run_id: &str,
+    ) -> Result<VerificationReport, MigrationError> {
+        Ok(verify_with_target(store, self, false, Some(target_run_id))?.report)
+    }
+}
+
 /// An in-flight effect on the source run that is not yet in `Completed` state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnreconciledEffect {
@@ -97,6 +108,15 @@ pub(super) fn verify(
     store: &Store,
     input: &VerificationInput<'_>,
     committed: bool,
+) -> Result<VerifiedCutover, MigrationError> {
+    verify_with_target(store, input, committed, None)
+}
+
+fn verify_with_target(
+    store: &Store,
+    input: &VerificationInput<'_>,
+    committed: bool,
+    proposed_target: Option<&str>,
 ) -> Result<VerifiedCutover, MigrationError> {
     // 1. Source run existence and pin digest match.
     let source_run = store
@@ -178,6 +198,7 @@ pub(super) fn verify(
         }
         None
     };
+    let target_run_id = target_run_id.as_deref().or(proposed_target);
 
     // 3. IR schema, workflow, and input compatibility.
     check_programs(input)?;
@@ -190,13 +211,13 @@ pub(super) fn verify(
     check_inputs_compatible(input)?;
     let source_admitted = input.source_execution.map(|source| source.binding);
     // A migrated run keeps the authenticated starter and requester.
-    let target_run = target_run_id
-        .as_deref()
-        .zip(source_admitted)
-        .map(|(id, source)| crate::approval::RunContext {
-            run_id: id.into(),
-            ..(*source.run).clone()
-        });
+    let target_run =
+        target_run_id
+            .zip(source_admitted)
+            .map(|(id, source)| crate::approval::RunContext {
+                run_id: id.into(),
+                ..(*source.run).clone()
+            });
     let target_admitted = if pin_policy_and_env_identical(input.old_pin_bytes, input.new_pin_bytes)
     {
         source_admitted.map(|mut binding| {
@@ -215,7 +236,7 @@ pub(super) fn verify(
     let target = MigrationBindings {
         ir: input.new_ir,
         pin_bytes: input.new_pin_bytes,
-        run_id: target_run_id.as_deref().unwrap_or(input.source_run_id),
+        run_id: target_run_id.unwrap_or(input.source_run_id),
         admitted: target_admitted,
     };
     if target_run_id.is_some() {
@@ -298,6 +319,15 @@ pub(super) fn verify(
                 ),
             });
         }
+        if source.run_id != target.run_id
+            && !matches!(old_op.op.as_str(), "limits" | "policy")
+            && crate::reducer::reads_run_id(&old_op.operands)
+        {
+            return Err(MigrationError::PrefixDivergence {
+                step: old_op.path.clone(),
+                detail: "run.id differs under the target run".into(),
+            });
+        }
         prefix_paths.insert(old_op.path.clone());
         if old_op.is_step() {
             committed_prefix_steps.push(old_op.path.clone());
@@ -337,6 +367,9 @@ pub(super) fn verify(
     }
     // 5. Zero un-reconciled in-flight effects on source_run_id.
     let effects = store.list_run_effects(input.source_run_id)?;
+    let source_execution = input
+        .source_execution
+        .filter(SourceExecution::has_execution);
     let mut unreconciled = Vec::new();
     let mut dispatch_frames = BTreeSet::new();
     let mut merge_claim_frames = BTreeSet::new();
@@ -379,7 +412,7 @@ pub(super) fn verify(
                             &"completed effect is outside the matching call prefix",
                         ));
                     }
-                    let source = input.source_execution.ok_or_else(|| {
+                    let source = source_execution.ok_or_else(|| {
                         invalid(&"missing attested source execution for publication replay")
                     })?;
                     source
@@ -411,7 +444,7 @@ pub(super) fn verify(
                     // adapter identity, even if its dispatch record is missing.
                     let run = crate::approval::recorded_run(store, input.source_run_id)
                         .map_err(|error| invalid_frame(frame, error))?;
-                    let source = input.source_execution.ok_or_else(|| {
+                    let source = source_execution.ok_or_else(|| {
                         invalid_frame(frame, "missing attested source execution policy")
                     })?;
                     if run != *source.binding.run || run.workflow != input.old_ir.workflow_id {
@@ -449,7 +482,7 @@ pub(super) fn verify(
                     // Grant issuance records its own checkpoint and effect atomically.
                     continue;
                 } else if in_prefix(opcode, trigger) {
-                    let source = input.source_execution.ok_or_else(|| {
+                    let source = source_execution.ok_or_else(|| {
                         invalid_frame(
                             frame,
                             "missing attested source execution for completed call",

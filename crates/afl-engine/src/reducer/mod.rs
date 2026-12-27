@@ -760,6 +760,10 @@ fn reads_run(expression: &Value) -> bool {
     })
 }
 
+pub(crate) fn reads_run_id(expression: &Value) -> bool {
+    any_reference(expression, &|path| matches!(path, "run" | "run.id"))
+}
+
 fn any_reference(expression: &Value, matches: &impl Fn(&str) -> bool) -> bool {
     if let Some(path) = member_ref_path(expression) {
         return matches(&path);
@@ -3161,6 +3165,7 @@ workflow for_bench {
             drain_hooks: RefCell::new(Vec::new()),
             cleanups: RefCell::new(Vec::new()),
             hooks: RefCell::new(Vec::new()),
+            arguments: RefCell::new(None),
         };
 
         let mut state = program

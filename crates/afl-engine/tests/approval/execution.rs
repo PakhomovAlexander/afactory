@@ -1136,8 +1136,11 @@ workflow subrun_parent {{
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn subrun_forwards_optional_union_inputs() {
-    use afl_engine::{reducer::execution::builtin_subrun, subrun::SUBRUN_OP_ID};
+fn subrun_binds_its_run_id_and_forwards_union_inputs_on_start_and_recovery() {
+    use afl_engine::{
+        reducer::execution::builtin_subrun,
+        subrun::{SUBRUN_OP_ID, derive_child_run_id},
+    };
 
     for interrupt in [false, true] {
         let dir = tempdir().unwrap();
@@ -1149,9 +1152,9 @@ fn subrun_forwards_optional_union_inputs() {
             Some(
                 r#"afl 1
 workflow subrun_child {
-  inputs { x: Optional<Int> | Bool }
+  inputs { id: Identifier = run.id, x: Optional<Int> | Bool }
   limits { max_active_wall: 10s, max_wall: 55s }
-  outputs { x: in.x }
+  outputs { x: in.x, id: in.id }
 }
 "#,
             ),
@@ -1170,7 +1173,7 @@ workflow subrun_parent {{
     child_max_active_wall: 10s, child_max_wall: 55s,
     child_admission_wait: 1s, parent_slot_reacquire_wait: 1s
   )
-  outputs {{ status: leaf.status, summary: leaf.output_summary }}
+  outputs {{ status: leaf.status, summary: leaf.output_summary, child_id: leaf.child_run_id }}
 }}
 "#
             )),
@@ -1230,10 +1233,13 @@ workflow subrun_parent {{
             panic!("parent did not return");
         };
         assert_eq!(outputs["status"], "succeeded");
+        let child_id =
+            derive_child_run_id(&context.run_id, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
+        assert_eq!(outputs["child_id"], child_id);
         let summary: Value = serde_json::from_str(outputs["summary"].as_str().unwrap()).unwrap();
         assert_eq!(
             summary,
-            json!({"x": {
+            json!({"id": child_id.replacen(':', "_", 1), "x": {
                 "type": {"kind": "optional", "value": {"kind": "scalar", "value": "Int"}},
                 "value": {"some": 7}
             }})

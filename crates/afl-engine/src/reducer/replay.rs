@@ -1,18 +1,22 @@
 //! Read-only source binding replay for migration. The normal reducer walks the
 //! original control flow and captures hook state at registration.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::LazyLock};
 
 use afl_ir::{Ir, OwnerGroups};
+use serde_json::Value;
 
 use super::{
     Checkpoint, Cleanup, Control, DrainHook, Error, Obligation, Program, Reducer, Result,
-    RunBinding, State, Step, check_teardown_registration, execution::AdmittedExecution,
+    RunBinding, State, Step, check_teardown_registration,
+    execution::{AdmittedExecution, ExecutionPolicy},
     record_teardown_failure, terminal_kind,
 };
 use crate::{
     approval, publication,
-    storage::{EffectRequest, EffectState, FrameKey, RunEffectRecord, Store},
+    storage::{
+        Allowance, ClockEvidence, EffectRequest, EffectState, FrameKey, RunEffectRecord, Store,
+    },
 };
 
 pub(crate) const VERIFY_GOAL: &str = "@af/review@1.verify_goal@1";
@@ -37,6 +41,7 @@ pub(super) struct BindingReplay<'a> {
     pub(super) drain_hooks: RefCell<Vec<DrainHook>>,
     pub(super) cleanups: RefCell<Vec<Cleanup>>,
     pub(super) hooks: RefCell<Vec<(String, State)>>,
+    pub(super) arguments: RefCell<Option<Value>>,
 }
 
 impl BindingReplay<'_> {
@@ -51,7 +56,49 @@ impl BindingReplay<'_> {
     }
 }
 
-impl SourceExecution<'_> {
+static BINDINGS_ONLY: LazyLock<ExecutionPolicy> = LazyLock::new(|| ExecutionPolicy {
+    origin: ClockEvidence {
+        boot_id: String::new(),
+        boot_ms: 0,
+        utc_lower_ms: 0,
+        utc_upper_ms: 0,
+    },
+    max_slew_ppm: 0,
+    run_ceiling: Allowance {
+        cost_microusd: 0,
+        tokens: 0,
+    },
+    operations: Default::default(),
+    providers: Default::default(),
+});
+
+impl<'a> SourceExecution<'a> {
+    /// Supply authenticated workflow bindings for a source with no execution declaration.
+    pub fn bindings_only(
+        run: &'a approval::RunContext,
+        inputs: &'a Value,
+        policy: &'a Value,
+        env: &'a Value,
+        owners: &'a OwnerGroups,
+        inputs_bytes: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            binding: AdmittedExecution {
+                run,
+                inputs,
+                policy,
+                env,
+                execution: &BINDINGS_ONLY,
+            },
+            owners,
+            inputs_bytes,
+        }
+    }
+
+    pub(crate) fn has_execution(&self) -> bool {
+        !std::ptr::eq(self.binding.execution, &*BINDINGS_ONLY)
+    }
+
     pub(crate) fn check_consumer(
         &self,
         store: &Store,
@@ -59,9 +106,22 @@ impl SourceExecution<'_> {
         effects: &[RunEffectRecord],
         target: &EffectRequest,
     ) -> Result<()> {
+        self.replay_arguments(store, ir, effects, target).map(drop)
+    }
+
+    pub(super) fn replay_arguments(
+        &self,
+        store: &Store,
+        ir: &Ir,
+        effects: &[RunEffectRecord],
+        target: &EffectRequest,
+    ) -> Result<Value> {
         let binding = self.binding;
         let run = binding.run;
-        if approval::recorded_run(store, &run.run_id)? != *run || run.workflow != ir.workflow_id {
+        if !self.has_execution()
+            || approval::recorded_run(store, &run.run_id)? != *run
+            || run.workflow != ir.workflow_id
+        {
             return Err(Error::PinMismatch);
         }
         let canonical_inputs;
@@ -96,9 +156,16 @@ impl SourceExecution<'_> {
                 drain_hooks: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
                 hooks: RefCell::new(Vec::new()),
+                arguments: RefCell::new(None),
             }),
         };
-        reducer.replay_to_consumer(&ops, &mut state)
+        reducer.replay_to_consumer(&ops, &mut state)?;
+        reducer
+            .replay
+            .expect("binding replay")
+            .arguments
+            .into_inner()
+            .ok_or(Error::Invalid("missing replayed source call arguments"))
     }
 }
 
@@ -229,7 +296,8 @@ impl Reducer<'_> {
             if step.opcode != "call" {
                 return Err(Error::Invalid("source effect opcode"));
             }
-            self.replay_call(replay, ops, step, state, replay.target)?;
+            *replay.arguments.borrow_mut() =
+                Some(self.replay_call(replay, ops, step, state, replay.target)?);
             return Err(Error::Invalid(REACHED_CALL));
         }
 
@@ -321,7 +389,7 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         effect: &EffectRequest,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let mut nested = state.clone();
         nested.path = step.path.into();
         if self
@@ -1001,6 +1069,7 @@ workflow fold_replay {
                 drain_hooks: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
                 hooks: RefCell::new(Vec::new()),
+                arguments: RefCell::new(None),
             }),
         };
         reducer.replay_to_consumer(&ops, &mut state).unwrap();

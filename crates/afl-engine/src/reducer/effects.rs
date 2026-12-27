@@ -47,7 +47,8 @@ pub fn reconcile_cutover_effects(
     let policy = source.binding.execution;
     let checked = approval::read_run(store, &run.run_id, host.trust())
         .map_err(|error| MigrationError::PinIncompatible(error.to_string()))?;
-    if &checked != run
+    if !source.has_execution()
+        || &checked != run
         || source.owners != host.trust().owners()
         || run.workflow != ir.workflow_id
         || migration.source_run_id != run.run_id
@@ -124,7 +125,10 @@ pub fn reconcile_cutover_effects(
                 request.frame.as_str()
             )));
         };
-        let observed = observe_cutover_effect(store, &execution, op, request, &effect.state)
+        let observed =
+            observe_cutover_effect(store, &execution, op, request, &effect.state, |store| {
+                source.replay_arguments(store, ir, &effects, request)
+            })
             .map_err(|error| {
                 MigrationError::PinIncompatible(format!(
                     "reconciliation at {}: {error}",
@@ -195,6 +199,7 @@ fn observe_cutover_effect(
     opcode: &afl_ir::Opcode,
     effect: &EffectRequest,
     state: &EffectState,
+    replay_arguments: impl FnOnce(&Store) -> Result<Value>,
 ) -> Result<Option<(EffectState, Option<Vec<u8>>)>> {
     let operation = effect.consumer.op_id.as_str();
     if let EffectState::Completed(bytes) = state {
@@ -209,8 +214,16 @@ fn observe_cutover_effect(
     {
         return Ok(None);
     }
-    let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
-    let arguments = recorded_arguments(&bound["business_args"])?;
+    let fields = &opcode.operands["args"];
+    let arguments = if fields.as_object().is_some_and(|args| {
+        args.values()
+            .any(|field| contains_union(field.get("ty").unwrap_or(&field["type"])))
+    }) {
+        replay_arguments(store)?
+    } else {
+        let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+        recorded_arguments(&bound["business_args"])?
+    };
     let step = Step {
         path: &opcode.path,
         opcode: &opcode.op,
@@ -266,6 +279,14 @@ fn observe_cutover_effect(
     }
 }
 
+fn contains_union(ty: &Value) -> bool {
+    match ty {
+        Value::Object(fields) => ty["kind"] == "union" || fields.values().any(contains_union),
+        Value::Array(items) => items.iter().any(contains_union),
+        _ => false,
+    }
+}
+
 fn reconciliation_timeout(operands: &Value, timeout: Duration) -> Duration {
     operands["timing"]["reconcile_timeout_ms"]
         .as_u64()
@@ -301,7 +322,7 @@ impl Reducer<'_> {
         state: &State,
         source: &SourceExecution<'_>,
         effect: &EffectRequest,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let run = source.binding.run;
         let frame = state.frame(step.path)?;
         let operation = string(&step.operands["operation"])?;
@@ -319,7 +340,8 @@ impl Reducer<'_> {
                     "publication arguments differ from pinned source call",
                 ));
             }
-            return check_publication_arguments(step, &arguments, &effect.consumer);
+            check_publication_arguments(step, &arguments, &effect.consumer)?;
+            return Ok(arguments);
         }
         let cancellation = AtomicBool::new(false);
         let mut call = make_call(
@@ -347,7 +369,7 @@ impl Reducer<'_> {
         {
             return Err(Error::Invalid("completed effect consumer binding"));
         }
-        Ok(())
+        Ok(arguments)
     }
 }
 
