@@ -902,6 +902,15 @@ fn reconcile_suspend_wait(
     })
 }
 
+/// The identity of the effect that records the use of a grant's approval.
+fn issue_id(run_id: &str, frame: &FrameKey) -> Result<String> {
+    Ok(hash(&canonical(&json!([
+        afl_ir::ISSUE_GRANT_OP,
+        run_id,
+        frame.as_str()
+    ]))?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,13 +959,4 @@ mod tests {
         clock.utc_upper_ms = 14_000;
         assert_eq!(wait.remaining(&clock), Duration::ZERO);
     }
-}
-
-/// The identity of the effect that records the use of a grant's approval.
-fn issue_id(run_id: &str, frame: &FrameKey) -> Result<String> {
-    Ok(hash(&canonical(&json!([
-        afl_ir::ISSUE_GRANT_OP,
-        run_id,
-        frame.as_str()
-    ]))?))
 }
