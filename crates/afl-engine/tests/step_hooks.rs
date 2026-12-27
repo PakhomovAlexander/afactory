@@ -380,13 +380,13 @@ fn refuses_budget_pauses_before_any_step_and_accepts_notify() {
     let source = r#"afl 1
 subflow identity(value: Text) -> Text { emit value }
 workflow budget_threshold {
-  step earlier = call identity(value: "ran")
   limits {
     max_wall: 2m
     max_active_wall: 1m
     max_cost_usd: 1
     on_budget_threshold: { percent: 85, action: notify }
   }
+  step earlier = call identity(value: "ran")
   outputs { earlier: earlier }
 }
 "#;

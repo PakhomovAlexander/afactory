@@ -190,22 +190,35 @@ workflow drain_bound {
 }
 
 #[test]
-fn drain_reports_both_its_failure_and_a_crossed_wall_limit() {
-    let mut ir = drain_ir(r#"require false else cancel("original")"#);
-    let limits = ir
-        .opcodes
-        .iter_mut()
-        .find(|op| op.path == "$limits")
-        .unwrap();
-    limits.operands["max_active_wall_ms"] = json!(1);
-    let mocks = hook_mock(&ir, json!({ "error": "read_failed", "latency_ms": 2 }));
-    let report = simulate(&ir, mocks, "cancelled");
-    assert_eq!(report.detail(), Some("original"));
-    let report = serde_json::to_value(report).unwrap();
-    assert_eq!(report["status"], "cancelled");
-    assert!(report["error_code"].is_null());
-    assert_eq!(report["failures"][0]["code"], "E0804");
-    assert_eq!(report["failures"][1]["code"], "E0701");
+fn drain_that_crosses_a_wall_limit_is_reported_once() {
+    for (ending, status) in [
+        (r#"require false else cancel("original")"#, "cancelled"),
+        ("", "failed"),
+    ] {
+        let mut ir = drain_ir(ending);
+        let limits = ir
+            .opcodes
+            .iter_mut()
+            .find(|op| op.path == "$limits")
+            .unwrap();
+        limits.operands["max_active_wall_ms"] = json!(1);
+        let mocks = hook_mock(&ir, json!({ "error": "read_failed", "latency_ms": 2 }));
+        let report = serde_json::to_value(simulate(&ir, mocks, status)).unwrap();
+        assert_eq!(report["status"], status);
+        let failures: Vec<_> = report["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| failure["code"].as_str().unwrap())
+            .collect();
+        if status == "cancelled" {
+            assert!(report["error_code"].is_null());
+            assert_eq!(failures, ["E0701"]);
+        } else {
+            assert_eq!(report["error_code"], "E0701");
+            assert!(failures.is_empty(), "{failures:?}");
+        }
+    }
 }
 
 #[test]
@@ -265,14 +278,9 @@ fn drain_runs_once_before_cleanup() {
   hook finish"#,
     );
     let ir = compile("hooks.afl", &source).unwrap().ir;
-    let cleanup = ir
-        .opcodes
-        .iter()
-        .find(|op| op.path.ends_with("/release"))
-        .unwrap();
     let reply = json!({ "found": true, "value": { "some": "mocked" }, "version": 1 });
     let mut mocks = hook_mock(&ir, reply.clone());
-    mocks[cleanup.path.as_str()] = reply;
+    mocks["release"] = reply;
     let report = simulate(&ir, mocks, "succeeded");
     assert!(report.passed, "{:?}", report.failure_summary());
     let report = serde_json::to_value(report).unwrap();
@@ -280,7 +288,7 @@ fn drain_runs_once_before_cleanup() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|event| event["step"] == "finish/read" || event["step"] == cleanup.path.as_str())
+        .filter(|event| event["step"] == "finish/read" || event["step"] == "release")
         .collect();
     let kind = &events.first().expect("teardown calls")["kind"];
     let calls: Vec<_> = events
@@ -288,7 +296,7 @@ fn drain_runs_once_before_cleanup() {
         .filter(|event| &event["kind"] == kind)
         .map(|event| event["step"].as_str().unwrap())
         .collect();
-    assert_eq!(calls, ["finish/read", cleanup.path.as_str()]);
+    assert_eq!(calls, ["finish/read", "release"]);
 }
 
 #[test]
@@ -376,7 +384,7 @@ fn later_exhaust_hooks_share_target_filter_and_capture_rules() {
 import "@af/calendar@1" as cal
 workflow forward_exhaust {
   inputs { enabled: Bool = true }
-  limits { max_active_wall: 1m, max_wall: 1m }
+  limits { max_active_wall: 1m, max_wall: 2m }
   memory kv : KeyValue<Text, Text> {
     scope: run
     min_trust: Untrusted

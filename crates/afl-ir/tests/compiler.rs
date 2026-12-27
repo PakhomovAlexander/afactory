@@ -3044,10 +3044,16 @@ workflow parent_wf {{
         "E0701",
     );
 
-    let overflow = ok.replace(
-        "child_admission_wait: 60s",
-        "child_admission_wait: 18446744073709551615ms",
-    );
+    // The longest duration, twice, does not fit the wait bound.
+    let overflow = ok
+        .replace(
+            "child_admission_wait: 60s",
+            "child_admission_wait: 9223372036854775807ms",
+        )
+        .replace(
+            "parent_slot_reacquire_wait: 30s",
+            "parent_slot_reacquire_wait: 9223372036854775807ms",
+        );
     for (source, message) in [
         (
             overflow.replace("max_wall: 690s", "max_wall: 119s"),
