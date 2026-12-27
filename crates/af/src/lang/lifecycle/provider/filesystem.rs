@@ -2838,7 +2838,7 @@ fn materialize_dir_ref(
     // case-folded alias detection across every directory prefix and leaf path so distinct
     // spellings (e.g. `Repo/a` vs `repo/b`, or `Repo` vs `repo/a`) are always rejected even
     // when omitted by a `paths` filter.
-    let mut folded_components: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut folded_components: BTreeMap<String, (String, bool, bool)> = BTreeMap::new();
     for entry in &descriptor.entries {
         if !afl_ir::is_nfc_path(&entry.path) {
             return Err(Error::AgentDiagnostic(format!(
@@ -2851,6 +2851,7 @@ fn materialize_dir_ref(
         let mut folded_prefix = String::new();
         for (idx, seg) in segments.iter().enumerate() {
             let is_dir = idx + 1 < segments.len();
+            let is_symlink = !is_dir && entry.kind == "symlink";
             if idx > 0 {
                 orig_prefix.push('/');
                 folded_prefix.push('/');
@@ -2858,15 +2859,22 @@ fn materialize_dir_ref(
             orig_prefix.push_str(seg);
             folded_prefix.push_str(&afl_ir::unicode_case_fold(seg));
             match folded_components.get(&folded_prefix) {
-                Some((existing_orig, existing_is_dir)) => {
-                    if existing_orig != &orig_prefix || !is_dir || !*existing_is_dir {
+                Some((existing_orig, existing_is_dir, existing_is_symlink)) => {
+                    let exact_symlink_dir_pair = existing_orig == &orig_prefix
+                        && ((is_dir && *existing_is_symlink) || (*existing_is_dir && is_symlink));
+                    if !exact_symlink_dir_pair
+                        && (existing_orig != &orig_prefix || !is_dir || !*existing_is_dir)
+                    {
                         return Err(Error::AgentDiagnostic(format!(
                             "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision between `{existing_orig}` and `{orig_prefix}`"
                         )));
                     }
                 }
                 None => {
-                    folded_components.insert(folded_prefix.clone(), (orig_prefix.clone(), is_dir));
+                    folded_components.insert(
+                        folded_prefix.clone(),
+                        (orig_prefix.clone(), is_dir, is_symlink),
+                    );
                 }
             }
         }
