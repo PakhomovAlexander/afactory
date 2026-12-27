@@ -652,9 +652,7 @@ impl Adapter for LocalGit<'_> {
         let path = self.receipt(effect).map_err(binding_error)?;
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Observation::Unknown),
-            Err(_) => Err(reducer::Error::Invalid(
-                "AFL local effect receipt is unavailable",
-            )),
+            Err(error) => Err(binding_error(io_failure(error))),
             Ok(_) => {
                 let bytes = read(&path, MAX_RECEIPT).map_err(binding_error)?;
                 Ok(Observation::Completed(serde_json::from_slice(&bytes)?))
@@ -907,6 +905,66 @@ mod tests {
             git.dispatch(&call, &effect),
             Err(reducer::Error::NotDispatched(error))
                 if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_local_receipt_metadata_is_resumable() {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().join("state"));
+        fs::write(&state.0, b"not a directory").unwrap();
+        let config = Configuration {
+            repository: dir.path().join("repo"),
+            git: dir.path().join("git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            state: &state,
+            run: "fixture",
+        };
+        let pin = config.declaration("local/example", SEAL).unwrap();
+        let id = digest(b"seal");
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: id.clone(),
+            },
+            run_id: git.run.into(),
+            frame: FrameKey::new("fk1:seal").unwrap(),
+            idempotency_key: id,
+            consumer: ConsumerBinding {
+                op_id: SEAL.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let call = Call {
+            frame: &effect.frame,
+            operation: SEAL,
+            arguments: &Value::Null,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let error = fs::symlink_metadata(git.receipt(&effect).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        assert!(matches!(
+            git.reconcile(&call, &effect),
+            Err(reducer::Error::HostUnavailable(_))
         ));
     }
 

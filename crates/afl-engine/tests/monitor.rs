@@ -254,6 +254,7 @@ fn admit_run(
 
 struct ScriptedAdapter {
     responses: Mutex<Vec<Result<Value>>>,
+    next_reconciliation: Mutex<Option<Result<Observation>>>,
     calls: Mutex<Vec<String>>,
     timeouts: Mutex<Vec<Duration>>,
     usage: Option<Allowance>,
@@ -263,6 +264,7 @@ impl ScriptedAdapter {
     fn new(responses: Vec<Result<Value>>) -> Self {
         Self {
             responses: Mutex::new(responses),
+            next_reconciliation: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             timeouts: Mutex::new(Vec::new()),
             usage: None,
@@ -297,14 +299,18 @@ impl Adapter for ScriptedAdapter {
     }
 
     fn reconcile(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Observation> {
+        let observation = self.next_reconciliation.lock().unwrap().take();
         let mut queue = self.responses.lock().unwrap();
-        if queue.is_empty() {
+        if observation.is_none() && queue.is_empty() {
             return Ok(Observation::Unknown);
         }
         self.calls
             .lock()
             .unwrap()
             .push(format!("reconcile:{}", call.frame.as_str()));
+        if let Some(observation) = observation {
+            return observation;
+        }
         match queue.remove(0) {
             Err(ReduceError::WatchReadFailed(_)) => Ok(Observation::ReadFailed),
             result => result.map(Observation::Completed),
@@ -2642,13 +2648,7 @@ workflow refusal {
     }
 }
 
-#[test]
-fn interrupted_teardown_preserves_the_refused_main_call() {
-    let dir = private_tempdir();
-    let fixture = TrustFixture::new();
-    let trust =
-        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
-    let source = r#"afl 1
+const INTERRUPTED_TEARDOWN_SOURCE: &str = r#"afl 1
 import "@std/notify@1" as notify
 
 workflow refusal {
@@ -2660,7 +2660,14 @@ workflow refusal {
   outputs { done: true }
 }
 "#;
-    let program = compile_program(dir.path(), source);
+
+#[test]
+fn interrupted_teardown_preserves_the_refused_main_call() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(dir.path(), INTERRUPTED_TEARDOWN_SOURCE);
     let pin = default_pin(100_500);
     let inputs = json!({});
     let policy = json!({"maintainers": [ALICE]});
@@ -2696,39 +2703,51 @@ workflow refusal {
     drop(store);
 
     let mut store = Store::open(&path).unwrap();
-    for source in [
-        StoreError::Conflict("lease lost"),
-        StoreError::Conflict("approval decision conflict"),
-        StoreError::Conflict("approval token conflict"),
-        StoreError::Missing("fixture"),
-    ] {
-        let expected = source.to_string();
-        let host = MonitorHost::new(
-            &trust,
-            &pin,
-            vec![],
-            vec![Err(ReduceError::Store(source)), Ok(json!({}))],
-        );
+    let mut check_resumable = |observed, expected: String| {
+        let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+        *host.notify.next_reconciliation.lock().unwrap() = Some(observed);
         let error = execute(&mut store, &host).unwrap_err();
-        assert!(matches!(error, ReduceError::Store(_)), "{error:?}");
-        assert_eq!(error.to_string(), expected);
+        assert_eq!(format!("{error:?}"), expected);
         assert_eq!(host.notify.call_frames(), ["reconcile:fk1:body_notice"]);
         assert_eq!(
             store.obligation_settled(run_id, &obligation).unwrap(),
             Some(false)
         );
+    };
+
+    for error in [
+        ReduceError::Store(StoreError::Conflict("lease lost")),
+        ReduceError::Store(StoreError::Conflict("approval decision conflict")),
+        ReduceError::Store(StoreError::Conflict("approval token conflict")),
+        ReduceError::Store(StoreError::Missing("fixture")),
+        ReduceError::HostUnavailable("body receipt".into()),
+        ReduceError::Deadline,
+        ReduceError::Approval(approval::Error::Binding),
+        ReduceError::Pool(afl_engine::pool::PoolError::WorkerNotReady {
+            pool: "fixture".into(),
+            reason: "offline".into(),
+        }),
+    ] {
+        let expected = format!("{error:?}");
+        check_resumable(Err(error), expected);
+    }
+    for (observed, source) in [
+        (Ok(Observation::ReadFailed), "fk1:body_notice"),
+        (
+            Err(ReduceError::WatchReadFailed("body receipt".into())),
+            "body receipt",
+        ),
+    ] {
+        let expected = ReduceError::UncertainDispatch {
+            frame: "fk1:body_notice".into(),
+            source: Box::new(ReduceError::WatchReadFailed(source.into())),
+        };
+        check_resumable(observed, format!("{expected:?}"));
     }
 
-    // The first reconciliation leaves the main call's outcome unknown.
-    let host = MonitorHost::new(
-        &trust,
-        &pin,
-        vec![],
-        vec![
-            Err(ReduceError::WatchReadFailed("body".into())),
-            Ok(json!({})),
-        ],
-    );
+    // The main call's outcome is still unknown after a successful read.
+    let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+    *host.notify.next_reconciliation.lock().unwrap() = Some(Ok(Observation::Unknown));
     assert!(matches!(
         execute(&mut store, &host),
         Err(ReduceError::TeardownFailure { frame, message })
@@ -2737,6 +2756,57 @@ workflow refusal {
     assert_eq!(
         host.notify.call_frames(),
         ["reconcile:fk1:body_notice", "reconcile:fk1:finish/notice"]
+    );
+    assert_eq!(
+        store.obligation_settled(run_id, &obligation).unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
+fn interrupted_teardown_resumes_when_the_main_call_is_rejected_again() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(dir.path(), INTERRUPTED_TEARDOWN_SOURCE);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run_id = "run-repeated-body-refusal";
+    let run = admit_run(
+        &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
+    );
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![],
+        vec![
+            Err(ReduceError::Invalid("obligation interrupted")),
+            Ok(json!({})),
+        ],
+    );
+    let execute = |store: &mut Store| {
+        host.fail_authorize_at.set(Some("fk1:body_notice"));
+        program.execute(store, &run.run_id, &inputs, &policy, &pin, &host)
+    };
+    let obligation = FrameKey::new("fk1:finish").unwrap();
+    assert!(matches!(
+        execute(&mut store),
+        Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:finish/notice"
+    ));
+    assert_eq!(
+        store.obligation_settled(run_id, &obligation).unwrap(),
+        Some(false)
+    );
+    assert!(matches!(
+        execute(&mut store),
+        Err(ReduceError::Invalid("one-time authorization failure"))
+    ));
+    assert_eq!(
+        host.notify.call_frames(),
+        ["fk1:finish/notice", "reconcile:fk1:finish/notice"]
     );
     assert_eq!(
         store.obligation_settled(run_id, &obligation).unwrap(),
