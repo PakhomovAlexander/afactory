@@ -2014,7 +2014,7 @@ fn collect_ldd_shared_libs(binaries: &[PathBuf]) -> Vec<PathBuf> {
     for line in stdout.lines() {
         let trimmed = line.trim();
         let candidate = if let Some((_, rhs)) = trimmed.split_once("=>") {
-            rhs.trim().split_whitespace().next()
+            rhs.split_whitespace().next()
         } else if trimmed.starts_with('/') {
             trimmed.split_whitespace().next()
         } else {
