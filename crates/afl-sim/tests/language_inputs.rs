@@ -3,6 +3,10 @@ use serde_json::{Value, json};
 
 /// Runs one case per input set and asserts whether the simulator accepts it.
 fn check(workflow: &str, inputs: &[(Value, bool)]) {
+    check_with_policy(workflow, json!({}), inputs);
+}
+
+fn check_with_policy(workflow: &str, policy: Value, inputs: &[(Value, bool)]) {
     let cases: Vec<_> = inputs
         .iter()
         .enumerate()
@@ -23,7 +27,7 @@ fn check(workflow: &str, inputs: &[(Value, bool)]) {
         "schema": "afl/sim-suite@1",
         "scenario": "language_inputs.afl",
         "mocks_mode": "strict",
-        "policy": {},
+        "policy": policy,
         "trust": {"owners": {}},
         "cases": cases
     });
@@ -181,4 +185,35 @@ workflow commits {
             ),
         ],
     );
+}
+
+#[test]
+fn evaluated_and_explicit_inputs_validate_identifiers() {
+    for (ty, expression) in [
+        ("Identifier", "policy.allowed_metrics[0]"),
+        ("Optional<Identifier>", "some(policy.allowed_metrics[0])"),
+    ] {
+        let source = format!(
+            r#"afl 1
+workflow checked_inputs {{
+  inputs {{ id: {ty} = {expression} }}
+  outputs {{ id: in.id }}
+}}
+"#,
+        );
+        check_with_policy(
+            &source,
+            json!({"allowed_metrics": ["two words"]}),
+            &[
+                (json!({"id": "two words"}), false),
+                (json!({}), false),
+                (json!({"id": "hits"}), true),
+            ],
+        );
+        check_with_policy(
+            &source,
+            json!({"allowed_metrics": ["hits"]}),
+            &[(json!({}), true)],
+        );
+    }
 }

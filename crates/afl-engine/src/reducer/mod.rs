@@ -351,6 +351,7 @@ impl Program {
         run: Option<RunBinding<'_>>,
     ) -> Result<State> {
         let mut state = State::default();
+        let structural = matches!(&run, Some(RunBinding::Structural(_)));
         if let Some(run) = run {
             state.values.insert("run".into(), run.value());
         }
@@ -361,9 +362,11 @@ impl Program {
             .clone();
         for field in policy_fields(ir) {
             let name = string(&field["name"])?;
-            if let Some(value) = policy.get_mut(name) {
-                *value = decode_input(&field["type"], value)?;
-            }
+            let value = policy
+                .get_mut(name)
+                .ok_or_else(|| Error::Reference(format!("policy.{name}")))?;
+            *value = decode_input(&field["type"], value)?;
+            validate_range(field, value, "policy outside range")?;
         }
         state.values.insert("policy".into(), Value::Object(policy));
         let mut bound = serde_json::Map::new();
@@ -377,7 +380,25 @@ impl Program {
                     if !state.values.contains_key("run") && reads_run(expression) {
                         continue;
                     }
-                    Reducer::default().eval(expression, &state)?
+                    let value = Reducer::default().eval(expression, &state)?;
+                    // Structural runs have no authenticated principals to bind.
+                    let missing_structural_principal = structural
+                        && value.is_null()
+                        && field["type"]["value"] == "Principal"
+                        && matches!(
+                            member_ref_path(expression).as_deref(),
+                            Some("run.started_by" | "run.requested_by")
+                        );
+                    if !missing_structural_principal
+                        && !afl_ir::runtime::valid_evaluated_input(
+                            &value,
+                            &field["type"],
+                            validate_input_scalar,
+                        )
+                    {
+                        return Err(Error::Invalid("input type"));
+                    }
+                    value
                 }
                 None => return Err(Error::Reference(format!("in.{name}"))),
             };
@@ -673,7 +694,7 @@ fn policy_fields(ir: &Ir) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-fn validate_binding(ir: &Ir, field: &Value, value: &Value, state: &State) -> Result<()> {
+fn validate_range(field: &Value, value: &Value, outside: &'static str) -> Result<()> {
     if let Some(range) = field["range"].as_array() {
         let [min, max] = range.as_slice() else {
             return Err(Error::Invalid("input range"));
@@ -686,9 +707,14 @@ fn validate_binding(ir: &Ir, field: &Value, value: &Value, state: &State) -> Res
             .as_i64()
             .is_some_and(|number| (min..=max).contains(&number))
         {
-            return Err(Error::Invalid("input outside range"));
+            return Err(Error::Invalid(outside));
         }
     }
+    Ok(())
+}
+
+fn validate_binding(ir: &Ir, field: &Value, value: &Value, state: &State) -> Result<()> {
+    validate_range(field, value, "input outside range")?;
     if let Some(path) = field["within"].as_str() {
         let allowed = Reducer::default().eval(&json!({"ref": path}), state)?;
         let invalid = || Error::Invalid("compiled allowlist");
@@ -721,7 +747,11 @@ fn validate_binding(ir: &Ir, field: &Value, value: &Value, state: &State) -> Res
 }
 
 fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
-    afl_ir::runtime::decode_input(value, ty, |value, ty| match ty["value"].as_str() {
+    afl_ir::runtime::decode_input(value, ty, validate_input_scalar).map_err(Error::Invalid)
+}
+
+fn validate_input_scalar(value: &Value, ty: &Value) -> std::result::Result<(), &'static str> {
+    match ty["value"].as_str() {
         Some("Int" | "Bool" | "Text" | "Bytes" | "Size") => afl_ir::runtime::typed(value, ty, true)
             .then_some(())
             .ok_or("input type"),
@@ -732,8 +762,7 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
                 Error::Invalid(reason) => reason,
                 _ => "input type",
             }),
-    })
-    .map_err(Error::Invalid)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2032,6 +2061,86 @@ pub(super) fn bench_root_from_args(
     let mut found = std::collections::BTreeSet::new();
     collect(args, bench_roots, &mut found);
     (found.len() == 1).then(|| found.into_iter().next().expect("len == 1"))
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    fn compile(source: &str) -> Program {
+        Program {
+            ir: afl_ir::compile("bindings.afl", source).unwrap().ir,
+            closure_digest: String::new(),
+        }
+    }
+
+    fn assert_rejected_on_start_and_resume(program: &Program, inputs: &Value, policy: &Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&path).unwrap();
+        assert!(
+            program
+                .start(&mut store, "invalid", inputs, policy)
+                .is_err(),
+            "inputs {inputs}, policy {policy}"
+        );
+        store
+            .record_run("invalid", &program.header(inputs, policy).unwrap())
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(path).unwrap();
+        assert!(
+            program.resume(&mut store, "invalid").is_err(),
+            "inputs {inputs}, policy {policy}"
+        );
+    }
+
+    #[test]
+    fn declared_policy_fields_are_required_and_bounded() {
+        let program = compile(
+            r#"afl 1
+workflow policy_bounds {
+  policy { cap: Int<1..2> }
+  outputs { done: true }
+}
+"#,
+        );
+        let empty = json!({});
+        program
+            .validate_bindings(
+                &empty,
+                &json!({"cap": 2, "allowed_metrics": ["hits"]}),
+                &empty,
+            )
+            .unwrap();
+        assert_rejected_on_start_and_resume(&program, &empty, &empty);
+        assert_rejected_on_start_and_resume(&program, &empty, &json!({"cap": 3}));
+    }
+
+    #[test]
+    fn evaluated_and_explicit_inputs_validate_identifiers() {
+        for (ty, expression) in [
+            ("Identifier", "policy.allowed_metrics[0]"),
+            ("Optional<Identifier>", "some(policy.allowed_metrics[0])"),
+        ] {
+            let source = format!(
+                r#"afl 1
+workflow checked_inputs {{
+  inputs {{ id: {ty} = {expression} }}
+  outputs {{ id: in.id }}
+}}
+"#,
+            );
+            let program = compile(&source);
+            let empty = json!({});
+            let policy = json!({"allowed_metrics": ["two words"]});
+            program
+                .validate_bindings(&empty, &json!({"allowed_metrics": ["hits"]}), &empty)
+                .unwrap();
+            assert_rejected_on_start_and_resume(&program, &json!({"id": "two words"}), &policy);
+            assert_rejected_on_start_and_resume(&program, &empty, &policy);
+        }
+    }
 }
 
 #[cfg(test)]

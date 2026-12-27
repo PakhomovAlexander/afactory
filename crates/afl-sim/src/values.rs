@@ -95,15 +95,20 @@ pub(crate) fn normalize_permissive(value: Value, ty: &Value) -> Value {
 }
 
 pub(crate) fn decode_input(value: &Value, ty: &Value) -> Result<Value> {
-    afl_ir::runtime::decode_input(value, ty, |value, ty| {
-        let valid = if ty["kind"] == "scalar" && ty["value"] == "Identifier" {
-            value.as_str().is_some_and(afl_ir::valid_identifier)
-        } else {
-            typed(value, ty, true)
-        };
-        valid.then_some(()).ok_or("invalid input value")
-    })
-    .map_err(|reason| fail("E0803", reason))
+    afl_ir::runtime::decode_input(value, ty, validate_input_scalar)
+        .map_err(|reason| fail("E0803", reason))
+}
+
+pub(crate) fn validate_input_scalar(
+    value: &Value,
+    ty: &Value,
+) -> std::result::Result<(), &'static str> {
+    let valid = if ty["value"] == "Identifier" {
+        value.as_str().is_some_and(afl_ir::valid_identifier)
+    } else {
+        typed(value, ty, true)
+    };
+    valid.then_some(()).ok_or("invalid input value")
 }
 
 pub(crate) fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value> {
