@@ -76,6 +76,25 @@ def qualify_matrix(root, *, projected=None):
     return {'include': cells}
 
 
+def _validate_tar_member(member):
+    """Validate a tar member's type and raw slash-delimited path segments."""
+    if member.issym() or member.islnk() or member.isdev():
+        raise ValueError('signed release archive contains unsafe entry: ' + member.name)
+    if not (member.isdir() or member.isfile()):
+        raise ValueError('unsupported archive member type: ' + member.name)
+    if member.name in ('.', './') and member.isdir():
+        return None
+    raw_name = member.name[2:] if member.name.startswith('./') else member.name
+    if member.isdir() and raw_name.endswith('/'):
+        raw_name = raw_name[:-1]
+    if not raw_name or raw_name.startswith('/') or '\\' in raw_name:
+        raise ValueError('signed release archive contains invalid path: ' + member.name)
+    parts = raw_name.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        raise ValueError('signed release archive contains path traversal: ' + member.name)
+    return '/'.join(parts)
+
+
 def safe_extract_tar_gz(archive_path, dest_dir):
     """Safely unpack a signed release tar.gz refusing symlinks, hardlinks, and traversal."""
     dest_dir = Path(dest_dir).resolve()
@@ -86,26 +105,18 @@ def safe_extract_tar_gz(archive_path, dest_dir):
             raise ValueError('signed release archive is empty')
         seen_names = set()
         for member in members:
-            if member.issym() or member.islnk() or member.isdev():
-                raise ValueError('signed release archive contains unsafe entry: ' + member.name)
-            if member.name in ('.', './') and member.isdir():
+            canonical_name = _validate_tar_member(member)
+            if canonical_name is None:
                 continue
-            name = member.name[2:] if member.name.startswith('./') else member.name
-            if not name or name.startswith('/') or '\\' in name:
-                raise ValueError('signed release archive contains invalid path: ' + member.name)
-            parts = Path(name).parts
-            if any(part in ('', '.', '..') for part in parts):
-                raise ValueError('signed release archive contains path traversal: ' + member.name)
-            canonical_name = '/'.join(parts)
             if canonical_name in seen_names:
                 raise ValueError('signed release archive contains duplicate entry: ' + canonical_name)
             seen_names.add(canonical_name)
-            target = (dest_dir / name).resolve()
+            target = (dest_dir / canonical_name).resolve()
             if dest_dir != target and dest_dir not in target.parents:
                 raise ValueError('signed release archive escapes destination: ' + member.name)
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
+            else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 extracted = archive.extractfile(member)
                 if extracted is None:
@@ -113,18 +124,25 @@ def safe_extract_tar_gz(archive_path, dest_dir):
                 with extracted, target.open('wb') as dst:
                     shutil.copyfileobj(extracted, dst)
                 target.chmod(0o755 if canonical_name == 'af' else (member.mode & 0o755) | 0o644)
-            else:
-                raise ValueError('unsupported archive member type: ' + member.name)
 
 
 def archive_executable_sha256(archive_path):
     """Read the exact `af` executable member inside a signed release tar.gz and return its SHA-256."""
     with tarfile.open(archive_path, 'r:gz') as archive:
+        members = archive.getmembers()
+        if not members:
+            raise ValueError('signed release archive is empty')
+        seen_names = set()
         matches = []
-        for member in archive.getmembers():
-            normalized = member.name[2:] if member.name.startswith('./') else member.name
-            if normalized == 'af':
-                if not member.isfile() or member.issym() or member.islnk():
+        for member in members:
+            canonical_name = _validate_tar_member(member)
+            if canonical_name is None:
+                continue
+            if canonical_name in seen_names:
+                raise ValueError('signed release archive contains duplicate entry: ' + canonical_name)
+            seen_names.add(canonical_name)
+            if canonical_name == 'af':
+                if not member.isfile():
                     raise ValueError('archive `af` member is not a regular file')
                 matches.append(member)
         if len(matches) != 1:

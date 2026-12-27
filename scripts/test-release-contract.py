@@ -2025,10 +2025,17 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
             {'resolve', 'check', 'build', 'sign-bundle', 'qualify-exact-payload',
              'qualify-aggregate', 'publish', 'pin'},
         )
-        # Consistent af-$tag-$target.tar.gz naming (never double-v af-v$tag).
+        # Consistent af-$tag-$target.tar.gz naming (never double-v af-v$tag), and build
+        # upload artifact names match sign-bundle's tightened download pattern.
         self.assertNotIn('af-v$tag', workflow)
         self.assertNotIn('af-v${{', workflow)
         self.assertIn('tar -czf "af-$tag-$target.tar.gz" -C dist af completions man', workflow)
+        build_text = '\n'.join(jobs['build'])
+        self.assertIn('name: af-${{ needs.resolve.outputs.tag }}-${{ matrix.target }}', build_text)
+        self.assertEqual(
+            '\n'.join(jobs['sign-bundle']).count('pattern: af-${{ needs.resolve.outputs.tag }}-*'),
+            2,
+        )
 
         # Explicit !cancelled() guard on every dependent job in the DAG.
         for job_id in ('check', 'build', 'sign-bundle', 'qualify-exact-payload',
@@ -2282,7 +2289,7 @@ if args[0] == 'api':
 elif args[:2] == ['run', 'download']:
     dest = Path(args[args.index('--dir') + 1])
     src = Path(state['bundle_dir'])
-    shutil.copytree(src / 'dist', dest / 'dist')
+    shutil.copytree(src / 'dist', dest / 'dist', symlinks=True)
     for f in ('SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh'):
         shutil.copyfile(src / f, dest / f)
 else:
@@ -2372,13 +2379,27 @@ else:
             self.assertNotEqual(null_exp.returncode, 0)
             self.assertIn('ambiguous or expired', null_exp.stderr)
 
-            # _safe_extract_zip rejects duplicate entries and non-regular POSIX modes (e.g. FIFO).
+            # _safe_extract_zip rejects duplicate entries, non-regular POSIX modes (e.g. FIFO),
+            # and raw dot/empty path segments (not normalized away by pathlib.Path.parts).
             dup_zip = tmp / 'dup.zip'
             with zf.ZipFile(dup_zip, 'w') as z:
                 z.writestr('install.sh', b'first')
                 z.writestr('./install.sh', b'second')
             with self.assertRaisesRegex(ValueError, 'duplicate entry'):
                 bundle_mod._safe_extract_zip(dup_zip, tmp / 'dup-out')
+
+            for bad_zip_label, member_name in (
+                ('double-dot-slash', '././install.sh'),
+                ('embedded-dot', 'dist/./af.tar.gz'),
+                ('double-slash', 'dist//af.tar.gz'),
+                ('dotdot', 'dist/../escape.sh'),
+            ):
+                with self.subTest(bad_zip=bad_zip_label):
+                    bad_zip = tmp / f'bad-{bad_zip_label}.zip'
+                    with zf.ZipFile(bad_zip, 'w') as z:
+                        z.writestr(member_name, b'payload')
+                    with self.assertRaisesRegex(ValueError, 'path traversal|invalid path'):
+                        bundle_mod._safe_extract_zip(bad_zip, tmp / f'out-{bad_zip_label}')
 
             fifo_zip = tmp / 'fifo.zip'
             with zf.ZipFile(fifo_zip, 'w') as z:
@@ -2388,17 +2409,65 @@ else:
             with self.assertRaisesRegex(ValueError, 'unsupported entry type'):
                 bundle_mod._safe_extract_zip(fifo_zip, tmp / 'fifo-out')
 
-            # verify_bundle_dir rejects non-string provenance run_id.
+            # verify_bundle_dir fails closed when GH_REPO/repo is missing, empty, or mismatched,
+            # and rejects non-string provenance repository/run_id fields.
+            env_without_repo = {k: v for k, v in os.environ.items() if k != 'GH_REPO'}
+            with patch.dict(os.environ, env_without_repo, clear=True):
+                with self.assertRaisesRegex(ValueError, 'expected repository'):
+                    bundle_mod.verify_bundle_dir(
+                        retained, tag, sha, pubkey=pub, expected_targets=targets,
+                    )
+            for bad_repo in ('', '   '):
+                with patch.dict(os.environ, {'GH_REPO': bad_repo}):
+                    with self.assertRaisesRegex(ValueError, 'expected repository'):
+                        bundle_mod.verify_bundle_dir(
+                            retained, tag, sha, pubkey=pub, expected_targets=targets,
+                        )
+                with self.assertRaisesRegex(ValueError, 'expected repository'):
+                    bundle_mod.verify_bundle_dir(
+                        retained, tag, sha, pubkey=pub, expected_targets=targets, repo=bad_repo,
+                    )
+            with self.assertRaisesRegex(ValueError, 'provenance differs'):
+                bundle_mod.verify_bundle_dir(
+                    retained, tag, sha, pubkey=pub, expected_targets=targets, repo='other/repo',
+                )
+
             bad_prov_dir = tmp / 'bad-prov-bundle'
             shutil.copytree(retained, bad_prov_dir)
             prov_file = bad_prov_dir / 'dist/release-provenance.json'
-            prov_obj = json.loads(prov_file.read_text(encoding='utf-8'))
-            prov_obj['run_id'] = 101
-            prov_file.write_text(json.dumps(prov_obj, sort_keys=True) + '\n', encoding='utf-8')
-            with self.assertRaisesRegex(ValueError, 'provenance differs'):
-                bundle_mod.verify_bundle_dir(
-                    bad_prov_dir, tag, sha, pubkey=pub, expected_targets=targets, repo='fixture/repo',
-                )
+            for bad_field, bad_val in (('run_id', 101), ('repository', ''), ('repository', None)):
+                prov_obj = json.loads((retained / 'dist/release-provenance.json').read_text(encoding='utf-8'))
+                prov_obj[bad_field] = bad_val
+                prov_file.write_text(json.dumps(prov_obj, sort_keys=True) + '\n', encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'provenance differs'):
+                    bundle_mod.verify_bundle_dir(
+                        bad_prov_dir, tag, sha, pubkey=pub, expected_targets=targets, repo='fixture/repo',
+                    )
+
+            # Direct restore() API contract returns a structured dict (not bool) for both
+            # first-run (reused=False) and restored (reused=True) paths, and rejects symlinks.
+            with patch.object(bundle_mod.observation, 'pages', return_value=[]), \
+                    patch.object(bundle_mod.observation, 'releases', return_value=[]):
+                first_run = bundle_mod.restore(tag, sha, expected_targets=targets)
+            self.assertIsInstance(first_run, dict)
+            self.assertIs(first_run['reused'], False)
+            self.assertIs(first_run['restored'], False)
+            self.assertEqual(first_run['bundle_name'], f'release-signed-{tag}-{sha}')
+            self.assertEqual(first_run['bundle_digest'], '')
+
+            symlink_retained = tmp / 'symlink-retained'
+            shutil.copytree(retained, symlink_retained)
+            (symlink_retained / 'dist/sneaky-link').symlink_to('/etc/hosts')
+            state = json.loads(state_file.read_text())
+            state['expired'] = False
+            state['bundle_dir'] = str(symlink_retained)
+            state_file.write_text(json.dumps(state))
+            symlink_proc = subprocess.run(
+                [sys.executable, '-I', str(ROOT / 'scripts/release-bundle.py'), tag, sha],
+                cwd=tmp / 'resume-run-2', env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(symlink_proc.returncode, 0)
+            self.assertIn('symlink', symlink_proc.stderr)
 
     def test_qualify_exact_payload_three_targets_and_aggregate_fail_closed(self):
         bundle_mod = telemetry_lab.script_module('scripts/release-bundle.py')
@@ -2587,12 +2656,19 @@ else:
                 finally:
                     rogue_link.unlink()
 
-                # Negative 6: safe_extract_tar_gz rejects ./../ traversal, symlinks, hardlinks, and duplicate entries.
+                # Negative 6: safe_extract_tar_gz AND archive_executable_sha256 identically reject
+                # ./../ traversal, raw '.' / empty segments (././af, a/./b, a//b), symlinks,
+                # hardlinks, and duplicate entries (eliminating any tar parser differential).
                 import io
                 for label, entries, pattern in (
                     ('dot-slash-dotdot', [('./../escape.txt', tarfile.REGTYPE, b'x')], 'path traversal'),
                     ('dotdot', [('../escape.txt', tarfile.REGTYPE, b'x')], 'path traversal'),
+                    ('double-dot-slash-af', [('././af', tarfile.REGTYPE, b'x')], 'path traversal'),
+                    ('parser-diff-af', [('./af', tarfile.REGTYPE, b'good'), ('././af', tarfile.REGTYPE, b'evil')], 'path traversal'),
+                    ('embedded-dot', [('af', tarfile.REGTYPE, b'good'), ('completions/./af.bash', tarfile.REGTYPE, b'x')], 'path traversal'),
+                    ('double-slash', [('af', tarfile.REGTYPE, b'good'), ('completions//af.bash', tarfile.REGTYPE, b'x')], 'path traversal'),
                     ('symlink', [('af', tarfile.SYMTYPE, b'/bin/sh')], 'unsafe entry'),
+                    ('nested-symlink', [('af', tarfile.REGTYPE, b'good'), ('completions/link', tarfile.SYMTYPE, b'/bin/sh')], 'unsafe entry'),
                     ('hardlink', [('af', tarfile.LNKTYPE, b'/bin/sh')], 'unsafe entry'),
                     ('duplicate', [('af', tarfile.REGTYPE, b'a'), ('./af', tarfile.REGTYPE, b'b')], 'duplicate entry'),
                 ):
@@ -2610,6 +2686,8 @@ else:
                                     tf.addfile(info, io.BytesIO(mdata))
                         with self.assertRaisesRegex(ValueError, pattern):
                             qualify_mod.safe_extract_tar_gz(bad_tar, tmp / f'out-{label}')
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            qualify_mod.archive_executable_sha256(bad_tar)
 
     def test_stable_publish_requires_verified_aggregate_and_recovers_from_lost_effects(self):
         bundle_mod = telemetry_lab.script_module('scripts/release-bundle.py')
@@ -2737,6 +2815,22 @@ else:
             )
             self.assertNotEqual(no_agg.returncode, 0)
             self.assertIn('requires verified --qualify-aggregate', no_agg.stderr)
+            self.assertEqual(json.loads(state_path.read_text())['creates'], 0)
+
+            # 1b. Missing or empty GH_REPO fails closed before any API effect.
+            for bad_env_label, bad_env in (
+                ('unset', {k: v for k, v in env.items() if k != 'GH_REPO'}),
+                ('empty', {**env, 'GH_REPO': ''}),
+            ):
+                with self.subTest(gh_repo=bad_env_label):
+                    res = subprocess.run(
+                        [sys.executable, '-I', str(ROOT / 'scripts/release-publish.py'), tag, sha,
+                         '--qualify-aggregate', str(agg_path),
+                         '--expected-aggregate-digest', agg['aggregate_digest']],
+                        cwd=work, env=bad_env, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn('expected repository', res.stderr)
             self.assertEqual(json.loads(state_path.read_text())['creates'], 0)
 
             # 2. Wrong or empty --expected-aggregate-digest / bundle IDs / run_id / bundle_digest are refused before any API effect.
@@ -3200,10 +3294,51 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
         ci_text = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
         ci_jobs = workflow_text.jobs(ci_text)
         self.assertIn('afl-scope', ci_jobs)
+        self.assertIn('afl-native-reference-gate', ci_jobs)
         self.assertEqual(workflow_text.key(ci_jobs['afl-native-reference'], 'needs'), 'afl-scope')
         self.assertIn("needs.afl-scope.outputs.run == 'true'",
                       workflow_text.key(ci_jobs['afl-native-reference'], 'if') or '')
         self.assertIn('scripts/afl-reference-scope.py', '\n'.join(ci_jobs['afl-scope']))
+
+        # Summary gate job prevents branch-protection deadlock when afl-native-reference is skipped.
+        gate_job = ci_jobs['afl-native-reference-gate']
+        self.assertEqual(workflow_text.key(gate_job, 'name'), 'AFL native reference gate')
+        self.assertEqual(_job_needs(gate_job), ['afl-scope', 'afl-native-reference'])
+        gate_if = _folded_job_if(gate_job) or ''
+        self.assertIn('always()', gate_if)
+        self.assertIn('!cancelled()', gate_if)
+        self.assertIn("!(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft)", gate_if)
+        self.assertIn('contents: read', '\n'.join(gate_job))
+        self.assertNotIn('contents: write', '\n'.join(gate_job))
+        gate_steps = workflow_text.steps(gate_job)
+        gate_recipe = workflow_text.block(gate_steps[0], 'run')
+        for scope_res, scope_run, scope_reason, afl_res, expect_ok in (
+            ('success', 'true', 'afl_paths_changed', 'success', True),
+            ('success', 'false', 'pin_only_pr', 'skipped', True),
+            ('success', 'false', 'no_afl_paths_changed', 'skipped', True),
+            ('success', 'true', 'afl_paths_changed', 'failure', False),
+            ('success', 'true', 'afl_paths_changed', 'skipped', False),
+            ('success', 'true', 'afl_paths_changed', 'cancelled', False),
+            ('failure', '', '', 'skipped', False),
+            ('success', '', '', 'skipped', False),
+            ('success', 'false', 'no_afl_paths_changed', 'failure', False),
+        ):
+            with self.subTest(gate_case=(scope_res, scope_run, afl_res)):
+                proc = subprocess.run(
+                    ['bash', '-c', gate_recipe],
+                    env={
+                        'PATH': os.environ['PATH'],
+                        'SCOPE_RESULT': scope_res,
+                        'SCOPE_RUN': scope_run,
+                        'SCOPE_REASON': scope_reason,
+                        'AFL_RESULT': afl_res,
+                    },
+                    capture_output=True, text=True,
+                )
+                if expect_ok:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                else:
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
 
         scope_mod = telemetry_lab.script_module('scripts/afl-reference-scope.py')
         with tempfile.TemporaryDirectory() as directory:
@@ -3345,6 +3480,14 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
             )
             self.assertTrue(fail_closed['run'])
             self.assertEqual(fail_closed['reason'], 'diff_unavailable_fail_closed')
+
+            # Executable file mode on a pin-only path fails closed as mixed_release_pin_pr.
+            exec_pin = scope_mod.classify_scope(
+                event_name='pull_request', head_ref='release/pin-v0.16.0-rc.10',
+                entries=[('100644', '100755', 'M', '.af/af.lock')],
+            )
+            self.assertTrue(exec_pin['run'])
+            self.assertEqual(exec_pin['reason'], 'mixed_release_pin_pr')
 
 
 if __name__ == '__main__':

@@ -213,16 +213,24 @@ def verify_bundle_dir(root, tag, source, *, pubkey=None, expected_targets=None,
         raise ValueError('signed bundle provenance is missing or not a regular file')
     provenance = json.loads(prov_path.read_text(encoding='utf-8'))
     expected_repo = repo if repo is not None else os.environ.get('GH_REPO')
+    if not isinstance(expected_repo, str) or not expected_repo.strip():
+        raise ValueError('expected repository (GH_REPO) is required for provenance verification')
     if (not isinstance(provenance, dict)
             or set(provenance) != {'schema', 'version', 'source', 'repository', 'run_id'}
             or provenance['schema'] != 'af.release-provenance/1'
             or not isinstance(provenance['run_id'], str)
             or not re.fullmatch(r'[0-9]+', provenance['run_id'])
+            or not isinstance(provenance['repository'], str)
+            or not provenance['repository'].strip()
             or provenance['source'] != source
             or provenance['version'] != tag[1:]
-            or (expected_repo is not None and provenance['repository'] != expected_repo)
+            or provenance['repository'] != expected_repo
             or (expected_run_id is not None and provenance['run_id'] != str(expected_run_id))):
         raise ValueError('signed bundle provenance differs')
+    for filename in ('SHA256SUMS', 'SHA256SUMS.minisig', 'install.sh'):
+        member = root / filename
+        if member.is_symlink() or not member.is_file():
+            raise ValueError('bundle member is not a regular file: ' + filename)
     key_path = Path(pubkey) if pubkey is not None else Path('crates/af/keys/release.pub')
     subprocess.run(['minisign', '-V', '-q', '-m', str(root / 'SHA256SUMS'),
                     '-x', str(root / 'SHA256SUMS.minisig'),
@@ -275,10 +283,14 @@ def _safe_extract_zip(zip_path, dest_dir):
                 raise ValueError('signed bundle archive contains a symlink: ' + info.filename)
             if file_type not in (0, 0o100000, 0o040000):
                 raise ValueError('signed bundle archive contains unsupported entry type: ' + info.filename)
-            name = info.filename[2:] if info.filename.startswith('./') else info.filename
-            if not name or name.startswith('/') or '\\' in name:
+            if info.is_dir() and info.filename in ('.', './'):
+                continue
+            raw_name = info.filename[2:] if info.filename.startswith('./') else info.filename
+            if info.is_dir() and raw_name.endswith('/'):
+                raw_name = raw_name[:-1]
+            if not raw_name or raw_name.startswith('/') or '\\' in raw_name:
                 raise ValueError('signed bundle archive contains invalid path: ' + info.filename)
-            parts = Path(name).parts
+            parts = raw_name.split('/')
             if any(part in ('', '.', '..') for part in parts):
                 raise ValueError('signed bundle archive contains path traversal: ' + info.filename)
             canonical_name = '/'.join(parts)
@@ -286,12 +298,16 @@ def _safe_extract_zip(zip_path, dest_dir):
                 if canonical_name in seen_names:
                     raise ValueError('signed bundle archive contains duplicate entry: ' + canonical_name)
                 seen_names.add(canonical_name)
-            target = (dest_dir / name).resolve()
+            target = (dest_dir / canonical_name).resolve()
             if dest_dir != target and dest_dir not in target.parents:
                 raise ValueError('signed bundle archive escapes destination: ' + info.filename)
             if info.is_dir():
+                if canonical_name in seen_names:
+                    raise ValueError('signed bundle archive contains duplicate entry: ' + canonical_name)
                 target.mkdir(parents=True, exist_ok=True)
             else:
+                if target.is_dir():
+                    raise ValueError('signed bundle archive entry collides with directory: ' + canonical_name)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(info, 'r') as src, target.open('wb') as dst:
                     shutil.copyfileobj(src, dst)
@@ -337,6 +353,9 @@ def restore(tag, source, *, expected_digests=None, require_expected_digests=Fals
         subprocess.run(['gh', 'run', 'download', str(origin['id']), '--name', name,
                         '--dir', temporary], check=True)
         root = Path(temporary)
+        for extracted_entry in root.rglob('*'):
+            if extracted_entry.is_symlink():
+                raise ValueError('signed bundle archive contains a symlink: ' + extracted_entry.name)
         verified = verify_bundle_dir(
             root, tag, source,
             expected_targets=targets,
@@ -344,11 +363,17 @@ def restore(tag, source, *, expected_digests=None, require_expected_digests=Fals
             require_expected_digests=require_expected_digests,
             expected_run_id=str(origin['id']),
         )
-        if Path('dist').exists():
-            shutil.rmtree('dist')
-        shutil.copytree(root / 'dist', 'dist')
+        dist_dest = Path('dist')
+        if dist_dest.is_symlink():
+            dist_dest.unlink()
+        elif dist_dest.exists():
+            shutil.rmtree(dist_dest)
+        shutil.copytree(root / 'dist', dist_dest, symlinks=False)
         for filename in EXPECTED_BUNDLE_ENTRIES - {'dist'}:
-            shutil.copyfile(root / filename, filename)
+            dest_file = Path(filename)
+            if dest_file.is_symlink():
+                dest_file.unlink()
+            shutil.copyfile(root / filename, dest_file)
     return {
         'reused': True,
         'restored': True,

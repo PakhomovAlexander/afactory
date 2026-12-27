@@ -149,14 +149,19 @@ def publish(tag, source, files, notes, *, qualify_aggregate=None, expected_aggre
             expected_bundle_digest=None, expected_run_id=None):
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?', tag) or not re.fullmatch('[0-9a-f]{40}', source):
         raise ValueError('expected exact release tag and source SHA')
+    expected_repo = os.environ.get('GH_REPO')
+    if not isinstance(expected_repo, str) or not expected_repo.strip():
+        raise ValueError('expected repository (GH_REPO) is required for publication verification')
     provenance = json.loads(Path('dist/release-provenance.json').read_text())
     if (not isinstance(provenance, dict)
             or set(provenance) != {'schema', 'version', 'source', 'repository', 'run_id'}
             or provenance['schema'] != 'af.release-provenance/1'
             or not isinstance(provenance['run_id'], str)
             or not re.fullmatch('[0-9]+', provenance['run_id'])
+            or not isinstance(provenance['repository'], str)
+            or not provenance['repository'].strip()
             or provenance['source'] != source or provenance['version'] != tag[1:]
-            or provenance['repository'] != os.environ['GH_REPO']):
+            or provenance['repository'] != expected_repo):
         raise ValueError('local provenance differs from publication identity')
     if expected_bundle_run_id is not None and provenance['run_id'] != str(expected_bundle_run_id):
         raise ValueError('local provenance run_id differs from signed bundle')

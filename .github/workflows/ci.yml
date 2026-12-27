@@ -56,3 +56,40 @@ jobs:
     needs: afl-scope
     if: ${{ !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) && needs.afl-scope.outputs.run == 'true' }}
     uses: ./.github/workflows/afl-native-reference.yml
+
+  afl-native-reference-gate:
+    name: AFL native reference gate
+    needs: [afl-scope, afl-native-reference]
+    if: ${{ always() && !cancelled() && !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Enforce AFL native reference qualification outcome
+        env:
+          SCOPE_RESULT: ${{ needs.afl-scope.result }}
+          SCOPE_RUN: ${{ needs.afl-scope.outputs.run }}
+          SCOPE_REASON: ${{ needs.afl-scope.outputs.reason }}
+          AFL_RESULT: ${{ needs.afl-native-reference.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCOPE_RESULT" != "success" ]]; then
+            echo "afl-scope failed ($SCOPE_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$SCOPE_RUN" == "true" ]]; then
+            if [[ "$AFL_RESULT" != "success" ]]; then
+              echo "afl-native-reference required ($SCOPE_REASON) but finished with: $AFL_RESULT" >&2
+              exit 1
+            fi
+            echo "AFL native reference passed ($SCOPE_REASON)"
+          elif [[ "$SCOPE_RUN" == "false" ]]; then
+            if [[ "$AFL_RESULT" != "skipped" && "$AFL_RESULT" != "success" ]]; then
+              echo "unexpected afl-native-reference result: $AFL_RESULT" >&2
+              exit 1
+            fi
+            echo "AFL native reference skipped ($SCOPE_REASON)"
+          else
+            echo "unexpected afl-scope run output: $SCOPE_RUN" >&2
+            exit 1
+          fi
