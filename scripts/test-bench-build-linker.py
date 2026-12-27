@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import importlib.util
 import json
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import warnings
 
 sys.dont_write_bytecode = True
 
@@ -234,7 +236,7 @@ class BenchBuildLinkerTests(unittest.TestCase):
             self.assertEqual(parsed_pipe['critical_path'][0]['edge_to_next'], 'rmeta')
 
     def test_production_switch_gate_enforces_speedup_rss_debuginfo_and_reproducibility(self):
-        base_lld = {
+        base_lld_dbg = {
             'linker': 'rust-lld',
             'profile': 'debug-test',
             'threads': 2,
@@ -244,8 +246,10 @@ class BenchBuildLinkerTests(unittest.TestCase):
             'binary_bytes': 12_000_000,
             'debuginfo': {'fidelity_ok': True},
             'reproducible': True,
+            'fresh_link_verified': True,
+            'sha256_digests': ['a' * 64, 'a' * 64],
         }
-        good_mold = {
+        good_mold_dbg = {
             'linker': 'mold',
             'profile': 'debug-test',
             'threads': 2,
@@ -255,44 +259,92 @@ class BenchBuildLinkerTests(unittest.TestCase):
             'binary_bytes': 11_900_000,
             'debuginfo': {'fidelity_ok': True},
             'reproducible': True,
+            'fresh_link_verified': True,
+            'sha256_digests': ['b' * 64, 'b' * 64],
         }
+        base_lld_rel = {**base_lld_dbg, 'profile': 'release-lto', 'sha256_digests': ['c' * 64, 'c' * 64]}
+        good_mold_rel = {**good_mold_dbg, 'profile': 'release-lto', 'sha256_digests': ['d' * 64, 'd' * 64]}
+        full_good = [base_lld_dbg, good_mold_dbg, base_lld_rel, good_mold_rel]
 
-        # Passes all 4 criteria -> recommend switch.
-        gate_ok = BENCH.evaluate_production_switch_gate([base_lld, good_mold])
-        self.assertTrue(gate_ok['switch_recommended'])
+        # Passes all criteria across BOTH debug-test and release-lto -> recommend switch.
+        gate_ok = BENCH.evaluate_production_switch_gate(full_good)
+        self.assertTrue(gate_ok['switch_recommended'], gate_ok)
         self.assertEqual(gate_ok['target_linker'], 'mold')
 
+        # Single-profile only (omitting release-lto or debug-test) MUST reject switch.
+        gate_only_dbg = BENCH.evaluate_production_switch_gate([base_lld_dbg, good_mold_dbg])
+        self.assertFalse(gate_only_dbg['switch_recommended'])
+        self.assertIn('release-lto', ' '.join(gate_only_dbg['reasons']))
+
+        gate_only_rel = BENCH.evaluate_production_switch_gate([base_lld_rel, good_mold_rel])
+        self.assertFalse(gate_only_rel['switch_recommended'])
+        self.assertIn('debug-test', ' '.join(gate_only_rel['reasons']))
+
+        # Duplicate (linker, profile, threads) cell MUST reject switch.
+        gate_dup = BENCH.evaluate_production_switch_gate([*full_good, {**good_mold_dbg, 'median_wall_s': 5.0}])
+        self.assertFalse(gate_dup['switch_recommended'])
+        self.assertIn('duplicate', ' '.join(gate_dup['reasons']))
+
+        # Non-finite (NaN / Inf) median_wall_s MUST reject switch.
+        for bad_wall in (float('nan'), float('inf'), float('-inf')):
+            gate_nan = BENCH.evaluate_production_switch_gate(
+                [base_lld_dbg, {**good_mold_dbg, 'median_wall_s': bad_wall}, base_lld_rel, good_mold_rel]
+            )
+            self.assertFalse(gate_nan['switch_recommended'])
+            self.assertIn('median_wall_s', ' '.join(gate_nan['reasons']))
+
+        # Missing fresh_link_verified (omitted, not just False) or missing sha256_digests MUST reject switch.
+        mold_no_fresh = {k: v for k, v in good_mold_dbg.items() if k != 'fresh_link_verified'}
+        gate_no_fresh = BENCH.evaluate_production_switch_gate(
+            [base_lld_dbg, mold_no_fresh, base_lld_rel, good_mold_rel]
+        )
+        self.assertFalse(gate_no_fresh['switch_recommended'])
+        self.assertIn('fresh relink', ' '.join(gate_no_fresh['reasons']))
+
+        lld_no_fresh = {k: v for k, v in base_lld_dbg.items() if k != 'fresh_link_verified'}
+        gate_lld_no_fresh = BENCH.evaluate_production_switch_gate(
+            [lld_no_fresh, good_mold_dbg, base_lld_rel, good_mold_rel]
+        )
+        self.assertFalse(gate_lld_no_fresh['switch_recommended'])
+        self.assertIn('fresh relink', ' '.join(gate_lld_no_fresh['reasons']))
+
+        mold_no_digests = {k: v for k, v in good_mold_dbg.items() if k != 'sha256_digests'}
+        gate_no_digests = BENCH.evaluate_production_switch_gate(
+            [base_lld_dbg, mold_no_digests, base_lld_rel, good_mold_rel]
+        )
+        self.assertFalse(gate_no_digests['switch_recommended'])
+        self.assertIn('sha256_digests', ' '.join(gate_no_digests['reasons']))
+
         # Fails reproducibility -> reject switch.
-        bad_repro = {**good_mold, 'reproducible': False}
-        gate_repro = BENCH.evaluate_production_switch_gate([base_lld, bad_repro])
+        bad_repro = {**good_mold_dbg, 'reproducible': False}
+        gate_repro = BENCH.evaluate_production_switch_gate([base_lld_dbg, bad_repro, base_lld_rel, good_mold_rel])
         self.assertFalse(gate_repro['switch_recommended'])
         self.assertIn('reproducibility', ' '.join(gate_repro['reasons']))
 
         # Fails debuginfo fidelity -> reject switch.
-        bad_dbg = {**good_mold, 'debuginfo': {'fidelity_ok': False}}
-        gate_dbg = BENCH.evaluate_production_switch_gate([base_lld, bad_dbg])
+        bad_dbg = {**good_mold_dbg, 'debuginfo': {'fidelity_ok': False}}
+        gate_dbg = BENCH.evaluate_production_switch_gate([base_lld_dbg, bad_dbg, base_lld_rel, good_mold_rel])
         self.assertFalse(gate_dbg['switch_recommended'])
         self.assertIn('debuginfo', ' '.join(gate_dbg['reasons']))
 
         # Exceeds B6 2.5 GiB RSS ceiling -> reject switch.
-        bad_rss = {**good_mold, 'peak_maxrss_kib': BENCH.LINK_MAX_RSS_CEILING_KIB + 1}
-        gate_rss = BENCH.evaluate_production_switch_gate([base_lld, bad_rss])
+        bad_rss = {**good_mold_rel, 'peak_maxrss_kib': BENCH.LINK_MAX_RSS_CEILING_KIB + 1}
+        gate_rss = BENCH.evaluate_production_switch_gate([base_lld_dbg, good_mold_dbg, base_lld_rel, bad_rss])
         self.assertFalse(gate_rss['switch_recommended'])
         self.assertIn('RSS ceiling', ' '.join(gate_rss['reasons']))
 
         # Insufficient speedup (<1.15x) -> reject switch.
-        slow_mold = {**good_mold, 'median_wall_s': 9.5}
-        gate_slow = BENCH.evaluate_production_switch_gate([base_lld, slow_mold])
+        slow_mold = {**good_mold_dbg, 'median_wall_s': 9.5}
+        gate_slow = BENCH.evaluate_production_switch_gate([base_lld_dbg, slow_mold, base_lld_rel, good_mold_rel])
         self.assertFalse(gate_slow['switch_recommended'])
 
         # Unavailable mold -> honestly keep rust-lld.
         unavail_mold = {'linker': 'mold', 'profile': 'debug-test', 'threads': 2, 'status': 'unavailable'}
-        gate_unavail = BENCH.evaluate_production_switch_gate([base_lld, unavail_mold])
+        gate_unavail = BENCH.evaluate_production_switch_gate([base_lld_dbg, unavail_mold])
         self.assertFalse(gate_unavail['switch_recommended'])
         self.assertEqual(gate_unavail['target_linker'], 'rust-lld')
 
         # Partial failure: mold passes debug-test with 1.67x speedup but fails release-lto -> MUST reject switch.
-        rel_lld = {**base_lld, 'profile': 'release-lto'}
         rel_mold_failed = {
             'linker': 'mold',
             'profile': 'release-lto',
@@ -300,13 +352,13 @@ class BenchBuildLinkerTests(unittest.TestCase):
             'status': 'failed',
             'reason': 'LTO link error',
         }
-        gate_partial_fail = BENCH.evaluate_production_switch_gate([base_lld, good_mold, rel_lld, rel_mold_failed])
+        gate_partial_fail = BENCH.evaluate_production_switch_gate([base_lld_dbg, good_mold_dbg, base_lld_rel, rel_mold_failed])
         self.assertFalse(gate_partial_fail['switch_recommended'])
         self.assertEqual(gate_partial_fail['target_linker'], 'rust-lld')
         self.assertIn('failed', ' '.join(gate_partial_fail['reasons']))
 
         # Missing matched cell for a second baseline rust-lld cell -> MUST reject switch.
-        gate_unmatched = BENCH.evaluate_production_switch_gate([base_lld, good_mold, rel_lld])
+        gate_unmatched = BENCH.evaluate_production_switch_gate([base_lld_dbg, good_mold_dbg, base_lld_rel])
         self.assertFalse(gate_unmatched['switch_recommended'])
         self.assertIn('missing measured mold cell', ' '.join(gate_unmatched['reasons']))
 
@@ -318,19 +370,19 @@ class BenchBuildLinkerTests(unittest.TestCase):
             'status': 'failed',
             'reason': 'baseline failure',
         }
-        gate_bad_base = BENCH.evaluate_production_switch_gate([base_lld, good_mold, rel_lld_failed])
+        gate_bad_base = BENCH.evaluate_production_switch_gate([base_lld_dbg, good_mold_dbg, rel_lld_failed])
         self.assertFalse(gate_bad_base['switch_recommended'])
         self.assertIn('baseline rust-lld', ' '.join(gate_bad_base['reasons']))
 
         # Zero or missing peak_maxrss_kib on mold MUST fail closed (cannot bypass B6 ceiling).
-        zero_rss_mold = {**good_mold, 'peak_maxrss_kib': 0}
-        gate_zero_rss = BENCH.evaluate_production_switch_gate([base_lld, zero_rss_mold])
+        zero_rss_mold = {**good_mold_dbg, 'peak_maxrss_kib': 0}
+        gate_zero_rss = BENCH.evaluate_production_switch_gate([base_lld_dbg, zero_rss_mold, base_lld_rel, good_mold_rel])
         self.assertFalse(gate_zero_rss['switch_recommended'])
         self.assertIn('peak_maxrss_kib', ' '.join(gate_zero_rss['reasons']))
 
         # Unverified fresh relink on mold MUST fail closed.
-        stale_mold = {**good_mold, 'fresh_link_verified': False}
-        gate_stale = BENCH.evaluate_production_switch_gate([base_lld, stale_mold])
+        stale_mold = {**good_mold_dbg, 'fresh_link_verified': False}
+        gate_stale = BENCH.evaluate_production_switch_gate([base_lld_dbg, stale_mold, base_lld_rel, good_mold_rel])
         self.assertFalse(gate_stale['switch_recommended'])
         self.assertIn('fresh relink', ' '.join(gate_stale['reasons']))
 
@@ -392,7 +444,10 @@ class BenchBuildLinkerTests(unittest.TestCase):
         self.assertIn('-C link-arg=-Wl,--threads=2', dbg_flags)
         self.assertNotIn('-C lto=thin', dbg_flags)
 
-        rel_flags = BENCH.build_linker_rustflags(linker_info=info, threads=4, profile='release-lto')
+        rel_flags = BENCH.build_linker_rustflags(
+            linker_info=info, threads=4, profile='release-lto', shim_dir=Path('/fake/shim')
+        )
+        self.assertIn('-C link-arg=-B/fake/shim', rel_flags)
         self.assertIn('-C lto=thin', rel_flags)
         self.assertIn('-C link-arg=-Wl,--threads=4', rel_flags)
 
@@ -471,6 +526,59 @@ class BenchBuildLinkerTests(unittest.TestCase):
         forged_repro_report['linker']['results'][1]['sha256_digests'] = ['b' * 64, 'c' * 64]
         with self.assertRaises(BENCH.BenchmarkContractError):
             BENCH.validate_report(forged_repro_report)
+
+        # Missing required fresh_link_verified or sha256_digests on measured cell MUST fail closed.
+        missing_fresh = json.loads(json.dumps(forged_gate_report))
+        missing_fresh['linker']['production_switch_gate'] = {'switch_recommended': False, 'target_linker': 'rust-lld'}
+        del missing_fresh['linker']['results'][0]['fresh_link_verified']
+        with self.assertRaises(BENCH.BenchmarkContractError):
+            BENCH.validate_report(missing_fresh)
+
+        missing_digests = json.loads(json.dumps(forged_gate_report))
+        missing_digests['linker']['production_switch_gate'] = {'switch_recommended': False, 'target_linker': 'rust-lld'}
+        del missing_digests['linker']['results'][1]['sha256_digests']
+        with self.assertRaises(BENCH.BenchmarkContractError):
+            BENCH.validate_report(missing_digests)
+
+        # Duplicate (linker, profile, threads) cell MUST fail closed in validate_report.
+        dup_cell_report = json.loads(json.dumps(forged_gate_report))
+        dup_cell_report['linker']['production_switch_gate'] = {'switch_recommended': False, 'target_linker': 'rust-lld'}
+        dup_cell_report['linker']['results'].append(json.loads(json.dumps(dup_cell_report['linker']['results'][1])))
+        with self.assertRaises(BENCH.BenchmarkContractError):
+            BENCH.validate_report(dup_cell_report)
+
+        # Non-finite floats (NaN / Inf) in timings or linker cells MUST fail closed in validate_report.
+        for bad_float in (float('nan'), float('inf')):
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.validate_report(
+                    {
+                        'schema': BENCH.SCHEMA,
+                        'generated_at': '2026-12-23T00:00:00Z',
+                        'timings': {'unit_count': 1, 'critical_path': [{'name': 'a'}], 'total_wall_s': bad_float},
+                    }
+                )
+            nan_linker_report = json.loads(json.dumps(forged_gate_report))
+            nan_linker_report['linker']['production_switch_gate'] = {'switch_recommended': False, 'target_linker': 'rust-lld'}
+            nan_linker_report['linker']['results'][0]['median_wall_s'] = bad_float
+            with self.assertRaises(BENCH.BenchmarkContractError):
+                BENCH.validate_report(nan_linker_report)
+
+    def test_run_with_maxrss_updates_returncode_without_resource_warning(self):
+        with tempfile.TemporaryDirectory() as td, warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always', ResourceWarning)
+            rc, stdout, stderr, wall_s, maxrss_kib = BENCH._run_with_maxrss(
+                [sys.executable, '-I', '-c', 'import sys; print("ok"); sys.stderr.write("err\\n"); sys.exit(3)'],
+                cwd=Path(td),
+                env=os.environ.copy(),
+            )
+            gc.collect()
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [], f'unexpected ResourceWarning: {resource_warnings}')
+        self.assertEqual(rc, 3)
+        self.assertEqual(stdout.strip(), 'ok')
+        self.assertEqual(stderr.strip(), 'err')
+        self.assertGreaterEqual(wall_s, 0.0)
+        self.assertGreater(maxrss_kib, 0)
 
     def test_cli_roundtrip_graph_timings_parse_only_and_linker_probe(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1005,6 +1113,92 @@ class BenchBuildLinkerTests(unittest.TestCase):
                 )
             self.assertEqual(data_drift['results'][0]['status'], 'measured')
             self.assertFalse(data_drift['results'][0]['reproducible'])
+
+    def test_run_linker_benchmarks_shims_ld_lld_and_ld_mold_with_dash_b_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_repo = root / 'repo'
+            target_root = fake_repo / 'target' / 'bench-build-linker'
+            fake_bin_dir = root / 'fake-linkers'
+            fake_repo.mkdir(parents=True)
+            fake_bin_dir.mkdir(parents=True)
+            fake_lld = fake_bin_dir / 'rust-lld'
+            fake_mold = fake_bin_dir / 'mold'
+            fake_lld.write_text('#!/bin/sh\n', encoding='utf-8')
+            fake_mold.write_text('#!/bin/sh\n', encoding='utf-8')
+
+            discovered_map = {
+                'rust-lld': {
+                    'linker': 'rust-lld',
+                    'available': True,
+                    'path': str(fake_lld),
+                    'fuse_ld_arg': 'lld',
+                    'source': 'mock',
+                },
+                'mold': {
+                    'linker': 'mold',
+                    'available': True,
+                    'path': str(fake_mold),
+                    'fuse_ld_arg': 'mold',
+                    'source': 'mock',
+                },
+            }
+
+            seen_env: dict[str, dict[str, str]] = {}
+
+            def _fake_run(cmd, *, cwd, env):
+                cell = Path(env['CARGO_TARGET_DIR'])
+                lk = 'mold' if '-fuse-ld=mold' in env['RUSTFLAGS'] else 'rust-lld'
+                seen_env[lk] = dict(env)
+                rel = cell / 'release'
+                rel.mkdir(parents=True, exist_ok=True)
+                exe = rel / 'af'
+                exe.write_bytes(b'\x7fELF-rel')
+                msg = json.dumps(
+                    {
+                        'reason': 'compiler-artifact',
+                        'package_id': f'path+file://{fake_repo}/crates/af#0.16.0',
+                        'target': {'name': 'af', 'kind': ['bin']},
+                        'profile': {'test': False},
+                        'executable': str(exe),
+                        'filenames': [str(exe)],
+                        'fresh': False,
+                    }
+                )
+                return 0, msg + '\n', '', 1.0, 200_000
+
+            with (
+                mock.patch.object(BENCH, 'discover_linker', side_effect=lambda lk: discovered_map[lk]),
+                mock.patch.object(BENCH, '_run_with_maxrss', side_effect=_fake_run),
+                mock.patch.object(
+                    BENCH.shutil,
+                    'which',
+                    side_effect=lambda name: '/usr/bin/cargo' if name == 'cargo' else None,
+                ),
+            ):
+                BENCH.run_linker_benchmarks(
+                    linkers=['rust-lld', 'mold'],
+                    threads_list=[2],
+                    profiles=['release-lto'],
+                    target_dir=target_root,
+                    package='af',
+                    bin_name='af',
+                    iterations=2,
+                    repo_root=fake_repo,
+                )
+
+            for lk, shim_name, expected_target in (
+                ('rust-lld', 'ld.lld', fake_lld),
+                ('mold', 'ld.mold', fake_mold),
+            ):
+                self.assertIn(lk, seen_env)
+                cell = Path(seen_env[lk]['CARGO_TARGET_DIR'])
+                shim_dir = cell / '.linker-shim'
+                shim_link = shim_dir / shim_name
+                self.assertTrue(shim_link.is_symlink(), f'missing symlink {shim_link}')
+                self.assertEqual(shim_link.resolve(), expected_target.resolve())
+                self.assertIn(f'-C link-arg=-B{shim_dir}', seen_env[lk]['RUSTFLAGS'])
+                self.assertTrue(seen_env[lk]['PATH'].startswith(f'{shim_dir}:'))
 
 
 if __name__ == '__main__':

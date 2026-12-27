@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -56,10 +57,23 @@ CONCURRENCY_DATA_PREFIX_RE = re.compile(r'const\s+CONCURRENCY_DATA\s*=\s*')
 SUPPORTED_LINKERS = ('rust-lld', 'mold')
 SUPPORTED_PROFILES = ('debug-test', 'release-lto')
 _UTC_TIMESTAMP_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _is_sha256(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.match(value))
 
 
 class BenchmarkContractError(Exception):
@@ -71,7 +85,7 @@ def _now_utc() -> str:
 
 
 def _canonical_json(data: Any) -> str:
-    return json.dumps(data, indent=2, sort_keys=True) + '\n'
+    return json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + '\n'
 
 
 def _sha256_file(path: Path) -> str:
@@ -148,6 +162,7 @@ def _run_with_maxrss(
         tempfile.TemporaryFile(mode='w+b') as out_f,
         tempfile.TemporaryFile(mode='w+b') as err_f,
     ):
+        reaped = False
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
@@ -155,19 +170,31 @@ def _run_with_maxrss(
             stdout=out_f,
             stderr=err_f,
         )
-        _, status, rusage = os.wait4(proc.pid, 0)
-        wall_seconds = time.monotonic() - start
+        try:
+            _, status, rusage = os.wait4(proc.pid, 0)
+            reaped = True
+            wall_seconds = time.monotonic() - start
+            if os.WIFEXITED(status):
+                returncode = os.WEXITSTATUS(status)
+            elif os.WIFSIGNALED(status):
+                returncode = -os.WTERMSIG(status)
+            else:
+                returncode = 1
+            proc.returncode = returncode
+        finally:
+            if not reaped and proc.returncode is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait()
+                except OSError:
+                    pass
         out_f.seek(0)
         err_f.seek(0)
         stdout = out_f.read().decode('utf-8', errors='replace')
         stderr = err_f.read().decode('utf-8', errors='replace')
-
-    if os.WIFEXITED(status):
-        returncode = os.WEXITSTATUS(status)
-    elif os.WIFSIGNALED(status):
-        returncode = -os.WTERMSIG(status)
-    else:
-        returncode = 1
 
     # Linux wait4 reports ru_maxrss in KiB; macOS reports bytes.
     raw_maxrss = int(rusage.ru_maxrss)
@@ -402,6 +429,12 @@ def _normalize_timing_unit(item: dict[str, Any], *, fallback_idx: int) -> dict[s
     duration = float(item.get('duration', 0.0))
     rmeta_time = item.get('rmeta_time')
     rmeta_val = float(rmeta_time) if rmeta_time is not None else None
+    if not math.isfinite(start) or start < 0.0:
+        raise BenchmarkContractError(f'non-finite or negative timing start for {name!r}: {start!r}')
+    if not math.isfinite(duration) or duration < 0.0:
+        raise BenchmarkContractError(f'non-finite or negative timing duration for {name!r}: {duration!r}')
+    if rmeta_val is not None and (not math.isfinite(rmeta_val) or rmeta_val < 0.0):
+        raise BenchmarkContractError(f'non-finite or negative rmeta_time for {name!r}: {rmeta_val!r}')
     codegen_val = max(0.0, duration - rmeta_val) if rmeta_val is not None else None
 
     raw_full = item.get('unlocked_units') or []
@@ -731,7 +764,7 @@ def discover_linker(linker: str, *, rustc: str | None = None) -> dict[str, Any]:
         }
 
     # mold
-    mold_path = shutil.which('mold')
+    mold_path = shutil.which('mold') or shutil.which('ld.mold')
     if mold_path:
         ver_proc = subprocess.run([mold_path, '--version'], capture_output=True, text=True, check=False)
         return {
@@ -825,6 +858,7 @@ def build_linker_rustflags(
     threads: int,
     profile: str,
     repo_root: Path = REPO_ROOT,
+    shim_dir: Path | None = None,
 ) -> list[str]:
     """Build deterministic RUSTFLAGS for a linker benchmark cell."""
     if threads < 1:
@@ -833,11 +867,16 @@ def build_linker_rustflags(
         raise BenchmarkContractError(f'unsupported profile: {profile}')
 
     fuse_ld = linker_info['fuse_ld_arg']
-    flags = [
-        f'-C link-arg=-fuse-ld={fuse_ld}',
-        f'-C link-arg=-Wl,--threads={threads}',
-        f'--remap-path-prefix={repo_root}=/af-src',
-    ]
+    flags: list[str] = []
+    if shim_dir is not None:
+        flags.append(f'-C link-arg=-B{shim_dir}')
+    flags.extend(
+        [
+            f'-C link-arg=-fuse-ld={fuse_ld}',
+            f'-C link-arg=-Wl,--threads={threads}',
+            f'--remap-path-prefix={repo_root}=/af-src',
+        ]
+    )
     if profile == 'release-lto':
         flags.extend(['-C lto=thin', '-C codegen-units=1'])
     return flags
@@ -869,8 +908,23 @@ def evaluate_production_switch_gate(
 
     blockers: list[str] = []
     comparisons: list[dict[str, Any]] = []
-    by_key_lld = {(r['profile'], r['threads']): r for r in lld_cells}
-    by_key_mold = {(r['profile'], r['threads']): r for r in mold_cells}
+
+    seen_keys: set[tuple[Any, Any, Any]] = set()
+    for r in results:
+        r_key = (r.get('linker'), r.get('profile'), r.get('threads'))
+        if r_key in seen_keys:
+            blockers.append(
+                f'duplicate linker cell for ({r_key[0]}, {r_key[1]}, threads={r_key[2]})'
+            )
+        else:
+            seen_keys.add(r_key)
+
+    by_key_lld: dict[tuple[Any, Any], dict[str, Any]] = {}
+    for r in lld_cells:
+        by_key_lld.setdefault((r['profile'], r['threads']), r)
+    by_key_mold: dict[tuple[Any, Any], dict[str, Any]] = {}
+    for r in mold_cells:
+        by_key_mold.setdefault((r['profile'], r['threads']), r)
 
     for lc in lld_all:
         if lc.get('status') != 'measured':
@@ -878,11 +932,22 @@ def evaluate_production_switch_gate(
                 f"baseline rust-lld ({lc.get('profile')}, threads={lc.get('threads')}) "
                 f"status={lc.get('status')!r}: {lc.get('reason', 'incomplete baseline')}"
             )
-        elif lc.get('fresh_link_verified') is False:
-            blockers.append(
-                f"baseline rust-lld ({lc.get('profile')}, threads={lc.get('threads')}) "
-                'did not verify fresh relink'
-            )
+        else:
+            if lc.get('fresh_link_verified') is not True:
+                blockers.append(
+                    f"baseline rust-lld ({lc.get('profile')}, threads={lc.get('threads')}) "
+                    'did not verify fresh relink'
+                )
+            lld_digests = lc.get('sha256_digests')
+            if (
+                not isinstance(lld_digests, list)
+                or len(lld_digests) < 2
+                or not all(_is_sha256(d) for d in lld_digests)
+            ):
+                blockers.append(
+                    f"baseline rust-lld ({lc.get('profile')}, threads={lc.get('threads')}) "
+                    'missing valid >=2 sha256_digests'
+                )
 
     for mc in mold_all:
         if mc.get('status') != 'measured':
@@ -899,12 +964,25 @@ def evaluate_production_switch_gate(
 
     for mc in mold_cells:
         key = (mc['profile'], mc['threads'])
-        if mc.get('fresh_link_verified') is False:
+        if mc.get('fresh_link_verified') is not True:
             blockers.append(
                 f"mold ({mc['profile']}, threads={mc['threads']}) did not verify fresh relink"
             )
         if mc.get('reproducible') is not True:
             blockers.append(f"mold ({mc['profile']}, threads={mc['threads']}) failed reproducibility check")
+        mold_digests = mc.get('sha256_digests')
+        if (
+            not isinstance(mold_digests, list)
+            or len(mold_digests) < 2
+            or not all(_is_sha256(d) for d in mold_digests)
+        ):
+            blockers.append(
+                f"mold ({mc['profile']}, threads={mc['threads']}) missing valid >=2 sha256_digests"
+            )
+        elif len(set(mold_digests)) != 1:
+            blockers.append(
+                f"mold ({mc['profile']}, threads={mc['threads']}) sha256_digests diverged across iterations"
+            )
         if not isinstance(mc.get('debuginfo'), dict) or mc['debuginfo'].get('fidelity_ok') is not True:
             blockers.append(f"mold ({mc['profile']}, threads={mc['threads']}) failed debuginfo/line-table fidelity")
         rss_val = mc.get('peak_maxrss_kib')
@@ -918,9 +996,9 @@ def evaluate_production_switch_gate(
                 f"({rss_val} > {max_rss_ceiling_kib} KiB)"
             )
         mold_wall = mc.get('median_wall_s')
-        if isinstance(mold_wall, bool) or not isinstance(mold_wall, (int, float)) or float(mold_wall) <= 0:
+        if not _is_finite_number(mold_wall) or float(mold_wall) <= 0:
             blockers.append(
-                f"mold ({mc['profile']}, threads={mc['threads']}) reported non-positive median_wall_s"
+                f"mold ({mc['profile']}, threads={mc['threads']}) reported invalid median_wall_s"
             )
             continue
         lc = by_key_lld.get(key)
@@ -930,9 +1008,9 @@ def evaluate_production_switch_gate(
             )
             continue
         lld_wall = lc.get('median_wall_s')
-        if isinstance(lld_wall, bool) or not isinstance(lld_wall, (int, float)) or float(lld_wall) <= 0:
+        if not _is_finite_number(lld_wall) or float(lld_wall) <= 0:
             blockers.append(
-                f"baseline rust-lld ({key[0]}, threads={key[1]}) reported non-positive median_wall_s"
+                f"baseline rust-lld ({key[0]}, threads={key[1]}) reported invalid median_wall_s"
             )
             continue
         speedup = round(float(lld_wall) / float(mold_wall), 3)
@@ -948,6 +1026,13 @@ def evaluate_production_switch_gate(
                 'lld_binary_bytes': lc.get('binary_bytes'),
                 'mold_binary_bytes': mc.get('binary_bytes'),
             }
+        )
+
+    covered_profiles = {c['profile'] for c in comparisons}
+    missing_profiles = [p for p in SUPPORTED_PROFILES if p not in covered_profiles]
+    if missing_profiles:
+        blockers.append(
+            f'missing required profile coverage for production switch: {", ".join(missing_profiles)}'
         )
 
     if blockers:
@@ -972,8 +1057,9 @@ def evaluate_production_switch_gate(
             'switch_recommended': True,
             'target_linker': 'mold',
             'reasons': [
-                'mold achieved >=1.15x wall-time speedup across all matched cells while satisfying '
-                'B6 RSS ceiling, debuginfo fidelity, and deterministic reproducibility'
+                'mold achieved >=1.15x wall-time speedup across all matched debug-test and '
+                'release-lto cells while satisfying B6 RSS ceiling, debuginfo fidelity, and '
+                'deterministic reproducibility'
             ],
             'comparisons': comparisons,
         }
@@ -1330,14 +1416,18 @@ def run_linker_benchmarks(
                 cell_target = validated_target / f'linker-{lk}-{profile}-t{threads}'
                 cell_target.mkdir(parents=True, exist_ok=True)
 
-                # Prepare isolated PATH shim so `-fuse-ld=lld` resolves to pinned rust-lld.
+                # Prepare isolated -B / PATH shim so `-fuse-ld=lld` and `-fuse-ld=mold`
+                # deterministically resolve to the discovered `ld.lld` / `ld.mold` binary.
                 shim_dir = cell_target / '.linker-shim'
                 shim_dir.mkdir(parents=True, exist_ok=True)
-                if lk == 'rust-lld' and info['path']:
-                    shim_lld = shim_dir / 'ld.lld'
-                    if shim_lld.exists() or shim_lld.is_symlink():
-                        shim_lld.unlink()
-                    shim_lld.symlink_to(info['path'])
+                use_shim = False
+                if info.get('path'):
+                    shim_name = f"ld.{info['fuse_ld_arg']}"
+                    shim_bin = shim_dir / shim_name
+                    if shim_bin.exists() or shim_bin.is_symlink():
+                        shim_bin.unlink()
+                    shim_bin.symlink_to(info['path'])
+                    use_shim = True
 
                 rustflags = ' '.join(
                     build_linker_rustflags(
@@ -1345,6 +1435,7 @@ def run_linker_benchmarks(
                         threads=threads,
                         profile=profile,
                         repo_root=repo_root,
+                        shim_dir=(shim_dir if use_shim else None),
                     )
                 )
                 env = os.environ.copy()
@@ -1541,8 +1632,13 @@ def validate_report(report: dict[str, Any]) -> None:
         if not isinstance(t.get('critical_path'), list) or not t['critical_path']:
             raise BenchmarkContractError('timings.critical_path must be non-empty')
         wall_val = t.get('total_wall_s')
-        if isinstance(wall_val, bool) or not isinstance(wall_val, (int, float)) or float(wall_val) < 0:
-            raise BenchmarkContractError('timings.total_wall_s must be a non-negative number')
+        if not _is_finite_number(wall_val) or float(wall_val) < 0:
+            raise BenchmarkContractError('timings.total_wall_s must be a finite non-negative number')
+        for opt_num in ('total_cpu_s', 'avg_parallelism', 'critical_path_duration_s'):
+            if opt_num in t:
+                val = t[opt_num]
+                if not _is_finite_number(val) or float(val) < 0:
+                    raise BenchmarkContractError(f'timings.{opt_num} must be a finite non-negative number')
 
     if report.get('linker') is not None:
         lk = report['linker']
@@ -1553,6 +1649,7 @@ def validate_report(report: dict[str, Any]) -> None:
         gate = lk.get('production_switch_gate')
         if not isinstance(gate, dict) or not isinstance(gate.get('switch_recommended'), bool):
             raise BenchmarkContractError('linker.production_switch_gate.switch_recommended must be bool')
+        seen_cells: set[tuple[str, str, int]] = set()
         for cell in lk['results']:
             if not isinstance(cell, dict):
                 raise BenchmarkContractError('linker result cell must be an object')
@@ -1562,14 +1659,31 @@ def validate_report(report: dict[str, Any]) -> None:
                 raise BenchmarkContractError(f"invalid linker cell profile: {cell.get('profile')!r}")
             if not _is_strict_int(cell.get('threads')) or cell['threads'] < 1:
                 raise BenchmarkContractError(f"invalid linker cell threads: {cell.get('threads')!r}")
+            cell_key = (cell['linker'], cell['profile'], cell['threads'])
+            if cell_key in seen_cells:
+                raise BenchmarkContractError(
+                    f'duplicate linker result cell for (linker={cell_key[0]!r}, '
+                    f'profile={cell_key[1]!r}, threads={cell_key[2]})'
+                )
+            seen_cells.add(cell_key)
             if cell.get('status') not in ('measured', 'probed', 'unavailable', 'failed'):
                 raise BenchmarkContractError(f"invalid linker cell status: {cell.get('status')!r}")
             if cell['status'] == 'measured':
-                for req in ('median_wall_s', 'peak_maxrss_kib', 'binary_bytes', 'debuginfo', 'reproducible'):
+                for req in (
+                    'median_wall_s', 'peak_maxrss_kib', 'binary_bytes', 'debuginfo',
+                    'reproducible', 'fresh_link_verified', 'sha256_digests',
+                ):
                     if req not in cell:
                         raise BenchmarkContractError(f'measured linker cell missing required field {req!r}')
-                if isinstance(cell['median_wall_s'], bool) or not isinstance(cell['median_wall_s'], (int, float)) or cell['median_wall_s'] <= 0:
-                    raise BenchmarkContractError('measured linker cell median_wall_s must be > 0')
+                if not _is_finite_number(cell['median_wall_s']) or float(cell['median_wall_s']) <= 0:
+                    raise BenchmarkContractError('measured linker cell median_wall_s must be finite > 0')
+                for opt_wall in ('min_wall_s', 'max_wall_s'):
+                    if opt_wall in cell and (not _is_finite_number(cell[opt_wall]) or float(cell[opt_wall]) <= 0):
+                        raise BenchmarkContractError(f'measured linker cell {opt_wall} must be finite > 0')
+                if 'wall_samples_s' in cell:
+                    ws = cell['wall_samples_s']
+                    if not isinstance(ws, list) or not ws or not all(_is_finite_number(v) and float(v) > 0 for v in ws):
+                        raise BenchmarkContractError('measured linker cell wall_samples_s must contain finite > 0 numbers')
                 if not _is_strict_int(cell['peak_maxrss_kib']) or cell['peak_maxrss_kib'] <= 0:
                     raise BenchmarkContractError('measured linker cell peak_maxrss_kib must be int > 0')
                 if not _is_strict_int(cell['binary_bytes']) or cell['binary_bytes'] <= 0:
@@ -1578,15 +1692,14 @@ def validate_report(report: dict[str, Any]) -> None:
                     raise BenchmarkContractError('measured linker cell reproducible must be bool')
                 if not isinstance(cell['debuginfo'], dict) or not isinstance(cell['debuginfo'].get('fidelity_ok'), bool):
                     raise BenchmarkContractError('measured linker cell debuginfo.fidelity_ok must be bool')
-                if 'fresh_link_verified' in cell and cell['fresh_link_verified'] is not True:
+                if cell['fresh_link_verified'] is not True:
                     raise BenchmarkContractError('measured linker cell fresh_link_verified must be True')
-                if 'sha256_digests' in cell:
-                    digests = cell['sha256_digests']
-                    if not isinstance(digests, list) or len(digests) < 2 or not all(isinstance(d, str) and d for d in digests):
-                        raise BenchmarkContractError('measured linker cell sha256_digests must contain >= 2 digests')
-                    expected_repro = len(set(digests)) == 1
-                    if cell['reproducible'] != expected_repro:
-                        raise BenchmarkContractError('measured linker cell reproducible flag contradicts sha256_digests')
+                digests = cell['sha256_digests']
+                if not isinstance(digests, list) or len(digests) < 2 or not all(_is_sha256(d) for d in digests):
+                    raise BenchmarkContractError('measured linker cell sha256_digests must contain >= 2 valid 64-hex SHA-256 digests')
+                expected_repro = len(set(digests)) == 1
+                if cell['reproducible'] != expected_repro:
+                    raise BenchmarkContractError('measured linker cell reproducible flag contradicts sha256_digests')
 
         expected_gate = evaluate_production_switch_gate(lk['results'])
         if gate['switch_recommended'] != expected_gate['switch_recommended']:

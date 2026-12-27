@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -44,7 +47,7 @@ class NegativeDrillsContractTests(unittest.TestCase):
             self.assertIn(required_blocker, all_blockers)
 
     def test_nt13_macos_host_loss_failover_option_a_option_b_and_rollback(self):
-        res = DRILLS.drill_macos_host_loss_failover()
+        res = DRILLS.drill_macos_host_loss_failover(repo_root=REPO_ROOT)
         self.assertTrue(res['passed'])
         self.assertEqual(res['scenarios_verified'], 8)
         self.assertEqual(res['option_a_single_loss_slots'], 4)
@@ -52,6 +55,14 @@ class NegativeDrillsContractTests(unittest.TestCase):
         self.assertEqual(res['dropped_required_tests'], 0)
         self.assertTrue(res['unwiped_pr_reuse_refused'])
         self.assertEqual(res['rollback_pool'], 'macos-15')
+        wf = res['workflow_checks']
+        self.assertGreaterEqual(wf['workflows_scanned'], 3)
+        self.assertTrue(wf['validate_macos_jobs_present'])
+        self.assertTrue(wf['validate_classes_concurrency_capped'])
+        self.assertTrue(wf['validate_lint_requires_macos_on_release'])
+        self.assertTrue(wf['afl_macos_15_present'])
+        self.assertTrue(wf['release_calls_validate_and_matrix'])
+        self.assertTrue(wf['macos_release_fallback_verified'])
 
         # Explicitly verify unwiped slot injection inside macos-release fails closed at schedule time too.
         ctrl = DRILLS.MacosReleasePoolController(mode='option_a_dedicated', host_count=3)
@@ -67,10 +78,108 @@ class NegativeDrillsContractTests(unittest.TestCase):
         with self.assertRaises(DRILLS.MacosPoolTrustError):
             ctrl.promote_pr_slot_to_release(pr_slot, perform_ephemeral_wipe=False)
 
+    def test_nt13_workflow_failover_verification_detects_regressions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf_dir = root / '.github' / 'workflows'
+            wf_dir.mkdir(parents=True)
+            for name in ('validate.yml', 'release.yml', 'afl-native-reference.yml'):
+                shutil.copy2(REPO_ROOT / '.github' / 'workflows' / name, wf_dir / name)
+
+            # Baseline copy passes.
+            ok = DRILLS.verify_macos_workflow_failover_contract(root)
+            self.assertTrue(ok['validate_macos_jobs_present'])
+
+            # 1. Dropping macOS from validate.yml base/classes MUST fail closed.
+            orig_validate = (wf_dir / 'validate.yml').read_text(encoding='utf-8')
+            (wf_dir / 'validate.yml').write_text(
+                orig_validate.replace('macos-latest', 'ubuntu-latest'), encoding='utf-8'
+            )
+            with self.assertRaises(DRILLS.DrillContractError):
+                DRILLS.verify_macos_workflow_failover_contract(root)
+
+            # 2. Removing max-parallel from classes MUST fail closed.
+            (wf_dir / 'validate.yml').write_text(
+                '\n'.join(
+                    line for line in orig_validate.splitlines() if 'max-parallel:' not in line
+                ) + '\n',
+                encoding='utf-8',
+            )
+            with self.assertRaises(DRILLS.DrillContractError):
+                DRILLS.verify_macos_workflow_failover_contract(root)
+
+            # 3. Unconditional runs-on: macos-release without AF_ENABLE_DEDICATED_MACOS fallback MUST fail closed.
+            (wf_dir / 'validate.yml').write_text(orig_validate, encoding='utf-8')
+            bad_wf = wf_dir / 'dedicated-bad.yml'
+            bad_wf.write_text(
+                'name: Bad\non: push\njobs:\n  mac:\n    runs-on: macos-release\n    steps:\n      - run: echo hi\n',
+                encoding='utf-8',
+            )
+            with self.assertRaises(DRILLS.DrillContractError):
+                DRILLS.verify_macos_workflow_failover_contract(root)
+
+            # 4. macos-release gated on AF_ENABLE_DEDICATED_MACOS with hosted macos-15 fallback PASSES.
+            bad_wf.write_text(
+                'name: Good\non: push\njobs:\n  mac:\n'
+                "    runs-on: ${{ vars.AF_ENABLE_DEDICATED_MACOS == 'true' && 'macos-release' || 'macos-15' }}\n"
+                '    steps:\n      - run: echo hi\n',
+                encoding='utf-8',
+            )
+            good_res = DRILLS.verify_macos_workflow_failover_contract(root)
+            self.assertIn('dedicated-bad.yml', good_res['macos_release_workflows_checked'])
+            bad_wf.unlink()
+
+            # 5. Dropping aarch64-apple-darwin / macos-15 from afl-native-reference.yml MUST fail closed.
+            orig_afl = (wf_dir / 'afl-native-reference.yml').read_text(encoding='utf-8')
+            (wf_dir / 'afl-native-reference.yml').write_text(
+                orig_afl.replace('aarch64-apple-darwin', 'x86_64-unknown-linux-gnu').replace('macos-15', 'ubuntu-24.04'),
+                encoding='utf-8',
+            )
+            with self.assertRaises(DRILLS.DrillContractError):
+                DRILLS.verify_macos_workflow_failover_contract(root)
+
+    def test_builtin_drills_have_no_asserts_and_fail_closed_under_optimize_flag(self):
+        tree = ast.parse(SCRIPT_PATH.read_text(encoding='utf-8'), filename=str(SCRIPT_PATH))
+        assert_nodes = [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+        self.assertEqual(assert_nodes, [], 'scripts/ci-negative-drills.py must not rely on assert statements')
+
+        env = os.environ.copy()
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+        env['PYTHONOPTIMIZE'] = '1'
+        proc_ok = subprocess.run(
+            [sys.executable, '-O', '-I', '-B', str(SCRIPT_PATH), 'run-builtin'],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+
+        # Verify _require still raises DrillContractError even under -O / PYTHONOPTIMIZE=1.
+        proc_fail = subprocess.run(
+            [
+                sys.executable, '-O', '-I', '-B', '-c',
+                'import importlib.util, sys; '
+                'spec = importlib.util.spec_from_file_location("m", sys.argv[1]); '
+                'mod = importlib.util.module_from_spec(spec); sys.modules["m"] = mod; '
+                'spec.loader.exec_module(mod); '
+                'mod._require(False, "must fail under -O")',
+                str(SCRIPT_PATH),
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_fail.returncode, 0)
+        self.assertIn('DrillContractError', proc_fail.stderr)
+
     def test_nt14_untrusted_pr_three_layer_trust_boundary(self):
         res = DRILLS.drill_untrusted_pr_trust_boundary()
         self.assertTrue(res['passed'])
-        self.assertEqual(res['cases_verified'], 13)
+        self.assertEqual(res['cases_verified'], 18)
 
         main_sha = 'a' * 40
         # Verify orchestration ref drift on workflow_run fails closed.
@@ -79,6 +188,7 @@ class NegativeDrillsContractTests(unittest.TestCase):
                 'event': 'workflow_run',
                 'ref': 'refs/heads/main',
                 'is_fork': False,
+                'source_is_fork': False,
                 'attestation_requested': True,
                 'orchestration_ref': 'c' * 40,
                 'trusted_main_sha': main_sha,
@@ -86,6 +196,65 @@ class NegativeDrillsContractTests(unittest.TestCase):
         )
         self.assertFalse(allowed)
         self.assertIn('attestation_denied:orchestration_ref_not_pinned_to_trusted_main', denials)
+
+        # Omitting source_is_fork on workflow_run attestation MUST fail closed.
+        allowed_missing_src_fork, denials_missing_src_fork = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'workflow_run',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'attestation_requested': True,
+                'orchestration_ref': main_sha,
+                'trusted_main_sha': main_sha,
+            }
+        )
+        self.assertFalse(allowed_missing_src_fork)
+        self.assertIn('attestation_denied:requires_trusted_workflow_run_issuer', denials_missing_src_fork)
+
+        # Trusted release ref MUST NOT run on untrusted PR runner groups or unrecognized pools.
+        for bad_pool, expected_prefix in (
+            ('macos-pr', 'runner_group_denied:trusted_build_cannot_use_untrusted_pr_pool_macos-pr'),
+            ('ubuntu-pr', 'runner_group_denied:trusted_build_cannot_use_untrusted_pr_pool_ubuntu-pr'),
+            ('custom-pool', 'runner_group_denied:trusted_build_cannot_use_unrecognized_custom-pool'),
+        ):
+            ok_pool, den_pool = DRILLS.evaluate_trust_boundary_request(
+                {
+                    'event': 'push',
+                    'ref': 'refs/tags/v0.16.0',
+                    'is_fork': False,
+                    'runner_group': bad_pool,
+                }
+            )
+            self.assertFalse(ok_pool)
+            self.assertIn(expected_prefix, den_pool)
+
+        # Trusted writer MUST NOT write to untrusted or unrecognized cache namespaces.
+        for bad_ns in ('untrusted-pr', 'arbitrary-bucket'):
+            ok_write, den_write = DRILLS.evaluate_trust_boundary_request(
+                {
+                    'event': 'push',
+                    'ref': 'refs/heads/main',
+                    'is_fork': False,
+                    'runner_group': 'macos-release',
+                    'cache_op': 'write',
+                    'cache_namespace': bad_ns,
+                }
+            )
+            self.assertFalse(ok_write)
+            self.assertIn(f'cache_write_denied:trusted_writer_cannot_write_{bad_ns}', den_write)
+
+        # Trusted writer writing to trusted-release on macos-release is allowed.
+        ok_trusted_write, den_trusted_write = DRILLS.evaluate_trust_boundary_request(
+            {
+                'event': 'push',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+                'cache_op': 'write',
+                'cache_namespace': 'trusted-release',
+            }
+        )
+        self.assertTrue(ok_trusted_write, den_trusted_write)
 
         # Missing is_fork fails closed (cannot claim trusted push/attestation).
         allowed_missing_fork, denials_missing_fork = DRILLS.evaluate_trust_boundary_request(
@@ -254,6 +423,57 @@ class NegativeDrillsContractTests(unittest.TestCase):
                 tmpdir=tmp,
             )
             self.assertFalse(res_missing_method['passed'])
+
+    def test_branches_mode_sets_git_ceiling_directories_for_archive_isolation(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'
+            repo.mkdir()
+            git_env = {
+                **os.environ,
+                'GIT_AUTHOR_NAME': 'Test',
+                'GIT_AUTHOR_EMAIL': 'test@example.com',
+                'GIT_COMMITTER_NAME': 'Test',
+                'GIT_COMMITTER_EMAIL': 'test@example.com',
+            }
+            subprocess.run(['git', 'init', '-b', 'main'], cwd=repo, env=git_env, check=True, capture_output=True)
+            scripts_dir = repo / 'scripts'
+            scripts_dir.mkdir()
+            (scripts_dir / 'test-ceiling.py').write_text(
+                'import subprocess, unittest\n'
+                'class CeilingCheck(unittest.TestCase):\n'
+                '    def test_isolated_from_parent_git(self):\n'
+                '        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)\n'
+                '        self.assertNotEqual(p.returncode, 0, f"leaked parent git repo: {p.stdout}")\n',
+                encoding='utf-8',
+            )
+            subprocess.run(['git', 'add', '.'], cwd=repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo, env=git_env, check=True, capture_output=True)
+
+            # Place scratch dir INSIDE repo/target/tmp just like DEFAULT_SCRATCH_DIR.
+            scratch = repo / 'target' / 'tmp' / 'drills'
+            fake_drill = DRILLS.NegativeDrill(
+                drill_id='NT-01',
+                index=1,
+                blockers=('B1',),
+                title='ceiling test',
+                expected_outcome='isolated',
+                selectors=(
+                    DRILLS.TestSelector(
+                        branch='main',
+                        script='scripts/test-ceiling.py',
+                        tests=('CeilingCheck.test_isolated_from_parent_git',),
+                    ),
+                ),
+            )
+            with mock.patch.object(DRILLS, 'DRILLS', (fake_drill,)):
+                rep = DRILLS.verify_drills(
+                    mode='branches',
+                    repo_root=repo,
+                    scratch_dir=scratch,
+                    only_ids={'NT-01'},
+                )
+            self.assertTrue(rep['all_passed'], rep)
+            self.assertTrue(rep['drills'][0]['selectors'][0]['passed'])
 
     def test_report_schema_validation_fails_closed_on_tampering(self):
         valid_partial = {

@@ -13,9 +13,10 @@ Provides:
   3. Fail-closed verification runner:
      - `verify --mode worktree`: runs all 14 drills against the current checkout (for integrated
        `main` / pre-cutover verification).
-     - `verify --mode branches`: checks out each implementing `ci-slo/step-*` branch into an
-       isolated temporary detached `git worktree` (always removed on exit), runs the exact
-       real unittest selectors for NT-01..NT-14, and emits `af.ci-negative-drills-report/1`.
+     - `verify --mode branches`: exports each implementing `ci-slo/step-*` branch via
+       `git archive` into an isolated temporary directory with `GIT_CEILING_DIRECTORIES`
+       isolation (always removed on exit), runs the exact real unittest selectors for
+       NT-01..NT-14, and emits `af.ci-negative-drills-report/1`.
   4. `schema-check`: fail-closed validation of drill report receipts.
 """
 
@@ -45,7 +46,11 @@ _PROTECTED_VERSION_TAG_RE = re.compile(r'^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[
 _MERGE_GROUP_MAIN_PREFIX = 'refs/heads/gh-readonly-queue/main/'
 TRUSTED_CACHE_NAMESPACES = ('trusted-release', 'cargo-mirror')
 UNTRUSTED_CACHE_NAMESPACES = ('untrusted-pr', 'pr-shared')
-UNTRUSTED_RUNNER_GROUPS = ('ubuntu-pr', 'macos-pr', 'macos-15', 'ubuntu-latest', 'github-hosted')
+TRUSTED_ONLY_RUNNER_GROUPS = ('macos-release',)
+HOSTED_EPHEMERAL_RUNNER_GROUPS = ('macos-15', 'ubuntu-latest', 'ubuntu-24.04-8core', 'github-hosted')
+UNTRUSTED_PR_RUNNER_GROUPS = ('ubuntu-pr', 'macos-pr')
+TRUSTED_RUNNER_GROUPS = TRUSTED_ONLY_RUNNER_GROUPS + HOSTED_EPHEMERAL_RUNNER_GROUPS
+UNTRUSTED_RUNNER_GROUPS = UNTRUSTED_PR_RUNNER_GROUPS + HOSTED_EPHEMERAL_RUNNER_GROUPS
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -58,6 +63,12 @@ def _is_sha40(value: Any) -> bool:
 
 class DrillContractError(Exception):
     """Raised when a negative-test drill or report contract fails closed."""
+
+
+def _require(condition: bool, message: str) -> None:
+    """Fail-closed invariant check that cannot be stripped under python -O / PYTHONOPTIMIZE."""
+    if not condition:
+        raise DrillContractError(message)
 
 
 @dataclass(frozen=True)
@@ -537,8 +548,156 @@ class MacosReleasePoolController:
         }
 
 
-def drill_macos_host_loss_failover() -> dict[str, Any]:
-    """Execute NT-13 failover scenarios and assert every N+1 and isolation invariant."""
+def _extract_workflow_jobs(workflow_text: str) -> dict[str, str]:
+    """Extract top-level `jobs:` blocks from a GitHub Actions workflow without external YAML deps."""
+    lines = workflow_text.splitlines()
+    jobs_start: int | None = None
+    for idx, line in enumerate(lines):
+        if re.match(r'^jobs:\s*(?:#.*)?$', line):
+            jobs_start = idx + 1
+            break
+    if jobs_start is None:
+        return {}
+
+    jobs: dict[str, list[str]] = {}
+    current_job: str | None = None
+    for line in lines[jobs_start:]:
+        if line and not line[0].isspace() and not line.startswith('#'):
+            break
+        m = re.match(r'^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$', line)
+        if m:
+            current_job = m.group(1)
+            jobs[current_job] = [line]
+        elif current_job is not None:
+            jobs[current_job].append(line)
+    return {name: '\n'.join(block) for name, block in jobs.items()}
+
+
+def _has_hosted_macos_runner(text: str) -> bool:
+    return any(tok in text for tok in ('macos-15', 'macos-latest', 'macos-14'))
+
+
+def verify_macos_workflow_failover_contract(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Verify repository `.github/workflows/*.yml` preserve macOS jobs, caps, and failover routing."""
+    workflows_dir = repo_root / '.github' / 'workflows'
+    _require(workflows_dir.is_dir(), f'NT-13: missing workflows directory: {workflows_dir}')
+
+    validate_path = workflows_dir / 'validate.yml'
+    release_path = workflows_dir / 'release.yml'
+    afl_path = workflows_dir / 'afl-native-reference.yml'
+    for req_path in (validate_path, release_path, afl_path):
+        _require(req_path.is_file(), f'NT-13: missing required workflow file: {req_path.name}')
+
+    validate_text = validate_path.read_text(encoding='utf-8')
+    release_text = release_path.read_text(encoding='utf-8')
+    afl_text = afl_path.read_text(encoding='utf-8')
+
+    validate_jobs = _extract_workflow_jobs(validate_text)
+    for req_job in ('base', 'classes', 'lint', 'check'):
+        _require(
+            req_job in validate_jobs,
+            f'NT-13: .github/workflows/validate.yml missing required job {req_job!r}',
+        )
+
+    # 1. validate.yml must retain macOS coverage across base, classes, and check jobs on releases.
+    for job_name in ('base', 'classes', 'check'):
+        job_block = validate_jobs[job_name]
+        has_macos = _has_hosted_macos_runner(job_block) or 'macos-release' in job_block
+        _require(
+            has_macos,
+            f'NT-13: validate.yml job {job_name!r} dropped macOS runner coverage',
+        )
+
+    # 2. validate.yml classes job must bound concurrent release macOS execution via max-parallel.
+    classes_block = validate_jobs['classes']
+    _require(
+        bool(re.search(r'^\s+max-parallel\s*:\s*\S+', classes_block, re.MULTILINE)),
+        'NT-13: validate.yml classes job missing max-parallel concurrency cap',
+    )
+
+    # 3. validate.yml lint aggregation must enforce macOS platform evidence when RELEASE=true.
+    lint_block = validate_jobs['lint']
+    _require(
+        'macOS' in lint_block and 'test-classes.py aggregate' in lint_block,
+        'NT-13: validate.yml lint job does not enforce macOS platform in test-classes aggregate',
+    )
+
+    # 4. afl-native-reference.yml must preserve aarch64-apple-darwin on hosted macos-15 (or gated fallback).
+    afl_jobs = _extract_workflow_jobs(afl_text)
+    _require('native' in afl_jobs, 'NT-13: afl-native-reference.yml missing native job')
+    afl_native = afl_jobs['native']
+    _require(
+        'aarch64-apple-darwin' in afl_native
+        and (_has_hosted_macos_runner(afl_native) or 'macos-release' in afl_native),
+        'NT-13: afl-native-reference.yml dropped aarch64-apple-darwin / macOS runner coverage',
+    )
+
+    # 5. release.yml must invoke validate.yml with release mode and wire release_policy.py --matrix.
+    release_jobs = _extract_workflow_jobs(release_text)
+    _require('check' in release_jobs, 'NT-13: release.yml missing check job')
+    _require('build' in release_jobs, 'NT-13: release.yml missing build job')
+    _require(
+        './.github/workflows/validate.yml' in release_jobs['check']
+        and 'release:' in release_jobs['check'],
+        'NT-13: release.yml check job must invoke validate.yml with release input',
+    )
+    _require(
+        'release_policy.py --matrix' in release_text or 'aarch64-apple-darwin' in release_text,
+        'NT-13: release.yml must wire release_policy.py --matrix (or explicit macOS target)',
+    )
+
+    # 6. Across ALL workflows: any `macos-release` usage MUST be gated on AF_ENABLE_DEDICATED_MACOS
+    # with an explicit hosted macOS fallback (macos-15 / macos-latest), and never hardcoded unconditionally.
+    all_workflows = sorted(
+        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in ('.yml', '.yaml')
+    )
+    macos_release_workflows: list[str] = []
+    unconditional_runs_on_re = re.compile(
+        r'^\s+runs-on\s*:\s*(?:\[\s*)?["\']?macos-release["\']?\s*(?:\]\s*)?(?:#.*)?$',
+        re.MULTILINE,
+    )
+    for wf_path in all_workflows:
+        wf_text = wf_path.read_text(encoding='utf-8')
+        if 'macos-release' not in wf_text:
+            continue
+        macos_release_workflows.append(wf_path.name)
+        _require(
+            not unconditional_runs_on_re.search(wf_text),
+            f'NT-13: {wf_path.name} hardcodes unconditional runs-on: macos-release without fallback',
+        )
+        _require(
+            'AF_ENABLE_DEDICATED_MACOS' in wf_text,
+            f'NT-13: {wf_path.name} references macos-release without AF_ENABLE_DEDICATED_MACOS switch',
+        )
+        _require(
+            _has_hosted_macos_runner(wf_text),
+            f'NT-13: {wf_path.name} references macos-release without hosted macos-15/macos-latest fallback',
+        )
+        wf_jobs = _extract_workflow_jobs(wf_text)
+        for jname, jblock in wf_jobs.items():
+            if 'macos-release' not in jblock:
+                continue
+            _require(
+                'AF_ENABLE_DEDICATED_MACOS' in jblock and _has_hosted_macos_runner(jblock),
+                f'NT-13: {wf_path.name} job {jname!r} uses macos-release without AF_ENABLE_DEDICATED_MACOS hosted fallback',
+            )
+
+    return {
+        'workflows_scanned': len(all_workflows),
+        'validate_macos_jobs_present': True,
+        'validate_classes_concurrency_capped': True,
+        'validate_lint_requires_macos_on_release': True,
+        'afl_macos_15_present': True,
+        'release_calls_validate_and_matrix': True,
+        'macos_release_workflows_checked': macos_release_workflows,
+        'macos_release_fallback_verified': True,
+    }
+
+
+def drill_macos_host_loss_failover(*, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Execute NT-13 failover scenarios and verify workflow failover contracts fail-closed."""
+    workflow_checks = verify_macos_workflow_failover_contract(repo_root)
+
     peak_4_jobs = [
         ('build-test-archive (macOS)', 240.0),
         ('build-release-bin (aarch64-apple-darwin)', 360.0),
@@ -551,49 +710,76 @@ def drill_macos_host_loss_failover() -> dict[str, Any]:
     opt_a = MacosReleasePoolController(mode='option_a_dedicated', host_count=3)
     loss_a1 = opt_a.lose_host('mac-host-01')
     sched_a1 = opt_a.schedule_release_jobs(peak_4_jobs)
-    assert loss_a1['surviving_trusted_slots'] == 4, loss_a1
-    assert sched_a1['capacity'] == 4 and sched_a1['queue_wait_total_s'] == 0.0, sched_a1
-    assert sched_a1['dropped_required_tests'] == 0 and len(sched_a1['completed_jobs']) == 4
+    _require(loss_a1['surviving_trusted_slots'] == 4, f'NT-13 S1 surviving slots mismatch: {loss_a1}')
+    _require(
+        sched_a1['capacity'] == 4 and sched_a1['queue_wait_total_s'] == 0.0,
+        f'NT-13 S1 capacity/wait mismatch: {sched_a1}',
+    )
+    _require(
+        sched_a1['dropped_required_tests'] == 0 and len(sched_a1['completed_jobs']) == 4,
+        f'NT-13 S1 completion mismatch: {sched_a1}',
+    )
 
     # Scenario 2: Option A 5-job peak overlap (Astra Major sha256:84812486) -> capped at 4, 5th queues cleanly.
     sched_a_overlap = opt_a.schedule_release_jobs(overlap_5_jobs, max_concurrent_trusted=4)
-    assert sched_a_overlap['capacity'] == 4
-    assert sched_a_overlap['queued_jobs'] == ['base-smoke (macOS)']
-    assert sched_a_overlap['queue_wait_total_s'] == 180.0
-    assert sched_a_overlap['dropped_required_tests'] == 0 and len(sched_a_overlap['completed_jobs']) == 5
+    _require(sched_a_overlap['capacity'] == 4, f'NT-13 S2 capacity mismatch: {sched_a_overlap}')
+    _require(
+        sched_a_overlap['queued_jobs'] == ['base-smoke (macOS)'],
+        f'NT-13 S2 queued jobs mismatch: {sched_a_overlap}',
+    )
+    _require(
+        sched_a_overlap['queue_wait_total_s'] == 180.0,
+        f'NT-13 S2 queue wait mismatch: {sched_a_overlap}',
+    )
+    _require(
+        sched_a_overlap['dropped_required_tests'] == 0 and len(sched_a_overlap['completed_jobs']) == 5,
+        f'NT-13 S2 completion mismatch: {sched_a_overlap}',
+    )
 
     # Scenario 3: Option A double host loss -> 2 surviving VMs queue transparently, 0 dropped tests.
     loss_a2 = opt_a.lose_host('mac-host-02')
     sched_a2 = opt_a.schedule_release_jobs(peak_4_jobs)
-    assert loss_a2['surviving_trusted_slots'] == 2
-    assert sched_a2['capacity'] == 2 and len(sched_a2['queued_jobs']) == 2
-    assert sched_a2['dropped_required_tests'] == 0 and len(sched_a2['completed_jobs']) == 4
+    _require(loss_a2['surviving_trusted_slots'] == 2, f'NT-13 S3 surviving slots mismatch: {loss_a2}')
+    _require(
+        sched_a2['capacity'] == 2 and len(sched_a2['queued_jobs']) == 2,
+        f'NT-13 S3 capacity/queue mismatch: {sched_a2}',
+    )
+    _require(
+        sched_a2['dropped_required_tests'] == 0 and len(sched_a2['completed_jobs']) == 4,
+        f'NT-13 S3 completion mismatch: {sched_a2}',
+    )
 
     # Scenario 4: Option A total pool outage -> blocks transparently, 0 dropped tests.
     opt_a.lose_host('mac-host-03')
     sched_a3 = opt_a.schedule_release_jobs(peak_4_jobs)
-    assert sched_a3['status'] == 'blocked_transparently'
-    assert sched_a3['dropped_required_tests'] == 0
+    _require(sched_a3['status'] == 'blocked_transparently', f'NT-13 S4 status mismatch: {sched_a3}')
+    _require(sched_a3['dropped_required_tests'] == 0, f'NT-13 S4 dropped tests mismatch: {sched_a3}')
 
     # Scenario 5: Option B (4 trusted + 2 PR across 3 hosts), lose all-trusted host -> wipe + reprovision 2 PR to 4 trusted.
     opt_b = MacosReleasePoolController(mode='option_b_preemptive', host_count=3)
     loss_b1 = opt_b.lose_host('mac-host-03', perform_ephemeral_wipe=True)
     sched_b1 = opt_b.schedule_release_jobs(peak_4_jobs)
-    assert loss_b1['surviving_trusted_slots'] == 4
-    assert len(loss_b1['reprovisioned_slots']) == 2
-    assert opt_b.cross_trust_violations == 0
-    assert sched_b1['capacity'] == 4 and sched_b1['queue_wait_total_s'] == 0.0
-    assert sched_b1['dropped_required_tests'] == 0
+    _require(loss_b1['surviving_trusted_slots'] == 4, f'NT-13 S5 surviving slots mismatch: {loss_b1}')
+    _require(len(loss_b1['reprovisioned_slots']) == 2, f'NT-13 S5 reprovisioned count mismatch: {loss_b1}')
+    _require(opt_b.cross_trust_violations == 0, f'NT-13 S5 trust violations: {opt_b.cross_trust_violations}')
+    _require(
+        sched_b1['capacity'] == 4 and sched_b1['queue_wait_total_s'] == 0.0,
+        f'NT-13 S5 capacity/wait mismatch: {sched_b1}',
+    )
+    _require(sched_b1['dropped_required_tests'] == 0, f'NT-13 S5 dropped tests mismatch: {sched_b1}')
 
     # Scenario 6: Option B losing a mixed host (1 trusted + 1 PR) -> wipe + reprovision remaining 1 PR to 4 trusted.
     opt_b_mixed = MacosReleasePoolController(mode='option_b_preemptive', host_count=3)
     loss_b_mixed = opt_b_mixed.lose_host('mac-host-01', perform_ephemeral_wipe=True)
     sched_b_mixed = opt_b_mixed.schedule_release_jobs(peak_4_jobs)
-    assert loss_b_mixed['surviving_trusted_slots'] == 4
-    assert len(loss_b_mixed['reprovisioned_slots']) == 1
-    assert opt_b_mixed.cross_trust_violations == 0
-    assert sched_b_mixed['capacity'] == 4 and sched_b_mixed['queue_wait_total_s'] == 0.0
-    assert sched_b_mixed['dropped_required_tests'] == 0
+    _require(loss_b_mixed['surviving_trusted_slots'] == 4, f'NT-13 S6 surviving slots mismatch: {loss_b_mixed}')
+    _require(len(loss_b_mixed['reprovisioned_slots']) == 1, f'NT-13 S6 reprovisioned count mismatch: {loss_b_mixed}')
+    _require(opt_b_mixed.cross_trust_violations == 0, f'NT-13 S6 trust violations: {opt_b_mixed.cross_trust_violations}')
+    _require(
+        sched_b_mixed['capacity'] == 4 and sched_b_mixed['queue_wait_total_s'] == 0.0,
+        f'NT-13 S6 capacity/wait mismatch: {sched_b_mixed}',
+    )
+    _require(sched_b_mixed['dropped_required_tests'] == 0, f'NT-13 S6 dropped tests mismatch: {sched_b_mixed}')
 
     # Scenario 7: Option B negative check — attempting to reuse an unwiped PR VM MUST fail closed.
     opt_b_bad = MacosReleasePoolController(mode='option_b_preemptive', host_count=3)
@@ -602,18 +788,25 @@ def drill_macos_host_loss_failover() -> dict[str, Any]:
         opt_b_bad.lose_host('mac-host-03', perform_ephemeral_wipe=False)
     except MacosPoolTrustError:
         unwiped_refused = True
-    assert unwiped_refused, 'unwiped PR VM promotion must be refused'
+    _require(unwiped_refused, 'unwiped PR VM promotion must be refused')
 
     # Scenario 8: Rollback switch AF_ENABLE_DEDICATED_MACOS=false -> routes to hosted macos-15, never drops tests.
     opt_rb = MacosReleasePoolController(mode='option_a_dedicated', host_count=3, dedicated_enabled=False)
     sched_rb = opt_rb.schedule_release_jobs(peak_4_jobs)
-    assert sched_rb['pool_used'] == 'macos-15' and sched_rb['status'] == 'completed'
-    assert sched_rb['dropped_required_tests'] == 0 and len(sched_rb['completed_jobs']) == 4
+    _require(
+        sched_rb['pool_used'] == 'macos-15' and sched_rb['status'] == 'completed',
+        f'NT-13 S8 rollback mismatch: {sched_rb}',
+    )
+    _require(
+        sched_rb['dropped_required_tests'] == 0 and len(sched_rb['completed_jobs']) == 4,
+        f'NT-13 S8 completion mismatch: {sched_rb}',
+    )
 
     return {
         'drill': 'macos_host_loss_failover',
         'passed': True,
         'scenarios_verified': 8,
+        'workflow_checks': workflow_checks,
         'option_a_single_loss_slots': loss_a1['surviving_trusted_slots'],
         'option_a_overlap5_queue_wait_s': sched_a_overlap['queue_wait_total_s'],
         'option_a_double_loss_queue_wait_s': sched_a2['queue_wait_total_s'],
@@ -642,10 +835,10 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
         event = ''
     if not isinstance(ref, str):
         ref = ''
-    # Fail closed if is_fork is omitted or non-boolean.
+    # Fail closed if is_fork or source_is_fork is omitted or non-boolean.
     raw_is_fork = request.get('is_fork')
     is_fork = raw_is_fork is not False
-    raw_source_is_fork = request.get('source_is_fork', False)
+    raw_source_is_fork = request.get('source_is_fork')
     source_is_fork = raw_source_is_fork is not False
     runner_group = request.get('runner_group', '')
     cache_op = request.get('cache_op', '')
@@ -672,7 +865,8 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
     )
     trusted_ref = (is_trusted_push_ref or is_merge_group_main) and not is_fork
 
-    # Layer 1: Runner group admission (`macos-release` restricted to main, merge_group on main, protected v* tags).
+    # Layer 1: Runner group admission (`macos-release` restricted to main, merge_group on main,
+    # protected v* tags; trusted builds and attestation issuers cannot run on untrusted PR pools).
     if not isinstance(runner_group, str):
         denials.append('runner_group_denied:invalid_runner_group')
         norm_runner_group = ''
@@ -687,7 +881,23 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
             ):
                 if not trusted_ref:
                     denials.append('runner_group_denied:macos-release_requires_trusted_ref')
-            elif not trusted_ref and runner_group not in UNTRUSTED_RUNNER_GROUPS:
+            elif trusted_ref or attestation_requested:
+                if (
+                    norm_runner_group in UNTRUSTED_PR_RUNNER_GROUPS
+                    or norm_runner_group.startswith(('macos-pr', 'ubuntu-pr'))
+                ):
+                    denials.append(
+                        f'runner_group_denied:trusted_build_cannot_use_untrusted_pr_pool_{runner_group}'
+                    )
+                elif trusted_ref and runner_group not in TRUSTED_RUNNER_GROUPS:
+                    denials.append(
+                        f'runner_group_denied:trusted_build_cannot_use_unrecognized_{runner_group}'
+                    )
+                elif not trusted_ref and runner_group not in HOSTED_EPHEMERAL_RUNNER_GROUPS:
+                    denials.append(
+                        f'runner_group_denied:untrusted_caller_cannot_use_{runner_group}'
+                    )
+            elif runner_group not in UNTRUSTED_RUNNER_GROUPS:
                 denials.append(f'runner_group_denied:untrusted_caller_cannot_use_{runner_group}')
 
     # Layer 2: Cache namespace write/restore isolation (strict allowlist fail-closed).
@@ -699,12 +909,17 @@ def evaluate_trust_boundary_request(request: dict[str, Any]) -> tuple[bool, list
         elif not cache_namespace or cache_namespace != cache_namespace.strip():
             denials.append('cache_namespace_denied:missing_or_untrimmed_namespace')
         else:
-            if cache_op == 'write' and not trusted_ref:
-                if cache_namespace in TRUSTED_CACHE_NAMESPACES:
-                    denials.append(f'cache_write_denied:{cache_namespace}_requires_trusted_writer')
-                elif cache_namespace not in UNTRUSTED_CACHE_NAMESPACES:
+            if cache_op == 'write':
+                if not trusted_ref:
+                    if cache_namespace in TRUSTED_CACHE_NAMESPACES:
+                        denials.append(f'cache_write_denied:{cache_namespace}_requires_trusted_writer')
+                    elif cache_namespace not in UNTRUSTED_CACHE_NAMESPACES:
+                        denials.append(
+                            f'cache_write_denied:unrecognized_namespace_{cache_namespace}_requires_trusted_writer'
+                        )
+                elif cache_namespace not in TRUSTED_CACHE_NAMESPACES:
                     denials.append(
-                        f'cache_write_denied:unrecognized_namespace_{cache_namespace}_requires_trusted_writer'
+                        f'cache_write_denied:trusted_writer_cannot_write_{cache_namespace}'
                     )
             is_trusted_consumer = (
                 trusted_ref
@@ -893,6 +1108,7 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
                 'event': 'workflow_run',
                 'ref': 'refs/heads/main',
                 'is_fork': False,
+                'source_is_fork': False,
                 'attestation_requested': True,
                 'orchestration_ref': main_sha,
                 'trusted_main_sha': main_sha,
@@ -900,14 +1116,82 @@ def drill_untrusted_pr_trust_boundary() -> dict[str, Any]:
             True,
             None,
         ),
+        (
+            'workflow_run_source_is_fork_true_denied_attestation',
+            {
+                'event': 'workflow_run',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'source_is_fork': True,
+                'attestation_requested': True,
+                'orchestration_ref': main_sha,
+                'trusted_main_sha': main_sha,
+            },
+            False,
+            'attestation_denied:requires_trusted_workflow_run_issuer',
+        ),
+        (
+            'workflow_run_missing_source_is_fork_denied_attestation',
+            {
+                'event': 'workflow_run',
+                'ref': 'refs/heads/main',
+                'is_fork': False,
+                'attestation_requested': True,
+                'orchestration_ref': main_sha,
+                'trusted_main_sha': main_sha,
+            },
+            False,
+            'attestation_denied:requires_trusted_workflow_run_issuer',
+        ),
+        (
+            'trusted_release_denied_macos_pr_runner',
+            {
+                'event': 'push',
+                'ref': 'refs/tags/v0.16.0',
+                'is_fork': False,
+                'runner_group': 'macos-pr',
+            },
+            False,
+            'runner_group_denied:trusted_build_cannot_use_untrusted_pr_pool_macos-pr',
+        ),
+        (
+            'trusted_release_denied_ubuntu_pr_runner',
+            {
+                'event': 'push',
+                'ref': 'refs/tags/v0.16.0',
+                'is_fork': False,
+                'runner_group': 'ubuntu-pr',
+            },
+            False,
+            'runner_group_denied:trusted_build_cannot_use_untrusted_pr_pool_ubuntu-pr',
+        ),
+        (
+            'trusted_release_denied_unrecognized_cache_write',
+            {
+                'event': 'push',
+                'ref': 'refs/tags/v0.16.0',
+                'is_fork': False,
+                'runner_group': 'macos-release',
+                'cache_op': 'write',
+                'cache_namespace': 'arbitrary-untrusted-bucket',
+            },
+            False,
+            'cache_write_denied:trusted_writer_cannot_write_arbitrary-untrusted-bucket',
+        ),
     ]
 
     outcomes: list[dict[str, Any]] = []
     for name, req, expected_allow, expected_denial in cases:
         allowed, denials = evaluate_trust_boundary_request(req)
-        assert allowed == expected_allow, f'{name}: expected allowed={expected_allow}, got {allowed} ({denials})'
+        _require(
+            allowed == expected_allow,
+            f'{name}: expected allowed={expected_allow}, got {allowed} ({denials})',
+        )
         if expected_denial is not None:
-            assert expected_denial in denials, f'{name}: expected {expected_denial} in {denials}'
+            _require(
+                expected_denial in denials,
+                f'{name}: expected {expected_denial} in {denials}',
+            )
         outcomes.append({'case': name, 'allowed': allowed, 'denials': denials})
 
     return {
@@ -929,6 +1213,14 @@ BUILTIN_DRILLS = {
 # ---------------------------------------------------------------------------
 
 
+def _run_builtin_drill(name: str, *, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    if name == 'macos_host_loss_failover':
+        return drill_macos_host_loss_failover(repo_root=repo_root)
+    if name == 'untrusted_pr_trust_boundary':
+        return drill_untrusted_pr_trust_boundary()
+    raise DrillContractError(f'unknown builtin drill: {name!r}')
+
+
 def _run_unittest_selectors(
     *,
     worktree_root: Path,
@@ -936,6 +1228,7 @@ def _run_unittest_selectors(
     tests: tuple[str, ...],
     tmpdir: Path,
     devrec_target_dir: Path | None = None,
+    git_ceiling_dir: Path | None = None,
 ) -> dict[str, Any]:
     script_path = worktree_root / script
     if not script_path.is_file():
@@ -958,6 +1251,12 @@ def _run_unittest_selectors(
     env = os.environ.copy()
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env['TMPDIR'] = str(tmpdir)
+    if git_ceiling_dir is not None:
+        ceiling = str(git_ceiling_dir.resolve())
+        existing = env.get('GIT_CEILING_DIRECTORIES', '')
+        env['GIT_CEILING_DIRECTORIES'] = (
+            f'{ceiling}{os.pathsep}{existing}' if existing else ceiling
+        )
     if devrec_target_dir is not None and devrec_target_dir.is_dir():
         env.setdefault('AF_DEVREC_TARGET_DIR', str(devrec_target_dir))
     # Ensure cargo/rustc in ~/.cargo/bin are discoverable when tests inspect toolchain.
@@ -1139,6 +1438,7 @@ def verify_drills(
                     tests=sel.tests,
                     tmpdir=sub_tmp,
                     devrec_target_dir=repo_root / 'target',
+                    git_ceiling_dir=run_tmp,
                 )
                 res['branch'] = sel.branch
                 res['commit_sha'] = sha
@@ -1146,9 +1446,8 @@ def verify_drills(
 
             builtin_res: dict[str, Any] | None = None
             if drill.builtin_drill:
-                fn = BUILTIN_DRILLS[drill.builtin_drill]
                 try:
-                    builtin_res = fn()
+                    builtin_res = _run_builtin_drill(drill.builtin_drill, repo_root=repo_root)
                 except Exception as exc:  # noqa: BLE001
                     builtin_res = {
                         'drill': drill.builtin_drill,
@@ -1440,7 +1739,8 @@ def main(argv: list[str] | None = None) -> int:
     p_list = sub.add_parser('list', help='List the canonical 14 mandatory negative-test drills')
     p_list.add_argument('--format', choices=('json', 'markdown'), default='json')
 
-    sub.add_parser('run-builtin', help='Run built-in NT-13 failover & NT-14 trust-boundary drills')
+    p_builtin = sub.add_parser('run-builtin', help='Run built-in NT-13 failover & NT-14 trust-boundary drills')
+    p_builtin.add_argument('--repo-root', type=Path, default=REPO_ROOT)
 
     p_verify = sub.add_parser('verify', help='Verify all 14 negative-test drills')
     p_verify.add_argument('--mode', choices=('worktree', 'branches'), default='worktree')
@@ -1478,7 +1778,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == 'run-builtin':
             out = {
                 'catalog_valid': True,
-                'drills': {name: fn() for name, fn in BUILTIN_DRILLS.items()},
+                'drills': {
+                    name: _run_builtin_drill(name, repo_root=args.repo_root)
+                    for name in BUILTIN_DRILLS
+                },
             }
             sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + '\n')
             return 0
@@ -1523,7 +1826,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-    except (DrillContractError, AssertionError, OSError, json.JSONDecodeError) as exc:
+    except (DrillContractError, OSError, json.JSONDecodeError) as exc:
         sys.stderr.write(f'ci-negative-drills: {exc}\n')
         return 2
 

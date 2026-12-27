@@ -149,8 +149,8 @@ preflight-check: aflip-check
 	$(CI_STEP) --stage preflight pr-report python3 scripts/test-check-pr-report.py
 	$(CI_STEP) --stage preflight pr-lines python3 scripts/test-pr-lines.py
 	$(CI_STEP) --stage preflight test-classes python3 scripts/test-class-python.py test-test-classes.py "$(BASE_EVIDENCE)/test-test-classes.py.xml"
-	$(CI_STEP) --stage preflight bench-build-linker python3 scripts/test-bench-build-linker.py
-	$(CI_STEP) --stage preflight ci-negative-drills python3 scripts/test-ci-negative-drills.py
+	$(CI_STEP) --stage preflight bench-build-linker python3 scripts/test-class-python.py test-bench-build-linker.py "$(BASE_EVIDENCE)/test-bench-build-linker.py.xml"
+	$(CI_STEP) --stage preflight ci-negative-drills python3 scripts/test-class-python.py test-ci-negative-drills.py "$(BASE_EVIDENCE)/test-ci-negative-drills.py.xml"
 	$(CI_STEP) --stage preflight test-catalog python3 scripts/test-classes.py audit
 	$(CI_STEP) --stage preflight workspace-fixtures python3 scripts/test-workspace-fixtures.py
 	$(CI_STEP) --stage preflight performance-schemas python3 scripts/performance/schemas.py
