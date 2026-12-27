@@ -17,6 +17,21 @@ fn run(repo: &Path, state: &Path, args: &[&str]) -> (i32, Value) {
     (output.status.code().unwrap(), value)
 }
 
+fn pr_body(repo: &Path, state: &Path) -> String {
+    let output = crate::common::af()
+        .current_dir(repo)
+        .args(["task", "report", "repair-cli", "--pr-body", "--state"])
+        .arg(state)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[test]
 fn bounded_repair_preserves_one_round_and_delivers_verified_s2() {
     let directory = tempfile::tempdir().unwrap();
@@ -65,6 +80,12 @@ fn bounded_repair_preserves_one_round_and_delivers_verified_s2() {
         .get_json(history["payload"]["round_report_id"].as_str().unwrap())
         .unwrap();
     assert_eq!(original_round["payload"], result["review_rounds"][0]);
+    let report = pr_body(&repo, &state);
+    assert!(
+        report.contains("Unresolved findings: 0 blocker, 0 major, 0 minor"),
+        "{report}"
+    );
+    assert!(report.contains("| 1 major |"), "{report}");
     let (code, resumed) = run(&repo, &state, &["task", "run", "--execute", "repair-cli"]);
     assert_eq!(code, 0, "{resumed:#}");
     assert_eq!(resumed, result);
@@ -184,6 +205,11 @@ fn repair_is_rejected(case: &str) {
         value["review_rounds"].as_array().unwrap().len(),
         1,
         "{case}"
+    );
+    let report = pr_body(&repo, &state);
+    assert!(
+        report.contains("Unresolved findings: 0 blocker, 1 major, 0 minor"),
+        "{case}: {report}"
     );
     let (replay_code, replayed) = run(&repo, &state, &["task", "run", "--execute", "repair-cli"]);
     assert_eq!(replay_code, code, "{case}");
