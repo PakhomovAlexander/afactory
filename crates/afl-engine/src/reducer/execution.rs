@@ -917,15 +917,9 @@ impl Program {
         state.bind_actor(&execution.run, host.trust().owners())?;
         let result = self.reduce(store, &run_id, state, None, Some(&execution));
         if let Some(coordinator) = coordinator
-            && matches!(&result, Err(Error::Deadline | Error::Approval(_)))
+            && let Err(error) = &result
         {
-            crate::subrun::local::cancel_root(
-                store,
-                &run_id,
-                "parent deadline or cancellation",
-                settlement_time(host.clock()?.evidence, &pin.origin, pin.max_slew_ppm)?,
-                Some(&mut coordinator.borrow_mut()),
-            )?;
+            execution.settle_root_error(store, coordinator, error)?;
         }
         result
     }
@@ -1127,6 +1121,38 @@ pub(super) fn resolve_max_cost_usd(limits: &Value, state: &super::State) -> Resu
 }
 
 impl Execution<'_> {
+    /// Settle the children of a root that is cancelled or past its deadline. After a lost or
+    /// regressing clock reading the root can still resume, so its children stay as they are.
+    pub(super) fn settle_root_error(
+        &self,
+        store: &mut Store,
+        coordinator: &RefCell<SubrunCoordinator>,
+        error: &Error,
+    ) -> Result<()> {
+        let ended = match error {
+            Error::Approval(_) => true,
+            Error::Deadline => {
+                self.host
+                    .cancellation()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || self
+                        .record_clock(store)
+                        .is_ok_and(|(clock, _)| self.clock_remaining(&clock).is_err())
+            }
+            _ => false,
+        };
+        if ended {
+            crate::subrun::local::cancel_root(
+                store,
+                &self.run.run_id,
+                "parent deadline or cancellation",
+                self.settlement_time()?,
+                Some(&mut coordinator.borrow_mut()),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn settlement_time(&self) -> Result<i64> {
         settlement_time(
             self.host.clock()?.evidence,
@@ -1267,9 +1293,9 @@ impl Execution<'_> {
         ))
     }
 
-    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, ClockEvidence, Duration)> {
+    fn record_clock(&self, store: &mut Store) -> Result<(RunClock, (i64, ClockEvidence))> {
         // Persist the observation before any refusal, including a wall deadline.
-        let (clock, (utc, now)) = store.update_run_clock(
+        store.update_run_clock(
             &self
                 .subruns
                 .as_ref()
@@ -1277,7 +1303,10 @@ impl Execution<'_> {
                 .unwrap_or(&self.run)
                 .run_id,
             |saved, wait, monitor| self.observe_clock(saved, self.host.clock()?, wait, monitor),
-        )?;
+        )
+    }
+
+    fn clock_remaining(&self, clock: &RunClock) -> Result<Duration> {
         let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
@@ -1298,7 +1327,12 @@ impl Execution<'_> {
             Some(remaining)
         }
         .ok_or(Error::Deadline)?;
-        Ok((utc, now, Duration::from_millis(remaining)))
+        Ok(Duration::from_millis(remaining))
+    }
+
+    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, ClockEvidence, Duration)> {
+        let (clock, (utc, now)) = self.record_clock(store)?;
+        Ok((utc, now, self.clock_remaining(&clock)?))
     }
 
     pub(super) fn time(&self, store: &mut Store) -> Result<(i64, Duration)> {

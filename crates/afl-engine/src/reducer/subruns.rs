@@ -55,17 +55,10 @@ impl<'a> RunScope<'a> {
     ) -> Result<Self> {
         let now = match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
             Ok(now) => now,
-            Err(error @ (Error::Deadline | Error::Approval(_))) => {
-                local::cancel_root(
-                    store,
-                    &exec.run.run_id,
-                    "parent deadline or cancellation",
-                    exec.settlement_time()?,
-                    Some(&mut coordinator.borrow_mut()),
-                )?;
+            Err(error) => {
+                exec.settle_root_error(store, coordinator, &error)?;
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
         let mut authority = BTreeSet::new();
         for operation in exec.pin.operations.keys() {

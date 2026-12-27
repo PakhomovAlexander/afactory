@@ -216,7 +216,8 @@ impl Host for TestHost<'_> {
             "subrun-interrupt"
             | "subrun-pool-busy"
             | "subrun-cancel-on-return"
-            | "subrun-clock-lost" => {
+            | "subrun-clock-lost"
+            | "subrun-clock-deadline" => {
                 let db = rusqlite::Connection::open_with_flags(
                     self.dir.join("store.sqlite"),
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -238,12 +239,16 @@ impl Host for TestHost<'_> {
                     if leaf_state.is_some_and(|(_, outputs)| outputs) {
                         self.cancellation.store(true, Ordering::Release);
                     }
-                } else if self.mode == "subrun-clock-lost" {
+                } else if matches!(self.mode, "subrun-clock-lost" | "subrun-clock-deadline") {
                     // One lost reading while the grandchild ends, after its outputs are stored.
                     if leaf_state.is_some_and(|(state, outputs)| state == "reserved" && outputs)
                         && self.checks.replace(1) == 0
                     {
-                        return Err(ReduceError::HostUnavailable("clock".into()));
+                        return Err(if self.mode == "subrun-clock-deadline" {
+                            ReduceError::Deadline
+                        } else {
+                            ReduceError::HostUnavailable("clock".into())
+                        });
                     }
                 } else if leaf_state.is_some_and(|(state, _)| state == "reserved") {
                     if self.mode == "subrun-interrupt" {
@@ -340,6 +345,16 @@ impl Host for TestHost<'_> {
 #[test]
 fn subrun_resume_reaps_orphan_when_parent_expires() {
     subrun_lifecycle("subrun-orphan", "elapsed", None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn root_preserves_handoff_after_transient_child_deadline_error() {
+    subrun_lifecycle(
+        "subrun-clock-deadline",
+        "subrun-clock-back",
+        Some("succeeded"),
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1081,6 +1096,9 @@ workflow subrun_parent {{
     let interrupted = execute(&mut store, &host);
     if interruption == "subrun-pool-busy" {
         assert!(matches!(interrupted, Err(ReduceError::Pool(_))));
+    } else if interruption == "subrun-clock-deadline" {
+        assert_eq!(host.checks.get(), 1);
+        assert!(matches!(interrupted, Err(ReduceError::Deadline)));
     } else if interruption == "subrun-clock-lost" {
         assert_eq!(host.checks.get(), 1);
         assert!(
@@ -1103,16 +1121,22 @@ workflow subrun_parent {{
         store.effect(&key).unwrap().unwrap().1,
         EffectState::Reserved
     );
-    drop(store);
-
-    let mut store = Store::open(path).unwrap();
-    let successor = TestHost::new(dir.path(), &execution, recovery);
-    let result = execute(&mut store, &successor);
     let leaf = derive_child_run_id(&key.effect_id, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
     let leaf_key = EffectKey {
         effect_id: leaf,
         ..key.clone()
     };
+    if interruption == "subrun-clock-deadline" {
+        assert_eq!(
+            store.effect(&leaf_key).unwrap().unwrap().1,
+            EffectState::Reserved
+        );
+    }
+    drop(store);
+
+    let mut store = Store::open(path).unwrap();
+    let successor = TestHost::new(dir.path(), &execution, recovery);
+    let result = execute(&mut store, &successor);
     if let Some(status) = child_status {
         let RunOutcome::Succeeded(outputs) = result.unwrap() else {
             panic!("parent did not return");

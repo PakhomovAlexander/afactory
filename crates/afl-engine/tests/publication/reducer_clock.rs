@@ -50,6 +50,8 @@ enum Pending {
     Unchanged,
     MovedBase,
     Unavailable,
+    ChecksPendingBeforeVote,
+    ChecksPendingWithVote,
 }
 
 impl Host for ClockHost<'_> {
@@ -92,8 +94,11 @@ impl Host for ClockHost<'_> {
     }
 
     fn decision(&self, prepared: &PreparedDecision) -> ReduceResult<Option<DecisionResponse>> {
-        if self.pending.is_some() && self.answered.replace(true) {
-            return Ok(None);
+        match self.pending {
+            Some(Pending::ChecksPendingBeforeVote) => return Ok(None),
+            Some(Pending::ChecksPendingWithVote) if self.late_ms.get() > 0 => {}
+            Some(_) if self.answered.replace(true) => return Ok(None),
+            _ => {}
         }
         Ok(Some(DecisionResponse {
             choice: "merge".into(),
@@ -161,7 +166,7 @@ impl PublicationAdapter for ClockHost<'_> {
                 record,
                 call.timing,
             )
-            .map_err(|error| ReduceError::Reference(error.to_string()))
+            .map_err(publication_error)
     }
 
     fn check_pending_consumer(&self, pending: &PendingConsumer<'_>) -> ReduceResult<()> {
@@ -196,11 +201,19 @@ impl PublicationAdapter for ClockHost<'_> {
                 &mut GitHub::new(REPO, &mut *self.service.borrow_mut()),
                 call.timing,
             )
-            .map_err(|error| ReduceError::Reference(error.to_string()))?;
+            .map_err(publication_error)?;
         let Receipt::Merge { commit_sha } = receipt else {
             panic!("expected a merge receipt");
         };
         Ok(json!({"commit_sha": commit_sha}))
+    }
+}
+
+fn publication_error(error: PublicationError) -> ReduceError {
+    match error {
+        PublicationError::Approval(error) => error.into(),
+        PublicationError::Deadline => ReduceError::Deadline,
+        error => ReduceError::Reference(error.to_string()),
     }
 }
 
@@ -226,6 +239,149 @@ fn an_undelivered_approval_checks_its_consumer_before_its_expiry() {
     for pending in [Pending::Unchanged, Pending::MovedBase, Pending::Unavailable] {
         run_merge(None, true, Some(pending));
     }
+}
+
+#[test]
+fn expired_merge_approval_is_settled_when_required_checks_become_pending() {
+    run_merge(None, true, Some(Pending::ChecksPendingBeforeVote));
+    run_merge(None, true, Some(Pending::ChecksPendingWithVote));
+}
+
+#[test]
+fn recorded_merge_checks_binding_and_opening_authority_before_expiry() {
+    let directory = tempdir().unwrap();
+    let setup = setup(directory.path());
+    let mut store = Store::create(directory.path().join("store")).unwrap();
+    let mut service = setup.service();
+    let open_frame = FrameKey::new("fk1:open").unwrap();
+    let gate = FrameKey::new("fk1:gate").unwrap();
+    let open = setup.open(&open_frame, &gate);
+    let spec = publication_spec_for_workflow(&setup, &mut store, false, 60_000, false);
+    let opening = open
+        .prepare(
+            &mut store,
+            spec,
+            &setup.admission(),
+            &mut GitHub::new(REPO, &mut service),
+        )
+        .unwrap();
+    let vote = signed(&opening, "open_pr", |bytes| {
+        vec![
+            proof(MAINTAINER, &setup.fixture.maintainer, bytes),
+            setup.fixture.ci_proof(bytes),
+        ]
+    });
+    publish_open(&setup, &mut store, &mut service, &opening, &vote).unwrap();
+    let pr = service.pr();
+    let report = setup.verify(pr["body"].as_str().unwrap()).unwrap();
+    let frame = FrameKey::new("fk1:merge").unwrap();
+    let target = Publication {
+        repo: directory.path(),
+        subject: &setup.subject,
+        frame: &frame,
+        target: Target::Merge {
+            number: 42,
+            report: &report,
+        },
+    };
+    let spec = publication_spec(&setup, &mut store, true, 100);
+    let prepare = |store: &mut Store, service: &mut Service, admission: &Admission<'_>| {
+        target.prepare(
+            store,
+            spec.clone(),
+            admission,
+            &mut GitHub::new(REPO, service),
+        )
+    };
+    let prepared = prepare(&mut store, &mut service, &setup.admission()).unwrap();
+    let vote = signed(&prepared, "merge", |bytes| {
+        vec![proof(OWNER, &setup.fixture.owner, bytes)]
+    });
+    let key = prepared.key().unwrap();
+    let expired = Admission {
+        now_ms: prepared.expires_at_ms(),
+        ..setup.admission()
+    };
+    let publish = |store: &mut Store, service: &mut Service| {
+        publish_fixed(
+            &target,
+            store,
+            Approval {
+                key: &key,
+                choice: "merge",
+                signed: &vote,
+            },
+            &expired,
+            None,
+            &mut GitHub::new(REPO, service),
+        )
+    };
+    let prepare_relative =
+        |store: &mut Store, service: &mut Service, revoked: &BTreeSet<String>| {
+            let sample = || {
+                Ok(LiveAdmission {
+                    trust: &setup.trust,
+                    revoked: revoked.clone(),
+                    now_ms: expired.now_ms,
+                    observed_utc_ms: expired.now_ms,
+                })
+            };
+            target.prepare_relative(
+                store,
+                spec.clone(),
+                &mut GitHub::new(REPO, service),
+                100,
+                false,
+                &PublicationTiming::new(&sample, None),
+            )
+        };
+
+    service.checks = false;
+    let error = prepare(&mut store, &mut service, &expired).unwrap_err();
+    assert!(
+        matches!(&error, PublicationError::Approval(approval::Error::PendingExpired)),
+        "{error:?}"
+    );
+    assert!(matches!(
+        publish(&mut store, &mut service),
+        Err(PublicationError::Approval(approval::Error::PendingExpired))
+    ));
+    assert!(matches!(
+        prepare_relative(&mut store, &mut service, &BTreeSet::from([CI.into()])),
+        Err(PublicationError::Approval(approval::Error::Excluded))
+    ));
+
+    let middle = git(directory.path(), &["rev-parse", "candidate^"]);
+    for (state, head, base) in [
+        ("closed", &setup.subject.head_sha, &setup.subject.base_sha),
+        ("open", &middle, &setup.subject.base_sha),
+        ("open", &setup.subject.head_sha, &middle),
+    ] {
+        let mut changed = pr.clone();
+        changed["state"] = json!(state);
+        changed["head"]["sha"] = json!(head);
+        fs::write(service.pr_path(), serde_json::to_vec(&changed).unwrap()).unwrap();
+        git(directory.path(), &["update-ref", "refs/heads/main", base]);
+        for result in [
+            prepare(&mut store, &mut service, &expired).map(drop),
+            prepare_relative(&mut store, &mut service, expired.revoked).map(drop),
+            publish(&mut store, &mut service).map(drop),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(PublicationError::Approval(approval::Error::Binding))
+                ),
+                "{state} {head} {base}: {result:?}"
+            );
+        }
+    }
+    assert_eq!(
+        approval::inspect(&store, &key).unwrap().1,
+        DecisionStatus::Pending
+    );
+    assert!(store.list_run_effects(&key.run_id).unwrap().is_empty());
+    assert!(!directory.path().join("merge-dispatches.jsonl").exists());
 }
 
 fn execute_merge(rollback_at: Option<i64>, expect_decision: bool) {
@@ -334,11 +490,23 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
     );
     let writes = directory.path().join("merge-dispatches.jsonl");
     if let Some(pending) = pending {
-        assert!(
-            matches!(&outcome, Err(ReduceError::DecisionRequired(path)) if path == "approve"),
-            "{pending:?}: {outcome:?}"
-        );
+        if pending == Pending::ChecksPendingBeforeVote {
+            assert!(
+                matches!(&outcome, Ok(Outcome::Waiting(key)) if Some(key) == decision.as_ref())
+            );
+        } else {
+            assert!(
+                matches!(&outcome, Err(ReduceError::DecisionRequired(path)) if path == "approve"),
+                "{pending:?}: {outcome:?}"
+            );
+        }
         host.late_ms.set(120_000);
+        if matches!(
+            pending,
+            Pending::ChecksPendingBeforeVote | Pending::ChecksPendingWithVote
+        ) {
+            host.service.borrow_mut().checks = false;
+        }
         if pending == Pending::MovedBase {
             let middle = git(directory.path(), &["rev-parse", "candidate^"]);
             git(
@@ -349,7 +517,9 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
         let outcome = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
         let status = approval::inspect(&store, &decision.unwrap()).unwrap().1;
         match pending {
-            Pending::Unchanged => {
+            Pending::Unchanged
+            | Pending::ChecksPendingBeforeVote
+            | Pending::ChecksPendingWithVote => {
                 assert_eq!(
                     outcome.unwrap(),
                     Outcome::Cancelled("decide_expired".into())
