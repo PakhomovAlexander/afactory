@@ -3204,6 +3204,21 @@ class ReleaseCLI(unittest.TestCase):
         self.assertIn('pr_collision', self.cli('resume', ok=False).stderr)
         self.assertNotIn('merge', self.data()['effects'])
 
+    def test_closed_superseded_prepub_pr_does_not_block_recut(self):
+        self.data(pr={
+            'number': 99, 'url': 'https://example.test/pr/99', 'state': 'CLOSED',
+            'isDraft': False, 'headRefOid': '0' * 40, 'baseRefName': 'main',
+            'mergeCommit': None, 'isCrossRepository': False, 'labels': [],
+        })
+        self.cli('plan')
+        self.data(checks='pending')
+        self.cli('rc')
+        pr = self.data()['pr']
+        self.assertEqual(pr['state'], 'OPEN')
+        pr['state'] = 'CLOSED'
+        self.data(pr=pr)
+        self.assertIn('pr_closed', self.cli('resume', ok=False).stderr)
+
     def test_planned_metadata_symlink_refused_before_materialization(self):
         target = self.base / 'untouched'
         target.write_text('outside tree')
