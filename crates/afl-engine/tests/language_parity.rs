@@ -17,6 +17,45 @@ fn compile(dir: &Path, source: &str) -> Program {
 }
 
 #[test]
+fn union_values_coerce_to_concrete_list_items_and_allowlist_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+workflow narrow {
+  policy { allowed: List<Text> }
+  inputs {
+    xs: List<Identifier | Text>
+    choice: Identifier | Text within policy.allowed
+  }
+  let result: List<Text> | Bool = in.xs
+  outputs { result: result, allowed: in.choice within policy.allowed }
+}
+"#,
+    );
+    let identifier = json!({"kind": "scalar", "value": "Identifier"});
+    let tagged = json!({"type": identifier, "value": "first"});
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    assert_eq!(
+        program
+            .start(
+                &mut store,
+                "narrow",
+                &json!({"xs": [tagged, "second"], "choice": tagged}),
+                &json!({"allowed": ["first"]}),
+            )
+            .unwrap(),
+        Outcome::Succeeded(json!({
+            "result": {
+                "type": {"kind": "list", "value": {"kind": "scalar", "value": "Text"}},
+                "value": ["first", "second"]
+            },
+            "allowed": true,
+        }))
+    );
+}
+
+#[test]
 fn union_coercions_tag_members() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
@@ -210,6 +249,54 @@ workflow unions {
 }
 
 #[test]
+fn union_input_selection_uses_durable_scalar_syntax() {
+    let scalar = |name: &str| json!({"kind": "scalar", "value": name});
+    for (ty, input, member) in [
+        ("Principal | Bytes", "principal:alice", Some("Principal")),
+        ("Principal | Bytes", "AQI", Some("Bytes")),
+        ("Principal | Bool", "principal:alice", Some("Principal")),
+        ("Principal | Bool", "principal:ALICE", None),
+        ("Principal | Bool", "PRINCIPAL:alice", None),
+        ("Bytes | Bool", "hello", None),
+        ("Bytes | Bool", "AQI=", None),
+        ("Uri | Bool", "https://example.test/a b", None),
+        ("Uri | Bool", "https://example.test/a%20b", Some("Uri")),
+        ("Uri | Bool", "urn:example:1", Some("Uri")),
+        ("std.Url | Bool", "https://example.test/a b", None),
+        ("std.Url | Bool", "urn:example:1", None),
+        ("std.Url | Bool", "mailto:a@b", None),
+        ("std.Url | Bool", "https://", None),
+        (
+            "std.Url | Bool",
+            "https://example.test/a%20b",
+            Some("@std/types@1.Url"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            r#"afl 1
+import "@std/types@1" as std
+workflow selections {{
+  inputs {{ x: {ty} }}
+  outputs {{ selected: in.x }}
+}}
+"#,
+        );
+        let program = compile(dir.path(), &source);
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let outcome = program.start(&mut store, "select", &json!({"x": input}), &json!({}));
+        if let Some(member) = member {
+            assert_eq!(
+                outcome.unwrap(),
+                Outcome::Succeeded(json!({"selected": {"type": scalar(member), "value": input}}))
+            );
+        } else {
+            assert!(matches!(outcome, Err(Error::Invalid(_))), "{input}");
+        }
+    }
+}
+
+#[test]
 fn bytes_size_and_timestamp_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
@@ -239,6 +326,10 @@ workflow units {
     );
     for input in [
         json!({"data": [1, 2], "length": 2, "time": 0}),
+        json!({"data": "hello", "length": 2, "time": 0}),
+        json!({"data": "AQI=", "length": 2, "time": 0}),
+        json!({"data": "AQJ", "length": 2, "time": 0}),
+        json!({"data": "principal:ALICE", "length": 2, "time": 0}),
         json!({"data": "AQI", "length": -1, "time": 0}),
         json!({"data": "AQI", "length": 1.5, "time": 0}),
         json!({"data": "AQI", "length": 2, "time": "1970-01-01T00:00:00Z"}),
@@ -336,6 +427,27 @@ workflow prefix {
 }
 
 #[test]
+fn structural_actor_cannot_tag_missing_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    for field in ["started_by", "requested_by"] {
+        let source = format!(
+            r#"afl 1
+workflow actor {{
+  let actor: Principal | Text = run.{field}
+  outputs {{ actor: actor }}
+}}
+"#,
+        );
+        let program = compile(dir.path(), &source);
+        assert!(matches!(
+            program.start(&mut store, field, &json!({}), &json!({})),
+            Err(Error::Invalid("missing or invalid union alternative"))
+        ));
+    }
+}
+
+#[test]
 fn run_metadata_is_available_on_start_and_resume() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
@@ -399,6 +511,57 @@ workflow metadata_defaults {
         program.start(&mut store, "refused", &empty, &policy),
         Err(Error::Invalid("input outside allowlist"))
     ));
+}
+
+#[test]
+fn union_reasons_survive_exhaustion_and_reopen() {
+    for (action, expected) in [
+        ("cancel", Outcome::Cancelled("exhausted".into())),
+        ("escalate", Outcome::Escalated("exhausted".into())),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = r#"afl 1
+workflow exhausted {
+  inputs { reason: Identifier | Text }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  step looped = revise(initial: { number: 0 }, max_iterations: 1,
+                       on_exhaust: ACTION(in.reason)) state {
+    continue { number: state.number + 1 }
+  }
+}
+"#;
+        let program = compile(dir.path(), &source.replace("ACTION", action));
+        let path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&path).unwrap();
+        let tagged =
+            json!({"type": {"kind": "scalar", "value": "Identifier"}, "value": "exhausted"});
+        let inputs = json!({"reason": tagged});
+        let policy = json!({});
+        assert_eq!(
+            program
+                .start(&mut store, "exhausted", &inputs, &policy)
+                .unwrap(),
+            expected
+        );
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(program.resume(&mut store, "exhausted").unwrap(), expected);
+        let direct = format!(
+            r#"afl 1
+workflow terminal {{
+  inputs {{ reason: Identifier | Text }}
+  require false else {action}(in.reason)
+}}
+"#,
+        );
+        let program = compile(dir.path(), &direct);
+        assert_eq!(
+            program
+                .start(&mut store, "direct", &inputs, &policy)
+                .unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]

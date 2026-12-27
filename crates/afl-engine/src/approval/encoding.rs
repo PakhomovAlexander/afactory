@@ -184,12 +184,7 @@ pub(super) fn identifier(value: &str) -> Result<()> {
 }
 
 pub(super) fn principal(value: &str) -> Result<()> {
-    if !value.strip_prefix("principal:").is_some_and(|name| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-+.@".contains(&b))
-    }) {
+    if !afl_ir::runtime::principal(value) {
         return Err(Error::Invalid("canonical principal"));
     }
     Ok(())
@@ -281,6 +276,26 @@ fn check_manifest(value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn principal_signing_requires_canonical_spelling() {
+        let encoded = json!({"$principal": "principal:alice"});
+        check_encoded(&encoded).unwrap();
+        assert_eq!(
+            Bindable::Principal("principal:alice".into())
+                .signing_bytes()
+                .unwrap(),
+            canonical(&encoded).unwrap()
+        );
+        for value in ["principal:ALICE", "PRINCIPAL:alice"] {
+            // The encoder writes the canonical spelling; stored bytes must already have it.
+            assert_eq!(
+                Bindable::Principal(value.into()).signing_bytes().unwrap(),
+                canonical(&encoded).unwrap()
+            );
+            assert!(check_encoded(&json!({"$principal": value})).is_err());
+        }
+    }
 
     #[test]
     fn canonical_artifact_reference_and_digest_are_disjoint() {

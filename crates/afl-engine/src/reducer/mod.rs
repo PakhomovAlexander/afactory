@@ -845,9 +845,18 @@ fn decode_input(ty: &Value, value: &Value) -> Result<Value> {
 
 fn validate_input_scalar(value: &Value, ty: &Value) -> std::result::Result<(), &'static str> {
     match ty["value"].as_str() {
-        Some("Int" | "Bool" | "Text" | "Bytes" | "Size") => afl_ir::runtime::typed(value, ty, true)
+        Some("Int" | "Bool" | "Text" | "Size") => afl_ir::runtime::typed(value, ty, true)
             .then_some(())
             .ok_or("input type"),
+        Some("Principal") if !value.as_str().is_some_and(afl_ir::runtime::principal) => {
+            Err("input type")
+        }
+        Some("Uri") if !value.as_str().is_some_and(afl_ir::runtime::signing_uri) => {
+            Err("input type")
+        }
+        Some("@std/types@1.Url") if !value.as_str().is_some_and(afl_ir::runtime::signing_url) => {
+            Err("input type")
+        }
         _ => effects::bindable(ty, value)
             .and_then(|bound| Ok(bound.signing_bytes()?))
             .map(drop)

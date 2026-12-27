@@ -1,16 +1,23 @@
 use afl_sim::Suite;
 use serde_json::{Value, json};
 
-/// Runs one case per input set and asserts whether the simulator accepts it.
-fn check(workflow: &str, inputs: &[(Value, bool)]) {
-    check_with_policy(workflow, json!({}), inputs);
+fn outputs(report: &afl_sim::CaseReport) -> Value {
+    serde_json::to_value(report).unwrap()["outputs"].take()
 }
 
-fn check_with_policy(workflow: &str, policy: Value, inputs: &[(Value, bool)]) {
+fn run(workflow: &str, inputs: impl IntoIterator<Item = Value>) -> Vec<afl_sim::CaseReport> {
+    run_with_policy(workflow, json!({}), inputs)
+}
+
+fn run_with_policy(
+    workflow: &str,
+    policy: Value,
+    inputs: impl IntoIterator<Item = Value>,
+) -> Vec<afl_sim::CaseReport> {
     let cases: Vec<_> = inputs
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(index, (inputs, _))| {
+        .map(|(index, inputs)| {
             json!({
                 "name": format!("case_{index}"),
                 "run_meta": {
@@ -33,7 +40,20 @@ fn check_with_policy(workflow: &str, policy: Value, inputs: &[(Value, bool)]) {
     });
     let suite = Suite::parse(&suite.to_string()).expect("valid suite");
     let compilation = afl_ir::compile("language_inputs.afl", workflow).expect("workflow compiles");
-    let reports = suite.run(&compilation.ir, 1, false);
+    suite.run(&compilation.ir, 1, false)
+}
+
+/// Runs one case per input set and asserts whether the simulator accepts it.
+fn check(workflow: &str, inputs: &[(Value, bool)]) {
+    check_with_policy(workflow, json!({}), inputs);
+}
+
+fn check_with_policy(workflow: &str, policy: Value, inputs: &[(Value, bool)]) {
+    let reports = run_with_policy(
+        workflow,
+        policy,
+        inputs.iter().map(|(input, _)| input.clone()),
+    );
     assert_eq!(reports.len(), inputs.len());
     for (report, (inputs, accepted)) in reports.iter().zip(inputs) {
         let summary = report.failure_summary();
@@ -44,6 +64,40 @@ fn check_with_policy(workflow: &str, policy: Value, inputs: &[(Value, bool)]) {
             "{inputs}: {summary}"
         );
     }
+}
+
+#[test]
+fn union_values_coerce_to_concrete_list_items_and_allowlist_members() {
+    let identifier = json!({"kind": "scalar", "value": "Identifier"});
+    let tagged = json!({"type": identifier, "value": "first"});
+    let reports = run(
+        r#"afl 1
+workflow narrow {
+  inputs {
+    xs: List<Identifier | Text>
+    choice: Identifier | Text
+    allowed: List<Text>
+  }
+  let result: List<Text> | Bool = in.xs
+  outputs { result: result, allowed: in.choice within in.allowed }
+}
+"#,
+        [json!({
+            "xs": [tagged, "second"],
+            "choice": tagged,
+            "allowed": ["first"],
+        })],
+    );
+    let report = &reports[0];
+    assert!(report.passed, "{}", report.failure_summary());
+    assert_eq!(
+        outputs(report)["result"],
+        json!({
+            "type": {"kind": "list", "value": {"kind": "scalar", "value": "Text"}},
+            "value": ["first", "second"]
+        })
+    );
+    assert_eq!(outputs(report)["allowed"], true);
 }
 
 #[test]
@@ -157,6 +211,82 @@ workflow identifiers {
             (json!({"target": "Build-2.1_ok"}), true),
             (json!({"target": 42}), true),
             (json!({"target": "two words"}), false),
+        ],
+    );
+}
+
+#[test]
+fn union_input_selection_uses_durable_scalar_syntax() {
+    for (ty, input, member) in [
+        ("Principal | Bytes", "principal:alice", Some("Principal")),
+        ("Principal | Bytes", "AQI", Some("Bytes")),
+        ("Principal | Bool", "principal:alice", Some("Principal")),
+        ("Principal | Bool", "principal:ALICE", None),
+        ("Principal | Bool", "PRINCIPAL:alice", None),
+        ("Bytes | Bool", "hello", None),
+        ("Bytes | Bool", "AQI=", None),
+        ("Uri | Bool", "https://example.test/a b", None),
+        ("Uri | Bool", "https://example.test/a%20b", Some("Uri")),
+        ("Uri | Bool", "urn:example:1", Some("Uri")),
+        ("std.Url | Bool", "https://example.test/a b", None),
+        ("std.Url | Bool", "urn:example:1", None),
+        ("std.Url | Bool", "mailto:a@b", None),
+        ("std.Url | Bool", "https://", None),
+        (
+            "std.Url | Bool",
+            "https://example.test/a%20b",
+            Some("@std/types@1.Url"),
+        ),
+    ] {
+        let source = format!(
+            r#"afl 1
+import "@std/types@1" as std
+workflow selections {{
+  inputs {{ x: {ty} }}
+  outputs {{ selected: in.x }}
+}}
+"#,
+        );
+        let reports = run(&source, [json!({"x": input})]);
+        let report = &reports[0];
+        assert_eq!(
+            report.passed,
+            member.is_some(),
+            "{}",
+            report.failure_summary()
+        );
+        if let Some(member) = member {
+            assert_eq!(
+                outputs(report)["selected"],
+                json!({"type": {"kind": "scalar", "value": member}, "value": input})
+            );
+        } else {
+            assert!(
+                report
+                    .failure_summary()
+                    .contains("E0803: invalid value for")
+            );
+        }
+    }
+}
+
+#[test]
+fn bytes_inputs_require_unpadded_base64url() {
+    check(
+        r#"afl 1
+workflow bytes_input {
+  inputs { data: Bytes }
+  outputs { data: in.data }
+}
+"#,
+        &[
+            (json!({"data": ""}), true),
+            (json!({"data": "_w"}), true),
+            (json!({"data": "AQI"}), true),
+            (json!({"data": "hello"}), false),
+            (json!({"data": "AQI="}), false),
+            (json!({"data": "AQJ"}), false),
+            (json!({"data": "principal:ALICE"}), false),
         ],
     );
 }

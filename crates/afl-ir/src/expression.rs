@@ -189,7 +189,7 @@ impl<'s> Compiler<'s> {
     }
 
     fn coerce(mut value: Value, ty: &Type) -> Value {
-        if &value.ty != ty && ty.contains_union() {
+        if &value.ty != ty && (ty.contains_union() || value.ty.contains_union()) {
             value.expression = json!({"coerce": {
                 "type": ty, "from": value.ty, "expression": value.expression
             }});
