@@ -151,7 +151,9 @@ pub(crate) struct Compiler<'s> {
     pub decisions: BTreeMap<String, Decision>,
     pub hook_bounds: BTreeMap<String, Bound>,
     pub step_hooks: Vec<crate::control::StepHook<'s>>,
+    pub forward_exhaust_scopes: Vec<crate::control::ForwardExhaustScope<'s>>,
     pub in_hook: bool,
+    pub checking_exhaust_guard: bool,
     pub owners: Option<&'s OwnerGroups>,
     pub trust: Option<&'s crate::trust::VerifiedTrust>,
     pub file: &'s str,
@@ -209,7 +211,9 @@ pub(crate) fn compile<'s>(
         decisions: BTreeMap::new(),
         hook_bounds: BTreeMap::new(),
         step_hooks: Vec::new(),
+        forward_exhaust_scopes: Vec::new(),
         in_hook: false,
+        checking_exhaust_guard: false,
         owners,
         trust,
         file,
@@ -912,11 +916,7 @@ impl<'s> Compiler<'s> {
         };
         for op in self.opcodes.iter().filter(|op| {
             op.op == "hook"
-                && (in_region(&op.path)
-                    || !op.path.contains('/')
-                        && op.operands["event"] == "on_step_start"
-                        && op.operands["target"].is_string()
-                        && self.step_hooks.iter().any(|hook| hook.path == op.path))
+                && (in_region(&op.path) || self.step_hooks.iter().any(|hook| hook.path == op.path))
         }) {
             let location = &self.spans[&op.path];
             let span = Span {
@@ -928,12 +928,55 @@ impl<'s> Compiler<'s> {
             }
             let event = op.operands["event"].as_str().expect("verified hook event");
             let target = op.operands["target"].as_str();
+            let decision_matches = |path: &str, target: &str| {
+                path.strip_suffix("/approval")
+                    .unwrap_or(path)
+                    .rsplit('/')
+                    .next()
+                    == Some(target)
+            };
             let fires = match (event, target) {
+                ("on_decision_requested", Some(target)) if !in_region(&op.path) => self
+                    .decisions
+                    .keys()
+                    .filter(|path| in_region(path) && decision_matches(path, target))
+                    .try_fold(0u64, |count, path| count.checked_add(epochs(path)?))
+                    .ok_or_else(|| error("E0701", span, "hook firing bound overflows"))?,
+                ("on_decision_requested" | "on_exhaust", _) | (_, Some(_))
+                    if !in_region(&op.path) =>
+                {
+                    let overflow = || error("E0701", span, "hook firing bound overflows");
+                    self.opcodes
+                        .iter()
+                        .filter(|step| {
+                            in_region(&step.path)
+                                && target.is_none_or(|target| {
+                                    step.path.rsplit('/').next() == Some(target)
+                                })
+                                && match event {
+                                    "on_decision_requested" => step.op == "decide",
+                                    "on_exhaust" => {
+                                        matches!(step.op.as_str(), "monitor" | "revise" | "grant")
+                                    }
+                                    _ => step.is_step(),
+                                }
+                                && !self.opcodes.iter().any(|op| {
+                                    in_region(&op.path)
+                                        && matches!(
+                                            op.op.as_str(),
+                                            "hook" | "cleanup" | "obligation"
+                                        )
+                                        && within(&step.path, &op.path)
+                                })
+                        })
+                        .try_fold(0u64, |count, step| count.checked_add(epochs(&step.path)?))
+                        .ok_or_else(overflow)?
+                }
                 ("on_decision_requested", Some(target)) => {
                     let mut decisions = self
                         .decisions
                         .iter()
-                        .filter(|(path, _)| path.rsplit('/').next() == Some(target));
+                        .filter(|(path, _)| decision_matches(path, target));
                     let decision = decisions.next();
                     if workflow.is_some() && (decision.is_none() || decisions.next().is_some()) {
                         return Err(error(
@@ -973,18 +1016,6 @@ impl<'s> Compiler<'s> {
                         ));
                     }
                     fires.unwrap_or(1)
-                }
-                ("on_step_start", Some(target)) if !in_region(&op.path) => {
-                    let overflow = || error("E0701", span, "start hook firing bound overflows");
-                    self.opcodes
-                        .iter()
-                        .filter(|step| {
-                            step.is_step()
-                                && in_region(&step.path)
-                                && step.path.rsplit('/').next() == Some(target)
-                        })
-                        .try_fold(0u64, |count, step| count.checked_add(epochs(&step.path)?))
-                        .ok_or_else(overflow)?
                 }
                 (_, target) => {
                     if workflow.is_some()
@@ -1028,9 +1059,18 @@ impl Ir {
                 return within(root, hook) || root.starts_with("$expression") || bound(root);
             }
             match value {
-                Json::Object(fields) => fields
-                    .iter()
-                    .all(|(key, value)| key == "literal" || references_bound(value, hook, bound)),
+                Json::Object(fields) if fields.len() == 1 && fields.contains_key("literal") => true,
+                Json::Object(fields) => fields.iter().all(|(key, value)| {
+                    if matches!(key.as_str(), "args" | "fields" | "record")
+                        && let Some(fields) = value.as_object()
+                    {
+                        fields
+                            .values()
+                            .all(|value| references_bound(value, hook, bound))
+                    } else {
+                        references_bound(value, hook, bound)
+                    }
+                }),
                 Json::Array(items) => items.iter().all(|item| references_bound(item, hook, bound)),
                 _ => true,
             }
@@ -1039,9 +1079,7 @@ impl Ir {
             .into_iter()
             .filter(|(path, _)| *path == hook || within(path, hook))
             .all(|(_, operands)| {
-                let memory_bound = |path: &str| {
-                    within(path, hook) || bound(path) || path.rsplit('/').next().is_some_and(&bound)
-                };
+                let memory_bound = |path: &str| within(path, hook) || bound(path);
                 let memory = &operands["memory"];
                 memory.as_str().is_none_or(memory_bound)
                     && memory.as_array().is_none_or(|items| {

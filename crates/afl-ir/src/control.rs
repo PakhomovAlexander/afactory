@@ -35,6 +35,13 @@ pub(crate) struct StepHook<'s> {
     continuation: Option<Trust>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ForwardExhaustScope<'s> {
+    parent: String,
+    later: &'s [Statement<'s>],
+    scope: Scope,
+}
+
 impl<'s> Compiler<'s> {
     pub(crate) fn edge(&mut self, from: &str, to: &str) {
         self.edges.push(Edge {
@@ -49,10 +56,34 @@ impl<'s> Compiler<'s> {
         prefix: &str,
         statements: &'s [Statement<'s>],
     ) -> Result<Bound> {
+        let forward_count = self.forward_exhaust_scopes.len();
+        let result = self.compile_statements(scope, prefix, statements);
+        self.forward_exhaust_scopes.truncate(forward_count);
+        result
+    }
+
+    fn compile_statements(
+        &mut self,
+        scope: &mut Scope,
+        prefix: &str,
+        statements: &'s [Statement<'s>],
+    ) -> Result<Bound> {
         let hook_count = self.step_hooks.len();
+        let forward_count = self.forward_exhaust_scopes.len();
+        let last_exhaust_hook = statements.iter().rposition(|stmt| {
+            matches!(&stmt.kind, StatementKind::Hook { event, .. } if event.kind == "on_exhaust")
+        });
         let mut bound = Bound::default();
         let mut previous: Option<String> = None;
         for (index, stmt) in statements.iter().enumerate() {
+            self.forward_exhaust_scopes.truncate(forward_count);
+            if last_exhaust_hook.is_some_and(|last| index < last) {
+                self.forward_exhaust_scopes.push(ForwardExhaustScope {
+                    parent: prefix.into(),
+                    later: &statements[index + 1..],
+                    scope: scope.clone(),
+                });
+            }
             let path = join(prefix, &format!("${index}"));
             let (entry, exit, cost) = match &stmt.kind {
                 StatementKind::Let { name, ty, value } => {
@@ -89,9 +120,6 @@ impl<'s> Compiler<'s> {
                 StatementKind::Step { name, step } => {
                     let path = join(prefix, name.kind);
                     let (value, cost) = self.step_with_hooks(scope, &path, step)?;
-                    if matches!(step.kind, StepKind::Revise { .. }) {
-                        self.apply_exhaust_hooks(scope, &path, &statements[index + 1..]);
-                    }
                     bind(scope, name, value)?;
                     let approval = format!("{path}/approval");
                     let entry = if self.spans.contains_key(&approval) {
@@ -119,7 +147,7 @@ impl<'s> Compiler<'s> {
                 StatementKind::Monitor(monitor) => {
                     let path = join(prefix, monitor.name.kind);
                     let cost = self.monitor(scope, &path, monitor, stmt.span)?;
-                    self.apply_exhaust_hooks(scope, &path, &statements[index + 1..]);
+                    self.apply_exhaust_hooks(scope, &path)?;
                     (path.clone(), path, cost)
                 }
                 StatementKind::Agent(agent) => {
@@ -292,11 +320,15 @@ impl<'s> Compiler<'s> {
                     if !self.in_hook
                         && matches!(
                             event.kind,
-                            "on_step_start" | "on_step_complete" | "on_error" | "on_exhaust"
+                            "on_step_start"
+                                | "on_step_complete"
+                                | "on_error"
+                                | "on_exhaust"
+                                | "on_timeout"
+                                | "on_decision_requested"
                         )
                     {
                         let continuation = if (nested.dependent_continuation || exits)
-                            && (event.kind != "on_exhaust" || self.has_guard(&path))
                             && let Some((mut compiler, mut control)) = continuation_check
                         {
                             control.pc = Trust::Top;
@@ -307,8 +339,14 @@ impl<'s> Compiler<'s> {
                             } else {
                                 Trust::Top
                             };
-                            compiler.hook_block(&mut control, &path, body)?;
-                            Some(control.pc.meet(filter_trust))
+                            if event.kind == "on_exhaust"
+                                && !compiler.has_guard(&control, &path, body)
+                            {
+                                None
+                            } else {
+                                compiler.hook_block(&mut control, &path, body)?;
+                                Some(control.pc.meet(filter_trust))
+                            }
                         } else {
                             None
                         };
@@ -346,8 +384,10 @@ impl<'s> Compiler<'s> {
         body: &'s Block<'s>,
     ) -> Result<(Option<Value>, Bound, bool)> {
         let hooks = std::mem::take(&mut self.step_hooks);
+        let forward = std::mem::take(&mut self.forward_exhaust_scopes);
         let result = self.block(scope, path, body);
         self.step_hooks = hooks;
+        self.forward_exhaust_scopes = forward;
         result
     }
 
@@ -363,28 +403,37 @@ impl<'s> Compiler<'s> {
         result
     }
 
-    fn apply_exhaust_hooks(&self, scope: &mut Scope, path: &str, later: &'s [Statement<'s>]) {
-        if self.in_hook
-            || !self.opcodes.iter().any(|op| {
-                op.path == path
-                    && (op.operands["on_exhaust"] == "emit_state"
-                        || op.operands["on_exhaust"]["action"] == "emit_state")
-            })
-        {
-            return;
+    fn apply_exhaust_hooks(&self, scope: &mut Scope, path: &str) -> Result<()> {
+        if self.in_hook {
+            return Ok(());
+        }
+        let Some(op) = self.opcodes.iter().find(|op| op.path == path) else {
+            return Ok(());
+        };
+        let continues = op.operands["on_exhaust"] == "emit_state"
+            || op.operands["on_exhaust"]["action"] == "emit_state";
+        let check_writes = op.op == "revise" && (scope.concurrent_depth > 0 || scope.optional_arm);
+        if !continues && !check_writes {
+            return Ok(());
         }
         let (parent, target) = path.rsplit_once('/').unwrap_or(("", path));
-        for hook in &self.step_hooks {
-            if hook.event == "on_exhaust"
-                && hook.target.is_none_or(|name| name == target)
-                && let Some(pc) = hook.continuation
-            {
+        for hook in self.step_hooks.iter().filter(|hook| {
+            hook.event == "on_exhaust" && hook.target.is_none_or(|name| name == target)
+        }) {
+            if check_writes {
+                crate::memory::check_hook_write_in_arm(scope, hook.write)?;
+            }
+            if continues && let Some(pc) = hook.continuation {
                 scope.depend_on(pc);
             }
         }
 
-        // Analyze forward hooks with the bindings available at the trigger.
-        for stmt in later {
+        // Analyze forward hooks using the bindings in their enclosing block.
+        for (enclosing, stmt) in self
+            .forward_exhaust_scopes
+            .iter()
+            .flat_map(|enclosing| enclosing.later.iter().map(move |stmt| (enclosing, stmt)))
+        {
             let StatementKind::Hook {
                 name,
                 event,
@@ -404,7 +453,11 @@ impl<'s> Compiler<'s> {
                 continue;
             }
             let mut compiler = self.clone();
-            let mut control = hook_scope(scope);
+            let mut control = hook_scope(if enclosing.parent == parent {
+                &*scope
+            } else {
+                &enclosing.scope
+            });
             control.pc = Trust::Top;
             let filter_trust = if let Some(HookFilter::Expression(expr)) = filter {
                 let Ok(value) = compiler.expected_expr(&mut control, expr, &Type::scalar("Bool"))
@@ -415,19 +468,44 @@ impl<'s> Compiler<'s> {
             } else {
                 Trust::Top
             };
-            let path = join(parent, name.kind);
-            if compiler.hook_block(&mut control, &path, body).is_ok() && compiler.has_guard(&path) {
-                scope.depend_on(control.pc.meet(filter_trust));
+            let path = join(&enclosing.parent, name.kind);
+            let guard = continues && compiler.has_guard(&control, &path, body);
+            if (guard || check_writes) && compiler.hook_block(&mut control, &path, body).is_ok() {
+                if check_writes {
+                    crate::memory::check_hook_write_in_arm(
+                        scope,
+                        crate::memory::hook_write(&control.memory_accesses),
+                    )?;
+                }
+                if guard {
+                    scope.depend_on(control.pc.meet(filter_trust));
+                }
             }
         }
+        Ok(())
     }
 
-    /// Whether the compiled hook can decide to end the run. A call in an exhaustion hook does not
-    /// restrict the steps after its trigger.
-    fn has_guard(&self, hook: &str) -> bool {
-        self.opcodes.iter().any(|op| {
-            within(&op.path, hook) && matches!(op.op.as_str(), "require" | "escalate" | "abort")
-        })
+    /// Use expression continuation analysis to detect traps while ignoring ordinary
+    /// step completion as a source of guards.
+    fn has_guard(&self, scope: &Scope, hook: &str, body: &'s Block<'s>) -> bool {
+        let mut compiler = self.clone();
+        compiler.checking_exhaust_guard = true;
+        let mut scope = scope.clone();
+        if compiler.hook_block(&mut scope, hook, body).is_err() {
+            return false;
+        }
+        scope.dependent_continuation
+            || compiler.opcodes.iter().any(|op| {
+                within(&op.path, hook) && matches!(op.op.as_str(), "require" | "escalate" | "abort")
+            })
+    }
+
+    pub(crate) fn depend_on_completion(&self, scope: &mut Scope, pc: Trust, dependent: bool) {
+        if self.checking_exhaust_guard && !dependent {
+            scope.pc = scope.pc.meet(pc);
+        } else {
+            scope.depend_on(pc);
+        }
     }
 
     fn step_with_hooks(
@@ -450,14 +528,19 @@ impl<'s> Compiler<'s> {
         self.apply_step_hooks(scope, path, true)?;
         let result = self.step(scope, path, step)?;
         self.apply_step_hooks(scope, path, false)?;
+        if matches!(step.kind, StepKind::Revise { .. }) {
+            self.apply_exhaust_hooks(scope, path)?;
+        }
         Ok(result)
     }
 
     fn apply_step_hooks(&self, scope: &mut Scope, path: &str, before: bool) -> Result<()> {
         let target = path.rsplit('/').next().expect("step path");
         for hook in self.step_hooks.iter().filter(|hook| {
-            hook.event != "on_exhaust"
-                && (hook.event == "on_step_start") == before
+            matches!(
+                hook.event,
+                "on_step_start" | "on_step_complete" | "on_error"
+            ) && (hook.event == "on_step_start") == before
                 && hook.target.is_none_or(|name| name == target)
         }) {
             crate::memory::check_hook_write_in_arm(scope, hook.write)?;
@@ -708,7 +791,7 @@ impl<'s> Compiler<'s> {
             ));
         }
         if dependent || mode == ExitMode::Revise {
-            scope.depend_on(continuation);
+            self.depend_on_completion(scope, continuation, dependent);
         }
         scope.spent = spent;
         self.opcodes[opcode].operands = json!({"subject": subject, "arms": wire_arms});
@@ -904,6 +987,7 @@ impl<'s> Compiler<'s> {
         let mut spent = BTreeSet::new();
         let mut bound = Bound::default();
         let mut pc = scope.pc;
+        let mut dependent = false;
         let mut wire_arms = Vec::new();
         let mut arm_accesses = Vec::new();
         let mut arm_hook_accesses = Vec::new();
@@ -953,6 +1037,7 @@ impl<'s> Compiler<'s> {
                 }
             }
             pc = pc.meet(nested.pc);
+            dependent |= nested.dependent_continuation;
             // This serial upper bound is valid for any allowed lane schedule.
             bound = bound.add(cost, arm.span)?;
             fields.insert(arm.kind.name.kind.into(), value);
@@ -975,7 +1060,7 @@ impl<'s> Compiler<'s> {
         for hooks in arm_hook_accesses {
             scope.hook_accesses.extend(hooks);
         }
-        scope.depend_on(pc);
+        self.depend_on_completion(scope, pc, dependent);
         scope.spent.extend(spent);
         self.opcodes[opcode].operands =
             json!({"max_concurrency": max_concurrency, "fail_fast": fail_fast, "arms": wire_arms});
@@ -1056,7 +1141,7 @@ impl<'s> Compiler<'s> {
             return Err(error("E0305", body.span, "revise requires a total exit"));
         }
         if max > 0 {
-            scope.depend_on(nested.pc);
+            self.depend_on_completion(scope, nested.pc, nested.dependent_continuation);
         }
         if scope.concurrent_depth > 0 {
             crate::memory::check_read_after_write_in_barrier(
@@ -1248,7 +1333,11 @@ impl<'s> Compiler<'s> {
         }
         scope.memory_accesses.extend(nested.memory_accesses);
         scope.hook_accesses.extend(nested.hook_accesses);
-        scope.depend_on(if max == 0 { selector } else { nested.pc });
+        self.depend_on_completion(
+            scope,
+            if max == 0 { selector } else { nested.pc },
+            max > 0 && nested.dependent_continuation,
+        );
         Ok((
             under_pc(value, scope.pc).reference(path),
             bound.multiply(max, span)?,

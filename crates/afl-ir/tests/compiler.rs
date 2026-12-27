@@ -50,7 +50,7 @@ fn step_hook_guards_taint_the_same_continuation_as_require() {
     let source = r#"afl 1
 subflow ready() -> Bool { emit true }
 workflow hook_guard {
-  inputs { proceed: Bool }
+  inputs { proceed: Bool, divisor: Int }
   limits { max_active_wall: 5m, max_wall: 5m }
   memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
   HOOK
@@ -88,10 +88,12 @@ workflow hook_guard {
         );
     reject(&forward.replace("GUARD", require), "E0401");
     verify(&forward.replace("GUARD", r#"require true else cancel("stop")"#));
+    reject(&forward.replace("GUARD", "let n = 1 / in.divisor"), "E0401");
+    verify(&forward.replace("GUARD", "let n = in.divisor"));
 }
 
 #[test]
-fn forward_exhaust_hook_checks_nested_memory_bindings_by_name() {
+fn forward_exhaust_hook_checks_nested_memory_bindings_by_path() {
     let hook = "local/hook";
     for operands in [
         serde_json::json!({ "memory": "local/kv" }),
@@ -101,13 +103,98 @@ fn forward_exhaust_hook_checks_nested_memory_bindings_by_name() {
         assert!(afl_ir::Ir::exhaust_hook_captures_bound(
             hook,
             opcodes,
-            |name| name == "kv"
+            |path| path == "local/kv"
         ));
         assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
             hook,
             opcodes,
             |_| false
         ));
+        for missing in ["kv", "other/kv"] {
+            assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+                hook,
+                opcodes,
+                |path| path == missing
+            ));
+        }
+    }
+}
+
+#[test]
+fn forward_exhaust_hook_checks_literal_named_record_fields() {
+    let compiled = verify(
+        r#"afl 1
+workflow exhaust_capture {
+  let early = 1
+  step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  hook remember on_exhaust(target: work) for exhaust_capture {
+    let r = { literal: early }
+  }
+}
+"#,
+    );
+    let opcodes = || {
+        compiled
+            .ir
+            .opcodes
+            .iter()
+            .map(|op| (op.path.as_str(), &op.operands))
+    };
+    assert!(afl_ir::Ir::exhaust_hook_captures_bound(
+        "remember",
+        opcodes(),
+        |path| path == "early"
+    ));
+    assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+        "remember",
+        opcodes(),
+        |_| false
+    ));
+}
+
+#[test]
+fn enclosing_exhaust_hooks_check_revise_arms() {
+    let source = r#"afl 1
+workflow arm_exhaust {
+  inputs { proceed: Bool }
+  policy { items: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  REGION
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+}
+"#;
+    let hook = "hook gate on_exhaust(target: work) for arm_exhaust { HOOK_BODY }";
+    let revise = r#"revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#;
+    let write = r#"step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)"#;
+    verify(
+        &source
+            .replace("REGION", &format!("{hook}\n  step work = {revise}"))
+            .replace("HOOK_BODY", write),
+    );
+    for region in [
+        format!("step batch = parallel(max_concurrency: 2) {{ work: {revise} }}"),
+        format!(
+            "step batch = parallel(max_concurrency: 2) {{ work: optional(grace: 1s) {revise} }}"
+        ),
+        format!(
+            "step batch = for_each item in policy.items with (max_items: 2, parallel: 2) {{\n  step work = {revise}\n  yield work.count\n}}"
+        ),
+    ] {
+        for statements in [format!("{hook}\n  {region}"), format!("{region}\n  {hook}")] {
+            let source = source.replace("REGION", &statements);
+            reject(&source.replace("HOOK_BODY", write), "E0407");
+            reject(
+                &source.replace("HOOK_BODY", r#"require in.proceed else cancel("stop")"#),
+                "E0401",
+            );
+            verify(&source.replace("HOOK_BODY", "let witness = true"));
+        }
     }
 }
 
@@ -3591,6 +3678,50 @@ workflow scoped_start {
         "E0701",
     );
     verify(source);
+
+    let repeated = source.replace(
+        "  emit work.found",
+        "  step again = call kv.get(key: \"k\", timeout: 1s)\n  emit work.found",
+    );
+    for (registration, limit, below) in [
+        ("on_step_start(target: work)", "3s", "2999ms"),
+        ("on_step_complete(target: work)", "3s", "2999ms"),
+        ("on_step_complete(target: local)", "2s", "1999ms"),
+        ("on_step_start()", "4s", "3999ms"),
+        ("on_step_complete()", "4s", "3999ms"),
+        ("on_step_start(true)", "4s", "3999ms"),
+        ("on_step_complete(true)", "4s", "3999ms"),
+    ] {
+        let source = repeated.replace("on_step_start(target: work)", registration);
+        let limits = |active| format!("max_active_wall: {active}, max_wall: {limit}");
+        let original = "max_active_wall: 2s, max_wall: 2s";
+        reject(&source.replace(original, &limits(below)), "E0701");
+        verify(&source.replace(original, &limits(limit)));
+    }
+
+    let approval = r#"afl 1
+import "@af/bench@1" as bench
+import "@std/notify@1" as notify
+subflow scoped() -> Bool {
+  limits { max_active_wall: 2s, max_wall: 3s }
+  step work = call bench.run_suite@1(
+    repo_ref: "acme/repo", branch: "main", metric: "latency", timeout: 1s
+  ) with approval(policy.owners, quorum: 1, exclude: [run.started_by], expires: 1s)
+  emit true
+}
+workflow scoped_start {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  hook requested on_decision_requested(target: work) for scoped_start {
+    step alert = call notify.send@1(recipient: policy.owners, message: "requested", timeout: 1s)
+  }
+  step local = call scoped()
+}
+"#;
+    reject(
+        &approval.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(approval);
 }
 
 #[test]

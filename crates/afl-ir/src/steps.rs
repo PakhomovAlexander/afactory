@@ -725,7 +725,7 @@ impl<'s> Compiler<'s> {
             operands["placement"] = json!(format!("env.{pool}"));
         }
         self.emit(path, "call", operands, span)?;
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((result, bound))
     }
 
@@ -856,7 +856,7 @@ impl<'s> Compiler<'s> {
             }),
             span,
         )?;
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((result, bound))
     }
 
@@ -1154,7 +1154,7 @@ impl<'s> Compiler<'s> {
             }),
             span,
         )?;
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((
             result,
             Bound {
@@ -1415,7 +1415,7 @@ impl<'s> Compiler<'s> {
         }
         self.emit(path, "call", operands, span)?;
         let result = Value::new(schema, completion.meet(scope.pc), Json::Null).reference(path);
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((result, bound))
     }
 
