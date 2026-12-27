@@ -1095,7 +1095,7 @@ impl Reducer<'_> {
                     }
                     let step_trust: String = match step.opcode {
                         "decide" => "HumanSigned".into(),
-                        "call" => effects::call_result_trust(step, state)?,
+                        "call" => effects::call_result_trust(*step, state)?,
                         "let" | "context" => {
                             if let Some(eff) = step.operands["effective_trust"].as_str() {
                                 eff.to_owned()
