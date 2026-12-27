@@ -249,6 +249,13 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
 }
 
 fn now() -> Result<i64> {
+    fn unavailable(error: impl ToString) -> Failure {
+        Failure {
+            unavailable: true,
+            ..refused(error)
+        }
+    }
+
     #[cfg(test)]
     if let Ok(now) = std::env::var("AF_TEST_AFL_UTC_MS") {
         return now.parse().map_err(refused);
@@ -258,16 +265,19 @@ fn now() -> Result<i64> {
         return fixed.parse().map_err(refused);
     }
     #[cfg(test)]
-    if let Some(clock) = execution::fixture_clock().map_err(refused)? {
+    if let Some(clock) = execution::fixture_clock().map_err(|error| match error {
+        reducer::Error::HostUnavailable(_) => unavailable(error),
+        _ => refused(error),
+    })? {
         // Keep CLI admission on the same timeline as the reducer's clock bounds.
         return Ok(clock.utc_lower_ms.midpoint(clock.utc_upper_ms));
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(refused)?
+        .map_err(unavailable)?
         .as_millis()
         .try_into()
-        .map_err(refused)
+        .map_err(unavailable)
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {

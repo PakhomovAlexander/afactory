@@ -1036,12 +1036,14 @@ impl BenchHarnessAdapter<'_> {
             let canonical_dir = benchmark_directory(dir, "invalid benchmark artifact directory")?;
             candidates.push(canonical_dir.join(digest_hex));
         }
-        let missing = || reducer::Error::Invalid("missing benchmark patch artifact");
+        let missing = || reducer::Error::HostUnavailable("missing benchmark patch artifact".into());
+        let noncanonical = || reducer::Error::Invalid("non-canonical benchmark patch artifact");
         let unreadable =
             |error| benchmark_file_error(error, "unreadable benchmark patch artifact", false);
         let patch_path = candidates
             .into_iter()
             .find_map(|path| match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Some(Err(noncanonical())),
                 Ok(_) => Some(Ok(path)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => Some(Err(unreadable(io_failure(error)))),
@@ -1056,9 +1058,7 @@ impl BenchHarnessAdapter<'_> {
             }
         })?;
         if canonical_patch != patch_path {
-            return Err(reducer::Error::Invalid(
-                "non-canonical benchmark patch artifact",
-            ));
+            return Err(noncanonical());
         }
         let source_file = open_regular(&canonical_patch).map_err(unreadable)?;
         let mut bytes = Vec::new();
@@ -3340,8 +3340,9 @@ mod tests {
     use afl_engine::publication::{MERGE, OPEN};
     use serde_json::json;
 
-    #[test]
-    fn bench_patch_dispatch_distinguishes_mismatch_from_unavailable_storage() {
+    fn with_bench_patch_dispatch(
+        check: impl FnOnce(&Path, &Path, &dyn Fn() -> reducer::Result<Value>),
+    ) {
         use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
 
         let dir = tempfile::tempdir().unwrap();
@@ -3389,8 +3390,8 @@ mod tests {
             trust: None,
             state_dir: state_dir.clone(),
             git: PathBuf::from("/usr/bin/git"),
-            repository_roots: BTreeMap::from([("local/example".into(), root)]),
-            artifact_directory: None,
+            repository_roots: BTreeMap::from([("local/example".into(), root.clone())]),
+            artifact_directory: Some(root),
             toolchain_directories: Vec::new(),
         };
         let frame = FrameKey::new("fk1:trial").unwrap();
@@ -3436,21 +3437,45 @@ mod tests {
             &run_digest[7..],
             &patch_digest[7..]
         ));
-        fs::write(&artifact, b"Patch").unwrap();
         let dispatch = || adapter.dispatch(&call, &effect);
-        assert!(matches!(
-            dispatch(),
-            Err(reducer::Error::NotDispatched(error))
-                if matches!(*error, reducer::Error::Invalid("benchmark patch artifact digest mismatch"))
-        ));
-        fs::remove_file(artifact).unwrap();
-        fs::remove_dir(&state_dir).unwrap();
-        fs::write(&state_dir, b"not a directory").unwrap();
-        assert!(matches!(
-            dispatch(),
-            Err(reducer::Error::NotDispatched(error))
-                if matches!(*error, reducer::Error::HostUnavailable(_))
-        ));
+        check(&state_dir, &artifact, &dispatch);
+    }
+
+    #[test]
+    fn missing_bench_patch_is_resumable() {
+        with_bench_patch_dispatch(|_, artifact, dispatch| {
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+            std::os::unix::fs::symlink(artifact.with_extension("missing"), artifact).unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("non-canonical benchmark patch artifact"))
+            ));
+        });
+    }
+
+    #[test]
+    fn bench_patch_dispatch_distinguishes_mismatch_from_unavailable_storage() {
+        with_bench_patch_dispatch(|state_dir, artifact, dispatch| {
+            fs::write(artifact, b"Patch").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("benchmark patch artifact digest mismatch"))
+            ));
+            fs::remove_file(artifact).unwrap();
+            fs::remove_dir(state_dir).unwrap();
+            fs::write(state_dir, b"not a directory").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+        });
     }
 
     #[test]
@@ -5658,12 +5683,13 @@ tokens = 0
             "tampered patch artifact must fail closed"
         );
 
-        // 3. Missing patch artifact fails closed before launching the harness.
+        // 3. Missing patch artifact can be retried before launching the harness.
         fs::remove_file(&patch_file).unwrap();
-        assert!(
-            real_adapter.dispatch(&patch_call, &effect_req).is_err(),
-            "missing patch artifact must fail closed"
-        );
+        assert!(matches!(
+            real_adapter.dispatch(&patch_call, &effect_req),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
 
         // 4. Staged output artifact verification rejects missing/mismatched/oversized files.
         let staging = tempfile::tempdir().unwrap();
@@ -7268,6 +7294,76 @@ protected_paths = []
             response: None,
         };
         check(runtime);
+    }
+
+    #[test]
+    fn subrun_pin_reopen_preserves_clock_unavailability() {
+        const PROBE: &str = "AF_TEST_AFL_SUBRUN_CLOCK_PROBE";
+        let Some(clock) = std::env::var_os(PROBE) else {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = dir.path().join("clock");
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::subrun_pin_reopen_preserves_clock_unavailability");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(PROBE, &clock)
+                .env("AF_TEST_AFL_CLOCK_FILE", &clock)
+                .env_remove("AF_TEST_AFL_UTC_MS")
+                .env_remove("AF_TEST_AFL_NOW_MS")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        with_fixture_runtime("@af/github@2.fetch_issue@2", None, None, |runtime| {
+            let root = &runtime.state.0;
+            let source = root.join("child.afl");
+            let env = root.join("env.toml");
+            let trust = root.join("trust.toml");
+            fs::write(
+                &source,
+                "afl 1\nworkflow fixture { outputs { done: true } }\n",
+            )
+            .unwrap();
+            let loaded =
+                afl_ir::package::load(&source, afl_ir::package::LockMode::Generate).unwrap();
+            fs::write(root.join("afl.lock"), loaded.lock_bytes()).unwrap();
+            let env_bytes = b"schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n";
+            fs::write(&env, env_bytes).unwrap();
+            fs::write(&trust, b"").unwrap();
+            let pin = super::super::Pin {
+                schema: "afl/pin@1".into(),
+                source,
+                env,
+                trust,
+                policy: None,
+                source_digest: loaded.source_digest(),
+                ir_digest: digest(b"fixture IR"),
+                closure_digest: loaded.closure_digest().into(),
+                environment_digest: digest(env_bytes),
+                trust_digest: runtime.trust.digest().into(),
+                trust_document_digest: digest(b""),
+                policy_digest: None,
+            };
+            let bytes = serde_json::to_vec(&pin).unwrap();
+            let id = digest(&bytes);
+            runtime.state.put("pin", &id, &bytes).unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::HostUnavailable(message)) if message.contains("clock")
+            ));
+            fs::write(clock, b"invalid clock evidence").unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::Compile(_))
+            ));
+        });
     }
 
     fn assert_runtime_clock_contract(

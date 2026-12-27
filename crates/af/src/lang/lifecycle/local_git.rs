@@ -212,16 +212,16 @@ impl LocalGit<'_> {
         let local = self
             .state
             .object(&self.artifacts().kind("patch"), reference.digest)?;
-        match fs::symlink_metadata(local) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        let missing = match fs::symlink_metadata(local) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => error,
             Err(error) => return Err(io_failure(error)),
             Ok(_) => return self.artifacts().read_reference("patch", PATCH, value),
-        }
+        };
         let directory = self
             .config
             .patch_directory
             .as_ref()
-            .ok_or_else(|| refused("no AFL local patch directory is configured"))?;
+            .ok_or_else(|| io_failure(missing))?;
         canonical(directory)?;
         #[cfg(not(test))]
         host::check_root_directories(&directory.join("patch"))?;
@@ -738,6 +738,52 @@ pub(super) fn verify_program(program: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_local_patches_are_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = State(root.clone());
+        let reference = ArtifactRef {
+            digest: &digest(b"patch"),
+            media_type: PATCH,
+            size: 5,
+        };
+        for patch_directory in [None, Some(root.clone())] {
+            let config = Configuration {
+                repository: root.join("repo"),
+                git: root.join("git"),
+                branches: BTreeSet::new(),
+                changed_paths: BTreeSet::new(),
+                patch_directory,
+                profiles: BTreeMap::new(),
+            };
+            let git = LocalGit {
+                config: &config,
+                state: &state,
+                run: "fixture",
+            };
+            assert!(matches!(
+                git.patch(&reference.to_string()).map_err(binding_error),
+                Err(reducer::Error::HostUnavailable(_))
+            ));
+            for invalid in [
+                ArtifactRef {
+                    media_type: "application/octet-stream",
+                    ..reference
+                },
+                ArtifactRef {
+                    size: MAX_DIFF as u64 + 1,
+                    ..reference
+                },
+            ] {
+                assert!(matches!(
+                    git.patch(&invalid.to_string()).map_err(binding_error),
+                    Err(reducer::Error::Reference(_))
+                ));
+            }
+        }
+    }
 
     #[test]
     fn local_git_path_errors_are_resumable() {
