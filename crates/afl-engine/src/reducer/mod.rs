@@ -1572,11 +1572,6 @@ impl Reducer<'_> {
                 Some((*decision, now_ms)),
             ),
             Err(
-                error @ Error::Store(storage::Error::Conflict(
-                    "lease lost" | "approval decision conflict" | "approval token conflict",
-                )),
-            ) => return Err(error),
-            Err(
                 error @ (Error::Waiting(_)
                 | Error::DecisionRequired(_)
                 | Error::Store(storage::Error::StaleDecision)
