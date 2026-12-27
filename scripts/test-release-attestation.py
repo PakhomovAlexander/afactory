@@ -1485,6 +1485,7 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('types: [completed]', attest_yml)
         self.assertIn('attestations: write', attest_yml)
         self.assertIn('id-token: write', attest_yml)
+        self.assertIn('pull-requests: read', attest_yml)
         self.assertIn('ref: main', attest_yml)
         self.assertIn('scripts/release-attestation.py verify-harness --cli-root . --root', attest_yml)
         self.assertIn('scripts/release-attestation.py issue', attest_yml)

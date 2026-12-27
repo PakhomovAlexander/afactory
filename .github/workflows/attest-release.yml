@@ -18,6 +18,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
   attestations: write
   id-token: write
 
@@ -44,6 +45,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
       attestations: write
       id-token: write
     steps:
