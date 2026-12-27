@@ -1792,11 +1792,17 @@ fn revoked_approver_does_not_mask_decision_binding_error() {
     check_approval_expiry(false, ApprovalResume::MismatchedSpec);
 }
 
+#[test]
+fn expired_approval_refuses_a_changed_consumer() {
+    check_approval_expiry(false, ApprovalResume::MismatchedConsumer);
+}
+
 enum ApprovalResume {
     OnResume,
     DuringResponse,
     Revoked { advance_ms: u64, expected: Outcome },
     MismatchedSpec,
+    MismatchedConsumer,
     ConcurrentEndorsement,
 }
 
@@ -1956,6 +1962,10 @@ workflow gated_tag {
         ],
         ApprovalResume::Revoked { .. } => &[("run-revoked-approver", false, false)],
         ApprovalResume::MismatchedSpec => &[("run-mismatched-spec", false, false)],
+        ApprovalResume::MismatchedConsumer => &[
+            ("run-mismatched-consumer-no-response", false, false),
+            ("run-mismatched-consumer-with-response", false, true),
+        ],
         ApprovalResume::ConcurrentEndorsement => &[("run-concurrent-endorsement", true, false)],
     };
     for &(run_id, checkpoint_choice, supply_response) in cases {
@@ -1973,8 +1983,9 @@ workflow gated_tag {
         let execute = |store: &mut Store, host: &MonitorHost<'_>| {
             program.execute(store, &run.run_id, &inputs, &policy, &pin, host)
         };
-        if matches!(resume, ApprovalResume::MismatchedSpec) {
-            approval::prepare(
+        let mismatched_consumer = matches!(resume, ApprovalResume::MismatchedConsumer);
+        let key = if mismatched_consumer || matches!(resume, ApprovalResume::MismatchedSpec) {
+            let prepared = approval::prepare(
                 &mut store,
                 &approval::DecisionSpec {
                     run_id: run.run_id.clone(),
@@ -1994,7 +2005,14 @@ workflow gated_tag {
                     consumer: approval::Consumer {
                         frame: FrameKey::new(format!("fk1:{}", path_to("tag"))).unwrap(),
                         op_id: "@af/git@1.tag@1".into(),
-                        args: BTreeMap::new(),
+                        args: if mismatched_consumer {
+                            BTreeMap::from([
+                                ("repo".into(), approval::Bindable::Text(REPO.into())),
+                                ("sha".into(), approval::Bindable::Text("b".repeat(40))),
+                            ])
+                        } else {
+                            BTreeMap::new()
+                        },
                         git: None,
                         memory_snapshots: Vec::new(),
                     },
@@ -2006,18 +2024,39 @@ workflow gated_tag {
                 },
             )
             .unwrap();
-            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
-            host.revoked_principals.insert(bob_principal.into());
-            host.advance_ms(100_000);
-            assert!(matches!(
-                execute(&mut store, &host),
-                Err(ReduceError::Approval(approval::Error::Binding))
-            ));
-            continue;
-        }
-        let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
-        let Outcome::Waiting(key) = execute(&mut store, &host).unwrap() else {
-            panic!("expected a waiting decision");
+            if !mismatched_consumer {
+                let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+                host.revoked_principals.insert(bob_principal.into());
+                host.advance_ms(100_000);
+                assert!(matches!(
+                    execute(&mut store, &host),
+                    Err(ReduceError::Approval(approval::Error::Binding))
+                ));
+                continue;
+            }
+            // Restore the approved choice so replay reaches the consumer.
+            let key = prepared.key().unwrap();
+            let checkpoint = json!({
+                "schema": "afl/structural-checkpoint@6",
+                "control": {
+                    "transition": "bind",
+                    "value": {"choice": "approve", "$nonce": key.nonce}
+                }
+            });
+            store
+                .record_checkpoint(
+                    run_id,
+                    &key.frame,
+                    &serde_json::to_vec(&checkpoint).unwrap(),
+                )
+                .unwrap();
+            key
+        } else {
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            let Outcome::Waiting(key) = execute(&mut store, &host).unwrap() else {
+                panic!("expected a waiting decision");
+            };
+            key
         };
         if let ApprovalResume::Revoked {
             advance_ms,
@@ -2045,6 +2084,7 @@ workflow gated_tag {
             },
         };
         if checkpoint_choice {
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
             *host.decision_response.lock().unwrap() = Some(response());
             assert!(matches!(
                 execute(&mut store, &host),
@@ -2110,8 +2150,21 @@ workflow gated_tag {
             host.advance_ms(100_000);
         }
         *host.decision_response.lock().unwrap() = supply_response.then(response);
+        let result = execute(&mut store, &host);
+        if mismatched_consumer {
+            assert!(
+                matches!(
+                    &result,
+                    Err(ReduceError::Approval(approval::Error::Binding))
+                ),
+                "{result:?}"
+            );
+            assert!(host.notify.call_frames().is_empty());
+            assert!(store.list_run_effects(run_id).unwrap().is_empty());
+            continue;
+        }
         assert!(matches!(
-            execute(&mut store, &host),
+            result,
             Err(ReduceError::UncertainDispatch { frame, .. }) if frame == format!("fk1:{}", path_to("finish_notice"))
         ));
         assert!(store.checkpoint(run_id, &cleanup_frame).unwrap().is_none());
