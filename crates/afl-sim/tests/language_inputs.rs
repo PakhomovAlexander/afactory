@@ -51,10 +51,23 @@ fn refined_string_inputs_follow_their_domain() {
         "date": "2000-02-29"
     });
     let mut inputs = vec![(valid.clone(), true)];
+    let longest_local = format!("{}@example.org", "é".repeat(32));
+    for email in ["É.a!#$%&'*+/=?^_`{|}~-@example.org", longest_local.as_str()] {
+        let mut case = valid.clone();
+        case["email"] = json!(email);
+        inputs.push((case, true));
+    }
+    let too_long_local = format!("{}a@example.org", "é".repeat(32));
     for (field, invalid) in [
         ("branch_name", "-feature"),
         ("branch_name", "feature.lock"),
         ("email", "user@"),
+        ("email", "a,b@example.org"),
+        ("email", "\"ab\"@example.org"),
+        ("email", ".ab@example.org"),
+        ("email", "a..b@example.org"),
+        ("email", "ab.@example.org"),
+        ("email", too_long_local.as_str()),
         ("slug", "Release"),
         ("date", "1900-02-29"),
     ] {
@@ -77,6 +90,43 @@ workflow refined_inputs {
 }
 "#,
         &inputs,
+    );
+}
+
+#[test]
+fn none_matches_either_empty_optional_union_member() {
+    let optional = |name| json!({"kind": "optional", "value": {"kind": "scalar", "value": name}});
+    check(
+        r#"afl 1
+workflow matches {
+  inputs { choice: Optional<Int> | Optional<Text>, expected: Bool }
+  step selected = match in.choice {
+    none => { emit true },
+    _ => { emit false }
+  }
+  let expression = match in.choice {
+    none => { emit true },
+    _ => { emit false }
+  }
+  require selected == in.expected else cancel("wrong step match")
+  require expression == in.expected else cancel("wrong inline match")
+  outputs { matched: selected }
+}
+"#,
+        &[
+            (
+                json!({"choice": {"type": optional("Int"), "value": null}, "expected": true}),
+                true,
+            ),
+            (
+                json!({"choice": {"type": optional("Text"), "value": null}, "expected": true}),
+                true,
+            ),
+            (
+                json!({"choice": {"type": optional("Int"), "value": 7}, "expected": false}),
+                true,
+            ),
+        ],
     );
 }
 

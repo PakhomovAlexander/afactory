@@ -131,6 +131,38 @@ workflow commits {
 }
 
 #[test]
+fn union_coercions_refuse_ambiguous_nested_arms() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = compile(
+        dir.path(),
+        r#"afl 1
+import "@af/git@1" as git
+workflow commits {
+  inputs { commits: List<git.Sha> }
+  let widened: List<git.Sha | Text> | List<git.Sha | Int> = in.commits
+  outputs { result: widened }
+}
+"#,
+    );
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let empty = json!({});
+    for (run_id, sha) in [
+        ("bare", sha.to_owned()),
+        ("prefixed", format!("sha1:{sha}")),
+    ] {
+        let inputs = json!({"commits": [sha]});
+        assert!(
+            matches!(
+                program.start(&mut store, run_id, &inputs, &empty),
+                Err(Error::Invalid("missing or invalid union alternative"))
+            ),
+            "{sha}"
+        );
+    }
+}
+
+#[test]
 fn union_inputs_tag_unique_matches_and_prefer_text() {
     let dir = tempfile::tempdir().unwrap();
     let program = compile(
@@ -422,10 +454,31 @@ workflow exact_urls {
 
 #[test]
 fn match_literal_guards_use_the_subject_type() {
-    for (ty, value, pattern) in [
-        ("Optional<Int | Text>", json!(null), "none"),
-        ("Optional<Int> | Text", json!(null), "none"),
-        ("Int | Text", json!(7), "6 | 7"),
+    let optional = |name| json!({"kind": "optional", "value": {"kind": "scalar", "value": name}});
+    let union = "Optional<Int> | Optional<Text>";
+    for (ty, value, pattern, expected) in [
+        ("Optional<Int | Text>", json!(null), "none", true),
+        ("Optional<Int> | Text", json!(null), "none", true),
+        ("Optional<Int> | Text", json!("present"), "none", false),
+        ("Int | Text", json!(7), "6 | 7", true),
+        (
+            union,
+            json!({"type": optional("Int"), "value": null}),
+            "none",
+            true,
+        ),
+        (
+            union,
+            json!({"type": optional("Text"), "value": null}),
+            "none",
+            true,
+        ),
+        (
+            union,
+            json!({"type": optional("Int"), "value": 7}),
+            "none",
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let source = format!(
@@ -450,7 +503,7 @@ workflow matches {{
             program
                 .start(&mut store, "match", &json!({"choice": value}), &json!({}))
                 .unwrap(),
-            Outcome::Succeeded(json!({"step_result": true, "inline_result": true}))
+            Outcome::Succeeded(json!({"step_result": expected, "inline_result": expected}))
         );
     }
 }
@@ -609,6 +662,16 @@ fn union_widening_refuses_ambiguous_arms_in_either_order() {
     let right = list(union(&[scalar("Int"), scalar("Identifier")]));
     let value = json!([1]);
     let tagged = json!({"type": member, "value": value});
+    let to = union(&[member.clone(), scalar("Text")]);
+    for invalid in [
+        value.clone(),
+        json!({"type": scalar("Text"), "value": "not a source member"}),
+    ] {
+        assert_eq!(
+            afl_ir::runtime::normalize(invalid, &to, &from),
+            Err("missing or invalid union alternative")
+        );
+    }
     for [first, second] in [[left.clone(), right.clone()], [right, left]] {
         let to = union(&[first, second, boolean.clone()]);
         assert_eq!(
@@ -643,4 +706,18 @@ workflow absent {
             "value": null
         }}))
     );
+
+    let scalar = |name| json!({"kind": "scalar", "value": name});
+    let optional = |item| json!({"kind": "optional", "value": item});
+    let from = optional(json!({"kind": "empty"}));
+    for arms in [
+        [scalar("Int"), scalar("Text")],
+        [optional(scalar("Int")), optional(scalar("Text"))],
+    ] {
+        let to = json!({"kind": "union", "value": arms});
+        assert_eq!(
+            afl_ir::runtime::normalize(json!(null), &to, &from),
+            Err("missing or invalid union alternative")
+        );
+    }
 }

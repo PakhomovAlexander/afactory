@@ -140,6 +140,38 @@ fn coercion_arm<'a>(variants: &'a [Value], from: &Value) -> Result<&'a Value, &'
     Ok(arm)
 }
 
+fn tagged_member<'a>(value: &'a Value, variants: &[Value]) -> Option<(&'a Value, &'a Value)> {
+    let fields = value.as_object().filter(|fields| fields.len() == 2)?;
+    let tag = fields.get("type")?;
+    let inner = fields.get("value")?;
+    variants.contains(tag).then_some((tag, inner))
+}
+
+fn is_none_literal(value: &Value, ty: &Value) -> bool {
+    value.is_null() && ty["kind"] == "optional" && ty["value"]["kind"] == "empty"
+}
+
+pub fn literal_matches(
+    literal: &Value,
+    subject: &Value,
+    subject_type: &Value,
+) -> Result<bool, &'static str> {
+    if let Some(ty) = literal.get("type")
+        && ty["kind"].is_string()
+        && let Some(value) = literal.get("value")
+        && literal.as_object().is_some_and(|fields| fields.len() == 2)
+    {
+        if subject_type["kind"] == "union" && is_none_literal(value, ty) {
+            return Ok(subject_type["value"]
+                .as_array()
+                .and_then(|arms| tagged_member(subject, arms))
+                .is_some_and(|(tag, inner)| tag["kind"] == "optional" && inner.is_null()));
+        }
+        return Ok(normalize(value.clone(), subject_type, ty)? == *subject);
+    }
+    Ok(literal == subject)
+}
+
 pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'static str> {
     let spec = &ty["value"];
     let source = &from["value"];
@@ -154,26 +186,27 @@ pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'stat
         }
         Some("union") => {
             let variants = spec.as_array().ok_or("compiled union")?;
-            // A value of a union type already names its member: keep it, or widen that member.
-            if from["kind"] == "union"
-                && let Some(tag) = value.get("type")
-                && let Some(inner) = value.get("value")
-                && value.as_object().is_some_and(|obj| obj.len() == 2)
-                && source.as_array().is_some_and(|arms| arms.contains(tag))
-            {
-                let arm = coercion_arm(variants, tag)?;
-                return Ok(tagged(arm, normalize(inner.clone(), arm, tag)?));
-            }
-            // `none` fits every arm by type, so an ambiguous type falls back to the value.
-            let declared = (from["kind"] != "union")
-                .then(|| coercion_arm(variants, from).ok())
-                .flatten();
-            let (arm, value) = match declared {
-                Some(arm) => (arm, &value),
-                None => union_arm(&value, variants, false)
-                    .ok_or("missing or invalid union alternative")?,
+            let error = "missing or invalid union alternative";
+            let (arm, inner, source_type) = if from.is_null() {
+                let (arm, inner) = union_arm(&value, variants, false).ok_or(error)?;
+                (arm, inner, from)
+            } else if from["kind"] == "union" {
+                let (tag, inner) = source
+                    .as_array()
+                    .and_then(|arms| tagged_member(&value, arms))
+                    .ok_or(error)?;
+                (coercion_arm(variants, tag)?, inner, tag)
+            } else if is_none_literal(&value, from) {
+                let mut optional = variants.iter().filter(|arm| arm["kind"] == "optional");
+                let arm = optional.next().ok_or(error)?;
+                if optional.next().is_some() {
+                    return Err(error);
+                }
+                (arm, &value, from)
+            } else {
+                (coercion_arm(variants, from)?, &value, from)
             };
-            Ok(tagged(arm, normalize(value.clone(), arm, from)?))
+            Ok(tagged(arm, normalize(inner.clone(), arm, source_type)?))
         }
         Some("optional") if !value.is_null() => {
             if let Some(inner) = unwrap_some(&value) {
