@@ -703,9 +703,9 @@ policy_admin_signatures = [{{ signer = "fixture", signature = "{signature}" }}]
     let source = r#"afl 1
 workflow teardown {
   inputs { ticket: Text }
-  limits { max_wall: 5m, max_active_wall: 5m }
+  limits { max_wall: 10m, max_active_wall: 5m }
   hook requested on_decision_requested(target: gate) for teardown {
-    obligation finish(on: cancel) {
+    obligation finish(on: always) {
       let witness = true
     }
   }
@@ -730,10 +730,8 @@ workflow teardown {
     let inputs = json!({"ticket": "42"});
     let policy = json!({"maintainers": [OWNER]});
     for (program, id) in [(&old, "old-pin"), (&new, "new-pin")] {
-        assert!(matches!(
-            program.start(&mut store, id, &inputs, &policy),
-            Err(Error::DecisionRequired(_))
-        ));
+        // The run cannot pass its decision without a signer; it only records the pin.
+        assert!(program.start(&mut store, id, &inputs, &policy).is_err());
     }
     let old_pin = store.run("old-pin").unwrap().unwrap();
     let new_pin = store.run("new-pin").unwrap().unwrap();

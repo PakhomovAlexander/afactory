@@ -2990,6 +2990,8 @@ fn an_issued_unanimous_grant_keeps_the_registrations_of_its_request_hook() {
   step tag_grant ="#,
         );
     let program = compile(dir.path(), &source);
+    let grant = program.ir().opcodes.iter().find(|op| op.op == "grant");
+    assert_eq!(grant.unwrap().operands["authority"]["kind"], "all_of");
     let db_path = dir.path().join("store.sqlite");
     let mut store = Store::create(&db_path).unwrap();
     let host = MockHost::with_trust(make_trust(

@@ -682,7 +682,7 @@ pub(super) fn verify(
         } else if let Some((opcode, trigger)) = resolve_frame(input.old_ir, &frame)
             && in_prefix(opcode, trigger)
         {
-            if !same_registration(input.old_ir, input.new_ir, &opcode.path, "obligation") {
+            if !same_registration(input.old_ir, input.new_ir, &opcode.path, &opcode.op) {
                 return Err(MigrationError::PrefixDivergence {
                     step: opcode.path.clone(),
                     detail: format!(

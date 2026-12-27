@@ -2250,6 +2250,7 @@ mod checkpoint_tests {
         use crate::pool::PoolError;
 
         let mismatch = Error::Pool(PoolError::WorkerFingerprintMismatch {
+            pool: "fixture".into(),
             expected: "expected-worker".into(),
             actual: "different-worker".into(),
         });
