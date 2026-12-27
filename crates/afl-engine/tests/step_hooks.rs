@@ -221,10 +221,12 @@ workflow conflict_hooks {
   inputs { idem: Identifier }
   limits { max_wall: 2m, max_active_wall: 2m }
   memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  memory audit : EventLog<Text> { scope: run, min_trust: Untrusted }
   step seed = call log.append_entry(idempotency_key: in.idem, entry: "seed", timeout: 1s)
   hook failed on_error(target: work) for conflict_hooks {
     let marker = true
-    step duplicate = call log.append_entry(idempotency_key: in.idem, entry: "hook", timeout: 1s)
+    step original = call audit.append_entry(idempotency_key: in.idem, entry: "first", timeout: 1s)
+    step duplicate = call audit.append_entry(idempotency_key: in.idem, entry: "hook", timeout: 1s)
   }
   step work = call WORK
 }
