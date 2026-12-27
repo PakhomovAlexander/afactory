@@ -2,3 +2,4 @@
 - Continue AFL teardown after step failures and preserve the original terminal outcome.
 - Include the recorded run ID when `af lang start` refuses to advance a run.
 - Run AFL cleanups in pure workflows and reached nested blocks, including after resume.
+- Restart AFL runs whose workflow uses an obligation or a grant, and check the calls and registrations that teardown bodies made.

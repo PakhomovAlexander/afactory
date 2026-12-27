@@ -129,6 +129,15 @@ impl Error {
     }
 }
 
+fn terminal_kind(terminal: &Result<Control>) -> &'static str {
+    match terminal {
+        Ok(Control::Cancelled(_)) => "cancel",
+        Ok(Control::Escalated(_)) => "escalate",
+        Err(_) => "error",
+        Ok(_) => "succeeded",
+    }
+}
+
 fn record_teardown_failure(first: &mut Option<Error>, result: Result<()>) -> Result<()> {
     if let Err(error) = result {
         if error.stops_teardown() {
@@ -401,12 +410,7 @@ impl Program {
         let result = match reducer.block(&ops, "", &mut state, &mut journal) {
             Err(error) if error.stops_teardown() => Err(error),
             terminal => (|| {
-                let terminal_kind = match &terminal {
-                    Ok(Control::Cancelled(_)) => "cancel",
-                    Ok(Control::Escalated(_)) => "escalate",
-                    Err(_) => "error",
-                    Ok(_) => "succeeded",
-                };
+                let terminal_kind = terminal_kind(&terminal);
                 let drain_frame = FrameKey::new("fk1:$drain")?;
                 let mut skip_failed =
                     |frame: &FrameKey, entry: &mut Journal<'_, '_>| -> Result<bool> {
@@ -426,6 +430,7 @@ impl Program {
                 loop {
                     let entry = journal.as_mut().expect("run journal");
                     let (frame, start, result) = if let Some(hook) = drain_hooks.next() {
+                        check_teardown_registration(&ops, &hook.path, "hook")?;
                         let frame = hook.captured.frame(&hook.path)?;
                         if skip_failed(&frame, entry)? {
                             continue;
@@ -449,6 +454,7 @@ impl Program {
                         if obligation.on_mode != "always" && obligation.on_mode != terminal_kind {
                             continue;
                         }
+                        check_teardown_registration(&ops, &obligation.path, "obligation")?;
                         let frame = obligation.frame.clone();
                         if skip_failed(&frame, entry)? {
                             continue;
@@ -463,10 +469,7 @@ impl Program {
                             continue;
                         }
                         let start = entry.registration_counts();
-                        captured.settled.extend(state.settled.iter().cloned());
-                        captured
-                            .settled_obligations
-                            .extend(state.settled_obligations.iter().cloned());
+                        captured.inherit_settlement(&state);
                         let result = reducer.cleanup(&ops, &path, &mut captured, &mut journal);
                         (frame, start, result)
                     } else {
@@ -763,6 +766,12 @@ impl State {
         Ok(())
     }
 
+    fn inherit_settlement(&mut self, state: &Self) {
+        self.settled.extend(state.settled.iter().cloned());
+        self.settled_obligations
+            .extend(state.settled_obligations.iter().cloned());
+    }
+
     fn frame(&self, path: &str) -> Result<FrameKey> {
         let mut full = match &self.decision_hook {
             Some((hook, trigger))
@@ -880,8 +889,23 @@ impl Checkpoint {
     }
 }
 
-pub(crate) fn check_structural_checkpoint(bytes: &[u8]) -> Result<()> {
-    Checkpoint::decode(bytes).map(drop)
+pub(crate) fn check_structural_checkpoint(
+    bytes: &[u8],
+) -> Result<impl Iterator<Item = (String, &'static str)>> {
+    let checkpoint = Checkpoint::decode(bytes)?;
+    let cleanups = checkpoint
+        .cleanups
+        .into_iter()
+        .map(|cleanup| (cleanup.path, "cleanup"));
+    let obligations = checkpoint
+        .obligations
+        .into_iter()
+        .map(|obligation| (obligation.path, "obligation"));
+    let drain_hooks = checkpoint
+        .drain_hooks
+        .into_iter()
+        .map(|hook| (hook.path, "hook"));
+    Ok(cleanups.chain(obligations).chain(drain_hooks))
 }
 
 fn deserialize_outbox<'de, D: serde::Deserializer<'de>>(
@@ -1054,6 +1078,16 @@ fn check_cleanup_ancestry<'a>(path: &str, mut ops: impl Iterator<Item = Step<'a>
     Ok(())
 }
 
+fn check_teardown_registration(ops: &[Step<'_>], path: &str, expected_op: &str) -> Result<()> {
+    if !ops
+        .iter()
+        .any(|op| op.path == path && op.opcode == expected_op)
+    {
+        return Err(Error::Reference(path.into()));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Reducer<'a> {
     replay: Option<replay::BindingReplay<'a>>,
@@ -1083,10 +1117,7 @@ impl Reducer<'_> {
             entry.restore_registrations(&bytes)?;
         } else if !settled {
             let registrations = entry.registration_counts();
-            captured.settled.extend(state.settled.iter().cloned());
-            captured
-                .settled_obligations
-                .extend(state.settled_obligations.iter().cloned());
+            captured.inherit_settlement(state);
             match self.block(ops, &path, &mut captured, journal) {
                 Ok(Control::Next) => {}
                 Err(error) if error.stops_teardown() => return Err(error),
@@ -1114,6 +1145,7 @@ impl Reducer<'_> {
         captured: &mut State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<()> {
+        check_teardown_registration(ops, path, "cleanup")?;
         match self.block(ops, path, captured, journal)? {
             Control::Next => Ok(()),
             _ => Err(Error::Invalid("workflow cleanup exit")),
@@ -1172,13 +1204,18 @@ impl Reducer<'_> {
                 if state.hook_trigger.is_some() || state.decision_hook.is_some() {
                     continue;
                 }
-                if let Some(replay) = &self.replay
-                    && event == "on_decision_requested"
-                {
-                    replay
-                        .hooks
-                        .borrow_mut()
-                        .push((step.path.into(), state.clone()));
+                if let Some(replay) = &self.replay {
+                    match event {
+                        "on_decision_requested" => replay
+                            .hooks
+                            .borrow_mut()
+                            .push((step.path.into(), state.clone())),
+                        "on_drain" => replay.drain_hooks.borrow_mut().push(DrainHook {
+                            path: step.path.into(),
+                            captured: state.clone(),
+                        }),
+                        _ => {}
+                    }
                 }
                 if let Some(journal) = journal.as_mut() {
                     if event == "on_decision_requested" {
@@ -1228,10 +1265,17 @@ impl Reducer<'_> {
                     });
                 } else if let Some(replay) = &self.replay {
                     let frame = state.frame(step.path)?;
+                    let captured = state.clone();
                     state
                         .obligation_frames
                         .insert(name.to_owned(), frame.clone());
-                    replay.obligations.borrow_mut().push(frame);
+                    replay.obligations.borrow_mut().push(Obligation {
+                        path: step.path.into(),
+                        name: name.into(),
+                        on_mode: on_mode.into(),
+                        frame,
+                        captured,
+                    });
                 }
                 continue;
             }
@@ -2714,6 +2758,7 @@ workflow for_bench {
             effects: &[],
             target: &target,
             obligations: RefCell::new(Vec::new()),
+            drain_hooks: RefCell::new(Vec::new()),
             cleanups: RefCell::new(Vec::new()),
             hooks: RefCell::new(Vec::new()),
         };

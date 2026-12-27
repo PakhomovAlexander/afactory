@@ -695,7 +695,8 @@ fn completed_monitor_epochs_restore_teardown_registrations_after_reopen() {
       hook final_notice on_drain() for watch_pr {
         step deliver = call notify.send@1(recipient: policy.maintainers, message: ev.title, timeout: 30s)
       }"#,
-    );
+    )
+    .replace("max_active_wall: 10m", "max_active_wall: 15m");
     let program = compile_program(dir.path(), &source);
     let pin = default_pin(100_500);
     let inputs = json!({"repo": REPO, "issue_number": 42});
