@@ -1162,6 +1162,7 @@ impl BenchHarnessAdapter<'_> {
         scratch: &Path,
         patch: &[u8],
         deadline: Instant,
+        started: &mut bool,
     ) -> reducer::Result<(BenchmarkTree, Vec<u8>)> {
         let origin = benchmark_commit(&call.arguments["origin_base_sha"])?;
         let base = benchmark_commit(&call.arguments["base_ref"])?;
@@ -1174,6 +1175,7 @@ impl BenchHarnessAdapter<'_> {
         local_git::verify_program(&self.git).map_err(|error| {
             benchmark_file_error(error, "invalid benchmark Git executable", false)
         })?;
+        *started = true;
         let capture_pack = |base| {
             af_source_git::Repo::open(repo, Path::new("/dev/null"))
                 .capture_commit_snapshot_pack(
@@ -1364,7 +1366,7 @@ impl BenchHarnessAdapter<'_> {
         &self,
         call: &Call<'_>,
         effect: &EffectRequest,
-        launch_attempted: &mut bool,
+        started: &mut bool,
     ) -> reducer::Result<Value> {
         if call.pin.kind != DispatchKind::Local
             || call.provider.is_some()
@@ -1451,6 +1453,8 @@ impl BenchHarnessAdapter<'_> {
             local_git::verify_program(&self.git).map_err(|error| {
                 benchmark_file_error(error, "invalid benchmark Git executable", false)
             })?;
+            // A failed or interrupted Git process does not prove a refusal.
+            *started = true;
             let (commit, tree, pack) = af_source_git::Repo::open(&repo, Path::new("/dev/null"))
                 .capture_branch_snapshot_pack(
                     &self.git,
@@ -1494,6 +1498,7 @@ impl BenchHarnessAdapter<'_> {
                 &canonical_call_dir,
                 &bytes,
                 deadline,
+                started,
             )?);
         }
         let repo_mount = ReadOnlyMount::directory(
@@ -1547,7 +1552,7 @@ impl BenchHarnessAdapter<'_> {
                 cand_args.push("--patch");
                 cand_args.push(patch_path);
             }
-            *launch_attempted = true;
+            *started = true;
             let cand_output = ConfinedInvocation {
                 program: candidate_exe,
                 ro_mounts: &cand_ro_mounts,
@@ -1719,7 +1724,7 @@ impl BenchHarnessAdapter<'_> {
         let remaining_timeout = deadline
             .checked_duration_since(Instant::now())
             .ok_or(reducer::Error::Connector(af_connector::Error::TimedOut))?;
-        *launch_attempted = true;
+        *started = true;
         let mut output = self.connector.invoke_with_mounts(
             Invocation {
                 operation: call.operation,
@@ -1919,10 +1924,10 @@ impl BenchHarnessAdapter<'_> {
 
 impl Adapter for BenchHarnessAdapter<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
-        let mut launch_attempted = false;
-        self.dispatch_bench(call, effect, &mut launch_attempted)
+        let mut started = false;
+        self.dispatch_bench(call, effect, &mut started)
             .map_err(|error| {
-                if launch_attempted {
+                if started {
                     error
                 } else {
                     reducer::Error::NotDispatched(Box::new(error))
