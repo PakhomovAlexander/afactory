@@ -279,6 +279,9 @@ impl<'s> Compiler<'s> {
                         operands["filter"] = predicate;
                     }
                     self.emit(&path, "hook", operands, stmt.span)?;
+                    if event.kind == "on_drain" {
+                        nested.deferred_outbox = false;
+                    }
                     let (_, cost, exits) = self.hook_block(&mut nested, &path, body)?;
                     if !self.in_hook
                         && matches!(
@@ -1368,5 +1371,45 @@ impl Coverage {
             || (matches!(ty, Type::Optional(_))
                 && self.values.contains("some")
                 && self.values.contains("null"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn drain_hook_in_parallel_uses_immediate_memory_results() {
+        let compiled = crate::compile(
+            "drain.afl",
+            r#"afl 1
+workflow arm_drain {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2, fail_fast: true) {
+    worker: branch true {
+      true => {
+        hook drained on_drain() for arm_drain {
+          step drain_put = call kv.put(key: frame_key(), value: "drained", timeout: 1m)
+          let drain_version: Int = drain_put.version
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .unwrap();
+        let put = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path.ends_with("/drain_put"))
+            .unwrap();
+        assert_eq!(put.operands["deferred"], serde_json::json!(false));
     }
 }

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Control, Error, Journal, Reducer, Result, State, Step, array, execution, string};
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
-use crate::storage::{DecisionKey, DecisionStatus, Store};
+use crate::storage::{DecisionKey, DecisionStatus, FrameKey, Store};
 
 impl Reducer<'_> {
     pub(super) fn structural_decision(
@@ -150,13 +150,38 @@ impl Reducer<'_> {
         if !entry.decision_hooks.is_empty() {
             // Validate the exact subject and quorum before running hooks. Delay
             // writing the pending record so status cannot expose a partial request.
-            match prepare(entry, false) {
-                Ok(_) => {}
+            let expiry = match prepare(entry, false) {
+                Ok(_) => None,
                 Err(Error::Approval(approval::Error::Unsatisfiable)) => return Ok(None),
+                Err(error @ Error::Approval(approval::Error::PendingExpiry(..))) => Some(error),
                 Err(error) => return Err(error),
-            }
+            };
             for (path, captured) in entry.decision_hooks.clone() {
+                let hook_frame = captured.frame(&path)?;
+                let hook_path = hook_frame
+                    .as_str()
+                    .strip_prefix("fk1:")
+                    .expect("validated frame key");
+                let key = FrameKey::new(format!("{}/$hook/{hook_path}", spec.frame.as_str()))?;
+                let entry = journal.as_mut().expect("decision journal");
+                let saved = entry.store.checkpoint(entry.run_id, &key)?;
+                if expiry.is_some() {
+                    if let Some(bytes) = saved {
+                        entry.restore_registrations(&bytes)?;
+                    }
+                    continue;
+                }
+                let start = entry.registration_counts();
                 self.decision_hook(ops, &path, captured, &spec.frame, &spec.step_id, journal)?;
+                let entry = journal.as_mut().expect("decision journal");
+                if saved.is_none()
+                    && let Some(bytes) = entry.checkpoint_registrations(start)?
+                {
+                    entry.store.record_checkpoint(entry.run_id, &key, &bytes)?;
+                }
+            }
+            if let Some(error) = expiry {
+                return Err(error);
             }
         }
         match prepare(journal.as_mut().expect("decision journal"), true) {
@@ -335,5 +360,25 @@ pub(super) fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
             ))
         }
         _ => Err(Error::Invalid("unsupported decision binding type")),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_git_sha_and_text_sign_as_text() {
+    let sha = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+    let text = json!({"kind": "scalar", "value": "Text"});
+    let union = json!({"kind": "union", "value": [sha, text]});
+    let value = json!("sha1:0123456789abcdef0123456789abcdef01234567");
+    let expected = serde_json::to_vec(&value).unwrap();
+    for arm in [sha, text] {
+        let tagged = afl_ir::binding::tagged(&arm, value.clone());
+        let engine = encode(&union, &tagged).unwrap().signing_bytes().unwrap();
+        let shared = afl_ir::binding::encode_v3(&union, &tagged).unwrap();
+        assert_eq!(
+            afl_ir::binding::canonical(&shared).unwrap().as_bytes(),
+            engine.as_slice()
+        );
+        assert_eq!(engine, expected);
     }
 }

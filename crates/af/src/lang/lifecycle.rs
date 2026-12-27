@@ -181,6 +181,8 @@ type Result<T> = std::result::Result<T, Failure>;
 pub(super) struct Failure {
     exit: i32,
     pub(super) message: String,
+    /// The host could not read or write a file. Nothing it holds was refused.
+    unavailable: bool,
 }
 
 impl Failure {
@@ -196,6 +198,17 @@ fn refused(error: impl ToString) -> Failure {
     Failure {
         exit: 3,
         message: error.to_string(),
+        unavailable: false,
+    }
+}
+
+/// Refuse what a file is or holds, and report every other error as an unavailable host.
+fn io_failure(error: io::Error) -> Failure {
+    let refusal = error.kind() == io::ErrorKind::InvalidData
+        || error.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32);
+    Failure {
+        unavailable: !refusal,
+        ..refused(error)
     }
 }
 
@@ -203,6 +216,7 @@ fn invalid(error: impl ToString) -> Failure {
     Failure {
         exit: 1,
         message: error.to_string(),
+        unavailable: false,
     }
 }
 
@@ -271,7 +285,7 @@ fn text(reader: impl Read) -> Result<String> {
     reader
         .take(DOCUMENT_LIMIT + 1)
         .read_to_string(&mut value)
-        .map_err(refused)?;
+        .map_err(io_failure)?;
     if value.len() as u64 > DOCUMENT_LIMIT {
         return Err(refused("AFL document exceeds the input size limit"));
     }
@@ -284,8 +298,8 @@ fn open_regular(path: &Path) -> Result<fs::File> {
         .read(true)
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(path)
-        .map_err(refused)?;
-    if !file.metadata().map_err(refused)?.is_file() {
+        .map_err(io_failure)?;
+    if !file.metadata().map_err(io_failure)?.is_file() {
         return Err(refused("expected a regular AFL file"));
     }
     Ok(file)
@@ -361,7 +375,7 @@ impl State {
         open_regular(&self.object(kind, id)?)?
             .take(DOCUMENT_LIMIT + 1)
             .read_to_end(&mut bytes)
-            .map_err(refused)?;
+            .map_err(io_failure)?;
         if bytes.len() as u64 > DOCUMENT_LIMIT {
             return Err(refused("AFL document exceeds the input size limit"));
         }
@@ -402,9 +416,15 @@ impl LoadedPin {
             return Err(invalid("expected an .afl source file"));
         }
         let lock = expected_closure.map_or(LockMode::Require, LockMode::Pinned);
-        let loaded = package::load(&source, lock).map_err(|error| Failure {
-            exit: super::load_exit(&error),
-            message: error.to_string(),
+        let loaded = package::load(&source, lock).map_err(|error| {
+            let (exit, message) = (super::load_exit(&error), error.to_string());
+            let unavailable =
+                matches!(error, super::LoadError::Source(error) if io_failure(error).unavailable);
+            Failure {
+                exit,
+                message,
+                unavailable,
+            }
         })?;
         let env_bytes = read_text(&env)?;
         let trust_bytes = read_text(&trust)?;
@@ -531,7 +551,7 @@ impl LoadedPin {
             Some(&pin.closure_digest),
             verify_trust,
         )
-        .map_err(|error| refused(error.message))?;
+        .map_err(|error| Failure { exit: 3, ..error })?;
         if loaded.pin != pin {
             return Err(refused(
                 "source, closure, environment, trust or policy differs from the pin",
@@ -890,6 +910,7 @@ impl<'a> Status<'a> {
             return Err(Failure {
                 exit: 1,
                 message: String::new(),
+                unavailable: false,
             });
         }
         Ok(())

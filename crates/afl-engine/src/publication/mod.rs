@@ -439,6 +439,7 @@ impl Publication<'_> {
                 if pr.number != number
                     || pr.subject.repository != subject.repository
                     || pr.subject.base_branch != subject.base_branch
+                    || !pr.open
                 {
                     return Err(Error::WrongPullRequest);
                 }
@@ -485,8 +486,34 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         remote: &mut impl Remote,
     ) -> Result<PreparedDecision> {
-        let spec = self.bind_decision(store, spec, admission, remote, &|| Ok(()))?;
-        Ok(approval::prepare(store, &spec, admission)?)
+        let recorded = matches!(self.target, Target::Merge { .. })
+            && store
+                .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+                .is_some();
+        let (spec, pr) = self
+            .bind_decision(store, spec, admission, remote, &|| Ok(()))
+            .map_err(|error| {
+                if recorded {
+                    binding_error(error)
+                } else {
+                    error
+                }
+            })?;
+        let prepared = recorded
+            .then(|| -> Result<_> {
+                let prepared = approval::prepare(store, &spec, admission)?;
+                let (_, status) = approval::inspect(store, &prepared.key()?)?;
+                prepared.check_pending_expiry(&status, admission.now_ms)?;
+                Ok(prepared)
+            })
+            .transpose()?;
+        if let Some(pr) = &pr {
+            remote.check_merge(pr)?;
+        }
+        Ok(match prepared {
+            Some(prepared) => prepared,
+            None => approval::prepare(store, &spec, admission)?,
+        })
     }
 
     /// Prepare a lifecycle decision, preserving its original expiry on resume.
@@ -500,9 +527,40 @@ impl Publication<'_> {
         timing: &PublicationTiming<'_>,
     ) -> Result<PreparedDecision> {
         let initial = timing.sample()?;
-        let spec = self.bind_decision(store, spec, &initial.admission(), remote, &|| {
-            timing.sample().map(drop)
-        })?;
+        let recorded = matches!(self.target, Target::Merge { .. })
+            && store
+                .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+                .is_some();
+        let (spec, pr) = self
+            .bind_decision(store, spec, &initial.admission(), remote, &|| {
+                timing.sample().map(drop)
+            })
+            .map_err(|error| {
+                if recorded {
+                    binding_error(error)
+                } else {
+                    error
+                }
+            })?;
+        if let Some(pr) = &pr {
+            if recorded {
+                // Read the recorded binding and expiry before checking merge readiness.
+                let sample = timing.sample()?;
+                if let Target::Merge { report, .. } = self.target {
+                    report.check_opening_authority(&sample)?;
+                }
+                approval::prepare_relative(
+                    store,
+                    spec.clone(),
+                    &sample.admission(),
+                    sample.observed_utc_ms,
+                    ttl_ms,
+                    false,
+                )?;
+            }
+            remote.check_merge(pr)?;
+            timing.sample()?;
+        }
         let sample = timing.sample()?;
         if let Target::Merge { report, .. } = self.target {
             report.check_opening_authority(&sample)?;
@@ -524,19 +582,12 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         remote: &mut impl Remote,
         check_clock: &dyn Fn() -> Result<()>,
-    ) -> Result<DecisionSpec> {
+    ) -> Result<(DecisionSpec, Option<PullRequest>)> {
         let run = approval::requester::read_root_run(store, &spec.run_id, admission.trust)?;
         let current = self.current(store, &run, admission, remote)?;
         check_clock()?;
         self.check_base(remote)?;
         check_clock()?;
-        if let Some(pr) = &current.pr {
-            if !pr.open {
-                return Err(Error::WrongPullRequest);
-            }
-            remote.check_merge(pr)?;
-            check_clock()?;
-        }
         let choice = if current.pr.is_some() {
             "merge"
         } else {
@@ -553,7 +604,7 @@ impl Publication<'_> {
                 .filter(|p| policy.sole_operator.as_ref() != Some(p)),
         );
         spec.consumer = current.consumer;
-        Ok(spec)
+        Ok((spec, current.pr))
     }
 
     fn check_base(&self, remote: &mut impl Remote) -> Result<()> {
@@ -573,18 +624,21 @@ impl Publication<'_> {
     ) -> Result<()> {
         let run =
             approval::requester::read_root_run(store, &prepared.key()?.run_id, admission.trust)?;
-        let binding_error = |error| match error {
-            Error::BaseMoved
-            | Error::HeadMoved
-            | Error::WrongPullRequest
-            | Error::Invalid("gate evidence") => approval::Error::Binding.into(),
-            error => error,
-        };
         let current = self
             .current(store, &run, admission, remote)
             .map_err(binding_error)?;
         self.check_base(remote).map_err(binding_error)?;
         check_consumer(prepared, &current, &run, admission)
+    }
+}
+
+fn binding_error(error: Error) -> Error {
+    match error {
+        Error::BaseMoved
+        | Error::HeadMoved
+        | Error::WrongPullRequest
+        | Error::Invalid("gate evidence") => approval::Error::Binding.into(),
+        error => error,
     }
 }
 
@@ -790,26 +844,27 @@ impl Publication<'_> {
         }
 
         timing.sample()?;
-        let current = self.current(store, &run, admission, remote)?;
+        let current = self
+            .current(store, &run, admission, remote)
+            .map_err(binding_error)?;
         timing.sample()?;
-        self.check_base(remote)?;
-        timing.sample()?;
-        let merge_actor = if let Some(pr) = &current.pr {
-            if !pr.open {
-                return Err(Error::WrongPullRequest);
-            }
-            remote.check_merge(pr)?;
-            timing.sample()?;
-            remote.merge_identity()?
-        } else {
-            None
-        };
+        self.check_base(remote).map_err(binding_error)?;
+        let preflight = timing.sample()?;
 
         let check_pending_expiry = |store: &Store, now_ms| -> Result<()> {
             let (_, status) = store
                 .decision(approval.key)?
                 .ok_or(approval::Error::Binding)?;
             Ok(prepared.check_pending_expiry(&status, now_ms)?)
+        };
+        let merge_actor = if let Some(pr) = &current.pr {
+            check_consumer(&prepared, &current, &run, &preflight.admission())?;
+            check_pending_expiry(store, preflight.now_ms)?;
+            remote.check_merge(pr)?;
+            timing.sample()?;
+            remote.merge_identity()?
+        } else {
+            None
         };
         let check = |store: &Store, sample: &LiveAdmission<'_>| -> Result<()> {
             let admission = sample.admission();

@@ -665,7 +665,7 @@ subflow ready() -> Bool { emit true }
 workflow inherited_filter {
   inputs { original: Identifier, items: List<Text> }
   limits { max_wall: 5m, max_active_wall: 5m }
-  hook stopping on_step_complete(run.id != in.original) for inherited_filter {
+  hook stopping on_step_complete(in.original != "unmatched") for inherited_filter {
     step trap = for item in in.items acc kept: Text = "" with (max_items: 1) {
       emit kept + item
     }
@@ -689,7 +689,7 @@ workflow inherited_filter {
     ))
     .unwrap();
     for (source, target, matched) in [("first", "second", false), ("third", "fourth", true)] {
-        let original = if matched { target } else { source };
+        let original = if matched { "matched" } else { "unmatched" };
         let expect = |result: Result<Outcome, Error>| {
             if matched {
                 assert!(matches!(
@@ -884,6 +884,11 @@ workflow run_label {{
         from_step: "read_again",
         active_fence: None,
     };
+    let dry_run = input.verify_for_target(&store, "target").unwrap_err();
+    assert!(
+        matches!(&dry_run, MigrationError::PinIncompatible(detail) if detail.contains(expected)),
+        "{dry_run}"
+    );
     let err = execute_cutover(
         &mut store,
         &request,
@@ -897,6 +902,98 @@ workflow run_label {{
         "{err}"
     );
     assert!(store.run("target").unwrap().is_none());
+}
+
+#[test]
+fn cutover_rejects_a_changed_run_id_in_the_copied_prefix() {
+    let error = cutover_with_run_metadata("run.id", true).unwrap_err();
+    assert!(matches!(error, MigrationError::PrefixDivergence { step, .. } if step == "saved"));
+    assert_eq!(
+        cutover_with_run_metadata("run.started_by", true)
+            .unwrap()
+            .copied_checkpoints,
+        1
+    );
+}
+
+#[test]
+fn cutover_uses_explicit_inputs_without_an_execution_declaration() {
+    assert_eq!(
+        cutover_with_run_metadata("run.requested_by", false)
+            .unwrap()
+            .copied_checkpoints,
+        1
+    );
+}
+
+fn cutover_with_run_metadata(
+    reference: &str,
+    with_execution: bool,
+) -> Result<afl_engine::migration::CutoverCommitResult, MigrationError> {
+    let (_dir, mut store) = make_store();
+    let source_text = format!(
+        r#"afl 1
+workflow run_metadata {{
+  inputs {{ who: Principal = run.started_by }}
+  let saved = {reference}
+  let read_again = {{ prior: saved, explicit: in.who }}
+  outputs {{ result: read_again }}
+}}
+"#,
+    );
+    let ir = afl_ir::compile("metadata.afl", &source_text).unwrap().ir;
+    let mut fixture = AdmittedFixture::new(&ir.workflow_id);
+    fixture.inputs = json!({"who": "principal:explicit@example.test"});
+    let pin = fixture.pin(&ir);
+    let source = fixture.run(&ir, &pin, "source");
+    let target = fixture.run(&ir, &pin, "target");
+    fixture.admit(&mut store, &source);
+    let saved = if reference == "run.id" {
+        "source"
+    } else {
+        ACTOR
+    };
+    store
+        .record_checkpoint(
+            &source.run_id,
+            &FrameKey::new("fk1:saved").unwrap(),
+            &fetch_checkpoint(saved),
+        )
+        .unwrap();
+    let attested = if with_execution {
+        fixture.source(&source)
+    } else {
+        SourceExecution::bindings_only(
+            &source,
+            &fixture.inputs,
+            &fixture.empty,
+            &fixture.empty,
+            fixture.trust.owners(),
+            None,
+        )
+    };
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: source.run_id.clone(),
+        target_run_id: target.run_id.clone(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "read_again".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: &source.run_id,
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(attested),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: &request.from_step,
+        active_fence: None,
+    };
+    execute_cutover(&mut store, &request, &input, fixture.target(&target), 100)
 }
 
 #[test]
@@ -2856,5 +2953,144 @@ signature = "ed25519:{signature}"
     assert_eq!(
         store.checkpoint("run-3", &eval_frame).unwrap().as_deref(),
         Some(checkpoint_bytes.as_slice())
+    );
+}
+
+#[test]
+fn cutover_reconciles_a_launched_union_argument() {
+    use afl_engine::reducer::{
+        Result,
+        execution::{Adapter, Call, ClockSample, Host, Observation},
+        reconcile_cutover_effects,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    struct UnionHost<'a> {
+        fixture: &'a AdmittedFixture,
+        cancelled: AtomicBool,
+    }
+    impl Host for UnionHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.fixture.trust
+        }
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: self.fixture.execution.origin.clone(),
+                observed_utc_ms: 0,
+            })
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancelled
+        }
+        fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            Ok((self, &self.fixture.execution.operations[call.operation]))
+        }
+        fn authorize(&self, _: &RunContext, _: &Call<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl Adapter for UnionHost<'_> {
+        fn dispatch(&self, _: &Call<'_>, _: &EffectRequest) -> Result<Value> {
+            panic!("cutover redispatched the call");
+        }
+        fn reconcile(&self, call: &Call<'_>, _: &EffectRequest) -> Result<Observation> {
+            assert_eq!(call.arguments["cmd"]["type"]["value"], "Int");
+            assert_eq!(call.arguments["cmd"]["value"], 7);
+            Ok(Observation::Completed(json!("done")))
+        }
+    }
+
+    let (dir, mut store) = make_store();
+    let mut ir = afl_ir::compile(
+        "union_replay.afl",
+        r#"afl 1
+workflow union_replay {
+  inputs { repo: Text }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  let saved: Int | Text = 7
+  let fetch = saved
+  let publish = true
+  outputs { result: fetch, ready: publish }
+}
+"#,
+    )
+    .unwrap()
+    .ir;
+    let opcode = ir.opcodes.iter_mut().find(|op| op.path == "fetch").unwrap();
+    opcode.op = "call".into();
+    opcode.operands = json!({
+        "operation": FETCH,
+        "args": {"cmd": {"expression": {"ref": "saved"}, "ty": {
+            "kind": "union", "value": [
+                {"kind": "scalar", "value": "Int"}, {"kind": "scalar", "value": "Text"}
+            ]
+        }}},
+        "timing": {"timeout_ms": 100},
+        "result_type": {"kind": "scalar", "value": "Text"}
+    });
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+    let fixture = AdmittedFixture::new(&ir.workflow_id);
+    let pin = fixture.pin(&ir);
+    let run = fixture.run(&ir, &pin, "source");
+    fixture.admit(&mut store, &run);
+    let mut effect = fetch_effect(&run.run_id, &pin, &ir, "unused");
+    let mut binding: Value = serde_json::from_slice(&effect.consumer.args_jcs).unwrap();
+    binding["business_args"]["cmd"] = json!({"$i64": "7"});
+    effect.consumer.args_jcs = af_contracts::canonical_json::canonicalize(&binding).unwrap();
+    assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+    // The process stopped after it launched the call and before it recorded a result.
+    rusqlite::Connection::open(dir.path().join("afl-store.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO operation_attempts
+                 (authority_id, effect_id, run_id, cost_microusd, tokens,
+                  reserved_cost_microusd, reserved_tokens, launched)
+             VALUES (?1, ?2, ?3, 0, 0, 0, 0, 1)",
+            (
+                &effect.key.authority_instance_id,
+                &effect.key.effect_id,
+                &effect.run_id,
+            ),
+        )
+        .unwrap();
+
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: run.run_id.clone(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let source = fixture.source(&run);
+    let input = VerificationInput {
+        source_run_id: &run.run_id,
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(source),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: &request.from_step,
+        active_fence: None,
+    };
+    let target = fixture.run(&ir, &pin, "target");
+    let pending = begin_cutover(&mut store, &request, &input, &fixture.target(&target), 0).unwrap();
+    let active =
+        enter_reconciling(&mut store, "migration", "owner", pending.fence_epoch, 0).unwrap();
+    let host = UnionHost {
+        fixture: &fixture,
+        cancelled: AtomicBool::new(false),
+    };
+    reconcile_cutover_effects(&ir, &mut store, &active, &source, &pin.bytes, &host).unwrap();
+    assert_eq!(
+        store.effect(&effect.key).unwrap().unwrap().1,
+        EffectState::Completed(br#""done""#.to_vec())
     );
 }

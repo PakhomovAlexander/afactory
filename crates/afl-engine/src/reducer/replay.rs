@@ -1,19 +1,24 @@
 //! Read-only source binding replay for migration. The normal reducer walks the
 //! original control flow and captures hook state at registration.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::LazyLock};
 
 use afl_ir::{Ir, OwnerGroups};
+use serde_json::Value;
 
 use super::{
     Checkpoint, Cleanup, Control, DrainHook, Error, Obligation, Program, Reducer, Result,
-    RunBinding, State, Step, check_teardown_registration, effects::inline_approval,
-    execution::AdmittedExecution, is_step_hook_event, read_step_hook_filter,
-    record_teardown_failure, step_hook_in_scope, terminal_kind,
+    RunBinding, State, Step, check_teardown_registration, decision_request_trigger,
+    effects::inline_approval,
+    execution::{AdmittedExecution, ExecutionPolicy},
+    is_step_hook_event, read_step_hook_filter, record_teardown_failure, step_hook_in_scope,
+    terminal_kind,
 };
 use crate::{
     approval, publication,
-    storage::{EffectRequest, EffectState, FrameKey, RunEffectRecord, Store},
+    storage::{
+        Allowance, ClockEvidence, EffectRequest, EffectState, FrameKey, RunEffectRecord, Store,
+    },
 };
 
 pub(crate) const VERIFY_GOAL: &str = "@af/review@1.verify_goal@1";
@@ -38,6 +43,7 @@ pub(super) struct BindingReplay<'a> {
     pub(super) drain_hooks: RefCell<Vec<DrainHook>>,
     pub(super) cleanups: RefCell<Vec<Cleanup>>,
     pub(super) hooks: RefCell<Vec<(String, String, State)>>,
+    pub(super) arguments: RefCell<Option<Value>>,
 }
 
 impl BindingReplay<'_> {
@@ -95,7 +101,49 @@ impl BindingReplay<'_> {
     }
 }
 
-impl SourceExecution<'_> {
+static BINDINGS_ONLY: LazyLock<ExecutionPolicy> = LazyLock::new(|| ExecutionPolicy {
+    origin: ClockEvidence {
+        boot_id: String::new(),
+        boot_ms: 0,
+        utc_lower_ms: 0,
+        utc_upper_ms: 0,
+    },
+    max_slew_ppm: 0,
+    run_ceiling: Allowance {
+        cost_microusd: 0,
+        tokens: 0,
+    },
+    operations: Default::default(),
+    providers: Default::default(),
+});
+
+impl<'a> SourceExecution<'a> {
+    /// Supply authenticated workflow bindings for a source with no execution declaration.
+    pub fn bindings_only(
+        run: &'a approval::RunContext,
+        inputs: &'a Value,
+        policy: &'a Value,
+        env: &'a Value,
+        owners: &'a OwnerGroups,
+        inputs_bytes: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            binding: AdmittedExecution {
+                run,
+                inputs,
+                policy,
+                env,
+                execution: &BINDINGS_ONLY,
+            },
+            owners,
+            inputs_bytes,
+        }
+    }
+
+    pub(crate) fn has_execution(&self) -> bool {
+        !std::ptr::eq(self.binding.execution, &*BINDINGS_ONLY)
+    }
+
     pub(crate) fn check_consumer(
         &self,
         store: &Store,
@@ -103,9 +151,22 @@ impl SourceExecution<'_> {
         effects: &[RunEffectRecord],
         target: &EffectRequest,
     ) -> Result<()> {
+        self.replay_arguments(store, ir, effects, target).map(drop)
+    }
+
+    pub(super) fn replay_arguments(
+        &self,
+        store: &Store,
+        ir: &Ir,
+        effects: &[RunEffectRecord],
+        target: &EffectRequest,
+    ) -> Result<Value> {
         let binding = self.binding;
         let run = binding.run;
-        if approval::recorded_run(store, &run.run_id)? != *run || run.workflow != ir.workflow_id {
+        if !self.has_execution()
+            || approval::recorded_run(store, &run.run_id)? != *run
+            || run.workflow != ir.workflow_id
+        {
             return Err(Error::PinMismatch);
         }
         let canonical_inputs;
@@ -140,9 +201,16 @@ impl SourceExecution<'_> {
                 drain_hooks: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
                 hooks: RefCell::new(Vec::new()),
+                arguments: RefCell::new(None),
             }),
         };
-        reducer.replay_to_consumer(&ops, &mut state)
+        reducer.replay_to_consumer(&ops, &mut state)?;
+        reducer
+            .replay
+            .expect("binding replay")
+            .arguments
+            .into_inner()
+            .ok_or(Error::Invalid("missing replayed source call arguments"))
     }
 }
 
@@ -165,11 +233,18 @@ impl Reducer<'_> {
         // Follow the order of `Program::reduce`: a body can register more teardown work.
         loop {
             let result = if let Some(DrainHook { path, mut captured }) = drain_hooks.next() {
-                check_teardown_registration(ops, &path, "hook")?;
-                let filter = ops
+                let hook = ops
                     .iter()
-                    .find(|op| op.path == path)
-                    .map(|op| &op.operands["filter"])
+                    .find(|op| op.path == path && op.opcode == "hook")
+                    .ok_or_else(|| Error::Reference(path.clone()))?;
+                if !hook.operands["target"].is_null()
+                    && hook.operands["target"] != replay.source.binding.run.workflow
+                {
+                    continue;
+                }
+                let filter = hook
+                    .operands
+                    .get("filter")
                     .filter(|filter| !filter.is_null());
                 let fires = match filter {
                     Some(filter) => self.eval(filter, &captured).map(|value| value == true),
@@ -277,7 +352,8 @@ impl Reducer<'_> {
             if step.opcode != "call" {
                 return Err(Error::Invalid("source effect opcode"));
             }
-            self.replay_call(replay, ops, step, state, replay.target)?;
+            *replay.arguments.borrow_mut() =
+                Some(self.replay_call(replay, ops, step, state, replay.target)?);
             return Err(Error::Invalid(REACHED_CALL));
         }
 
@@ -285,7 +361,7 @@ impl Reducer<'_> {
         // Descend only into containers that can enclose the exact runtime frame.
         if let Some(tail) = target.strip_prefix(frame.as_str()) {
             let hook = tail.split_once("/$hook/").and_then(|(suffix, body)| {
-                if suffix.is_empty() && step.opcode == "decide" {
+                if suffix.is_empty() && decision_request_trigger(step.opcode, step.operands) {
                     return Some(("on_decision_requested", body));
                 }
                 let event = suffix.strip_prefix("/$")?;
@@ -431,7 +507,7 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         effect: &EffectRequest,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let mut nested = state.clone();
         nested.path = step.path.into();
         if self
@@ -473,6 +549,7 @@ impl Reducer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reducer::Outcome;
     use crate::{
         approval::encoding::{canonical, hash},
         reducer::execution::{AdmittedExecution, ExecutionPolicy},
@@ -559,15 +636,17 @@ signature = "ed25519:{signature}"
 
     #[test]
     fn migration_verifies_a_completed_obligation_effect() {
-        verify_teardown_effect(false);
+        for on in ["error", "cancel", "escalate"] {
+            verify_teardown_effect(false, on);
+        }
     }
 
     #[test]
     fn migration_verifies_a_completed_drain_effect() {
-        verify_teardown_effect(true);
+        verify_teardown_effect(true, "error");
     }
 
-    fn verify_teardown_effect(drain: bool) {
+    fn verify_teardown_effect(drain: bool, on: &str) {
         use crate::migration::{MigrationError, VerificationInput, verify_migration};
 
         let trust = teardown_trust();
@@ -583,9 +662,20 @@ signature = "ed25519:{signature}"
         } else {
             (
                 "obligation",
-                json!({"name": "notice", "on": "error"}),
+                json!({"name": "notice", "on": on}),
                 "fk1:chosen/body/notice/when_pending/body/ping",
             )
+        };
+        let ending = match on {
+            "cancel" => {
+                json!({"path": "fail", "op": "abort", "operands": {"expression": {"literal": "stop"}}})
+            }
+            "escalate" => {
+                json!({"path": "fail", "op": "escalate", "operands": {"expression": {"literal": "stop"}}})
+            }
+            _ => {
+                json!({"path": "fail", "op": "let", "operands": {"expression": {"ref": "main_failure"}}})
+            }
         };
         let mut ir = afl_ir::compile(
             "teardown.afl",
@@ -619,7 +709,7 @@ signature = "ed25519:{signature}"
             }},
             {"path": "chosen/body/notice/when_pending/body/witness", "op": "let", "operands": {"expression": {"literal": true}}},
             {"path": "later", "op": "let", "operands": {"expression": {"literal": true}}},
-            {"path": "fail", "op": "let", "operands": {"expression": {"ref": "main_failure"}}}
+            ending
         ]))
         .unwrap();
         ir.ir_digest.clear();
@@ -703,10 +793,13 @@ signature = "ed25519:{signature}"
             revoked: &revoked,
             now_ms: 0,
         };
-        assert!(matches!(
-            program.replay_admitted(&mut store, &run.run_id, &empty, &empty, &empty, &admission),
-            Err(Error::Reference(name)) if name == "main_failure"
-        ));
+        let outcome =
+            program.replay_admitted(&mut store, &run.run_id, &empty, &empty, &empty, &admission);
+        match on {
+            "cancel" => assert_eq!(outcome.unwrap(), Outcome::Cancelled("stop".into())),
+            "escalate" => assert_eq!(outcome.unwrap(), Outcome::Escalated("stop".into())),
+            _ => assert!(matches!(outcome, Err(Error::Reference(name)) if name == "main_failure")),
+        }
         let branch = store
             .checkpoint(&run.run_id, &FrameKey::new("fk1:chosen").unwrap())
             .unwrap()
@@ -770,6 +863,39 @@ signature = "ed25519:{signature}"
         );
 
         let notice = "chosen/body/notice";
+        if drain {
+            let source = input.source_execution.unwrap();
+            let mut replay_ir: Ir =
+                serde_json::from_value(serde_json::to_value(ir).unwrap()).unwrap();
+            replay_ir
+                .opcodes
+                .iter_mut()
+                .find(|op| op.path == notice)
+                .unwrap()
+                .operands["target"] = json!("other");
+            assert!(matches!(
+                source.check_consumer(&store, &replay_ir, &[], &request),
+                Err(Error::Reference(name)) if name == "main_failure"
+            ));
+
+            replay_ir.opcodes = serde_json::from_value(json!([
+                {"path": "notice", "op": "hook", "operands": {
+                    "event": "on_decision_requested", "target": "issue", "workflow": "teardown"
+                }},
+                {"path": "notice/probe", "op": "let", "operands": {}},
+                {"path": "issue", "op": "grant", "operands": {"authority": {"all_of": ["owners"]}}}
+            ]))
+            .unwrap();
+            let grant_target = EffectRequest {
+                frame: FrameKey::new("fk1:issue/$hook/notice/probe").unwrap(),
+                ..request.clone()
+            };
+            // The opcode error proves replay reached the target inside the grant's hook.
+            assert!(matches!(
+                source.check_consumer(&store, &replay_ir, &[], &grant_target),
+                Err(Error::Invalid("source effect opcode"))
+            ));
+        }
         let mut target_ir: Ir = serde_json::from_value(serde_json::to_value(ir).unwrap()).unwrap();
         for removed in [false, true] {
             if removed {
@@ -830,13 +956,14 @@ signature = "ed25519:{signature}"
         let registration = FrameKey::new(format!("fk1:{notice}")).unwrap();
         if !drain {
             store
-                .register_obligation("unverified", "notice", &registration, "error")
+                .register_obligation("unverified", "notice", &registration, on)
                 .unwrap();
         }
-        assert!(matches!(
-            target_program.resume(&mut store, "unverified"),
-            Err(Error::Reference(path)) if path == notice
-        ));
+        let outcome = target_program.resume(&mut store, "unverified");
+        assert!(
+            matches!(&outcome, Err(Error::Reference(path)) if path == notice),
+            "{on}: {outcome:?}"
+        );
         if !drain {
             assert_eq!(
                 store
@@ -1154,6 +1281,7 @@ workflow fold_replay {
                 } else {
                     Vec::new()
                 }),
+                arguments: RefCell::new(None),
             }),
         };
         let result = reducer.replay_to_consumer(&ops, &mut state);

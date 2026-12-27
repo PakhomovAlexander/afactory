@@ -35,6 +35,10 @@ use expression::{array, boolean};
 pub use replay::SourceExecution;
 pub(crate) use replay::VERIFY_GOAL;
 
+pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
+    opcode == "decide" || opcode == "grant" && !operands["authority"]["all_of"].is_null()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid {0} in AFL execution")]
@@ -451,7 +455,7 @@ impl Program {
         }
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let teardown_frame = FrameKey::new(TEARDOWN_FAILURE_FRAME)?;
-        let mut saved_failure = store
+        let saved_failure = store
             .checkpoint(run_id, &teardown_frame)?
             .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
             .transpose()?;
@@ -467,26 +471,44 @@ impl Program {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
         });
         let reducer = Reducer::default();
         let mut first_failure = None;
+        let mut failures = Vec::new();
         let result = match reducer.block(&ops, "", &mut state, &mut journal) {
             Err(error) if error.stops_teardown() => Err(error),
             terminal => (|| {
                 let terminal_kind = terminal_kind(&terminal);
                 let drain_frame = FrameKey::new("fk1:$drain")?;
-                let mut skip_failed =
-                    |frame: &FrameKey, entry: &mut Journal<'_, '_>| -> Result<bool> {
-                        if let Some((saved_frame, _, registrations)) = &mut saved_failure
-                            && *saved_frame == *frame
-                        {
-                            if let Some(bytes) = registrations.take() {
-                                entry.restore_registrations(&bytes)?;
-                            }
-                            return Ok(true);
-                        }
-                        Ok(false)
+                let mut handled_failures = BTreeSet::new();
+                let skip_failed = |frame: &FrameKey,
+                                   entry: &mut Journal<'_, '_>,
+                                   handled: &mut BTreeSet<FrameKey>|
+                 -> Result<bool> {
+                    if handled.contains(frame) {
+                        return Ok(true);
+                    }
+                    let Some((saved_frame, _, registrations)) = &saved_failure else {
+                        return Ok(false);
                     };
+                    let registrations = if saved_frame == frame {
+                        registrations.clone()
+                    } else if let Some(bytes) = entry
+                        .store
+                        .checkpoint(run_id, &teardown_failure_key(frame)?)?
+                    {
+                        serde_json::from_slice(&bytes)?
+                    } else {
+                        return Ok(false);
+                    };
+                    if let Some(bytes) = registrations {
+                        entry.restore_registrations(&bytes)?;
+                    }
+                    handled.insert(frame.clone());
+                    Ok(true)
+                };
+                journal.as_mut().expect("run journal").in_teardown = true;
                 let mut drain_hooks =
                     std::mem::take(&mut journal.as_mut().expect("run journal").drain_hooks)
                         .into_iter();
@@ -495,7 +517,7 @@ impl Program {
                     let (frame, start, result) = if let Some(hook) = drain_hooks.next() {
                         check_teardown_registration(&ops, &hook.path, "hook")?;
                         let frame = hook.captured.frame(&hook.path)?;
-                        if skip_failed(&frame, entry)? {
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
                             continue;
                         }
                         let start = entry.registration_counts();
@@ -519,7 +541,7 @@ impl Program {
                         }
                         check_teardown_registration(&ops, &obligation.path, "obligation")?;
                         let frame = obligation.frame.clone();
-                        if skip_failed(&frame, entry)? {
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
                             continue;
                         }
                         let start = entry.registration_counts();
@@ -528,7 +550,7 @@ impl Program {
                         (frame, start, result)
                     } else if let Some(Cleanup { path, mut captured }) = entry.cleanups.pop() {
                         let frame = captured.frame(&path)?;
-                        if skip_failed(&frame, entry)? {
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
                             continue;
                         }
                         let start = entry.registration_counts();
@@ -542,11 +564,14 @@ impl Program {
                         if error.stops_teardown() {
                             return Err(error);
                         }
-                        if first_failure.is_none() {
-                            let entry = journal.as_mut().expect("run journal");
-                            let registrations = entry.checkpoint_registrations(start)?;
-                            first_failure = Some((frame, error, registrations));
-                        }
+                        let entry = journal.as_mut().expect("run journal");
+                        failures.push((
+                            frame.clone(),
+                            error.to_string(),
+                            entry.checkpoint_registrations(start)?,
+                        ));
+                        handled_failures.insert(frame);
+                        first_failure.get_or_insert(error);
                     }
                 }
                 let control = terminal?;
@@ -557,7 +582,7 @@ impl Program {
                             message: message.clone(),
                         });
                     }
-                    if let Some((_, error, _)) = first_failure.take() {
+                    if let Some(error) = first_failure {
                         return Err(error);
                     }
                 }
@@ -566,18 +591,23 @@ impl Program {
         };
         if let Err(error) = &result
             && error.stops_teardown()
-            && saved_failure.is_none()
-            && let Some((frame, failure, registrations)) = first_failure
         {
-            journal
-                .as_mut()
-                .expect("run journal")
-                .store
-                .record_checkpoint(
-                    run_id,
-                    &teardown_frame,
-                    &serde_json::to_vec(&(frame, failure.to_string(), registrations))?,
-                )?;
+            // Only an interrupted teardown must remember which frames trapped.
+            let store = &mut *journal.as_mut().expect("run journal").store;
+            for (index, (frame, message, registrations)) in failures.iter().enumerate() {
+                let (key, bytes) = if index == 0 && saved_failure.is_none() {
+                    (
+                        teardown_frame.clone(),
+                        serde_json::to_vec(&(frame, message, registrations))?,
+                    )
+                } else {
+                    (
+                        teardown_failure_key(frame)?,
+                        serde_json::to_vec(registrations)?,
+                    )
+                };
+                store.record_checkpoint(run_id, &key, &bytes)?;
+            }
         }
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
@@ -776,6 +806,10 @@ fn reads_run(expression: &Value) -> bool {
     any_reference(expression, &|path| {
         path == "run" || path.starts_with("run.")
     })
+}
+
+pub(crate) fn reads_run_id(expression: &Value) -> bool {
+    any_reference(expression, &|path| matches!(path, "run" | "run.id"))
 }
 
 fn any_reference(expression: &Value, matches: &impl Fn(&str) -> bool) -> bool {
@@ -1014,6 +1048,14 @@ const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
 const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@7";
 pub(crate) const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
 
+fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
+    let path = frame
+        .as_str()
+        .strip_prefix("fk1:")
+        .expect("validated frame key");
+    Ok(FrameKey::new(format!("{TEARDOWN_FAILURE_FRAME}/{path}"))?)
+}
+
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
         let checkpoint: Self = serde_json::from_slice(bytes)?;
@@ -1061,20 +1103,20 @@ impl Checkpoint {
 
 pub(crate) fn check_structural_checkpoint(
     bytes: &[u8],
-) -> Result<impl Iterator<Item = (String, &'static str)>> {
+) -> Result<impl Iterator<Item = (String, &'static str, Option<FrameKey>)>> {
     let checkpoint = Checkpoint::decode(bytes)?;
     let cleanups = checkpoint
         .cleanups
         .into_iter()
-        .map(|cleanup| (cleanup.path, "cleanup"));
+        .map(|cleanup| (cleanup.path, "cleanup", None));
     let obligations = checkpoint
         .obligations
         .into_iter()
-        .map(|obligation| (obligation.path, "obligation"));
+        .map(|obligation| (obligation.path, "obligation", Some(obligation.frame)));
     let drain_hooks = checkpoint
         .drain_hooks
         .into_iter()
-        .map(|hook| (hook.path, "hook"));
+        .map(|hook| (hook.path, "hook", None));
     Ok(cleanups.chain(obligations).chain(drain_hooks))
 }
 
@@ -1173,6 +1215,7 @@ struct Journal<'a, 'host> {
     drain_hooks: Vec<DrainHook>,
     barriers: Vec<BarrierScope>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
+    in_teardown: bool,
 }
 
 impl Journal<'_, '_> {
@@ -1825,6 +1868,19 @@ impl Reducer<'_> {
         let obligation_start = journal.as_ref().map_or(0, |entry| entry.obligations.len());
         let drain_hook_start = journal.as_ref().map_or(0, |entry| entry.drain_hooks.len());
         let cleanup_start = journal.as_ref().map_or(0, |entry| entry.cleanups.len());
+        // The checkpoint of another process restores its own registrations and writes.
+        let undo_attempt = |entry: &mut Journal<'_, '_>| {
+            entry.obligations.truncate(obligation_start);
+            entry.drain_hooks.truncate(drain_hook_start);
+            entry.cleanups.truncate(cleanup_start);
+            if let (Some((kv_before, ev_before, seq_before)), Some(barrier)) =
+                (barrier_snapshot, entry.barriers.last_mut())
+            {
+                barrier.outbox.kv_puts.truncate(kv_before);
+                barrier.outbox.event_appends.truncate(ev_before);
+                barrier.next_seq = seq_before;
+            }
+        };
         let mut child = state.clone();
         child.path = step.path.into();
         child.exit_bench_roots.clear();
@@ -1850,9 +1906,10 @@ impl Reducer<'_> {
                     ),
                 )),
             ) => {
-                if let Some(entry) = journal.as_ref()
+                if let Some(entry) = journal.as_mut()
                     && entry.store.checkpoint(entry.run_id, key)?.is_some()
                 {
+                    undo_attempt(entry);
                     return self.checkpointed_frame(ops, step, state, journal, key, approval);
                 }
                 return Err(error);
@@ -1898,16 +1955,7 @@ impl Reducer<'_> {
                     .expire_decision_with_checkpoint(&decision, now_ms, key, &bytes)?
                 {
                     // Replay the checkpoint or the vote that won the transaction.
-                    entry.obligations.truncate(obligation_start);
-                    entry.drain_hooks.truncate(drain_hook_start);
-                    entry.cleanups.truncate(cleanup_start);
-                    if let (Some((kv_before, ev_before, seq_before)), Some(barrier)) =
-                        (barrier_snapshot, entry.barriers.last_mut())
-                    {
-                        barrier.outbox.kv_puts.truncate(kv_before);
-                        barrier.outbox.event_appends.truncate(ev_before);
-                        barrier.next_seq = seq_before;
-                    }
+                    undo_attempt(entry);
                     return self.checkpointed_frame(ops, step, state, journal, key, approval);
                 }
             } else if let Some(outbox) = entry.pending_barrier_commit.take() {
@@ -3186,7 +3234,7 @@ mod checkpoint_tests {
                 json!({"event": event, "workflow": "teardown"}),
             )
         };
-        let witness = |path| teardown_op(path, "let", json!({"expression": {"ref": "run.id"}}));
+        let witness = |path| teardown_op(path, "let", json!({"expression": {"literal": "kept"}}));
         let mut program = teardown_program(vec![
             hook("start", "on_step_start"),
             witness("start/value"),
@@ -3197,7 +3245,7 @@ mod checkpoint_tests {
                 "branch",
                 json!({"subject": {"expression": {"literal": true}}, "arms": []}),
             ),
-            witness("after"),
+            teardown_op("after", "let", json!({"expression": {"ref": "run.id"}})),
         ]);
         program.ir.ir_digest.clear();
         program.ir.ir_digest = afl_ir::source_digest(&serde_json::to_string(&program.ir).unwrap());
@@ -3709,6 +3757,7 @@ workflow for_bench {
             drain_hooks: RefCell::new(Vec::new()),
             cleanups: RefCell::new(Vec::new()),
             hooks: RefCell::new(Vec::new()),
+            arguments: RefCell::new(None),
         };
 
         let mut state = program
@@ -3874,6 +3923,7 @@ workflow fold_roots {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
@@ -3899,6 +3949,7 @@ workflow fold_roots {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)

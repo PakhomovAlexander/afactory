@@ -55,17 +55,10 @@ impl<'a> RunScope<'a> {
     ) -> Result<Self> {
         let now = match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
             Ok(now) => now,
-            Err(error @ (Error::Deadline | Error::Approval(_))) => {
-                local::cancel_root(
-                    store,
-                    &exec.run.run_id,
-                    "parent deadline or cancellation",
-                    exec.settlement_time()?,
-                    Some(&mut coordinator.borrow_mut()),
-                )?;
+            Err(error) => {
+                exec.settle_root_error(store, coordinator, &error)?;
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
         let mut authority = BTreeSet::new();
         for operation in exec.pin.operations.keys() {
@@ -385,13 +378,18 @@ impl Reducer<'_> {
                     }),
                 };
                 use super::Outcome;
+                // The reducer exposes an Identifier while the journal uses the durable ID.
+                let afl_run = RunContext {
+                    run_id: id.replacen(':', "_", 1),
+                    ..child_exec.run.clone()
+                };
                 let reduced = child
                     .program
                     .bind_with_run(
                         inputs,
                         &child.policy,
                         &child.env,
-                        RunBinding::Admitted(&child_exec.run),
+                        RunBinding::Admitted(&afl_run),
                     )
                     .and_then(|mut state| {
                         state.values.insert(

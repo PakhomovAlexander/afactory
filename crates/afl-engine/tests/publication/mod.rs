@@ -1557,7 +1557,7 @@ fn publish_and_observe(lose_reply: bool) {
             None,
             &mut GitHub::new(REPO, &mut service)
         ),
-        Err(PublicationError::WrongPullRequest)
+        Err(PublicationError::Approval(approval::Error::Binding))
     ));
     let mut moved = pr.clone();
     moved["head"]["sha"] = json!(git(directory.path(), &["rev-parse", "candidate^"]));
@@ -1571,7 +1571,7 @@ fn publish_and_observe(lose_reply: bool) {
             None,
             &mut GitHub::new(REPO, &mut service)
         ),
-        Err(PublicationError::HeadMoved)
+        Err(PublicationError::Approval(approval::Error::Binding))
     ));
     fs::write(service.pr_path(), serde_json::to_vec(&pr).unwrap()).unwrap();
     for rule in ["pull_request", "merge_queue"] {

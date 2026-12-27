@@ -12,7 +12,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Result, TrustDevInit, emit, refused, text};
+use super::{Result, TrustDevInit, emit, io_failure, refused, text};
 
 const HOST_ADMISSION: &str = "/etc/af/host-admission.toml";
 const DEV_SCHEMA: &str = "afl/unsafe-local-trust@1";
@@ -159,11 +159,12 @@ pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
             path.display()
         )));
     }
-    let canonical = fs::canonicalize(path).map_err(|error| {
-        refused(format!(
+    let canonical = fs::canonicalize(path).map_err(|error| super::Failure {
+        message: format!(
             "{label} '{}' cannot be canonicalized: {error}",
             path.display()
-        ))
+        ),
+        ..io_failure(error)
     })?;
     if canonical != path {
         return Err(refused(format!(
@@ -177,11 +178,12 @@ pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
 
 pub(super) fn check_root_directories(path: &Path) -> Result<()> {
     for directory in path.ancestors().skip(1) {
-        let metadata = fs::symlink_metadata(directory).map_err(|error| {
-            refused(format!(
+        let metadata = fs::symlink_metadata(directory).map_err(|error| super::Failure {
+            message: format!(
                 "AFL cannot inspect ancestor directory '{}': {error}",
                 directory.display()
-            ))
+            ),
+            ..io_failure(error)
         })?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(refused(format!(

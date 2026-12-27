@@ -330,6 +330,7 @@ struct MonitorHost<'a> {
     revoked_principals: BTreeSet<String>,
     decision_hook: Option<&'a dyn Fn()>,
     publication_requested: Option<Cell<bool>>,
+    fail_authorize_at: Cell<Option<&'static str>>,
 }
 
 impl<'a> MonitorHost<'a> {
@@ -357,6 +358,7 @@ impl<'a> MonitorHost<'a> {
             revoked_principals: BTreeSet::new(),
             decision_hook: None,
             publication_requested: None,
+            fail_authorize_at: Cell::new(None),
         }
     }
 
@@ -431,7 +433,11 @@ impl Host for MonitorHost<'_> {
         Ok((adapter, pin))
     }
 
-    fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
+    fn authorize(&self, _run: &RunContext, call: &Call<'_>) -> Result<()> {
+        if self.fail_authorize_at.get() == Some(call.frame.as_str()) {
+            self.fail_authorize_at.set(None);
+            return Err(ReduceError::Invalid("one-time authorization failure"));
+        }
         Ok(())
     }
 
@@ -1983,7 +1989,10 @@ fn structural_response_replays_consumption_committed_during_the_callback() {
 fn decision_response_replays_expiry_committed_during_the_callback() {
     check_approval_expiry(
         false,
-        ApprovalResume::ConcurrentExpiry { at_consumer: false },
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: false,
+            changed_choice: false,
+        },
     );
 }
 
@@ -1991,8 +2000,32 @@ fn decision_response_replays_expiry_committed_during_the_callback() {
 fn call_replays_expiry_committed_during_the_endorsement_callback() {
     check_approval_expiry(
         false,
-        ApprovalResume::ConcurrentExpiry { at_consumer: true },
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: false,
+        },
     );
+}
+
+#[test]
+fn call_replays_expiry_before_checking_a_different_endorsement_choice() {
+    check_approval_expiry(
+        false,
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: true,
+        },
+    );
+}
+
+#[test]
+fn an_uncheckpointed_effect_denial_requires_a_fresh_receipt() {
+    check_approval_expiry(false, ApprovalResume::UncheckpointedDenial);
+}
+
+#[test]
+fn decision_expiry_restores_completed_request_hook_registrations() {
+    check_approval_expiry(false, ApprovalResume::HookRegistrations);
 }
 
 #[test]
@@ -2009,11 +2042,19 @@ enum ApprovalResume {
     OnResume,
     DuringResponse,
     TypedBindings,
-    Revoked { advance_ms: u64, expected: Outcome },
+    Revoked {
+        advance_ms: u64,
+        expected: Outcome,
+    },
     MismatchedSpec,
     MismatchedConsumer,
     ConcurrentEndorsement,
-    ConcurrentExpiry { at_consumer: bool },
+    ConcurrentExpiry {
+        at_consumer: bool,
+        changed_choice: bool,
+    },
+    UncheckpointedDenial,
+    HookRegistrations,
 }
 
 fn check_approval_expiry(structural: bool, resume: ApprovalResume) {
@@ -2133,6 +2174,21 @@ workflow gated_tag {
     } else {
         source
     };
+    let hook_registrations = matches!(resume, ApprovalResume::HookRegistrations);
+    let source = if hook_registrations {
+        source.replace(
+            "  step gate = decide(",
+            r#"  hook requested on_decision_requested(target: gate) for gated_tag {
+    step request_notice = call notify.send@1(recipient: policy.maintainers, message: "requested", timeout: 30s)
+    obligation after_request(on: always) {
+      let witness = true
+    }
+  }
+  step gate = decide("#,
+        )
+    } else {
+        source
+    };
     let program = compile_program(dir.path(), &source);
     let mut pin = default_pin(100_500);
     pin.operations.insert(
@@ -2194,13 +2250,22 @@ workflow gated_tag {
             &[("run-concurrent-structural", false, true)]
         }
         ApprovalResume::ConcurrentEndorsement => &[("run-concurrent-endorsement", true, false)],
-        ApprovalResume::ConcurrentExpiry { at_consumer: false } => {
-            &[("run-race-decision-expiry", false, true)]
-        }
-        ApprovalResume::ConcurrentExpiry { at_consumer: true } => &[
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: false, ..
+        } => &[("run-race-decision-expiry", false, true)],
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: true,
+        } => &[("run-race-call-expiry-different-choice", true, true)],
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: false,
+        } => &[
             ("run-race-call-expiry-without-response", true, false),
             ("run-race-call-expiry-with-response", true, true),
         ],
+        ApprovalResume::UncheckpointedDenial => &[("run-expired-denial", false, false)],
+        ApprovalResume::HookRegistrations => &[("run-expired-hook", false, false)],
     };
     for &(run_id, checkpoint_choice, supply_response) in cases {
         let run = admit_run(
@@ -2286,7 +2351,12 @@ workflow gated_tag {
                 .unwrap();
             key
         } else {
-            let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            let notifications = if hook_registrations {
+                vec![Ok(json!({}))]
+            } else {
+                vec![]
+            };
+            let host = MonitorHost::new(&trust, &pin, vec![], notifications);
             let Outcome::Waiting(key) = execute(&mut store, &host).unwrap() else {
                 panic!("expected a waiting decision");
             };
@@ -2296,8 +2366,40 @@ workflow gated_tag {
             );
             let error_hook = FrameKey::new("fk1:gate/$on_error/$hook/failed/marker").unwrap();
             assert!(store.checkpoint(run_id, &error_hook).unwrap().is_none());
+            if hook_registrations {
+                let notice = format!("{}/$hook/{}", key.frame.as_str(), path_to("request_notice"));
+                assert_eq!(host.notify.call_frames(), [notice]);
+            }
             key
         };
+        if hook_registrations {
+            let obligation = FrameKey::new(format!(
+                "{}/$hook/{}",
+                key.frame.as_str(),
+                path_to("after_request")
+            ))
+            .unwrap();
+            assert_eq!(
+                store.obligation_settled(run_id, &obligation).unwrap(),
+                Some(false)
+            );
+            let mut resumed = Store::open(&store_path).unwrap();
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+            host.advance_ms(100_000);
+            assert_eq!(
+                execute(&mut resumed, &host).unwrap(),
+                Outcome::Cancelled("decide_expired".into())
+            );
+            assert_eq!(
+                host.notify.call_frames(),
+                [format!("fk1:{}", path_to("finish_notice"))]
+            );
+            assert_eq!(
+                resumed.obligation_settled(run_id, &obligation).unwrap(),
+                Some(true)
+            );
+            continue;
+        }
         if let ApprovalResume::Revoked {
             advance_ms,
             expected,
@@ -2314,9 +2416,8 @@ workflow gated_tag {
             continue;
         }
         let (prepared, _) = approval::inspect(&store, &key).unwrap();
-        let signing_bytes = prepared.signing_bytes("approve").unwrap();
         if matches!(resume, ApprovalResume::TypedBindings) {
-            let signed = String::from_utf8_lossy(&signing_bytes);
+            let signed = String::from_utf8(prepared.signing_bytes("approve").unwrap()).unwrap();
             assert!(
                 signed.contains(
                     r#"\"bindings\":[{\"$b64u\":\"AQI\"},{\"$i64\":\"2\"},{\"$i64\":\"7\"}]"#
@@ -2331,14 +2432,44 @@ workflow gated_tag {
             );
             continue;
         }
-        let response = || DecisionResponse {
-            choice: "approve".into(),
-            receipt: approval::SignedDecision {
-                schema: "afl/signed-decision@3".into(),
-                signatures: vec![sign_proof(bob_principal, &bob, &signing_bytes)],
-                canonical_preimage_jcs: String::from_utf8(signing_bytes.clone()).unwrap(),
-            },
+        let respond = |choice: &str| {
+            let signing_bytes = prepared.signing_bytes(choice).unwrap();
+            DecisionResponse {
+                choice: choice.into(),
+                receipt: approval::SignedDecision {
+                    schema: "afl/signed-decision@3".into(),
+                    signatures: vec![sign_proof(bob_principal, &bob, &signing_bytes)],
+                    canonical_preimage_jcs: String::from_utf8(signing_bytes).unwrap(),
+                },
+            }
         };
+        if matches!(resume, ApprovalResume::UncheckpointedDenial) {
+            let denial = respond("reject");
+            let signed =
+                af_contracts::canonical_json::canonicalize(&json!(denial.receipt)).unwrap();
+            // The process stopped after `Store::deny_decision`, before the frame was written.
+            let db = rusqlite::Connection::open(&store_path).unwrap();
+            let denied = db
+                .execute(
+                    "UPDATE decisions SET revoked = 2, denial_receipt = ?1 WHERE nonce = ?2",
+                    rusqlite::params![signed, key.nonce],
+                )
+                .unwrap();
+            assert_eq!(denied, 1);
+            assert_eq!(
+                approval::inspect(&store, &key).unwrap().1,
+                afl_engine::storage::DecisionStatus::Denied
+            );
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            host.advance_ms(100_000);
+            assert!(matches!(
+                execute(&mut store, &host),
+                Err(ReduceError::Approval(approval::Error::Expired))
+            ));
+            assert!(store.checkpoint(run_id, &key.frame).unwrap().is_none());
+            continue;
+        }
+        let response = || respond("approve");
         if checkpoint_choice {
             let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
             *host.decision_response.lock().unwrap() = Some(response());
@@ -2347,7 +2478,19 @@ workflow gated_tag {
                 Err(ReduceError::DecisionRequired(path)) if path == "gate"
             ));
         }
-        if let ApprovalResume::ConcurrentExpiry { at_consumer } = resume {
+        if let ApprovalResume::ConcurrentExpiry {
+            at_consumer,
+            changed_choice,
+        } = resume
+        {
+            if changed_choice {
+                let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+                *host.decision_response.lock().unwrap() = Some(respond("reject"));
+                assert!(matches!(
+                    execute(&mut store, &host),
+                    Err(ReduceError::Invalid("decision choice changed"))
+                ));
+            }
             let expected = Outcome::Cancelled("decide_expired".into());
             let expire = || {
                 let mut concurrent = Store::open(&store_path).unwrap();
@@ -2359,7 +2502,11 @@ workflow gated_tag {
             host.decision_hook = Some(&expire);
             host.decision_advance_ms = 100_000;
             *host.decision_response.lock().unwrap() = supply_response.then(|| {
-                let mut vote = response();
+                let mut vote = if changed_choice {
+                    respond("reject")
+                } else {
+                    response()
+                };
                 if !at_consumer {
                     // A settled decision must ignore the late answer before checking its binding.
                     vote.receipt.canonical_preimage_jcs.clear();
@@ -2520,6 +2667,19 @@ workflow gated_tag {
 
 #[test]
 fn an_unconfirmed_obligation_reconcile_can_resume() {
+    check_unconfirmed_obligation(&[
+        "dispatch interrupted",
+        "reconcile interrupted",
+        "typed operation value",
+    ]);
+}
+
+#[test]
+fn invalid_first_obligation_result_can_be_reconciled() {
+    check_unconfirmed_obligation(&["typed operation value"]);
+}
+
+fn check_unconfirmed_obligation(failures: &[&'static str]) {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
     let trust =
@@ -2559,12 +2719,14 @@ workflow teardown {
         &trust,
         &pin,
         vec![],
-        vec![
-            Err(ReduceError::Invalid("dispatch interrupted")),
-            Err(ReduceError::Invalid("reconcile interrupted")),
-            Ok(json!(false)),
-            Ok(json!({})),
-        ],
+        failures
+            .iter()
+            .map(|&failure| match failure {
+                "typed operation value" => Ok(json!(false)),
+                _ => Err(ReduceError::Invalid(failure)),
+            })
+            .chain(std::iter::once(Ok(json!({}))))
+            .collect(),
     );
     let execute =
         |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
@@ -2575,11 +2737,7 @@ workflow teardown {
         .find(|op| op.path.ends_with("/cleanup_witness"))
         .unwrap();
     let cleanup_frame = FrameKey::new(format!("fk1:{}", cleanup.path)).unwrap();
-    for expected in [
-        "dispatch interrupted",
-        "reconcile interrupted",
-        "typed operation value",
-    ] {
+    for &expected in failures {
         assert!(matches!(
             execute(&mut store),
             Err(ReduceError::UncertainDispatch { frame, source })
@@ -2606,12 +2764,18 @@ workflow teardown {
     );
     assert_eq!(
         host.notify.call_frames(),
-        [
-            "fk1:finish/notice",
-            "reconcile:fk1:finish/notice",
-            "reconcile:fk1:finish/notice",
-            "reconcile:fk1:finish/notice",
-        ]
+        std::iter::once("fk1:finish/notice")
+            .chain(std::iter::repeat_n(
+                "reconcile:fk1:finish/notice",
+                failures.len(),
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        store
+            .obligation_settled(&run.run_id, &FrameKey::new("fk1:finish").unwrap())
+            .unwrap(),
+        Some(true)
     );
     assert!(
         store
@@ -2623,15 +2787,20 @@ workflow teardown {
 
 #[test]
 fn interrupted_cleanup_keeps_the_earlier_obligation_failure() {
-    check_interrupted_teardown(false);
+    check_interrupted_teardown(false, false);
 }
 
 #[test]
 fn interrupted_teardown_restores_registrations_from_the_failed_obligation() {
-    check_interrupted_teardown(true);
+    check_interrupted_teardown(true, false);
 }
 
-fn check_interrupted_teardown(nested: bool) {
+#[test]
+fn interrupted_teardown_keeps_both_trapped_obligations() {
+    check_interrupted_teardown(true, true);
+}
+
+fn check_interrupted_teardown(nested: bool, two_traps: bool) {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
     let trust =
@@ -2666,6 +2835,19 @@ workflow teardown {
     } else {
         source.to_owned()
     };
+    let source = if two_traps {
+        source
+            .replace(
+                "    let witness = a.settled || (in.n + 1 == 0)",
+                r#"    step witness = call notify.send@1(recipient: policy.maintainers, message: "retry probe", timeout: 30s)"#,
+            )
+            .replace(
+                "  cleanup(on: always) {",
+                "  obligation c(on: always) {\n    let trap = in.n + 1\n  }\n  cleanup(on: always) {",
+            )
+    } else {
+        source
+    };
     let program = compile_program(dir.path(), &source);
     let pin = default_pin(100_500);
     let inputs = json!({"n": i64::MAX});
@@ -2690,7 +2872,14 @@ workflow teardown {
     if nested {
         responses.push(Ok(json!({})));
     }
+    if two_traps {
+        // Let b finish if it is incorrectly retried after the first trap.
+        responses.push(Ok(json!({})));
+    }
     let host = MonitorHost::new(&trust, &pin, vec![], responses);
+    if two_traps {
+        host.fail_authorize_at.set(Some("fk1:b/witness"));
+    }
     let execute =
         |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
     assert!(matches!(
@@ -2698,6 +2887,7 @@ workflow teardown {
         Err(ReduceError::UncertainDispatch { frame, .. })
             if !nested || frame == "fk1:b/inner/notice"
     ));
+    assert!(host.fail_authorize_at.get().is_none());
     let a = FrameKey::new("fk1:a").unwrap();
     let b = FrameKey::new("fk1:b").unwrap();
     assert_eq!(
@@ -2710,17 +2900,29 @@ workflow teardown {
     );
     drop(store);
     let mut store = Store::open(&path).unwrap();
-    assert!(
-        matches!(execute(&mut store), Err(ReduceError::TeardownFailure {
-        frame, message
-    }) if frame.as_str() == "fk1:b" && message == "required AFL obligation `b` did not settle")
-    );
-    assert_eq!(
-        store.obligation_settled(&run.run_id, &b).unwrap(),
-        Some(false)
-    );
+    let first = if two_traps { "c" } else { "b" };
+    for _ in 0..2 {
+        assert!(matches!(
+            execute(&mut store),
+            Err(ReduceError::TeardownFailure { frame, message })
+                if frame.as_str() == format!("fk1:{first}")
+                    && message == format!("required AFL obligation `{first}` did not settle")
+        ));
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &b).unwrap(),
+            Some(false)
+        );
+    }
     let witness = FrameKey::new("fk1:b/witness").unwrap();
     assert!(store.checkpoint(&run.run_id, &witness).unwrap().is_none());
+    if two_traps {
+        let calls = host.notify.call_frames();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[..2],
+            ["fk1:b/inner/notice", "reconcile:fk1:b/inner/notice"]
+        );
+    }
     if nested {
         let inner = FrameKey::new("fk1:b/inner").unwrap();
         assert_eq!(

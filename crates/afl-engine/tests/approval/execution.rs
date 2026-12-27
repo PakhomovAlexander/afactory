@@ -213,7 +213,11 @@ impl Host for TestHost<'_> {
             "rebooted" => clock.boot_id = "fixture-reboot".into(),
             "subrun-recover" => clock.utc_upper_ms += 12_000,
             "subrun-child-expired" => clock.utc_upper_ms += 56_000,
-            "subrun-interrupt" | "subrun-pool-busy" | "subrun-cancel-on-return" => {
+            "subrun-interrupt"
+            | "subrun-pool-busy"
+            | "subrun-cancel-on-return"
+            | "subrun-clock-lost"
+            | "subrun-clock-deadline" => {
                 let db = rusqlite::Connection::open_with_flags(
                     self.dir.join("store.sqlite"),
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -234,6 +238,17 @@ impl Host for TestHost<'_> {
                     clock.utc_upper_ms += 12_000;
                     if leaf_state.is_some_and(|(_, outputs)| outputs) {
                         self.cancellation.store(true, Ordering::Release);
+                    }
+                } else if matches!(self.mode, "subrun-clock-lost" | "subrun-clock-deadline") {
+                    // One lost reading while the grandchild ends, after its outputs are stored.
+                    if leaf_state.is_some_and(|(state, outputs)| state == "reserved" && outputs)
+                        && self.checks.replace(1) == 0
+                    {
+                        return Err(if self.mode == "subrun-clock-deadline" {
+                            ReduceError::Deadline
+                        } else {
+                            ReduceError::HostUnavailable("clock".into())
+                        });
                     }
                 } else if leaf_state.is_some_and(|(state, _)| state == "reserved") {
                     if self.mode == "subrun-interrupt" {
@@ -340,6 +355,16 @@ fn subrun_resume_reaps_orphan_when_parent_expires() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn root_preserves_handoff_after_transient_child_deadline_error() {
+    subrun_lifecycle(
+        "subrun-clock-deadline",
+        "subrun-clock-back",
+        Some("succeeded"),
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn subrun_resume_excludes_nested_suspension_from_active_time() {
     subrun_lifecycle("subrun-interrupt", "subrun-recover", Some("succeeded"));
 }
@@ -348,6 +373,12 @@ fn subrun_resume_excludes_nested_suspension_from_active_time() {
 #[test]
 fn subrun_stays_resumable_when_a_worker_pool_is_busy() {
     subrun_lifecycle("subrun-pool-busy", "subrun-recover", Some("succeeded"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn subrun_stays_resumable_when_a_clock_reading_is_lost_at_its_end() {
+    subrun_lifecycle("subrun-clock-lost", "subrun-clock-back", Some("succeeded"));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1071,6 +1102,18 @@ workflow subrun_parent {{
     let interrupted = execute(&mut store, &host);
     if interruption == "subrun-pool-busy" {
         assert!(matches!(interrupted, Err(ReduceError::Pool(_))));
+    } else if interruption == "subrun-clock-deadline" {
+        assert_eq!(host.checks.get(), 1);
+        assert!(matches!(interrupted, Err(ReduceError::Deadline)));
+    } else if interruption == "subrun-clock-lost" {
+        assert_eq!(host.checks.get(), 1);
+        assert!(
+            matches!(
+                interrupted,
+                Err(ReduceError::HostUnavailable(_) | ReduceError::Deadline)
+            ),
+            "{interrupted:?}"
+        );
     } else {
         assert!(matches!(interrupted, Err(ReduceError::PinMismatch)));
     }
@@ -1084,16 +1127,22 @@ workflow subrun_parent {{
         store.effect(&key).unwrap().unwrap().1,
         EffectState::Reserved
     );
-    drop(store);
-
-    let mut store = Store::open(path).unwrap();
-    let successor = TestHost::new(dir.path(), &execution, recovery);
-    let result = execute(&mut store, &successor);
     let leaf = derive_child_run_id(&key.effect_id, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
     let leaf_key = EffectKey {
         effect_id: leaf,
         ..key.clone()
     };
+    if interruption == "subrun-clock-deadline" {
+        assert_eq!(
+            store.effect(&leaf_key).unwrap().unwrap().1,
+            EffectState::Reserved
+        );
+    }
+    drop(store);
+
+    let mut store = Store::open(path).unwrap();
+    let successor = TestHost::new(dir.path(), &execution, recovery);
+    let result = execute(&mut store, &successor);
     if let Some(status) = child_status {
         let RunOutcome::Succeeded(outputs) = result.unwrap() else {
             panic!("parent did not return");
@@ -1130,7 +1179,12 @@ workflow subrun_parent {{
         completion["outcome"]["status"],
         child_status.unwrap_or("cancelled")
     );
-    assert!(completion["settled_at_ms"].as_i64().unwrap() >= NOW + 12_000);
+    let elapsed = if recovery == "subrun-clock-back" {
+        0
+    } else {
+        12_000
+    };
+    assert!(completion["settled_at_ms"].as_i64().unwrap() >= NOW + elapsed);
     match (child_status, execute(&mut store, &successor)) {
         (Some(status), Ok(RunOutcome::Succeeded(outputs))) => assert_eq!(outputs["status"], status),
         (None, Err(ReduceError::Deadline)) => {}
@@ -1142,8 +1196,11 @@ workflow subrun_parent {{
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn subrun_forwards_optional_union_inputs() {
-    use afl_engine::{reducer::execution::builtin_subrun, subrun::SUBRUN_OP_ID};
+fn subrun_binds_its_run_id_and_forwards_union_inputs_on_start_and_recovery() {
+    use afl_engine::{
+        reducer::execution::builtin_subrun,
+        subrun::{SUBRUN_OP_ID, derive_child_run_id},
+    };
 
     for interrupt in [false, true] {
         let dir = tempdir().unwrap();
@@ -1155,9 +1212,9 @@ fn subrun_forwards_optional_union_inputs() {
             Some(
                 r#"afl 1
 workflow subrun_child {
-  inputs { x: Optional<Int> | Bool }
+  inputs { id: Identifier = run.id, x: Optional<Int> | Bool }
   limits { max_active_wall: 10s, max_wall: 55s }
-  outputs { x: in.x }
+  outputs { x: in.x, id: in.id }
 }
 "#,
             ),
@@ -1176,7 +1233,7 @@ workflow subrun_parent {{
     child_max_active_wall: 10s, child_max_wall: 55s,
     child_admission_wait: 1s, parent_slot_reacquire_wait: 1s
   )
-  outputs {{ status: leaf.status, summary: leaf.output_summary }}
+  outputs {{ status: leaf.status, summary: leaf.output_summary, child_id: leaf.child_run_id }}
 }}
 "#
             )),
@@ -1236,10 +1293,13 @@ workflow subrun_parent {{
             panic!("parent did not return");
         };
         assert_eq!(outputs["status"], "succeeded");
+        let child_id =
+            derive_child_run_id(&context.run_id, &FrameKey::new("fk1:leaf").unwrap()).unwrap();
+        assert_eq!(outputs["child_id"], child_id);
         let summary: Value = serde_json::from_str(outputs["summary"].as_str().unwrap()).unwrap();
         assert_eq!(
             summary,
-            json!({"x": {
+            json!({"id": child_id.replacen(':', "_", 1), "x": {
                 "type": {"kind": "optional", "value": {"kind": "scalar", "value": "Int"}},
                 "value": {"some": 7}
             }})

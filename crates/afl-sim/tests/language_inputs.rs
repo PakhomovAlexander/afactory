@@ -101,6 +101,40 @@ workflow narrow {
 }
 
 #[test]
+fn union_equality_selects_the_concrete_arm_in_both_orders() {
+    let identifier = json!({"kind": "scalar", "value": "Identifier"});
+    let reports = run(
+        r#"afl 1
+workflow compare_union {
+  inputs { x: Identifier | Text, y: Identifier | Text }
+  outputs {
+    left_eq: "same" == in.x,
+    right_eq: in.x == "same",
+    left_ne: "same" != in.x,
+    right_ne: in.x != "same",
+    explicit_eq: in.x == in.y
+  }
+}
+"#,
+        [
+            json!({"x": {"type": identifier, "value": "same"}, "y": "same"}),
+            json!({"x": "same", "y": "same"}),
+        ],
+    );
+    for (report, equal) in reports.iter().zip([false, true]) {
+        assert!(report.passed, "{}", report.failure_summary());
+        assert_eq!(
+            outputs(report),
+            json!({
+                "left_eq": equal, "right_eq": equal,
+                "left_ne": !equal, "right_ne": !equal,
+                "explicit_eq": equal,
+            })
+        );
+    }
+}
+
+#[test]
 fn refined_string_inputs_follow_their_domain() {
     let valid = json!({
         "branch_name": "feature/release-2",
