@@ -978,10 +978,14 @@ def canonical_plan_sha256(plan):
 EVIDENCE_ROOT_MARKERS = (JUNIT_SIDECAR_FILENAME, 'plan.json', 'inventory.json', 'receipt.json')
 
 
+def _has_evidence_root_marker(directory):
+    return any(os.path.lexists(directory / marker) for marker in EVIDENCE_ROOT_MARKERS)
+
+
 def _step_above_isolated_dir(directory):
     """If `directory` sits inside an isolated subdir (`nested-fixtures/` or
     `diagnostics/first-failure/`), return the parent above that isolated directory."""
-    current = Path(directory).resolve()
+    current = Path(os.path.abspath(str(directory)))
     parts = current.parts
     if len(parts) >= 2 and parts[-1] == 'first-failure' and parts[-2] == DIAGNOSTICS_DIR:
         return current.parent.parent
@@ -997,26 +1001,45 @@ def _step_above_isolated_dir(directory):
     return current
 
 
+def _find_marker_evidence_root(directory):
+    """Walk `[directory, *directory.parents]` for `EVIDENCE_ROOT_MARKERS`, stepping above any
+    `ISOLATED_JUNIT_SUBDIRS` component that sits beneath a marker-bearing ancestor."""
+    base = Path(os.path.abspath(str(directory)))
+    candidate = None
+    for ancestor in [base, *base.parents]:
+        if _has_evidence_root_marker(ancestor):
+            if candidate is None:
+                candidate = ancestor
+            elif _has_isolated_component(base.relative_to(ancestor).parts):
+                candidate = ancestor
+    if candidate is None:
+        return None
+    return _step_above_isolated_dir(candidate)
+
+
+def _normalize_out_evidence_root(out_parent):
+    marker_root = _find_marker_evidence_root(out_parent)
+    if marker_root is not None and _has_isolated_component(out_parent.relative_to(marker_root).parts):
+        return marker_root
+    return _step_above_isolated_dir(out_parent)
+
+
 def _infer_evidence_root(paths, root=None):
     """Return an explicit evidence root, or infer the evidence root from supplied JUnit
-    paths without collapsing into an isolated subdirectory (`nested-fixtures/` or
-    `diagnostics/`)."""
+    paths using lexical parents (without resolving symlinks first) and without collapsing
+    into an isolated subdirectory (`nested-fixtures/` or `diagnostics/`)."""
     if root is not None:
         return Path(root)
-    resolved = [Path(p).resolve().parent for p in paths]
-    if not resolved:
+    parents = [Path(os.path.abspath(str(p))).parent for p in paths]
+    if not parents:
         return None
-    if len(resolved) >= 2:
+    if len(parents) >= 2:
         try:
-            common = Path(os.path.commonpath([str(p) for p in resolved]))
+            common = Path(os.path.commonpath([str(p) for p in parents]))
         except ValueError:
             return None
-        return _step_above_isolated_dir(common)
-    parent = resolved[0]
-    for ancestor in [parent, *parent.parents]:
-        if any((ancestor / marker).is_file() for marker in EVIDENCE_ROOT_MARKERS):
-            return ancestor
-    return None
+        return _find_marker_evidence_root(common) or _step_above_isolated_dir(common)
+    return _find_marker_evidence_root(parents[0])
 
 
 def _has_isolated_component(parts):
@@ -1042,7 +1065,7 @@ def _is_isolated_absolute_without_root(candidate):
                 return True
             if part in ISOLATED_JUNIT_SUBDIRS:
                 anchor = Path(*parts[:idx]) if idx > 0 else Path(variant.anchor)
-                if any((anchor / marker).is_file() for marker in EVIDENCE_ROOT_MARKERS):
+                if _has_evidence_root_marker(anchor):
                     return True
     return False
 
@@ -1052,8 +1075,18 @@ def is_isolated_junit_path(path, root=None):
     (`nested-fixtures/` or `diagnostics/`) relative to the evidence `root`."""
     candidate = Path(path)
     if root is not None:
+        lexical_root = Path(os.path.abspath(str(root)))
         resolved_root = Path(root).resolve()
-        for variant in (Path(os.path.abspath(str(candidate))), candidate.resolve()):
+        lexical_candidate = Path(os.path.abspath(str(candidate)))
+        try:
+            if _has_isolated_component(lexical_candidate.relative_to(lexical_root).parts[:-1]):
+                return True
+        except ValueError:
+            pass
+        for variant in (
+            lexical_candidate.parent.resolve() / lexical_candidate.name,
+            candidate.resolve(),
+        ):
             try:
                 parts = variant.relative_to(resolved_root).parts[:-1]
             except ValueError:
@@ -1278,9 +1311,12 @@ def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, re
     spec.loader.exec_module(reader)
     patterns = reader.exclusive_patterns(ROOT / '.config/nextest.toml', True)
     root_dir = _infer_evidence_root(junit_paths, evidence_root)
-    for path in junit_paths:
+    for raw_path in junit_paths:
+        path = Path(raw_path)
         if is_isolated_junit_path(path, root_dir):
             raise ValueError(f'{path}: isolated fixture/diagnostic JUnit cannot be reported as authoritative')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'{path}: non-regular or symlink JUnit path refused as authoritative evidence')
         root = ET.parse(path).getroot()
         if root.tag != 'testsuites':
             raise ValueError(f'{path}: expected testsuites JUnit root')
@@ -1291,7 +1327,7 @@ def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, re
                                  ('skipped', sum(c.find('skipped') is not None for c in cases))]:
             if root.get(attribute) is not None and root.get(attribute) != str(count):
                 raise ValueError(f'{path}: JUnit {attribute} count mismatch')
-        walls.append({'path': str(path), 'wall_seconds': duration(root.get('time'))})
+        walls.append({'path': str(raw_path), 'wall_seconds': duration(root.get('time'))})
         for suite in root.iter('testsuite'):
             for case in suite.findall('testcase'):
                 binary = case.get('classname') or suite.get('name')
@@ -1892,25 +1928,54 @@ def main():
     elif args.command == 'report':
         plan = read(args.plan)
         sidecar_path = Path(args.sidecar) if args.sidecar else None
-        out_parent = Path(args.output).resolve().parent
+        out_parent = Path(os.path.abspath(str(args.output))).parent
         if sidecar_path is not None:
             if sidecar_path.is_symlink() or not sidecar_path.is_file():
                 raise ValueError(f'non-regular or symlink JUnit sidecar refused: {sidecar_path}')
             evidence_root = sidecar_path.resolve().parent
         else:
-            junit_paths = [Path(p).resolve() for p in args.junit]
-            under_out = bool(junit_paths) and all(
-                out_parent == p.parent or out_parent in p.parents for p in junit_paths
+            junit_parents = [Path(os.path.abspath(str(p))).parent for p in args.junit]
+            under_out = bool(junit_parents) and all(
+                out_parent == parent or out_parent in parent.parents for parent in junit_parents
             )
-            if under_out or (not junit_paths) or (out_parent / JUNIT_SIDECAR_FILENAME).is_file():
-                evidence_root = out_parent
+            if not junit_parents:
+                evidence_root = _normalize_out_evidence_root(out_parent)
+            elif under_out and (
+                out_parent in junit_parents
+                or os.path.lexists(out_parent / JUNIT_SIDECAR_FILENAME)
+            ):
+                evidence_root = _normalize_out_evidence_root(out_parent)
             else:
-                evidence_root = _infer_evidence_root(args.junit) or _step_above_isolated_dir(junit_paths[0].parent)
-            if not args.replay and evidence_root is not None:
-                candidate = evidence_root / JUNIT_SIDECAR_FILENAME
-                if candidate.is_symlink() or candidate.is_file():
-                    sidecar_path = candidate
+                inferred = _infer_evidence_root(args.junit)
+                if inferred is not None:
+                    evidence_root = inferred
+                elif under_out:
+                    evidence_root = _normalize_out_evidence_root(out_parent)
+                else:
+                    evidence_root = _step_above_isolated_dir(junit_parents[0])
+            if not args.replay:
+                sidecar_candidates = []
+                if evidence_root is not None:
+                    candidate = evidence_root / JUNIT_SIDECAR_FILENAME
+                    if os.path.lexists(candidate):
+                        sidecar_candidates.append((evidence_root, candidate))
+                if not sidecar_candidates and junit_parents:
+                    seen_roots = set()
+                    for parent in junit_parents:
+                        marker_root = _find_marker_evidence_root(parent)
+                        if marker_root is None or marker_root in seen_roots:
+                            continue
+                        seen_roots.add(marker_root)
+                        candidate = marker_root / JUNIT_SIDECAR_FILENAME
+                        if os.path.lexists(candidate):
+                            sidecar_candidates.append((marker_root, candidate))
+                if len(sidecar_candidates) > 1:
+                    raise ValueError('JUnit inputs span multiple evidence roots with sidecar manifests')
+                if len(sidecar_candidates) == 1:
+                    evidence_root, sidecar_path = sidecar_candidates[0]
         if sidecar_path is not None:
+            if sidecar_path.is_symlink() or not sidecar_path.is_file():
+                raise ValueError(f'non-regular or symlink JUnit sidecar refused: {sidecar_path}')
             raw_source_run = args.source_run.strip()
             if not raw_source_run:
                 raise ValueError('missing --source-run for JUnit sidecar verification')

@@ -3274,6 +3274,230 @@ class JUnitIsolation(unittest.TestCase):
                     tc.run_class(plan, 'uix', out2, 2)
             self.assertFalse((out2 / 'receipt.json').exists())
 
+    def test_report_refuses_symlink_and_non_regular_junit_inputs(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='a' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ev = root / 'ev'
+            ev.mkdir()
+            outside = root / 'outside'
+            outside.mkdir()
+            injected = outside / 'injected.xml'
+            self._write_junit(injected, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            symlink_xml = ev / 'fake.xml'
+            symlink_xml.symlink_to(injected)
+            broken_xml = ev / 'broken.xml'
+            broken_xml.symlink_to(outside / 'missing.xml')
+            dir_xml = ev / 'dir.xml'
+            dir_xml.mkdir()
+
+            bad_inputs = [symlink_xml, broken_xml, dir_xml]
+            if hasattr(os, 'mkfifo'):
+                fifo_xml = ev / 'fifo.xml'
+                os.mkfifo(fifo_xml)
+                bad_inputs.append(fifo_xml)
+
+            for bad in bad_inputs:
+                with self.subTest(bad=bad.name):
+                    with self.assertRaisesRegex(ValueError, 'non-regular or symlink'):
+                        tc.report(plan, [bad], inventory=inventory, evidence_root=ev)
+                    with self.assertRaisesRegex(ValueError, 'non-regular or symlink'):
+                        tc.report(plan, [bad], inventory=inventory)
+
+            # Direct aggregate_metrics-style nested evidence path also refuses symlink JUnit.
+            base_dir = root / 'validation-base-Linux-1' / 'base-evidence'
+            base_dir.mkdir(parents=True)
+            base_link = base_dir / 'linked.xml'
+            base_link.symlink_to(injected)
+            with self.assertRaisesRegex(ValueError, 'non-regular or symlink'):
+                tc.report(plan, [base_link], evidence_root=root)
+
+    def test_report_cli_auto_discovery_blocks_symlink_redirect_non_regular_sidecar_and_unrelated_out_sidecar(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='b' * 40)
+        other_plan = tc.resolve(['test:uix'], context='pr', sha='c' * 40)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ev = root / 'ev'
+            ev.mkdir()
+            reports = root / 'reports'
+            reports.mkdir()
+            outside = root / 'outside'
+            outside.mkdir()
+
+            rust_xml = ev / 'rust.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            injected = outside / 'injected.xml'
+            self._write_junit(injected, [('af::it', 'cli_surface::alpha', False)])
+            fake_link = ev / 'fake.xml'
+            fake_link.symlink_to(injected)
+            tc.write(ev / 'plan.json', plan)
+            tc.write_junit_sidecar(ev, plan, 'uix', [rust_xml], run_id='902', run_attempt='1', shard_id='0')
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+
+            def run_report(junits, output, *, source_run='902/1', replay=False):
+                cmd = [
+                    sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                    '--plan', str(ev / 'plan.json'),
+                    '--source-run', source_run,
+                    '--source-sha', 'b' * 40,
+                    '--output', str(output),
+                ]
+                if junits:
+                    cmd.extend(['--junit', *[str(p) for p in junits]])
+                if replay:
+                    cmd.append('--replay')
+                return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+
+            # Symlinked JUnit (alone or alongside valid ev/*.xml) with --output in another dir
+            # must NOT redirect evidence_root away from ev/ or bypass sidecar/symlink refusal.
+            for junits in ([fake_link], [rust_xml, fake_link]):
+                res = run_report(junits, reports / 'report.json')
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn('symlink', res.stderr)
+
+            # Even under --replay (no sidecar check), report() refuses symlinked JUnit inputs.
+            res_replay = run_report([fake_link], reports / 'replay.json', replay=True)
+            self.assertNotEqual(res_replay.returncode, 0, res_replay.stdout + res_replay.stderr)
+            self.assertIn('symlink', res_replay.stderr)
+
+            # Mixing valid ev/rust.xml with an external regular XML still discovers ev/junit-manifest.json
+            # and refuses the external file as outside the evidence root.
+            res_mixed = run_report([rust_xml, injected], reports / 'mixed.json')
+            self.assertNotEqual(res_mixed.returncode, 0, res_mixed.stdout + res_mixed.stderr)
+            self.assertIn('outside evidence root', res_mixed.stderr)
+
+            # Writing --output to an ancestor directory of ev/ still discovers ev/junit-manifest.json.
+            res_ancestor_ok = run_report([rust_xml], root / 'ancestor-report.json')
+            self.assertEqual(res_ancestor_ok.returncode, 0, res_ancestor_ok.stdout + res_ancestor_ok.stderr)
+            res_ancestor_bad_run = run_report([rust_xml], root / 'ancestor-bad.json', source_run='999/1')
+            self.assertNotEqual(res_ancestor_bad_run.returncode, 0, res_ancestor_bad_run.stdout + res_ancestor_bad_run.stderr)
+            self.assertIn('run_id mismatch', res_ancestor_bad_run.stderr)
+
+            # An unrelated junit-manifest.json in out_parent must NOT override a distinct JUnit directory.
+            unrelated_xml = reports / 'other.xml'
+            self._write_junit(unrelated_xml, [('af::it', 'cli_surface::alpha', False)])
+            tc.write_junit_sidecar(reports, other_plan, 'uix', [unrelated_xml], run_id='111', run_attempt='1', shard_id='0')
+            res_with_ev_sidecar = run_report([rust_xml], reports / 'distinct-with-sidecar.json')
+            self.assertEqual(res_with_ev_sidecar.returncode, 0, res_with_ev_sidecar.stdout + res_with_ev_sidecar.stderr)
+            # Also succeeds when ev/ has no sidecar of its own and reports/ has an unrelated sidecar.
+            sidecar_bytes = (ev / tc.JUNIT_SIDECAR_FILENAME).read_bytes()
+            (ev / tc.JUNIT_SIDECAR_FILENAME).unlink()
+            res_no_ev_sidecar = run_report([rust_xml], reports / 'distinct-no-sidecar.json')
+            self.assertEqual(res_no_ev_sidecar.returncode, 0, res_no_ev_sidecar.stdout + res_no_ev_sidecar.stderr)
+
+            # Non-regular junit-manifest.json (directory, FIFO, dangling symlink) must fail closed
+            # rather than silently skipping sidecar verification.
+            sidecar_entry = ev / tc.JUNIT_SIDECAR_FILENAME
+            non_regular_cases = ['dir', 'dangling-symlink']
+            if hasattr(os, 'mkfifo'):
+                non_regular_cases.append('fifo')
+            for kind in non_regular_cases:
+                with self.subTest(sidecar_kind=kind):
+                    if sidecar_entry.is_symlink() or sidecar_entry.exists():
+                        if sidecar_entry.is_dir() and not sidecar_entry.is_symlink():
+                            shutil.rmtree(sidecar_entry)
+                        else:
+                            sidecar_entry.unlink()
+                    if kind == 'dir':
+                        sidecar_entry.mkdir()
+                    elif kind == 'fifo':
+                        os.mkfifo(sidecar_entry)
+                    elif kind == 'dangling-symlink':
+                        sidecar_entry.symlink_to(outside / 'missing-manifest.json')
+                    for out_target in (ev / 'report.json', reports / 'report.json'):
+                        res_bad = run_report([rust_xml], out_target)
+                        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+                        self.assertIn('non-regular or symlink JUnit sidecar refused', res_bad.stderr)
+                    # Empty --junit with dangling/non-regular sidecar next to --output also fails closed.
+                    res_empty = run_report([], ev / 'empty-report.json')
+                    self.assertNotEqual(res_empty.returncode, 0, res_empty.stdout + res_empty.stderr)
+                    self.assertIn('non-regular or symlink JUnit sidecar refused', res_empty.stderr)
+            if sidecar_entry.is_symlink() or sidecar_entry.exists():
+                if sidecar_entry.is_dir() and not sidecar_entry.is_symlink():
+                    shutil.rmtree(sidecar_entry)
+                else:
+                    sidecar_entry.unlink()
+            sidecar_entry.write_bytes(sidecar_bytes)
+
+    def test_multi_file_infer_evidence_root_traverses_markers_and_rejects_arbitrary_isolated_subdirs(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='c' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Keep unrelated ancestor directories literally named `diagnostics` and `nested-fixtures`
+            # above `out` to confirm marker traversal still preserves legitimate authoritative paths.
+            out = root / 'diagnostics' / 'nested-fixtures' / 'out'
+            reports = root / 'reports'
+            reports.mkdir()
+
+            rust_a = out / 'rust.xml'
+            rust_b = out / 'extra.xml'
+            self._write_junit(rust_a, [('af::it', 'cli_surface::alpha', False)])
+            self._write_junit(rust_b, [('af::it', 'cli_surface::beta', False)])
+            tc.write(out / 'plan.json', plan)
+            tc.write_junit_sidecar(out, plan, 'uix', [rust_a, rust_b], run_id='903', run_attempt='1', shard_id='0')
+
+            # Legitimate multi-file authoritative JUnit under `out` still succeeds.
+            self.assertEqual(tc._infer_evidence_root([rust_a, rust_b]), out)
+            ok = tc.report(plan, [rust_a, rust_b], inventory=inventory)
+            self.assertEqual(ok['classes']['uix']['passed'], 2)
+
+            # Arbitrary non-run-*/non-first-failure subdirectories under diagnostics/ and nested-fixtures/
+            # must resolve evidence_root back to `out` (not collapse into the isolated subdir).
+            diag_rerun_a = out / 'diagnostics' / 'rerun' / 'a.xml'
+            diag_rerun_b = out / 'diagnostics' / 'rerun' / 'b.xml'
+            nested_custom_a = out / 'nested-fixtures' / 'custom' / 'a.xml'
+            nested_custom_b = out / 'nested-fixtures' / 'custom' / 'b.xml'
+            nested_with_marker_a = out / 'nested-fixtures' / 'inner-run' / 'a.xml'
+            nested_with_marker_b = out / 'nested-fixtures' / 'inner-run' / 'b.xml'
+            for path, name in (
+                (diag_rerun_a, 'cli_surface::alpha'),
+                (diag_rerun_b, 'cli_surface::beta'),
+                (nested_custom_a, 'cli_surface::alpha'),
+                (nested_custom_b, 'cli_surface::beta'),
+                (nested_with_marker_a, 'cli_surface::alpha'),
+                (nested_with_marker_b, 'cli_surface::beta'),
+            ):
+                self._write_junit(path, [('af::it', name, False)])
+            # Even if a nested fixture directory wrote its own plan.json, outer `out` still governs.
+            tc.write(out / 'nested-fixtures' / 'inner-run' / 'plan.json', plan)
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+            for pair in (
+                [diag_rerun_a, diag_rerun_b],
+                [nested_custom_a, nested_custom_b],
+                [nested_with_marker_a, nested_with_marker_b],
+            ):
+                with self.subTest(subdir=str(pair[0].parent.relative_to(out))):
+                    self.assertEqual(tc._infer_evidence_root(pair), out)
+                    self.assertEqual(tc._infer_evidence_root([pair[0]]), out)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, pair, inventory=inventory)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_inventory_parity(pair, inventory, 'uix')
+                    for out_target in (reports / 'report.json', pair[0].parent / 'report.json'):
+                        cli = subprocess.run(
+                            [
+                                sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                                '--plan', str(out / 'plan.json'),
+                                '--junit', str(pair[0]), str(pair[1]),
+                                '--source-run', '903/1',
+                                '--source-sha', 'c' * 40,
+                                '--output', str(out_target),
+                            ],
+                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+                        )
+                        self.assertNotEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+                        self.assertIn('isolated', cli.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
