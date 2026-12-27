@@ -4,3 +4,5 @@
 - Run AFL cleanups in pure workflows and reached nested blocks, including after resume.
 - Restart AFL runs whose workflow uses an obligation or a grant, and check the calls and registrations that teardown bodies made.
 - Settle an expired AFL approval once when several processes resume the run, and match a publication call before reporting its approval as expired.
+- Keep AFL runs resumable after a lost clock reading, or a host file or stored object that cannot be read.
+- Restart AFL runs with registrations made in decision hooks, bounded loops, monitors and unanimous grants.
