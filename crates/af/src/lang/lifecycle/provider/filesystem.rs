@@ -3904,17 +3904,15 @@ for bad_req in (
         let ws_root = scratch.path().join("ws");
         fs::create_dir_all(&ws_root).unwrap();
         let mut cmd = std::process::Command::new("/usr/bin/bwrap");
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .args([
-                "--unshare-all",
-                "--unshare-net",
-                "--die-with-parent",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-            ]);
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").args([
+            "--unshare-all",
+            "--unshare-net",
+            "--die-with-parent",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+        ]);
         let mut seen = BTreeSet::new();
         append_minimal_linux_runtime_binds(&mut cmd, Path::new("/usr/bin/python3"), &mut seen);
         cmd.arg("--ro-bind")

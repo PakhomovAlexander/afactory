@@ -1270,7 +1270,11 @@ fn integrity_failure_preserves_confirmed_provider_usage() {
     match super::with_observed_usage(integrity_err, confirmed) {
         Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
             assert_eq!(usage.tokens, 412);
-            assert!(source.to_string().contains("E_FILESYSTEM_INTEGRITY_VIOLATION"));
+            assert!(
+                source
+                    .to_string()
+                    .contains("E_FILESYSTEM_INTEGRITY_VIOLATION")
+            );
         }
         other => panic!("expected ObservedProviderUsage, got {other:?}"),
     }
