@@ -1372,9 +1372,9 @@ impl Reducer<'_> {
             let bytes = canonical(&value)?;
             Ok((bytes, result(step, &call, value)?))
         });
-        drop(pool_lease);
         match outcome {
             Ok((bytes, transition)) => {
+                drop(pool_lease);
                 store.complete_operation(&effect, bytes, usage)?;
                 Ok(transition)
             }
