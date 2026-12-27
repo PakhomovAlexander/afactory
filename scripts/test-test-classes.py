@@ -225,14 +225,19 @@ class Release(unittest.TestCase):
             tc.release_plan(json.dumps(binding), self.sha, '1.2.3')
 
     def test_prior_contract_versions_fail_closed(self):
-        binding = self.binding([])
-        binding['schema'] = 'af.release-tests/2'
-        with self.assertRaisesRegex(ValueError, 'invalid release selection annotation'):
-            tc.release_plan(json.dumps(binding), self.sha, '1.2.3')
-        plan = tc.resolve()
-        plan['schema'] = 'af.test-plan/2'
-        with self.assertRaisesRegex(ValueError, 'unsupported test plan'):
-            tc.validate_plan(plan)
+        for prior in (2, 3):
+            binding = self.binding([])
+            binding['schema'] = f'af.release-tests/{prior}'
+            with self.subTest(binding_version=prior), self.assertRaisesRegex(
+                ValueError, 'invalid release selection annotation'
+            ):
+                tc.release_plan(json.dumps(binding), self.sha, '1.2.3')
+            plan = tc.resolve()
+            plan['schema'] = f'af.test-plan/{prior}'
+            with self.subTest(plan_version=prior), self.assertRaisesRegex(
+                ValueError, 'unsupported test plan'
+            ):
+                tc.validate_plan(plan)
 
     def test_release_pr_context_and_bound_plan_are_admitted_by_cli(self):
         plan = self.binding([])['plan']
@@ -1825,6 +1830,7 @@ class Gates(unittest.TestCase):
             tc.receipts(plan, root, ['Linux'])
             for mutation in [{'status': 'cancelled'}, {'class': 'perf'}, {'unexpected': 1},
                              {'schema': 'af.test-class-receipt/2'},
+                             {'schema': 'af.test-class-receipt/3'},
                              {'plan': tc.resolve(['test:perf'])}]:
                 bad = dict(receipt, **mutation)
                 tc.write(root / 'linux/receipt.json', bad)
@@ -3372,33 +3378,50 @@ class ArchiveSharding(unittest.TestCase):
         self.assertIn('target/test-archive/feature-*-list.json', meta_step)
         self.assertIn('target/archive-build-metrics.jsonl', meta_step)
         self.assertNotIn('target/test-archive/inventory.json', meta_step)
-        # base-smoke provisions Linux bwrap/AppArmor smoke dependencies before running release-smoke.sh.
+        # base-smoke provisions Linux bwrap/AppArmor smoke dependencies before running release-smoke.sh
+        # and verifies archive-manifest.json with explicit --platform binding.
         smoke_job = workflow.split('\n  base-smoke:\n', 1)[1].split('\n  classes-sharded:\n', 1)[0]
+        self.assertIn('--platform "$RUNNER_OS"', smoke_job)
         self.assertIn('bash scripts/prepare-linux-release-smoke.sh', smoke_job)
         self.assertLess(
             smoke_job.index('bash scripts/prepare-linux-release-smoke.sh'),
             smoke_job.index('bash scripts/release-smoke.sh target/test-archive/bin/af'),
         )
+        # classes-sharded guards against empty matrix expansion and binds --platform explicitly.
+        sharded_job = workflow.split('\n  classes-sharded:\n', 1)[1].split('\n  build-release-bin:\n', 1)[0]
+        self.assertIn("needs.resolve.outputs.has_shards == 'true'", sharded_job)
+        self.assertIn("needs.resolve.outputs.shard_matrix != '{\"include\":[]}'", sharded_job)
+        self.assertIn('--platform "$PLATFORM"', sharded_job)
         # base-lint-policy is strictly Linux-only.
         blp = workflow.split('\n  base-lint-policy:\n', 1)[1].split('\n  build-test-archive:\n', 1)[0]
         self.assertIn('runs-on: ubuntu-latest', blp)
         self.assertNotIn('macos-latest', blp)
-        # check is Linux-only in archive mode.
+        # check suppresses macos-latest ONLY when release_build == 'true' (keeping check (macos-latest)
+        # on push/workflow_dispatch/exact_release/test_plan release runs and non-archive runs).
         chk = workflow.split('\n  check:\n', 1)[1].split('\n  telemetry-build-smoke:\n', 1)[0]
-        self.assertIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", chk)
+        self.assertIn("needs.resolve.outputs.release_build != 'true'", chk)
+        self.assertNotIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", chk)
         self.assertIn('RELEASE_BUILD: ${{ needs.resolve.outputs.release_build }}', chk)
-        # Parallel Track B build-release-bin is strictly release-PR-only (never release.yml or proof),
-        # clears RUSTC_WRAPPER, selects Python, and never uploads af-* artifacts that could collide with publish.
+        # Parallel Track B build-release-bin is strictly release-PR-only (never release.yml, proof,
+        # or nobuild PRs), clears RUSTC_WRAPPER, selects Python, and never uploads af-* artifacts.
         resolve_job = workflow.split('\n  resolve:\n', 1)[1].split('\n  base:\n', 1)[0]
         release_pr_guard = (
             "vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release "
             "&& inputs.test_plan == '' && !inputs.exact_release "
-            "&& github.event_name == 'pull_request'"
+            "&& github.event_name == 'pull_request' "
+            "&& !contains(github.event.pull_request.labels.*.name, 'nobuild')"
         )
         self.assertIn(f'release_build: ${{{{ {release_pr_guard} }}}}', resolve_job)
+        self.assertIn('has_shards: ${{ steps.shard-matrix.outputs.has_shards }}', resolve_job)
+        self.assertIn("&& env.NOBUILD != 'true'", resolve_job)
         brb = workflow.split('\n  build-release-bin:\n', 1)[1]
         self.assertIn('needs: resolve', brb)
-        self.assertIn("if: needs.resolve.outputs.release_build == 'true'", brb)
+        self.assertIn(
+            "if: needs.resolve.outputs.release_build == 'true' "
+            "&& needs.resolve.outputs.release_build_matrix != '' "
+            "&& needs.resolve.outputs.release_build_matrix != '{\"include\":[]}'",
+            brb,
+        )
         self.assertIn('RUSTC_WRAPPER: ""', brb)
         self.assertIn('uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', brb)
         self.assertIn(
@@ -3457,6 +3480,138 @@ class ArchiveSharding(unittest.TestCase):
         bad_legacy['base']['result'] = 'success'
         with self.assertRaisesRegex(ValueError, 'must be skipped in archive mode'):
             tc.aggregate(plan, bad_legacy, archive_mode=True, release_build=True)
+
+    def test_v4_and_phase2_schemas_validate_real_artifacts_and_exclude_merge_group_from_release_bindings(self):
+        sys.path.insert(0, str(ROOT / 'scripts/performance'))
+        from perflab import json_subset
+
+        # ADR-0145: v3 schemas are retired; v4 and Phase 2 v1 schemas exist and pass parity.
+        tc.schema_parity()
+        for retired in ('test-class-plan-v3.json', 'test-class-receipt-v3.json', 'release-test-binding-v3.json'):
+            self.assertFalse((ROOT / 'schemas' / retired).exists(), retired)
+        for current in (
+            'test-class-plan-v4.json',
+            'test-class-receipt-v4.json',
+            'release-test-binding-v4.json',
+            'test-durations-v1.json',
+            'test-archive-manifest-v1.json',
+            'test-shard-plan-v1.json',
+            'test-shard-receipt-v1.json',
+        ):
+            self.assertTrue((ROOT / 'schemas' / current).is_file(), current)
+
+        # release-test-binding-v4 excludes merge_group from plan.context both in schema and runtime.
+        binding_schema = json_subset.Schema(
+            tc.read(ROOT / 'schemas/release-test-binding-v4.json'), 'release-test-binding-v4.json'
+        )
+        self.assertEqual(
+            binding_schema.doc['properties']['plan']['properties']['context']['enum'],
+            ['release', 'release_pr'],
+        )
+        mg_binding = {
+            'schema': tc.BINDING,
+            'sha': self.sha,
+            'version': '1.2.3',
+            'source_pr': None,
+            'plan': tc.resolve([], 'merge_group', self.sha, '1.2.3'),
+        }
+        self.assertIsNotNone(binding_schema.errors(mg_binding))
+        with self.assertRaisesRegex(ValueError, 'release plan binding mismatch'):
+            tc.release_plan(json.dumps(mg_binding), self.sha, '1.2.3')
+
+        # Validate committed .config/test-durations.json and emitted Phase 2 artifacts against their schemas.
+        dur_schema = json_subset.Schema(
+            tc.read(ROOT / 'schemas/test-durations-v1.json'), 'test-durations-v1.json'
+        )
+        dur_schema.validate(tc.read(ROOT / '.config/test-durations.json'))
+        self.assertIsNotNone(dur_schema.errors({'schema': tc.DURATIONS_SCHEMA, 'default_seconds': 0, 'durations': {}}))
+
+        plan = tc.resolve([], 'merge_group', self.sha)
+        plan_schema = json_subset.Schema(
+            tc.read(ROOT / 'schemas/test-class-plan-v4.json'), 'test-class-plan-v4.json'
+        )
+        plan_schema.validate(plan)
+
+        manifest = {
+            'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
+            'platform': 'Linux',
+            'plan_sha256': tc.canonical_sha256(plan),
+            'rustc_version': 'rustc 1.88.0',
+            'archive': {'path': 'af-tests.tar.zst', 'sha256': '1' * 64},
+            'af_binary': {'path': 'bin/af', 'sha256': '2' * 64},
+            'inventory': {'path': 'nextest-list.json', 'sha256': '3' * 64},
+            'feature_archives': {},
+        }
+        manifest_schema = json_subset.Schema(
+            tc.read(ROOT / 'schemas/test-archive-manifest-v1.json'), 'test-archive-manifest-v1.json'
+        )
+        manifest_schema.validate(manifest)
+
+        entries = tc.partition(self.sample_inventory())
+        shard_plan = tc.build_shard_plan(plan, entries, 'Linux', manifest, '4' * 64, '3' * 64)
+        shard_plan_schema = json_subset.Schema(
+            tc.read(ROOT / 'schemas/test-shard-plan-v1.json'), 'test-shard-plan-v1.json'
+        )
+        shard_plan_schema.validate(shard_plan)
+
+        shard0 = shard_plan['classes']['functional']['shards'][0]
+        shard_receipt = {
+            'schema': tc.SHARD_RECEIPT_SCHEMA,
+            'plan': plan,
+            'platform': 'Linux',
+            'class': 'functional',
+            'shard_id': 0,
+            'shard_count': shard0['shard_count'],
+            'shard_plan_sha256': '5' * 64,
+            'manifest_sha256': shard0['manifest_sha256'],
+            'executable_sha256': '2' * 64,
+            'observed_tests': shard0['tests'],
+            'feature_variants': {},
+            'status': 'success',
+        }
+        shard_receipt_schema = json_subset.Schema(
+            tc.read(ROOT / 'schemas/test-shard-receipt-v1.json'), 'test-shard-receipt-v1.json'
+        )
+        shard_receipt_schema.validate(shard_receipt)
+
+    def test_shard_matrix_emits_has_shards_and_verify_archive_enforces_platform(self):
+        plan = tc.resolve(['test:functional'], 'merge_group', self.sha)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan_path = root / 'plan.json'
+            gh_out = root / 'github-output'
+            tc.write(plan_path, plan)
+            gh_out.write_text('')
+            subprocess.run(
+                [sys.executable, str(ROOT / 'scripts/test-classes.py'), 'shard-matrix',
+                 '--plan', str(plan_path), '--platforms', 'Linux', '--github-output', str(gh_out)],
+                check=True, capture_output=True, text=True,
+            )
+            outputs = dict(line.split('=', 1) for line in gh_out.read_text().splitlines())
+            self.assertEqual(outputs['has_shards'], 'true')
+            self.assertTrue(json.loads(outputs['shard_matrix'])['include'])
+
+            # verify_archive_manifest enforces expected_platform when provided.
+            arc_dir = root / 'archive'
+            (arc_dir / 'bin').mkdir(parents=True)
+            (arc_dir / 'af-tests.tar.zst').write_bytes(b'arc')
+            (arc_dir / 'bin/af').write_bytes(b'bin')
+            tc.write(arc_dir / 'nextest-list.json', self.sample_inventory())
+            manifest = {
+                'schema': tc.ARCHIVE_MANIFEST_SCHEMA,
+                'platform': 'Linux',
+                'plan_sha256': tc.canonical_sha256(plan),
+                'rustc_version': 'rustc 1.88.0',
+                'archive': {'path': 'af-tests.tar.zst', 'sha256': tc.sha256_file(arc_dir / 'af-tests.tar.zst')},
+                'af_binary': {'path': 'bin/af', 'sha256': tc.sha256_file(arc_dir / 'bin/af')},
+                'inventory': {'path': 'nextest-list.json', 'sha256': tc.sha256_file(arc_dir / 'nextest-list.json')},
+                'feature_archives': {},
+            }
+            manifest_path = arc_dir / 'archive-manifest.json'
+            tc.write(manifest_path, manifest)
+            tc.verify_archive_manifest(manifest_path, arc_dir, expected_plan=plan, expected_platform='Linux')
+            with self.assertRaisesRegex(ValueError, 'platform mismatch'):
+                tc.verify_archive_manifest(manifest_path, arc_dir, expected_plan=plan, expected_platform='macOS')
 
 
 if __name__ == '__main__':

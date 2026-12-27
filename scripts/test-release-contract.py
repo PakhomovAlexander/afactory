@@ -197,7 +197,7 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
             needs = workflow_text.key(jobs[worker], 'needs')
             self.assertIn(needs, ('resolve', '[resolve, build-test-archive]'))
             self.assertNotIn('always()', workflow_text.key(jobs[worker], 'if') or '')
-        self.assertIn("inputs.release && vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true' && (" + ordinary + ')',
+        self.assertIn("inputs.release && needs.resolve.outputs.release_build != 'true' && (" + ordinary + ')',
                       '\n'.join(jobs['check']))
         for gate, always_steps in (('lint', 1), ('check', 0)):
             with self.subTest(gate=gate), tempfile.TemporaryDirectory() as directory:

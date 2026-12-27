@@ -266,6 +266,37 @@ class RequiredPythonCompatibility(unittest.TestCase):
                         self.assertIn('          path: target/test-archive/', step)
                         self.assertNotIn('target/archive-build-metrics.jsonl', joined)
 
+    def test_archive_sharding_gates_keep_macos_check_symmetry_nobuild_and_nonempty_matrices(self):
+        resolve_text = "\n".join(self.jobs["resolve"])
+        self.assertIn("has_shards: ${{ steps.shard-matrix.outputs.has_shards }}", resolve_text)
+        self.assertIn(
+            "release_build: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release "
+            "&& inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request' "
+            "&& !contains(github.event.pull_request.labels.*.name, 'nobuild') }}",
+            resolve_text,
+        )
+        self.assertIn(
+            "if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release "
+            "&& inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request' "
+            "&& env.NOBUILD != 'true'",
+            resolve_text,
+        )
+        self.assertIn('separators=(",", ":")', resolve_text)
+        check_text = "\n".join(self.jobs["check"])
+        self.assertIn("needs.resolve.outputs.release_build != 'true'", check_text)
+        self.assertNotIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", check_text)
+        self.assertEqual(
+            key(self.jobs["classes-sharded"], "if"),
+            "vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && needs.resolve.outputs.has_shards == 'true' "
+            "&& needs.resolve.outputs.shard_matrix != '' && needs.resolve.outputs.shard_matrix != '{\"include\":[]}'",
+        )
+        self.assertEqual(
+            key(self.jobs["build-release-bin"], "if"),
+            "needs.resolve.outputs.release_build == 'true' "
+            "&& needs.resolve.outputs.release_build_matrix != '' "
+            "&& needs.resolve.outputs.release_build_matrix != '{\"include\":[]}'",
+        )
+
     def test_every_action_stays_pinned_to_a_commit(self):
         for line in self.text.splitlines():
             match = re.match(r"^\s*(?:- )?uses: (\S+)", line)

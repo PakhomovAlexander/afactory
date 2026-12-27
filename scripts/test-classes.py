@@ -44,9 +44,9 @@ KNOWN_LABELS = frozenset({*(f'test:{c}' for c in CLASSES), *(f'no-{c}' for c in 
 QUARANTINED = 'quarantine'
 QUARANTINE_LIMIT = 20
 QUARANTINE_DAYS = 14
-SCHEMA = 'af.test-plan/3'
-BINDING = 'af.release-tests/3'
-RECEIPT = 'af.test-class-receipt/3'
+SCHEMA = 'af.test-plan/4'
+BINDING = 'af.release-tests/4'
+RECEIPT = 'af.test-class-receipt/4'
 TAGGED_CONTEXT = {'release': 'tagged_release', 'release_pr': 'tagged_release_pr'}
 CONTEXTS = ('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release', *TAGGED_CONTEXT.values())
 PERF_VARIANTS = (
@@ -238,10 +238,11 @@ def schema_documents():
                 'catalog_sha256': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
                 'classes': obj({c: obj({'selected': {'type': 'boolean'}, 'reason': text,
                                        'state': {'enum': ['SELECTED', 'NOT RUN']}}) for c in CLASSES})})
+    release_plan_doc = obj({**plan['properties'], 'context': {'enum': ['release', 'release_pr']}})
     binding = obj({'schema': {'const': BINDING}, 'sha': text, 'version': text,
                    'source_pr': {'anyOf': [{'type': 'null'}, obj({'repository': text,
                        'number': {'type': 'integer', 'minimum': 1}, 'merge_commit_sha': text,
-                       'base': text, 'head': text, 'merged_at': text})]}, 'plan': plan})
+                       'base': text, 'head': text, 'merged_at': text})]}, 'plan': release_plan_doc})
     receipt = obj({'schema': {'const': RECEIPT}, 'plan': plan,
                    'platform': text, 'class': kind, 'status': {'const': 'success'}})
     day = {'type': 'string', 'pattern': r'^\d{4}-\d{2}-\d{2}$'}
@@ -274,12 +275,93 @@ def schema_documents():
                     'exclude_release_steps': {'type': 'array', 'uniqueItems': True,
                                               'items': {'type': 'string',
                                                         'pattern': '^[a-z0-9]+(?:-[a-z0-9]+)*$'}}})
+    sha256_hex = {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}
+    nonempty = {'type': 'string', 'minLength': 1}
+    test_pair = {'type': 'array', 'items': nonempty, 'minItems': 2, 'maxItems': 2}
+    durations_cfg = obj({
+        'schema': {'const': DURATIONS_SCHEMA},
+        'default_seconds': {'type': 'number', 'exclusiveMinimum': 0},
+        'durations': {
+            'type': 'object',
+            'patternProperties': {'^[A-Za-z0-9_:./-]+ [A-Za-z0-9_:]+$': {'type': 'number', 'minimum': 0}},
+            'additionalProperties': False,
+        },
+    })
+    file_digest = obj({'path': nonempty, 'sha256': sha256_hex})
+    feature_archive = obj({'features': nonempty, 'archive': file_digest, 'inventory': file_digest})
+    archive_manifest = obj({
+        'schema': {'const': ARCHIVE_MANIFEST_SCHEMA},
+        'platform': nonempty,
+        'plan_sha256': sha256_hex,
+        'rustc_version': nonempty,
+        'archive': file_digest,
+        'af_binary': file_digest,
+        'inventory': file_digest,
+        'feature_archives': mapping(feature_archive),
+    })
+    shard_entry = obj({
+        'class': kind,
+        'shard_id': count,
+        'shard_count': positive,
+        'tests': {'type': 'array', 'items': test_pair},
+        'python_scripts': names,
+        'feature_variants': names,
+        'estimated_seconds': {'type': 'number', 'minimum': 0},
+        'manifest_sha256': sha256_hex,
+    })
+    class_shards = obj({
+        'shard_count': positive,
+        'expected_test_count': positive,
+        'shards': {'type': 'array', 'minItems': 1, 'items': shard_entry},
+    })
+    matrix_row = obj({
+        'os': nonempty,
+        'platform': nonempty,
+        'class': kind,
+        'shard_id': count,
+        'shard_count': positive,
+    })
+    shard_plan = obj({
+        'schema': {'const': SHARD_PLAN_SCHEMA},
+        'platform': nonempty,
+        'plan': plan,
+        'plan_sha256': sha256_hex,
+        'archive_manifest_sha256': sha256_hex,
+        'inventory_sha256': sha256_hex,
+        'durations_sha256': sha256_hex,
+        'af_binary_sha256': sha256_hex,
+        'classes': {
+            'type': 'object',
+            'minProperties': 1,
+            'properties': {c: class_shards for c in CLASSES},
+            'additionalProperties': False,
+        },
+        'matrix': obj({'include': {'type': 'array', 'items': matrix_row}}),
+    })
+    shard_receipt = obj({
+        'schema': {'const': SHARD_RECEIPT_SCHEMA},
+        'plan': plan,
+        'platform': nonempty,
+        'class': kind,
+        'shard_id': count,
+        'shard_count': positive,
+        'shard_plan_sha256': sha256_hex,
+        'manifest_sha256': sha256_hex,
+        'executable_sha256': sha256_hex,
+        'observed_tests': {'type': 'array', 'items': test_pair},
+        'feature_variants': mapping({'type': 'array', 'items': test_pair}),
+        'status': {'const': 'success'},
+    })
     return {f'{name}-v{version}.json': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
                                       '$id': f'urn:af:schema:{name}:{version}', **document}
             for name, version, document in [('task-gate', 1, gate_cfg),
-                                            ('test-class-catalog', 1, cat), ('test-class-plan', 3, plan),
-                                            ('release-test-binding', 3, binding),
-                                            ('test-class-receipt', 3, receipt),
+                                            ('test-class-catalog', 1, cat), ('test-class-plan', 4, plan),
+                                            ('release-test-binding', 4, binding),
+                                            ('test-class-receipt', 4, receipt),
+                                            ('test-durations', 1, durations_cfg),
+                                            ('test-archive-manifest', 1, archive_manifest),
+                                            ('test-shard-plan', 1, shard_plan),
+                                            ('test-shard-receipt', 1, shard_receipt),
                                             ('test-quarantine', 1, quarantined),
                                             ('test-quarantine-confirm', 1, confirmed)]}
 
@@ -1406,13 +1488,19 @@ def _safe_archive_path(archive_dir, relative_path):
     return resolved
 
 
-def verify_archive_manifest(manifest_path, archive_dir, *, expected_plan=None):
+def verify_archive_manifest(manifest_path, archive_dir, *, expected_plan=None, expected_platform=None):
     """Fail-closed verification of archive-manifest.json and every referenced artifact byte digest."""
     manifest = read(manifest_path)
     required = {'schema', 'platform', 'plan_sha256', 'rustc_version',
                 'archive', 'af_binary', 'inventory', 'feature_archives'}
     if not isinstance(manifest, dict) or set(manifest) != required or manifest['schema'] != ARCHIVE_MANIFEST_SCHEMA:
         raise ValueError('unsupported or malformed archive manifest')
+    if not isinstance(manifest['platform'], str) or not manifest['platform']:
+        raise ValueError('archive manifest platform must be a non-empty string')
+    if not isinstance(manifest['rustc_version'], str) or not manifest['rustc_version']:
+        raise ValueError('archive manifest rustc_version must be a non-empty string')
+    if expected_platform is not None and manifest['platform'] != expected_platform:
+        raise ValueError(f'archive manifest platform mismatch: expected {expected_platform}, got {manifest["platform"]}')
     if expected_plan is not None and manifest['plan_sha256'] != canonical_sha256(expected_plan):
         raise ValueError('archive manifest plan_sha256 differs from active plan')
 
@@ -1525,7 +1613,7 @@ def parse_junit_identities(junit_path):
 
 def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=None,
               shard_plan_path=None, workspace_remap=None, development_preflight=False,
-              executable_override=None, executable_sha256=None):
+              executable_override=None, executable_sha256=None, expected_platform=None):
     """Execute exactly one LPT shard from a verified nextest archive with verified AF_TEST_BIN."""
     validate_plan(plan)
     audit_source()
@@ -1534,7 +1622,8 @@ def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=
     archive_dir = Path(archive_dir).resolve()
     manifest_file = Path(manifest_path).resolve() if manifest_path else archive_dir / 'archive-manifest.json'
     shard_plan_file = Path(shard_plan_path).resolve() if shard_plan_path else archive_dir / 'shard-plan.json'
-    manifest = verify_archive_manifest(manifest_file, archive_dir, expected_plan=plan)
+    manifest = verify_archive_manifest(manifest_file, archive_dir, expected_plan=plan,
+                                       expected_platform=expected_platform)
     shard_plan = read(shard_plan_file)
     if (not isinstance(shard_plan, dict) or shard_plan.get('schema') != SHARD_PLAN_SCHEMA
             or shard_plan.get('plan') != plan):
@@ -2200,7 +2289,7 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     if failure:
         raise failure
     if skip_rust:
-        # Do not emit a full `af.test-class-receipt/3` when Rust tests were omitted; record
+        # Do not emit a full `af.test-class-receipt/4` when Rust tests were omitted; record
         # the omission in a dedicated sidecar so receipt consumers never misread it.
         write(out / 'rust-skipped.json', {
             'schema': 'af.test-class-rust-skipped/1',
@@ -2273,6 +2362,7 @@ def main():
     verify_arc.add_argument('--manifest', required=True)
     verify_arc.add_argument('--archive-dir', required=True)
     verify_arc.add_argument('--plan')
+    verify_arc.add_argument('--platform')
     verify_arc.add_argument('--github-output')
     matrix_cmd = sub.add_parser('shard-matrix')
     matrix_cmd.add_argument('--plan', required=True)
@@ -2281,6 +2371,7 @@ def main():
     matrix_cmd.add_argument('--github-output')
     shard_cmd = sub.add_parser('run-shard')
     shard_cmd.add_argument('--plan', required=True)
+    shard_cmd.add_argument('--platform')
     shard_cmd.add_argument('--class', dest='kind', choices=CLASSES, required=True)
     shard_cmd.add_argument('--shard-id', type=int, required=True)
     shard_cmd.add_argument('--archive-dir', required=True)
@@ -2403,11 +2494,13 @@ def main():
         if args.github_output:
             with Path(args.github_output).open('a') as stream:
                 stream.write('shard_matrix=' + json.dumps(shard_plan['matrix'], separators=(',', ':')) + '\n')
+                stream.write('has_shards=' + str(bool(shard_plan['matrix']['include'])).lower() + '\n')
                 stream.write('archive_manifest_sha256=' + shard_plan['archive_manifest_sha256'] + '\n')
                 stream.write('af_binary_sha256=' + manifest['af_binary']['sha256'] + '\n')
     elif args.command == 'verify-archive':
         expected = read(args.plan) if args.plan else None
-        manifest = verify_archive_manifest(Path(args.manifest), Path(args.archive_dir), expected_plan=expected)
+        manifest = verify_archive_manifest(Path(args.manifest), Path(args.archive_dir),
+                                           expected_plan=expected, expected_platform=args.platform)
         if args.github_output:
             with Path(args.github_output).open('a') as stream:
                 stream.write('af_binary_sha256=' + manifest['af_binary']['sha256'] + '\n')
@@ -2422,12 +2515,14 @@ def main():
         if args.github_output:
             with Path(args.github_output).open('a') as stream:
                 stream.write('shard_matrix=' + rendered + '\n')
+                stream.write('has_shards=' + str(bool(matrix['include'])).lower() + '\n')
     elif args.command == 'run-shard':
         run_shard(
             read(args.plan), args.kind, args.shard_id, Path(args.output).resolve(), args.threads,
             archive_dir=Path(args.archive_dir), manifest_path=args.manifest,
             shard_plan_path=args.shard_plan, workspace_remap=args.workspace_remap,
             development_preflight=args.development_preflight,
+            expected_platform=args.platform,
         )
     elif args.command == 'refresh-durations':
         existing = read(args.output) if Path(args.output).is_file() else None

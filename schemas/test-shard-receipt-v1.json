@@ -1,8 +1,51 @@
 {
-  "$id": "urn:af:schema:release-test-binding:3",
+  "$id": "urn:af:schema:test-shard-receipt:1",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "class": {
+      "enum": [
+        "functional",
+        "e2e",
+        "uix",
+        "perf"
+      ]
+    },
+    "executable_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "feature_variants": {
+      "additionalProperties": {
+        "items": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "type": "array"
+      },
+      "type": "object"
+    },
+    "manifest_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "observed_tests": {
+      "items": {
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 2,
+        "minItems": 2,
+        "type": "array"
+      },
+      "type": "array"
+    },
     "plan": {
       "additionalProperties": false,
       "properties": {
@@ -141,7 +184,7 @@
           ]
         },
         "schema": {
-          "const": "af.test-plan/3"
+          "const": "af.test-plan/4"
         },
         "selected": {
           "items": {
@@ -182,62 +225,42 @@
       ],
       "type": "object"
     },
+    "platform": {
+      "minLength": 1,
+      "type": "string"
+    },
     "schema": {
-      "const": "af.release-tests/3"
+      "const": "af.test-shard-receipt/1"
     },
-    "sha": {
+    "shard_count": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "shard_id": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "shard_plan_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
       "type": "string"
     },
-    "source_pr": {
-      "anyOf": [
-        {
-          "type": "null"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "base": {
-              "type": "string"
-            },
-            "head": {
-              "type": "string"
-            },
-            "merge_commit_sha": {
-              "type": "string"
-            },
-            "merged_at": {
-              "type": "string"
-            },
-            "number": {
-              "minimum": 1,
-              "type": "integer"
-            },
-            "repository": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "repository",
-            "number",
-            "merge_commit_sha",
-            "base",
-            "head",
-            "merged_at"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "version": {
-      "type": "string"
+    "status": {
+      "const": "success"
     }
   },
   "required": [
     "schema",
-    "sha",
-    "version",
-    "source_pr",
-    "plan"
+    "plan",
+    "platform",
+    "class",
+    "shard_id",
+    "shard_count",
+    "shard_plan_sha256",
+    "manifest_sha256",
+    "executable_sha256",
+    "observed_tests",
+    "feature_variants",
+    "status"
   ],
   "type": "object"
 }
