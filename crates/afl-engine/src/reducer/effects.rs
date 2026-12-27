@@ -1160,6 +1160,7 @@ impl Reducer<'_> {
         let Some(Journal {
             store,
             execution: Some(exec),
+            in_teardown,
             ..
         }) = journal
         else {
@@ -1366,6 +1367,7 @@ impl Reducer<'_> {
             }
             _ => Ok(()),
         };
+        let in_teardown = *in_teardown;
         let outcome = validation.and_then(|()| {
             let bytes = canonical(&value)?;
             Ok((bytes, result(step, &call, value)?))
@@ -1384,10 +1386,11 @@ impl Reducer<'_> {
                 }
                 if adapter.is_some()
                     && (!launch
-                        || matches!(
-                            store.effect(&effect.key)?,
-                            Some((_, EffectState::Ambiguous))
-                        ))
+                        || in_teardown
+                            && matches!(
+                                store.effect(&effect.key)?,
+                                Some((_, EffectState::Ambiguous))
+                            ))
                 {
                     // The recorded effect decides on resume, also if another process completed it.
                     return Err(Error::UncertainDispatch {

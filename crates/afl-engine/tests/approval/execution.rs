@@ -213,7 +213,10 @@ impl Host for TestHost<'_> {
             "rebooted" => clock.boot_id = "fixture-reboot".into(),
             "subrun-recover" => clock.utc_upper_ms += 12_000,
             "subrun-child-expired" => clock.utc_upper_ms += 56_000,
-            "subrun-interrupt" | "subrun-pool-busy" | "subrun-cancel-on-return" | "subrun-clock-lost" => {
+            "subrun-interrupt"
+            | "subrun-pool-busy"
+            | "subrun-cancel-on-return"
+            | "subrun-clock-lost" => {
                 let db = rusqlite::Connection::open_with_flags(
                     self.dir.join("store.sqlite"),
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

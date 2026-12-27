@@ -2073,7 +2073,7 @@ workflow gated_tag {
             "  step gate = decide(",
             r#"  hook requested on_decision_requested(target: gate) for gated_tag {
     step request_notice = call notify.send@1(recipient: policy.maintainers, message: "requested", timeout: 30s)
-    obligation after_request(on: cancel) {
+    obligation after_request(on: always) {
       let witness = true
     }
   }
@@ -2312,7 +2312,19 @@ workflow gated_tag {
             let denial = respond("reject");
             let signed =
                 af_contracts::canonical_json::canonicalize(&json!(denial.receipt)).unwrap();
-            store.deny_decision(&key, NOW_MS, &signed).unwrap();
+            // The process stopped after `Store::deny_decision`, before the frame was written.
+            let db = rusqlite::Connection::open(&store_path).unwrap();
+            let denied = db
+                .execute(
+                    "UPDATE decisions SET revoked = 2, denial_receipt = ?1 WHERE nonce = ?2",
+                    rusqlite::params![signed, key.nonce],
+                )
+                .unwrap();
+            assert_eq!(denied, 1);
+            assert_eq!(
+                approval::inspect(&store, &key).unwrap().1,
+                afl_engine::storage::DecisionStatus::Denied
+            );
             let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
             host.advance_ms(100_000);
             assert!(matches!(
@@ -2337,7 +2349,7 @@ workflow gated_tag {
         } = resume
         {
             if changed_choice {
-                let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+                let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
                 *host.decision_response.lock().unwrap() = Some(respond("reject"));
                 assert!(matches!(
                     execute(&mut store, &host),

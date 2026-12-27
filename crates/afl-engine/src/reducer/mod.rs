@@ -404,9 +404,11 @@ impl Program {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
         });
         let reducer = Reducer::default();
         let mut first_failure = None;
+        let mut failures = Vec::new();
         let result = match reducer.block(&ops, "", &mut state, &mut journal) {
             Err(error) if error.stops_teardown() => Err(error),
             terminal => (|| {
@@ -439,6 +441,7 @@ impl Program {
                     handled.insert(frame.clone());
                     Ok(true)
                 };
+                journal.as_mut().expect("run journal").in_teardown = true;
                 let mut drain_hooks =
                     std::mem::take(&mut journal.as_mut().expect("run journal").drain_hooks)
                         .into_iter();
@@ -495,19 +498,11 @@ impl Program {
                             return Err(error);
                         }
                         let entry = journal.as_mut().expect("run journal");
-                        let registrations = entry.checkpoint_registrations(start)?;
-                        let (key, bytes) = if saved_failure.is_none() && first_failure.is_none() {
-                            (
-                                teardown_frame.clone(),
-                                serde_json::to_vec(&(&frame, error.to_string(), registrations))?,
-                            )
-                        } else {
-                            (
-                                teardown_failure_key(&frame)?,
-                                serde_json::to_vec(&registrations)?,
-                            )
-                        };
-                        entry.store.record_checkpoint(run_id, &key, &bytes)?;
+                        failures.push((
+                            frame.clone(),
+                            error.to_string(),
+                            entry.checkpoint_registrations(start)?,
+                        ));
                         handled_failures.insert(frame);
                         first_failure.get_or_insert(error);
                     }
@@ -527,6 +522,26 @@ impl Program {
                 Ok(control)
             })(),
         };
+        if let Err(error) = &result
+            && error.stops_teardown()
+        {
+            // Only an interrupted teardown must remember which frames trapped.
+            let store = &mut *journal.as_mut().expect("run journal").store;
+            for (index, (frame, message, registrations)) in failures.iter().enumerate() {
+                let (key, bytes) = if index == 0 && saved_failure.is_none() {
+                    (
+                        teardown_frame.clone(),
+                        serde_json::to_vec(&(frame, message, registrations))?,
+                    )
+                } else {
+                    (
+                        teardown_failure_key(frame)?,
+                        serde_json::to_vec(registrations)?,
+                    )
+                };
+                store.record_checkpoint(run_id, &key, &bytes)?;
+            }
+        }
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
@@ -1022,6 +1037,7 @@ struct Journal<'a, 'host> {
     drain_hooks: Vec<DrainHook>,
     barriers: Vec<BarrierScope>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
+    in_teardown: bool,
 }
 
 impl Journal<'_, '_> {
@@ -2982,6 +2998,7 @@ workflow fold_roots {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
@@ -3007,6 +3024,7 @@ workflow fold_roots {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)
