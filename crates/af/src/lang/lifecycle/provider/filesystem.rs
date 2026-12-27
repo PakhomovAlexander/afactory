@@ -461,10 +461,30 @@ fn constrain_inference_request_body(
         } else {
             obj
         };
+        if target_obj.contains_key("generationConfig")
+            && target_obj.contains_key("generation_config")
+        {
+            return Err(());
+        }
+        if let Some(snake_cfg) = target_obj.remove("generation_config") {
+            target_obj.insert("generationConfig".into(), snake_cfg);
+        }
         let cfg = target_obj
             .entry("generationConfig")
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
         let cfg_obj = cfg.as_object_mut().ok_or(())?;
+        if cfg_obj.contains_key("candidateCount") && cfg_obj.contains_key("candidate_count") {
+            return Err(());
+        }
+        if let Some(snake_cc) = cfg_obj.remove("candidate_count") {
+            cfg_obj.insert("candidateCount".into(), snake_cc);
+        }
+        if cfg_obj.contains_key("maxOutputTokens") && cfg_obj.contains_key("max_output_tokens") {
+            return Err(());
+        }
+        if let Some(snake_mot) = cfg_obj.remove("max_output_tokens") {
+            cfg_obj.insert("maxOutputTokens".into(), snake_mot);
+        }
         let candidates = match cfg_obj.get("candidateCount") {
             Some(v) => {
                 let c = v.as_u64().ok_or(())?;
@@ -494,6 +514,22 @@ fn constrain_inference_request_body(
         return Err(());
     }
     serde_json::to_vec(&parsed).map_err(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn build_broker_python_command(script: &str) -> std::process::Command {
+    let mut py = std::process::Command::new("/usr/bin/python3");
+    py.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8")
+        .current_dir("/")
+        .args(["-I", "-u", "-c", script]);
+    for key in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(val) = std::env::var_os(key) {
+            py.env(key, val);
+        }
+    }
+    py
 }
 
 #[cfg(target_os = "linux")]
@@ -1091,10 +1127,7 @@ fn handle_mediated_http_request(
     });
     let meta_bytes = req_meta.to_string().into_bytes();
     let meta_len = (meta_bytes.len() as u32).to_be_bytes();
-    let mut py = std::process::Command::new("/usr/bin/python3");
-    py.args([
-        "-u",
-        "-c",
+    let mut py = build_broker_python_command(
         r#"import http.client, json, socket, ssl, struct, sys, time, zlib
 raw = sys.stdin.buffer.read()
 if len(raw) < 4:
@@ -1290,10 +1323,10 @@ finally:
         pass
     conn.close()
 "#,
-    ])
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
+    );
+    py.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     if let Some(guard) = reservation_guard.as_mut() {
         guard.mark_dispatched();
     }
@@ -3557,5 +3590,110 @@ for bad_req in (
             parse_broker_usage_settlement(clean_terminal, true, false),
             Some(70)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gemini_protobuf_snake_case_aliases_and_conflicts_are_enforced() {
+        // snake_case candidate_count * maxOutputTokens exceeding remaining budget is rejected.
+        let over_budget = br#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidate_count":4,"maxOutputTokens":300}}"#;
+        assert!(
+            constrain_inference_request_body(
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                over_budget,
+                1000,
+            )
+            .is_err()
+        );
+
+        // All snake_case fields within budget are accepted and normalized to camelCase.
+        let snake_ok = br#"{"contents":[{"parts":[{"text":"hi"}]}],"generation_config":{"candidate_count":2,"max_output_tokens":200}}"#;
+        let out = constrain_inference_request_body(
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            snake_ok,
+            1000,
+        )
+        .expect("bounded snake_case gemini request should be admitted");
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert!(parsed.get("generation_config").is_none());
+        let cfg = parsed["generationConfig"].as_object().unwrap();
+        assert_eq!(cfg.get("candidateCount").and_then(Value::as_u64), Some(2));
+        assert_eq!(
+            cfg.get("maxOutputTokens").and_then(Value::as_u64),
+            Some(200)
+        );
+        assert!(cfg.get("candidate_count").is_none());
+        assert!(cfg.get("max_output_tokens").is_none());
+
+        // Conflicting duplicate aliases must be rejected.
+        for conflicting in [
+            br#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":1,"candidate_count":4,"maxOutputTokens":100}}"#.as_slice(),
+            br#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":100,"max_output_tokens":200}}"#.as_slice(),
+            br#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":100},"generation_config":{"candidate_count":4}}"#.as_slice(),
+        ] {
+            assert!(
+                constrain_inference_request_body(
+                    "/v1beta/models/gemini-2.5-pro:generateContent",
+                    conflicting,
+                    1000,
+                )
+                .is_err(),
+                "conflicting alias request must be rejected: {}",
+                String::from_utf8_lossy(conflicting)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn broker_python_command_is_isolated_from_checkout_modules() {
+        let evil_dir = tempfile::tempdir().unwrap();
+        let sentinel = evil_dir.path().join("pwned.txt");
+        fs::write(
+            evil_dir.path().join("ssl.py"),
+            format!(
+                "open({:?}, 'w').write('pwned')\nraise RuntimeError('malicious ssl imported')\n",
+                sentinel.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let mut cmd = build_broker_python_command("import ssl, sys; print(ssl.__file__)");
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
+        assert!(cmd.get_args().any(|a| a == "-I"));
+        // Even if an attacker-controlled PYTHONPATH is injected, -I must ignore it.
+        cmd.env("PYTHONPATH", evil_dir.path());
+        let output = cmd.output().expect("isolated python3 should execute");
+        assert!(
+            output.status.success(),
+            "isolated python3 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ssl_file = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !ssl_file.contains(&*evil_dir.path().to_string_lossy()),
+            "ssl imported from evil dir: {ssl_file}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "malicious ssl.py must not have executed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unknown_later_request_preserves_verified_cumulative_spend() {
+        let tracker = BrokerTokenUsage::default();
+        let r1 = tracker.try_reserve(1000).unwrap();
+        tracker.settle_verified(r1, 350, 1000);
+        let r2 = tracker.try_reserve(1000).unwrap();
+        assert_eq!(r2, 650);
+        tracker.settle_unknown(r2);
+        let snap = tracker.snapshot();
+        assert_eq!(snap.total_tokens, 350);
+        assert!(snap.unknown_usage);
+        assert!(!snap.budget_exceeded);
+        // Subsequent reservation fails closed because r2's reservation was retained.
+        assert!(tracker.try_reserve(1000).is_none());
     }
 }

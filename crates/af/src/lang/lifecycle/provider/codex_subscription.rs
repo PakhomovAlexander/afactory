@@ -562,7 +562,13 @@ impl Subscription<'_> {
             && !transcript.invalid
             && transcript.completed;
         let confirmed_usage = if broker_usage.unknown_usage {
-            None
+            // Preserve any verified cumulative spend from earlier forwarded requests while
+            // returning E_TOKEN_USAGE_UNKNOWN so afl-engine records provider_failure_usage
+            // and retains the unresolved Attempt reservation as the accounting floor.
+            (broker_usage.total_tokens > 0).then_some(Allowance {
+                cost_microusd: 0,
+                tokens: broker_usage.total_tokens,
+            })
         } else {
             match (
                 clean_turn.then_some(usage).flatten(),
