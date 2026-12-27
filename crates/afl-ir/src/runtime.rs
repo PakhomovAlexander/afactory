@@ -16,6 +16,86 @@ pub fn principal(value: &str) -> bool {
     })
 }
 
+/// Check the RFC 3986 syntax used by durable URI bindings.
+pub fn signing_uri(value: &str) -> bool {
+    fn component(value: &str, extra: &[u8], escapes: bool) -> bool {
+        let mut bytes = value.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte == b'%' && escapes {
+                if !matches!(
+                    (bytes.next(), bytes.next()),
+                    (Some(a), Some(b)) if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()
+                ) {
+                    return false;
+                }
+            } else if !(byte.is_ascii_alphanumeric()
+                || b"-._~".contains(&byte)
+                || extra.contains(&byte))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    let Some((scheme, tail)) = value.split_once(':') else {
+        return false;
+    };
+    if !scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+    {
+        return false;
+    }
+    let (path, fragment) = tail.split_once('#').unwrap_or((tail, ""));
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    if !component(query, b"!$&'()*+,;=:@/?", true) || !component(fragment, b"!$&'()*+,;=:@/?", true)
+    {
+        return false;
+    }
+    let Some(with_authority) = path.strip_prefix("//") else {
+        return component(path, b"!$&'()*+,;=:@/", true);
+    };
+    let (authority, path) = with_authority
+        .split_once('/')
+        .unwrap_or((with_authority, ""));
+    let (user, host) = authority.split_once('@').unwrap_or(("", authority));
+    if !component(user, b"!$&'()*+,;=:", true) || !component(path, b"!$&'()*+,;=:@/", true) {
+        return false;
+    }
+    if let Some(host) = host.strip_prefix('[') {
+        let Some((literal, tail)) = host.split_once(']') else {
+            return false;
+        };
+        let address = literal.parse::<std::net::Ipv6Addr>().is_ok()
+            || literal
+                .strip_prefix(['v', 'V'])
+                .and_then(|future| future.split_once('.'))
+                .is_some_and(|(version, address)| {
+                    !version.is_empty()
+                        && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && !address.is_empty()
+                        && component(address, b"!$&'()*+,;=:", false)
+                });
+        return address
+            && (tail.is_empty()
+                || tail
+                    .strip_prefix(':')
+                    .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit())));
+    }
+    let (host, port) = host.split_once(':').unwrap_or((host, ""));
+    component(host, b"!$&'()*+,;=", true) && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Check the URL input refinement as well as the durable URI syntax.
+pub fn signing_url(value: &str) -> bool {
+    signing_uri(value) && url::Url::parse(value).is_ok_and(|url| url.has_host())
+}
+
 pub fn unwrap_some(value: &Value) -> Option<&Value> {
     value
         .as_object()
@@ -173,11 +253,13 @@ fn coercion_arm<'a>(variants: &'a [Value], from: &Value) -> Result<&'a Value, &'
     Ok(arm)
 }
 
-fn tagged_member<'a>(value: &'a Value, variants: &[Value]) -> Option<(&'a Value, &'a Value)> {
+/// Read the explicitly selected member of a runtime union.
+pub fn tagged_member<'a>(value: &'a Value, variants: &[Value]) -> Option<(&'a Value, &'a Value)> {
     let fields = value.as_object().filter(|fields| fields.len() == 2)?;
     let tag = fields.get("type")?;
     let inner = fields.get("value")?;
-    variants.contains(tag).then_some((tag, inner))
+    (variants.contains(tag) && (!inner.is_null() || tag["kind"] == "optional"))
+        .then_some((tag, inner))
 }
 
 fn is_none_literal(value: &Value, ty: &Value) -> bool {
@@ -208,6 +290,14 @@ pub fn literal_matches(
 pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'static str> {
     let spec = &ty["value"];
     let source = &from["value"];
+    if from["kind"] == "union" && ty["kind"] != "union" {
+        let (arm, inner) = source
+            .as_array()
+            .and_then(|arms| tagged_member(&value, arms))
+            .filter(|(arm, _)| accepts(ty, arm))
+            .ok_or("missing or invalid union alternative")?;
+        return normalize(inner.clone(), ty, arm);
+    }
     match ty["kind"].as_str() {
         Some("scalar") if spec.as_str() == Some("Timestamp") => {
             if let Some(text) = value.as_str() {
@@ -239,6 +329,9 @@ pub fn normalize(value: Value, ty: &Value, from: &Value) -> Result<Value, &'stat
             } else {
                 (coercion_arm(variants, from)?, &value, from)
             };
+            if inner.is_null() && arm["kind"] != "optional" {
+                return Err(error);
+            }
             Ok(tagged(arm, normalize(inner.clone(), arm, source_type)?))
         }
         Some("optional") if !value.is_null() => {

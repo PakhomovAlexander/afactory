@@ -265,8 +265,24 @@ pub(super) fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
             "Text" | "@af/git@1.RepoSlug" | "@af/git@1.Sha" | "@af/git@1.Branch" => {
                 Bindable::Text(string(value)?.into())
             }
+            "Bytes"
+            | "Size"
+            | "Identifier"
+            | "Duration"
+            | "Timestamp"
+            | "@std/types@1.Url"
+            | "@std/types@1.Email"
+            | "@std/types@1.Slug"
+            | "@std/types@1.DateIso" => {
+                return super::effects::bindable(ty, value);
+            }
             _ => return Err(Error::Invalid("unsupported decision binding type")),
         }),
+        "union" => {
+            let (arm, inner) = afl_ir::runtime::tagged_member(value, array(member)?)
+                .ok_or(Error::Invalid("decision union binding"))?;
+            encode(arm, inner)
+        }
         "list" => Ok(Bindable::List(
             array(value)?
                 .iter()

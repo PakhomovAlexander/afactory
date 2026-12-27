@@ -516,7 +516,7 @@ fn recorded_arguments(value: &Value) -> Result<Value> {
                             Error::Invalid("recorded integer argument")
                         })?))
                     }
-                    "$ident" | "$principal" | "$digest" | "$uri" | "$artifact_ref" => {
+                    "$ident" | "$principal" | "$digest" | "$uri" | "$artifact_ref" | "$b64u" => {
                         Ok(json!(string(value)?))
                     }
                     _ => Err(Error::Invalid("recorded argument type")),
@@ -1792,6 +1792,15 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
         "scalar" => match string(spec)? {
             "Bool" => Bindable::Bool(value.as_bool().ok_or(invalid)?),
             "Int" => Bindable::Int(number()?),
+            "Size" => Bindable::Int(value.as_i64().filter(|size| *size >= 0).ok_or(invalid)?),
+            "Bytes" => {
+                use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+                Bindable::Bytes(
+                    URL_SAFE_NO_PAD
+                        .decode(string(value)?)
+                        .map_err(|_| invalid)?,
+                )
+            }
             "Duration" => Bindable::Duration(number()?),
             "Timestamp" => Bindable::Timestamp(number()?),
             "Principal" => Bindable::Principal(text()?),
@@ -1824,6 +1833,11 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
             }
             _ => return Err(invalid),
         },
+        "union" => {
+            let (arm, inner) =
+                afl_ir::runtime::tagged_member(value, array(spec)?).ok_or(invalid)?;
+            bindable(arm, inner)?
+        }
         "list" => Bindable::List(
             array(value)?
                 .iter()
@@ -2126,6 +2140,25 @@ pub(super) fn dispatch_watch_call(
 mod tests {
     use super::*;
     use crate::reducer::execution::ExecutionPolicy;
+
+    #[test]
+    fn durable_encoders_recurse_into_the_selected_union_member() {
+        let bytes = json!({"kind": "scalar", "value": "Bytes"});
+        let size = json!({"kind": "scalar", "value": "Size"});
+        let tuple = json!({"kind": "tuple", "value": [bytes, size]});
+        let text = json!({"kind": "scalar", "value": "Text"});
+        let ty = json!({"kind": "union", "value": [tuple, text]});
+        let value = json!({"type": tuple, "value": ["AQI", 2]});
+        for bound in [
+            bindable(&ty, &value),
+            super::super::decision::encode(&ty, &value),
+        ] {
+            assert_eq!(
+                bound.unwrap().signing_bytes().unwrap(),
+                br#"[{"$b64u":"AQI"},{"$i64":"2"}]"#.to_vec()
+            );
+        }
+    }
 
     #[test]
     fn completed_hook_checkpoint_requires_the_pinned_binding_and_result() {

@@ -94,6 +94,21 @@ pub(crate) fn normalize_permissive(value: Value, ty: &Value) -> Value {
     }
 }
 
+fn is_base64url(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && match text.len() % 4 {
+            0 => true,
+            // The unused bits in the last sextet must be zero.
+            2 => text.ends_with(['A', 'Q', 'g', 'w']),
+            3 => text
+                .as_bytes()
+                .last()
+                .is_some_and(|byte| b"AEIMQUYcgkosw048".contains(byte)),
+            _ => false,
+        }
+}
+
 pub(crate) fn decode_input(value: &Value, ty: &Value) -> Result<Value> {
     afl_ir::runtime::decode_input(value, ty, validate_input_scalar)
         .map_err(|reason| fail("E0803", reason))
@@ -103,10 +118,15 @@ pub(crate) fn validate_input_scalar(
     value: &Value,
     ty: &Value,
 ) -> std::result::Result<(), &'static str> {
-    let valid = if ty["value"] == "Identifier" {
-        value.as_str().is_some_and(afl_ir::valid_identifier)
-    } else {
-        typed(value, ty, true)
+    let valid = match ty["value"].as_str() {
+        Some("Identifier" | "Provider") => value.as_str().is_some_and(afl_ir::valid_identifier),
+        Some("Principal") => value
+            .as_str()
+            .is_some_and(|text| principal(&text.to_ascii_lowercase())),
+        Some("Bytes") => value.as_str().is_some_and(is_base64url),
+        Some("Uri") => value.as_str().is_some_and(afl_ir::runtime::signing_uri),
+        Some("@std/types@1.Url") => value.as_str().is_some_and(afl_ir::runtime::signing_url),
+        _ => typed(value, ty, true),
     };
     valid.then_some(()).ok_or("invalid input value")
 }

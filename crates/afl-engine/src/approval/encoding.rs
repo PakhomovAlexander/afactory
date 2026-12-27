@@ -184,12 +184,7 @@ pub(super) fn identifier(value: &str) -> Result<()> {
 }
 
 pub(super) fn principal(value: &str) -> Result<()> {
-    if !value.strip_prefix("principal:").is_some_and(|name| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-+.@".contains(&b))
-    }) {
+    if !afl_ir::runtime::principal(value) {
         return Err(Error::Invalid("canonical principal"));
     }
     Ok(())
