@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    LoadedPin, Result, State, digest, host,
+    LoadedPin, Result, State, digest, failure, host, io_failure,
     local_git::{LocalGit, verify_program},
     open_regular, read_text, refused,
 };
@@ -196,7 +196,7 @@ impl GitHubPublication<'_> {
             if record_patch {
                 self.state
                     .put("patch", &git.diff_digest, &patch)
-                    .map_err(|error| reducer::Error::HostUnavailable(error.message))?;
+                    .map_err(failure)?;
             }
             let mut io = HostGitHub {
                 login,
@@ -459,7 +459,8 @@ impl PublicationAdapter for GitHubPublication<'_> {
 
 fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
     let invalid = || reducer::Error::Invalid("private AFL publication credentials");
-    if !path.is_absolute() || fs::canonicalize(path).map_err(host_error)? != path {
+    let access_error = |error| failure(io_failure(error));
+    if !path.is_absolute() || fs::canonicalize(path).map_err(access_error)? != path {
         return Err(invalid());
     }
     #[cfg(not(test))]
@@ -476,12 +477,12 @@ fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
         }
     }
     let metadata = if directory {
-        fs::symlink_metadata(path).map_err(host_error)?
+        fs::symlink_metadata(path).map_err(access_error)?
     } else {
         open_regular(path)
             .map_err(failure)?
             .metadata()
-            .map_err(host_error)?
+            .map_err(access_error)?
     };
     if (directory && !metadata.is_dir())
         || metadata.uid() != nix::unistd::geteuid().as_raw()
@@ -507,14 +508,6 @@ fn number(call: &Call<'_>, key: &str) -> reducer::Result<i64> {
 
 fn host_error(error: std::io::Error) -> reducer::Error {
     reducer::Error::HostUnavailable(error.to_string())
-}
-
-fn failure(error: super::Failure) -> reducer::Error {
-    if error.unavailable {
-        reducer::Error::HostUnavailable(error.message)
-    } else {
-        reducer::Error::Reference(error.message)
-    }
 }
 
 fn publication_error(error: Error) -> reducer::Error {
@@ -552,6 +545,13 @@ mod tests {
             private_path(&alias, true),
             Err(reducer::Error::Invalid(_))
         ));
+
+        let loop_path = root.join("loop");
+        symlink(&loop_path, &loop_path).unwrap();
+        assert!(matches!(
+            private_path(&loop_path, true),
+            Err(reducer::Error::Reference(_))
+        ));
     }
 
     #[test]
@@ -564,6 +564,10 @@ mod tests {
         assert!(matches!(get(), Err(reducer::Error::HostUnavailable(_))));
         fs::write(state.object("pin", &id).unwrap(), "changed").unwrap();
         assert!(matches!(get(), Err(reducer::Error::Reference(_))));
+        assert!(matches!(
+            state.put("pin", &id, b"pin").map_err(failure),
+            Err(reducer::Error::Reference(message)) if message == "pin digest does not match"
+        ));
         fs::write(state.object("pin", &id).unwrap(), "pin").unwrap();
         assert_eq!(get().unwrap(), "pin");
 

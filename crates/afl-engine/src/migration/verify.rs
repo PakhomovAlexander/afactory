@@ -10,9 +10,9 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    SourceExecution, TEARDOWN_FAILURE_FRAME, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
+    SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
     check_structural_checkpoint, completed_call_value, decision_request_trigger,
-    read_call_checkpoint,
+    is_teardown_failure_frame, read_call_checkpoint,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -312,8 +312,9 @@ pub(super) fn verify(
 
     // A cutover cannot carry a run's pending teardown failure into the target.
     if store
-        .checkpoint(input.source_run_id, &FrameKey::new(TEARDOWN_FAILURE_FRAME)?)?
-        .is_some()
+        .list_checkpoints(input.source_run_id)?
+        .iter()
+        .any(|(frame, _)| is_teardown_failure_frame(frame))
     {
         return Err(MigrationError::InvalidCheckpointLineage(
             "source has a recorded teardown failure".into(),
