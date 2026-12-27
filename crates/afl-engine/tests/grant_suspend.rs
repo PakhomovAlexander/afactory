@@ -3030,6 +3030,76 @@ fn an_issued_unanimous_grant_keeps_the_registrations_of_its_request_hook() {
 }
 
 #[test]
+fn a_unanimous_grant_in_a_parallel_arm_keeps_the_writes_of_its_request_hook() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow grant_authority {
+  policy { allowed_repos: List<git.RepoSlug> }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 5m, max_wall: 10m, max_cost_usd: 1 }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  step tags = parallel(max_concurrency: 1) {
+    release: for_each repo in policy.allowed_repos with (max_items: 1) {
+      hook requested on_decision_requested() for grant_authority {
+        step note = call log.append_entry(idempotency_key: frame_key(), entry: "requested", timeout: 1s)
+      }
+      step tag_grant = grant(authority: all of policy.approvers) {
+        scope: { repo: in.repo }
+        targets: [git.tag@1]
+        max_sends: 1
+        expires: 1m
+      }
+      step tag = call git.tag@1(repo: in.repo, sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", grant: tag_grant, timeout: 1m)
+      yield tag.commit_sha
+    }
+  }
+  outputs { commits: tags.release }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let db_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    let host = MockHost::with_trust(make_trust(
+        "grant_authority",
+        "approvers",
+        &delegated("grant_authority", "approvers"),
+    ));
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    let (prepared, _) = approval::inspect(&store, &key).unwrap();
+    let votes = [(MAINTAINER, 4), (SECOND, 5)];
+    host.response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+    for _ in 0..2 {
+        assert!(matches!(
+            execute_grant(&program, &mut store, &host, &run).unwrap(),
+            RunOutcome::Succeeded(_)
+        ));
+        let entries: i64 = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM memory_store WHERE kind = 'event_log'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(entries, 1);
+        drop(store);
+        store = Store::open(&db_path).unwrap();
+    }
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn unanimous_decision_commits_grant_and_checkpoint_with_single_receipt_use() {
     let dir = tempdir().unwrap();
     let source = AUTHORITY_WORKFLOW.replace(
