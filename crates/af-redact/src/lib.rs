@@ -195,6 +195,43 @@ pub fn carries_auth_material(bytes: &[u8]) -> bool {
     AUTH_MARKERS.iter().any(|marker| text.contains(marker))
 }
 
+/// Screen native Provider prompts that can contain AFL journal source. Capture and
+/// diagnostic callers must use [`carries_auth_material`] directly.
+pub fn prompt_carries_auth_material(prompt: &str) -> bool {
+    if !carries_auth_material(prompt.as_bytes()) {
+        return false;
+    }
+
+    let mut checked = None;
+    let mut offset = 0;
+    for line in prompt.split_inclusive('\n') {
+        // Match complete statements from the journal. In particular, permitting arbitrary
+        // arguments to `identity` would admit short credentials inside string literals.
+        if matches!(
+            line.trim(),
+            "let token = identity(&self.run_id, self.epoch, base, changes);"
+                | "let token = identity(run, 1, base, changes);"
+                | "let token = identity(\"run\", 1, 0, changes);"
+                | "let worker_token = token.clone();"
+                | "let token = head.lock().unwrap();"
+        ) {
+            // Neutralize only the assignment delimiter in the screening copy.
+            let equal = offset + line.find('=').expect("matched an assignment");
+            checked
+                .get_or_insert_with(|| prompt.to_owned())
+                .replace_range(equal..equal + 1, ";");
+        }
+        offset += line.len();
+    }
+
+    // Apply the extra checks only when the exception would otherwise admit the prompt.
+    checked.is_none_or(|text| {
+        carries_auth_material(text.as_bytes())
+            || credential_indicators(prompt)
+            || joined_words(&prompt.split_whitespace().collect::<Vec<_>>().join(" "))
+    })
+}
+
 /// The documentation hosts of the two Providers. A refusal or an error that links its own
 /// documentation carries no credential for that link (ADR-0208): the host alone is never a
 /// reason to withhold the capture. The same host on a login, OAuth, device or key path still is.
@@ -255,6 +292,10 @@ fn without_documentation_hosts(text: &str) -> std::borrow::Cow<'_, str> {
 /// not be rejected as secret assignments, while explicit passwords, wrapped tokens, and all
 /// other high-precision credential detectors remain enforced.
 pub fn looks_like_embedded_credential(line: &str) -> bool {
+    credential_indicators(line) || carries_auth_material(line.as_bytes()) || joined_words(line)
+}
+
+fn credential_indicators(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     password_assignment(&lower)
         || mysql_password(&lower)
@@ -267,8 +308,6 @@ pub fn looks_like_embedded_credential(line: &str) -> bool {
         || json_web_token(line)
         || device_code(line, &lower)
         || ACCOUNT_PHRASES.iter().any(|phrase| lower.contains(phrase))
-        || carries_auth_material(line.as_bytes())
-        || joined_words(line)
 }
 
 pub fn looks_like_credential(line: &str) -> bool {
@@ -676,6 +715,66 @@ mod tests {
         let plain = "é".repeat(MAX_CLI_LINE_CHARS);
         let input = format!("{plain} API_KEY=synthetic-fixture");
         assert_eq!(bounded_cli_line(&input), WITHHELD_LINE);
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    const JOURNAL: &str = include_str!("../../afl-engine/src/storage/journal.rs");
+
+    #[test]
+    fn full_journal_source_passes_only_the_prompt_filter() {
+        let prompt = format!("Review the journal source:\n\n```rust\n{JOURNAL}```");
+        assert!(carries_auth_material(prompt.as_bytes()));
+        assert!(!prompt_carries_auth_material(&prompt));
+        for binding in [
+            "let token = identity(&self.run_id, self.epoch, base, changes);",
+            "let worker_token = token.clone();",
+            "let token = head.lock().unwrap();",
+        ] {
+            assert!(JOURNAL.contains(binding));
+            assert_eq!(bounded_cli_line(binding), WITHHELD_LINE);
+        }
+    }
+
+    #[test]
+    fn replay_source_and_ordinary_prompts_keep_the_original_behavior() {
+        for prompt in [
+            include_str!("../../afl-engine/src/reducer/replay.rs"),
+            include_str!("../../afl-engine/src/publication/replay.rs"),
+            // Even text matching supplemental heuristics stays on the original path.
+            "Use the placeholder sk-example in your review.",
+            "Example output: Ab3dEf6hIj9lMn2pQr5t Uv8xYz1BcD4fGh7jKl0n",
+        ] {
+            assert!(!carries_auth_material(prompt.as_bytes()));
+            assert!(!prompt_carries_auth_material(prompt));
+        }
+    }
+
+    #[test]
+    fn journal_bindings_do_not_admit_credentials_elsewhere_in_a_prompt() {
+        for secret in [
+            "token=violet",
+            "to\nken \n=\n violet",
+            "https://example.test/path?token=violet",
+            "let token = \"violet\";",
+            "let token = identity(\"violet\", 1, 0, changes);",
+            "let token = identity(concat!(\"run\", \"violet\"), 1, 0, changes);",
+            "let worker_token = token.clone(); token = violet",
+            "let token = head.lock().unwrap_or(\"violet\");",
+            "Authorization:\nBearer violet",
+            "Bearer: violet",
+            "https://example.test/login/device",
+            "ghp_1234567890abcdef1234567890abcdef1234",
+            "Ab3dEf6hIj9lMn2pQr5t\nUv8xYz1BcD4fGh7jKl0n",
+        ] {
+            assert!(
+                prompt_carries_auth_material(&format!("{JOURNAL}\n{secret}")),
+                "{secret}"
+            );
+        }
     }
 }
 
