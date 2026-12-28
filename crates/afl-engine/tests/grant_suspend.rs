@@ -795,6 +795,69 @@ workflow grant_exhaust_wf {
 }
 
 #[test]
+fn interrupted_teardown_keeps_the_obligation_of_a_trapping_exhaust_hook() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow exhaust_obligation_wf {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    divisor: Int
+  }
+  limits {
+    max_active_wall: 20m
+    max_wall: 1h
+    max_cost_usd: 1
+  }
+  hook register on_exhaust(target: tag_grant) for exhaust_obligation_wf {
+    obligation finish(on: always) {
+      step settle = call notify.send@1(recipient: policy.owners, message: "obligation_settled", timeout: 30s)
+    }
+    let trap = 1 / in.divisor
+  }
+  step wt = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: 1, timeout: 1m)
+  step tag_grant = grant(policy.owners) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 30m
+  }
+  step first = call git.tag@1(repo: in.repo, sha: wt.base_sha, grant: tag_grant, timeout: 1m)
+  step second = call git.tag@1(repo: in.repo, sha: first.commit_sha, grant: tag_grant, timeout: 1m)
+  outputs { commit: second.commit_sha }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let host = MockHost::new("exhaust_obligation_wf");
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run-exhaust-obligation",
+        "exhaust_obligation_wf",
+        &program.ir().ir_digest,
+    );
+    let inputs = json!({ "repo": REPO, "divisor": 0 });
+    let resume = |store: &mut Store| resume_suspend_workflow(&program, store, &run, &host, &inputs);
+
+    host.adapter.fail_notify.store(true, Ordering::SeqCst);
+    let interrupted = resume(&mut store).unwrap_err();
+    assert!(interrupted.stops_teardown(), "{interrupted:?}");
+    assert_eq!(store.unsettled_obligations(&run.run_id).unwrap().len(), 1);
+
+    // The resumed run fires the hook again, which restores the obligation for the teardown.
+    *host.adapter.reconcile_result.borrow_mut() = Some(json!({}));
+    let failed = resume(&mut store).unwrap_err();
+    assert!(!failed.stops_teardown(), "{failed:?}");
+    assert!(store.unsettled_obligations(&run.run_id).unwrap().is_empty());
+}
+
+#[test]
 fn obligation_settlement_enforcement_and_drain_hook() {
     let dir = tempdir().unwrap();
     let source = r#"afl 1
