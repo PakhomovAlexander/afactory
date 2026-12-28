@@ -124,11 +124,31 @@ impl Error {
         if matches!(
             self,
             Self::Pool(crate::pool::PoolError::WorkerFingerprintMismatch { .. })
-                | Self::Store(storage::Error::Conflict(
-                    "memory cas_put idempotency key"
-                        | "memory kv_put idempotency key"
-                        | "memory event_log idempotency key"
-                ))
+                | Self::Store(
+                    storage::Error::Invalid(
+                        "memory contract"
+                            | "memory name"
+                            | "memory run scope"
+                            | "memory entity scope"
+                            | "memory scope key"
+                            | "memory version overflow"
+                            | "memory cas_put run_id"
+                            | "memory cas_put idempotency key"
+                            | "memory kv_put run_id"
+                            | "memory kv_put idempotency key"
+                            | "memory event_log run_id"
+                            | "memory event_log idempotency key"
+                            | "barrier epoch run_id"
+                            | "barrier epoch overflow"
+                            | "join_barrier_epoch"
+                            | "local_seq",
+                    ) | storage::Error::Conflict(
+                        "memory cas_put idempotency key"
+                            | "memory kv_put idempotency key"
+                            | "memory event_log idempotency key"
+                            | "memory contract mismatch",
+                    ),
+                )
         ) {
             return false;
         }
@@ -2017,7 +2037,16 @@ impl Reducer<'_> {
                     .as_str()
                     .is_some_and(|op| op.starts_with("@std/memory@1.")) =>
             {
-                return self.memory_op(step, state, journal);
+                let Some(entry) = journal.as_ref() else {
+                    return self.memory_op(step, state, journal);
+                };
+                let frame = state.frame(step.path)?;
+                entry.replay_body_failure(&frame)?;
+                let result = self.memory_op(step, state, journal);
+                if let Some(entry) = journal.as_mut() {
+                    entry.record_body_failure(frame, &result);
+                }
+                return result;
             }
             "grant" | "call" | "decide" => match opcode {
                 "grant" => self.grant_step(ops, step, state, journal),

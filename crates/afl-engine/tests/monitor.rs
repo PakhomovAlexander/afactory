@@ -2932,6 +2932,84 @@ fn a_refused_monitor_poll_is_not_repeated_after_an_interrupted_teardown() {
 }
 
 #[test]
+fn a_refused_monitor_poll_stays_failed_when_a_reboot_delays_the_next_poll() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = INTERRUPTED_TEARDOWN_SOURCE.replace(
+        "BODY",
+        r#"monitor issue_watch {
+    watch: github.fetch_issue@2(repo: "org/app", issue_number: 42, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 2
+    until: ev.title == "ready"
+    on_exhaust: escalate("issue never became ready")
+    on_event(ev) { let seen = ev.title }
+  }"#,
+    );
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run_id = "run-failed-poll-reboot";
+    let run = admit_run(
+        &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
+    );
+    // The third watch answer would let the failed poll succeed.
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![
+            Ok(issue_payload("open")),
+            refused_body(),
+            Ok(issue_payload("ready")),
+        ],
+        vec![
+            Err(ReduceError::Invalid("obligation interrupted")),
+            Ok(json!({})),
+        ],
+    );
+    let waiting = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap();
+    assert!(
+        matches!(&waiting, Outcome::WaitingMonitor(wait) if wait.poll_count == 1),
+        "{waiting:?}"
+    );
+
+    // The same boot passes the monotonic schedule and reaches the refused poll.
+    host.advance_ms(10_000);
+    let interrupted = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+    assert!(
+        matches!(&interrupted, Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:finish/notice"),
+        "{interrupted:?}"
+    );
+    let watched = host.watch.call_frames();
+    assert_eq!(watched.len(), 2, "{watched:?}");
+
+    // The new boot has only the later UTC schedule, by which this poll is not due yet.
+    host.reboot("boot-2", 10_000);
+    let error = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap_err();
+    assert!(
+        matches!(&error, ReduceError::TeardownFailure { frame, .. } if frame.as_str() == "fk1:issue_watch#poll@1"),
+        "{error:?}"
+    );
+    assert_eq!(host.watch.call_frames(), watched);
+    assert_eq!(
+        store
+            .obligation_settled(run_id, &FrameKey::new("fk1:finish").unwrap())
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_failed_expression_fails_again_without_a_record() {
     check_failed_body_stays_failed(
         "let large = 9223372036854775807\n  let overflow = large + 1",
