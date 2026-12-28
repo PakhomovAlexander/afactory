@@ -2193,8 +2193,8 @@ workflow unavailable {
     granted.bound_grant = Some(crate::auth::BoundUserGrant {
         grant_id: "grant-fixture".into(),
         run_id: run.run_id.clone(),
-        reserved_tokens: 1,
-        reserved_cost_microusd: None,
+        reserved_tokens: bound.policy().run_ceiling.tokens,
+        reserved_cost_microusd: Some(bound.policy().run_ceiling.cost_microusd),
         strict_token_ceiling: false,
         mode: crate::auth::GrantMode::All,
         providers: vec!["*".into()],
@@ -2203,8 +2203,7 @@ workflow unavailable {
     });
     let granted_runtime = bound
         .runtime(&state, &granted, &pin, &run, None)
-        .ok()
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{}", error.message));
     let child = RunContext {
         run_id: "run-child".into(),
         ..run.clone()
@@ -8037,8 +8036,8 @@ fn oneshot_error_after_the_run_names_the_recorded_run() {
         .unwrap();
     let message = error["error"].as_str().unwrap();
     let run_id = message
-        .strip_prefix("AFL run ")
-        .and_then(|rest| rest.split_once(':'))
+        .split_once("AFL run ")
+        .and_then(|(_, rest)| rest.split_once(':'))
         .unwrap_or_else(|| panic!("{message}"))
         .0;
     assert_eq!(f.json(&["status", run_id], 0, None)["status"], "succeeded");
