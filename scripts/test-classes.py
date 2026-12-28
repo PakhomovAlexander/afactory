@@ -22,8 +22,20 @@ CATALOG_ROOT = ROOT
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import devrec_records  # noqa: E402
 QUARANTINE = ROOT / '.config/test-quarantine.json'
+DURATIONS = ROOT / '.config/test-durations.json'
 TASK_GATE = ROOT / '.config/task-gate.json'
 TASK_GATE_SCHEMA = 'af.task-gate/1'
+DURATIONS_SCHEMA = 'af.test-durations/1'
+ARCHIVE_MANIFEST_SCHEMA = 'af.test-archive-manifest/1'
+SHARD_PLAN_SCHEMA = 'af.test-shard-plan/1'
+SHARD_RECEIPT_SCHEMA = 'af.test-shard-receipt/1'
+ARCHIVE_WORKFLOW_JOBS = frozenset({
+    'base-lint-policy',
+    'build-test-archive',
+    'base-smoke',
+    'classes-sharded',
+    'build-release-bin',
+})
 CLASSES = ('functional', 'e2e', 'uix', 'perf')
 IGNORED_REASONS = ('live-container', 'live-provider', 'namespace-child',
                    'manual-measurement', 'subprocess-helper')
@@ -34,8 +46,8 @@ KNOWN_LABELS = frozenset({*(f'test:{c}' for c in CLASSES), *(f'no-{c}' for c in 
 QUARANTINED = 'quarantine'
 QUARANTINE_LIMIT = 20
 QUARANTINE_DAYS = 14
-SCHEMA = 'af.test-plan/3'
-BINDING = 'af.release-tests/3'
+SCHEMA = 'af.test-plan/4'
+BINDING = 'af.release-tests/4'
 RECEIPT = 'af.test-class-receipt/4'
 RECEIPT_KINDS = (
     'functional',
@@ -318,10 +330,11 @@ def schema_documents():
                 'catalog_sha256': {'type': 'string', 'pattern': '^[a-f0-9]{64}$'},
                 'classes': obj({c: obj({'selected': {'type': 'boolean'}, 'reason': text,
                                        'state': {'enum': ['SELECTED', 'NOT RUN']}}) for c in CLASSES})})
+    release_plan_doc = obj({**plan['properties'], 'context': {'enum': ['release', 'release_pr']}})
     binding = obj({'schema': {'const': BINDING}, 'sha': text, 'version': text,
                    'source_pr': {'anyOf': [{'type': 'null'}, obj({'repository': text,
                        'number': {'type': 'integer', 'minimum': 1}, 'merge_commit_sha': text,
-                       'base': text, 'head': text, 'merged_at': text})]}, 'plan': plan})
+                       'base': text, 'head': text, 'merged_at': text})]}, 'plan': release_plan_doc})
     receipt_kind = {'enum': list(RECEIPT_KINDS)}
     hex64 = {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}
     sha_or_null = {'anyOf': [{'type': 'string', 'pattern': '^[a-f0-9]{40,64}$'}, {'type': 'null'}]}
@@ -375,12 +388,93 @@ def schema_documents():
                     'exclude_release_steps': {'type': 'array', 'uniqueItems': True,
                                               'items': {'type': 'string',
                                                         'pattern': '^[a-z0-9]+(?:-[a-z0-9]+)*$'}}})
+    sha256_hex = {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}
+    nonempty = {'type': 'string', 'minLength': 1}
+    test_pair = {'type': 'array', 'items': nonempty, 'minItems': 2, 'maxItems': 2}
+    durations_cfg = obj({
+        'schema': {'const': DURATIONS_SCHEMA},
+        'default_seconds': {'type': 'number', 'exclusiveMinimum': 0},
+        'durations': {
+            'type': 'object',
+            'patternProperties': {'^[A-Za-z0-9_:./-]+ [A-Za-z0-9_:]+$': {'type': 'number', 'minimum': 0}},
+            'additionalProperties': False,
+        },
+    })
+    file_digest = obj({'path': nonempty, 'sha256': sha256_hex})
+    feature_archive = obj({'features': nonempty, 'archive': file_digest, 'inventory': file_digest})
+    archive_manifest = obj({
+        'schema': {'const': ARCHIVE_MANIFEST_SCHEMA},
+        'platform': nonempty,
+        'plan_sha256': sha256_hex,
+        'rustc_version': nonempty,
+        'archive': file_digest,
+        'af_binary': file_digest,
+        'inventory': file_digest,
+        'feature_archives': mapping(feature_archive),
+    })
+    shard_entry = obj({
+        'class': kind,
+        'shard_id': count,
+        'shard_count': positive,
+        'tests': {'type': 'array', 'items': test_pair},
+        'python_scripts': names,
+        'feature_variants': names,
+        'estimated_seconds': {'type': 'number', 'minimum': 0},
+        'manifest_sha256': sha256_hex,
+    })
+    class_shards = obj({
+        'shard_count': positive,
+        'expected_test_count': positive,
+        'shards': {'type': 'array', 'minItems': 1, 'items': shard_entry},
+    })
+    matrix_row = obj({
+        'os': nonempty,
+        'platform': nonempty,
+        'class': kind,
+        'shard_id': count,
+        'shard_count': positive,
+    })
+    shard_plan = obj({
+        'schema': {'const': SHARD_PLAN_SCHEMA},
+        'platform': nonempty,
+        'plan': plan,
+        'plan_sha256': sha256_hex,
+        'archive_manifest_sha256': sha256_hex,
+        'inventory_sha256': sha256_hex,
+        'durations_sha256': sha256_hex,
+        'af_binary_sha256': sha256_hex,
+        'classes': {
+            'type': 'object',
+            'minProperties': 1,
+            'properties': {c: class_shards for c in CLASSES},
+            'additionalProperties': False,
+        },
+        'matrix': obj({'include': {'type': 'array', 'items': matrix_row}}),
+    })
+    shard_receipt = obj({
+        'schema': {'const': SHARD_RECEIPT_SCHEMA},
+        'plan': plan,
+        'platform': nonempty,
+        'class': kind,
+        'shard_id': count,
+        'shard_count': positive,
+        'shard_plan_sha256': sha256_hex,
+        'manifest_sha256': sha256_hex,
+        'executable_sha256': sha256_hex,
+        'observed_tests': {'type': 'array', 'items': test_pair},
+        'feature_variants': mapping({'type': 'array', 'items': test_pair}),
+        'status': {'const': 'success'},
+    })
     return {f'{name}-v{version}.json': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
                                       '$id': f'urn:af:schema:{name}:{version}', **document}
             for name, version, document in [('task-gate', 1, gate_cfg),
-                                            ('test-class-catalog', 1, cat), ('test-class-plan', 3, plan),
-                                            ('release-test-binding', 3, binding),
+                                            ('test-class-catalog', 1, cat), ('test-class-plan', 4, plan),
+                                            ('release-test-binding', 4, binding),
                                             ('test-class-receipt', 4, receipt),
+                                            ('test-durations', 1, durations_cfg),
+                                            ('test-archive-manifest', 1, archive_manifest),
+                                            ('test-shard-plan', 1, shard_plan),
+                                            ('test-shard-receipt', 1, shard_receipt),
                                             ('test-quarantine', 1, quarantined),
                                             ('test-quarantine-confirm', 1, confirmed)]}
 
@@ -935,7 +1029,8 @@ def audit_source(cat=None):
         raise ValueError('script ownership overlaps or always-on script is unclassified')
     workflow = (ROOT / '.github/workflows/validate.yml').read_text()
     jobs = set(re.findall(r'^  ([A-Za-z0-9_-]+):$', workflow.split('\njobs:\n', 1)[1], re.M))
-    if jobs != {'resolve', 'base', 'classes', 'lint', 'check'} | set(cat['hosted_checks']):
+    expected_jobs = {'resolve', 'base', 'classes', 'lint', 'check'} | set(cat['hosted_checks']) | set(ARCHIVE_WORKFLOW_JOBS)
+    if jobs != expected_jobs:
         raise ValueError('hosted validation job catalog drift')
     for mapping in [cat['binaries'], cat['scripts'], cat['exact'], cat['hosted_checks'], *cat['modules'].values(),
                     *cat['overrides'].values()]:
@@ -1048,13 +1143,27 @@ def _load_attempt_ledger():
     return module
 
 
-def aggregate(plan, needs):
+def aggregate(plan, needs, *, archive_mode=False, release_build=False):
     """Missing/skipped/cancelled selected output is failure, never an empty green gate."""
     validate_plan(plan)
     check_channel_quarantine(plan)
-    for job in ('resolve', 'base', 'classes'):
-        if needs.get(job, {}).get('result') != 'success':
-            raise ValueError(f'{job} did not succeed')
+    if archive_mode:
+        for job in ('resolve', 'base-lint-policy', 'build-test-archive', 'base-smoke', 'classes-sharded'):
+            if needs.get(job, {}).get('result') != 'success':
+                raise ValueError(f'{job} did not succeed')
+        for legacy in ('base', 'classes'):
+            if needs.get(legacy, {}).get('result') != 'skipped':
+                raise ValueError(f'{legacy} must be skipped in archive mode')
+        expected_release_bin = 'success' if release_build else 'skipped'
+        if needs.get('build-release-bin', {}).get('result') != expected_release_bin:
+            raise ValueError(f'build-release-bin must be {expected_release_bin} for this selection')
+    else:
+        for job in ('resolve', 'base', 'classes'):
+            if needs.get(job, {}).get('result') != 'success':
+                raise ValueError(f'{job} did not succeed')
+        for job in ARCHIVE_WORKFLOW_JOBS:
+            if job in needs and needs[job].get('result') != 'skipped':
+                raise ValueError(f'{job} must be skipped outside archive mode')
     for job, kind in catalog()['hosted_checks'].items():
         expected = 'success' if kind in plan['selected'] else 'skipped'
         if needs.get(job, {}).get('result') != expected:
@@ -1797,9 +1906,858 @@ def _scoped_env(updates, unset=()):
                 os.environ[key] = previous
 
 
-def call(command, label, stage='tests'):
+def call(command, label, stage='tests', *, env=None):
     subprocess.run([sys.executable, str(ROOT / 'scripts/ci-step.py'), '--stage', stage,
-                    label, *command], check=True, cwd=ROOT)
+                    label, *command], check=True, cwd=ROOT, env=env)
+
+
+def canonical_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode('utf-8')
+
+
+def canonical_sha256(value):
+    return hashlib.sha256(canonical_bytes(value)).hexdigest()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(65536), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def normalize_sha256(value):
+    if not isinstance(value, str):
+        raise ValueError(f'expected SHA-256 string, got {type(value).__name__}')
+    trimmed = value.removeprefix('sha256:')
+    if not re.fullmatch(r'[0-9a-f]{64}', trimmed):
+        raise ValueError(f'invalid lowercase 64-hex SHA-256: {value!r}')
+    return trimmed
+
+
+def verified_test_binary(default_path=None, *, env=None):
+    """Resolve and SHA-256 verify AF_TEST_BIN/AF_TEST_BIN_SHA256, failing closed on partial or
+    mismatched overrides; fall back to `default_path` only when both env vars are unset."""
+    source = os.environ if env is None else env
+    bin_env = source.get('AF_TEST_BIN')
+    sha_env = source.get('AF_TEST_BIN_SHA256')
+    if bin_env is None and sha_env is None:
+        if default_path is None:
+            return None
+        resolved = Path(default_path).resolve(strict=True)
+        if not resolved.is_file():
+            raise ValueError(f'default test binary is not a regular file: {resolved}')
+        return resolved, sha256_file(resolved)
+    if not bin_env or not sha_env:
+        raise ValueError('AF_TEST_BIN and AF_TEST_BIN_SHA256 must both be set and non-empty')
+    path = Path(bin_env)
+    if not path.is_absolute():
+        raise ValueError(f'AF_TEST_BIN must be an absolute path: {bin_env!r}')
+    expected = normalize_sha256(sha_env)
+    resolved = path.resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError(f'AF_TEST_BIN is not a regular file: {resolved}')
+    actual = sha256_file(resolved)
+    if actual != expected:
+        raise ValueError(f'AF_TEST_BIN digest mismatch for {resolved}: expected {expected}, actual {actual}')
+    return resolved, actual
+
+
+def default_shard_count(context, platform, kind):
+    """B2 channel/platform/class shard defaults (all 6 contexts explicitly accounted for)."""
+    if kind not in CLASSES:
+        raise ValueError(f'unknown test class: {kind!r}')
+    if platform == 'macOS':
+        if kind == 'e2e' and context in ('release', 'tagged_release'):
+            return 2
+        return 1
+    if kind == 'functional':
+        return 3
+    if kind == 'e2e':
+        return 4 if context in ('release', 'tagged_release') else 2
+    if kind == 'perf':
+        return 2 if context in ('release', 'tagged_release') else 1
+    return 1
+
+
+def load_durations(path=None, value=None):
+    """Validate and return (durations_doc, canonical_sha256)."""
+    if value is None:
+        source = DURATIONS if path is None else Path(path)
+        value = read(source)
+    if (not isinstance(value, dict)
+            or set(value) != {'schema', 'default_seconds', 'durations'}
+            or value['schema'] != DURATIONS_SCHEMA):
+        raise ValueError('unsupported test durations document')
+    default_sec = duration(value['default_seconds'])
+    if default_sec is None or default_sec <= 0:
+        raise ValueError('test durations default_seconds must be positive')
+    raw_map = value['durations']
+    if not isinstance(raw_map, dict):
+        raise ValueError('test durations mapping must be an object')
+    cleaned = {}
+    for identity, seconds in raw_map.items():
+        if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9_:./-]+ [A-Za-z0-9_:]+', identity):
+            raise ValueError(f'invalid test duration identity: {identity!r}')
+        parsed = duration(seconds)
+        if parsed is None:
+            raise ValueError(f'missing duration for {identity!r}')
+        cleaned[identity] = parsed
+    normalized = {'schema': DURATIONS_SCHEMA, 'default_seconds': default_sec, 'durations': cleaned}
+    return normalized, canonical_sha256(normalized)
+
+
+def refresh_durations(junit_paths, *, output_path=None, existing=None):
+    """Update duration table from JUnit XML `<testcase time="...">` observations."""
+    if existing is None:
+        base = {'schema': DURATIONS_SCHEMA, 'default_seconds': 1.0, 'durations': {}}
+    else:
+        base, _ = load_durations(value=existing)
+    cat = catalog()
+    samples = {}
+    for path in junit_paths:
+        root = ET.parse(path).getroot()
+        if root.tag != 'testsuites':
+            raise ValueError(f'{path}: expected testsuites JUnit root')
+        for suite in root.iter('testsuite'):
+            for case in suite.findall('testcase'):
+                if case.find('skipped') is not None:
+                    continue
+                binary = case.get('classname') or suite.get('name') or ''
+                name = case.get('name') or ''
+                if not binary or not name or binary in cat['scripts']:
+                    continue
+                seconds = duration(case.get('time'))
+                if seconds is None:
+                    continue
+                samples.setdefault(f'{binary} {name}', []).append(seconds)
+    merged = dict(base['durations'])
+    for identity, values in sorted(samples.items()):
+        merged[identity] = round(sum(values) / len(values), 6)
+    updated = {'schema': DURATIONS_SCHEMA, 'default_seconds': base['default_seconds'], 'durations': merged}
+    validated, _ = load_durations(value=updated)
+    if output_path is not None:
+        write(output_path, validated)
+    return validated
+
+
+def lpt_assign(identities, shard_count, durations=None):
+    """Deterministic Longest-Processing-Time-First bin packing with lexicographic tie-breaking."""
+    if type(shard_count) is not int or shard_count < 1:
+        raise ValueError(f'shard_count must be a positive integer, got {shard_count!r}')
+    pairs = [(b, t) for b, t in identities]
+    if len(set(pairs)) != len(pairs):
+        raise ValueError('duplicate test identity in LPT input')
+    if durations is None:
+        default_sec, dur_map = 1.0, {}
+    else:
+        dur_doc, _ = load_durations(value=durations)
+        default_sec, dur_map = dur_doc['default_seconds'], dur_doc['durations']
+
+    def weight(item):
+        return dur_map.get(f'{item[0]} {item[1]}', default_sec)
+
+    ordered = sorted(pairs, key=lambda item: (-weight(item), item[0], item[1]))
+    buckets = [[] for _ in range(shard_count)]
+    loads = [0.0] * shard_count
+    for item in ordered:
+        target = min(range(shard_count), key=lambda idx: (loads[idx], len(buckets[idx]), idx))
+        buckets[target].append(item)
+        loads[target] += weight(item)
+    return [(sorted(bucket), round(load, 6)) for bucket, load in zip(buckets, loads)]
+
+
+def filterset_for_identities(entries, allowed_identities):
+    """Generate an exact, strictly disjoint nextest filter for `allowed_identities`."""
+    allowed = set(allowed_identities)
+    grouped = {}
+    for entry in entries:
+        pair = (entry['binary'], entry['test'])
+        if pair not in allowed:
+            continue
+        grouped.setdefault(entry['binary'], []).append(entry['test'])
+    clauses = []
+    for binary, names in sorted(grouped.items()):
+        if not re.fullmatch(r'[A-Za-z0-9_:./-]+', binary):
+            raise ValueError('unsupported binary identity')
+        for name in names:
+            if not re.fullmatch(r'[A-Za-z0-9_:]+', name):
+                raise ValueError(f'unsupported test identity {name!r}')
+        patterns = [re.escape(name) + '$' for name in sorted(names)]
+        clauses.append(f'(binary_id(={binary}) & test(/^({"|".join(patterns)})/))')
+    return ' | '.join(clauses) or 'none()'
+
+
+def parse_shard_overrides(items):
+    overrides = {}
+    for item in items or ():
+        kind, sep, raw = item.partition('=')
+        if not sep or kind not in CLASSES or not raw.isdigit() or int(raw) < 1:
+            raise ValueError(f'invalid --shards override {item!r}; expected CLASS=N with N>=1')
+        overrides[kind] = int(raw)
+    return overrides
+
+
+def default_shard_matrix(plan, platforms, *, runner_map=None, shard_overrides=None):
+    """Pre-build matrix shape for (platform, class, shard_id); post-archive LPT populates each shard."""
+    validate_plan(plan)
+    runners = runner_map or {'Linux': 'ubuntu-latest', 'macOS': 'macos-latest'}
+    include = []
+    for platform in platforms:
+        runner = runners.get(platform, 'macos-latest' if platform == 'macOS' else 'ubuntu-latest')
+        for kind in plan['selected']:
+            count = (shard_overrides or {}).get(kind, default_shard_count(plan['context'], platform, kind))
+            for shard_id in range(count):
+                include.append({
+                    'os': runner,
+                    'platform': platform,
+                    'class': kind,
+                    'shard_id': shard_id,
+                    'shard_count': count,
+                })
+    return {'include': include}
+
+
+def build_shard_plan(plan, entries, platform, archive_manifest, archive_manifest_sha256,
+                     inventory_sha256, *, durations_doc=None, durations_sha256=None,
+                     shard_overrides=None, cat=None, runner_os=None, exact_shard_counts=False):
+    """Build the versioned post-archive execution plan binding archive, inventory, duration table,
+    and deterministic LPT shard assignments (assigning Python scripts & feature variants once)."""
+    validate_plan(plan)
+    cat = cat or catalog()
+    if durations_doc is None:
+        durations_doc, durations_sha256 = load_durations()
+    else:
+        durations_doc, computed_dur_sha = load_durations(value=durations_doc)
+        if durations_sha256 is None:
+            durations_sha256 = computed_dur_sha
+    runner = runner_os or ('macos-latest' if platform == 'macOS' else 'ubuntu-latest')
+    classes_out = {}
+    matrix_include = []
+    for kind in plan['selected']:
+        runnable = sorted({(e['binary'], e['test']) for e in entries
+                           if e['class'] == kind and not e['ignored']})
+        if not runnable:
+            raise ValueError(f'{kind}: no runnable Rust tests')
+        requested = (shard_overrides or {}).get(kind, default_shard_count(plan['context'], platform, kind))
+        effective = requested if exact_shard_counts else max(1, min(requested, len(runnable)))
+        assigned = lpt_assign(runnable, effective, durations_doc)
+        class_scripts = sorted(s for s, primary in cat['scripts'].items()
+                               if primary == kind and s not in cat['always_on_scripts'])
+        feature_variants = [label for label, _, _ in PERF_VARIANTS] if kind == 'perf' else []
+        shards = []
+        for shard_id, (tests, est_seconds) in enumerate(assigned):
+            shard_scripts = class_scripts if shard_id == 0 else []
+            shard_features = feature_variants if shard_id == 0 else []
+            manifest_payload = {
+                'class': kind,
+                'shard_id': shard_id,
+                'shard_count': effective,
+                'tests': [[b, t] for b, t in tests],
+                'python_scripts': shard_scripts,
+                'feature_variants': shard_features,
+            }
+            shards.append({
+                **manifest_payload,
+                'estimated_seconds': est_seconds,
+                'manifest_sha256': canonical_sha256(manifest_payload),
+            })
+            matrix_include.append({
+                'os': runner,
+                'platform': platform,
+                'class': kind,
+                'shard_id': shard_id,
+                'shard_count': effective,
+            })
+        classes_out[kind] = {
+            'shard_count': effective,
+            'expected_test_count': len(runnable),
+            'shards': shards,
+        }
+    return {
+        'schema': SHARD_PLAN_SCHEMA,
+        'platform': platform,
+        'plan': plan,
+        'plan_sha256': canonical_sha256(plan),
+        'archive_manifest_sha256': archive_manifest_sha256,
+        'inventory_sha256': inventory_sha256,
+        'durations_sha256': durations_sha256,
+        'af_binary_sha256': archive_manifest['af_binary']['sha256'],
+        'classes': classes_out,
+        'matrix': {'include': matrix_include},
+    }
+
+
+def _safe_archive_path(archive_dir, relative_path):
+    base = Path(archive_dir).resolve()
+    candidate = (base / relative_path)
+    if candidate.is_symlink():
+        raise ValueError(f'archive entry must not be a symlink: {relative_path}')
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(base) or not resolved.is_file():
+        raise ValueError(f'archive entry escapes archive root or is not a file: {relative_path}')
+    return resolved
+
+
+def verify_archive_manifest(manifest_path, archive_dir, *, expected_plan=None, expected_platform=None):
+    """Fail-closed verification of archive-manifest.json and every referenced artifact byte digest."""
+    manifest = read(manifest_path)
+    required = {'schema', 'platform', 'plan_sha256', 'rustc_version',
+                'archive', 'af_binary', 'inventory', 'feature_archives'}
+    if not isinstance(manifest, dict) or set(manifest) != required or manifest['schema'] != ARCHIVE_MANIFEST_SCHEMA:
+        raise ValueError('unsupported or malformed archive manifest')
+    if not isinstance(manifest['platform'], str) or not manifest['platform']:
+        raise ValueError('archive manifest platform must be a non-empty string')
+    if not isinstance(manifest['rustc_version'], str) or not manifest['rustc_version']:
+        raise ValueError('archive manifest rustc_version must be a non-empty string')
+    if expected_platform is not None and manifest['platform'] != expected_platform:
+        raise ValueError(f'archive manifest platform mismatch: expected {expected_platform}, got {manifest["platform"]}')
+    if expected_plan is not None and manifest['plan_sha256'] != canonical_sha256(expected_plan):
+        raise ValueError('archive manifest plan_sha256 differs from active plan')
+
+    def check_entry(entry, label):
+        if not isinstance(entry, dict) or set(entry) != {'path', 'sha256'}:
+            raise ValueError(f'invalid archive manifest entry for {label}')
+        path = _safe_archive_path(archive_dir, entry['path'])
+        expected = normalize_sha256(entry['sha256'])
+        actual = sha256_file(path)
+        if actual != expected:
+            raise ValueError(f'archive manifest digest mismatch for {label}: expected {expected}, actual {actual}')
+        return path, actual
+
+    check_entry(manifest['archive'], 'archive')
+    check_entry(manifest['af_binary'], 'af_binary')
+    check_entry(manifest['inventory'], 'inventory')
+    if not isinstance(manifest['feature_archives'], dict):
+        raise ValueError('invalid feature_archives mapping in archive manifest')
+    for label, feat in manifest['feature_archives'].items():
+        if not isinstance(feat, dict) or set(feat) != {'features', 'archive', 'inventory'}:
+            raise ValueError(f'invalid feature archive entry: {label}')
+        check_entry(feat['archive'], f'feature-{label}-archive')
+        check_entry(feat['inventory'], f'feature-{label}-inventory')
+    return manifest
+
+
+def build_test_archive(plan, out, platform, *, durations_path=None, shard_overrides=None,
+                       runner_os=None, exact_shard_counts=True):
+    """Compile workspace test archive + af binary once, generate archive-consistent inventory,
+    and emit archive-manifest.json and post-archive shard-plan.json."""
+    validate_plan(plan)
+    audit_source()
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    archive_file = out / 'af-tests.tar.zst'
+    subprocess.run(['cargo', 'nextest', 'archive', '--workspace', '--locked',
+                    '--archive-file', str(archive_file)], check=True, cwd=ROOT)
+    subprocess.run(['cargo', 'build', '--locked', '--bin', 'af'], check=True, cwd=ROOT)
+    target_dir = Path(os.environ.get('CARGO_TARGET_DIR') or ROOT / 'target')
+    built_af = target_dir / 'debug' / 'af'
+    if not built_af.is_file():
+        raise ValueError(f'expected compiled af binary at {built_af}')
+    staged_af = out / 'bin' / 'af'
+    staged_af.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(built_af, staged_af)
+    list_file = out / 'nextest-list.json'
+    with list_file.open('w') as stream:
+        subprocess.run(['cargo', 'nextest', 'list', '--archive-file', str(archive_file),
+                        '--workspace-remap', '.', '--message-format', 'json'],
+                       stdout=stream, check=True, cwd=ROOT)
+    feature_archives = {}
+    if 'perf' in plan['selected']:
+        for label, features, _ in PERF_VARIANTS:
+            feat_archive = out / f'af-tests-feature-{label}.tar.zst'
+            feat_list = out / f'feature-{label}-list.json'
+            subprocess.run(['cargo', 'nextest', 'archive', '--workspace', '--locked',
+                            '--features', features, '--archive-file', str(feat_archive)],
+                           check=True, cwd=ROOT)
+            with feat_list.open('w') as stream:
+                subprocess.run(['cargo', 'nextest', 'list', '--archive-file', str(feat_archive),
+                                '--workspace-remap', '.', '--message-format', 'json'],
+                               stdout=stream, check=True, cwd=ROOT)
+            feature_archives[label] = {
+                'features': features,
+                'archive': {'path': feat_archive.name, 'sha256': sha256_file(feat_archive)},
+                'inventory': {'path': feat_list.name, 'sha256': sha256_file(feat_list)},
+            }
+    rustc_v = subprocess.check_output(['rustc', '-vV'], text=True, cwd=ROOT).strip()
+    entries = partition(read(list_file))
+    write(out / 'inventory.json', entries)
+    manifest = {
+        'schema': ARCHIVE_MANIFEST_SCHEMA,
+        'platform': platform,
+        'plan_sha256': canonical_sha256(plan),
+        'rustc_version': rustc_v,
+        'archive': {'path': archive_file.name, 'sha256': sha256_file(archive_file)},
+        'af_binary': {'path': 'bin/af', 'sha256': sha256_file(staged_af)},
+        'inventory': {'path': list_file.name, 'sha256': sha256_file(list_file)},
+        'feature_archives': feature_archives,
+    }
+    manifest_path = out / 'archive-manifest.json'
+    write(manifest_path, manifest)
+    manifest_sha = sha256_file(manifest_path)
+    durations_doc, durations_sha = load_durations(durations_path)
+    shard_plan = build_shard_plan(
+        plan, entries, platform, manifest, manifest_sha, manifest['inventory']['sha256'],
+        durations_doc=durations_doc, durations_sha256=durations_sha,
+        shard_overrides=shard_overrides, runner_os=runner_os,
+        exact_shard_counts=exact_shard_counts,
+    )
+    write(out / 'shard-plan.json', shard_plan)
+    return manifest, shard_plan
+
+
+def parse_junit_identities(junit_path):
+    """Return ordered list (preserving duplicates) of non-skipped (binary, test) identities."""
+    root = ET.parse(junit_path).getroot()
+    if root.tag != 'testsuites':
+        raise ValueError(f'{junit_path}: expected testsuites JUnit root')
+    identities = []
+    for suite in root.iter('testsuite'):
+        for case in suite.findall('testcase'):
+            if case.find('skipped') is not None:
+                continue
+            binary = case.get('classname') or suite.get('name') or ''
+            name = case.get('name') or ''
+            identities.append((binary, name))
+    return identities
+
+
+def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=None,
+              shard_plan_path=None, workspace_remap=None, development_preflight=False,
+              executable_override=None, executable_sha256=None, expected_platform=None):
+    """Execute exactly one LPT shard from a verified nextest archive with verified AF_TEST_BIN."""
+    validate_plan(plan)
+    audit_source()
+    if kind not in plan['selected']:
+        raise ValueError(f'{kind} is NOT RUN in this plan')
+    archive_dir = Path(archive_dir).resolve()
+    manifest_file = Path(manifest_path).resolve() if manifest_path else archive_dir / 'archive-manifest.json'
+    shard_plan_file = Path(shard_plan_path).resolve() if shard_plan_path else archive_dir / 'shard-plan.json'
+    manifest = verify_archive_manifest(manifest_file, archive_dir, expected_plan=plan,
+                                       expected_platform=expected_platform)
+    shard_plan = read(shard_plan_file)
+    if (not isinstance(shard_plan, dict) or shard_plan.get('schema') != SHARD_PLAN_SCHEMA
+            or shard_plan.get('plan') != plan):
+        raise ValueError('shard plan schema or plan mismatch')
+    if shard_plan.get('platform') != manifest['platform']:
+        raise ValueError('shard plan platform differs from archive-manifest.json')
+    if shard_plan.get('archive_manifest_sha256') != sha256_file(manifest_file):
+        raise ValueError('shard plan archive_manifest_sha256 differs from archive-manifest.json')
+    if shard_plan.get('inventory_sha256') != manifest['inventory']['sha256']:
+        raise ValueError('shard plan inventory_sha256 differs from archive-manifest.json')
+    if shard_plan.get('af_binary_sha256') != manifest['af_binary']['sha256']:
+        raise ValueError('shard plan af_binary_sha256 differs from archive-manifest.json')
+    class_spec = shard_plan['classes'].get(kind)
+    if not class_spec or not (0 <= shard_id < class_spec['shard_count']):
+        raise ValueError(f'invalid shard_id {shard_id} for class {kind}')
+    shard = class_spec['shards'][shard_id]
+    if shard['shard_id'] != shard_id or shard['shard_count'] != class_spec['shard_count']:
+        raise ValueError(f'corrupt shard descriptor for {kind} shard {shard_id}')
+    expected_manifest_sha = canonical_sha256({
+        'class': kind,
+        'shard_id': shard_id,
+        'shard_count': class_spec['shard_count'],
+        'tests': shard['tests'],
+        'python_scripts': shard['python_scripts'],
+        'feature_variants': shard['feature_variants'],
+    })
+    if shard['manifest_sha256'] != expected_manifest_sha:
+        raise ValueError(f'shard manifest digest mismatch for {kind} shard {shard_id}')
+
+    if executable_override is not None or executable_sha256 is not None:
+        verified_bin, verified_sha = verified_test_binary(env={
+            'AF_TEST_BIN': str(executable_override) if executable_override is not None else '',
+            'AF_TEST_BIN_SHA256': executable_sha256 or '',
+        })
+    else:
+        staged_bin = _safe_archive_path(archive_dir, manifest['af_binary']['path'])
+        verified_bin, verified_sha = verified_test_binary(env={
+            'AF_TEST_BIN': str(staged_bin),
+            'AF_TEST_BIN_SHA256': manifest['af_binary']['sha256'],
+        })
+
+    child_env = dict(os.environ, AF_TEST_BIN=str(verified_bin), AF_TEST_BIN_SHA256=verified_sha)
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    for path in [*out.glob('*.xml'), out / 'shard-receipt.json', out / 'report.json']:
+        path.unlink(missing_ok=True)
+    write(out / 'plan.json', plan)
+    call([sys.executable, 'scripts/test-class-python.py', 'test-gate-owner.py',
+          str(out / 'test-gate-owner.py.xml')], 'gate-owner', 'preflight', env=child_env)
+
+    inventory_path = _safe_archive_path(archive_dir, manifest['inventory']['path'])
+    entries = partition(read(inventory_path))
+    write(out / 'inventory.json', entries)
+    expected_tests = {(b, t) for b, t in shard['tests']}
+    expression = filterset_for_identities(entries, expected_tests)
+    remap = str(Path(workspace_remap).resolve() if workspace_remap else ROOT)
+    archive_path = _safe_archive_path(archive_dir, manifest['archive']['path'])
+
+    def archive_rust_run(archive_file_path, expr, label, destination, expected_set):
+        shared = (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'store/ci/junit.xml'
+                  if os.getenv('AF_GATE_NEXTEST_RUN') else ROOT / 'target/nextest/ci/junit.xml')
+        shared.unlink(missing_ok=True)
+        filter_path = out / (label + '-filterset.txt')
+        filter_path.write_text(expr)
+        try:
+            call([sys.executable, 'scripts/nextest-gate.py',
+                  '--archive-file', str(archive_file_path),
+                  '--workspace-remap', remap,
+                  '--profile', 'ci', '--test-threads', str(threads),
+                  '--filterset-file', str(filter_path)], label, env=child_env)
+        finally:
+            if shared.is_file():
+                shutil.copyfile(shared, destination)
+        if not destination.is_file():
+            raise ValueError(f'{label}: no JUnit execution evidence')
+        observed_list = parse_junit_identities(destination)
+        if len(observed_list) != len(set(observed_list)):
+            raise ValueError(f'{label}: duplicate test execution within shard')
+        observed_set = set(observed_list)
+        if observed_set != expected_set:
+            raise ValueError(f'{label}: execution inventory mismatch; missing={sorted(expected_set - observed_set)}; '
+                             f'extra={sorted(observed_set - expected_set)}')
+        return sorted(observed_set)
+
+    failure = None
+    observed_main = []
+    observed_features = {}
+    try:
+        for script in shard['python_scripts']:
+            call([sys.executable, 'scripts/test-class-python.py', script,
+                  str(out / (script + '.xml'))], Path(script).stem, env=child_env)
+        if kind == 'perf' and shard_id == 0:
+            call([sys.executable, 'scripts/performance/schemas.py'], 'performance-schemas', env=child_env)
+            mode = '--development-preflight' if development_preflight else '--preflight'
+            call([sys.executable, 'scripts/performance/cli.py', 'harness-digest', mode],
+                 'performance-kernel-harness', env=child_env)
+        if expected_tests:
+            observed_main = archive_rust_run(
+                archive_path, expression, f'rust-{kind}-shard-{shard_id}', out / 'rust.xml', expected_tests)
+        else:
+            observed_main = []
+        if kind == 'perf' and shard['feature_variants']:
+            variant_map = {label: (features, expr) for label, features, expr in PERF_VARIANTS}
+            for label in shard['feature_variants']:
+                feat_meta = manifest['feature_archives'].get(label)
+                if not feat_meta:
+                    raise ValueError(f'missing feature archive {label!r} in archive manifest')
+                feat_archive = _safe_archive_path(archive_dir, feat_meta['archive']['path'])
+                feat_list = _safe_archive_path(archive_dir, feat_meta['inventory']['path'])
+                feat_entries = partition(read(feat_list))
+                binary, pattern = FEATURE_SELECTORS[label]
+                feat_expected = {(e['binary'], e['test']) for e in feat_entries
+                                 if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
+                if not feat_expected:
+                    raise ValueError(f'feature-{label}: no runnable tests')
+                if any(e['class'] != 'perf' for e in feat_entries if (e['binary'], e['test']) in feat_expected):
+                    raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
+                _, feat_expr = variant_map[label]
+                observed_features[label] = archive_rust_run(
+                    feat_archive, feat_expr, f'feature-{label}',
+                    out / f'feature-{label}.xml', feat_expected)
+    except subprocess.CalledProcessError as error:
+        failure = error
+    finally:
+        result = report(plan, sorted(out.glob('*.xml')), inventory=entries,
+                        provenance={'sha': plan['sha'], 'run_id': os.getenv('GITHUB_RUN_ID'),
+                                    'shard_id': shard_id, 'executable_sha256': verified_sha})
+        write(out / 'report.json', result)
+    if failure:
+        raise failure
+    receipt = {
+        'schema': SHARD_RECEIPT_SCHEMA,
+        'plan': plan,
+        'platform': shard_plan['platform'],
+        'class': kind,
+        'shard_id': shard_id,
+        'shard_count': class_spec['shard_count'],
+        'shard_plan_sha256': sha256_file(shard_plan_file),
+        'manifest_sha256': shard['manifest_sha256'],
+        'executable_sha256': verified_sha,
+        'observed_tests': [[b, t] for b, t in observed_main],
+        'feature_variants': {label: [[b, t] for b, t in pairs] for label, pairs in observed_features.items()},
+        'status': 'success',
+    }
+    write(out / 'shard-receipt.json', receipt)
+    return receipt
+
+
+def _safe_metadata_file(directory, relative_path, label):
+    if not isinstance(relative_path, str) or not relative_path:
+        raise ValueError(f'invalid {label} path: {relative_path!r}')
+    try:
+        return _safe_archive_path(directory, relative_path)
+    except FileNotFoundError:
+        raise ValueError(f'missing {label}: {relative_path}') from None
+
+
+def verify_shards(plan, directory, platforms, *, shard_overrides=None):
+    """Verify exact per-shard membership, intra-shard multiplicity, pairwise disjointness,
+    cryptographic archive/inventory binding, script & feature-variant coverage, and exact
+    union completeness across all shards for every (platform, class)."""
+    validate_plan(plan)
+    plan_sha = canonical_sha256(plan)
+    cat = catalog()
+    root = Path(directory)
+    plans_by_platform = {}
+    for path in sorted(root.rglob('shard-plan.json')):
+        sp = read(path)
+        if not isinstance(sp, dict) or sp.get('schema') != SHARD_PLAN_SCHEMA:
+            raise ValueError(f'unsupported shard plan: {path}')
+        if sp.get('plan') != plan or sp.get('plan_sha256') != plan_sha:
+            raise ValueError(f'shard plan does not match active plan: {path}')
+        plat = sp.get('platform')
+        if plat in plans_by_platform:
+            if plans_by_platform[plat][0] != sp:
+                raise ValueError(f'conflicting shard plans for platform {plat}')
+        else:
+            plans_by_platform[plat] = (sp, sha256_file(path), path.parent)
+    missing_platforms = sorted(set(platforms) - set(plans_by_platform))
+    if missing_platforms:
+        raise ValueError(f'missing shard-plan.json for platforms: {missing_platforms}')
+
+    receipts_by_key = {}
+    for path in sorted(root.rglob('shard-receipt.json')):
+        rec = read(path)
+        required = {'schema', 'plan', 'platform', 'class', 'shard_id', 'shard_count',
+                    'shard_plan_sha256', 'manifest_sha256', 'executable_sha256',
+                    'observed_tests', 'feature_variants', 'status'}
+        if not isinstance(rec, dict) or set(rec) != required or rec['schema'] != SHARD_RECEIPT_SCHEMA:
+            raise ValueError(f'unknown shard receipt shape: {path}')
+        if rec['plan'] != plan or rec['status'] != 'success':
+            raise ValueError(f'invalid shard receipt: {path}')
+        key = (rec['platform'], rec['class'], rec['shard_id'])
+        if key in receipts_by_key:
+            raise ValueError(f'duplicate shard receipt for {key}: {path}')
+        receipts_by_key[key] = (rec, path)
+
+    required_manifest = {'schema', 'platform', 'plan_sha256', 'rustc_version',
+                         'archive', 'af_binary', 'inventory', 'feature_archives'}
+    expected_keys = set()
+    for platform in platforms:
+        sp, sp_sha, sp_dir = plans_by_platform[platform]
+        manifest_meta = _safe_metadata_file(
+            sp_dir, 'archive-manifest.json', f'archive-manifest.json for {platform}')
+        manifest = read(manifest_meta)
+        if (not isinstance(manifest, dict) or set(manifest) != required_manifest
+                or manifest['schema'] != ARCHIVE_MANIFEST_SCHEMA
+                or manifest['platform'] != platform
+                or manifest['plan_sha256'] != plan_sha):
+            raise ValueError(f'archive-manifest.json mismatch for {platform}')
+        if sp.get('archive_manifest_sha256') != sha256_file(manifest_meta):
+            raise ValueError(f'shard-plan archive_manifest_sha256 mismatch for {platform}')
+        arc_meta = manifest['archive']
+        if (not isinstance(arc_meta, dict) or set(arc_meta) != {'path', 'sha256'}
+                or not isinstance(arc_meta['path'], str) or not arc_meta['path']):
+            raise ValueError(f'invalid archive metadata in archive-manifest.json for {platform}')
+        normalize_sha256(arc_meta['sha256'])
+        af_bin_meta = manifest['af_binary']
+        if not isinstance(af_bin_meta, dict) or set(af_bin_meta) != {'path', 'sha256'}:
+            raise ValueError(f'invalid af_binary metadata in archive-manifest.json for {platform}')
+        af_bin_sha = normalize_sha256(af_bin_meta['sha256'])
+        if sp.get('af_binary_sha256') != af_bin_sha:
+            raise ValueError(f'shard-plan af_binary_sha256 mismatch for {platform}')
+
+        inv_meta = manifest['inventory']
+        if not isinstance(inv_meta, dict) or set(inv_meta) != {'path', 'sha256'}:
+            raise ValueError(f'invalid inventory metadata in archive-manifest.json for {platform}')
+        inv_sha = normalize_sha256(inv_meta['sha256'])
+        if sp.get('inventory_sha256') != inv_sha:
+            raise ValueError(f'shard-plan inventory_sha256 mismatch for {platform}')
+        inv_path = _safe_metadata_file(
+            sp_dir, inv_meta['path'], f'hashed archive inventory for {platform}')
+        actual_inv_sha = sha256_file(inv_path)
+        if actual_inv_sha != inv_sha:
+            raise ValueError(f'archive inventory digest mismatch for {platform}: '
+                             f'expected {inv_sha}, actual {actual_inv_sha}')
+        inv_entries = partition(read(inv_path))
+
+        feature_archives = manifest['feature_archives']
+        if not isinstance(feature_archives, dict):
+            raise ValueError(f'invalid feature_archives in archive-manifest.json for {platform}')
+        expected_feature_tests = {}
+        if 'perf' in plan['selected']:
+            expected_feat_labels = {label for label, _, _ in PERF_VARIANTS}
+            if set(feature_archives) != expected_feat_labels:
+                raise ValueError(f'archive-manifest.json feature_archives mismatch for {platform}: '
+                                 f'expected {sorted(expected_feat_labels)}, got {sorted(feature_archives)}')
+            for label, expected_features, _ in PERF_VARIANTS:
+                feat_meta = feature_archives[label]
+                if (not isinstance(feat_meta, dict)
+                        or set(feat_meta) != {'features', 'archive', 'inventory'}
+                        or feat_meta['features'] != expected_features):
+                    raise ValueError(f'invalid feature-{label} metadata in archive-manifest.json for {platform}')
+                feat_arc_meta = feat_meta['archive']
+                if (not isinstance(feat_arc_meta, dict) or set(feat_arc_meta) != {'path', 'sha256'}
+                        or not isinstance(feat_arc_meta['path'], str) or not feat_arc_meta['path']):
+                    raise ValueError(f'invalid feature-{label} archive metadata for {platform}')
+                normalize_sha256(feat_arc_meta['sha256'])
+                feat_inv_meta = feat_meta['inventory']
+                if not isinstance(feat_inv_meta, dict) or set(feat_inv_meta) != {'path', 'sha256'}:
+                    raise ValueError(f'invalid feature-{label} inventory metadata for {platform}')
+                feat_inv_sha = normalize_sha256(feat_inv_meta['sha256'])
+                feat_inv_path = _safe_metadata_file(
+                    sp_dir, feat_inv_meta['path'], f'feature-{label} inventory for {platform}')
+                actual_feat_sha = sha256_file(feat_inv_path)
+                if actual_feat_sha != feat_inv_sha:
+                    raise ValueError(f'feature-{label} inventory digest mismatch for {platform}: '
+                                     f'expected {feat_inv_sha}, actual {actual_feat_sha}')
+                feat_entries = partition(read(feat_inv_path))
+                binary, pattern = FEATURE_SELECTORS[label]
+                feat_expected = {(e['binary'], e['test']) for e in feat_entries
+                                 if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
+                if not feat_expected:
+                    raise ValueError(f'feature-{label}: no runnable tests in archive inventory for {platform}')
+                if any(e['class'] != 'perf' for e in feat_entries
+                       if (e['binary'], e['test']) in feat_expected):
+                    raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
+                expected_feature_tests[label] = feat_expected
+
+        if not isinstance(sp.get('classes'), dict) or set(sp['classes']) != set(plan['selected']):
+            raise ValueError(f'shard plan classes differ from selected plan on {platform}')
+        for kind in plan['selected']:
+            class_spec = sp['classes'][kind]
+            shard_count = class_spec.get('shard_count')
+            expected_shard_count = (shard_overrides or {}).get(
+                kind, default_shard_count(plan['context'], platform, kind))
+            if (type(shard_count) is not int or shard_count != expected_shard_count
+                    or len(class_spec.get('shards', ())) != expected_shard_count):
+                raise ValueError(f'shard_count mismatch for ({platform}, {kind}): '
+                                 f'expected {expected_shard_count}, got {shard_count}')
+            expected_scripts = sorted(s for s, primary in cat['scripts'].items()
+                                      if primary == kind and s not in cat['always_on_scripts'])
+            expected_variants = [label for label, _, _ in PERF_VARIANTS] if kind == 'perf' else []
+            seen_scripts = []
+            seen_variants = []
+            expected_union = set()
+            observed_by_shard = []
+            for shard_id, shard in enumerate(class_spec['shards']):
+                key = (platform, kind, shard_id)
+                expected_keys.add(key)
+                if (not isinstance(shard, dict)
+                        or shard.get('class') != kind
+                        or shard.get('shard_id') != shard_id
+                        or shard.get('shard_count') != shard_count):
+                    raise ValueError(f'corrupt shard descriptor for {key}')
+                shard_scripts = shard.get('python_scripts')
+                if (not isinstance(shard_scripts, list)
+                        or not all(isinstance(s, str) for s in shard_scripts)
+                        or len(shard_scripts) != len(set(shard_scripts))):
+                    raise ValueError(f'invalid python_scripts list for shard {key}')
+                if set(seen_scripts) & set(shard_scripts):
+                    raise ValueError(f'duplicate python_scripts across shards for ({platform}, {kind})')
+                seen_scripts.extend(shard_scripts)
+                shard_variants = shard.get('feature_variants')
+                if (not isinstance(shard_variants, list)
+                        or not all(isinstance(v, str) for v in shard_variants)
+                        or len(shard_variants) != len(set(shard_variants))):
+                    raise ValueError(f'invalid feature_variants list for shard {key}')
+                if set(seen_variants) & set(shard_variants):
+                    raise ValueError(f'duplicate feature_variants across shards for ({platform}, {kind})')
+                seen_variants.extend(shard_variants)
+                expected_manifest_sha = canonical_sha256({
+                    'class': kind,
+                    'shard_id': shard_id,
+                    'shard_count': shard_count,
+                    'tests': shard['tests'],
+                    'python_scripts': shard_scripts,
+                    'feature_variants': shard_variants,
+                })
+                if shard.get('manifest_sha256') != expected_manifest_sha:
+                    raise ValueError(f'shard manifest_sha256 mismatch for {key}')
+                if key not in receipts_by_key:
+                    raise ValueError(f'missing shard receipt for {key}')
+                rec, rec_path = receipts_by_key[key]
+                if rec['shard_count'] != shard_count:
+                    raise ValueError(f'shard_count mismatch for {key}')
+                if rec['shard_plan_sha256'] != sp_sha:
+                    raise ValueError(f'shard_plan_sha256 mismatch for {key}')
+                if rec['manifest_sha256'] != expected_manifest_sha:
+                    raise ValueError(f'manifest_sha256 mismatch for {key}')
+                if rec['executable_sha256'] != af_bin_sha:
+                    raise ValueError(f'executable_sha256 mismatch for {key}')
+                rec_list = [(b, t) for b, t in rec['observed_tests']]
+                if len(rec_list) != len(set(rec_list)):
+                    raise ValueError(f'duplicate test execution within shard {key}')
+                shard_test_list = [(b, t) for b, t in shard['tests']]
+                if len(shard_test_list) != len(set(shard_test_list)):
+                    raise ValueError(f'duplicate test assignment within shard {key}')
+                expected_shard_set = set(shard_test_list)
+                junit_path = rec_path.parent / 'rust.xml'
+                if expected_shard_set:
+                    if not junit_path.is_file():
+                        raise ValueError(f'missing JUnit rust.xml for non-empty shard {key}')
+                    junit_list = parse_junit_identities(junit_path)
+                    if len(junit_list) != len(set(junit_list)):
+                        raise ValueError(f'duplicate test execution in JUnit for shard {key}')
+                    if set(junit_list) != set(rec_list):
+                        raise ValueError(f'JUnit observed tests disagree with receipt for shard {key}')
+                elif junit_path.is_file() and parse_junit_identities(junit_path):
+                    raise ValueError(f'unexpected JUnit executions in empty shard {key}')
+                if set(rec_list) != expected_shard_set:
+                    raise ValueError(f'shard {key} observed tests differ from assigned shard manifest')
+                # Verify feature-variant receipts & JUnit evidence against verified feature inventories.
+                rec_features = rec['feature_variants']
+                if not isinstance(rec_features, dict) or set(rec_features) != set(shard_variants):
+                    raise ValueError(f'feature_variants mismatch for shard {key}')
+                for feat_label in shard_variants:
+                    if feat_label not in expected_feature_tests:
+                        raise ValueError(f'unexpected feature variant {feat_label!r} for shard {key}')
+                    feat_rec_list = [(b, t) for b, t in rec_features[feat_label]]
+                    if not feat_rec_list or len(feat_rec_list) != len(set(feat_rec_list)):
+                        raise ValueError(f'invalid feature-{feat_label} receipt list for shard {key}')
+                    feat_xml = rec_path.parent / f'feature-{feat_label}.xml'
+                    if not feat_xml.is_file():
+                        raise ValueError(f'missing JUnit feature-{feat_label}.xml for shard {key}')
+                    feat_xml_list = parse_junit_identities(feat_xml)
+                    if len(feat_xml_list) != len(set(feat_xml_list)):
+                        raise ValueError(f'duplicate execution in feature-{feat_label}.xml for shard {key}')
+                    if set(feat_xml_list) != set(feat_rec_list):
+                        raise ValueError(f'feature-{feat_label}.xml disagrees with receipt for shard {key}')
+                    if set(feat_rec_list) != expected_feature_tests[feat_label]:
+                        raise ValueError(
+                            f'feature-{feat_label} observed tests disagree with archive inventory for shard {key}: '
+                            f'missing={sorted(expected_feature_tests[feat_label] - set(feat_rec_list))}, '
+                            f'extra={sorted(set(feat_rec_list) - expected_feature_tests[feat_label])}')
+                expected_union |= expected_shard_set
+                observed_by_shard.append((shard_id, set(rec_list)))
+
+            if sorted(seen_scripts) != expected_scripts:
+                raise ValueError(
+                    f'python_scripts coverage mismatch for ({platform}, {kind}): '
+                    f'missing={sorted(set(expected_scripts) - set(seen_scripts))}, '
+                    f'extra={sorted(set(seen_scripts) - set(expected_scripts))}')
+            if set(seen_variants) != set(expected_variants) or len(seen_variants) != len(expected_variants):
+                raise ValueError(
+                    f'feature_variants coverage mismatch for ({platform}, {kind}): '
+                    f'expected={expected_variants}, got={seen_variants}')
+
+            # Pairwise disjointness across all shards of (platform, kind)
+            for i in range(len(observed_by_shard)):
+                for j in range(i + 1, len(observed_by_shard)):
+                    overlap = observed_by_shard[i][1] & observed_by_shard[j][1]
+                    if overlap:
+                        raise ValueError(f'duplicate execution across shards ({platform}, {kind}) '
+                                         f'{i} and {j}: {sorted(overlap)}')
+            # Exact union completeness against shard plan and SHA-256-verified archive inventory
+            observed_union = set().union(*(s for _, s in observed_by_shard))
+            if observed_union != expected_union or len(observed_union) != class_spec['expected_test_count']:
+                raise ValueError(f'shard union mismatch for ({platform}, {kind}): '
+                                 f'missing={sorted(expected_union - observed_union)}, '
+                                 f'extra={sorted(observed_union - expected_union)}')
+            inv_expected = {(e['binary'], e['test']) for e in inv_entries
+                            if e['class'] == kind and not e['ignored']}
+            if observed_union != inv_expected:
+                raise ValueError(f'shard union disagrees with archive inventory for ({platform}, {kind}): '
+                                 f'missing={sorted(inv_expected - observed_union)}, '
+                                 f'extra={sorted(observed_union - inv_expected)}')
+
+    extra_keys = sorted(set(receipts_by_key) - expected_keys)
+    if extra_keys:
+        raise ValueError(f'unexpected shard receipts: {extra_keys}')
+    return plans_by_platform
 
 
 def build_inventory(plan, kind, out, build_scope):
@@ -2185,6 +3143,40 @@ def main():
     build.add_argument('--output', required=True)
     build.add_argument('--class', dest='kind', choices=CLASSES, required=True)
     build.add_argument('--build-scope', choices=('class', 'plan'), required=True)
+    archive_cmd = sub.add_parser('build-archive')
+    archive_cmd.add_argument('--plan', required=True)
+    archive_cmd.add_argument('--output', required=True)
+    archive_cmd.add_argument('--platform', default=os.getenv('RUNNER_OS', 'Linux'))
+    archive_cmd.add_argument('--runner-os')
+    archive_cmd.add_argument('--durations')
+    archive_cmd.add_argument('--shards', action='append', default=[])
+    archive_cmd.add_argument('--github-output')
+    verify_arc = sub.add_parser('verify-archive')
+    verify_arc.add_argument('--manifest', required=True)
+    verify_arc.add_argument('--archive-dir', required=True)
+    verify_arc.add_argument('--plan')
+    verify_arc.add_argument('--platform')
+    verify_arc.add_argument('--github-output')
+    matrix_cmd = sub.add_parser('shard-matrix')
+    matrix_cmd.add_argument('--plan', required=True)
+    matrix_cmd.add_argument('--platforms', nargs='+', required=True)
+    matrix_cmd.add_argument('--shards', action='append', default=[])
+    matrix_cmd.add_argument('--github-output')
+    shard_cmd = sub.add_parser('run-shard')
+    shard_cmd.add_argument('--plan', required=True)
+    shard_cmd.add_argument('--platform')
+    shard_cmd.add_argument('--class', dest='kind', choices=CLASSES, required=True)
+    shard_cmd.add_argument('--shard-id', type=int, required=True)
+    shard_cmd.add_argument('--archive-dir', required=True)
+    shard_cmd.add_argument('--manifest')
+    shard_cmd.add_argument('--shard-plan')
+    shard_cmd.add_argument('--workspace-remap')
+    shard_cmd.add_argument('--output', required=True)
+    shard_cmd.add_argument('--threads', type=int, default=max(4, (os.cpu_count() or 4) // 2))
+    shard_cmd.add_argument('--development-preflight', action='store_true')
+    durations_cmd = sub.add_parser('refresh-durations')
+    durations_cmd.add_argument('--junit', nargs='+', required=True)
+    durations_cmd.add_argument('--output', default=str(DURATIONS))
     execute = sub.add_parser('execute')
     execute.add_argument('--plan', required=True)
     execute.add_argument('--threads', type=int, default=4)
@@ -2216,6 +3208,8 @@ def main():
     gate.add_argument('--harness-digest')
     gate.add_argument('--api-fixture')
     gate.add_argument('--ledger-output')
+    gate.add_argument('--archive-mode', action='store_true')
+    gate.add_argument('--release-build', action='store_true')
     gate_run = sub.add_parser('nextest-gate', help='run scripts/nextest-gate.py without the quarantined tests')
     gate_run.add_argument('--plan')
     gate_run.add_argument('--strict-flakes', action='store_true')
@@ -2310,6 +3304,49 @@ def main():
         return 0 if non_rust_only_diff(args.changed_files) else 1
     elif args.command == 'build-inventory':
         build_inventory(read(args.plan), args.kind, Path(args.output), args.build_scope)
+    elif args.command == 'build-archive':
+        manifest, shard_plan = build_test_archive(
+            read(args.plan), Path(args.output), args.platform,
+            durations_path=args.durations,
+            shard_overrides=parse_shard_overrides(args.shards),
+            runner_os=args.runner_os,
+        )
+        if args.github_output:
+            with Path(args.github_output).open('a') as stream:
+                stream.write('shard_matrix=' + json.dumps(shard_plan['matrix'], separators=(',', ':')) + '\n')
+                stream.write('has_shards=' + str(bool(shard_plan['matrix']['include'])).lower() + '\n')
+                stream.write('archive_manifest_sha256=' + shard_plan['archive_manifest_sha256'] + '\n')
+                stream.write('af_binary_sha256=' + manifest['af_binary']['sha256'] + '\n')
+    elif args.command == 'verify-archive':
+        expected = read(args.plan) if args.plan else None
+        manifest = verify_archive_manifest(Path(args.manifest), Path(args.archive_dir),
+                                           expected_plan=expected, expected_platform=args.platform)
+        if args.github_output:
+            with Path(args.github_output).open('a') as stream:
+                stream.write('af_binary_sha256=' + manifest['af_binary']['sha256'] + '\n')
+                stream.write('af_binary_path=' + str((Path(args.archive_dir).resolve() / manifest['af_binary']['path']).resolve()) + '\n')
+    elif args.command == 'shard-matrix':
+        matrix = default_shard_matrix(
+            read(args.plan), args.platforms,
+            shard_overrides=parse_shard_overrides(args.shards),
+        )
+        rendered = json.dumps(matrix, separators=(',', ':'))
+        print(rendered)
+        if args.github_output:
+            with Path(args.github_output).open('a') as stream:
+                stream.write('shard_matrix=' + rendered + '\n')
+                stream.write('has_shards=' + str(bool(matrix['include'])).lower() + '\n')
+    elif args.command == 'run-shard':
+        run_shard(
+            read(args.plan), args.kind, args.shard_id, Path(args.output).resolve(), args.threads,
+            archive_dir=Path(args.archive_dir), manifest_path=args.manifest,
+            shard_plan_path=args.shard_plan, workspace_remap=args.workspace_remap,
+            development_preflight=args.development_preflight,
+            expected_platform=args.platform,
+        )
+    elif args.command == 'refresh-durations':
+        existing = read(args.output) if Path(args.output).is_file() else None
+        refresh_durations(args.junit, output_path=Path(args.output), existing=existing)
     elif args.command == 'execute':
         plan = validate_plan(read(args.plan))
         evidence_root = (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'classes'
@@ -2334,42 +3371,56 @@ def main():
         write(args.output, release_plan(Path(args.annotation).read_text(), args.sha, args.version))
     elif args.command == 'aggregate':
         plan = read(args.plan)
-        aggregate(plan, read(args.needs))
-        ledger_verdict = None
-        if args.run_id is not None or args.current_attempt is not None or args.ledger_repo or args.api_fixture:
-            if args.run_id is None or args.current_attempt is None or not args.candidate_sha:
-                raise ValueError('attempt ledger verification requires --run-id, --current-attempt and --candidate-sha')
-            ledger = _load_attempt_ledger()
-            client = (ledger.FixtureApiClient(read(args.api_fixture))
-                      if args.api_fixture else ledger.GhApiClient(args.ledger_repo))
-            jobs_by_attempt = client.list_all_attempt_jobs(args.run_id, args.current_attempt)
-            artifacts = client.list_run_artifacts(args.run_id)
-            expected_cells = ledger.expected_cells_for_plan(
-                plan, args.platforms, hosted_checks=catalog()['hosted_checks'],
-                include_base=True, include_hosted=True,
-            )
-            ledger_verdict = ledger.verify_attempt_ledger(
-                run_id=args.run_id,
-                current_attempt=args.current_attempt,
-                plan=plan,
-                expected_cells=expected_cells,
-                jobs_by_attempt=jobs_by_attempt,
-                receipt_records=ledger.discover_receipts(args.evidence),
-                candidate_sha=args.candidate_sha,
-                workflow_ref_sha=args.workflow_ref_sha,
-                harness_digest=args.harness_digest,
-                artifacts=artifacts,
-            )
-            if args.ledger_output:
-                write(args.ledger_output, ledger_verdict)
-        receipts(plan, args.evidence, args.platforms, ledger_verdict=ledger_verdict)
-        value = aggregate_metrics(plan, args.evidence, args.platforms,
-                                  metrics_dir=args.metrics_dir, ledger_verdict=ledger_verdict)
-        write('target/test-classes/validation-metrics.json', value)
-        print(aggregate_summary(value))
-        if os.getenv('GITHUB_STEP_SUMMARY'):
-            with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
-                stream.write(aggregate_summary(value))
+        aggregate(plan, read(args.needs), archive_mode=args.archive_mode, release_build=args.release_build)
+        if args.archive_mode:
+            verify_shards(plan, args.evidence, args.platforms)
+            summary_md = '### Archive-sharded validation\n\nAll shard receipts, disjointness, and exact union checks passed.\n'
+            write('target/test-classes/validation-metrics.json', {
+                'schema': 'af.test-validation-metrics/1',
+                'sha': plan['sha'],
+                'archive_mode': True,
+                'platforms': {p: {'status': 'verified'} for p in args.platforms},
+            })
+            print(summary_md)
+            if os.getenv('GITHUB_STEP_SUMMARY'):
+                with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
+                    stream.write(summary_md)
+        else:
+            ledger_verdict = None
+            if args.run_id is not None or args.current_attempt is not None or args.ledger_repo or args.api_fixture:
+                if args.run_id is None or args.current_attempt is None or not args.candidate_sha:
+                    raise ValueError('attempt ledger verification requires --run-id, --current-attempt and --candidate-sha')
+                ledger = _load_attempt_ledger()
+                client = (ledger.FixtureApiClient(read(args.api_fixture))
+                          if args.api_fixture else ledger.GhApiClient(args.ledger_repo))
+                jobs_by_attempt = client.list_all_attempt_jobs(args.run_id, args.current_attempt)
+                artifacts = client.list_run_artifacts(args.run_id)
+                expected_cells = ledger.expected_cells_for_plan(
+                    plan, args.platforms, hosted_checks=catalog()['hosted_checks'],
+                    include_base=True, include_hosted=True,
+                )
+                ledger_verdict = ledger.verify_attempt_ledger(
+                    run_id=args.run_id,
+                    current_attempt=args.current_attempt,
+                    plan=plan,
+                    expected_cells=expected_cells,
+                    jobs_by_attempt=jobs_by_attempt,
+                    receipt_records=ledger.discover_receipts(args.evidence),
+                    candidate_sha=args.candidate_sha,
+                    workflow_ref_sha=args.workflow_ref_sha,
+                    harness_digest=args.harness_digest,
+                    artifacts=artifacts,
+                )
+                if args.ledger_output:
+                    write(args.ledger_output, ledger_verdict)
+            receipts(plan, args.evidence, args.platforms, ledger_verdict=ledger_verdict)
+            value = aggregate_metrics(plan, args.evidence, args.platforms,
+                                      metrics_dir=args.metrics_dir, ledger_verdict=ledger_verdict)
+            write('target/test-classes/validation-metrics.json', value)
+            print(aggregate_summary(value))
+            if os.getenv('GITHUB_STEP_SUMMARY'):
+                with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
+                    stream.write(aggregate_summary(value))
     elif args.command == 'report':
         plan = read(args.plan)
         sidecar_path = Path(args.sidecar) if args.sidecar else None

@@ -188,12 +188,17 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
         ordinary = "github.event_name != 'pull_request' || !" + label
         self.assertIn("NOBUILD: ${{ github.event_name == 'pull_request' && " + label + " }}", source)
         self.assertEqual(workflow_text.key(jobs['resolve'], 'if'), ordinary)
-        workers = ('base', 'classes', 'container-probes', 'telemetry-build-smoke', 'telemetry-runtime-smoke')
+        workers = (
+            'base', 'classes', 'container-probes', 'telemetry-build-smoke', 'telemetry-runtime-smoke',
+            'base-lint-policy', 'build-test-archive', 'base-smoke', 'classes-sharded', 'build-release-bin',
+        )
         self.assertEqual(set(jobs), {'resolve', 'lint', 'check', *workers})
         for worker in workers:
-            self.assertEqual(workflow_text.key(jobs[worker], 'needs'), 'resolve')
+            needs = workflow_text.key(jobs[worker], 'needs')
+            self.assertIn(needs, ('resolve', '[resolve, build-test-archive]'))
             self.assertNotIn('always()', workflow_text.key(jobs[worker], 'if') or '')
-        self.assertIn('inputs.release && (' + ordinary + ')', '\n'.join(jobs['check']))
+        self.assertIn("inputs.release && needs.resolve.outputs.release_build != 'true' && (" + ordinary + ')',
+                      '\n'.join(jobs['check']))
         for gate, always_steps in (('lint', 1), ('check', 0)):
             with self.subTest(gate=gate), tempfile.TemporaryDirectory() as directory:
                 active = [step for step in workflow_text.steps(jobs[gate])

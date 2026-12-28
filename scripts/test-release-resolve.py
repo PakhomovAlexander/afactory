@@ -351,8 +351,8 @@ fi''')
         self.assertEqual(result.returncode, 0, result.stderr)
         tag = 'refs/tags/v1.0.1'
         binding = json.loads(self.git('for-each-ref', '--format=%(contents)', tag))
-        binding['schema'] = 'af.release-tests/2'
-        binding['plan']['schema'] = 'af.test-plan/2'
+        binding['schema'] = 'af.release-tests/3'
+        binding['plan']['schema'] = 'af.test-plan/3'
         self.git('push', 'origin', ':' + tag)
         self.git('tag', '-d', 'v1.0.1')
         self.git('tag', '-a', 'v1.0.1', '-m', json.dumps(binding))
@@ -404,7 +404,7 @@ fi''')
                          ['functional', 'e2e', 'uix', 'perf'])
         self.assertFalse(self.api_log.exists())
         self.git('tag', '-d', 'v1.0.1')
-        stale = {'schema': 'af.release-tests/3', 'sha': self.base, 'version': '1.0.0',
+        stale = {'schema': 'af.release-tests/4', 'sha': self.base, 'version': '1.0.0',
                  'source_pr': None, 'plan': {}}
         self.git('tag', '-a', 'v1.0.1', '-m', json.dumps(stale))
         self.git('remote', 'set-url', 'origin', str(self.root / 'empty.git'))

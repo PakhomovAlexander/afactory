@@ -167,7 +167,9 @@ class RequiredPythonCompatibility(unittest.TestCase):
             gate = self.jobs[name]
             self.assertEqual(key(gate, "needs"),
                              "[resolve, base, classes, container-probes, "
-                             "telemetry-build-smoke, telemetry-runtime-smoke]")
+                             "telemetry-build-smoke, telemetry-runtime-smoke, "
+                             "base-lint-policy, build-test-archive, base-smoke, "
+                             "classes-sharded, build-release-bin]")
             self.assertEqual(key(gate, "if"), "always() && !cancelled()")
             text = "\n".join(gate)
             self.assertIn("scripts/test-classes.py aggregate", text)
@@ -232,6 +234,68 @@ class RequiredPythonCompatibility(unittest.TestCase):
                                   'telemetry_measurement_smoke.py')).decode()
         self.assertIn('subprocess.run(["cargo", "build", "--locked", "--example", '
                       '"perf-supervisor"],\n                   cwd=ROOT, check=True)', smoke)
+
+    def test_every_job_either_installs_sccache_or_clears_inherited_rustc_wrapper(self):
+        self.assertIn('  RUSTC_WRAPPER: sccache', self.text.split('jobs:')[0])
+        for name, job in self.jobs.items():
+            if name == 'telemetry-runtime-smoke':
+                continue
+            with self.subTest(job=name):
+                joined = '\n'.join(job)
+                clears_wrapper = '      RUSTC_WRAPPER: ""' in job
+                installs_sccache = 'mozilla-actions/sccache-action@' in joined
+                self.assertTrue(
+                    clears_wrapper or installs_sccache,
+                    f'job {name!r} inherits RUSTC_WRAPPER: sccache without installing sccache or clearing it',
+                )
+
+    def test_every_upload_artifact_scopes_by_run_attempt_and_payload_avoids_lca_nesting(self):
+        for name, job in self.jobs.items():
+            for step in steps(job):
+                joined = '\n'.join(step)
+                if 'actions/upload-artifact@' not in joined:
+                    continue
+                with self.subTest(job=name, step=step[0].strip()):
+                    match = re.search(r'^\s+name:\s*(.+?)\s*$', joined, re.M)
+                    self.assertIsNotNone(match, joined)
+                    self.assertTrue(
+                        match.group(1).endswith('-${{ github.run_attempt }}'),
+                        f'{name}: artifact {match.group(1)!r} omits run_attempt (409 Conflict on re-run)',
+                    )
+                    if 'test-archive-payload-' in match.group(1):
+                        self.assertIn('          path: target/test-archive/', step)
+                        self.assertNotIn('target/archive-build-metrics.jsonl', joined)
+
+    def test_archive_sharding_gates_keep_macos_check_symmetry_nobuild_and_nonempty_matrices(self):
+        resolve_text = "\n".join(self.jobs["resolve"])
+        self.assertIn("has_shards: ${{ steps.shard-matrix.outputs.has_shards }}", resolve_text)
+        self.assertIn(
+            "release_build: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release "
+            "&& inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request' "
+            "&& !contains(github.event.pull_request.labels.*.name, 'nobuild') }}",
+            resolve_text,
+        )
+        self.assertIn(
+            "if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release "
+            "&& inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request' "
+            "&& env.NOBUILD != 'true'",
+            resolve_text,
+        )
+        self.assertIn('separators=(",", ":")', resolve_text)
+        check_text = "\n".join(self.jobs["check"])
+        self.assertIn("needs.resolve.outputs.release_build != 'true'", check_text)
+        self.assertNotIn("vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'", check_text)
+        self.assertEqual(
+            key(self.jobs["classes-sharded"], "if"),
+            "vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && needs.resolve.outputs.has_shards == 'true' "
+            "&& needs.resolve.outputs.shard_matrix != '' && needs.resolve.outputs.shard_matrix != '{\"include\":[]}'",
+        )
+        self.assertEqual(
+            key(self.jobs["build-release-bin"], "if"),
+            "needs.resolve.outputs.release_build == 'true' "
+            "&& needs.resolve.outputs.release_build_matrix != '' "
+            "&& needs.resolve.outputs.release_build_matrix != '{\"include\":[]}'",
+        )
 
     def test_every_action_stays_pinned_to_a_commit(self):
         for line in self.text.splitlines():

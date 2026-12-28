@@ -382,7 +382,7 @@ No match defaults full. An unlabeled matching release PR selects fast, just as i
 Multiple exact matches, API errors, malformed responses, pagination overflow
 and invalid label selections fail before creating/pushing a tag.
 
-Before pushing, the resolver freezes `af.release-tests/3` JSON in the annotated tag: exact SHA,
+Before pushing, the resolver freezes `af.release-tests/4` JSON in the annotated tag: exact SHA,
 version, source PR repository/number/merge SHA/base/head/merge time (or null), captured labels and
 complete resolved plan including catalog digest. The pushed remote tag object must equal the local
 object. Competing creators never force or replace a ref. Subsequent main retries and tag-triggered
@@ -393,8 +393,8 @@ Labels are captured at first tag creation, not historically at the merge instant
 between merge and first creation affects that initial capture. Once the annotation exists, later
 label changes and even API outages cannot change its selection or block retries.
 
-Plans use `af.test-plan/3`, receipts use `af.test-class-receipt/4`, and tag bindings use
-`af.release-tests/3`. The `release_pr` context requires exact merged PR provenance in the binding.
+Plans use `af.test-plan/4`, receipts use `af.test-class-receipt/4`, and tag bindings use
+`af.release-tests/4`. The `release_pr` context requires exact merged PR provenance in the binding.
 The `release` context without provenance requires the full unlabeled plan. The effective plans use
 `tagged_release_pr` or `tagged_release`, respectively, and record the version rule in the e2e row.
 The generated schemas and parity checks cover these contexts. Earlier contract versions (`af.test-class-receipt/3`
