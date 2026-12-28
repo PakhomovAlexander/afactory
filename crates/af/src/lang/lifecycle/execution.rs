@@ -1501,6 +1501,15 @@ impl BenchHarnessAdapter<'_> {
         let toolchain_mounts = self.resolve_toolchain_mounts(&canonical_call_dir)?;
         let deadline = Instant::now() + call.timeout;
 
+        // Both operations store their results there after the run.
+        let directory = self
+            .artifact_directory
+            .as_ref()
+            .ok_or(reducer::Error::Invalid(
+                "missing benchmark artifact directory",
+            ))?;
+        benchmark_directory(directory, "invalid benchmark artifact directory")?;
+
         let mut patch_unix_mount = None;
         let mut patch_ro_mount = None;
         let mut trial = None;
@@ -1512,13 +1521,6 @@ impl BenchHarnessAdapter<'_> {
             local_git::verify_program(&self.git).map_err(|error| {
                 benchmark_file_error(error, "invalid benchmark Git executable", false)
             })?;
-            let directory = self
-                .artifact_directory
-                .as_ref()
-                .ok_or(reducer::Error::Invalid(
-                    "missing benchmark artifact directory",
-                ))?;
-            benchmark_directory(directory, "invalid benchmark artifact directory")?;
             // A failed or interrupted Git process does not prove a refusal.
             *started = true;
             let (commit, tree, pack) = af_source_git::Repo::open(&repo, Path::new("/dev/null"))
@@ -3387,17 +3389,8 @@ impl Host for Runtime<'_> {
                 )));
             }
             if run.run_id != self.root_run_id {
-                let store = self
-                    .state
-                    .store(false)
-                    .map_err(|err| reducer::Error::Reference(err.message))?;
-                let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)
-                    .map_err(|err| {
-                        reducer::Error::Reference(format!(
-                            "failed to validate subrun lineage for `{}`: {err}",
-                            run.run_id
-                        ))
-                    })?;
+                let store = self.state.store(false).map_err(super::failure)?;
+                let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)?;
                 if admitted_root != self.root_run_id {
                     return Err(reducer::Error::Reference(format!(
                         "subrun `{}` belongs to root `{admitted_root}`, not `{}`",
@@ -3435,7 +3428,8 @@ impl Host for Runtime<'_> {
                 Some(&run.repository),
                 required_mode,
             )
-            .map_err(reducer::Error::Reference)?;
+            // The owner can grant access again, so this is no verdict on the call.
+            .map_err(reducer::Error::HostUnavailable)?;
         }
         if let Some(id) = call.provider {
             if let Some((adapter, _)) = self.subscriptions.get(id) {
