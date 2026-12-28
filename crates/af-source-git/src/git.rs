@@ -641,24 +641,22 @@ impl Repo {
                 .envs(objects.environment());
             command
         };
-        let mut show = command();
-        show.args([
-            "show",
-            "--no-patch",
-            "--no-notes",
-            "--no-show-signature",
-            "--format=%H%n%T",
+        // Peel the commit without its parents: a shallow clone does not have them.
+        let mut resolve = command();
+        resolve.args([
+            "rev-parse",
             &format!("{commit}^{{commit}}"),
-            "--",
+            &format!("{commit}^{{tree}}"),
         ]);
-        let output = self.capture_pack_command(&mut show, None, "show", limit, cancellation)?;
+        let output =
+            self.capture_pack_command(&mut resolve, None, "rev-parse", limit, cancellation)?;
         let mut lines = output.split(|byte| *byte == b'\n');
-        if parse_object_id(lines.next().unwrap_or_default(), "show")? != commit {
+        if parse_object_id(lines.next().unwrap_or_default(), "rev-parse")? != commit {
             return Err(GitError::MalformedTreeDiff {
                 detail: "object does not identify an exact commit".into(),
             });
         }
-        let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+        let tree = parse_object_id(lines.next().unwrap_or_default(), "rev-parse")?;
 
         let shallow_roots = match history_depth {
             Some(0) => {
@@ -773,24 +771,22 @@ impl Repo {
         };
         let mut origin_tree = String::new();
         for id in [origin, base] {
-            let mut show = command();
-            show.args([
-                "show",
-                "--no-patch",
-                "--no-notes",
-                "--no-show-signature",
-                "--format=%H%n%T",
+            // Peel the commit without its parents: a shallow clone does not have them.
+            let mut resolve = command();
+            resolve.args([
+                "rev-parse",
                 &format!("{id}^{{commit}}"),
-                "--",
+                &format!("{id}^{{tree}}"),
             ]);
-            let output = self.capture_pack_command(&mut show, None, "show", limit, cancellation)?;
+            let output =
+                self.capture_pack_command(&mut resolve, None, "rev-parse", limit, cancellation)?;
             let mut lines = output.split(|byte| *byte == b'\n');
-            if parse_object_id(lines.next().unwrap_or_default(), "show")? != id {
+            if parse_object_id(lines.next().unwrap_or_default(), "rev-parse")? != id {
                 return Err(GitError::MalformedTreeDiff {
                     detail: "object does not identify an exact commit".into(),
                 });
             }
-            let tree = parse_object_id(lines.next().unwrap_or_default(), "show")?;
+            let tree = parse_object_id(lines.next().unwrap_or_default(), "rev-parse")?;
             if id == origin {
                 origin_tree = tree;
             }

@@ -41,6 +41,15 @@ pub(super) struct MaterializedWorkspace {
     expected_digest: String,
 }
 
+/// The tree is read-only while an agent runs. Its directories must be writable again before
+/// `TempDir` can remove them, or a full copy of the repository stays behind.
+#[cfg(unix)]
+impl Drop for MaterializedWorkspace {
+    fn drop(&mut self) {
+        let _ = make_directories_writable(&self.root_path);
+    }
+}
+
 /// Fail-closed pre-dispatch probe verifying kernel-enforced, credential-free,
 /// network-denied execution namespace availability using the exact dispatch wrapper.
 pub(super) fn probe_kernel_confinement(
@@ -3212,6 +3221,20 @@ fn make_tree_readonly(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn make_directories_writable(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // `file_type` does not follow a symlink, so nothing outside the tree is changed.
+        if entry.file_type()?.is_dir() {
+            make_directories_writable(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn tree_integrity_digest(root: &Path) -> std::io::Result<String> {
     let mut items = Vec::new();
     collect_entries(root, root, &mut items)?;
@@ -3296,6 +3319,41 @@ mod tests {
         .err()
         .expect("must reject RepoTree media type on generic artifact_file");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
+    }
+
+    #[test]
+    fn a_dropped_workspace_leaves_no_files_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"note";
+        let id = digest(bytes);
+        fs::write(dir.path().join(id.strip_prefix("sha256:").unwrap()), bytes).unwrap();
+        let args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": ".",
+                    "entries": {
+                        "docs/deep/note.txt": {
+                            "kind": "artifact_file",
+                            "access": "read_only",
+                            "source": format!("artifact:{id}@text/plain:{}", bytes.len()),
+                        }
+                    }
+                }
+            }
+        });
+        let workspace = materialize(
+            &args,
+            Some(dir.path()),
+            None,
+            Instant::now() + std::time::Duration::from_secs(30),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        let root = workspace.root_path.clone();
+        assert!(root.join("docs/deep/note.txt").is_file());
+        drop(workspace);
+        assert!(!root.exists());
     }
 
     #[test]
