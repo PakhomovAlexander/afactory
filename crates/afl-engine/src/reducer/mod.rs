@@ -1156,6 +1156,14 @@ impl Checkpoint {
             CHECKPOINT_SCHEMA_WITH_CLEANUPS if !checkpoint.cleanups.is_empty() => {}
             _ => return Err(Error::Invalid("checkpoint schema")),
         }
+        if checkpoint.obligations.iter().any(|obligation| {
+            !matches!(
+                obligation.on_mode.as_str(),
+                "always" | "cancel" | "escalate" | "error"
+            )
+        }) {
+            return Err(Error::Invalid("checkpoint schema"));
+        }
         let outbox = &wire["deferred_writes"];
         let writes = [&outbox["kv_puts"], &outbox["event_appends"]];
         let registrations = [
@@ -3118,6 +3126,25 @@ mod checkpoint_tests {
                 Err(Error::Invalid("checkpoint schema"))
             ));
         }
+        for (mode, valid) in [
+            ("always", true),
+            ("cancel", true),
+            ("escalate", true),
+            ("error", true),
+            ("never", false),
+        ] {
+            let bytes = serde_json::to_vec(&json!({
+                "schema": CHECKPOINT_SCHEMA,
+                "control": {"transition": "next"},
+                "obligations": [{"path": "settle", "name": "settle", "on_mode": mode,
+                                 "frame": "fk1:settle", "captured": State::default()}],
+            }))
+            .unwrap();
+            let result = Checkpoint::decode(&bytes);
+            assert_eq!(result.is_ok(), valid, "{mode}");
+            assert!(valid || matches!(result, Err(Error::Invalid("checkpoint schema"))));
+        }
+
         let bad_roots = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"exit_bench_roots":[]}"#;
         assert!(Checkpoint::decode(bad_roots).is_err());
     }

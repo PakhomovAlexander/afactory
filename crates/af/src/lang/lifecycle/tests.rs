@@ -1627,6 +1627,17 @@ workflow unavailable {
         ),
         migrated,
     );
+    // A different cutover is refused before the clock of the source run is recorded.
+    let clock = store.run_utc_upper(source_run_id, 0).unwrap();
+    let other = f.json(&incompatible, 3, None);
+    assert!(
+        other["error"]
+            .as_str()
+            .unwrap()
+            .contains("differs from the recorded migration"),
+        "{other}"
+    );
+    assert_eq!(store.run_utc_upper(source_run_id, 0).unwrap(), clock);
 
     let rejected = f.json(&["compile", "pipeline.afl", "--opt=default"], 1, None);
     assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
@@ -1982,6 +1993,7 @@ workflow unavailable {
             }
         }
     });
+    let host_document = host_json.clone();
     let host: host::Host = serde_json::from_value(host_json).unwrap();
     let state_dir = f.dir.path().join("state-mem");
     fs::create_dir(&state_dir).unwrap();
@@ -2159,6 +2171,92 @@ workflow unavailable {
         .unwrap();
     let digest_v2 = af_connector::schema_digest(&args_v2).unwrap();
     assert_ne!(digest_v1, digest_v2);
+
+    // A prompt that does not fit the message to the provider is refused before any dispatch.
+    let mut large_args = base_args.clone();
+    large_args["context"]["include"] = json!(["x".repeat(2 * 1024 * 1024)]);
+    let local_call = Call {
+        arguments: &large_args,
+        memory_bindings: vec![],
+        memory_snapshots: vec![],
+        ..call_v2
+    };
+    assert_refused_before_dispatch(adapter, &local_call);
+    let remote_call = Call {
+        pool_target: Some(unreachable_pool_target()),
+        ..local_call
+    };
+    assert_refused_before_dispatch(adapter, &remote_call);
+
+    // A Store that cannot be opened while a grant is checked for a subrun leaves it resumable.
+    let mut granted: host::Host = serde_json::from_value(host_document).unwrap();
+    granted.bound_grant = Some(crate::auth::BoundUserGrant {
+        grant_id: "grant-fixture".into(),
+        run_id: run.run_id.clone(),
+        reserved_tokens: bound.policy().run_ceiling.tokens,
+        reserved_cost_microusd: Some(bound.policy().run_ceiling.cost_microusd),
+        strict_token_ceiling: false,
+        mode: crate::auth::GrantMode::All,
+        providers: vec!["*".into()],
+        repositories: vec![],
+        expires_at_ms: None,
+    });
+    let granted_runtime = bound
+        .runtime(&state, &granted, &pin, &run, None)
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    let child = RunContext {
+        run_id: "run-child".into(),
+        ..run.clone()
+    };
+    drop(store);
+    fs::remove_file(state.store_path()).unwrap();
+    fs::create_dir(state.store_path()).unwrap();
+    let error = granted_runtime.authorize(&child, &remote_call).unwrap_err();
+    assert!(error.stops_teardown(), "{error}");
+}
+
+fn unreachable_pool_target() -> afl_engine::pool::PoolTarget {
+    afl_engine::pool::PoolTarget {
+        pool_id: "remote".into(),
+        dispatch_mode: afl_engine::pool::PoolDispatchMode::Remote,
+        endpoint: Some("http://127.0.0.1:9".into()),
+        worker_fingerprint: "fixture".into(),
+        worker_verifying_key: Some("fixture".into()),
+        lease_id: Some("fixture".into()),
+        os: afl_engine::pool::Os::Linux,
+        free_disk_bytes: 0,
+        floor_bytes: 0,
+        readiness_timeout_ms: 1,
+    }
+}
+
+fn assert_refused_before_dispatch(
+    adapter: &provider::ProviderAdapter<'_>,
+    call: &afl_engine::reducer::execution::Call<'_>,
+) {
+    use afl_engine::{
+        reducer::execution::Adapter,
+        storage::{ConsumerBinding, EffectKey, EffectRequest},
+    };
+    let effect = EffectRequest {
+        key: EffectKey {
+            authority_instance_id: call.pin.authority_instance_id.clone(),
+            effect_id: "refused".into(),
+        },
+        run_id: "run-refused".into(),
+        frame: call.frame.clone(),
+        idempotency_key: "refused".into(),
+        consumer: ConsumerBinding {
+            op_id: call.operation.into(),
+            args_jcs: vec![],
+        },
+    };
+    let error = adapter.dispatch_with_usage(call, &effect).unwrap_err();
+    assert!(
+        matches!(&error, reducer::Error::NotDispatched(source)
+            if matches!(**source, reducer::Error::Connector(af_connector::Error::InvalidArguments))),
+        "{error:?}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -3905,7 +4003,59 @@ workflow unavailable {{
             assert!(
                 matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
             );
+            if limit == 4096 {
+                assert_remote_prompt_refused(&f, &pin);
+            }
         }
+    }
+
+    /// The same prompt for a remote worker is refused before anything is sent to it.
+    fn assert_remote_prompt_refused(f: &Fixture, pin_id: &str) {
+        let host: host::Host =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        let state = State(f.dir.path().join("state/afl"));
+        let pin = LoadedPin::reopen(&state, pin_id, &host, true).ok().unwrap();
+        let inputs = Inputs::parse("{}".into()).ok().unwrap();
+        let mut run = pin.context(pin_id, &inputs, &host, None).ok().unwrap();
+        execution::BoundExecution::bind(&state, &mut run, &pin, &host)
+            .ok()
+            .unwrap();
+        let bound = execution::BoundExecution::open(&state, &run)
+            .ok()
+            .unwrap()
+            .unwrap();
+        let runtime = bound.runtime(&state, &host, &pin, &run, None).ok().unwrap();
+        let (id, provider_pin) = bound.policy().providers.iter().next().unwrap();
+        let frame = afl_engine::storage::FrameKey::new("fk1:/response").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_refused_before_dispatch(
+            runtime.provider_adapter(id).unwrap(),
+            &afl_engine::reducer::execution::Call {
+                frame: &frame,
+                operation: PROVIDER,
+                arguments: &json!({
+                    "provider": id,
+                    "context": {
+                        "include": ["long ".repeat(400)],
+                        "mounts": {},
+                        "max_tokens": MODEL_CONTEXT_TOKENS
+                    }
+                }),
+                provider: Some(id),
+                pin: provider_pin,
+                timeout: Duration::from_secs(5),
+                tools: &[],
+                memory_bindings: vec![],
+                memory_snapshots: vec![],
+                read_only: true,
+                result_type: &json!({"kind": "schema", "value": ["@std/agent@1/ReviewReport"]}),
+                placement: None,
+                pool_target: Some(unreachable_pool_target()),
+                local_launch_lock: None,
+                workspace_access: None,
+                cancellation: &cancel,
+            },
+        );
     }
 
     fn bind_frozen_route(
@@ -7855,6 +8005,42 @@ fn lifecycle_preserves_success_when_otlp_diagnostic_stderr_is_closed() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert_eq!(stage_7d_result(&output.stdout)["status"], "succeeded");
+}
+
+#[test]
+fn oneshot_error_after_the_run_names_the_recorded_run() {
+    let f = Fixture::new();
+    f.pin(SIMPLE, false);
+    let args = [
+        "lang",
+        "run",
+        "pipeline.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--policy",
+        "policy.toml",
+        "--input",
+        "count=2",
+        "--json",
+        "--out",
+        ".",
+    ];
+    let output = stage_7d_command(&f, &args).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    let error: Value = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    let message = error["error"].as_str().unwrap();
+    let run_id = message
+        .split_once("AFL run ")
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .unwrap_or_else(|| panic!("{message}"))
+        .0;
+    assert_eq!(f.json(&["status", run_id], 0, None)["status"], "succeeded");
 }
 
 #[test]

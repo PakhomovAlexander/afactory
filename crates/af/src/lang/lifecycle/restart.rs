@@ -188,23 +188,11 @@ fn execute_in(args: &Restart, state: State) -> Result<()> {
         )));
     }
     let host = host::Host::load()?;
-    let (old_context, old_pin) = load_run_pin(
-        &state,
-        &mut store,
-        source_run_id,
-        &host,
-        args.allow_unsafe_local_trust,
-        !args.dry_run,
-    )?;
-    let inputs = run_inputs(&state, &old_context)?;
     let (new_pin_digest, new_pin) =
         load_target_pin(&state, &args.pin, &host, args.allow_unsafe_local_trust)?;
 
-    new_pin
-        .program
-        .validate_bindings(&inputs.values, &new_pin.policy, &new_pin.env)
-        .map_err(refused)?;
-
+    // Refuse a different cutover before the clock of the source run is recorded.
+    let source = approval::recorded_run(&store, source_run_id).map_err(refused)?;
     let recorded = if args.dry_run {
         None
     } else {
@@ -220,7 +208,7 @@ fn execute_in(args: &Restart, state: State) -> Result<()> {
         }
     };
     if let Some(record) = &recorded
-        && (record.old_pin_digest != old_context.pin_digest
+        && (record.old_pin_digest != source.pin_digest
             || record.new_pin_digest != new_pin_digest
             || explicit_step.is_some_and(|step| step != record.from_step))
     {
@@ -228,6 +216,20 @@ fn execute_in(args: &Restart, state: State) -> Result<()> {
             "requested pin or step differs from the recorded migration",
         ));
     }
+
+    let (old_context, old_pin) = load_run_pin(
+        &state,
+        &mut store,
+        source_run_id,
+        &host,
+        args.allow_unsafe_local_trust,
+        !args.dry_run,
+    )?;
+    let inputs = run_inputs(&state, &old_context)?;
+    new_pin
+        .program
+        .validate_bindings(&inputs.values, &new_pin.policy, &new_pin.env)
+        .map_err(refused)?;
 
     let source_execution = BoundExecution::open(&state, &old_context)?;
     let old_pin_bytes = state.get("pin", &old_context.pin_digest)?;
