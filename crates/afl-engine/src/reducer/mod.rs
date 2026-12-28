@@ -3729,7 +3729,7 @@ mod checkpoint_tests {
 
         for obsolete in [
             br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
-            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
         ] {
             assert!(matches!(
                 Checkpoint::decode(obsolete),
