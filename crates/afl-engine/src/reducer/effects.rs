@@ -2520,17 +2520,11 @@ pub(super) fn dispatch_watch_call(
     reducer: &Reducer,
     watch: &Value,
     state: &State,
-    monitor_frame: &FrameKey,
-    epoch: &MonitorEpochState,
+    poll_frame: FrameKey,
+    (monitor_frame, epoch): (&FrameKey, &MonitorEpochState),
     journal: &mut Journal<'_, '_>,
     check_retention: impl Fn(i64, u64) -> Result<()>,
 ) -> Result<(Value, i64)> {
-    let poll_frame = FrameKey::new(format!(
-        "{}#poll@{}",
-        monitor_frame.as_str(),
-        epoch.poll_count
-    ))?;
-    journal.replay_body_failure(&poll_frame)?;
     let result = dispatch_watch_attempts(
         reducer,
         watch,

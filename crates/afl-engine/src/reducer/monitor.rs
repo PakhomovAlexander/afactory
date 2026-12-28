@@ -158,6 +158,12 @@ impl Reducer<'_> {
                 }
                 MonitorPhase::Phase1Idle => {
                     let j = journal.as_mut().expect("verified execution journal");
+                    let poll_frame = FrameKey::new(format!(
+                        "{}#poll@{}",
+                        monitor_frame.as_str(),
+                        epoch.poll_count
+                    ))?;
+                    j.replay_body_failure(&poll_frame)?;
                     let exec = j.execution.as_ref().expect("verified execution");
                     exec.time(j.store)?;
                     if let Some(schedule) = &epoch.next_poll_at
@@ -177,8 +183,8 @@ impl Reducer<'_> {
                         self,
                         watch,
                         state,
-                        &monitor_frame,
-                        &epoch,
+                        poll_frame,
+                        (&monitor_frame, &epoch),
                         j,
                         |utc_hi, retries| {
                             if let Some(contract) = contract {
