@@ -3772,7 +3772,8 @@ workflow unavailable {{
             let pin = f.pin(&workflow, true);
             if alias == "sol" {
                 // A file at the expected name grants no access without operator registration.
-                assert_mount_refused(&f, &pin, false);
+                // The run's own copy is missing, so the run stays resumable.
+                assert_mount_refused(&f, &pin, true);
                 host["execution"]["providers"][provider]["codex_artifact_directory"] =
                     json!(f.dir.path().join("patches"));
                 f.write("host.toml", &toml::to_string(&host).unwrap());
@@ -3862,6 +3863,43 @@ workflow unavailable {{
         assert_eq!(status["status"] == "failed", !unavailable, "{status}");
         let _ = f.json(&["resume", &run], if unavailable { 3 } else { 1 }, None);
         assert_eq!(f.json(&["status", &run], 0, None), status);
+    }
+
+    #[test]
+    fn an_oversized_https_prompt_fails_the_run_before_dispatch() {
+        for (backend, source) in [
+            ("codex-personal", model_workflow(PROVIDER_WORKFLOW)),
+            ("pi-personal", pi_workflow()),
+        ] {
+            let f = Fixture::new();
+            let listener = configure(&f, backend);
+            let mut host: Value =
+                toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            for provider in host["execution"]["providers"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                provider["max_request_bytes"] = json!(64);
+            }
+            f.write("host.toml", &toml::to_string(&host).unwrap());
+            f.write("inputs.json", "{}");
+            let pin = f.pin(&source, true);
+            let (run, started) = local_git_cases::signed_start(&f, &pin, 1);
+            let started = started.unwrap();
+            assert!(
+                started["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("InvalidArguments")),
+                "{backend}: {started}"
+            );
+            let status = f.json(&["status", &run], 0, None);
+            assert_eq!(status["status"], "failed", "{backend}: {status}");
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        }
     }
 
     fn bind_frozen_route(
@@ -6444,11 +6482,14 @@ workflow gated {
                 if mode != "too-large" {
                     assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
                 }
-                let failed = f.json(&start, 3, None);
-                let error = failed["error"].as_str().unwrap();
                 if mode == "too-large" {
-                    assert!(error.contains("pinned run reservation"), "{failed}");
+                    let failed = f.json(&start, 1, None);
+                    assert_eq!(failed["status"], "failed", "{failed}");
+                    let reason = failed["reason"].as_str().unwrap();
+                    assert!(reason.contains("InvalidArguments"), "{failed}");
                 } else {
+                    let failed = f.json(&start, 3, None);
+                    let error = failed["error"].as_str().unwrap();
                     assert!(error.contains("no confirmed outcome"), "{failed}");
                 }
                 assert!(

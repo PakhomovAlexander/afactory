@@ -544,7 +544,10 @@ pub(super) fn prepare_report(
     payload.verify(&observed, &current.consumer)?;
     payload.check_distinct_publisher(publisher.public_key, admission.trust)?;
     let bytes = payload.signing_bytes()?;
-    let signature = (publisher.sign)(&bytes).map_err(|_| Error::Report)?;
+    let signature = (publisher.sign)(&bytes).map_err(|error| match error {
+        error @ Error::Host(_) => error,
+        _ => Error::Report,
+    })?;
     verify_signature(publisher.public_key, &signature, &bytes)?;
     let report = payload.attach(signature)?;
     Ok(OpenMutation {

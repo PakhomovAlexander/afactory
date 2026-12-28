@@ -258,9 +258,16 @@ impl Configuration {
             json!("Call git.apply_patch by returning a single incremental unified diff in patch. Use the supplied source_tree as the base and edit only the listed paths."),
         ]);
         let mut observed = None;
+        let mut first = true;
         let result = (|| {
             let mut turn = |arguments, schema: Option<&Value>| {
-                collect_turn_usage(&mut observed, run_turn(arguments, schema))
+                let result = match run_turn(arguments, schema) {
+                    // An earlier turn already reached the provider.
+                    Err(reducer::Error::NotDispatched(source)) if !first => Err(*source),
+                    result => result,
+                };
+                first = false;
+                collect_turn_usage(&mut observed, result)
             };
             let proposal = turn(arguments.clone(), Some(&action_schema(&["patch"])))?;
             let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;

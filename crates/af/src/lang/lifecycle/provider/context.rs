@@ -131,7 +131,7 @@ fn prepare_inner(
             .checked_sub(reference.size)
             .ok_or(Error::MountUnavailable)?;
         let local = match local_git {
-            Some(repository) => repository.mount(name, &reference)?,
+            Some(repository) => repository.mount(name, &reference, directory.is_some())?,
             None => None,
         };
         let text = match local {
@@ -349,6 +349,39 @@ mod tests {
                 if matches!(&*error, reducer::Error::HostUnavailable(message)
                     if message.contains("MountUnavailable"))
         ));
+    }
+
+    #[test]
+    fn missing_local_diff_mount_is_resumable_without_artifact_directory() {
+        use crate::lang::lifecycle::{State, local_git::Configuration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "owner/repo",
+            state: &state,
+            run: "fixture",
+        };
+        let id = digest(b"patch");
+        let mut arguments = json!({
+            "context": {
+                "include": [],
+                "mounts": {"diff_patch": format!("artifact:{id}@text/x-patch:5")},
+            },
+        });
+        assert!(matches!(
+            prepare(None, &mut arguments.clone(), 5, Some(&git)),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_)) && error.stops_teardown()
+        ));
+
+        std::fs::write(dir.path().join(&id[7..]), "patch").unwrap();
+        prepare(Some(dir.path()), &mut arguments, 5, Some(&git)).unwrap();
+        assert_eq!(
+            arguments["context"]["include"],
+            json!(["Context artifact diff_patch:\npatch"])
+        );
     }
 
     #[test]

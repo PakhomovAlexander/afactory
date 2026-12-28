@@ -215,7 +215,7 @@ impl Host {
             let file = File::open(path).map_err(io_failure)?;
             return toml::from_str(&text(file)?).map(Some).map_err(refused);
         }
-        let canonical = match fs::canonicalize(path.unwrap_or(Path::new(HOST_ADMISSION))) {
+        let canonical = match canonicalize(path.unwrap_or(Path::new(HOST_ADMISSION))) {
             Ok(path) => path,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(None);
@@ -548,6 +548,19 @@ mod tests {
         write_new(&path, b"original").unwrap();
         assert!(write_new(&path, b"replacement").unwrap_err().unavailable);
         assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_dangling_host_admission_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        assert!(Host::read(Some(&path)).unwrap().is_none());
+
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+        let Err(error) = Host::read(Some(&path)) else {
+            panic!("a dangling host admission symlink was taken for a missing file");
+        };
+        assert!(!error.unavailable, "{}", error.message);
     }
 
     fn sample_env_provider(backend: &str) -> crate::lang::config::Provider {

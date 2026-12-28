@@ -995,6 +995,7 @@ fn publication_refuses_clock_rollback_during_approval_preparation() {
 enum OpenInterruption {
     PreflightRollback,
     SigningDelay,
+    SigningHostUnavailable,
     BeforePushDelay,
     BeforePrDelay,
     BeforePrHostUnavailable,
@@ -1007,6 +1008,7 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
     for interruption in [
         PreflightRollback,
         SigningDelay,
+        SigningHostUnavailable,
         BeforePushDelay,
         BeforePrDelay,
         BeforePrHostUnavailable,
@@ -1069,6 +1071,11 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             public_key: &pubkey(&setup.fixture.admin),
             sign: &|bytes| {
                 sign_attempts.set(sign_attempts.get() + 1);
+                if matches!(interruption, SigningHostUnavailable) {
+                    return Err(PublicationError::Host(Box::new(
+                        afl_engine::reducer::Error::HostUnavailable("signing key".into()),
+                    )));
+                }
                 if matches!(interruption, SigningDelay) {
                     observed.set(NOW + 91_010);
                     bound.set(NOW + 91_020);
@@ -1092,12 +1099,17 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
         };
 
         let result = publish(&mut store, &mut service);
-        if matches!(interruption, BeforePrHostUnavailable) {
+        let unavailable = match interruption {
+            BeforePrHostUnavailable => Some("revocations"),
+            SigningHostUnavailable => Some("signing key"),
+            _ => None,
+        };
+        if let Some(unavailable) = unavailable {
             assert!(matches!(
                 result,
                 Err(PublicationError::Host(error)) if matches!(
                     error.as_ref(),
-                    afl_engine::reducer::Error::HostUnavailable(state) if state == "revocations"
+                    afl_engine::reducer::Error::HostUnavailable(state) if state == unavailable
                 )
             ));
         } else {

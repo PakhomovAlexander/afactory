@@ -29,7 +29,7 @@ use super::{
 };
 use crate::lang::{
     config::Provider,
-    lifecycle::{execution::verify_executable_file, host_failure, io_failure, local_git},
+    lifecycle::{execution::verify_executable_file, host, host_failure, io_failure, local_git},
 };
 
 const ZERO_TOOL_DIRECTIVE: &str = "\
@@ -314,7 +314,7 @@ impl Configuration {
             let expected_uid = nix::unistd::geteuid().as_raw();
             let mode = metadata.mode() & 0o7777;
             if !self.antigravity_home.is_absolute()
-                || self.antigravity_home.canonicalize().map_err(io_failure)?
+                || host::canonicalize(&self.antigravity_home).map_err(io_failure)?
                     != self.antigravity_home
                 || !metadata.is_dir()
                 || metadata.mode() & 0o077 != 0
@@ -352,7 +352,7 @@ pub(in crate::lang::lifecycle) fn verify_readonly_workspace(
             workspace.display()
         )));
     }
-    let canonical = fs::canonicalize(workspace).map_err(|error| {
+    let canonical = host::canonicalize(workspace).map_err(|error| {
         let message = format!(
             "checking readonly_workspace `{}`: {error}",
             workspace.display()
@@ -392,7 +392,7 @@ pub(in crate::lang::lifecycle) fn verify_user_executable_file(
     path: &Path,
     expected_digest: &str,
 ) -> Result<()> {
-    let canonical = fs::canonicalize(path).map_err(|error| {
+    let canonical = host::canonicalize(path).map_err(|error| {
         let message = format!("checking executable `{}`: {error}", path.display());
         host_failure(error, message)
     })?;

@@ -449,6 +449,34 @@ fn signed_kimi_cli_reports_the_mismatched_provider_field() {
 }
 
 #[test]
+fn an_oversized_kimi_prompt_fails_the_run_before_dispatch() {
+    let f = Fixture::new();
+    // The prompt is refused before the configured executable is launched.
+    let executable = Path::new("/usr/bin/true").canonicalize().unwrap();
+    write_kimi_host(&f, &executable, None, 0);
+    let mut host: Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host["execution"]["providers"]["kimi_cli"]["max_request_bytes"] = json!(256);
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    f.write("inputs.json", "{}");
+    let pin = f.pin(WORKFLOW, true);
+    let challenge = f.requester_challenge(&pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let preimage: Value = serde_json::from_str(canonical).unwrap();
+    let run = preimage["run"]["run_id"].as_str().unwrap();
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 1, None);
+    assert!(
+        started["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("InvalidArguments")),
+        "{started}"
+    );
+    let status = f.json(&["status", run], 0, None);
+    assert_eq!(status["status"], "failed", "{status}");
+}
+
+#[test]
 fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
     let Some(node) = node() else {
         assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());

@@ -30,7 +30,7 @@ use crate::lang::{
     config::Provider,
     lifecycle::{
         execution::verify_executable_file,
-        host_failure, io_failure,
+        host, host_failure, io_failure,
         local_git::{self, APPLY, CHECK},
     },
 };
@@ -257,7 +257,7 @@ impl Configuration {
             let expected_uid = nix::unistd::geteuid().as_raw();
             let mode = metadata.mode() & 0o7777;
             if !self.codex_home.is_absolute()
-                || self.codex_home.canonicalize().map_err(io_failure)? != self.codex_home
+                || host::canonicalize(&self.codex_home).map_err(io_failure)? != self.codex_home
                 || !metadata.is_dir()
                 || metadata.mode() & 0o077 != 0
                 || metadata.uid() != expected_uid
@@ -441,6 +441,30 @@ impl Subscription<'_> {
         config
             .verify_installation()
             .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
+        let allow_filesystem = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("filesystem"))
+            .is_some();
+        if allow_filesystem {
+            verify_codex_code_mode_host(
+                &config.executable,
+                config.code_mode_host_digest.as_deref(),
+            )
+            .map_err(|error| {
+                context::not_dispatched(if error.unavailable {
+                    crate::lang::lifecycle::failure(error)
+                } else {
+                    Error::AgentDiagnostic(error.message).into()
+                })
+            })?;
+        }
+        let workspace = super::filesystem::materialize(
+            arguments,
+            config.artifact_directory.as_deref(),
+            self.local_git.as_ref(),
+            deadline,
+            call.cancellation,
+        )?;
         // Use the enrolled profile's private filesystem location, independent of a
         // caller's TMPDIR or a candidate checkout's project configuration.
         let scratch =
@@ -482,30 +506,6 @@ impl Subscription<'_> {
             .into());
         }
 
-        let allow_filesystem = arguments
-            .get("context")
-            .and_then(|ctx| ctx.get("filesystem"))
-            .is_some();
-        if allow_filesystem {
-            verify_codex_code_mode_host(
-                &config.executable,
-                config.code_mode_host_digest.as_deref(),
-            )
-            .map_err(|error| {
-                context::not_dispatched(if error.unavailable {
-                    crate::lang::lifecycle::failure(error)
-                } else {
-                    Error::AgentDiagnostic(error.message).into()
-                })
-            })?;
-        }
-        let workspace = super::filesystem::materialize(
-            arguments,
-            config.artifact_directory.as_deref(),
-            self.local_git.as_ref(),
-            deadline,
-            call.cancellation,
-        )?;
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
             // Private per-attempt writable CODEX_HOME; real host auth.json is NEVER mounted
@@ -1085,7 +1085,7 @@ fn verify_codex_code_mode_host(
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         })
         .ok_or_else(|| refused("E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"))?;
-    let canonical_codex = std::fs::canonicalize(codex_executable).map_err(|error| {
+    let canonical_codex = host::canonicalize(codex_executable).map_err(|error| {
         host_failure(
             error,
             format!(
