@@ -181,8 +181,10 @@ pub fn capture_memory_snapshots(
                 .memory_kv_entries_bounded(&scope, &binding.name, entry_budget)?
                 .into_iter()
                 .map(|(key_bytes, entry)| {
-                    let key: Value = serde_json::from_slice(&key_bytes)?;
-                    let value: Value = serde_json::from_slice(&entry.value)?;
+                    let key: Value = serde_json::from_slice(&key_bytes)
+                        .map_err(|_| Error::Invalid("stored memory kv key"))?;
+                    let value: Value = serde_json::from_slice(&entry.value)
+                        .map_err(|_| Error::Invalid("stored memory kv value"))?;
                     Ok(json!({
                         "key": key,
                         "value": value,
@@ -194,7 +196,8 @@ pub fn capture_memory_snapshots(
                 .memory_event_log_ordered_bounded(&scope, &binding.name, entry_budget)?
                 .into_iter()
                 .map(|entry| {
-                    let payload: Value = serde_json::from_slice(&entry.payload)?;
+                    let payload: Value = serde_json::from_slice(&entry.payload)
+                        .map_err(|_| Error::Invalid("stored memory event_log payload"))?;
                     Ok(json!({
                         "seq": entry.seq,
                         "payload": payload,
