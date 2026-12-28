@@ -491,6 +491,7 @@ impl Store {
         if updated != 1 {
             return Err(Error::Conflict("monitor phase2 completion transition"));
         }
+        let mut inserted = None;
         if let Some((frame, bytes)) = checkpoint {
             if !matches!(
                 super::migration::run_fence_status_tx(&tx, run_id)?,
@@ -498,10 +499,15 @@ impl Store {
             ) {
                 return Err(Error::RunFenced);
             }
-            super::insert_checkpoint(&tx, run_id, frame, bytes)?;
+            if super::insert_checkpoint(&tx, run_id, frame, bytes)? {
+                inserted = Some(frame);
+            }
         }
         let state = read_epoch(&tx, run_id, frame_key)?.ok_or(Error::Missing("monitor epoch"))?;
         tx.commit()?;
+        if let Some(frame) = inserted {
+            self.observe(run_id, super::RunCommit::Checkpoint(frame));
+        }
         Ok(state)
     }
 }

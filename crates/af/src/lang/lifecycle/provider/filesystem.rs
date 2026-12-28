@@ -2579,6 +2579,15 @@ fn host_error(error: &std::io::Error, message: impl Into<String>) -> reducer::Er
     }
 }
 
+/// The host could not do this, and no entry of the declaration can be the reason.
+fn host_only_error(error: &std::io::Error, message: impl Into<String>) -> reducer::Error {
+    if io_unavailable(error) {
+        reducer::Error::HostUnavailable(message.into())
+    } else {
+        Error::AgentDiagnostic(message.into()).into()
+    }
+}
+
 fn materialize_declared(
     arguments: &Value,
     artifact_directory: Option<&Path>,
@@ -2603,7 +2612,7 @@ fn materialize_declared(
             )
         })?;
     let root = tempfile::tempdir().map_err(|error| {
-        host_error(
+        host_only_error(
             &error,
             "E_FILESYSTEM_MOUNT_ERROR: failed to create attempt root",
         )
@@ -2718,7 +2727,7 @@ fn materialize_declared(
         validate_relative_mount_path(logical_cwd)?;
         let candidate = root_path.join(logical_cwd);
         let canon_root = fs::canonicalize(&root_path).map_err(|error| {
-            host_error(
+            host_only_error(
                 &error,
                 "E_FILESYSTEM_MOUNT_ERROR: failed to canonicalize root",
             )
@@ -2741,14 +2750,14 @@ fn materialize_declared(
 
     #[cfg(unix)]
     make_tree_readonly(&root_path).map_err(|error| {
-        host_error(
+        host_only_error(
             &error,
             "E_FILESYSTEM_MOUNT_ERROR: failed to set read-only permissions",
         )
     })?;
 
     let expected_digest = tree_integrity_digest(&root_path).map_err(|error| {
-        host_error(&error, "E_FILESYSTEM_MOUNT_ERROR: failed to hash workspace")
+        host_only_error(&error, "E_FILESYSTEM_MOUNT_ERROR: failed to hash workspace")
     })?;
 
     Ok(Some(MaterializedWorkspace {
@@ -2813,7 +2822,7 @@ fn read_artifact(
     file.take(reference.size.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| {
-            host_error(
+            host_only_error(
                 &error,
                 "E_FILESYSTEM_MOUNT_ERROR: failed reading artifact blob",
             )

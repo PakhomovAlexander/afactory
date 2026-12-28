@@ -362,6 +362,7 @@ impl LocalGit<'_> {
         &self,
         name: &str,
         reference: &ArtifactRef<'_>,
+        fallback: bool,
     ) -> reducer::Result<Option<Vec<u8>>> {
         let kind = match (name, reference.media_type) {
             ("candidate_tree", TREE) => "tree",
@@ -373,7 +374,7 @@ impl LocalGit<'_> {
             .object(&self.artifacts().kind(kind), reference.digest)
             .map_err(mount_error)?;
         match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound && kind == "diff" => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && kind == "diff" && fallback => {
                 return Ok(None);
             }
             Err(error) => return Err(mount_error(io_failure(error))),
@@ -404,7 +405,16 @@ impl LocalGit<'_> {
         } else {
             match self.resolve_attested_origin(reference) {
                 Ok((attested_run, _, _)) => attested_run,
-                Err(reducer::Error::Invalid(_)) => self.run.to_owned(),
+                Err(error @ reducer::Error::Invalid(_)) => {
+                    let delegation = self
+                        .state
+                        .object(&self.artifacts().kind("delegation"), parsed.digest)
+                        .map_err(binding_error)?;
+                    if record_exists(&delegation).map_err(binding_error)? {
+                        return Err(error);
+                    }
+                    self.run.to_owned()
+                }
                 Err(error) => return Err(error),
             }
         };
@@ -617,8 +627,12 @@ impl LocalGit<'_> {
             ));
         }
         verify_program(&self.config.git).map_err(binding_error)?;
-        fs::create_dir_all(target_dir)
-            .map_err(|_| host_io_error("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir"))?;
+        fs::create_dir_all(target_dir).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory => reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: repo mount path is occupied by another entry",
+            ),
+            _ => host_io_error("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir"),
+        })?;
         let run_git_env = |args: &[&str],
                            stdin_bytes: Option<&[u8]>,
                            extra_env: &[(&str, &str)]|
@@ -1953,6 +1967,73 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_delegation_refuses_local_tree_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "owner/repo",
+            state: &state,
+            run: "child",
+        };
+        let tree_digest = digest(b"tree");
+        let tree_ref = format!("artifact:{tree_digest}@{TREE}:4");
+        let path = state
+            .object(&git.artifacts().kind("delegation"), &tree_digest)
+            .unwrap();
+        fs::write(path, b"not JSON").unwrap();
+
+        assert!(matches!(
+            git.load_tree(&tree_ref),
+            Err(reducer::Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn repo_mount_refuses_path_occupied_by_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "owner/repo",
+            state: &state,
+            run: "fixture",
+        };
+        let sha = "a".repeat(40);
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: git.artifacts().put("pack", b"pack").unwrap(),
+            base_sha: sha.clone(),
+            commit_sha: sha.clone(),
+            git_tree_sha: sha,
+            diff_ref: digest(&[]),
+            changed_paths: Vec::new(),
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: Some(git.repository.into()),
+            origin_issuer: Some(format!("local-git:{}", git.repository)),
+        };
+        let (tree_ref, _) = git.artifacts().save_tree(&tree, &[]).unwrap();
+        git.record_origin_attestation(&tree_ref, &tree).unwrap();
+
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        for target in [blocked.join("repo"), blocked] {
+            assert!(matches!(
+                git.materialize_repo_tree(
+                    &tree_ref,
+                    &target,
+                    Instant::now() + std::time::Duration::from_secs(30),
+                    &std::sync::atomic::AtomicBool::new(false),
+                ),
+                Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: repo mount path is occupied by another entry"
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn local_tree_mount_distinguishes_missing_and_changed_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let state = State(dir.path().into());
@@ -1967,7 +2048,7 @@ mod tests {
             media_type: TREE,
             size: 4,
         };
-        let mount = || git.mount("candidate_tree", &reference);
+        let mount = || git.mount("candidate_tree", &reference, true);
         assert!(matches!(
             mount(),
             Err(reducer::Error::HostUnavailable(message)) if message.contains("MountUnavailable")
