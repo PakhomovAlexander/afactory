@@ -146,6 +146,13 @@ impl<'s> Compiler<'s> {
                     properties: props,
                     body,
                 } => {
+                    if scope.loop_depth != 0 || !self.stack.is_empty() {
+                        return Err(error(
+                            "E0301",
+                            stmt.span,
+                            "cleanup is only supported in the workflow root and in its branch, match or parallel blocks",
+                        ));
+                    }
                     let props = properties(props)?;
                     only(&props, &["on"])?;
                     let on = required(&props, "on", stmt.span, "E0301")?;
@@ -1338,5 +1345,60 @@ workflow arm_reads {
         .err()
         .unwrap();
         assert_eq!(err.diagnostics[0].code, "E0407");
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    fn workflow(body: &str) -> String {
+        format!(
+            "afl 1
+workflow w {{
+  limits {{ max_wall: 5m, max_active_wall: 5m }}
+  {body}
+  outputs {{ done: true }}
+}}
+"
+        )
+    }
+
+    fn assert_misplaced_cleanup(body: &str) {
+        let source = workflow(body);
+        let err = crate::compile("cleanup.afl", &source).err().unwrap();
+        assert_eq!(err.diagnostics[0].code, "E0301");
+    }
+
+    #[test]
+    fn cleanup_in_obligation_is_rejected() {
+        assert_misplaced_cleanup(
+            "obligation finish(on: error) { cleanup(on: always) { let witness = true } }",
+        );
+    }
+
+    #[test]
+    fn cleanup_in_cleanup_is_rejected() {
+        assert_misplaced_cleanup(
+            "cleanup(on: always) { cleanup(on: always) { let witness = true } }",
+        );
+    }
+
+    #[test]
+    fn cleanup_at_workflow_root_is_allowed() {
+        let source = workflow("cleanup(on: always) { let witness = true }");
+        crate::compile("cleanup.afl", &source).unwrap();
+    }
+
+    #[test]
+    fn cleanup_in_branch_arm_is_allowed() {
+        let source = workflow(
+            "step checked = branch true {
+    true => {
+      cleanup(on: always) { let witness = true }
+      emit true
+    }
+    else => { emit false }
+  }",
+        );
+        crate::compile("cleanup.afl", &source).unwrap();
     }
 }
