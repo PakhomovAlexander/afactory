@@ -2058,7 +2058,7 @@ impl<'s> Compiler<'s> {
             local_bound,
             body.span,
         )?;
-        if scope.concurrent_depth > 0 {
+        if scope.deferred_outbox {
             crate::memory::check_read_after_write_in_barrier(
                 &scope.memory_accesses,
                 &nested.memory_accesses,
