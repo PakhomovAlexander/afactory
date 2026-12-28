@@ -1385,13 +1385,19 @@ workflow w {{
 
     #[test]
     fn cleanup_in_loop_is_rejected() {
-        assert_misplaced_cleanup(
-            "inputs { items: List<Text> }
-  step seen = for_each item in in.items with (max_items: 4) {
+        let source = workflow(
+            "step seen = for_each item in in.items with (max_items: 4) {
     cleanup(on: always) { let witness = true }
-    emit item
+    yield item
   }",
+        )
+        .replace(
+            "workflow w {",
+            "workflow w {\n  inputs { items: List<Text> }",
         );
+        let err = crate::compile("cleanup.afl", &source).err().unwrap();
+        assert_eq!(err.diagnostics[0].code, "E0301");
+        assert!(err.diagnostics[0].message.contains("cleanup is only"));
     }
 
     #[test]

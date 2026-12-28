@@ -233,7 +233,7 @@ fn memory_for_an_antigravity_call_is_captured_within_its_request_limit() {
     };
 
     // Without `max_request_bytes` the token limit of the call bounds its bytes.
-    for (request_bytes, expected) in [(None, 1024), (Some(2 * 1024 * 1024), 4096), (Some(64), 64)] {
+    for (request_bytes, expected) in [(None, 1024), (Some(1_000_000), 4096), (Some(64), 64)] {
         let f = Fixture::new();
         let id = configure(&f, "observed");
         let mut host: Value =
