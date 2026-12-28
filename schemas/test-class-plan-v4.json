@@ -1,5 +1,5 @@
 {
-  "$id": "urn:af:schema:test-class-plan:3",
+  "$id": "urn:af:schema:test-class-plan:4",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -138,7 +138,7 @@
       ]
     },
     "schema": {
-      "const": "af.test-plan/3"
+      "const": "af.test-plan/4"
     },
     "selected": {
       "items": {

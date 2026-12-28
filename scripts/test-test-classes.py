@@ -225,14 +225,15 @@ class Release(unittest.TestCase):
             tc.release_plan(json.dumps(binding), self.sha, '1.2.3')
 
     def test_prior_contract_versions_fail_closed(self):
-        binding = self.binding([])
-        binding['schema'] = 'af.release-tests/2'
-        with self.assertRaisesRegex(ValueError, 'invalid release selection annotation'):
-            tc.release_plan(json.dumps(binding), self.sha, '1.2.3')
-        plan = tc.resolve()
-        plan['schema'] = 'af.test-plan/2'
-        with self.assertRaisesRegex(ValueError, 'unsupported test plan'):
-            tc.validate_plan(plan)
+        for prior_version in ('2', '3'):
+            binding = self.binding([])
+            binding['schema'] = f'af.release-tests/{prior_version}'
+            with self.assertRaisesRegex(ValueError, 'invalid release selection annotation'):
+                tc.release_plan(json.dumps(binding), self.sha, '1.2.3')
+            plan = tc.resolve()
+            plan['schema'] = f'af.test-plan/{prior_version}'
+            with self.assertRaisesRegex(ValueError, 'unsupported test plan'):
+                tc.validate_plan(plan)
 
     def test_release_pr_context_and_bound_plan_are_admitted_by_cli(self):
         plan = self.binding([])['plan']
@@ -1825,6 +1826,7 @@ class Gates(unittest.TestCase):
             tc.receipts(plan, root, ['Linux'])
             for mutation in [{'status': 'cancelled'}, {'class': 'perf'}, {'unexpected': 1},
                              {'schema': 'af.test-class-receipt/2'},
+                             {'schema': 'af.test-class-receipt/3'},
                              {'plan': tc.resolve(['test:perf'])}]:
                 bad = dict(receipt, **mutation)
                 tc.write(root / 'linux/receipt.json', bad)

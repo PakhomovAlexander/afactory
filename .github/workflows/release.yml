@@ -39,6 +39,7 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       test_plan: ${{ steps.resolve.outputs.test_plan }}
+      intent_id: ${{ steps.resolve.outputs.intent_id }}
       duplicate_intent_trigger: ${{ steps.resolve.outputs.duplicate_intent_trigger }}
       reuse_attested: ${{ steps.resolve.outputs.reuse_attested }}
       attested_run_id: ${{ steps.resolve.outputs.attested_run_id }}
@@ -262,6 +263,24 @@ jobs:
             --source-sha "$SOURCE_SHA" \
             --run-id "$ATTESTED_RUN_ID" \
             --output-dir dist
+      - name: Acquire durable release lease and transition intent to Signing
+        if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" acquire-lease \
+            --holder-id "release-publish-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --intent-id "$INTENT_ID" \
+            --lease-file "$lease_file"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+            --lease-file "$lease_file" \
+            --state Signing \
+            --note "publish job acquired lease"
       - name: Restore original signed publication bytes
         id: bundle
         env:
@@ -344,11 +363,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
         shell: bash
         run: |
           set -euo pipefail
           tag="${{ needs.resolve.outputs.tag }}"
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" heartbeat --lease-file "$lease_file" >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Publishing --note "publishing $tag" >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect release_publish --status in_progress >/dev/null
+          fi
           python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}"
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect release_publish --status completed >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Published --note "published $tag" >/dev/null
+          fi
+      - name: Release durable queue lease (publish)
+        if: always() && vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" release-lease --lease-file "$lease_file" || true
+            rm -f "$lease_file"
+          fi
 
 
   # Publication opens a pin-only PR; CI and a second human merge pin the repository.
@@ -407,15 +455,60 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
+      - name: Acquire durable release lease and transition intent to Pinning
+        if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" acquire-lease \
+            --holder-id "release-pin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --intent-id "$INTENT_ID" \
+            --lease-file "$lease_file"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+            --lease-file "$lease_file" \
+            --state Pinning \
+            --note "pin job acquired lease"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+            --lease-file "$lease_file" \
+            --effect pin_pr \
+            --status in_progress
       - name: Open the pin-only PR for CI and human merge
         shell: bash
         env:
           AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_PIN_AUTH: ${{ steps.app-token.outputs.token != '' && 'github-app' || 'pat' }}
           RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           bash scripts/pin-release.sh "${{ needs.resolve.outputs.version }}" --pr
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect pin_pr --status completed >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Completed --note "pin PR opened for v${{ needs.resolve.outputs.version }}" >/dev/null
+          fi
+      - name: Release durable queue lease (pin)
+        if: always() && vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" release-lease --lease-file "$lease_file" || true
+            rm -f "$lease_file"
+          fi

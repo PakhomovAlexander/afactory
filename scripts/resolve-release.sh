@@ -38,20 +38,49 @@ PYSOURCE
 }
 
 duplicate_intent_trigger=false
+intent_id=""
 reuse_attested=false
 attested_run_id=""
+queue_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-queue.py"
+resolve_lease_file=""
+
+queue_cmd() {
+  local queue_token="${AF_RELEASE_APP_TOKEN:-${GH_TOKEN:-}}"
+  GH_TOKEN="$queue_token" python3 -I "$queue_script" --repo "${GH_REPO:-${GITHUB_REPOSITORY:-}}" "$@"
+}
+
+release_resolve_lease() {
+  if [[ -n "$resolve_lease_file" && -f "$resolve_lease_file" ]]; then
+    queue_cmd release-lease --lease-file "$resolve_lease_file" >/dev/null 2>&1 || true
+    rm -f "$resolve_lease_file"
+    resolve_lease_file=""
+  fi
+}
+trap release_resolve_lease EXIT
+
+acquire_resolve_lease() {
+  [[ "${AF_ENABLE_DURABLE_RELEASE_QUEUE:-false}" == "true" && -n "$intent_id" && "$duplicate_intent_trigger" != "true" ]] || return 0
+  if [[ -n "$resolve_lease_file" && -f "$resolve_lease_file" ]]; then
+    return 0
+  fi
+  resolve_lease_file="$(mktemp)"
+  chmod 600 "$resolve_lease_file"
+  queue_cmd acquire-lease \
+    --holder-id "release-resolve-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}" \
+    --intent-id "$intent_id" \
+    --lease-file "$resolve_lease_file" >/dev/null
+}
 
 dedup_release_intent() {
   local trigger_event="$1"
   [[ "${AF_ENABLE_DURABLE_RELEASE_QUEUE:-false}" == "true" ]] || return 0
-  local queue_script dedup_out queue_token
-  queue_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-queue.py"
-  queue_token="${AF_RELEASE_APP_TOKEN:-${GH_TOKEN:-}}"
+  local dedup_out
   dedup_out="$(mktemp)"
-  GH_TOKEN="$queue_token" python3 -I "$queue_script" --repo "${GH_REPO:-${GITHUB_REPOSITORY:-}}" dedup-trigger \
+  queue_cmd dedup-trigger \
     --tag "$candidate" --sha "$head" --run-id "${GITHUB_RUN_ID:-0}" \
     --event "$trigger_event" --version "$version" --github-output "$dedup_out" >/dev/null
   duplicate_intent_trigger="$(sed -n 's/^duplicate_intent_trigger=//p' "$dedup_out" | tail -1)"
+  intent_id="$(sed -n 's/^intent_id=//p' "$dedup_out" | tail -1)"
   rm -f "$dedup_out"
   [[ "$duplicate_intent_trigger" == "true" ]] || duplicate_intent_trigger=false
 }
@@ -112,6 +141,10 @@ else
         mkdir -p target/release-tests
         python3 "$policy" prepare "$head" "$version" target/release-tests/binding.json
         git tag -a "$candidate" -F target/release-tests/binding.json "$head"
+        acquire_resolve_lease
+        if [[ -n "$resolve_lease_file" ]]; then
+          queue_cmd mark-operation --lease-file "$resolve_lease_file" --effect tag --status in_progress >/dev/null
+        fi
         if push_tag_ref; then
           remote="$head"
         else
@@ -146,6 +179,12 @@ if [[ -n "$tag" ]]; then
   fi
 fi
 if [[ -n "$tag" ]]; then check_release_source; fi
+if [[ -n "$tag" && "$duplicate_intent_trigger" != "true" && "${AF_ENABLE_DURABLE_RELEASE_QUEUE:-false}" == "true" && -n "$intent_id" ]]; then
+  acquire_resolve_lease
+  queue_cmd mark-operation --lease-file "$resolve_lease_file" --effect tag --status completed --sha "$head" >/dev/null
+  queue_cmd transition --lease-file "$resolve_lease_file" --state Qualifying --peeled-tag-sha "$head" --landed-sha "$head" --note "tag $tag confirmed" >/dev/null
+  release_resolve_lease
+fi
 prerelease=false
 [[ "$version" == *-* ]] && prerelease=true
 mkdir -p target/release-tests
@@ -183,6 +222,7 @@ fi
   echo "tag=$tag"
   echo "version=$version"
   echo "prerelease=$prerelease"
+  echo "intent_id=$intent_id"
   echo "duplicate_intent_trigger=$duplicate_intent_trigger"
   echo "reuse_attested=$reuse_attested"
   echo "attested_run_id=$attested_run_id"

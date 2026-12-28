@@ -34,10 +34,15 @@ jobs:
     name: issue trusted release validation attestation
     if: >-
       github.event_name == 'workflow_dispatch' || (
+        github.event_name == 'workflow_run' &&
         github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
         (
           github.event.workflow_run.event == 'merge_group' ||
-          startsWith(github.event.workflow_run.head_branch, 'release/v')
+          (
+            github.event.workflow_run.event == 'pull_request' &&
+            startsWith(github.event.workflow_run.head_branch, 'release/v')
+          )
         )
       )
     runs-on: ubuntu-latest
@@ -68,41 +73,107 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends minisign
           fi
-      - name: Verify trusted producer, recompute harness/DevRec, and issue attestation
-        id: issue
+      - name: Validate producer metadata and orchestration immutability before candidate checkout
+        id: validate
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PRODUCER_RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
         run: |
           set -euo pipefail
           trusted_sha="$(git rev-parse HEAD)"
           mkdir -p target/attestation/tarballs
-          # Query GitHub Actions API independently for run, attempts/jobs, and artifacts.
+          # Query GitHub Actions API independently for producing run metadata.
           gh api "repos/$GH_REPO/actions/runs/$PRODUCER_RUN_ID" > target/attestation/run.json
+          # Authenticate producer repo, head_repository (no forks), event, caller and reusable workflow
+          # BEFORE fetching any candidate git objects or PR merge refs.
+          python3 -I scripts/release-attestation.py validate-producer \
+            --metadata-only \
+            --repository "$GH_REPO" \
+            --run-metadata target/attestation/run.json >/dev/null
           candidate_sha="$(python3 -c 'import json; print(json.load(open("target/attestation/run.json"))["head_sha"])')"
           run_attempt="$(python3 -c 'import json; print(json.load(open("target/attestation/run.json")).get("run_attempt", 1))')"
+          # Fetch candidate SHA and any referenced reusable workflow SHAs (including PR merge commits)
+          # so orchestration immutability is proven BEFORE creating any candidate worktree.
           git fetch -q origin "$candidate_sha"
-          # Inspect candidate tree in a detached worktree using trusted main's scripts only.
-          candidate_wt="$RUNNER_TEMP/attest-candidate-$candidate_sha"
+          while IFS= read -r wf_sha; do
+            [[ -n "$wf_sha" ]] || continue
+            if ! git cat-file -e "${wf_sha}^{commit}" 2>/dev/null; then
+              git fetch -q origin "$wf_sha" 2>/dev/null || true
+            fi
+          done < <(python3 -c '
+          import json
+          run = json.load(open("target/attestation/run.json"))
+          shas = sorted({wf.get("sha", "") for wf in (run.get("referenced_workflows") or []) if isinstance(wf, dict) and wf.get("sha")})
+          print("\n".join(shas))
+          ')
+          while IFS= read -r pr_num; do
+            [[ -n "$pr_num" ]] || continue
+            git fetch -q origin "refs/pull/${pr_num}/merge" 2>/dev/null || true
+          done < <(python3 -c '
+          import json
+          run = json.load(open("target/attestation/run.json"))
+          nums = sorted({str(p["number"]) for p in (run.get("pull_requests") or []) if isinstance(p, dict) and p.get("number")})
+          print("\n".join(nums))
+          ')
+          # Fail closed if producer repo, head_repository, event, workflow, or orchestration files drifted.
+          python3 -I scripts/release-attestation.py validate-producer \
+            --repository "$GH_REPO" \
+            --run-metadata target/attestation/run.json \
+            --trusted-orchestration-sha "$trusted_sha" \
+            --repo-root . > target/attestation/producer-validated.json
+          orch_json="$(python3 -I scripts/release-attestation.py orchestration-digest --root . --commit "$trusted_sha")"
+          printf '%s\n' "$orch_json" > target/attestation/orchestration.json
+          {
+            echo "trusted_sha=$trusted_sha"
+            echo "candidate_sha=$candidate_sha"
+            echo "run_attempt=$run_attempt"
+            echo "producer_run_id=$PRODUCER_RUN_ID"
+          } >> "$GITHUB_OUTPUT"
+      - name: Verify exact harness on validated candidate tree
+        id: harness
+        env:
+          CANDIDATE_SHA: ${{ steps.validate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          # Strip any runner OIDC/token variables before inspecting the candidate worktree.
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL GH_TOKEN GITHUB_TOKEN MINISIGN_SECRET_KEY
+          candidate_wt="$RUNNER_TEMP/attest-candidate-$CANDIDATE_SHA"
           cleanup() {
             git worktree remove --force "$candidate_wt" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
-          git worktree add --detach -q "$candidate_wt" "$candidate_sha"
-          # Verify exact harness on candidate tree via trusted main's supported AF_HARNESS_EXACT_RELEASE=true --preflight.
+          git worktree add --detach -q "$candidate_wt" "$CANDIDATE_SHA"
+          # Verify exact harness on validated candidate tree via trusted main's supported AF_HARNESS_EXACT_RELEASE=true --preflight.
           harness_digest="$(python3 -I scripts/release-attestation.py verify-harness --cli-root . --root "$candidate_wt")"
-          orch_json="$(python3 -I scripts/release-attestation.py orchestration-digest --root . --commit "$trusted_sha")"
-          printf '%s\n' "$orch_json" > target/attestation/orchestration.json
-          python3 -I - "$PRODUCER_RUN_ID" "$run_attempt" "$GH_REPO" "$candidate_sha" "$harness_digest" <<'PYPREP'
-          import importlib.util, json, re, subprocess, sys, zipfile
+          echo "harness_digest=$harness_digest" >> "$GITHUB_OUTPUT"
+      - name: Verify producer jobs, outer artifact zip digests, immutable plan, and build statement
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRODUCER_RUN_ID: ${{ steps.validate.outputs.producer_run_id }}
+          RUN_ATTEMPT: ${{ steps.validate.outputs.run_attempt }}
+          TRUSTED_SHA: ${{ steps.validate.outputs.trusted_sha }}
+          CANDIDATE_SHA: ${{ steps.validate.outputs.candidate_sha }}
+          HARNESS_DIGEST: ${{ steps.harness.outputs.harness_digest }}
+          REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
+        run: |
+          set -euo pipefail
+          zip_dir="$RUNNER_TEMP/attest-zips-$CANDIDATE_SHA"
+          mkdir -p "$zip_dir" target/attestation/tarballs
+          cleanup_zips() {
+            rm -rf "$zip_dir"
+          }
+          trap cleanup_zips EXIT
+          python3 -I - "$PRODUCER_RUN_ID" "$RUN_ATTEMPT" "$GH_REPO" "$CANDIDATE_SHA" "$TRUSTED_SHA" "$HARNESS_DIGEST" "$zip_dir" <<'PYPREP'
+          import importlib.util, json, re, subprocess, sys
           from pathlib import Path
 
-          run_id, max_attempt, repo, candidate_sha, harness_digest = (
-              sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+          run_id, max_attempt, repo, candidate_sha, trusted_sha, harness_digest, zip_dir_str = (
+              sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
           )
+          zip_dir = Path(zip_dir_str)
           scripts_dir = Path('scripts').resolve()
           sys.path.insert(0, str(scripts_dir))
           import release_policy
@@ -129,6 +200,14 @@ jobs:
           )).get('artifacts', [])
           Path('target/attestation/artifacts.json').write_text(json.dumps(artifacts, indent=2, sort_keys=True))
 
+          def fetch_artifact_zip(repo_name, artifact_id, zip_dest):
+              with Path(zip_dest).open('wb') as zout:
+                  subprocess.run(
+                      ['gh', 'api', f'repos/{repo_name}/actions/artifacts/{artifact_id}/zip'],
+                      stdout=zout,
+                      check=True,
+                  )
+
           cargo_toml = subprocess.check_output(['git', 'show', f'{candidate_sha}:Cargo.toml'], text=True)
           m = re.search(r'^version = "([^"]+)"$', cargo_toml, re.M)
           if not m:
@@ -139,7 +218,8 @@ jobs:
           targets = sorted(row['target'] for row in release_policy.build_matrix(Path('.'))['include'])
           devrec_digest = att.compute_devrec_digest(Path('.'))
 
-          # Download candidate tarballs strictly by immutable artifact_id (never ambiguous name lookup).
+          # Download candidate tarballs strictly by immutable artifact_id, verify outer .zip
+          # digest against GitHub's API artifact.digest BEFORE extracting inner .tar.gz.
           tarball_dir = Path('target/attestation/tarballs')
           expected_names = {f'af-{tag}-{t}.tar.gz': t for t in targets}
           found_all = True
@@ -148,24 +228,46 @@ jobs:
               if len(matches) != 1:
                   found_all = False
                   continue
-              artifact_id = matches[0]['id']
-              zip_path = tarball_dir / f'{artifact_id}.zip'
-              with zip_path.open('wb') as zout:
-                  subprocess.run(
-                      ['gh', 'api', f'repos/{repo}/actions/artifacts/{artifact_id}/zip'],
-                      stdout=zout,
-                      check=True,
-                  )
-              with zipfile.ZipFile(zip_path) as zf:
-                  members = [m for m in zf.namelist() if not m.endswith('/')]
-                  if members != [name]:
-                      raise SystemExit(f'artifact {artifact_id} unexpected members {members!r}, expected [{name!r}]')
-                  (tarball_dir / name).write_bytes(zf.read(name))
-              zip_path.unlink()
+              artifact = matches[0]
+              artifact_id = artifact['id']
+              zip_path = zip_dir / f'{artifact_id}.zip'
+              fetch_artifact_zip(repo, artifact_id, zip_path)
+              att.verify_and_extract_artifact_zip(
+                  zip_path,
+                  expected_name=name,
+                  api_digest=artifact.get('digest'),
+                  dest_dir=tarball_dir,
+              )
+
+          if not found_all:
+              Path('target/attestation/tarballs-complete.txt').write_text('false', encoding='utf-8')
+              sys.exit(0)
+
+          # Verify and load the immutable validation-plan-{attempt} artifact executed by CI.
+          executed_plan = att.extract_executed_validation_plan(
+              artifacts,
+              jobs_by_attempt,
+              int(run_id),
+              candidate_sha,
+              current_attempt=max_attempt,
+              artifact_zip_dir=zip_dir,
+              artifact_fetcher=fetch_artifact_zip,
+              repository=repo,
+          )
+          Path('target/attestation/executed-plan.json').write_text(
+              json.dumps(executed_plan, indent=2, sort_keys=True) + '\n', encoding='utf-8'
+          )
 
           event = run_meta.get('event')
           candidate_context = 'merge_group' if event == 'merge_group' else 'release_pr'
-          pr_info = att.resolve_candidate_prs(run_meta, repo, candidate_sha)
+          pr_info = att.resolve_candidate_prs(
+              run_meta,
+              repo,
+              candidate_sha,
+              repo_root='.',
+              trusted_base_sha=trusted_sha,
+              executed_plan=executed_plan,
+          )
           pr_numbers = pr_info['pr_numbers']
           labels = pr_info['labels']
           merge_group_members = pr_info['merge_group_members']
@@ -177,9 +279,6 @@ jobs:
               'peeled_tag_sha': None,
           }
           plan = tc.resolve(labels, candidate_context, candidate_sha, version)
-          if not found_all:
-              Path('target/attestation/tarballs-complete.txt').write_text('false', encoding='utf-8')
-              sys.exit(0)
           required_jobs, job_id_by_target, verified_matrix = att.derive_producer_job_inputs(
               jobs_by_attempt, max_attempt, targets, plan['selected']
           )
@@ -211,13 +310,6 @@ jobs:
           Path('target/attestation/tarballs-complete.txt').write_text('true', encoding='utf-8')
           PYPREP
           if [[ "$(cat target/attestation/tarballs-complete.txt)" == "true" ]]; then
-            key_args=()
-            key_file=""
-            if [[ -n "$MINISIGN_SECRET_KEY" ]]; then
-              key_file="$RUNNER_TEMP/attest-minisign.key"
-              (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file")
-              key_args=(--minisign-key "$key_file")
-            fi
             required_jobs=()
             while IFS= read -r jname; do
               [[ -n "$jname" ]] && required_jobs+=(--required-job "$jname")
@@ -230,21 +322,38 @@ jobs:
               --artifacts-metadata target/attestation/artifacts.json \
               --job-id-by-target target/attestation/job-id-by-target.json \
               --qualification-identity target/attestation/qualification-identity.json \
-              --trusted-orchestration-sha "$trusted_sha" \
+              --trusted-orchestration-sha "$TRUSTED_SHA" \
               --repo-root . \
               --tarball-dir target/attestation/tarballs \
+              --artifact-zip-dir "$zip_dir" \
               --revocation-epoch "$REVOCATION_EPOCH" \
-              "${key_args[@]}" \
               --output target/attestation/attestation.json
-            [[ -n "$key_file" ]] && rm -f "$key_file"
             echo "attestation_issued=true" >> "$GITHUB_OUTPUT"
           else
             echo "attestation_issued=false" >> "$GITHUB_OUTPUT"
           fi
-          echo "trusted_sha=$trusted_sha" >> "$GITHUB_OUTPUT"
-          echo "candidate_sha=$candidate_sha" >> "$GITHUB_OUTPUT"
-          echo "harness_digest=$harness_digest" >> "$GITHUB_OUTPUT"
+          echo "trusted_sha=$TRUSTED_SHA" >> "$GITHUB_OUTPUT"
+          echo "candidate_sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+          echo "harness_digest=$HARNESS_DIGEST" >> "$GITHUB_OUTPUT"
           echo "producer_run_id=$PRODUCER_RUN_ID" >> "$GITHUB_OUTPUT"
+      - name: Sign verified attestation statement
+        if: steps.issue.outputs.attestation_issued == 'true'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          key_file="$RUNNER_TEMP/attest-minisign.key"
+          cleanup_key() {
+            rm -f "$key_file"
+          }
+          trap cleanup_key EXIT
+          if [[ -n "$MINISIGN_SECRET_KEY" ]]; then
+            (umask 077 && printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key_file")
+            python3 -I scripts/release-attestation.py sign \
+              --attestation target/attestation/attestation.json \
+              --minisign-key "$key_file"
+            rm -f "$key_file"
+          fi
       - name: Issue OIDC Sigstore provenance attestation for statement and archives
         if: steps.issue.outputs.attestation_issued == 'true'
         uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v3.0.0

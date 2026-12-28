@@ -32,9 +32,9 @@ KNOWN_LABELS = frozenset({*(f'test:{c}' for c in CLASSES), *(f'no-{c}' for c in 
 QUARANTINED = 'quarantine'
 QUARANTINE_LIMIT = 20
 QUARANTINE_DAYS = 14
-SCHEMA = 'af.test-plan/3'
-BINDING = 'af.release-tests/3'
-RECEIPT = 'af.test-class-receipt/3'
+SCHEMA = 'af.test-plan/4'
+BINDING = 'af.release-tests/4'
+RECEIPT = 'af.test-class-receipt/4'
 QUALIFICATION_IDENTITY_SCHEMA = 'af.release-qualification-identity/1'
 COMMIT_IDENTITY_FIELDS = (
     'pr_head_sha',
@@ -275,9 +275,9 @@ def schema_documents():
     return {f'{name}-v{version}.json': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
                                       '$id': f'urn:af:schema:{name}:{version}', **document}
             for name, version, document in [('task-gate', 1, gate_cfg),
-                                            ('test-class-catalog', 1, cat), ('test-class-plan', 3, plan),
-                                            ('release-test-binding', 3, binding),
-                                            ('test-class-receipt', 3, receipt),
+                                            ('test-class-catalog', 1, cat), ('test-class-plan', 4, plan),
+                                            ('release-test-binding', 4, binding),
+                                            ('test-class-receipt', 4, receipt),
                                             ('test-quarantine', 1, quarantined),
                                             ('test-quarantine-confirm', 1, confirmed)]}
 
@@ -1705,7 +1705,7 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     if failure:
         raise failure
     if skip_rust:
-        # Do not emit a full `af.test-class-receipt/3` when Rust tests were omitted; record
+        # Do not emit a full `af.test-class-receipt/4` when Rust tests were omitted; record
         # the omission in a dedicated sidecar so receipt consumers never misread it.
         write(out / 'rust-skipped.json', {
             'schema': 'af.test-class-rust-skipped/1',

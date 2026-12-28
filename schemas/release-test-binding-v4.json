@@ -1,5 +1,5 @@
 {
-  "$id": "urn:af:schema:release-test-binding:3",
+  "$id": "urn:af:schema:release-test-binding:4",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -141,7 +141,7 @@
           ]
         },
         "schema": {
-          "const": "af.test-plan/3"
+          "const": "af.test-plan/4"
         },
         "selected": {
           "items": {
@@ -183,7 +183,7 @@
       "type": "object"
     },
     "schema": {
-      "const": "af.release-tests/3"
+      "const": "af.release-tests/4"
     },
     "sha": {
       "type": "string"

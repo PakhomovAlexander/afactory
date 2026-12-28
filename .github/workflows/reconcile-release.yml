@@ -1,7 +1,8 @@
 # Independent release queue reconciliation controller (B1).
-# Runs inside the singleton release executor concurrency group so expired leases,
-# stalled triggers (>120s), lost release API responses, and failed Pin steps are
-# reconciled atomically via GraphQL updateRefs(beforeOid) CAS on refs/af-release/state.
+# Uses its own `release-reconcile-singleton` concurrency group so 5-minute cron and
+# CI/Release completions never evict pending `publish`/`pin` jobs in `release.yml`'s
+# `release-executor-singleton` group; cross-workflow safety is enforced atomically
+# via GraphQL updateRefs(beforeOid) CAS and lease fencing on refs/af-release/state.
 name: Reconcile Release
 
 on:
@@ -22,7 +23,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: release-executor-singleton
+  group: release-reconcile-singleton
   cancel-in-progress: false
 
 jobs:

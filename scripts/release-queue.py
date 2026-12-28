@@ -22,6 +22,7 @@ LEASE_SCHEMA = 'af.release-lease/1'
 INTENT_SCHEMA = 'af.release-intent/1'
 RECONCILE_REPORT_SCHEMA = 'af.release-reconcile-report/1'
 SINGLETON_CONCURRENCY_GROUP = 'release-executor-singleton'
+RECONCILE_CONCURRENCY_GROUP = 'release-reconcile-singleton'
 DEFAULT_LEASE_TTL_SECONDS = 300
 DEFAULT_STALLED_TRIGGER_SECONDS = 120
 MAX_PARENT_CHAIN_DEPTH = 256
@@ -109,7 +110,7 @@ mutation CreateReleaseStateRef($repositoryId: ID!, $refName: String!, $oid: GitO
 """.strip()
 
 GRAPHQL_UPDATE_REFS_CAS_MUTATION = """
-mutation UpdateReleaseStateRefCAS($repositoryId: ID!, $refName: String!, $afterOid: GitObjectID!, $beforeOid: GitObjectID!) {
+mutation UpdateReleaseStateRefCAS($repositoryId: ID!, $refName: GitRefname!, $afterOid: GitObjectID!, $beforeOid: GitObjectID!) {
   updateRefs(input: {
     repositoryId: $repositoryId,
     refUpdates: [{
@@ -634,6 +635,8 @@ class ReleaseQueue:
         for attempt in range(self.max_cas_retries):
             oid, lease, intents = self.read_snapshot()
             new_lease, new_intents, result = mutator(lease, intents)
+            if oid is not None and new_lease == lease and new_intents == intents:
+                return oid, new_lease, new_intents, result
             files = serialize_state_files(new_lease, new_intents)
             try:
                 new_oid = self.backend.cas_write(oid, files, message)
@@ -928,6 +931,17 @@ class ReleaseQueue:
                 }
 
             active_run = intent.get('active_run')
+            # Never re-claim an already Completed release intent; treat any late or
+            # duplicate trigger as already completed without mutating durable state.
+            if intent['state'] == 'Completed':
+                owner_run_id = str((active_run or {}).get('run_id') or '')
+                return lease, intents, {
+                    'duplicate_intent_trigger': True,
+                    'authoritative_run_id': owner_run_id,
+                    'intent_id': intent_id,
+                    'reason': 'intent_already_completed',
+                }
+
             if (active_run is not None
                     and str(active_run.get('run_id')) != run_id_str
                     and intent['state'] not in TERMINAL_STATES):
@@ -956,13 +970,19 @@ class ReleaseQueue:
                     }
 
             # Otherwise this run claims authoritative ownership (including manual tag pushes
-            # or retries after a failed/expired main run).
+            # or retries after a failed/cancelled/expired run).
             identities = dict(intent['commit_identities'])
             identities['landed_sha'] = sha
             if event == 'push_tag':
                 identities['peeled_tag_sha'] = sha
+            next_state = (
+                ('Tagging' if event == 'push_main' else 'Signing')
+                if intent['state'] in ('Failed', 'Cancelled')
+                else intent['state']
+            )
             updated_intent = validate_intent({
                 **intent,
+                'state': next_state,
                 'commit_identities': identities,
                 'active_run': {
                     'run_id': run_id_str,
@@ -973,7 +993,7 @@ class ReleaseQueue:
                 'last_trigger_at': now_iso,
                 'history': [
                     *intent['history'],
-                    {'at': now_iso, 'state': intent['state'], 'note': f'claimed:{event}:{run_id_str}'},
+                    {'at': now_iso, 'state': next_state, 'note': f'claimed:{event}:{run_id_str}'},
                 ],
             })
             updated_intents[intent_id] = updated_intent
@@ -1238,8 +1258,35 @@ def reconcile(queue, *, probes=None, stalled_threshold_seconds=DEFAULT_STALLED_T
             new_state = intent['state']
             changed = False
 
+            # Check for lost tag push response when no active lease holds the intent
+            intent_has_active_lease = (
+                updated_lease is not None
+                and updated_lease['active']
+                and updated_lease['intent_id'] == intent_id
+            )
+            if (new_state == 'Tagging'
+                    and not intent_has_active_lease
+                    and ops['tag']['status'] in ('pending', 'in_progress')
+                    and 'tag' in probes):
+                probe = probes['tag'](intent)
+                if probe.get('exists') and not probe.get('conflict'):
+                    meta = probe.get('metadata') or {}
+                    ops['tag'] = dict(
+                        ops['tag'],
+                        status='completed',
+                        sha=meta.get('sha', ops['tag'].get('sha')),
+                        updated_at=now_iso,
+                    )
+                    new_state = 'Qualifying'
+                    changed = True
+                    actions.append({
+                        'kind': 'reconciled_tag_push',
+                        'intent_id': intent_id,
+                        'sha': ops['tag']['sha'],
+                    })
+
             # Check for lost gh release create / edit response even if lease wasn't active
-            if (new_state in ('Signing', 'Qualifying', 'Publishing')
+            if (new_state in ('Tagging', 'Qualifying', 'Signing', 'Publishing')
                     and 'release_publish' in probes):
                 probe = probes['release_publish'](intent)
                 if probe.get('exists') and not probe.get('conflict'):
@@ -1257,6 +1304,31 @@ def reconcile(queue, *, probes=None, stalled_threshold_seconds=DEFAULT_STALLED_T
                         'intent_id': intent_id,
                         'url': ops['release_publish']['url'],
                     })
+
+            # Check for completed or abandoned Pinning when no active lease holds the intent
+            if new_state == 'Pinning' and not intent_has_active_lease and 'pin_pr' in probes:
+                probe = probes['pin_pr'](intent)
+                if probe.get('exists') and not probe.get('conflict'):
+                    meta = probe.get('metadata') or {}
+                    ops['pin_pr'] = dict(
+                        ops['pin_pr'],
+                        status='completed',
+                        number=meta.get('number', ops['pin_pr'].get('number')),
+                        url=meta.get('url', ops['pin_pr'].get('url')),
+                        updated_at=now_iso,
+                    )
+                    new_state = 'Completed'
+                    changed = True
+                    actions.append({
+                        'kind': 'reconciled_completed_pin_pr',
+                        'intent_id': intent_id,
+                        'number': ops['pin_pr']['number'],
+                        'url': ops['pin_pr']['url'],
+                    })
+                elif not probe.get('conflict') and ops['pin_pr']['status'] in ('pending', 'in_progress', 'failed'):
+                    ops['pin_pr'] = dict(ops['pin_pr'], status='failed', updated_at=now_iso)
+                    new_state = 'Published'
+                    changed = True
 
             # Failed or pending Pin after Published: resume strictly at Pinning without republishing
             if new_state == 'Published' and ops['pin_pr']['status'] in ('pending', 'failed'):
@@ -1471,17 +1543,44 @@ def main(argv=None):
     acq.add_argument('--holder-id', required=True)
     acq.add_argument('--intent-id', required=True)
     acq.add_argument('--ttl-seconds', type=int, default=DEFAULT_LEASE_TTL_SECONDS)
+    acq.add_argument('--lease-file', default='')
 
     hb = sub.add_parser('heartbeat')
-    hb.add_argument('--holder-id', required=True)
-    hb.add_argument('--fencing-epoch', type=int, required=True)
-    hb.add_argument('--lease-token', required=True)
+    hb.add_argument('--lease-file', default='')
+    hb.add_argument('--holder-id', default='')
+    hb.add_argument('--fencing-epoch', type=int, default=None)
+    hb.add_argument('--lease-token', default='')
     hb.add_argument('--ttl-seconds', type=int, default=DEFAULT_LEASE_TTL_SECONDS)
 
     rel = sub.add_parser('release-lease')
-    rel.add_argument('--holder-id', required=True)
-    rel.add_argument('--fencing-epoch', type=int, required=True)
-    rel.add_argument('--lease-token', required=True)
+    rel.add_argument('--lease-file', default='')
+    rel.add_argument('--holder-id', default='')
+    rel.add_argument('--fencing-epoch', type=int, default=None)
+    rel.add_argument('--lease-token', default='')
+
+    trn = sub.add_parser('transition')
+    trn.add_argument('--intent-id', default='')
+    trn.add_argument('--state', choices=INTENT_STATES, required=True)
+    trn.add_argument('--lease-file', default='')
+    trn.add_argument('--holder-id', default='')
+    trn.add_argument('--fencing-epoch', type=int, default=None)
+    trn.add_argument('--lease-token', default='')
+    trn.add_argument('--peeled-tag-sha', default='')
+    trn.add_argument('--landed-sha', default='')
+    trn.add_argument('--note', default='')
+
+    mop = sub.add_parser('mark-operation')
+    mop.add_argument('--intent-id', default='')
+    mop.add_argument('--effect', choices=EXTERNAL_EFFECTS, required=True)
+    mop.add_argument('--status', choices=('pending', 'in_progress', 'completed', 'failed'), required=True)
+    mop.add_argument('--lease-file', default='')
+    mop.add_argument('--holder-id', default='')
+    mop.add_argument('--fencing-epoch', type=int, default=None)
+    mop.add_argument('--lease-token', default='')
+    mop.add_argument('--sha', default='')
+    mop.add_argument('--release-id', type=int, default=None)
+    mop.add_argument('--url', default='')
+    mop.add_argument('--pr-number', type=int, default=None)
 
     dedup = sub.add_parser('dedup-trigger')
     dedup.add_argument('--tag', required=True)
@@ -1539,18 +1638,93 @@ def main(argv=None):
         )
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
+    def _resolve_lease_args():
+        holder_id = getattr(args, 'holder_id', '')
+        fencing_epoch = getattr(args, 'fencing_epoch', None)
+        lease_token = getattr(args, 'lease_token', '')
+        intent_id = getattr(args, 'intent_id', '')
+        lease_file = getattr(args, 'lease_file', '')
+        if lease_file:
+            stored = json.loads(Path(lease_file).read_text(encoding='utf-8'))
+            holder_id = holder_id or stored['holder_id']
+            if fencing_epoch is None:
+                fencing_epoch = int(stored['fencing_epoch'])
+            lease_token = lease_token or stored['lease_token']
+            intent_id = intent_id or stored.get('intent_id', '')
+        if not holder_id or fencing_epoch is None or not lease_token:
+            raise ValueError('expected --lease-file or explicit --holder-id, --fencing-epoch, and --lease-token')
+        return holder_id, fencing_epoch, lease_token, intent_id
+
     if args.command == 'acquire-lease':
         out = queue.acquire_lease(args.holder_id, args.intent_id, ttl_seconds=args.ttl_seconds)
-        print(json.dumps(out, indent=2, sort_keys=True))
+        lease = out['lease']
+        if os.environ.get('GITHUB_ACTIONS') == 'true' and lease.get('lease_token'):
+            print(f"::add-mask::{lease['lease_token']}", flush=True)
+        if args.lease_file:
+            lease_path = Path(args.lease_file)
+            lease_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lease_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(_canonical_json({
+                    'holder_id': lease['holder_id'],
+                    'intent_id': lease['intent_id'],
+                    'fencing_epoch': lease['fencing_epoch'],
+                    'lease_token': lease['lease_token'],
+                }))
+            redacted = {
+                'oid': out['oid'],
+                'lease': {k: ('<redacted>' if k == 'lease_token' else v) for k, v in lease.items()},
+            }
+            print(json.dumps(redacted, indent=2, sort_keys=True))
+        else:
+            print(json.dumps(out, indent=2, sort_keys=True))
         return 0
     if args.command == 'heartbeat':
+        holder_id, fencing_epoch, lease_token, _ = _resolve_lease_args()
         out = queue.heartbeat_lease(
-            args.holder_id, args.fencing_epoch, args.lease_token, ttl_seconds=args.ttl_seconds
+            holder_id, fencing_epoch, lease_token, ttl_seconds=args.ttl_seconds
         )
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
     if args.command == 'release-lease':
-        out = queue.release_lease(args.holder_id, args.fencing_epoch, args.lease_token)
+        holder_id, fencing_epoch, lease_token, _ = _resolve_lease_args()
+        out = queue.release_lease(holder_id, fencing_epoch, lease_token)
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+    if args.command == 'transition':
+        holder_id, fencing_epoch, lease_token, intent_id = _resolve_lease_args()
+        if not intent_id:
+            raise ValueError('expected --intent-id or --lease-file containing intent_id')
+        identities = {}
+        if args.peeled_tag_sha:
+            identities['peeled_tag_sha'] = args.peeled_tag_sha
+        if args.landed_sha:
+            identities['landed_sha'] = args.landed_sha
+        out = queue.transition_intent(
+            intent_id, args.state,
+            holder_id=holder_id, fencing_epoch=fencing_epoch, lease_token=lease_token,
+            commit_identities=identities or None, note=args.note,
+        )
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+    if args.command == 'mark-operation':
+        holder_id, fencing_epoch, lease_token, intent_id = _resolve_lease_args()
+        if not intent_id:
+            raise ValueError('expected --intent-id or --lease-file containing intent_id')
+        metadata = {}
+        if args.sha:
+            metadata['sha'] = args.sha
+        if args.release_id is not None:
+            metadata['release_id'] = args.release_id
+        if args.url:
+            metadata['url'] = args.url
+        if args.pr_number is not None:
+            metadata['number'] = args.pr_number
+        out = queue.mark_operation(
+            intent_id, args.effect, args.status,
+            holder_id=holder_id, fencing_epoch=fencing_epoch, lease_token=lease_token,
+            metadata=metadata or None,
+        )
         print(json.dumps(out, indent=2, sort_keys=True))
         return 0
     if args.command == 'dedup-trigger':

@@ -179,13 +179,19 @@ def _git_orchestration_tree_map(repo_root, commit_sha):
     if not _is_git_sha(commit_sha):
         raise AttestationError(f'invalid commit SHA for orchestration inspection: {commit_sha!r}')
     paths = [*TRUSTED_ORCHESTRATION_FILES, *(p.rstrip('/') for p in TRUSTED_ORCHESTRATION_PREFIXES)]
-    proc = subprocess.run(
-        ['git', 'ls-tree', '-rz', '--full-tree', commit_sha + '^{commit}', '--', *paths],
-        cwd=repo_root,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            ['git', 'ls-tree', '-rz', '--full-tree', commit_sha + '^{commit}', '--', *paths],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or b'').decode('utf-8', errors='replace').strip()
+        raise AttestationError(
+            f'uninspectable_orchestration_commit: cannot inspect commit {commit_sha}: {detail}'
+        ) from None
     tree_map = {}
     for raw in proc.stdout.split(b'\0'):
         if not raw:
@@ -265,16 +271,51 @@ def is_admitted_platform_runner(labels, platform):
     return False
 
 
+_HARNESS_SCRUB_EXACT = frozenset({
+    'MINISIGN_SECRET_KEY',
+    'GH_TOKEN',
+    'GITHUB_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_URL',
+    'ACTIONS_RUNTIME_TOKEN',
+    'ACTIONS_RUNTIME_URL',
+    'AF_RELEASE_APP_PRIVATE_KEY',
+    'AF_RELEASE_APP_TOKEN',
+    'RELEASE_PIN_TOKEN',
+})
+_HARNESS_SCRUB_SUFFIXES = (
+    '_SECRET',
+    '_SECRET_KEY',
+    '_PRIVATE_KEY',
+    '_TOKEN',
+    '_PASSWORD',
+)
+
+
+def _scrub_harness_env(base_env):
+    """Remove signing keys, OIDC request credentials, and API tokens before invoking harness CLI."""
+    cleaned = {}
+    for key, value in base_env.items():
+        upper = key.upper()
+        if upper in _HARNESS_SCRUB_EXACT:
+            continue
+        if any(upper.endswith(suffix) for suffix in _HARNESS_SCRUB_SUFFIXES):
+            continue
+        if 'ID_TOKEN' in upper or 'OIDC' in upper:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
 def verify_exact_harness(root=ROOT, *, pr_base=None, cli_root=None):
     """Run the real supported exact-release harness preflight (AF_HARNESS_EXACT_RELEASE=true --preflight).
 
     When `cli_root` is provided, execute `scripts/performance/cli.py` strictly from the
-    trusted `cli_root` (e.g. immutable `main`) while inspecting the candidate checkout `root`.
+    trusted `cli_root` (e.g. immutable `main`) with `cwd=cli_root` and scrubbed credentials
+    while inspecting the candidate checkout `root` via `--root`.
     """
-    env = {
-        **os.environ,
-        'AF_HARNESS_EXACT_RELEASE': 'true',
-    }
+    env = _scrub_harness_env(os.environ)
+    env['AF_HARNESS_EXACT_RELEASE'] = 'true'
     if pr_base:
         env['AF_HARNESS_PR_BASE'] = pr_base
     else:
@@ -285,7 +326,7 @@ def verify_exact_harness(root=ROOT, *, pr_base=None, cli_root=None):
            'harness-digest', '--preflight']
     if cli_root is not None and target_root != script_root:
         cmd.extend(['--root', str(target_root)])
-    proc = subprocess.run(cmd, cwd=target_root, env=env, capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(cmd, cwd=script_root, env=env, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0:
         raise AttestationError(
             f'exact harness preflight failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}'
@@ -456,12 +497,180 @@ def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_target
     return sorted(retained_observed_names | required_validation_names), job_id_by_target, verified_matrix
 
 
-def resolve_candidate_prs(run_metadata, repository, candidate_sha, *, api_get=None):
-    """Resolve unambiguous PR provenance and full PR labels for a producing run.
+MERGE_GROUP_BRANCH_RE = re.compile(
+    r'^gh-readonly-queue/(?P<base>.+)/pr-(?P<number>[1-9][0-9]*)-(?P<base_sha>[0-9a-f]{7,40})$'
+)
 
-    GitHub's GET /actions/runs/{id} `pull_requests` stubs omit `labels`. Always hydrate
-    each discovered PR number via GET /repos/{repo}/pulls/{number} so labels such as
-    `release:full` or custom `test:*`/`no-*` selections are never silently dropped.
+
+def _discover_merge_group_git_commits(repo_root, candidate_sha, *, base_hint=None, trusted_base_sha=None):
+    """Collect commit SHAs introduced on top of base for an ephemeral merge_group commit."""
+    repo_root = Path(repo_root)
+    base_commit = None
+    for candidate_base in (base_hint, trusted_base_sha):
+        if not candidate_base:
+            continue
+        probe = subprocess.run(
+            ['git', 'rev-parse', '--verify', '--quiet', f'{candidate_base}^{{commit}}'],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if probe.returncode == 0 and _is_git_sha(probe.stdout.strip()):
+            base_commit = probe.stdout.strip()
+            break
+
+    rev_range = f'{base_commit}..{candidate_sha}' if base_commit else candidate_sha
+    max_args = ['-n', '32'] if not base_commit else []
+    proc = subprocess.run(
+        ['git', 'rev-list', '--parents', *max_args, rev_range],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return []
+    discovered = []
+    seen = {candidate_sha}
+    if base_commit:
+        seen.add(base_commit)
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        commit_oid = parts[0]
+        parents = parts[1:]
+        # Non-first parents of merge commits directly identify each merged PR head commit.
+        for parent in parents[1:]:
+            if _is_git_sha(parent) and parent not in seen:
+                seen.add(parent)
+                discovered.append(parent)
+        if base_commit and _is_git_sha(commit_oid) and commit_oid not in seen:
+            seen.add(commit_oid)
+            discovered.append(commit_oid)
+    return discovered
+
+
+def verify_and_extract_artifact_zip(zip_path, *, expected_name, api_digest=None, dest_dir=None):
+    """Verify GitHub's outer `.zip` artifact digest and extract its single inner file."""
+    zip_path = Path(zip_path)
+    if not zip_path.is_file():
+        raise AttestationError(f'missing_artifact_zip: {zip_path}')
+    zip_sha256 = sha256_file(zip_path)
+    if isinstance(api_digest, str) and api_digest:
+        expected_api_digest = 'sha256:' + zip_sha256
+        if api_digest != expected_api_digest and api_digest != zip_sha256:
+            raise AttestationError(
+                f'artifact_zip_digest_mismatch: {expected_name} outer zip sha256 '
+                f'{zip_sha256} != API {api_digest}'
+            )
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            members = [m for m in zf.namelist() if not m.endswith('/')]
+            if members != [expected_name]:
+                raise AttestationError(
+                    f'unexpected_artifact_layout: {zip_path.name} has members {members!r}, '
+                    f'expected [{expected_name!r}]'
+                )
+            inner_bytes = zf.read(expected_name)
+    except zipfile.BadZipFile as error:
+        raise AttestationError(f'corrupt_artifact_zip: {zip_path.name}: {error}') from None
+    inner_sha256 = hashlib.sha256(inner_bytes).hexdigest()
+    inner_size = len(inner_bytes)
+    if dest_dir is not None:
+        dest_path = Path(dest_dir) / expected_name
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_bytes(inner_bytes)
+    return {
+        'zip_sha256': zip_sha256,
+        'tarball_sha256': inner_sha256,
+        'size_bytes': inner_size,
+    }
+
+
+def extract_executed_validation_plan(artifacts_metadata, jobs_by_attempt, run_id, candidate_sha,
+                                     *, current_attempt, artifact_zip_dir=None, artifact_fetcher=None,
+                                     repository=None):
+    """Load and verify the immutable `validation-plan-{attempt}` artifact executed by CI."""
+    resolve_attempt = None
+    for attempt in range(1, current_attempt + 1):
+        jobs = jobs_by_attempt.get(attempt)
+        if jobs is None:
+            jobs = jobs_by_attempt.get(str(attempt), [])
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            name = job.get('name', '')
+            if name in ('resolve', VALIDATION_CALLER_PREFIX + 'resolve'):
+                if job.get('status') == 'completed' and job.get('conclusion') == 'success':
+                    resolve_attempt = attempt
+    if resolve_attempt is None:
+        raise AttestationError('missing_resolve_job: producing run has no successful validation resolve job')
+
+    expected_artifact_name = f'validation-plan-{resolve_attempt}'
+    matches = []
+    for artifact in artifacts_metadata:
+        if not isinstance(artifact, dict) or artifact.get('name') != expected_artifact_name:
+            continue
+        if artifact.get('expired'):
+            raise AttestationError(f'expired_artifact: {expected_artifact_name}')
+        origin = artifact.get('workflow_run') or {}
+        if origin.get('id') != run_id:
+            raise AttestationError(
+                f"substituted_artifact_producer: {expected_artifact_name} belongs to run {origin.get('id')}, not {run_id}"
+            )
+        if origin.get('head_sha') != candidate_sha:
+            raise AttestationError(
+                f"artifact_head_sha_mismatch: {expected_artifact_name} head_sha {origin.get('head_sha')!r} != {candidate_sha!r}"
+            )
+        matches.append(artifact)
+    if len(matches) != 1:
+        raise AttestationError(
+            f'missing_or_duplicate_validation_plan_artifact: expected 1 {expected_artifact_name}, found {len(matches)}'
+        )
+    artifact = matches[0]
+    artifact_id = artifact.get('id')
+    if type(artifact_id) is not int or artifact_id < 1:
+        raise AttestationError(f'invalid artifact_id for {expected_artifact_name}')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        if artifact_zip_dir is not None and (Path(artifact_zip_dir) / f'{artifact_id}.zip').is_file():
+            zip_path = Path(artifact_zip_dir) / f'{artifact_id}.zip'
+        elif artifact_fetcher is not None:
+            zip_path = tmp_dir / f'{artifact_id}.zip'
+            artifact_fetcher(repository, artifact_id, zip_path)
+        else:
+            raise AttestationError(
+                f'missing_validation_plan_zip: cannot locate {artifact_id}.zip for {expected_artifact_name}'
+            )
+        verify_and_extract_artifact_zip(
+            zip_path,
+            expected_name='plan.json',
+            api_digest=artifact.get('digest'),
+            dest_dir=tmp_dir,
+        )
+        plan = json.loads((tmp_dir / 'plan.json').read_text(encoding='utf-8'))
+    try:
+        return tc.validate_plan(plan)
+    except (ValueError, KeyError, TypeError) as error:
+        raise AttestationError(f'invalid_executed_validation_plan: {error}') from None
+
+
+def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
+                          api_get=None, repo_root=None, trusted_base_sha=None,
+                          executed_plan=None):
+    """Resolve unambiguous PR provenance, enforce repo/base/head checks, and bind CI-time labels.
+
+    - Resolves ephemeral `merge_group` commits via `head_branch` (`gh-readonly-queue/main/pr-<N>-...`),
+      git commit lineage / merge parents, and `/commits/{sha}/pulls` so multi-PR merge groups are
+      never obscured and ephemeral merge-queue SHAs still resolve cleanly.
+    - Enforces `base.repo == repository`, `head.repo == repository` (no forks), `base.ref == 'main'`,
+      and (for `pull_request`) exact `head.sha == candidate_sha` and `head.ref` matching `release/v*`.
+    - When `executed_plan` (from the producing run's immutable `validation-plan-{attempt}` artifact)
+      is provided, binds attested labels strictly to the immutable CI-time plan and fails closed if
+      live PR labels mutated post-CI or disagree with what CI actually executed.
     """
     if not _is_repo(repository):
         raise AttestationError(f'invalid repository: {repository!r}')
@@ -473,15 +682,69 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *, api_get=No
         return json.loads(raw)
 
     fetch = api_get or default_api_get
+    event = run_metadata.get('event')
+    pr_number_set = set()
+
     raw_prs = run_metadata.get('pull_requests') or []
-    if not raw_prs:
-        raw_prs = fetch(f'repos/{repository}/commits/{candidate_sha}/pulls?per_page=100')
     if not isinstance(raw_prs, list):
-        raise AttestationError('malformed pull request list for candidate_sha')
-    pr_numbers = sorted({int(p['number']) for p in raw_prs if isinstance(p, dict) and p.get('number')})
+        raise AttestationError('malformed pull request list in run_metadata')
+    for p in raw_prs:
+        if isinstance(p, dict) and p.get('number'):
+            pr_number_set.add(int(p['number']))
+
+    if not pr_number_set:
+        commit_prs = fetch(f'repos/{repository}/commits/{candidate_sha}/pulls?per_page=100')
+        if not isinstance(commit_prs, list):
+            raise AttestationError('malformed pull request list for candidate_sha')
+        for p in commit_prs:
+            if isinstance(p, dict) and p.get('number'):
+                pr_number_set.add(int(p['number']))
+
+    if event == 'merge_group':
+        head_branch = str(run_metadata.get('head_branch') or '')
+        base_hint = None
+        if head_branch:
+            m = MERGE_GROUP_BRANCH_RE.fullmatch(head_branch)
+            if m:
+                if m.group('base') != 'main':
+                    raise AttestationError(
+                        f"untrusted_merge_group_base: head_branch base {m.group('base')!r} != 'main'"
+                    )
+                pr_number_set.add(int(m.group('number')))
+                base_hint = m.group('base_sha')
+            elif head_branch.startswith('gh-readonly-queue/'):
+                raise AttestationError(
+                    f'unrecognized_merge_group_branch: {head_branch!r}'
+                )
+        if repo_root is not None:
+            for parent_sha in _discover_merge_group_git_commits(
+                repo_root, candidate_sha, base_hint=base_hint, trusted_base_sha=trusted_base_sha
+            ):
+                parent_prs = fetch(f'repos/{repository}/commits/{parent_sha}/pulls?per_page=100')
+                if isinstance(parent_prs, list):
+                    for p in parent_prs:
+                        if isinstance(p, dict) and p.get('number'):
+                            pr_number_set.add(int(p['number']))
+        elif not pr_number_set:
+            commit_obj = fetch(f'repos/{repository}/commits/{candidate_sha}')
+            parents = (commit_obj.get('parents') or []) if isinstance(commit_obj, dict) else []
+            for parent in parents[1:] if len(parents) > 1 else parents:
+                parent_sha = (parent or {}).get('sha')
+                if _is_git_sha(parent_sha):
+                    parent_prs = fetch(f'repos/{repository}/commits/{parent_sha}/pulls?per_page=100')
+                    if isinstance(parent_prs, list):
+                        for p in parent_prs:
+                            if isinstance(p, dict) and p.get('number'):
+                                pr_number_set.add(int(p['number']))
+
+    pr_numbers = sorted(pr_number_set)
     if not pr_numbers:
         raise AttestationError(
             'cannot resolve unambiguous PR provenance for candidate_sha; refusing attestation'
+        )
+    if event == 'pull_request' and len(pr_numbers) != 1:
+        raise AttestationError(
+            f'ambiguous_pr_provenance: pull_request run resolved {pr_numbers}, expected exactly 1 PR'
         )
 
     full_prs = []
@@ -491,27 +754,103 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *, api_get=No
             raise AttestationError(f'malformed pull request response for PR #{num}')
         if not isinstance(pr_obj.get('labels'), list):
             raise AttestationError(f'pull request #{num} response missing authoritative labels list')
+        base = pr_obj.get('base') or {}
+        head = pr_obj.get('head') or {}
+        base_ref = base.get('ref')
+        base_repo = (base.get('repo') or {}).get('full_name')
+        head_repo = (head.get('repo') or {}).get('full_name')
+        head_sha = head.get('sha')
+        head_ref = head.get('ref')
+        if base_ref != 'main':
+            raise AttestationError(f"untrusted_pr_base: PR #{num} targets {base_ref!r}, expected 'main'")
+        if base_repo != repository:
+            raise AttestationError(
+                f'untrusted_pr_base_repo: PR #{num} base repo {base_repo!r} != {repository!r}'
+            )
+        if head_repo != repository:
+            raise AttestationError(
+                f'untrusted_pr_head_repo: PR #{num} head repo {head_repo!r} != {repository!r}'
+            )
+        if not _is_git_sha(head_sha):
+            raise AttestationError(f'invalid_pr_head_sha: PR #{num} head sha {head_sha!r}')
+        if not isinstance(head_ref, str) or not head_ref:
+            raise AttestationError(f'invalid_pr_head_ref: PR #{num} missing head ref')
+        if event == 'pull_request':
+            if head_sha != candidate_sha:
+                raise AttestationError(
+                    f'pr_head_sha_mismatch: PR #{num} head sha {head_sha} != candidate {candidate_sha}'
+                )
+            run_head_branch = run_metadata.get('head_branch')
+            if run_head_branch and head_ref != run_head_branch:
+                raise AttestationError(
+                    f'pr_head_ref_mismatch: PR #{num} head ref {head_ref!r} != run head_branch {run_head_branch!r}'
+                )
+            if not head_ref.startswith('release/v'):
+                raise AttestationError(
+                    f'non_release_pr_head_ref: PR #{num} head ref {head_ref!r} must start with release/v'
+                )
         full_prs.append(pr_obj)
 
-    labels = sorted({
+    live_labels = sorted({
         lbl['name']
         for pr in full_prs
         for lbl in pr['labels']
         if isinstance(lbl, dict) and isinstance(lbl.get('name'), str) and lbl['name']
     })
+
+    if executed_plan is not None:
+        try:
+            validated_plan = tc.validate_plan(executed_plan)
+        except (ValueError, KeyError, TypeError) as error:
+            raise AttestationError(f'invalid_executed_validation_plan: {error}') from None
+        expected_context = 'merge_group' if event == 'merge_group' else 'release_pr'
+        if validated_plan['context'] != expected_context:
+            raise AttestationError(
+                f"executed_plan_context_mismatch: plan context {validated_plan['context']!r} != {expected_context!r}"
+            )
+        immutable_labels = list(validated_plan['labels'])
+        if event == 'pull_request':
+            if live_labels != immutable_labels:
+                raise AttestationError(
+                    f'post_ci_label_mutation: live PR labels {live_labels!r} differ from '
+                    f'immutable CI executed plan labels {immutable_labels!r}'
+                )
+            labels = immutable_labels
+        else:
+            # merge_group CI executes without PR labels in the webhook payload; refuse if any
+            # live PR carries selection labels that alter or exceed the executed plan.
+            if tc._selection_labels(live_labels) != tc._selection_labels(immutable_labels):
+                raise AttestationError(
+                    f'executed_plan_label_mismatch: merge_group PR selection labels '
+                    f'{tc._selection_labels(live_labels)!r} differ from immutable CI executed plan '
+                    f'{tc._selection_labels(immutable_labels)!r}'
+                )
+            resolved_from_live = tc.resolve(
+                live_labels, 'merge_group', validated_plan['sha'], validated_plan['version']
+            )
+            if (resolved_from_live['selected'] != validated_plan['selected']
+                    or resolved_from_live['profile'] != validated_plan['profile']):
+                raise AttestationError(
+                    'executed_plan_selection_mismatch: merge_group PR labels resolve differently from executed CI plan'
+                )
+            labels = live_labels
+    else:
+        labels = live_labels
+
     merge_group_members = []
-    if run_metadata.get('event') == 'merge_group':
+    if event == 'merge_group':
         for pr in full_prs:
+            pr_labels = sorted({
+                lbl['name']
+                for lbl in pr['labels']
+                if isinstance(lbl, dict) and isinstance(lbl.get('name'), str) and lbl['name']
+            })
             merge_group_members.append({
                 'number': int(pr['number']),
                 'head_sha': (pr.get('head') or {}).get('sha', ''),
                 'head_ref': (pr.get('head') or {}).get('ref', ''),
                 'base_ref': (pr.get('base') or {}).get('ref', ''),
-                'labels': sorted({
-                    lbl['name']
-                    for lbl in pr['labels']
-                    if isinstance(lbl, dict) and isinstance(lbl.get('name'), str) and lbl['name']
-                }),
+                'labels': pr_labels,
             })
     return {
         'pr_numbers': pr_numbers,
@@ -586,11 +925,8 @@ def verify_producing_jobs(jobs_by_attempt, required_job_names, current_attempt):
     return verified_jobs
 
 
-def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
-                                       repository, commit_sha, version,
-                                       required_targets, trusted_orchestration_sha,
-                                       tarball_dir=None, job_id_by_target=None):
-    """Authenticate producing workflow run, referenced workflows, and target artifacts."""
+def validate_producer_run_metadata(run_metadata, repository, *, expected_commit_sha=None):
+    """Authenticate producing workflow run metadata before any candidate checkout or execution."""
     if not isinstance(run_metadata, dict):
         raise AttestationError('run_metadata must be an object')
     run_repo = (run_metadata.get('repository') or {}).get('full_name')
@@ -602,8 +938,11 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
     event = run_metadata.get('event')
     if event not in ALLOWED_PRODUCER_EVENTS:
         raise AttestationError(f'untrusted_producer_event: {event!r} not in {sorted(ALLOWED_PRODUCER_EVENTS)}')
-    if run_metadata.get('head_sha') != commit_sha:
-        raise AttestationError(f"producer head_sha {run_metadata.get('head_sha')!r} != {commit_sha!r}")
+    head_sha = run_metadata.get('head_sha')
+    if not _is_git_sha(head_sha):
+        raise AttestationError(f'invalid producer head_sha: {head_sha!r}')
+    if expected_commit_sha is not None and head_sha != expected_commit_sha:
+        raise AttestationError(f'producer head_sha {head_sha!r} != {expected_commit_sha!r}')
     if run_metadata.get('status') != 'completed' or run_metadata.get('conclusion') != 'success':
         raise AttestationError('producing workflow run did not complete with success')
     run_id = run_metadata.get('id')
@@ -613,7 +952,6 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
     if type(run_attempt) is not int or run_attempt < 1:
         raise AttestationError(f'invalid producing run_attempt: {run_attempt!r}')
 
-    # Authenticate caller workflow and referenced reusable workflow
     caller_path, _, _caller_ref = str(run_metadata.get('path', '')).partition('@')
     if caller_path != CALLER_WORKFLOW_PATH:
         raise AttestationError(
@@ -621,7 +959,7 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
         )
     ref_workflows = run_metadata.get('referenced_workflows') or []
     expected_reusable_canonical = f'{repository}/{REUSABLE_WORKFLOW_PATH}'
-    matched_reusable = False
+    matched_wf_shas = []
     for ref_wf in ref_workflows:
         if not isinstance(ref_wf, dict):
             continue
@@ -634,17 +972,43 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
                 raise AttestationError(
                     f'missing_reusable_workflow_sha: referenced workflow {wf_path!r} missing valid commit sha'
                 )
-            if wf_sha != trusted_orchestration_sha:
-                raise AttestationError(
-                    f'reusable_workflow_sha_mismatch: {wf_sha} != trusted {trusted_orchestration_sha}'
-                )
-            matched_reusable = True
+            matched_wf_shas.append(wf_sha)
         elif canonical.endswith(REUSABLE_WORKFLOW_PATH):
             raise AttestationError(f'foreign_or_spoofed_reusable_workflow: {wf_path!r}')
-    if not matched_reusable:
+    if not matched_wf_shas:
         raise AttestationError(
             f'missing_reusable_workflow: run did not reference trusted {expected_reusable_canonical}'
         )
+    return run_id, run_attempt, event, head_sha, matched_wf_shas
+
+
+def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
+                                       repository, commit_sha, version,
+                                       required_targets, trusted_orchestration_sha,
+                                       tarball_dir=None, artifact_zip_dir=None,
+                                       job_id_by_target=None, repo_root=None,
+                                       orchestration_verifier=None):
+    """Authenticate producing workflow run, referenced workflows, and target artifacts."""
+    run_id, run_attempt, event, _head_sha, matched_wf_shas = validate_producer_run_metadata(
+        run_metadata, repository, expected_commit_sha=commit_sha
+    )
+
+    # For local reusable workflows (`./.github/workflows/validate.yml`), GitHub records
+    # `referenced_workflows[].sha` as the executed workflow commit (PR merge/head or merge_group
+    # SHA), never `main` HEAD. Verify that every executed `wf_sha` has the exact same trusted
+    # orchestration tree (workflows, local composite actions, policy scripts) as `trusted_orchestration_sha`.
+    for wf_sha in matched_wf_shas:
+        if wf_sha == trusted_orchestration_sha:
+            continue
+        if orchestration_verifier is not None:
+            orchestration_verifier(wf_sha, trusted_orchestration_sha)
+        elif repo_root is not None:
+            verify_candidate_orchestration_unchanged(repo_root, wf_sha, trusted_orchestration_sha)
+        else:
+            raise AttestationError(
+                f'reusable_workflow_sha_mismatch: {wf_sha} != trusted {trusted_orchestration_sha} '
+                '(repo_root required to verify executed workflow orchestration tree)'
+            )
 
     # Authenticate target artifacts: unique, unexpired, owned by this exact run_id and head_sha
     tag = 'v' + version
@@ -677,34 +1041,48 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
     if missing_names:
         raise AttestationError(f'missing_target_artifacts: {missing_names}')
 
+    if tarball_dir is None and artifact_zip_dir is None:
+        raise AttestationError(
+            'missing_tarball_dir: extracted tarballs or artifact zips are required; '
+            'never copy outer .zip artifact.digest into inner tarball_sha256'
+        )
+
     verified_artifacts = []
     for name, target in sorted(expected_names.items(), key=lambda pair: pair[1]):
         artifact = matched[name]
         artifact_id = artifact.get('id')
         if type(artifact_id) is not int or artifact_id < 1:
             raise AttestationError(f'invalid artifact_id for {name}')
-        tarball_sha256 = None
-        size_bytes = None
+        api_digest = artifact.get('digest')
+        zip_info = None
+        if artifact_zip_dir is not None:
+            zip_path = Path(artifact_zip_dir) / f'{artifact_id}.zip'
+            zip_info = verify_and_extract_artifact_zip(
+                zip_path, expected_name=name, api_digest=api_digest, dest_dir=None
+            )
+        elif isinstance(api_digest, str) and api_digest:
+            raise AttestationError(
+                f'missing_artifact_zip_dir: artifact {name} carries outer .zip API digest; '
+                'artifact_zip_dir is required to verify the outer .zip before hashing the inner .tar.gz'
+            )
+
         if tarball_dir is not None:
             tarball_path = Path(tarball_dir) / name
             if not tarball_path.is_file():
                 raise AttestationError(f'missing downloaded tarball: {tarball_path}')
             tarball_sha256 = sha256_file(tarball_path)
             size_bytes = tarball_path.stat().st_size
-            api_digest = artifact.get('digest')
-            if isinstance(api_digest, str) and api_digest:
-                expected_api_digest = 'sha256:' + tarball_sha256
-                if api_digest != expected_api_digest and api_digest != tarball_sha256:
+            if zip_info is not None:
+                if tarball_sha256 != zip_info['tarball_sha256'] or size_bytes != zip_info['size_bytes']:
                     raise AttestationError(
-                        f'tarball_digest_mismatch: {name} disk sha256 {tarball_sha256} != API {api_digest}'
+                        f'tarball_digest_mismatch: {name} disk sha256 {tarball_sha256} '
+                        f"(size {size_bytes}) != verified zip member {zip_info['tarball_sha256']} "
+                        f"(size {zip_info['size_bytes']})"
                     )
         else:
-            api_digest = artifact.get('digest', '')
-            if api_digest.startswith('sha256:'):
-                tarball_sha256 = api_digest[len('sha256:'):]
-            else:
-                tarball_sha256 = api_digest
-            size_bytes = artifact.get('size_in_bytes')
+            tarball_sha256 = zip_info['tarball_sha256']
+            size_bytes = zip_info['size_bytes']
+
         if not _is_hex64(tarball_sha256):
             raise AttestationError(f'invalid tarball_sha256 for {name}: {tarball_sha256!r}')
         if type(size_bytes) is not int or size_bytes < 1:
@@ -765,7 +1143,8 @@ def verify_attestation_signature(attestation_path, public_key_path, sig_path=Non
 def issue_attestation(*, repository, run_metadata, jobs_by_attempt, required_job_names,
                       artifacts_metadata, qualification_identity,
                       trusted_orchestration_sha, orchestration_tree_digest,
-                      tarball_dir=None, job_id_by_target=None,
+                      tarball_dir=None, artifact_zip_dir=None, job_id_by_target=None,
+                      repo_root=None, orchestration_verifier=None,
                       revocation_epoch=DEFAULT_REVOCATION_EPOCH,
                       ttl_hours=DEFAULT_ATTESTATION_TTL_HOURS,
                       clock=utc_now):
@@ -794,7 +1173,10 @@ def issue_attestation(*, repository, run_metadata, jobs_by_attempt, required_job
         required_targets=qid['required_targets'],
         trusted_orchestration_sha=trusted_orchestration_sha,
         tarball_dir=tarball_dir,
+        artifact_zip_dir=artifact_zip_dir,
         job_id_by_target=job_id_by_target,
+        repo_root=repo_root,
+        orchestration_verifier=orchestration_verifier,
     )
     producing_jobs = verify_producing_jobs(jobs_by_attempt, required_job_names, run_attempt)
 
@@ -904,13 +1286,19 @@ def validate_attestation_structure(statement):
 
 
 def verify_attestation(statement, *, remote_tag_binding, final_tagged_plan,
-                       expected_repository, expected_trusted_orchestration_sha,
-                       expected_orchestration_digest,
+                       expected_repository, expected_orchestration_digest,
+                       expected_trusted_orchestration_sha=None,
+                       require_exact_orchestration_sha=False,
                        expected_harness_digest=None, expected_devrec_digest=None,
                        expected_targets=None, min_revocation_epoch=DEFAULT_REVOCATION_EPOCH,
                        required_platforms=tc.REQUIRED_RELEASE_PLATFORMS,
                        clock=utc_now):
-    """Fail-closed verification of an af.release-validation-attestation/1 statement for release reuse."""
+    """Fail-closed verification of an af.release-validation-attestation/1 statement for release reuse.
+
+    Verifies `orchestration_tree_digest` against the current trusted `main` revision rather than
+    requiring pre-merge `trusted_orchestration_sha` to equal post-merge `main` HEAD, because
+    landing the release PR advances `main` even when no orchestration files changed.
+    """
     reasons = []
 
     def refuse(code, detail):
@@ -941,7 +1329,9 @@ def verify_attestation(statement, *, remote_tag_binding, final_tagged_plan,
         return refuse('attestation_expired', f"expired at {statement['expires_at']}")
     if parse_iso(statement['issued_at']) > now + dt.timedelta(minutes=5):
         return refuse('attestation_future_issued', f"issued_at {statement['issued_at']} is in the future")
-    if statement['trusted_orchestration_sha'] != expected_trusted_orchestration_sha:
+    if (require_exact_orchestration_sha
+            and expected_trusted_orchestration_sha is not None
+            and statement['trusted_orchestration_sha'] != expected_trusted_orchestration_sha):
         return refuse(
             'untrusted_orchestration_sha',
             f"{statement['trusted_orchestration_sha']} != {expected_trusted_orchestration_sha}",
@@ -1070,15 +1460,18 @@ def download_verified_artifacts(*, attestation_path, signature_path, public_key_
             fetch(repository, artifact_id, zip_path)
             if not zip_path.is_file():
                 raise AttestationError(f'artifact_download_missing: {zip_path}')
-            with zipfile.ZipFile(zip_path) as zf:
-                members = [m for m in zf.namelist() if not m.endswith('/')]
-                if members != [name]:
-                    raise AttestationError(
-                        f'unexpected_artifact_layout: artifact {artifact_id} has members '
-                        f'{members!r}, expected [{name!r}]'
-                    )
-                dest = out_dir / name
-                dest.write_bytes(zf.read(name))
+            try:
+                with zipfile.ZipFile(zip_path) as zf:
+                    members = [m for m in zf.namelist() if not m.endswith('/')]
+                    if members != [name]:
+                        raise AttestationError(
+                            f'unexpected_artifact_layout: artifact {artifact_id} has members '
+                            f'{members!r}, expected [{name!r}]'
+                        )
+                    dest = out_dir / name
+                    dest.write_bytes(zf.read(name))
+            except zipfile.BadZipFile as error:
+                raise AttestationError(f'corrupt_artifact_zip: {zip_path.name}: {error}') from None
             actual_sha256 = sha256_file(dest)
             actual_size = dest.stat().st_size
             if actual_sha256 != artifact['tarball_sha256']:
@@ -1124,6 +1517,13 @@ def main(argv=None):
     harness.add_argument('--cli-root', default='')
     harness.add_argument('--pr-base', default='')
 
+    val_prod = sub.add_parser('validate-producer')
+    val_prod.add_argument('--repository', required=True)
+    val_prod.add_argument('--run-metadata', required=True)
+    val_prod.add_argument('--trusted-orchestration-sha', default='')
+    val_prod.add_argument('--repo-root', default=str(ROOT))
+    val_prod.add_argument('--metadata-only', action='store_true')
+
     iss = sub.add_parser('issue')
     iss.add_argument('--repository', required=True)
     iss.add_argument('--run-metadata', required=True)
@@ -1134,11 +1534,17 @@ def main(argv=None):
     iss.add_argument('--trusted-orchestration-sha', required=True)
     iss.add_argument('--repo-root', default=str(ROOT))
     iss.add_argument('--tarball-dir', default='')
+    iss.add_argument('--artifact-zip-dir', default='')
     iss.add_argument('--job-id-by-target', default='')
     iss.add_argument('--revocation-epoch', type=int, default=DEFAULT_REVOCATION_EPOCH)
     iss.add_argument('--ttl-hours', type=int, default=DEFAULT_ATTESTATION_TTL_HOURS)
     iss.add_argument('--minisign-key', default='')
     iss.add_argument('--output', required=True)
+
+    sgn = sub.add_parser('sign')
+    sgn.add_argument('--attestation', required=True)
+    sgn.add_argument('--minisign-key', required=True)
+    sgn.add_argument('--signature-output', default='')
 
     ver = sub.add_parser('verify')
     ver.add_argument('--attestation', required=True)
@@ -1182,6 +1588,50 @@ def main(argv=None):
         print(digest)
         return 0
 
+    if args.command == 'validate-producer':
+        run_meta = json.loads(Path(args.run_metadata).read_text(encoding='utf-8'))
+        run_id, run_attempt, event, head_sha, wf_shas = validate_producer_run_metadata(
+            run_meta, args.repository
+        )
+        if args.metadata_only:
+            print(json.dumps({
+                'run_id': run_id,
+                'run_attempt': run_attempt,
+                'event': event,
+                'head_sha': head_sha,
+                'referenced_workflow_shas': wf_shas,
+            }, indent=2, sort_keys=True))
+            return 0
+        if not args.trusted_orchestration_sha:
+            raise AttestationError('--trusted-orchestration-sha is required unless --metadata-only is set')
+        digest, _ = verify_candidate_orchestration_unchanged(
+            args.repo_root, head_sha, args.trusted_orchestration_sha
+        )
+        for wf_sha in wf_shas:
+            if wf_sha != args.trusted_orchestration_sha and wf_sha != head_sha:
+                verify_candidate_orchestration_unchanged(
+                    args.repo_root, wf_sha, args.trusted_orchestration_sha
+                )
+        print(json.dumps({
+            'run_id': run_id,
+            'run_attempt': run_attempt,
+            'event': event,
+            'head_sha': head_sha,
+            'referenced_workflow_shas': wf_shas,
+            'orchestration_tree_digest': digest,
+        }, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == 'sign':
+        att_path = Path(args.attestation)
+        statement = json.loads(att_path.read_text(encoding='utf-8'))
+        validate_attestation_structure(statement)
+        sig_path = sign_attestation_file(
+            att_path, args.minisign_key, sig_path=args.signature_output or None
+        )
+        print(json.dumps({'attestation': str(att_path), 'signature': str(sig_path)}, sort_keys=True))
+        return 0
+
     if args.command == 'issue':
         qid = json.loads(Path(args.qualification_identity).read_text(encoding='utf-8'))
         digest, _ = verify_candidate_orchestration_unchanged(
@@ -1204,7 +1654,9 @@ def main(argv=None):
             trusted_orchestration_sha=args.trusted_orchestration_sha,
             orchestration_tree_digest=digest,
             tarball_dir=args.tarball_dir or None,
+            artifact_zip_dir=args.artifact_zip_dir or None,
             job_id_by_target=job_id_map,
+            repo_root=args.repo_root,
             revocation_epoch=args.revocation_epoch,
             ttl_hours=args.ttl_hours,
         )

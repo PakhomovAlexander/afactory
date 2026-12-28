@@ -1,5 +1,5 @@
 {
-  "$id": "urn:af:schema:test-class-receipt:3",
+  "$id": "urn:af:schema:test-class-receipt:4",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -149,7 +149,7 @@
           ]
         },
         "schema": {
-          "const": "af.test-plan/3"
+          "const": "af.test-plan/4"
         },
         "selected": {
           "items": {
@@ -194,7 +194,7 @@
       "type": "string"
     },
     "schema": {
-      "const": "af.test-class-receipt/3"
+      "const": "af.test-class-receipt/4"
     },
     "status": {
       "const": "success"

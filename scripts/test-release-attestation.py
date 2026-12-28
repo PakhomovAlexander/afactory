@@ -120,6 +120,8 @@ class FakeGraphQLGitHub:
                 self.refs[ref_name] = variables['oid']
                 return {'data': {'createRef': {'ref': {'name': ref_name, 'target': {'oid': variables['oid']}}}}}
             if 'UpdateReleaseStateRefCAS' in query:
+                if '$refName: GitRefname!' not in query:
+                    return {'errors': [{'message': 'Variable $refName of type String! used in position expecting type GitRefname!'}]}
                 ref_name = variables['refName']
                 expected = variables['beforeOid']
                 after = variables['afterOid']
@@ -177,6 +179,8 @@ class TestReleaseQueueGraphQLCAS(unittest.TestCase):
         update_calls = [c for c in graphql_calls if 'updateRefs' in c['query']]
         self.assertGreaterEqual(len(update_calls), 2)
         for call in update_calls:
+            self.assertIn('$refName: GitRefname!', call['query'])
+            self.assertNotIn('$refName: String!', call['query'])
             self.assertIn('beforeOid', call['query'])
             self.assertEqual(call['variables']['beforeOid'], first_oid)
             self.assertEqual(call['variables']['refName'], rq.STATE_REF)
@@ -185,6 +189,49 @@ class TestReleaseQueueGraphQLCAS(unittest.TestCase):
         chain = backend.verify_chain()
         self.assertEqual(len(chain), 2)
         self.assertEqual(chain[1], first_oid)
+
+    def test_graphql_operations_match_github_schema_input_types(self):
+        import re
+
+        def parse_declared_vars(query):
+            match = re.search(r'(?:query|mutation)\s+\w+\s*\(([^)]+)\)', query)
+            self.assertIsNotNone(match, f'missing operation signature in {query!r}')
+            declared = {}
+            for item in match.group(1).split(','):
+                var_name, var_type = [part.strip() for part in item.split(':', 1)]
+                declared[var_name] = var_type
+            return declared
+
+        # GitHub GraphQL schema types:
+        # - Repository.ref(qualifiedName: String!)
+        # - CreateRefInput(repositoryId: ID!, name: String!, oid: GitObjectID!)
+        # - UpdateRefsInput(repositoryId: ID!) + RefUpdate(name: GitRefname!, afterOid: GitObjectID!, beforeOid: GitObjectID)
+        self.assertEqual(
+            parse_declared_vars(rq.GRAPHQL_GET_STATE_QUERY),
+            {'$owner': 'String!', '$name': 'String!', '$refName': 'String!'},
+        )
+        self.assertEqual(
+            parse_declared_vars(rq.GRAPHQL_CREATE_REF_MUTATION),
+            {'$repositoryId': 'ID!', '$refName': 'String!', '$oid': 'GitObjectID!'},
+        )
+        self.assertEqual(
+            parse_declared_vars(rq.GRAPHQL_UPDATE_REFS_CAS_MUTATION),
+            {
+                '$repositoryId': 'ID!',
+                '$refName': 'GitRefname!',
+                '$afterOid': 'GitObjectID!',
+                '$beforeOid': 'GitObjectID!',
+            },
+        )
+        # Ensure FakeGraphQLGitHub rejects the broken `$refName: String!` declaration.
+        fake = FakeGraphQLGitHub()
+        bad_query = rq.GRAPHQL_UPDATE_REFS_CAS_MUTATION.replace('$refName: GitRefname!', '$refName: String!')
+        bad_resp = fake('POST', 'graphql', {
+            'query': bad_query,
+            'variables': rq.build_update_refs_cas_variables('R_1', rq.STATE_REF, SHA_B, SHA_A),
+        })
+        self.assertIn('errors', bad_resp)
+        self.assertIn('GitRefname!', bad_resp['errors'][0]['message'])
 
     def test_local_git_backend_real_cas_contention_and_single_parent_chain(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -388,6 +435,83 @@ class TestReleaseQueueGraphQLCAS(unittest.TestCase):
         )
         self.assertTrue(v_main_race['duplicate_intent_trigger'])
         self.assertEqual(v_main_race['authoritative_run_id'], '1003')
+
+        # 6. Completed intent MUST NEVER be re-claimed even when previous run is inactive!
+        intent_id = v_main['intent_id']
+        lease = queue.acquire_lease('release-pin-1003-1', intent_id)['lease']
+        queue.transition_intent(
+            intent_id, 'Completed',
+            holder_id=lease['holder_id'], fencing_epoch=lease['fencing_epoch'],
+            lease_token=lease['lease_token'], note='pin PR opened',
+        )
+        queue.release_lease(lease['holder_id'], lease['fencing_epoch'], lease['lease_token'])
+        oid_before = fake.refs[rq.STATE_REF]
+        v_after_completed = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.10', SHA_A, '1005', 'push_tag', repository=REPO, version='0.16.0-rc.10',
+            active_run_checker=lambda _run_id: False,
+        )
+        self.assertTrue(v_after_completed['duplicate_intent_trigger'])
+        self.assertEqual(v_after_completed['reason'], 'intent_already_completed')
+        self.assertEqual(v_after_completed['authoritative_run_id'], '1003')
+        self.assertEqual(fake.refs[rq.STATE_REF], oid_before)
+        _, _, intents_after = queue.read_snapshot()
+        self.assertEqual(intents_after[intent_id]['state'], 'Completed')
+        self.assertEqual(intents_after[intent_id]['active_run']['run_id'], '1003')
+
+    def test_cli_full_release_lifecycle_transitions_out_of_tagging_to_completed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp) / 'state.git'
+            subprocess.run(['git', 'init', '--bare', '-q', str(bare)], check=True)
+            lease_file = Path(tmp) / 'lease.json'
+            gh_out = Path(tmp) / 'github_output'
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), '--repo', REPO, 'dedup-trigger',
+                '--tag', 'v0.16.0-rc.10', '--sha', SHA_A, '--run-id', '7001',
+                '--event', 'push_main', '--version', '0.16.0-rc.10',
+                '--github-output', str(gh_out),
+            ]), 0)
+            out_map = dict(line.split('=', 1) for line in gh_out.read_text(encoding='utf-8').splitlines())
+            self.assertEqual(out_map['duplicate_intent_trigger'], 'false')
+            intent_id = out_map['intent_id']
+
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'acquire-lease',
+                '--holder-id', 'release-resolve-7001-1', '--intent-id', intent_id,
+                '--lease-file', str(lease_file),
+            ]), 0)
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'mark-operation',
+                '--lease-file', str(lease_file), '--effect', 'tag', '--status', 'completed', '--sha', SHA_A,
+            ]), 0)
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'transition',
+                '--lease-file', str(lease_file), '--state', 'Qualifying', '--peeled-tag-sha', SHA_A,
+            ]), 0)
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'heartbeat', '--lease-file', str(lease_file),
+            ]), 0)
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'transition',
+                '--lease-file', str(lease_file), '--state', 'Published',
+            ]), 0)
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'mark-operation',
+                '--lease-file', str(lease_file), '--effect', 'pin_pr', '--status', 'completed', '--pr-number', '1499',
+            ]), 0)
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'transition',
+                '--lease-file', str(lease_file), '--state', 'Completed',
+            ]), 0)
+            self.assertEqual(rq.main([
+                '--local-git', str(bare), 'release-lease', '--lease-file', str(lease_file),
+            ]), 0)
+
+            queue = rq.ReleaseQueue(rq.LocalGitStateBackend(bare))
+            _, lease, intents = queue.read_snapshot()
+            self.assertFalse(lease['active'])
+            self.assertEqual(intents[intent_id]['state'], 'Completed')
+            self.assertEqual(intents[intent_id]['operations']['tag']['status'], 'completed')
+            self.assertEqual(intents[intent_id]['operations']['pin_pr']['number'], 1499)
 
     def test_reconcile_noop_skips_write_and_cas_retry_does_not_duplicate_actions(self):
         fake = FakeGraphQLGitHub()
@@ -668,8 +792,11 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         return repo, git, trusted_sha, candidate_sha, candidate_tree
 
     def _producer_inputs(self, tmp_dir, *, trusted_sha, candidate_sha, candidate_tree, version='0.16.0-rc.10'):
+        import zipfile
         tar_dir = Path(tmp_dir) / 'tarballs'
         tar_dir.mkdir(exist_ok=True)
+        zip_dir = Path(tmp_dir) / 'zips'
+        zip_dir.mkdir(exist_ok=True)
         tag = 'v' + version
         artifacts_meta = []
         job_id_by_target = {}
@@ -683,7 +810,11 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             name = f'af-{tag}-{target}.tar.gz'
             body = f'binary payload for {target}\n'.encode('utf-8')
             (tar_dir / name).write_bytes(body)
-            sha = hashlib.sha256(body).hexdigest()
+            artifact_id = 8000 + idx
+            zip_path = zip_dir / f'{artifact_id}.zip'
+            with zipfile.ZipFile(zip_path, 'w') as zf:
+                zf.writestr(name, body)
+            outer_zip_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
             jid = 5100 + idx
             job_id_by_target[target] = jid
             jobs.append({
@@ -693,12 +824,13 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 'conclusion': 'success',
                 'labels': ['self-hosted', 'macOS', 'ARM64', 'macos-release'] if 'darwin' in target else ['ubuntu-24.04-8core'],
             })
+            # Match real GitHub Actions v4+ API: digest and size_in_bytes describe the OUTER .zip!
             artifacts_meta.append({
-                'id': 8000 + idx,
+                'id': artifact_id,
                 'name': name,
                 'expired': False,
-                'size_in_bytes': len(body),
-                'digest': 'sha256:' + sha,
+                'size_in_bytes': zip_path.stat().st_size,
+                'digest': 'sha256:' + outer_zip_sha,
                 'workflow_run': {'id': 90001, 'head_sha': candidate_sha},
             })
 
@@ -709,11 +841,14 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             'status': 'completed',
             'conclusion': 'success',
             'head_sha': candidate_sha,
+            'head_branch': 'release/' + tag,
             'path': '.github/workflows/ci.yml',
             'repository': {'full_name': REPO},
             'head_repository': {'full_name': REPO},
+            # Real GitHub records local reusable `./.github/workflows/validate.yml` with the
+            # executed commit SHA (candidate_sha / PR merge commit), NOT main HEAD (trusted_sha).
             'referenced_workflows': [
-                {'path': f'{REPO}/.github/workflows/validate.yml@refs/heads/main', 'sha': trusted_sha},
+                {'path': f'{REPO}/.github/workflows/validate.yml@refs/pull/1475/merge', 'sha': candidate_sha},
             ],
         }
         plan = tc.resolve([], 'release_pr', candidate_sha, version)
@@ -759,14 +894,14 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         }
         final_plan = tc.resolve([], 'tagged_release_pr', candidate_sha, version)
         required_jobs = [j['name'] for j in jobs]
-        return run_meta, {1: jobs}, required_jobs, artifacts_meta, job_id_by_target, tar_dir, qid, tag_binding, final_plan
+        return run_meta, {1: jobs}, required_jobs, artifacts_meta, job_id_by_target, tar_dir, zip_dir, qid, tag_binding, final_plan
 
     def test_end_to_end_issue_minisign_sign_and_verify_passes(self):
         if shutil.which('minisign') is None:
             self.skipTest('minisign not installed')
         with tempfile.TemporaryDirectory() as tmp:
-            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
-            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, tag_binding, final_plan = (
+            repo, git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, tag_binding, final_plan = (
                 self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
             )
             orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
@@ -780,8 +915,15 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 trusted_orchestration_sha=trusted_sha,
                 orchestration_tree_digest=orch_digest,
                 tarball_dir=tar_dir,
+                artifact_zip_dir=zip_dir,
                 job_id_by_target=job_map,
+                repo_root=repo,
             )
+            # Statement MUST record inner .tar.gz SHA-256 and byte length, never outer .zip digest/size.
+            for art in statement['artifacts']:
+                disk_tar = tar_dir / art['name']
+                self.assertEqual(art['tarball_sha256'], ra.sha256_file(disk_tar))
+                self.assertEqual(art['size_bytes'], disk_tar.stat().st_size)
 
             # Generate ephemeral minisign keypair and verify CLI end-to-end.
             sec_key = Path(tmp) / 'attest.key'
@@ -798,6 +940,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             binding_path.write_text(json.dumps(tag_binding), encoding='utf-8')
             plan_path.write_text(json.dumps(final_plan), encoding='utf-8')
 
+            # Simulate post-merge verification when main has advanced past pre-merge trusted_sha
+            # (candidate_sha != trusted_sha) while orchestration tree digest stays identical!
             rc = ra.main([
                 'verify',
                 '--attestation', str(att_path),
@@ -806,13 +950,35 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 '--remote-tag-binding', str(binding_path),
                 '--final-tagged-plan', str(plan_path),
                 '--repository', REPO,
-                '--trusted-orchestration-sha', trusted_sha,
+                '--trusted-orchestration-sha', candidate_sha,
                 '--repo-root', str(repo),
                 '--github-output', str(out_path),
                 '--strict',
             ])
             self.assertEqual(rc, 0)
             self.assertIn('reuse_attested=true', out_path.read_text(encoding='utf-8'))
+
+            # Negative: if main later mutates an orchestration file, post-merge verify MUST fail closed!
+            (repo / '.github/workflows/validate.yml').write_text('name: Mutated Validate\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-qm', 'mutate orchestration on main')
+            mutated_main_sha = git('rev-parse', 'HEAD')
+            out_path_mut = Path(tmp) / 'github_output_mut'
+            rc_mut = ra.main([
+                'verify',
+                '--attestation', str(att_path),
+                '--signature', str(sig_path),
+                '--public-key', str(pub_key),
+                '--remote-tag-binding', str(binding_path),
+                '--final-tagged-plan', str(plan_path),
+                '--repository', REPO,
+                '--trusted-orchestration-sha', mutated_main_sha,
+                '--repo-root', str(repo),
+                '--github-output', str(out_path_mut),
+                '--strict',
+            ])
+            self.assertEqual(rc_mut, 1)
+            self.assertIn('reuse_attested=false', out_path_mut.read_text(encoding='utf-8'))
 
             # Negative: tamper 1 byte of signed attestation -> CLI verify fails closed!
             att_path.write_text(att_path.read_text(encoding='utf-8') + ' ', encoding='utf-8')
@@ -825,7 +991,7 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 '--remote-tag-binding', str(binding_path),
                 '--final-tagged-plan', str(plan_path),
                 '--repository', REPO,
-                '--trusted-orchestration-sha', trusted_sha,
+                '--trusted-orchestration-sha', candidate_sha,
                 '--repo-root', str(repo),
                 '--github-output', str(out_path2),
                 '--strict',
@@ -871,8 +1037,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
 
     def test_substituted_producer_fork_workflow_artifact_and_tarball_tamper_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
-            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+            repo, git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, _, _ = (
                 self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
             )
             orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
@@ -884,7 +1050,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=bad_run, jobs_by_attempt=jobs_by_attempt,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
             # 2. Fork PR producer
@@ -894,7 +1061,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=fork_run, jobs_by_attempt=jobs_by_attempt,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
             # 3. Substituted caller workflow
@@ -904,7 +1072,29 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=bad_wf_run, jobs_by_attempt=jobs_by_attempt,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+                )
+
+            # 3b. Executed reusable workflow commit (wf_sha) altered validate.yml -> rejected!
+            (repo / '.github/workflows/validate.yml').write_text('name: Tampered Validate\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-qm', 'tamper reusable workflow')
+            tampered_wf_sha = git('rev-parse', 'HEAD')
+            tampered_wf_run = dict(
+                run_meta,
+                referenced_workflows=[{
+                    'path': f'{REPO}/.github/workflows/validate.yml@refs/pull/1475/merge',
+                    'sha': tampered_wf_sha,
+                }],
+            )
+            with self.assertRaisesRegex(ra.AttestationError, 'untrusted_orchestration_mutation'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=tampered_wf_run, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
             # 4. Artifact substituted from a different workflow run ID
@@ -915,24 +1105,203 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
                     required_job_names=req_jobs, artifacts_metadata=bad_artifacts,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
-            # 5. Tampered tarball bytes on disk relative to API digest
+            # 5a. Missing tarball_dir and artifact_zip_dir MUST fail closed (never copy outer .zip digest!)
+            with self.assertRaisesRegex(ra.AttestationError, 'missing_tarball_dir'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=None,
+                    artifact_zip_dir=None, job_id_by_target=job_map, repo_root=repo,
+                )
+
+            # 5b. Tampered extracted tarball bytes on disk relative to verified zip member
             first_tar = tar_dir / artifacts_meta[0]['name']
+            orig_bytes = first_tar.read_bytes()
             first_tar.write_bytes(b'corrupted bytes')
             with self.assertRaisesRegex(ra.AttestationError, 'tarball_digest_mismatch'):
                 ra.issue_attestation(
                     repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
+            first_tar.write_bytes(orig_bytes)
+
+            # 5c. Tampered outer .zip relative to GitHub API artifact.digest -> rejected!
+            first_zip = zip_dir / f"{artifacts_meta[0]['id']}.zip"
+            first_zip.write_bytes(b'corrupted outer zip')
+            with self.assertRaisesRegex(ra.AttestationError, 'artifact_zip_digest_mismatch'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+                )
+
+    def test_synthetic_pr_merge_wf_sha_and_post_merge_main_advance_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            # Advance main with an unrelated non-orchestration commit, then create a 2-parent
+            # synthetic PR merge commit (distinct from both trusted_sha and candidate_sha).
+            git('checkout', '-q', '-b', 'main-advance', trusted_sha)
+            (repo / 'README.md').write_text('post-base main commit\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-qm', 'main advance without orchestration change')
+            main_advanced_sha = git('rev-parse', 'HEAD')
+            git('merge', '--no-ff', '-qm', 'synthetic PR merge commit', candidate_sha)
+            synth_merge_sha = git('rev-parse', 'HEAD')
+            self.assertNotEqual(synth_merge_sha, trusted_sha)
+            self.assertNotEqual(synth_merge_sha, candidate_sha)
+
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, tag_binding, final_plan = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            run_meta_synth = dict(
+                run_meta,
+                referenced_workflows=[{
+                    'path': f'{REPO}/.github/workflows/validate.yml@refs/pull/1475/merge',
+                    'sha': synth_merge_sha,
+                }],
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+
+            # Issuance succeeds with wf_sha == synth_merge_sha (!= trusted_sha, != candidate_sha).
+            statement = ra.issue_attestation(
+                repository=REPO, run_metadata=run_meta_synth, jobs_by_attempt=jobs_by_attempt,
+                required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+            )
+
+            # validate-producer CLI succeeds on synthetic merge wf_sha.
+            run_json = Path(tmp) / 'run.json'
+            run_json.write_text(json.dumps(run_meta_synth), encoding='utf-8')
+            rc_val = ra.main([
+                'validate-producer',
+                '--repository', REPO,
+                '--run-metadata', str(run_json),
+                '--trusted-orchestration-sha', trusted_sha,
+                '--repo-root', str(repo),
+            ])
+            self.assertEqual(rc_val, 0)
+
+            # Unfetched/unknown wf_sha MUST fail closed with uninspectable_orchestration_commit.
+            unknown_wf_run = dict(
+                run_meta,
+                referenced_workflows=[{
+                    'path': f'{REPO}/.github/workflows/validate.yml@refs/pull/1475/merge',
+                    'sha': 'f' * 40,
+                }],
+            )
+            with self.assertRaisesRegex(ra.AttestationError, 'uninspectable_orchestration_commit'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=unknown_wf_run, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+                )
+
+            # Post-merge verification succeeds when main advanced to main_advanced_sha != trusted_sha
+            # with identical orchestration_tree_digest, and fails if orchestration later drifts.
+            post_digest, _ = ra.compute_git_orchestration_digest(repo, main_advanced_sha)
+            verdict_ok = ra.verify_attestation(
+                statement, remote_tag_binding=tag_binding, final_tagged_plan=final_plan,
+                expected_repository=REPO, expected_trusted_orchestration_sha=main_advanced_sha,
+                expected_orchestration_digest=post_digest,
+            )
+            self.assertTrue(verdict_ok['reuse_attested'], verdict_ok)
+
+            verdict_drift = ra.verify_attestation(
+                statement, remote_tag_binding=tag_binding, final_tagged_plan=final_plan,
+                expected_repository=REPO, expected_trusted_orchestration_sha=main_advanced_sha,
+                expected_orchestration_digest='sha256:' + '9' * 64,
+            )
+            self.assertFalse(verdict_drift['reuse_attested'])
+            self.assertTrue(any('orchestration_digest_mismatch' in r for r in verdict_drift['reasons']))
+
+    def test_artifact_zip_only_mode_hashes_inner_tarball_and_rejects_corrupt_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, _, _ = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+
+            # Passing tarball_dir=None with artifact_zip_dir verifies outer .zip digest and
+            # computes tarball_sha256/size_bytes strictly from extracted inner .tar.gz!
+            statement = ra.issue_attestation(
+                repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                orchestration_tree_digest=orch_digest, tarball_dir=None,
+                artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+            )
+            meta_by_name = {a['name']: a for a in artifacts_meta}
+            for art in statement['artifacts']:
+                disk_tar = tar_dir / art['name']
+                api_art = meta_by_name[art['name']]
+                self.assertEqual(art['tarball_sha256'], ra.sha256_file(disk_tar))
+                self.assertEqual(art['size_bytes'], disk_tar.stat().st_size)
+                self.assertNotEqual('sha256:' + art['tarball_sha256'], api_art['digest'])
+                self.assertNotEqual(art['size_bytes'], api_art['size_in_bytes'])
+
+            # Corrupt zip bytes even with matching outer API digest MUST fail closed with corrupt_artifact_zip.
+            corrupt_path = zip_dir / f"{artifacts_meta[0]['id']}.zip"
+            corrupt_bytes = b'not a valid zip archive'
+            corrupt_path.write_bytes(corrupt_bytes)
+            bad_meta = [dict(a) for a in artifacts_meta]
+            bad_meta[0] = dict(bad_meta[0], digest='sha256:' + hashlib.sha256(corrupt_bytes).hexdigest())
+            with self.assertRaisesRegex(ra.AttestationError, 'corrupt_artifact_zip'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=bad_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=None,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+                )
+
+    def test_validate_producer_metadata_only_blocks_forks_before_git_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_json = Path(tmp) / 'run.json'
+            valid_run = {
+                'id': 90001,
+                'run_attempt': 1,
+                'event': 'pull_request',
+                'status': 'completed',
+                'conclusion': 'success',
+                'head_sha': SHA_A,
+                'path': '.github/workflows/ci.yml',
+                'repository': {'full_name': REPO},
+                'head_repository': {'full_name': REPO},
+                'referenced_workflows': [
+                    {'path': f'{REPO}/.github/workflows/validate.yml@refs/pull/1475/merge', 'sha': SHA_B},
+                ],
+            }
+            run_json.write_text(json.dumps(valid_run), encoding='utf-8')
+            # Valid metadata succeeds without requiring any git repo or trusted SHA.
+            self.assertEqual(
+                ra.main(['validate-producer', '--metadata-only', '--repository', REPO, '--run-metadata', str(run_json)]),
+                0,
+            )
+            # Fork PR metadata fails closed immediately before any git fetch.
+            fork_run = dict(valid_run, head_repository={'full_name': 'attacker/afactory'})
+            run_json.write_text(json.dumps(fork_run), encoding='utf-8')
+            with self.assertRaisesRegex(ra.AttestationError, 'untrusted_fork_producer'):
+                ra.main(['validate-producer', '--metadata-only', '--repository', REPO, '--run-metadata', str(run_json)])
 
     def test_forged_same_name_job_superseded_attempt_and_untrusted_runner_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
-            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, _, _ = (
                 self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
             )
             orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
@@ -944,7 +1313,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=run_meta, jobs_by_attempt=dup_jobs,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
             # 2. Attempt 1 succeeded, attempt 2 same job failed -> B4 attempt-ledger invalidates attempt 1!
@@ -958,7 +1328,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=run_attempt2, jobs_by_attempt=jobs_attempt2,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
             # 3. Untrusted runner label (e.g., self-hosted without macos-release or untrusted macos-pr)
@@ -970,13 +1341,14 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                             repository=REPO, run_metadata=run_meta, jobs_by_attempt=bad_jobs,
                             required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                             qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                            orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                            orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                            artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                         )
 
     def test_expired_and_revoked_attestation_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
-            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, tag_binding, final_plan = (
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, tag_binding, final_plan = (
                 self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
             )
             orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
@@ -985,7 +1357,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
                 required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                 qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 revocation_epoch=1, ttl_hours=2, clock=clock,
             )
 
@@ -1032,24 +1405,37 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             self.assertEqual(recorded['argv'], ['harness-digest', '--preflight'])
             self.assertEqual(recorded['exact_env'], 'true')
 
-            # Separate trusted --cli-root inspecting candidate --root passes --root explicitly.
+            # Separate trusted --cli-root inspecting candidate --root runs with cwd=cli_root
+            # and scrubs signing keys, GH_TOKEN, and OIDC request env vars!
+            from unittest import mock
             candidate_root = Path(tmp) / 'candidate-wt'
             candidate_root.mkdir()
             cli.write_text(
                 'import json, os, sys\n'
                 'from pathlib import Path\n'
                 f'Path({str(log_file)!r}).write_text(json.dumps({{"argv": sys.argv[1:], '
-                '"exact_env": os.environ.get("AF_HARNESS_EXACT_RELEASE")}))\n'
+                '"cwd": os.getcwd(), '
+                '"exact_env": os.environ.get("AF_HARNESS_EXACT_RELEASE"), '
+                '"leaked": [k for k in ("MINISIGN_SECRET_KEY", "GH_TOKEN", "GITHUB_TOKEN", '
+                '"ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL") if k in os.environ]}))\n'
                 'assert "--exact" not in sys.argv\n'
                 'assert sys.argv[1:4] == ["harness-digest", "--preflight", "--root"]\n'
                 'assert os.environ.get("AF_HARNESS_EXACT_RELEASE") == "true"\n'
                 f'print({HARNESS_DIGEST!r})\n',
                 encoding='utf-8',
             )
-            digest2 = ra.verify_exact_harness(candidate_root, cli_root=fake_root)
+            with mock.patch.dict(os.environ, {
+                'MINISIGN_SECRET_KEY': 'untrusted-secret-must-not-leak',
+                'GH_TOKEN': 'ghs_secret_must_not_leak',
+                'ACTIONS_ID_TOKEN_REQUEST_TOKEN': 'oidc_token_must_not_leak',
+                'ACTIONS_ID_TOKEN_REQUEST_URL': 'https://oidc.example/token',
+            }):
+                digest2 = ra.verify_exact_harness(candidate_root, cli_root=fake_root)
             self.assertEqual(digest2, HARNESS_DIGEST)
             recorded2 = json.loads(log_file.read_text(encoding='utf-8'))
             self.assertEqual(recorded2['argv'], ['harness-digest', '--preflight', '--root', str(candidate_root.resolve())])
+            self.assertEqual(Path(recorded2['cwd']).resolve(), fake_root.resolve())
+            self.assertEqual(recorded2['leaked'], [])
 
     def test_derive_producer_job_inputs_retains_failed_jobs_and_maps_targets(self):
         jobs_by_attempt = {
@@ -1251,38 +1637,166 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         # GitHub's GET /actions/runs/{id} returns pull_requests stubs WITHOUT `labels`.
         calls = []
 
+        def pr_payload(num, *, labels, head_sha=SHA_A, head_ref='release/v0.16.0-rc.10',
+                       base_ref='main', head_repo=REPO, base_repo=REPO):
+            return {
+                'number': num,
+                'labels': [{'name': lbl} for lbl in labels],
+                'head': {'sha': head_sha, 'ref': head_ref, 'repo': {'full_name': head_repo}},
+                'base': {'ref': base_ref, 'repo': {'full_name': base_repo}},
+            }
+
         def fake_api(endpoint):
             calls.append(endpoint)
             if endpoint == f'repos/{REPO}/pulls/1475':
-                return {
-                    'number': 1475,
-                    'labels': [{'name': 'release:full'}],
-                    'head': {'sha': SHA_A, 'ref': 'release/v0.16.0-rc.10'},
-                    'base': {'ref': 'main'},
-                }
+                return pr_payload(1475, labels=['release:full'])
             if endpoint == f'repos/{REPO}/commits/{SHA_A}/pulls?per_page=100':
                 return [{'number': 1475}]
             raise AssertionError(f'unexpected endpoint: {endpoint}')
 
-        run_pr_stub = {'event': 'pull_request', 'pull_requests': [{'number': 1475}]}
-        info = ra.resolve_candidate_prs(run_pr_stub, REPO, SHA_A, api_get=fake_api)
+        exec_plan_full = tc.resolve(['release:full'], 'release_pr', SHA_A, '0.16.0-rc.10')
+        run_pr_stub = {
+            'event': 'pull_request',
+            'head_branch': 'release/v0.16.0-rc.10',
+            'pull_requests': [{'number': 1475}],
+        }
+        info = ra.resolve_candidate_prs(
+            run_pr_stub, REPO, SHA_A, api_get=fake_api, executed_plan=exec_plan_full
+        )
         self.assertEqual(info['pr_numbers'], [1475])
         self.assertEqual(info['labels'], ['release:full'])
         self.assertEqual(calls, [f'repos/{REPO}/pulls/1475'])
 
-        # merge_group with empty pull_requests falls back to /commits/{sha}/pulls AND hydrates /pulls/{num}.
-        calls.clear()
-        run_mg = {'event': 'merge_group', 'pull_requests': []}
-        info_mg = ra.resolve_candidate_prs(run_mg, REPO, SHA_A, api_get=fake_api)
+        # Post-CI label mutation: CI executed fast plan ([]), then someone added `release:full` live -> REJECTED!
+        exec_plan_fast = tc.resolve([], 'release_pr', SHA_A, '0.16.0-rc.10')
+        with self.assertRaisesRegex(ra.AttestationError, 'post_ci_label_mutation'):
+            ra.resolve_candidate_prs(
+                run_pr_stub, REPO, SHA_A, api_get=fake_api, executed_plan=exec_plan_fast
+            )
+
+        # Fork PR / wrong base / mismatched head_sha MUST fail closed!
+        for err_pattern, bad_pr in (
+            ('untrusted_pr_head_repo', pr_payload(1475, labels=[], head_repo='forker/afactory')),
+            ('untrusted_pr_base_repo', pr_payload(1475, labels=[], base_repo='other/afactory')),
+            ('untrusted_pr_base', pr_payload(1475, labels=[], base_ref='develop')),
+            ('pr_head_sha_mismatch', pr_payload(1475, labels=[], head_sha=SHA_B)),
+        ):
+            with self.subTest(err_pattern=err_pattern):
+                with self.assertRaisesRegex(ra.AttestationError, err_pattern):
+                    ra.resolve_candidate_prs(
+                        run_pr_stub, REPO, SHA_A,
+                        api_get=lambda ep, obj=bad_pr: obj,
+                        executed_plan=exec_plan_fast,
+                    )
+
+        # Ephemeral merge_group commit: /commits/{mg_sha}/pulls returns [] (real GitHub behavior),
+        # so PR is resolved from head_branch (`gh-readonly-queue/main/pr-1475-...`) AND git lineage!
+        def mg_api(endpoint):
+            if endpoint == f'repos/{REPO}/commits/{SHA_B}/pulls?per_page=100':
+                return []
+            if endpoint == f'repos/{REPO}/pulls/1475':
+                return pr_payload(1475, labels=[], head_sha=SHA_A)
+            raise AssertionError(f'unexpected endpoint: {endpoint}')
+
+        exec_plan_mg = tc.resolve([], 'merge_group', SHA_B, '0.16.0-rc.10')
+        run_mg = {
+            'event': 'merge_group',
+            'head_branch': f'gh-readonly-queue/main/pr-1475-{SHA_C[:10]}',
+            'pull_requests': [],
+        }
+        info_mg = ra.resolve_candidate_prs(
+            run_mg, REPO, SHA_B, api_get=mg_api, executed_plan=exec_plan_mg
+        )
         self.assertEqual(info_mg['pr_numbers'], [1475])
-        self.assertEqual(info_mg['labels'], ['release:full'])
-        self.assertEqual(info_mg['merge_group_members'][0]['labels'], ['release:full'])
-        self.assertEqual(calls, [f'repos/{REPO}/commits/{SHA_A}/pulls?per_page=100', f'repos/{REPO}/pulls/1475'])
+        self.assertEqual(info_mg['labels'], [])
+        self.assertEqual(info_mg['merge_group_members'][0]['number'], 1475)
+
+        # merge_group PR carrying `release:full` when merge_group CI executed fast plan ([]) -> REJECTED!
+        def mg_full_api(endpoint):
+            if endpoint == f'repos/{REPO}/commits/{SHA_B}/pulls?per_page=100':
+                return []
+            if endpoint == f'repos/{REPO}/pulls/1475':
+                return pr_payload(1475, labels=['release:full'], head_sha=SHA_A)
+            raise AssertionError(f'unexpected endpoint: {endpoint}')
+
+        with self.assertRaisesRegex(ra.AttestationError, 'executed_plan_label_mismatch'):
+            ra.resolve_candidate_prs(
+                run_mg, REPO, SHA_B, api_get=mg_full_api, executed_plan=exec_plan_mg
+            )
+
+        # Multi-PR merge_group commit lineage discovers ALL PRs in the batch!
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, git, trusted_sha, pr1_sha, _ = self._make_git_repo(tmp)
+            git('checkout', '-q', '-b', 'pr2', trusted_sha)
+            (repo / 'README.md').write_text('second pr\n', encoding='utf-8')
+            git('add', '.')
+            git('commit', '-qm', 'pr2')
+            pr2_sha = git('rev-parse', 'HEAD')
+            git('checkout', '-q', '--detach', trusted_sha)
+            git('merge', '--no-ff', '-qm', 'merge pr1', pr1_sha)
+            git('merge', '--no-ff', '-qm', 'merge pr2', pr2_sha)
+            mg_sha = git('rev-parse', 'HEAD')
+
+            def multi_mg_api(endpoint):
+                if endpoint == f'repos/{REPO}/commits/{mg_sha}/pulls?per_page=100':
+                    return []
+                if endpoint == f'repos/{REPO}/commits/{pr1_sha}/pulls?per_page=100':
+                    return [{'number': 1475}]
+                if endpoint == f'repos/{REPO}/commits/{pr2_sha}/pulls?per_page=100':
+                    return [{'number': 1476}]
+                if endpoint.endswith('/pulls?per_page=100'):
+                    return []
+                if endpoint == f'repos/{REPO}/pulls/1475':
+                    return pr_payload(1475, labels=[], head_sha=pr1_sha)
+                if endpoint == f'repos/{REPO}/pulls/1476':
+                    return pr_payload(1476, labels=[], head_sha=pr2_sha, head_ref='feat/other')
+                raise AssertionError(f'unexpected endpoint: {endpoint}')
+
+            run_multi_mg = {
+                'event': 'merge_group',
+                'head_branch': f'gh-readonly-queue/main/pr-1476-{trusted_sha[:10]}',
+                'pull_requests': [],
+            }
+            multi_info = ra.resolve_candidate_prs(
+                run_multi_mg, REPO, mg_sha, api_get=multi_mg_api,
+                repo_root=repo, trusted_base_sha=trusted_sha,
+            )
+            self.assertEqual(multi_info['pr_numbers'], [1475, 1476])
+
+    def test_extract_executed_validation_plan_verifies_outer_zip_digest(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_dir = Path(tmp) / 'zips'
+            zip_dir.mkdir()
+            plan = tc.resolve(['release:fast'], 'release_pr', SHA_A, '0.16.0-rc.10')
+            zip_path = zip_dir / '9501.zip'
+            with zipfile.ZipFile(zip_path, 'w') as zf:
+                zf.writestr('plan.json', json.dumps(plan))
+            outer_digest = 'sha256:' + ra.sha256_file(zip_path)
+            artifacts_meta = [{
+                'id': 9501,
+                'name': 'validation-plan-1',
+                'expired': False,
+                'digest': outer_digest,
+                'workflow_run': {'id': 90001, 'head_sha': SHA_A},
+            }]
+            jobs = {1: [{'id': 10, 'name': 'validation / resolve', 'status': 'completed', 'conclusion': 'success'}]}
+            loaded = ra.extract_executed_validation_plan(
+                artifacts_meta, jobs, 90001, SHA_A, current_attempt=1, artifact_zip_dir=zip_dir
+            )
+            self.assertEqual(loaded, plan)
+
+            # Tampered outer zip digest MUST fail closed.
+            zip_path.write_bytes(b'tampered zip')
+            with self.assertRaisesRegex(ra.AttestationError, 'artifact_zip_digest_mismatch'):
+                ra.extract_executed_validation_plan(
+                    artifacts_meta, jobs, 90001, SHA_A, current_attempt=1, artifact_zip_dir=zip_dir
+                )
 
     def test_reusable_workflow_auth_rejects_missing_sha_and_path_prefix_spoofing(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
-            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, _, _ = (
                 self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
             )
             orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
@@ -1302,7 +1816,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                             repository=REPO, run_metadata=bad_run, jobs_by_attempt=jobs_by_attempt,
                             required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                             qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                            orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                            orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                            artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                         )
 
             # 2. Path-prefix spoofing under same repo MUST fail closed!
@@ -1318,7 +1833,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=spoofed_run, jobs_by_attempt=jobs_by_attempt,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
             # 3. Foreign repository reusable workflow MUST fail closed!
@@ -1334,7 +1850,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     repository=REPO, run_metadata=foreign_run, jobs_by_attempt=jobs_by_attempt,
                     required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                     qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
                 )
 
     def test_download_verified_artifacts_fetches_by_id_verifies_sha256_and_flat_layout(self):
@@ -1343,7 +1860,7 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         import zipfile
         with tempfile.TemporaryDirectory() as tmp:
             repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
-            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, qid, _, _ = (
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, _, _ = (
                 self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
             )
             orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
@@ -1351,7 +1868,8 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
                 required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                 qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
-                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir, job_id_by_target=job_map,
+                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
             )
             sec_key = Path(tmp) / 'attest.key'
             pub_key = Path(tmp) / 'attest.pub'
@@ -1523,7 +2041,9 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         reconcile_yml = (ROOT / '.github/workflows/reconcile-release.yml').read_text(encoding='utf-8')
         self.assertIn('workflows: ["CI", "Release"]', reconcile_yml)
         self.assertIn("cron: '*/5 * * * *'", reconcile_yml)
-        self.assertIn('group: release-executor-singleton', reconcile_yml)
+        # Reconcile MUST NOT share release-executor-singleton with release.yml publish/pin jobs!
+        self.assertIn('group: release-reconcile-singleton', reconcile_yml)
+        self.assertNotIn('group: release-executor-singleton', reconcile_yml)
         self.assertIn('cancel-in-progress: false', reconcile_yml)
         self.assertIn('scripts/release-queue.py', reconcile_yml)
         self.assertIn('verify-chain', reconcile_yml)
@@ -1532,12 +2052,42 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         attest_yml = (ROOT / '.github/workflows/attest-release.yml').read_text(encoding='utf-8')
         self.assertIn('workflows: ["CI"]', attest_yml)
         self.assertIn('types: [completed]', attest_yml)
+        self.assertIn('github.event.workflow_run.head_repository.full_name == github.repository', attest_yml)
         self.assertIn('attestations: write', attest_yml)
         self.assertIn('id-token: write', attest_yml)
         self.assertIn('pull-requests: read', attest_yml)
         self.assertIn('ref: main', attest_yml)
-        self.assertIn('scripts/release-attestation.py verify-harness --cli-root . --root', attest_yml)
+        # Producer/orchestration validation MUST precede git fetch, candidate worktree creation, and verify-harness!
+        self.assertIn('scripts/release-attestation.py validate-producer', attest_yml)
+        self.assertIn('--metadata-only', attest_yml)
+        self.assertLess(
+            attest_yml.index('--metadata-only'),
+            attest_yml.index('git fetch -q origin "$candidate_sha"'),
+        )
+        self.assertLess(
+            attest_yml.index('scripts/release-attestation.py validate-producer'),
+            attest_yml.index('git worktree add'),
+        )
+        self.assertLess(
+            attest_yml.index('scripts/release-attestation.py validate-producer'),
+            attest_yml.index('scripts/release-attestation.py verify-harness --cli-root . --root'),
+        )
+        # Harness step MUST strip OIDC/token env vars before creating candidate worktree or calling verify-harness!
+        self.assertIn('unset ACTIONS_ID_TOKEN_REQUEST_TOKEN', attest_yml)
+        # MINISIGN_SECRET_KEY MUST be isolated strictly in the final signing step (after issue),
+        # never exported during candidate worktree/harness/issue steps, and key_file MUST be cleaned in EXIT trap!
+        sign_split = attest_yml.split('- name: Sign verified attestation statement', 1)
+        self.assertEqual(len(sign_split), 2)
+        pre_sign, sign_section = sign_split
+        self.assertNotIn('secrets.MINISIGN_SECRET_KEY', pre_sign)
+        self.assertIn('secrets.MINISIGN_SECRET_KEY', sign_section)
+        self.assertIn('trap cleanup_key EXIT', sign_section)
+        self.assertIn('rm -f "$key_file"', sign_section)
+        self.assertIn('scripts/release-attestation.py sign', sign_section)
         self.assertIn('scripts/release-attestation.py issue', attest_yml)
+        self.assertIn('--artifact-zip-dir', attest_yml)
+        self.assertIn('att.verify_and_extract_artifact_zip', attest_yml)
+        self.assertIn('att.extract_executed_validation_plan', attest_yml)
         self.assertIn('att.resolve_candidate_prs', attest_yml)
         self.assertNotIn("verified_matrix = {'Linux': plan['selected']}", attest_yml)
         self.assertIn('--job-id-by-target', attest_yml)
@@ -1557,6 +2107,7 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
 
         release_yml = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
         self.assertIn('duplicate_intent_trigger', release_yml)
+        self.assertIn('intent_id:', release_yml)
         self.assertIn('reuse_attested', release_yml)
         self.assertIn('attested_run_id', release_yml)
         self.assertIn('group: release-executor-singleton', release_yml)
@@ -1566,12 +2117,21 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         publish_section = release_yml.split('\n  publish:\n', 1)[1].split('\n  pin:\n', 1)[0]
         self.assertIn('download-verified-artifacts', publish_section)
         self.assertNotIn('gh run download "$ATTESTED_RUN_ID"', publish_section)
+        self.assertIn('acquire-lease', publish_section)
+        self.assertIn('--state Signing', publish_section)
+        self.assertIn('--state Publishing', publish_section)
+        self.assertIn('--state Published', publish_section)
+        self.assertIn('release-lease', publish_section)
         self.assertLess(
             publish_section.index('Install signature verifier'),
             publish_section.index('download-verified-artifacts'),
             'minisign must be installed before verifying signed attestation for tarball reuse',
         )
         pin_section = release_yml.split('\n  pin:\n', 1)[1]
+        self.assertIn('acquire-lease', pin_section)
+        self.assertIn('--state Pinning', pin_section)
+        self.assertIn('--state Completed', pin_section)
+        self.assertIn('release-lease', pin_section)
         self.assertLess(
             pin_section.index('actions/checkout@'),
             pin_section.index('scripts/release-queue.py'),
@@ -1584,6 +2144,8 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
             resolve_sh.index('if push_tag_ref; then'),
             'push_main must claim durable intent BEFORE pushing the tag',
         )
+        self.assertIn('--state Qualifying', resolve_sh)
+        self.assertIn('intent_id=$intent_id', resolve_sh)
         self.assertIn('AF_RELEASE_APP_TOKEN must not be GITHUB_TOKEN', resolve_sh)
 
     def test_pin_release_sh_refuses_github_token_disguised_as_app_token(self):
