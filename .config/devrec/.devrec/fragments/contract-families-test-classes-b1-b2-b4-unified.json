@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "contract-families-test-classes-b1-b2-b4-unified",
+  "name": "contract-families-test-classes-b1-b2-b4-unified",
+  "kind": "docs",
+  "title": "contract-families test-classes",
+  "body": "{\"name\": \"test-classes\", \"reader_writer\": [\"scripts/test-classes.py\", \"scripts/attempt-ledger.py\"], \"semantic_owner\": [\"scripts/test-classes.py\", \"scripts/attempt-ledger.py\"], \"tests\": [\"scripts/test-test-classes.py\"], \"schemas\": [\"schemas/task-gate-v1.json\", \"schemas/test-archive-manifest-v1.json\", \"schemas/test-class-catalog-v1.json\", \"schemas/test-class-plan-v4.json\", \"schemas/test-class-receipt-v4.json\", \"schemas/test-durations-v1.json\", \"schemas/test-quarantine-confirm-v1.json\", \"schemas/test-quarantine-v1.json\", \"schemas/test-shard-plan-v1.json\", \"schemas/test-shard-receipt-v1.json\"]}",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [
+    "contract-families-test-classes-b2-archive-sharding",
+    "contract-families-test-classes-b4-attempt-ledger",
+    "contract-families-test-classes-b2-b4-unified",
+    "docs-c4f8e1a2b3d4e5f6a7b8c9d0e1f2a3b4"
+  ],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "contract-families",
+    "key": "test-classes"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

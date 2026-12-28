@@ -45,12 +45,15 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       test_plan: ${{ steps.resolve.outputs.test_plan }}
-      build_matrix: ${{ steps.platforms.outputs.build_matrix }}
-      qualify_matrix: ${{ steps.platforms.outputs.qualify_matrix }}
-      reuse_attested: ${{ steps.resolve.outputs.reuse_attested }}
+      intent_id: ${{ steps.resolve.outputs.intent_id }}
       duplicate_intent_trigger: ${{ steps.resolve.outputs.duplicate_intent_trigger }}
+      reuse_attested: ${{ steps.resolve.outputs.reuse_attested }}
+      attested_run_id: ${{ steps.resolve.outputs.attested_run_id }}
       attested_artifact_run_id: ${{ steps.resolve.outputs.attested_artifact_run_id }}
       attested_target_digests: ${{ steps.resolve.outputs.attested_target_digests }}
+      resolve_attempt: ${{ github.run_attempt }}
+      build_matrix: ${{ steps.platforms.outputs.build_matrix }}
+      qualify_matrix: ${{ steps.platforms.outputs.qualify_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,11 +68,37 @@ jobs:
           qualify="$(python3 -I scripts/release-qualify.py matrix)"
           printf 'build_matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
           printf 'qualify_matrix=%s\n' "$qualify" >> "$GITHUB_OUTPUT"
+      - name: Mint least-privilege release App token (when configured)
+        id: app-token
+        if: vars.AF_RELEASE_APP_ID != ''
+        env:
+          AF_RELEASE_APP_ID: ${{ vars.AF_RELEASE_APP_ID }}
+          AF_RELEASE_APP_PRIVATE_KEY: ${{ secrets.AF_RELEASE_APP_PRIVATE_KEY }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$AF_RELEASE_APP_PRIVATE_KEY" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+              --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+          fi
+      - name: Install signature verifier for exact-SHA reuse
+        if: vars.AF_ENABLE_EXACT_SHA_REUSE == 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
       - name: Decide whether this commit is a release, and tag it
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          AF_ENABLE_EXACT_SHA_REUSE: ${{ vars.AF_ENABLE_EXACT_SHA_REUSE || 'false' }}
+          AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
+          AF_ATTESTATION_PUBLIC_KEY: ${{ vars.AF_ATTESTATION_PUBLIC_KEY }}
         run: bash scripts/resolve-release.sh
       - name: Retain immutable release test selection
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -254,6 +283,9 @@ jobs:
         (needs.check.result == 'success' && needs.build.result == 'success') ||
         (needs.check.result == 'skipped' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true')
       )
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -312,6 +344,7 @@ jobs:
         if: steps.bundle.outputs.reused != 'true' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true'
         shell: bash
         env:
+          ATTESTED_RUN_ID: ${{ needs.resolve.outputs.attested_run_id }}
           ATTESTED_ARTIFACT_RUN_ID: ${{ needs.resolve.outputs.attested_artifact_run_id }}
           ATTESTED_TARGET_DIGESTS: ${{ needs.resolve.outputs.attested_target_digests }}
         run: |
@@ -320,19 +353,58 @@ jobs:
             echo "reuse_attested=true requires a numeric attested_artifact_run_id" >&2
             exit 1
           }
+          [[ -n "$ATTESTED_RUN_ID" && "$ATTESTED_RUN_ID" == "$ATTESTED_ARTIFACT_RUN_ID" ]] || {
+            echo "reuse_attested=true requires matching attested_run_id and attested_artifact_run_id" >&2
+            exit 1
+          }
           [[ -n "$ATTESTED_TARGET_DIGESTS" ]] || {
             echo "reuse_attested=true requires non-empty attested_target_digests" >&2
             exit 1
           }
-      - name: Download attested platform archives
+      - name: Restore verified release attestation bundle (exact-SHA reuse)
         if: steps.bundle.outputs.reused != 'true' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: af-${{ needs.resolve.outputs.tag }}-*
-          path: dist
-          merge-multiple: true
-          run-id: ${{ needs.resolve.outputs.attested_artifact_run_id }}
-          github-token: ${{ github.token }}
+          name: release-test-selection-${{ needs.resolve.outputs.resolve_attempt }}
+          path: target/release-tests
+      - name: Download and verify attested candidate archives (exact-SHA reuse)
+        if: steps.bundle.outputs.reused != 'true' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ATTESTED_RUN_ID: ${{ needs.resolve.outputs.attested_run_id }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+          AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
+          AF_ATTESTATION_PUBLIC_KEY: ${{ vars.AF_ATTESTATION_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$ATTESTED_RUN_ID" ]] || { echo "reuse_attested=true requires attested_run_id" >&2; exit 1; }
+          attest_pubkey=""
+          cleanup_pubkey() {
+            rm -f "$RUNNER_TEMP/attestation.pub"
+          }
+          trap cleanup_pubkey EXIT
+          if [[ -f crates/af/keys/attestation.pub ]]; then
+            attest_pubkey="crates/af/keys/attestation.pub"
+          elif [[ -n "${AF_ATTESTATION_PUBLIC_KEY:-}" ]]; then
+            (umask 077 && printf '%s\n' "$AF_ATTESTATION_PUBLIC_KEY" > "$RUNNER_TEMP/attestation.pub")
+            attest_pubkey="$RUNNER_TEMP/attestation.pub"
+          else
+            echo "reuse_attested=true requires dedicated attestation public key (crates/af/keys/attestation.pub or vars.AF_ATTESTATION_PUBLIC_KEY); refusing release.pub reuse" >&2
+            exit 1
+          fi
+          python3 -I scripts/release-attestation.py download-verified-artifacts \
+            --attestation target/release-tests/attestation.json \
+            --signature target/release-tests/attestation.json.minisig \
+            --public-key "$attest_pubkey" \
+            --repository "$GH_REPO" \
+            --tag "$RELEASE_TAG" \
+            --source-sha "$SOURCE_SHA" \
+            --run-id "$ATTESTED_RUN_ID" \
+            --min-revocation-epoch "$AF_ATTESTATION_REVOCATION_EPOCH" \
+            --output-dir dist
       - name: Verify downloaded platform archives before signing
         if: steps.bundle.outputs.reused != 'true'
         shell: bash
@@ -678,6 +750,9 @@ jobs:
         (needs.resolve.outputs.prerelease == 'true' && needs.qualify-aggregate.result == 'skipped') ||
         (needs.resolve.outputs.prerelease != 'true' && needs.qualify-aggregate.result == 'success')
       )
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -755,6 +830,24 @@ jobs:
               f.write('A fast/custom release does not claim full tests. Published-release measurement is asynchronous, not awaited.\n\n')
               f.write('[Validation plan, per-class JUnit and step evidence](' + os.environ['EVIDENCE_URL'] + ')\n')
           PYNOTES
+      - name: Acquire durable release lease and transition intent to Signing
+        if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" acquire-lease \
+            --holder-id "release-publish-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --intent-id "$INTENT_ID" \
+            --lease-file "$lease_file"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+            --lease-file "$lease_file" \
+            --state Signing \
+            --note "publish job acquired lease"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -764,6 +857,8 @@ jobs:
           BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
           BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
           BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
         shell: bash
         run: |
           set -euo pipefail
@@ -772,6 +867,14 @@ jobs:
             echo "missing signed bundle identity outputs" >&2
             exit 1
           }
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" heartbeat --lease-file "$lease_file" >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Publishing --note "publishing $tag" >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect release_publish --status in_progress >/dev/null
+          fi
           if [[ "$PRERELEASE" != "true" ]]; then
             [[ -n "$AGGREGATE_DIGEST" ]] || { echo "missing qualify-aggregate digest output" >&2; exit 1; }
             python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}" \
@@ -786,6 +889,25 @@ jobs:
               --expected-bundle-run-id "$BUNDLE_RUN_ID" \
               --expected-bundle-digest "$BUNDLE_DIGEST"
           fi
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect release_publish --status completed >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Published --note "published $tag" >/dev/null
+          fi
+      - name: Release durable queue lease (publish)
+        if: always() && vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" release-lease --lease-file "$lease_file" || true
+            rm -f "$lease_file"
+          fi
 
   # Publication opens a pin-only PR; CI and a second human merge pin the repository.
   # No deploy key or main-ruleset bypass is used. Missing PAT fails before install.
@@ -798,19 +920,43 @@ jobs:
       needs.resolve.outputs.tag != '' &&
       needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
       needs.publish.result == 'success'
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
-      contents: read # branch push and PR use the scoped PAT, never GITHUB_TOKEN
+      contents: read # branch push and PR use least-privilege App token or scoped PAT, never GITHUB_TOKEN
     steps:
-      - name: Require CI-triggering pin credentials
-        env:
-          RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
-        run: |
-          [[ "$RELEASE_PIN_TOKEN" == github_pat_* ]] || { echo "RELEASE_PIN_TOKEN must be a fine-grained PAT for this repository with Contents: write and Pull requests: write; GITHUB_TOKEN cannot trigger PR CI" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
+      - name: Mint least-privilege release App token (when configured)
+        id: app-token
+        if: vars.AF_RELEASE_APP_ID != ''
+        env:
+          AF_RELEASE_APP_ID: ${{ vars.AF_RELEASE_APP_ID }}
+          AF_RELEASE_APP_PRIVATE_KEY: ${{ secrets.AF_RELEASE_APP_PRIVATE_KEY }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$AF_RELEASE_APP_PRIVATE_KEY" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+              --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+          fi
+      - name: Require CI-triggering pin credentials
+        env:
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
+        run: |
+          if [[ -n "$AF_RELEASE_APP_TOKEN" && "$AF_RELEASE_APP_TOKEN" == ghs_* ]]; then
+            echo "pin: using least-privilege GitHub App installation token"
+          elif [[ "$RELEASE_PIN_TOKEN" == github_pat_* ]]; then
+            echo "pin: using fine-grained RELEASE_PIN_TOKEN"
+          else
+            echo "RELEASE_PIN_TOKEN must be a fine-grained PAT (or AF_RELEASE_APP_ID/AF_RELEASE_APP_PRIVATE_KEY GitHub App) for this repository with Contents: write and Pull requests: write; GITHUB_TOKEN cannot trigger PR CI" >&2
+            exit 1
+          fi
       - name: Install pinned Rust toolchain for DevRec
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - name: Install signature verifier
@@ -822,13 +968,60 @@ jobs:
             sudo apt-get install -y --no-install-recommends minisign
           fi
           minisign -v
+      - name: Acquire durable release lease and transition intent to Pinning
+        if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" acquire-lease \
+            --holder-id "release-pin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --intent-id "$INTENT_ID" \
+            --lease-file "$lease_file"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+            --lease-file "$lease_file" \
+            --state Pinning \
+            --note "pin job acquired lease"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+            --lease-file "$lease_file" \
+            --effect pin_pr \
+            --status in_progress
       - name: Open the pin-only PR for CI and human merge
         shell: bash
         env:
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_PIN_AUTH: ${{ steps.app-token.outputs.token != '' && 'github-app' || 'pat' }}
           RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           bash scripts/pin-release.sh "${{ needs.resolve.outputs.version }}" --pr
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect pin_pr --status completed >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Completed --note "pin PR opened for v${{ needs.resolve.outputs.version }}" >/dev/null
+          fi
+      - name: Release durable queue lease (pin)
+        if: always() && vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" release-lease --lease-file "$lease_file" || true
+            rm -f "$lease_file"
+          fi

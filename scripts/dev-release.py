@@ -22,7 +22,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = 'af.dev-release-run/3'
+SCHEMA = 'af.dev-release-run/4'
 AUTHORIZATION = 'normal-release-pr-check-merge-and-signed-publication-v1'
 DRIVER_DEADLINE = None
 
@@ -43,12 +43,21 @@ RELEASE_VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 
 RUN_REQUIRED = ('schema', 'plan', 'identity', 'authorization', 'created', 'updated',
                 'receipts', 'stage', 'status')
-RUN_OPTIONAL = ('candidate', 'candidate_tree', 'merged', 'published', 'pin', 'failure')
+RUN_OPTIONAL = ('candidate', 'candidate_tree', 'merged', 'commit_identities', 'published', 'pin', 'failure')
+COMMIT_IDENTITY_FIELDS = (
+    'pr_head_sha',
+    'synthetic_merge_sha',
+    'merge_group_sha',
+    'landed_sha',
+    'peeled_tag_sha',
+)
+MERGE_METHODS = ('squash', 'merge-queue', 'ff-only')
 PLAN_FIELDS = ('repo', 'remote', 'source', 'version', 'branch', 'policy', 'profile',
                'executor', 'date', 'signing_readiness', 'main_policy')
 STAGES = ('preflight', 'preparation', 'validation', 'branch', 'pr', 'checks', 'merge', 'publication')
 RECEIPT_FIELDS = ('status', 'at', 'source', 'checks', 'planned_paths', 'paths', 'key',
-                  'commit', 'url', 'number', 'next', 'checksums', 'features', 'commands', 'creation')
+                  'commit', 'url', 'number', 'next', 'checksums', 'features', 'commands',
+                  'creation', 'merge_method', 'sha_preserved')
 
 
 def canonical_workflow(path, expected):
@@ -60,7 +69,10 @@ def canonical_workflow(path, expected):
 
 def state_schema():
     def receipt_schema(stage):
-        fields = {key: {} for key in RECEIPT_FIELDS if key != 'creation'}
+        fields = {
+            key: {} for key in RECEIPT_FIELDS
+            if key not in ('creation', 'merge_method', 'sha_preserved')
+        }
         schema = {'type': 'object', 'additionalProperties': False,
                   'required': ['status', 'at'], 'properties': fields}
         if stage == 'branch':
@@ -68,12 +80,24 @@ def state_schema():
             schema.update({'if': {'properties': {'status': {'const': 'complete'}}},
                            'then': {'required': ['commit', 'creation']},
                            'else': {'not': {'required': ['creation']}}})
+        elif stage == 'merge':
+            fields['merge_method'] = {'enum': list(MERGE_METHODS)}
+            fields['sha_preserved'] = {'type': 'boolean'}
         return schema
 
     properties = {key: {'type': 'string'} for key in (*RUN_REQUIRED, *RUN_OPTIONAL)}
     properties.update({
         'schema': {'const': SCHEMA}, 'authorization': {'enum': [None, AUTHORIZATION]},
         'created': {'type': 'integer'}, 'updated': {'type': 'integer'},
+        'commit_identities': {
+            'type': 'object',
+            'additionalProperties': False,
+            'required': list(COMMIT_IDENTITY_FIELDS),
+            'properties': {
+                field: {'anyOf': [{'type': 'null'}, {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}]}
+                for field in COMMIT_IDENTITY_FIELDS
+            },
+        },
         'published': {'type': 'boolean'}, 'pin': {'type': 'object'},
         'plan': {'type': 'object', 'additionalProperties': False, 'required': list(PLAN_FIELDS),
                  'properties': {key: {'type': 'object' if key == 'policy' else 'string'}
@@ -96,6 +120,13 @@ def validate_state(state):
     policy = state['plan']['policy']
     if not isinstance(policy, dict) or policy.get('schema') != 'af.dev-release-policy/3':
         raise Refusal('foreign_state: unsupported release policy version')
+    if 'commit_identities' in state:
+        identities = state['commit_identities']
+        if (not isinstance(identities, dict)
+                or set(identities) != set(COMMIT_IDENTITY_FIELDS)
+                or any(v is not None and (not isinstance(v, str) or not re.fullmatch('[0-9a-f]{40}', v))
+                       for v in identities.values())):
+            raise Refusal('foreign_state: invalid commit_identities')
     for stage, receipt in state['receipts'].items():
         if (not isinstance(receipt, dict) or set(receipt) - set(RECEIPT_FIELDS)
                 or not {'status', 'at'} <= set(receipt)):
@@ -110,6 +141,13 @@ def validate_state(state):
                 raise Refusal('foreign_state: invalid branch creation receipt')
         elif 'creation' in receipt:
             raise Refusal('foreign_state: unexpected branch creation evidence')
+        if stage == 'merge':
+            if 'merge_method' in receipt and receipt['merge_method'] not in MERGE_METHODS:
+                raise Refusal('foreign_state: invalid merge_method receipt field')
+            if 'sha_preserved' in receipt and type(receipt['sha_preserved']) is not bool:
+                raise Refusal('foreign_state: invalid sha_preserved receipt field')
+        elif 'merge_method' in receipt or 'sha_preserved' in receipt:
+            raise Refusal('foreign_state: unexpected merge receipt evidence')
     if (state['authorization'] not in (None, AUTHORIZATION)
             or not isinstance(state['created'], int) or not isinstance(state['updated'], int)
             or state['stage'] not in STAGES):
@@ -1462,8 +1500,17 @@ class Controller:
             self.unchanged_main()
             self.select_version(p['source'], p['version'])
             self.merge_prerequisite()
-            self.receipt('merge', 'intent', number=pr['number'])
-            self.gh('pr', 'merge', str(pr['number']), '--squash', '--match-head-commit', self.state['candidate'])
+            merge_method = getattr(self.args, 'merge_method', 'squash') or 'squash'
+            self.receipt('merge', 'intent', number=pr['number'], merge_method=merge_method)
+            if merge_method == 'merge-queue':
+                # SHA-preserving merge queue: enqueue with merge-commit method (never squash/rebase).
+                self.gh('pr', 'merge', str(pr['number']), '--auto', '--merge',
+                        '--match-head-commit', self.state['candidate'])
+            elif merge_method == 'ff-only':
+                # SHA-preserving fast-forward promotion while main == source.
+                self.git('push', 'origin', self.state['candidate'] + ':refs/heads/main')
+            else:
+                self.gh('pr', 'merge', str(pr['number']), '--squash', '--match-head-commit', self.state['candidate'])
             pr = self.find_pr()
             if not pr or pr['state'] != 'MERGED':
                 self.receipt('merge', 'waiting', commit=self.state['candidate'],
@@ -1477,7 +1524,15 @@ class Controller:
                 or self.git('show', '-s', '--format=%P', merged).split()[:1] != [p['source']]):
             raise Refusal('merge_source_conflict: merged bytes/lineage differ; evidence cannot be reused')
         self.state['merged'] = merged
-        self.receipt('merge', 'complete', commit=merged, url=pr['url'])
+        self.state['commit_identities'] = {
+            'pr_head_sha': self.state.get('candidate'),
+            'synthetic_merge_sha': None,
+            'merge_group_sha': merged if (getattr(self.args, 'merge_method', 'squash') == 'merge-queue') else None,
+            'landed_sha': merged,
+            'peeled_tag_sha': None,
+        }
+        self.receipt('merge', 'complete', commit=merged, url=pr['url'],
+                     sha_preserved=(merged == self.state.get('candidate')))
         self.artifacts()
 
     def publication_runs(self):
@@ -1623,6 +1678,8 @@ def main():
     parser.add_argument('--remote', help='credential-free Git URL; defaults to GitHub HTTPS')
     parser.add_argument('--state', type=Path, help='owned private directory outside source')
     parser.add_argument('--profile', choices=('fast', 'full'), help='hosted CI validation profile (default fast)')
+    parser.add_argument('--merge-method', choices=('squash', 'merge-queue', 'ff-only'), default='squash',
+                        help='release PR promotion method (default squash; merge-queue/ff-only preserve exact SHA)')
     parser.add_argument('--source', help='optional required exact fetched main SHA')
     parser.add_argument('--version', help='exact RC version or explicit stable promotion')
     parser.add_argument('--format', choices=('json', 'markdown'), default='markdown')

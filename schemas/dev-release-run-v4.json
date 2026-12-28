@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "af.dev-release-run/3",
+  "title": "af.dev-release-run/4",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "af.dev-release-run/3"
+      "const": "af.dev-release-run/4"
     },
     "plan": {
       "type": "object",
@@ -278,7 +278,17 @@
             "next": {},
             "checksums": {},
             "features": {},
-            "commands": {}
+            "commands": {},
+            "merge_method": {
+              "enum": [
+                "squash",
+                "merge-queue",
+                "ff-only"
+              ]
+            },
+            "sha_preserved": {
+              "type": "boolean"
+            }
           }
         },
         "publication": {
@@ -321,6 +331,74 @@
     },
     "merged": {
       "type": "string"
+    },
+    "commit_identities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pr_head_sha",
+        "synthetic_merge_sha",
+        "merge_group_sha",
+        "landed_sha",
+        "peeled_tag_sha"
+      ],
+      "properties": {
+        "pr_head_sha": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          ]
+        },
+        "synthetic_merge_sha": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          ]
+        },
+        "merge_group_sha": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          ]
+        },
+        "landed_sha": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          ]
+        },
+        "peeled_tag_sha": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          ]
+        }
+      }
     },
     "published": {
       "type": "boolean"

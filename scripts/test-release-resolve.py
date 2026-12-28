@@ -351,17 +351,20 @@ fi''')
         self.assertEqual(result.returncode, 0, result.stderr)
         tag = 'refs/tags/v1.0.1'
         binding = json.loads(self.git('for-each-ref', '--format=%(contents)', tag))
-        binding['schema'] = 'af.release-tests/3'
-        binding['plan']['schema'] = 'af.test-plan/3'
-        self.git('push', 'origin', ':' + tag)
-        self.git('tag', '-d', 'v1.0.1')
-        self.git('tag', '-a', 'v1.0.1', '-m', json.dumps(binding))
-        self.git('push', 'origin', tag)
-        calls = self.api_log.read_text()
-        result, _ = self.resolve('tag', 'v1.0.1', pages='error')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('invalid release selection annotation', result.stderr)
-        self.assertEqual(self.api_log.read_text(), calls)
+        for prior_version in ('2', '3'):
+            with self.subTest(prior_version=prior_version):
+                bad = json.loads(json.dumps(binding))
+                bad['schema'] = f'af.release-tests/{prior_version}'
+                bad['plan']['schema'] = f'af.test-plan/{prior_version}'
+                self.git('push', 'origin', ':' + tag)
+                self.git('tag', '-d', 'v1.0.1')
+                self.git('tag', '-a', 'v1.0.1', '-m', json.dumps(bad))
+                self.git('push', 'origin', tag)
+                calls = self.api_log.read_text()
+                result, _ = self.resolve('tag', 'v1.0.1', pages='error')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('invalid release selection annotation', result.stderr)
+                self.assertEqual(self.api_log.read_text(), calls)
 
     def test_merge_commit_binds_the_merged_release_pr(self):
         self.git('branch', 'release/v1.0.1')

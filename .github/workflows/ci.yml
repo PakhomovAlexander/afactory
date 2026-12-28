@@ -5,6 +5,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   merge_group:
     types: [checks_requested]
+# Event-specific trigger policy (B1): never apply a blanket actor exclusion on
+# GitHub App actors (`af-release-bot[bot]`); authenticated App-created `release/*`
+# and `release/pin-*` PRs must execute CI validation normally while recursion is
+# prevented via durable state transitions in `refs/af-release/state`.
 
 permissions:
   contents: read

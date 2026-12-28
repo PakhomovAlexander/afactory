@@ -2128,7 +2128,11 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         self.assertIn('name: af-${{ needs.resolve.outputs.tag }}-${{ matrix.target }}', build_text)
         self.assertEqual(
             '\n'.join(jobs['sign-bundle']).count('pattern: af-${{ needs.resolve.outputs.tag }}-*'),
-            2,
+            1,
+        )
+        self.assertIn(
+            'scripts/release-attestation.py download-verified-artifacts',
+            '\n'.join(jobs['sign-bundle']),
         )
 
         # Explicit !cancelled() guard on every dependent job in the DAG.
