@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Selection, inventory, release binding, aggregation and evidence contracts, offline."""
 import copy
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -4905,7 +4906,10 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
                 self.assertEqual(len(rust_cmds), 1)
                 cmd = rust_cmds[0]
                 self.assertIn('--diagnostics-dir', cmd)
-                self.assertEqual(cmd[cmd.index('--diagnostics-dir') + 1], str(out))
+                self.assertEqual(
+                    cmd[cmd.index('--diagnostics-dir') + 1],
+                    str(out.resolve() / 'diagnostics' / 'first-failure' / 'rust-uix'),
+                )
                 self.assertEqual('--strict-flakes' in cmd, expect_strict, (context, cmd))
 
     def test_stable_and_full_release_disallow_active_quarantine_before_partition_and_aggregate(self):
@@ -5200,6 +5204,1141 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             run = subprocess.run([sys.executable, str(ROOT / 'scripts/offline-isolation.py'), '--',
                                   sys.executable, '-c', probe_code], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+
+class JUnitIsolation(unittest.TestCase):
+    def _sample_inventory(self):
+        return [
+            {'binary': 'af::it', 'test': 'cli_surface::alpha', 'class': 'uix',
+             'ignored': False, 'ignored_policy': None},
+            {'binary': 'af::it', 'test': 'cli_surface::beta', 'class': 'uix',
+             'ignored': False, 'ignored_policy': None},
+            {'binary': 'af::it', 'test': 'cli_surface::ignored_one', 'class': 'uix',
+             'ignored': True, 'ignored_policy': 'manual-measurement'},
+            {'binary': 'af::it', 'test': 'project::other', 'class': 'e2e',
+             'ignored': False, 'ignored_policy': None},
+        ]
+
+    def _write_junit(self, path, cases, skipped=()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = []
+        for binary, name, failed in cases:
+            if failed:
+                body.append(f'<testcase classname="{binary}" name="{name}" time="0.1"><failure/></testcase>')
+            else:
+                body.append(f'<testcase classname="{binary}" name="{name}" time="0.1"/>')
+        for binary, name in skipped:
+            body.append(f'<testcase classname="{binary}" name="{name}" time="0.0"><skipped/></testcase>')
+        total = len(cases) + len(skipped)
+        failures = sum(1 for _, _, failed in cases if failed)
+        path.write_text(
+            f'<testsuites tests="{total}" failures="{failures}" skipped="{len(skipped)}" time="0.2">'
+            f'<testsuite name="af::it">{"".join(body)}</testsuite></testsuites>\n',
+            encoding='utf-8',
+        )
+
+    def test_authoritative_junit_excludes_nested_fixtures_and_first_failure_diagnostics(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='a' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            # Place the evidence root underneath ancestor directories literally named
+            # `diagnostics` and `nested-fixtures` to prove classification is strictly relative
+            # to the evidence root and never rejects ordinary paths by unrelated ancestors.
+            out = Path(tmp) / 'diagnostics' / 'nested-fixtures' / 'out'
+            rust_xml = out / 'rust.xml'
+            nested_xml = out / 'nested-fixtures' / 'run-1' / 'store' / 'ci' / 'junit.xml'
+            nested_top = out / 'nested-fixtures' / 'deliberate-failure.xml'
+            diag_xml = out / 'diagnostics' / 'first-failure' / 'junit.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ], skipped=[('af::it', 'cli_surface::ignored_one')])
+            self._write_junit(nested_xml, [('af::it', 'synthetic::nested_fail', True)])
+            self._write_junit(nested_top, [('af::it', 'synthetic::nested_top_fail', True)])
+            self._write_junit(diag_xml, [('af::it', 'cli_surface::alpha', True)])
+
+            self.assertFalse(tc.is_isolated_junit_path(rust_xml, out))
+            self.assertFalse(tc.is_isolated_junit_path(rust_xml))
+            authoritative = tc.authoritative_junit_paths(out)
+            self.assertEqual(authoritative, [rust_xml])
+            result = tc.report(plan, authoritative, inventory=inventory, evidence_root=out)
+            self.assertEqual(result['classes']['uix']['passed'], 2)
+            self.assertEqual(result['classes']['uix']['failed'], 0)
+            self.assertEqual(result['missing_data'], [])
+            # Calling report() and verify_junit_inventory_parity() with no explicit root also
+            # succeeds even when ancestors contain `diagnostics` and `nested-fixtures`.
+            result_no_root = tc.report(plan, authoritative, inventory=inventory)
+            self.assertEqual(result_no_root['classes']['uix']['passed'], 2)
+            self.assertEqual(
+                tc.verify_junit_inventory_parity(authoritative, inventory, 'uix'),
+                {('af::it', 'cli_surface::alpha'), ('af::it', 'cli_surface::beta')},
+            )
+
+            for isolated in (nested_xml, nested_top, diag_xml):
+                with self.subTest(isolated=str(isolated)):
+                    self.assertTrue(tc.is_isolated_junit_path(isolated, out))
+                    self.assertTrue(tc.is_isolated_junit_path(isolated))
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, [isolated], inventory=inventory)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, [rust_xml, isolated], inventory=inventory)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, [rust_xml, isolated], inventory=inventory, evidence_root=out)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_inventory_parity([isolated], inventory, 'uix')
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_inventory_parity([rust_xml, isolated], inventory, 'uix', out=out)
+
+            # Multiple paths all under nested-fixtures/ also fail closed without an explicit root.
+            with self.assertRaisesRegex(ValueError, 'isolated'):
+                tc.report(plan, [nested_top, nested_xml], inventory=inventory)
+
+            # Symlinks escaping out of or pointing into isolated dirs fail closed.
+            sym_into_nested = out / 'sneaky.xml'
+            os.symlink(nested_top, sym_into_nested)
+            self.assertTrue(tc.is_isolated_junit_path(sym_into_nested, out))
+            self.assertEqual(tc.authoritative_junit_paths(out), [rust_xml])
+            sym_escape = out / 'nested-fixtures' / 'escape.xml'
+            os.symlink(rust_xml, sym_escape)
+            self.assertTrue(tc.is_isolated_junit_path(sym_escape, out))
+
+    def test_run_class_preserves_three_arg_call_isolates_nested_fixture_and_report_cli_verifies_sidecar(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='d' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'diagnostics' / 'out'
+            nextest_run = root / 'nextest-run'
+            tools = root / 'fake-tools'
+            tools.mkdir(parents=True)
+            # Fake `cargo` used by the nested synthetic fixture invocation of nextest-gate.py.
+            cargo = tools / 'cargo'
+            cargo.write_text('\n'.join([
+                f'#!{sys.executable}',
+                'import pathlib, sys',
+                'cfg = next(a.removeprefix("af-gate:") for a in sys.argv[1:] if a.startswith("af-gate:"))',
+                'junit = pathlib.Path(cfg).parent / "store" / "ci" / "junit.xml"',
+                'junit.parent.mkdir(parents=True, exist_ok=True)',
+                'junit.write_text(\'<testsuites tests="1" failures="1" time="0.1"><testsuite name="af::it">'
+                '<testcase classname="af::it" name="synthetic::deliberate_nested_failure" time="0.1"><failure/></testcase>'
+                '</testsuite></testsuites>\\n\', encoding="utf-8")',
+                'sys.exit(100)',
+                '',
+            ]), encoding='utf-8')
+            cargo.chmod(0o755)
+
+            seen_env = {}
+            nested_invoked = []
+            # Exact 3-argument signature matching `crates/af/tests/it/task_gate.rs` stub.
+            def three_arg_call(command, label, stage='tests'):
+                seen_env[label] = (
+                    os.environ.get('AF_GATE_OUTER_ACTIVE'),
+                    os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'),
+                    os.environ.get('AF_GATE_DIAGNOSTICS_DIR'),
+                )
+                if label == 'class-build':
+                    tc.write(out / 'nextest-list.json', {})
+                elif label == 'gate-owner':
+                    # Invoke the real `scripts/nextest-gate.py` inside the outer class script env;
+                    # it must isolate its deliberate-failure JUnit into `out/nested-fixtures/`.
+                    nested_env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'])
+                    res = subprocess.run(
+                        [sys.executable, str(ROOT / 'scripts/nextest-gate.py'), '--profile', 'ci'],
+                        cwd=root, env=nested_env, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(res.returncode, 100, res.stderr)
+                    nested_invoked.append(label)
+                elif label == 'rust-uix':
+                    shared = nextest_run / 'store/ci/junit.xml'
+                    self._write_junit(shared, [
+                        ('af::it', 'cli_surface::alpha', False),
+                        ('af::it', 'cli_surface::beta', False),
+                    ], skipped=[('af::it', 'cli_surface::ignored_one')])
+
+            isolated_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            isolated_env.update({
+                'AF_GATE_NEXTEST_RUN': str(nextest_run),
+                'GITHUB_RUN_ID': '777001',
+                'GITHUB_RUN_ATTEMPT': '2',
+                'AF_TEST_SHARD_ID': '0',
+            })
+            before_env = dict(os.environ)
+            with mock.patch.dict(os.environ, isolated_env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=inventory), \
+                    mock.patch.object(tc, 'call', three_arg_call):
+                tc.run_class(plan, 'uix', out, 2)
+                # Verify `_scoped_env` cleaned up before `mock.patch.dict` restores ambient env.
+                self.assertNotIn('AF_GATE_OUTER_ACTIVE', os.environ)
+                self.assertNotIn('AF_NESTED_FIXTURE_JUNIT_DIR', os.environ)
+                self.assertNotIn('AF_GATE_DIAGNOSTICS_DIR', os.environ)
+            self.assertEqual(dict(os.environ), before_env)
+
+            # Scoped env applied to children and cleaned up afterwards.
+            self.assertEqual(nested_invoked, ['gate-owner'])
+            self.assertEqual(seen_env['gate-owner'][0], '1')
+            self.assertEqual(seen_env['gate-owner'][1], str(out / 'nested-fixtures'))
+            self.assertIsNone(seen_env['gate-owner'][2])
+            self.assertIsNone(seen_env['rust-uix'][0])
+            self.assertEqual(seen_env['rust-uix'][1], str(out / 'nested-fixtures'))
+            self.assertEqual(seen_env['rust-uix'][2], str(out / 'diagnostics' / 'first-failure' / 'rust-uix'))
+
+            # A real failing nested fixture XML was written under `out/nested-fixtures/`, yet
+            # outer `run_class` excluded it, passed parity, and stamped `junit-manifest.json`.
+            nested_xmls = list((out / 'nested-fixtures').rglob('junit.xml'))
+            self.assertTrue(nested_xmls, 'expected isolated nested fixture JUnit under out/nested-fixtures/')
+            self.assertEqual(tc.authoritative_junit_paths(out), [out / 'rust.xml'])
+            report_doc = tc.read(out / 'report.json')
+            self.assertEqual(report_doc['classes']['uix']['passed'], 2)
+            self.assertEqual(report_doc['classes']['uix']['failed'], 0)
+            sidecar_doc = tc.read(out / tc.JUNIT_SIDECAR_FILENAME)
+            self.assertEqual(sidecar_doc['run_id'], '777001')
+            self.assertEqual(sidecar_doc['run_attempt'], '2')
+
+            # Separate-process `scripts/test-classes.py report` (as validate.yml runs it) consumes
+            # and verifies `junit-manifest.json` against `--source-run` and JUnit file digests.
+            report_out = out / 'cli-report.json'
+            cli_cmd = [
+                sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                '--plan', str(out / 'plan.json'),
+                '--junit', str(out / 'rust.xml'),
+                '--inventory', str(out / 'inventory.json'),
+                '--source-run', '777001/2',
+                '--source-sha', 'd' * 40,
+                '--output', str(report_out),
+            ]
+            ok = subprocess.run(cli_cmd, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+            # Mismatched `--source-run` (both run/attempt and run-only) and malformed values fail closed.
+            bad_run = list(cli_cmd)
+            bad_run[bad_run.index('777001/2')] = '999999/1'
+            res_bad_run = subprocess.run(bad_run, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_bad_run.returncode, 0)
+            self.assertIn('run_id mismatch', res_bad_run.stderr)
+
+            bad_run_no_slash = list(cli_cmd)
+            bad_run_no_slash[bad_run_no_slash.index('777001/2')] = '999999'
+            res_no_slash = subprocess.run(bad_run_no_slash, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_no_slash.returncode, 0)
+            self.assertIn('run_id mismatch', res_no_slash.stderr)
+
+            bad_run_malformed = list(cli_cmd)
+            bad_run_malformed[bad_run_malformed.index('777001/2')] = '777001/'
+            res_malformed = subprocess.run(bad_run_malformed, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_malformed.returncode, 0)
+            self.assertIn('invalid --source-run', res_malformed.stderr)
+
+            # Passing only an isolated nested-fixture JUnit path to `report` still fails closed.
+            isolated_cli = list(cli_cmd)
+            isolated_cli[isolated_cli.index(str(out / 'rust.xml'))] = str(nested_xmls[0])
+            res_isolated = subprocess.run(isolated_cli, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_isolated.returncode, 0)
+            self.assertIn('isolated', res_isolated.stderr)
+
+            # Tampered JUnit XML fails closed against `junit-manifest.json` in the report step.
+            (out / 'rust.xml').write_text(
+                (out / 'rust.xml').read_text(encoding='utf-8') + '<!-- tampered -->\n',
+                encoding='utf-8',
+            )
+            res_tampered = subprocess.run(cli_cmd, cwd=ROOT, env=isolated_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(res_tampered.returncode, 0)
+            self.assertIn('digest mismatch', res_tampered.stderr)
+
+    def test_junit_sidecar_manifest_and_exact_inventory_parity(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='b' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'out'
+            rust_xml = out / 'rust.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            sidecar = tc.write_junit_sidecar(
+                out, plan, 'uix', [rust_xml],
+                run_id='424242', run_attempt='2', shard_id='1',
+            )
+            self.assertEqual(sidecar['schema'], tc.JUNIT_SIDECAR_SCHEMA)
+            self.assertEqual(sidecar['run_id'], '424242')
+            self.assertEqual(sidecar['run_attempt'], '2')
+            self.assertEqual(sidecar['shard_id'], '1')
+            self.assertEqual(sidecar['plan_sha256'], tc.canonical_plan_sha256(plan))
+            self.assertEqual(sidecar['isolated_dirs'], ['nested-fixtures', 'diagnostics/first-failure'])
+            self.assertTrue((out / tc.JUNIT_SIDECAR_FILENAME).is_file())
+
+            observed = tc.verify_junit_inventory_parity(
+                [rust_xml], inventory, 'uix', out=out, sidecar=out / tc.JUNIT_SIDECAR_FILENAME,
+                expected_plan=plan, expected_run_id='424242', expected_run_attempt='2',
+                expected_shard_id='1',
+            )
+            self.assertEqual(observed, {('af::it', 'cli_surface::alpha'), ('af::it', 'cli_surface::beta')})
+
+            # Mismatched provenance fails closed.
+            other_plan = tc.resolve(['test:uix'], context='pr', sha='c' * 40)
+            with self.assertRaisesRegex(ValueError, 'plan_sha256'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_plan=other_plan)
+            with self.assertRaisesRegex(ValueError, 'run_id'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_run_id='999')
+            with self.assertRaisesRegex(ValueError, 'run_attempt'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_run_attempt='3')
+            with self.assertRaisesRegex(ValueError, 'shard_id'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out,
+                                                 sidecar=sidecar, expected_shard_id='2')
+
+            # Duplicate JUnit filenames, symlinks, outside-root files, and tampered case counts fail closed.
+            with self.assertRaisesRegex(ValueError, 'duplicate JUnit filename'):
+                tc.verify_junit_sidecar(sidecar, [rust_xml, rust_xml], out=out)
+            outside = Path(tmp) / 'elsewhere' / 'rust.xml'
+            outside.parent.mkdir(parents=True, exist_ok=True)
+            outside.write_bytes(rust_xml.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'outside evidence root'):
+                tc.verify_junit_sidecar(sidecar, [outside], out=out)
+            symlink_xml = out / 'link.xml'
+            os.symlink(rust_xml, symlink_xml)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                tc.verify_junit_sidecar(sidecar, [symlink_xml], out=out)
+            symlink_xml.unlink()
+            bad_cases_sidecar = dict(sidecar, junit_files=[dict(sidecar['junit_files'][0], cases=99)])
+            with self.assertRaisesRegex(ValueError, 'case count mismatch'):
+                tc.verify_junit_sidecar(bad_cases_sidecar, [rust_xml], out=out)
+
+            # Tampered JUnit bytes fail digest verification against the sidecar.
+            rust_xml.write_text(rust_xml.read_text(encoding='utf-8') + '<!-- tampered -->\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out, sidecar=sidecar)
+
+            # Missing testcase fails exact inventory parity.
+            self._write_junit(rust_xml, [('af::it', 'cli_surface::alpha', False)])
+            with self.assertRaisesRegex(ValueError, 'missing='):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out)
+
+            # Extra testcase fails exact inventory parity.
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+                ('af::it', 'cli_surface::unexpected', False),
+            ])
+            with self.assertRaisesRegex(ValueError, 'extra='):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out)
+
+            # Duplicate testcase in the same JUnit fails multiplicity check.
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            with self.assertRaisesRegex(ValueError, 'duplicates='):
+                tc.verify_junit_inventory_parity([rust_xml], inventory, 'uix', out=out)
+
+    def test_run_class_restores_preexisting_outer_gate_env_without_mutation(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='e' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'inner-out'
+            nextest_run = root / 'nextest-run'
+            outer_nested = root / 'outer-nested-fixtures'
+            outer_diag = root / 'outer-diagnostics'
+            seen_env = {}
+
+            def stub_call(command, label, stage='tests'):
+                seen_env[label] = (
+                    os.environ.get('AF_GATE_OUTER_ACTIVE'),
+                    os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'),
+                    os.environ.get('AF_GATE_DIAGNOSTICS_DIR'),
+                )
+                if label == 'class-build':
+                    tc.write(out / 'nextest-list.json', {})
+                elif label == 'rust-uix':
+                    shared = nextest_run / 'store/ci/junit.xml'
+                    self._write_junit(shared, [
+                        ('af::it', 'cli_surface::alpha', False),
+                        ('af::it', 'cli_surface::beta', False),
+                    ], skipped=[('af::it', 'cli_surface::ignored_one')])
+
+            outer_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            outer_env.update({
+                'AF_GATE_OUTER_ACTIVE': '1',
+                'AF_NESTED_FIXTURE_JUNIT_DIR': str(outer_nested),
+                'AF_GATE_DIAGNOSTICS_DIR': str(outer_diag),
+                'AF_GATE_NEXTEST_RUN': str(nextest_run),
+                'GITHUB_RUN_ID': '888001',
+                'GITHUB_RUN_ATTEMPT': '1',
+                'AF_TEST_SHARD_ID': '0',
+            })
+            before_env = dict(os.environ)
+            with mock.patch.dict(os.environ, outer_env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=inventory), \
+                    mock.patch.object(tc, 'call', stub_call):
+                tc.run_class(plan, 'uix', out, 2)
+                # Pre-existing outer gate env must be restored intact before patch.dict exits.
+                self.assertEqual(os.environ.get('AF_GATE_OUTER_ACTIVE'), '1')
+                self.assertEqual(os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'), str(outer_nested))
+                self.assertEqual(os.environ.get('AF_GATE_DIAGNOSTICS_DIR'), str(outer_diag))
+
+                # Also verify exact restoration when a child call fails.
+                def failing_call(command, label, stage='tests'):
+                    if label == 'class-build':
+                        tc.write(out / 'nextest-list.json', {})
+                    elif label == 'rust-uix':
+                        raise subprocess.CalledProcessError(100, command)
+
+                with mock.patch.object(tc, 'call', failing_call):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        tc.run_class(plan, 'uix', out, 2)
+                self.assertEqual(os.environ.get('AF_GATE_OUTER_ACTIVE'), '1')
+                self.assertEqual(os.environ.get('AF_NESTED_FIXTURE_JUNIT_DIR'), str(outer_nested))
+                self.assertEqual(os.environ.get('AF_GATE_DIAGNOSTICS_DIR'), str(outer_diag))
+            self.assertEqual(dict(os.environ), before_env)
+
+            self.assertEqual(seen_env['gate-owner'], ('1', str(out / 'nested-fixtures'), None))
+            self.assertEqual(
+                seen_env['rust-uix'],
+                (None, str(out / 'nested-fixtures'), str(out / 'diagnostics' / 'first-failure' / 'rust-uix')),
+            )
+
+    def test_junit_isolation_does_not_pollute_outer_gate_reports_or_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            outer_report = root / 'outer-test-report.jsonl'
+            outer_check = root / 'outer-check-report.jsonl'
+            outer_summary = root / 'outer-step-summary.md'
+            outer_nested = root / 'outer-nested-fixtures'
+            outer_diag = root / 'outer-diagnostics'
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            env.update({
+                'AF_GATE_OUTER_ACTIVE': '1',
+                'AF_NESTED_FIXTURE_JUNIT_DIR': str(outer_nested),
+                'AF_GATE_DIAGNOSTICS_DIR': str(outer_diag),
+                'AF_GATE_TEST_REPORT': str(outer_report),
+                'AF_CHECK_REPORT': str(outer_check),
+                'AF_FOCUSED_TEST_EVIDENCE': '1',
+                'GITHUB_STEP_SUMMARY': str(outer_summary),
+            })
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / 'scripts/test-test-classes.py'),
+                    'JUnitIsolation.test_run_class_preserves_three_arg_call_isolates_nested_fixture_and_report_cli_verifies_sidecar',
+                    'JUnitIsolation.test_run_class_restores_preexisting_outer_gate_env_without_mutation',
+                ],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn('Ran 2 tests', res.stderr)
+            self.assertFalse(outer_report.exists(), 'nested test polluted outer AF_GATE_TEST_REPORT')
+            self.assertFalse(outer_check.exists(), 'nested test polluted outer AF_CHECK_REPORT')
+            self.assertFalse(outer_summary.exists(), 'nested test polluted outer GITHUB_STEP_SUMMARY')
+            self.assertFalse(outer_nested.exists(), 'test leaked nested JUnit into ambient outer dir')
+            self.assertFalse(outer_diag.exists(), 'test leaked diagnostics into ambient outer dir')
+
+    def test_run_class_unlinks_symlinked_isolated_dirs_without_touching_external_targets(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='f' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'out'
+            out.mkdir()
+            nextest_run = root / 'nextest-run'
+            outside_nested = root / 'outside-nested'
+            outside_diag = root / 'outside-diag'
+            outside_plan = root / 'outside-plan.json'
+            outside_nested.mkdir()
+            outside_diag.mkdir()
+            nested_sentinel = outside_nested / 'keep.txt'
+            diag_sentinel = outside_diag / 'keep.txt'
+            nested_sentinel.write_text('nested-sentinel', encoding='utf-8')
+            diag_sentinel.write_text('diag-sentinel', encoding='utf-8')
+            outside_plan.write_text('{"sentinel": true}\n', encoding='utf-8')
+
+            (out / 'nested-fixtures').symlink_to(outside_nested)
+            (out / 'diagnostics').symlink_to(outside_diag)
+            (out / 'plan.json').symlink_to(outside_plan)
+
+            def stub_call(command, label, stage='tests'):
+                if label == 'class-build':
+                    tc.write(out / 'nextest-list.json', {})
+                elif label == 'rust-uix':
+                    shared = nextest_run / 'store/ci/junit.xml'
+                    self._write_junit(shared, [
+                        ('af::it', 'cli_surface::alpha', False),
+                        ('af::it', 'cli_surface::beta', False),
+                    ], skipped=[('af::it', 'cli_surface::ignored_one')])
+
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            env.update({
+                'AF_GATE_NEXTEST_RUN': str(nextest_run),
+                'GITHUB_RUN_ID': '889001',
+                'GITHUB_RUN_ATTEMPT': '1',
+                'AF_TEST_SHARD_ID': '0',
+            })
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=inventory), \
+                    mock.patch.object(tc, 'call', stub_call):
+                tc.run_class(plan, 'uix', out, 2)
+
+            # External targets behind symlinks must never be modified or deleted.
+            self.assertEqual(nested_sentinel.read_text(encoding='utf-8'), 'nested-sentinel')
+            self.assertEqual(diag_sentinel.read_text(encoding='utf-8'), 'diag-sentinel')
+            self.assertEqual(outside_plan.read_text(encoding='utf-8'), '{"sentinel": true}\n')
+            # Isolated dirs in `out` must be unlinked/replaced cleanly.
+            self.assertTrue((out / 'nested-fixtures').is_dir())
+            self.assertFalse((out / 'nested-fixtures').is_symlink())
+            self.assertFalse((out / 'diagnostics').exists())
+            self.assertFalse((out / 'diagnostics').is_symlink())
+            self.assertFalse((out / 'plan.json').is_symlink())
+            self.assertTrue((out / 'receipt.json').is_file())
+
+    def test_sidecar_parity_and_report_cli_refuse_symlinks_fail_closed(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='a' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'out'
+            out.mkdir()
+            rust_xml = out / 'rust.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            tc.write(out / 'plan.json', plan)
+
+            # write_junit_sidecar atomically replaces a pre-existing symlink without touching its target.
+            external_sidecar = root / 'external-sidecar.json'
+            external_sidecar.write_text('{"untouched": true}\n', encoding='utf-8')
+            sidecar_path = out / tc.JUNIT_SIDECAR_FILENAME
+            sidecar_path.symlink_to(external_sidecar)
+            tc.write_junit_sidecar(out, plan, 'uix', [rust_xml], run_id='901', run_attempt='1', shard_id='0')
+            self.assertEqual(external_sidecar.read_text(encoding='utf-8'), '{"untouched": true}\n')
+            self.assertFalse(sidecar_path.is_symlink())
+            self.assertTrue(sidecar_path.is_file())
+
+            with self.assertRaisesRegex(ValueError, 'unknown test class'):
+                tc.write_junit_sidecar(out, plan, 'unknown', [rust_xml])
+
+            # verify_junit_inventory_parity refuses symlinked JUnit even without a sidecar.
+            external_xml = root / 'external.xml'
+            self._write_junit(external_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            symlink_xml = out / 'linked.xml'
+            symlink_xml.symlink_to(external_xml)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                tc.verify_junit_inventory_parity([symlink_xml], inventory, 'uix', out=out)
+            symlink_xml.unlink()
+
+            # verify_junit_sidecar and `report` CLI refuse a symlinked junit-manifest.json
+            # both via explicit --sidecar and via auto-discovery.
+            valid_copy = root / 'valid-sidecar.json'
+            valid_copy.write_bytes(sidecar_path.read_bytes())
+            sidecar_path.unlink()
+            sidecar_path.symlink_to(valid_copy)
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                tc.verify_junit_sidecar(sidecar_path, [rust_xml], out=out, expected_plan=plan)
+
+            for extra_args in (['--sidecar', str(sidecar_path)], []):
+                res = subprocess.run(
+                    [
+                        sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                        '--plan', str(out / 'plan.json'),
+                        '--junit', str(rust_xml),
+                        '--source-run', '901/1',
+                        '--source-sha', 'a' * 40,
+                        '--output', str(out / 'report.json'),
+                        *extra_args,
+                    ],
+                    cwd=ROOT, capture_output=True, text=True, timeout=60,
+                )
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn('symlink', res.stderr)
+
+            # rust_run refuses a symlinked shared junit.xml fail-closed.
+            nextest_run = root / 'nextest-run'
+            shared = nextest_run / 'store/ci/junit.xml'
+            shared.parent.mkdir(parents=True, exist_ok=True)
+            out2 = root / 'out2'
+
+            def symlink_shared_call(command, label, stage='tests'):
+                if label == 'class-build':
+                    tc.write(out2 / 'nextest-list.json', {})
+                elif label == 'rust-uix':
+                    shared.symlink_to(external_xml)
+
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('AF_', 'GH_', 'GITHUB_'))
+            }
+            env.update({'AF_GATE_NEXTEST_RUN': str(nextest_run)})
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=inventory), \
+                    mock.patch.object(tc, 'call', symlink_shared_call):
+                with self.assertRaisesRegex(ValueError, 'symlink shared JUnit refused'):
+                    tc.run_class(plan, 'uix', out2, 2)
+            self.assertFalse((out2 / 'receipt.json').exists())
+
+    def test_report_refuses_symlink_and_non_regular_junit_inputs(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='a' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ev = root / 'ev'
+            ev.mkdir()
+            outside = root / 'outside'
+            outside.mkdir()
+            injected = outside / 'injected.xml'
+            self._write_junit(injected, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            symlink_xml = ev / 'fake.xml'
+            symlink_xml.symlink_to(injected)
+            broken_xml = ev / 'broken.xml'
+            broken_xml.symlink_to(outside / 'missing.xml')
+            dir_xml = ev / 'dir.xml'
+            dir_xml.mkdir()
+
+            bad_inputs = [symlink_xml, broken_xml, dir_xml]
+            if hasattr(os, 'mkfifo'):
+                fifo_xml = ev / 'fifo.xml'
+                os.mkfifo(fifo_xml)
+                bad_inputs.append(fifo_xml)
+
+            for bad in bad_inputs:
+                with self.subTest(bad=bad.name):
+                    with self.assertRaisesRegex(ValueError, 'non-regular or symlink'):
+                        tc.report(plan, [bad], inventory=inventory, evidence_root=ev)
+                    with self.assertRaisesRegex(ValueError, 'non-regular or symlink'):
+                        tc.report(plan, [bad], inventory=inventory)
+
+            # Direct aggregate_metrics-style nested evidence path also refuses symlink JUnit.
+            base_dir = root / 'validation-base-Linux-1' / 'base-evidence'
+            base_dir.mkdir(parents=True)
+            base_link = base_dir / 'linked.xml'
+            base_link.symlink_to(injected)
+            with self.assertRaisesRegex(ValueError, 'non-regular or symlink'):
+                tc.report(plan, [base_link], evidence_root=root)
+
+    def test_report_cli_auto_discovery_blocks_symlink_redirect_non_regular_sidecar_and_unrelated_out_sidecar(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='b' * 40)
+        other_plan = tc.resolve(['test:uix'], context='pr', sha='c' * 40)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ev = root / 'ev'
+            ev.mkdir()
+            reports = root / 'reports'
+            reports.mkdir()
+            outside = root / 'outside'
+            outside.mkdir()
+
+            rust_xml = ev / 'rust.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            injected = outside / 'injected.xml'
+            self._write_junit(injected, [('af::it', 'cli_surface::alpha', False)])
+            fake_link = ev / 'fake.xml'
+            fake_link.symlink_to(injected)
+            tc.write(ev / 'plan.json', plan)
+            tc.write_junit_sidecar(ev, plan, 'uix', [rust_xml], run_id='902', run_attempt='1', shard_id='0')
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+
+            def run_report(junits, output, *, source_run='902/1', replay=False):
+                cmd = [
+                    sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                    '--plan', str(ev / 'plan.json'),
+                    '--source-run', source_run,
+                    '--source-sha', 'b' * 40,
+                    '--output', str(output),
+                ]
+                if junits:
+                    cmd.extend(['--junit', *[str(p) for p in junits]])
+                if replay:
+                    cmd.append('--replay')
+                return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+
+            # Symlinked JUnit (alone or alongside valid ev/*.xml) with --output in another dir
+            # must NOT redirect evidence_root away from ev/ or bypass sidecar/symlink refusal.
+            for junits in ([fake_link], [rust_xml, fake_link]):
+                res = run_report(junits, reports / 'report.json')
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn('symlink', res.stderr)
+
+            # Even under --replay (no sidecar check), report() refuses symlinked JUnit inputs.
+            res_replay = run_report([fake_link], reports / 'replay.json', replay=True)
+            self.assertNotEqual(res_replay.returncode, 0, res_replay.stdout + res_replay.stderr)
+            self.assertIn('symlink', res_replay.stderr)
+
+            # Mixing valid ev/rust.xml with an external regular XML still discovers ev/junit-manifest.json
+            # and refuses the external file as outside the evidence root.
+            res_mixed = run_report([rust_xml, injected], reports / 'mixed.json')
+            self.assertNotEqual(res_mixed.returncode, 0, res_mixed.stdout + res_mixed.stderr)
+            self.assertIn('outside evidence root', res_mixed.stderr)
+
+            # Writing --output to an ancestor directory of ev/ still discovers ev/junit-manifest.json.
+            res_ancestor_ok = run_report([rust_xml], root / 'ancestor-report.json')
+            self.assertEqual(res_ancestor_ok.returncode, 0, res_ancestor_ok.stdout + res_ancestor_ok.stderr)
+            res_ancestor_bad_run = run_report([rust_xml], root / 'ancestor-bad.json', source_run='999/1')
+            self.assertNotEqual(res_ancestor_bad_run.returncode, 0, res_ancestor_bad_run.stdout + res_ancestor_bad_run.stderr)
+            self.assertIn('run_id mismatch', res_ancestor_bad_run.stderr)
+
+            # An unrelated junit-manifest.json in out_parent must NOT override a distinct JUnit directory.
+            unrelated_xml = reports / 'other.xml'
+            self._write_junit(unrelated_xml, [('af::it', 'cli_surface::alpha', False)])
+            tc.write_junit_sidecar(reports, other_plan, 'uix', [unrelated_xml], run_id='111', run_attempt='1', shard_id='0')
+            res_with_ev_sidecar = run_report([rust_xml], reports / 'distinct-with-sidecar.json')
+            self.assertEqual(res_with_ev_sidecar.returncode, 0, res_with_ev_sidecar.stdout + res_with_ev_sidecar.stderr)
+            # Also succeeds when ev/ has no sidecar of its own and reports/ has an unrelated sidecar.
+            sidecar_bytes = (ev / tc.JUNIT_SIDECAR_FILENAME).read_bytes()
+            (ev / tc.JUNIT_SIDECAR_FILENAME).unlink()
+            res_no_ev_sidecar = run_report([rust_xml], reports / 'distinct-no-sidecar.json')
+            self.assertEqual(res_no_ev_sidecar.returncode, 0, res_no_ev_sidecar.stdout + res_no_ev_sidecar.stderr)
+
+            # Non-regular junit-manifest.json (directory, FIFO, dangling symlink) must fail closed
+            # rather than silently skipping sidecar verification.
+            sidecar_entry = ev / tc.JUNIT_SIDECAR_FILENAME
+            non_regular_cases = ['dir', 'dangling-symlink']
+            if hasattr(os, 'mkfifo'):
+                non_regular_cases.append('fifo')
+            for kind in non_regular_cases:
+                with self.subTest(sidecar_kind=kind):
+                    if sidecar_entry.is_symlink() or sidecar_entry.exists():
+                        if sidecar_entry.is_dir() and not sidecar_entry.is_symlink():
+                            shutil.rmtree(sidecar_entry)
+                        else:
+                            sidecar_entry.unlink()
+                    if kind == 'dir':
+                        sidecar_entry.mkdir()
+                    elif kind == 'fifo':
+                        os.mkfifo(sidecar_entry)
+                    elif kind == 'dangling-symlink':
+                        sidecar_entry.symlink_to(outside / 'missing-manifest.json')
+                    for out_target in (ev / 'report.json', reports / 'report.json'):
+                        res_bad = run_report([rust_xml], out_target)
+                        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+                        self.assertIn('non-regular or symlink JUnit sidecar refused', res_bad.stderr)
+                    # Empty --junit with dangling/non-regular sidecar next to --output also fails closed.
+                    res_empty = run_report([], ev / 'empty-report.json')
+                    self.assertNotEqual(res_empty.returncode, 0, res_empty.stdout + res_empty.stderr)
+                    self.assertIn('non-regular or symlink JUnit sidecar refused', res_empty.stderr)
+            if sidecar_entry.is_symlink() or sidecar_entry.exists():
+                if sidecar_entry.is_dir() and not sidecar_entry.is_symlink():
+                    shutil.rmtree(sidecar_entry)
+                else:
+                    sidecar_entry.unlink()
+            sidecar_entry.write_bytes(sidecar_bytes)
+
+    def test_multi_file_infer_evidence_root_traverses_markers_and_rejects_arbitrary_isolated_subdirs(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='c' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Keep unrelated ancestor directories literally named `diagnostics` and `nested-fixtures`
+            # above `out` to confirm marker traversal still preserves legitimate authoritative paths.
+            out = root / 'diagnostics' / 'nested-fixtures' / 'out'
+            reports = root / 'reports'
+            reports.mkdir()
+
+            rust_a = out / 'rust.xml'
+            rust_b = out / 'extra.xml'
+            self._write_junit(rust_a, [('af::it', 'cli_surface::alpha', False)])
+            self._write_junit(rust_b, [('af::it', 'cli_surface::beta', False)])
+            tc.write(out / 'plan.json', plan)
+            tc.write_junit_sidecar(out, plan, 'uix', [rust_a, rust_b], run_id='903', run_attempt='1', shard_id='0')
+
+            # Legitimate multi-file authoritative JUnit under `out` still succeeds.
+            self.assertEqual(tc._infer_evidence_root([rust_a, rust_b]), out)
+            ok = tc.report(plan, [rust_a, rust_b], inventory=inventory)
+            self.assertEqual(ok['classes']['uix']['passed'], 2)
+
+            # Arbitrary non-run-*/non-first-failure subdirectories under diagnostics/ and nested-fixtures/
+            # must resolve evidence_root back to `out` (not collapse into the isolated subdir).
+            diag_rerun_a = out / 'diagnostics' / 'rerun' / 'a.xml'
+            diag_rerun_b = out / 'diagnostics' / 'rerun' / 'b.xml'
+            nested_custom_a = out / 'nested-fixtures' / 'custom' / 'a.xml'
+            nested_custom_b = out / 'nested-fixtures' / 'custom' / 'b.xml'
+            nested_with_marker_a = out / 'nested-fixtures' / 'inner-run' / 'a.xml'
+            nested_with_marker_b = out / 'nested-fixtures' / 'inner-run' / 'b.xml'
+            for path, name in (
+                (diag_rerun_a, 'cli_surface::alpha'),
+                (diag_rerun_b, 'cli_surface::beta'),
+                (nested_custom_a, 'cli_surface::alpha'),
+                (nested_custom_b, 'cli_surface::beta'),
+                (nested_with_marker_a, 'cli_surface::alpha'),
+                (nested_with_marker_b, 'cli_surface::beta'),
+            ):
+                self._write_junit(path, [('af::it', name, False)])
+            # Even if a nested fixture directory wrote its own plan.json, outer `out` still governs.
+            tc.write(out / 'nested-fixtures' / 'inner-run' / 'plan.json', plan)
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+            for pair in (
+                [diag_rerun_a, diag_rerun_b],
+                [nested_custom_a, nested_custom_b],
+                [nested_with_marker_a, nested_with_marker_b],
+            ):
+                with self.subTest(subdir=str(pair[0].parent.relative_to(out))):
+                    self.assertEqual(tc._infer_evidence_root(pair), out)
+                    self.assertEqual(tc._infer_evidence_root([pair[0]]), out)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, pair, inventory=inventory)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_inventory_parity(pair, inventory, 'uix')
+                    for out_target in (reports / 'report.json', pair[0].parent / 'report.json'):
+                        cli = subprocess.run(
+                            [
+                                sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                                '--plan', str(out / 'plan.json'),
+                                '--junit', str(pair[0]), str(pair[1]),
+                                '--source-run', '903/1',
+                                '--source-sha', 'c' * 40,
+                                '--output', str(out_target),
+                            ],
+                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+                        )
+                        self.assertNotEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+                        self.assertIn('isolated', cli.stderr)
+
+    def test_sidecar_and_explicit_root_reject_isolated_directories_fail_closed(self):
+        plan = tc.resolve(['test:uix'], context='pr', sha='a' * 40)
+        inventory = self._sample_inventory()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Keep unrelated `diagnostics`/`nested-fixtures` ancestors above legitimate `out`.
+            out = root / 'diagnostics' / 'nested-fixtures' / 'out'
+            out.mkdir(parents=True)
+            tc.write(out / 'plan.json', plan)
+            rust_xml = out / 'rust.xml'
+            self._write_junit(rust_xml, [
+                ('af::it', 'cli_surface::alpha', False),
+                ('af::it', 'cli_surface::beta', False),
+            ])
+            valid_sidecar = tc.write_junit_sidecar(
+                out, plan, 'uix', [rust_xml], run_id='904', run_attempt='1', shard_id='0',
+            )
+            # Legitimate sidecar under unrelated `diagnostics/nested-fixtures` ancestors still passes.
+            tc.verify_junit_sidecar(
+                out / tc.JUNIT_SIDECAR_FILENAME, [rust_xml],
+                expected_plan=plan, expected_run_id='904', expected_run_attempt='1',
+            )
+
+            isolated_dirs = [
+                out / 'nested-fixtures',
+                out / 'nested-fixtures' / 'run-1' / 'store' / 'ci',
+                out / 'diagnostics',
+                out / 'diagnostics' / 'first-failure',
+                out / 'diagnostics' / 'first-failure' / 'rust-uix',
+                out / 'diagnostics' / 'rerun',
+                out / 'nested-fixtures' / 'custom',
+            ]
+            # Also verify symlink alias pointing into an isolated directory is rejected.
+            alias_dir = root / 'isolated-alias'
+            alias_dir.symlink_to(out / 'nested-fixtures')
+            isolated_dirs.append(alias_dir)
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+            for iso_dir in isolated_dirs:
+                with self.subTest(iso_dir=str(iso_dir)):
+                    if not iso_dir.is_symlink():
+                        iso_dir.mkdir(parents=True, exist_ok=True)
+                    iso_xml = iso_dir / 'rust.xml'
+                    self._write_junit(iso_xml, [
+                        ('af::it', 'cli_surface::alpha', False),
+                        ('af::it', 'cli_surface::beta', False),
+                    ])
+                    # write_junit_sidecar refuses isolated out directories.
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.write_junit_sidecar(iso_dir, plan, 'uix', [iso_xml],
+                                               run_id='904', run_attempt='1', shard_id='0')
+
+                    # Even with a hand-crafted valid-looking sidecar manifest inside the isolated dir,
+                    # verify_junit_sidecar, is_isolated_junit_path, report, and CLI --sidecar all refuse.
+                    raw_xml = iso_xml.read_bytes()
+                    forged = dict(valid_sidecar, junit_files=[{
+                        'path': iso_xml.name,
+                        'sha256': hashlib.sha256(raw_xml).hexdigest(),
+                        'cases': 2,
+                    }])
+                    forged_path = iso_dir / tc.JUNIT_SIDECAR_FILENAME
+                    tc.write(forged_path, forged)
+
+                    self.assertTrue(tc.is_isolated_junit_path(iso_xml, iso_dir))
+                    self.assertEqual(tc._infer_evidence_root([iso_xml], iso_dir), out)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_sidecar(forged_path, [iso_xml], expected_plan=plan,
+                                                expected_run_id='904', expected_run_attempt='1')
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_sidecar(forged, [iso_xml], out=iso_dir, expected_plan=plan,
+                                                expected_run_id='904', expected_run_attempt='1')
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.report(plan, [iso_xml], inventory=inventory, evidence_root=iso_dir)
+                    with self.assertRaisesRegex(ValueError, 'isolated'):
+                        tc.verify_junit_inventory_parity([iso_xml], inventory, 'uix', out=iso_dir)
+
+                    cli = subprocess.run(
+                        [
+                            sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                            '--plan', str(out / 'plan.json'),
+                            '--sidecar', str(forged_path),
+                            '--junit', str(iso_xml),
+                            '--source-run', '904/1',
+                            '--source-sha', 'a' * 40,
+                            '--output', str(root / 'cli-out.json'),
+                        ],
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+                    )
+                    self.assertNotEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+                    self.assertIn('isolated', cli.stderr)
+
+    def test_multi_root_report_and_source_run_attempt_fallback(self):
+        plan = tc.resolve(['test:functional', 'test:uix'], context='pr', sha='b' * 40)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Keep an unrelated `diagnostics` parent to prove per-root verification avoids
+            # false positives across multi-class directories.
+            base = root / 'diagnostics' / 'classes'
+            func_dir = base / 'functional'
+            uix_dir = base / 'uix'
+            shard0_dir = base / 'uix-shard-0'
+            shard1_dir = base / 'uix-shard-1'
+            outside_dir = root / 'unverified'
+            for directory in (func_dir, uix_dir, shard0_dir, shard1_dir, outside_dir):
+                directory.mkdir(parents=True)
+            plan_path = root / 'plans' / 'plan.json'
+            tc.write(plan_path, plan)
+
+            func_xml = func_dir / 'rust.xml'
+            uix_xml = uix_dir / 'rust.xml'
+            shard0_xml = shard0_dir / 'rust.xml'
+            shard1_xml = shard1_dir / 'rust.xml'
+            outside_xml = outside_dir / 'extra.xml'
+            self._write_junit(func_xml, [('af-contracts', 'smoke::alpha', False)])
+            self._write_junit(uix_xml, [('af::it', 'cli_surface::beta', False)])
+            self._write_junit(shard0_xml, [('af::it', 'cli_surface::alpha', False)])
+            self._write_junit(shard1_xml, [('af::it', 'cli_surface::beta', False)])
+            self._write_junit(outside_xml, [('af-contracts', 'smoke::extra', False)])
+
+            tc.write_junit_sidecar(func_dir, plan, 'functional', [func_xml],
+                                   run_id='505001', run_attempt='2', shard_id='0')
+            tc.write_junit_sidecar(uix_dir, plan, 'uix', [uix_xml],
+                                   run_id='505001', run_attempt='2', shard_id='0')
+            tc.write_junit_sidecar(shard0_dir, plan, 'uix', [shard0_xml],
+                                   run_id='505001', run_attempt='2', shard_id='0')
+            tc.write_junit_sidecar(shard1_dir, plan, 'uix', [shard1_xml],
+                                   run_id='505001', run_attempt='2', shard_id='1')
+
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+
+            def run_report(junits, source_run, *, env_extra=None, output_name='report.json'):
+                env = dict(clean_env, **(env_extra or {}))
+                return subprocess.run(
+                    [
+                        sys.executable, str(ROOT / 'scripts/test-classes.py'), 'report',
+                        '--plan', str(plan_path),
+                        '--junit', *[str(p) for p in junits],
+                        '--source-run', source_run,
+                        '--source-sha', 'b' * 40,
+                        '--output', str(root / output_name),
+                    ],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+                )
+
+            # 1. Multi-class non-replay report verifies each root's sidecar and succeeds.
+            res_multi_class = run_report([func_xml, uix_xml], '505001/2', output_name='multi-class.json')
+            self.assertEqual(res_multi_class.returncode, 0, res_multi_class.stdout + res_multi_class.stderr)
+            doc = tc.read(root / 'multi-class.json')
+            self.assertEqual(doc['classes']['functional']['passed'], 1)
+            self.assertEqual(doc['classes']['uix']['passed'], 1)
+
+            # 2. Multi-shard non-replay report verifies both shard sidecars and succeeds.
+            res_multi_shard = run_report([shard0_xml, shard1_xml], '505001/2', output_name='multi-shard.json')
+            self.assertEqual(res_multi_shard.returncode, 0, res_multi_shard.stdout + res_multi_shard.stderr)
+            doc_shard = tc.read(root / 'multi-shard.json')
+            self.assertEqual(doc_shard['classes']['uix']['passed'], 2)
+
+            # 3. GitHub Actions run URLs (with and without /attempts/<n>) verify cleanly.
+            res_url_attempt = run_report(
+                [func_xml, uix_xml],
+                'https://github.com/owner/af/actions/runs/505001/attempts/2',
+                output_name='url-attempt.json',
+            )
+            self.assertEqual(res_url_attempt.returncode, 0, res_url_attempt.stdout + res_url_attempt.stderr)
+            res_url_wrong_attempt = run_report(
+                [func_xml, uix_xml],
+                'https://github.com/owner/af/actions/runs/505001/attempts/3',
+                output_name='url-wrong-attempt.json',
+            )
+            self.assertNotEqual(res_url_wrong_attempt.returncode, 0)
+            self.assertIn('run_attempt mismatch', res_url_wrong_attempt.stderr)
+
+            # 4. Omitting /<attempt> when GITHUB_RUN_ID matches falls back to GITHUB_RUN_ATTEMPT.
+            res_env_attempt_ok = run_report(
+                [func_xml, uix_xml], '505001',
+                env_extra={'GITHUB_RUN_ID': '505001', 'GITHUB_RUN_ATTEMPT': '2'},
+                output_name='env-attempt-ok.json',
+            )
+            self.assertEqual(res_env_attempt_ok.returncode, 0, res_env_attempt_ok.stdout + res_env_attempt_ok.stderr)
+            res_env_attempt_stale = run_report(
+                [func_xml, uix_xml], '505001',
+                env_extra={'GITHUB_RUN_ID': '505001', 'GITHUB_RUN_ATTEMPT': '3'},
+                output_name='env-attempt-stale.json',
+            )
+            self.assertNotEqual(res_env_attempt_stale.returncode, 0)
+            self.assertIn('run_attempt mismatch', res_env_attempt_stale.stderr)
+
+            # 5. Mixed verified + unverified roots fail closed.
+            res_mixed = run_report([func_xml, uix_xml, outside_xml], '505001/2', output_name='mixed.json')
+            self.assertNotEqual(res_mixed.returncode, 0)
+            self.assertIn('mixed verified/unverified roots refused', res_mixed.stderr)
+
+            # 6. Duplicate (class, shard_id) across distinct roots fails closed.
+            res_dup_slot = run_report([uix_xml, shard0_xml], '505001/2', output_name='dup-slot.json')
+            self.assertNotEqual(res_dup_slot.returncode, 0)
+            self.assertIn('duplicate JUnit sidecar for class/shard', res_dup_slot.stderr)
+
+            # 7. Disagreeing run_attempt across roots fails closed even without /<attempt> or env.
+            tc.write_junit_sidecar(uix_dir, plan, 'uix', [uix_xml],
+                                   run_id='505001', run_attempt='3', shard_id='0')
+            res_disagree = run_report([func_xml, uix_xml], '505001', output_name='disagree.json')
+            self.assertNotEqual(res_disagree.returncode, 0)
+            self.assertIn('disagree on (plan_sha256, run_id, run_attempt)', res_disagree.stderr)
+
+    def test_run_class_scopes_first_failure_diagnostics_per_nextest_invocation_label(self):
+        plan = tc.resolve(['test:perf'], context='pr', sha='e' * 40)
+        perf_inventory = [
+            {'binary': 'af-contracts', 'test': 'perf_case', 'class': 'perf',
+             'ignored': False, 'ignored_policy': None},
+            {'binary': 'af-runtime::perf_probe', 'test': 'calibration_build_case', 'class': 'perf',
+             'ignored': False, 'ignored_policy': None},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'perf-out'
+            nextest_run = root / 'nextest-run'
+            seen_diag_dirs = {}
+
+            def stub_call(command, label, stage='tests'):
+                if label == 'class-build':
+                    tc.write(out / 'nextest-list.json', {})
+                    for variant_label, _, _ in tc.PERF_VARIANTS:
+                        tc.write(out / f'feature-{variant_label}-list.json', {})
+                elif label in ('rust-perf', 'feature-trace', 'feature-calibration'):
+                    diag_dir = Path(os.environ['AF_GATE_DIAGNOSTICS_DIR'])
+                    seen_diag_dirs[label] = diag_dir
+                    # Simulate first-failure preservation in each invocation; distinct dirs
+                    # must retain every invocation's junit.xml + flake-evidence.json intact.
+                    self._write_junit(diag_dir / 'junit.xml', [('af::it', f'first_fail::{label}', True)])
+                    tc.write(diag_dir / 'flake-evidence.json', {'label': label})
+                    shared = nextest_run / 'store/ci/junit.xml'
+                    if label == 'rust-perf':
+                        self._write_junit(shared, [
+                            ('af-contracts', 'perf_case', False),
+                            ('af-runtime::perf_probe', 'calibration_build_case', False),
+                        ])
+                    elif label == 'feature-trace':
+                        self._write_junit(shared, [('af-contracts', 'perf_case', False)])
+                    elif label == 'feature-calibration':
+                        self._write_junit(shared, [('af-runtime::perf_probe', 'calibration_build_case', False)])
+
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+            env.update({'AF_GATE_NEXTEST_RUN': str(nextest_run)})
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(tc, 'audit_source', return_value=None), \
+                    mock.patch.object(tc, 'partition', return_value=perf_inventory), \
+                    mock.patch.object(tc, 'call', stub_call):
+                tc.run_class(plan, 'perf', out, 2)
+
+            expected_labels = ('rust-perf', 'feature-trace', 'feature-calibration')
+            self.assertEqual(set(seen_diag_dirs), set(expected_labels))
+            for label in expected_labels:
+                expected_dir = out / 'diagnostics' / 'first-failure' / label
+                self.assertEqual(seen_diag_dirs[label], expected_dir)
+                self.assertTrue((expected_dir / 'junit.xml').is_file())
+                self.assertEqual(tc.read(expected_dir / 'flake-evidence.json'), {'label': label})
+                self.assertTrue(tc.is_isolated_junit_path(expected_dir / 'junit.xml', out))
+                self.assertTrue(tc.is_isolated_junit_path(expected_dir / 'junit.xml'))
+            self.assertEqual(
+                {p.name for p in tc.authoritative_junit_paths(out)},
+                {'rust.xml', 'feature-trace.xml', 'feature-calibration.xml'},
+            )
+
+    def test_python_test_children_scrub_outer_gate_env_while_ci_step_keeps_reporting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('ci-step.py', 'test-class-python.py', 'gate_test_evidence.py'):
+                shutil.copyfile(ROOT / 'scripts' / name, scripts / name)
+            observed_file = root / 'observed-child-env.json'
+            probe_script = scripts / 'test-env-probe.py'
+            probe_script.write_text(
+                'import json, os, pathlib, unittest\n'
+                'class Probe(unittest.TestCase):\n'
+                '    def test_outer_gate_env_scrubbed(self):\n'
+                '        pathlib.Path(os.environ["PROBE_OUT"]).write_text(\n'
+                '            json.dumps(dict(os.environ)), encoding="utf-8"\n'
+                '        )\n'
+                'if __name__ == "__main__":\n'
+                '    unittest.main()\n',
+                encoding='utf-8',
+            )
+            check_report = root / 'check-report.jsonl'
+            step_summary = root / 'step-summary.md'
+            junit_out = root / 'probe.xml'
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('AF_', 'GH_', 'GITHUB_'))}
+            env.update({
+                'AF_GATE_OUTER_ACTIVE': '1',
+                'AF_NESTED_FIXTURE_JUNIT_DIR': str(root / 'nested-fixtures'),
+                'AF_GATE_NEXTEST_TARGET': str(root / 'outer-target'),
+                'AF_GATE_NEXTEST_RUN': str(root / 'outer-run'),
+                'AF_GATE_DIAGNOSTICS_DIR': str(root / 'outer-diag'),
+                'AF_FOCUSED_TEST_EVIDENCE': '1',
+                'AF_CHECK_SOURCE_SNAPSHOT': 'sha256:' + 'a' * 64,
+                'AF_GATE_TEST_REPORT': str(root / 'outer-test-report.jsonl'),
+                'AF_CHECK_REPORT': str(check_report),
+                'GITHUB_STEP_SUMMARY': str(step_summary),
+                'PROBE_OUT': str(observed_file),
+            })
+            res = subprocess.run(
+                [
+                    sys.executable, str(scripts / 'ci-step.py'), '--stage', 'tests', 'env-probe',
+                    sys.executable, 'scripts/test-class-python.py', 'test-env-probe.py', str(junit_out),
+                ],
+                cwd=root, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            child_env = tc.read(observed_file)
+            self.assertEqual(child_env.get('AF_GATE_OUTER_ACTIVE'), '1')
+            self.assertEqual(child_env.get('AF_NESTED_FIXTURE_JUNIT_DIR'), str(root / 'nested-fixtures'))
+            for scrubbed in tc.OUTER_GATE_SCRUB_ENV:
+                self.assertNotIn(scrubbed, child_env, f'Python test child inherited {scrubbed}')
+            # Outer ci-step.py still wrote its own step record, step summary, and focused evidence.
+            self.assertTrue(check_report.is_file())
+            self.assertIn('"label": "env-probe"', check_report.read_text(encoding='utf-8'))
+            self.assertTrue(step_summary.is_file())
+            self.assertIn('`env-probe`', step_summary.read_text(encoding='utf-8'))
+            self.assertIn('test evidence ', res.stdout)
 
 
 if __name__ == '__main__':

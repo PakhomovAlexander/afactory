@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Resolve, audit, run and report reviewable validation classes (stdlib only)."""
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 from decimal import Decimal
 import hashlib
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
@@ -69,6 +71,31 @@ PERF_VARIANTS = (
 FEATURE_SELECTORS = {'trace': ('af-contracts', 'perf_'),
                      'calibration': ('af-runtime::perf_probe', 'calibration_build')}
 FILTER_OPTIONS = ('-E', '--filterset', '--filter-expr')
+NESTED_FIXTURES_DIR = 'nested-fixtures'
+DIAGNOSTICS_DIR = 'diagnostics'
+FIRST_FAILURE_DIAGNOSTICS_DIR = Path(DIAGNOSTICS_DIR) / 'first-failure'
+ISOLATED_JUNIT_SUBDIRS = frozenset({NESTED_FIXTURES_DIR, DIAGNOSTICS_DIR})
+JUNIT_SIDECAR_SCHEMA = 'af.junit-sidecar/1'
+JUNIT_SIDECAR_FILENAME = 'junit-manifest.json'
+OUTER_GATE_SCRUB_ENV = (
+    'AF_GATE_NEXTEST_TARGET',
+    'AF_GATE_NEXTEST_RUN',
+    'AF_GATE_DIAGNOSTICS_DIR',
+    'AF_FOCUSED_TEST_EVIDENCE',
+    'AF_GATE_TEST_REPORT',
+    'AF_CHECK_REPORT',
+    'GITHUB_STEP_SUMMARY',
+)
+# `call()` wraps `scripts/ci-step.py`, which reads `AF_CHECK_REPORT`,
+# `AF_FOCUSED_TEST_EVIDENCE`, and `GITHUB_STEP_SUMMARY` for the outer step record;
+# `scripts/test-class-python.py` scrubs all of `OUTER_GATE_SCRUB_ENV` before loading
+# or executing the Python test script itself.
+PYTHON_CALL_SCRUB_ENV = (
+    'AF_GATE_NEXTEST_TARGET',
+    'AF_GATE_NEXTEST_RUN',
+    'AF_GATE_DIAGNOSTICS_DIR',
+    'AF_GATE_TEST_REPORT',
+)
 
 
 def read(path):
@@ -1180,7 +1207,10 @@ def aggregate_metrics(plan, directory, platforms, *, metrics_dir=None, ledger_ve
             list(metrics_root.glob(f'validation-base-{platform}-*/base-evidence/*.xml')),
             metrics_root,
         )
-        base_counts = report(plan, base_junit)['classes']['functional'] if base_junit else None
+        base_counts = (
+            report(plan, base_junit, evidence_root=metrics_root)['classes']['functional']
+            if base_junit else None
+        )
         if base_counts:
             base_counts.update(selected=True, state='ALWAYS ON (functional)')
         result['platforms'][platform] = {
@@ -1222,7 +1252,397 @@ def duration(value):
     return float(value)
 
 
-def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, replay=False):
+def canonical_plan_sha256(plan):
+    """Stable SHA-256 digest of a validated test plan."""
+    validate_plan(plan)
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+EVIDENCE_ROOT_MARKERS = (JUNIT_SIDECAR_FILENAME, 'plan.json', 'inventory.json', 'receipt.json')
+
+
+def _has_evidence_root_marker(directory):
+    return any(os.path.lexists(directory / marker) for marker in EVIDENCE_ROOT_MARKERS)
+
+
+def _step_above_isolated_dir(directory):
+    """If `directory` sits inside an isolated subdir (`nested-fixtures/` or
+    `diagnostics/first-failure/`), return the parent above that isolated directory."""
+    current = Path(os.path.abspath(str(directory)))
+    parts = current.parts
+    if len(parts) >= 2 and parts[-1] == 'first-failure' and parts[-2] == DIAGNOSTICS_DIR:
+        return current.parent.parent
+    if parts and parts[-1] in ISOLATED_JUNIT_SUBDIRS:
+        return current.parent
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx] == NESTED_FIXTURES_DIR and idx + 1 < len(parts):
+            tail = parts[idx + 1:]
+            if tail[0].startswith('run-') or 'store' in tail:
+                return Path(*parts[:idx])
+        if parts[idx] == DIAGNOSTICS_DIR and idx + 1 < len(parts) and parts[idx + 1] == 'first-failure':
+            return Path(*parts[:idx])
+    return current
+
+
+def _find_marker_evidence_root(directory):
+    """Walk `[directory, *directory.parents]` for `EVIDENCE_ROOT_MARKERS`, stepping above any
+    `ISOLATED_JUNIT_SUBDIRS` component that sits beneath a marker-bearing ancestor."""
+    base = Path(os.path.abspath(str(directory)))
+    candidate = None
+    for ancestor in [base, *base.parents]:
+        if _has_evidence_root_marker(ancestor):
+            if candidate is None:
+                candidate = ancestor
+            elif _has_isolated_component(base.relative_to(ancestor).parts):
+                candidate = ancestor
+    if candidate is None:
+        return None
+    return _step_above_isolated_dir(candidate)
+
+
+def _normalize_out_evidence_root(out_parent):
+    marker_root = _find_marker_evidence_root(out_parent)
+    if marker_root is not None and _has_isolated_component(out_parent.relative_to(marker_root).parts):
+        return marker_root
+    return _step_above_isolated_dir(out_parent)
+
+
+def _is_isolated_evidence_dir(directory):
+    """True when `directory` itself sits inside a non-authoritative isolated JUnit
+    directory (`nested-fixtures/` or `diagnostics/`)."""
+    target = Path(directory)
+    if is_isolated_junit_path(target / JUNIT_SIDECAR_FILENAME):
+        return True
+    lexical = Path(os.path.abspath(str(target)))
+    if _normalize_out_evidence_root(lexical) != lexical:
+        return True
+    resolved = target.resolve()
+    if _normalize_out_evidence_root(resolved) != resolved:
+        return True
+    return False
+
+
+def _infer_evidence_root(paths, root=None):
+    """Return an explicit evidence root (normalized above any isolated subdir), or infer
+    the evidence root from supplied JUnit paths using lexical parents (without resolving
+    symlinks first) and without collapsing into an isolated subdirectory
+    (`nested-fixtures/` or `diagnostics/`)."""
+    if root is not None:
+        lexical = Path(os.path.abspath(str(root)))
+        normalized = _normalize_out_evidence_root(lexical)
+        if normalized != lexical:
+            return normalized
+        resolved = Path(root).resolve()
+        normalized_resolved = _normalize_out_evidence_root(resolved)
+        if normalized_resolved != resolved:
+            return normalized_resolved
+        return Path(root)
+    parents = [Path(os.path.abspath(str(p))).parent for p in paths]
+    if not parents:
+        return None
+    if len(parents) >= 2:
+        try:
+            common = Path(os.path.commonpath([str(p) for p in parents]))
+        except ValueError:
+            return None
+        return _find_marker_evidence_root(common) or _step_above_isolated_dir(common)
+    return _find_marker_evidence_root(parents[0])
+
+
+def _has_isolated_component(parts):
+    return any(part in ISOLATED_JUNIT_SUBDIRS for part in parts)
+
+
+def _is_isolated_absolute_without_root(candidate):
+    """Classify an absolute JUnit path when no explicit evidence root is supplied without
+    rejecting ordinary paths under unrelated ancestor directories."""
+    for variant in (Path(os.path.abspath(str(candidate))), candidate.resolve()):
+        parts = variant.parts[:-1]
+        if not parts:
+            continue
+        if parts[-1] in ISOLATED_JUNIT_SUBDIRS:
+            return True
+        for idx, part in enumerate(parts):
+            tail = parts[idx + 1:]
+            if part == DIAGNOSTICS_DIR and tail and tail[0] == 'first-failure':
+                return True
+            if part == NESTED_FIXTURES_DIR and tail and (
+                tail[0].startswith('run-') or 'store' in tail
+            ):
+                return True
+            if part in ISOLATED_JUNIT_SUBDIRS:
+                anchor = Path(*parts[:idx]) if idx > 0 else Path(variant.anchor)
+                if _has_evidence_root_marker(anchor):
+                    return True
+    return False
+
+
+def is_isolated_junit_path(path, root=None):
+    """True when `path` sits inside a non-authoritative isolated JUnit directory
+    (`nested-fixtures/` or `diagnostics/`) relative to the evidence `root`."""
+    candidate = Path(path)
+    if root is not None:
+        lexical_root = _normalize_out_evidence_root(Path(os.path.abspath(str(root))))
+        resolved_root = _normalize_out_evidence_root(Path(root).resolve())
+        lexical_candidate = Path(os.path.abspath(str(candidate)))
+        try:
+            if _has_isolated_component(lexical_candidate.relative_to(lexical_root).parts[:-1]):
+                return True
+        except ValueError:
+            pass
+        for variant in (
+            lexical_candidate.parent.resolve() / lexical_candidate.name,
+            candidate.resolve(),
+        ):
+            try:
+                parts = variant.relative_to(resolved_root).parts[:-1]
+            except ValueError:
+                try:
+                    common = Path(os.path.commonpath([str(resolved_root), str(variant)]))
+                    parts = variant.relative_to(common).parts[:-1]
+                except ValueError:
+                    continue
+            if _has_isolated_component(parts):
+                return True
+        return False
+    if candidate.is_absolute():
+        return _is_isolated_absolute_without_root(candidate)
+    return _has_isolated_component(candidate.parts[:-1])
+
+
+def authoritative_junit_paths(out):
+    """Only top-level regular `*.xml` files directly under `out`; excludes
+    `out/nested-fixtures/` and `out/diagnostics/first-failure/`."""
+    out_dir = Path(out)
+    return sorted(
+        path for path in out_dir.glob('*.xml')
+        if path.is_file() and not path.is_symlink() and not is_isolated_junit_path(path, out_dir)
+    )
+
+
+def _remove_isolated_subdir(out_dir, name):
+    """Remove an isolated subdirectory under `out_dir` without following symlinks and
+    without silently swallowing cleanup errors."""
+    target = out_dir / name
+    if target.parent != out_dir:
+        raise ValueError(f'isolated subdirectory escapes evidence root: {target}')
+    if target.is_symlink():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+    elif target.exists():
+        target.unlink()
+
+
+def write_junit_sidecar(out, plan, kind, junit_paths, *, run_id=None, run_attempt=None, shard_id=None):
+    """Stamp `(run_id, run_attempt, plan_sha256, shard_id)` and authoritative JUnit digests
+    into `out/junit-manifest.json`."""
+    if kind not in CLASSES:
+        raise ValueError(f'unknown test class for JUnit sidecar: {kind!r}')
+    if _is_isolated_evidence_dir(out):
+        raise ValueError(f'isolated evidence directory refused for authoritative sidecar: {out}')
+    out_dir = Path(out).resolve()
+    files = []
+    seen_names = set()
+    for path in sorted(Path(p) for p in junit_paths):
+        if is_isolated_junit_path(path, out_dir):
+            raise ValueError(f'isolated JUnit path refused in authoritative sidecar: {path}')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit path refused in sidecar: {path}')
+        resolved = path.resolve()
+        if resolved.parent != out_dir:
+            raise ValueError(f'JUnit path outside evidence root refused in sidecar: {path}')
+        if path.name in seen_names:
+            raise ValueError(f'duplicate JUnit filename in sidecar: {path.name}')
+        seen_names.add(path.name)
+        raw = resolved.read_bytes()
+        cases = list(ET.parse(resolved).getroot().iter('testcase'))
+        files.append({
+            'path': path.name,
+            'sha256': hashlib.sha256(raw).hexdigest(),
+            'cases': len(cases),
+        })
+    sidecar = {
+        'schema': JUNIT_SIDECAR_SCHEMA,
+        'run_id': str(run_id if run_id is not None else (os.getenv('GITHUB_RUN_ID') or 'local')),
+        'run_attempt': str(run_attempt if run_attempt is not None else (os.getenv('GITHUB_RUN_ATTEMPT') or '1')),
+        'plan_sha256': canonical_plan_sha256(plan),
+        'shard_id': str(shard_id if shard_id is not None else (os.getenv('AF_TEST_SHARD_ID') or '0')),
+        'class': kind,
+        'isolated_dirs': [NESTED_FIXTURES_DIR, str(FIRST_FAILURE_DIAGNOSTICS_DIR)],
+        'junit_files': files,
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    handle, partial = tempfile.mkstemp(prefix='.junit-manifest-', dir=out_dir)
+    os.close(handle)
+    try:
+        Path(partial).write_text(json.dumps(sidecar, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        os.replace(partial, out_dir / JUNIT_SIDECAR_FILENAME)
+    finally:
+        Path(partial).unlink(missing_ok=True)
+    return sidecar
+
+
+def verify_junit_sidecar(sidecar, junit_paths, *, out=None, expected_plan=None,
+                         expected_class=None, expected_run_id=None,
+                         expected_run_attempt=None, expected_shard_id=None):
+    """Verify `junit-manifest.json` provenance metadata, authoritative file set, and digests."""
+    paths = [Path(p) for p in junit_paths]
+    if out is not None and _is_isolated_evidence_dir(out):
+        raise ValueError(f'isolated evidence root refused for JUnit sidecar: {out}')
+    inferred_out = out
+    if isinstance(sidecar, (str, Path)):
+        sidecar_path = Path(sidecar)
+        if sidecar_path.is_symlink() or not sidecar_path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit sidecar refused: {sidecar}')
+        if (is_isolated_junit_path(sidecar_path, out)
+                or is_isolated_junit_path(sidecar_path)
+                or _is_isolated_evidence_dir(sidecar_path.parent)):
+            raise ValueError(f'isolated JUnit sidecar path refused: {sidecar}')
+        if inferred_out is None:
+            inferred_out = _normalize_out_evidence_root(sidecar_path.resolve().parent)
+    root_dir = _infer_evidence_root(paths, inferred_out)
+    seen_names = set()
+    for path in paths:
+        if is_isolated_junit_path(path, root_dir):
+            raise ValueError(f'isolated JUnit path refused as authoritative evidence: {path}')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit path refused as authoritative evidence: {path}')
+        if root_dir is not None and path.resolve().parent != Path(root_dir).resolve():
+            raise ValueError(f'JUnit path outside evidence root refused: {path}')
+        if path.name in seen_names:
+            raise ValueError(f'duplicate JUnit filename supplied: {path.name}')
+        seen_names.add(path.name)
+    doc = read(sidecar) if isinstance(sidecar, (str, Path)) else sidecar
+    required = {'schema', 'run_id', 'run_attempt', 'plan_sha256', 'shard_id',
+                'class', 'isolated_dirs', 'junit_files'}
+    if not isinstance(doc, dict) or set(doc) != required or doc['schema'] != JUNIT_SIDECAR_SCHEMA:
+        raise ValueError('unsupported or malformed JUnit sidecar manifest')
+    for field in ('run_id', 'run_attempt', 'plan_sha256', 'shard_id', 'class'):
+        if not isinstance(doc[field], str) or not doc[field]:
+            raise ValueError(f'invalid JUnit sidecar field: {field}')
+    if doc['class'] not in CLASSES or not re.fullmatch(r'[0-9a-f]{64}', doc['plan_sha256']):
+        raise ValueError('invalid JUnit sidecar class or plan_sha256')
+    if (not isinstance(doc['isolated_dirs'], list)
+            or not all(isinstance(item, str) and item for item in doc['isolated_dirs'])):
+        raise ValueError('invalid JUnit sidecar isolated_dirs')
+    if not isinstance(doc['junit_files'], list):
+        raise ValueError('invalid JUnit sidecar junit_files')
+    if expected_class is not None and doc['class'] != expected_class:
+        raise ValueError(f'JUnit sidecar class {doc["class"]!r} differs from {expected_class!r}')
+    if expected_plan is not None and doc['plan_sha256'] != canonical_plan_sha256(expected_plan):
+        raise ValueError('JUnit sidecar plan_sha256 differs from resolved plan')
+    if expected_run_id is not None and doc['run_id'] != str(expected_run_id):
+        raise ValueError('JUnit sidecar run_id mismatch')
+    if expected_run_attempt is not None and doc['run_attempt'] != str(expected_run_attempt):
+        raise ValueError('JUnit sidecar run_attempt mismatch')
+    if expected_shard_id is not None and doc['shard_id'] != str(expected_shard_id):
+        raise ValueError('JUnit sidecar shard_id mismatch')
+    listed = {}
+    for entry in doc['junit_files']:
+        if not isinstance(entry, dict) or set(entry) != {'path', 'sha256', 'cases'}:
+            raise ValueError('malformed JUnit sidecar file entry')
+        name = entry['path']
+        if not isinstance(name, str) or not name or Path(name).name != name:
+            raise ValueError(f'invalid JUnit sidecar filename: {name!r}')
+        if not isinstance(entry['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', entry['sha256']):
+            raise ValueError(f'invalid JUnit sidecar sha256 for {name}')
+        if type(entry['cases']) is not int or entry['cases'] < 0:
+            raise ValueError(f'invalid JUnit sidecar cases count for {name}')
+        if name in listed:
+            raise ValueError(f'duplicate JUnit sidecar file entry: {name}')
+        listed[name] = entry
+    if seen_names != set(listed):
+        raise ValueError(f'JUnit sidecar file set mismatch: expected={sorted(listed)}, '
+                         f'observed={sorted(seen_names)}')
+    for path in paths:
+        entry = listed[path.name]
+        actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual_sha != entry['sha256']:
+            raise ValueError(f'JUnit sidecar digest mismatch for {path.name}')
+        actual_cases = len(list(ET.parse(path).getroot().iter('testcase')))
+        if actual_cases != entry['cases']:
+            raise ValueError(f'JUnit sidecar case count mismatch for {path.name}')
+    return doc
+
+
+def verify_junit_inventory_parity(junit_paths, inventory, kind, *, out=None, sidecar=None,
+                                  expected_plan=None, expected_run_id=None,
+                                  expected_run_attempt=None, expected_shard_id=None):
+    """Verify authoritative JUnit isolation, sidecar metadata/digests, zero duplicate
+    executions, and exact `(binary, test)` parity against `inventory.json`."""
+    paths = [Path(p) for p in junit_paths]
+    root_dir = _infer_evidence_root(paths, out)
+    for path in paths:
+        if is_isolated_junit_path(path, root_dir):
+            raise ValueError(f'isolated JUnit path refused as authoritative evidence: {path}')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'non-regular or symlink JUnit path refused as authoritative evidence: {path}')
+    if sidecar is not None:
+        verify_junit_sidecar(
+            sidecar, paths, out=root_dir, expected_plan=expected_plan, expected_class=kind,
+            expected_run_id=expected_run_id, expected_run_attempt=expected_run_attempt,
+            expected_shard_id=expected_shard_id,
+        )
+    cat = catalog()
+    observed = set()
+    duplicates = []
+    for path in paths:
+        if path.stem.startswith('feature-'):
+            continue
+        root = ET.parse(path).getroot()
+        for suite in root.iter('testsuite'):
+            for case in suite.findall('testcase'):
+                if case.find('skipped') is not None:
+                    continue
+                binary = case.get('classname') or suite.get('name')
+                if binary in cat['scripts']:
+                    continue
+                key = (binary, case.get('name'))
+                if key in observed:
+                    duplicates.append(key)
+                observed.add(key)
+    expected = {(e['binary'], e['test']) for e in inventory
+                if e['class'] == kind and not e['ignored']}
+    if duplicates or observed != expected:
+        raise ValueError(
+            f'{kind}: JUnit inventory parity mismatch; duplicates={sorted(duplicates)}; '
+            f'missing={sorted(expected - observed)}; extra={sorted(observed - expected)}'
+        )
+    return observed
+
+
+def _parse_source_run(raw_source_run):
+    """Parse `--source-run` into `(expected_run_id, expected_run_attempt)`.
+    Accepts `<run_id>`, `<run_id>/<attempt>`, or a GitHub Actions run URL, and falls back
+    to `GITHUB_RUN_ATTEMPT` when `<attempt>` is omitted for the current `GITHUB_RUN_ID`."""
+    value = raw_source_run.strip()
+    if not value:
+        raise ValueError('missing --source-run for JUnit sidecar verification')
+    url_match = re.fullmatch(
+        r'https://[^/]+/[^/]+/[^/]+/actions/runs/([^/]+)(?:/attempts/([^/]+))?',
+        value,
+    )
+    if url_match:
+        expected_run_id = url_match.group(1)
+        expected_run_attempt = url_match.group(2)
+    elif '/' in value:
+        run_part, attempt_part = value.split('/', 1)
+        if not run_part or not attempt_part or '/' in attempt_part:
+            raise ValueError(f'invalid --source-run format: {raw_source_run!r}')
+        expected_run_id, expected_run_attempt = run_part, attempt_part
+    else:
+        expected_run_id, expected_run_attempt = value, None
+    if expected_run_attempt is None:
+        env_run_id = (os.getenv('GITHUB_RUN_ID') or '').strip()
+        env_attempt = (os.getenv('GITHUB_RUN_ATTEMPT') or '').strip()
+        if env_run_id and expected_run_id == env_run_id and env_attempt:
+            expected_run_attempt = env_attempt
+    return expected_run_id, expected_run_attempt
+
+
+def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, replay=False,
+           evidence_root=None, *, evidence_roots=None):
     validate_plan(plan)
     cat = catalog()
     held = quarantine(cat)
@@ -1236,7 +1656,15 @@ def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, re
     reader = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reader)
     patterns = reader.exclusive_patterns(ROOT / '.config/nextest.toml', True)
-    for path in junit_paths:
+    root_dir = _infer_evidence_root(junit_paths, evidence_root) if evidence_roots is None else None
+    for raw_path in junit_paths:
+        path = Path(raw_path)
+        path_root = (evidence_roots[os.path.abspath(str(raw_path))]
+                     if evidence_roots is not None else root_dir)
+        if is_isolated_junit_path(path, path_root):
+            raise ValueError(f'{path}: isolated fixture/diagnostic JUnit cannot be reported as authoritative')
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'{path}: non-regular or symlink JUnit path refused as authoritative evidence')
         root = ET.parse(path).getroot()
         if root.tag != 'testsuites':
             raise ValueError(f'{path}: expected testsuites JUnit root')
@@ -1247,7 +1675,7 @@ def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, re
                                  ('skipped', sum(c.find('skipped') is not None for c in cases))]:
             if root.get(attribute) is not None and root.get(attribute) != str(count):
                 raise ValueError(f'{path}: JUnit {attribute} count mismatch')
-        walls.append({'path': str(path), 'wall_seconds': duration(root.get('time'))})
+        walls.append({'path': str(raw_path), 'wall_seconds': duration(root.get('time'))})
         for suite in root.iter('testsuite'):
             for case in suite.findall('testcase'):
                 binary = case.get('classname') or suite.get('name')
@@ -1346,6 +1774,27 @@ def summary(value):
         lines.append('| ' + ' | '.join(vals) + ' |')
     lines += ['', value['note'], '', f"Missing evidence entries: {len(value['missing_data'])}."]
     return '\n'.join(lines) + '\n'
+
+
+@contextmanager
+def _scoped_env(updates, unset=()):
+    """Temporarily apply environment variables while preserving `call(command, label, stage)`'s
+    3-argument signature for downstream callers and test doubles."""
+    saved = {}
+    for key in (*updates, *unset):
+        saved[key] = os.environ.get(key)
+    try:
+        for key in unset:
+            os.environ.pop(key, None)
+        for key, value in updates.items():
+            os.environ[key] = value
+        yield
+    finally:
+        for key, previous in saved.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
 
 
 def call(command, label, stage='tests'):
@@ -1504,14 +1953,28 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     held = check_channel_quarantine(plan)
     if kind not in plan['selected']:
         raise ValueError(f'{kind} is NOT RUN in this plan')
+    out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    for path in [*out.glob('*.xml'), out / 'receipt.json', out / 'report.json', out / 'rust-skipped.json']:
+    for path in [*out.glob('*.xml'), out / 'plan.json', out / 'inventory.json',
+                 out / 'receipt.json', out / 'report.json',
+                 out / 'rust-skipped.json', out / JUNIT_SIDECAR_FILENAME]:
         path.unlink(missing_ok=True)
-    shutil.rmtree(out / 'diagnostics' / 'first-failure', ignore_errors=True)
+    nested_dir = out / NESTED_FIXTURES_DIR
+    first_failure_dir = out / FIRST_FAILURE_DIAGNOSTICS_DIR
+    _remove_isolated_subdir(out, NESTED_FIXTURES_DIR)
+    _remove_isolated_subdir(out, DIAGNOSTICS_DIR)
+    nested_dir.mkdir(exist_ok=False)
+    if nested_dir.is_symlink() or not nested_dir.is_dir() or nested_dir.resolve().parent != out:
+        raise ValueError(f'unsafe nested fixture directory: {nested_dir}')
+    python_env_updates = {
+        'AF_GATE_OUTER_ACTIVE': '1',
+        'AF_NESTED_FIXTURE_JUNIT_DIR': str(nested_dir),
+    }
     write(out / 'plan.json', plan)
     # Ownership is mandatory even for a single selected class, before any Cargo process.
-    call([sys.executable, 'scripts/test-class-python.py', 'test-gate-owner.py',
-          str(out / 'test-gate-owner.py.xml')], 'gate-owner', 'preflight')
+    with _scoped_env(python_env_updates, unset=PYTHON_CALL_SCRUB_ENV):
+        call([sys.executable, 'scripts/test-class-python.py', 'test-gate-owner.py',
+              str(out / 'test-gate-owner.py.xml')], 'gate-owner', 'preflight')
     entries = None
     expression = None
     if not skip_rust:
@@ -1525,6 +1988,8 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     use_strict_flakes = strict_flakes_enabled(plan, strict_flakes=strict_flakes)
     failure = None
     def rust_run(arguments, label, destination, expected):
+        if not label or Path(label).name != label or label in ('.', '..'):
+            raise ValueError(f'invalid nextest invocation label: {label!r}')
         shared = (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'store/ci/junit.xml'
                   if os.getenv('AF_GATE_NEXTEST_RUN') else ROOT / 'target/nextest/ci/junit.xml')
         shared.unlink(missing_ok=True)
@@ -1535,25 +2000,37 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         position = arguments.index('-E')
         filter_path.write_text(arguments[position + 1])
         arguments[position:position + 2] = ['--filterset-file', str(filter_path)]
-        gate_command = [sys.executable, 'scripts/nextest-gate.py', '--diagnostics-dir', str(out)]
+        invocation_diag_dir = first_failure_dir / label
+        gate_command = [sys.executable, 'scripts/nextest-gate.py', '--diagnostics-dir',
+                        str(invocation_diag_dir)]
         if use_strict_flakes:
             gate_command.append('--strict-flakes')
         if offline:
             gate_command.append('--offline')
         gate_command.extend(['--workspace', '--locked', '--profile', 'ci',
                              '--test-threads', str(threads), *arguments])
+        run_env_updates = {
+            'AF_NESTED_FIXTURE_JUNIT_DIR': str(nested_dir),
+            'AF_GATE_DIAGNOSTICS_DIR': str(invocation_diag_dir),
+        }
         try:
-            call(gate_command, label)
+            with _scoped_env(run_env_updates, unset=('AF_GATE_OUTER_ACTIVE',)):
+                call(gate_command, label)
         finally:
+            if shared.is_symlink():
+                raise ValueError(f'{label}: symlink shared JUnit refused: {shared}')
             if shared.is_file():
+                destination.unlink(missing_ok=True)
                 shutil.copyfile(shared, destination)
         if not destination.is_file():
             raise ValueError(f'{label}: no JUnit execution evidence')
         cases = list(ET.parse(destination).getroot().iter('testcase'))
-        observed = {(c.get('classname'), c.get('name')) for c in cases if c.find('skipped') is None}
-        if observed != expected:
-            raise ValueError(f'{label}: execution inventory mismatch; missing={sorted(expected - observed)}; '
-                             f'extra={sorted(observed - expected)}')
+        observed_list = [(c.get('classname'), c.get('name')) for c in cases if c.find('skipped') is None]
+        observed = set(observed_list)
+        if len(observed) != len(observed_list) or observed != expected:
+            duplicates = sorted({item for item in observed_list if observed_list.count(item) > 1})
+            raise ValueError(f'{label}: execution inventory mismatch; duplicates={duplicates}; '
+                             f'missing={sorted(expected - observed)}; extra={sorted(observed - expected)}')
 
     skipped_binary_scripts = []
     try:
@@ -1562,8 +2039,9 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
                 if skip_rust and script in RUST_BINARY_DEPENDENT_SCRIPTS:
                     skipped_binary_scripts.append(script)
                     continue
-                call([sys.executable, 'scripts/test-class-python.py', script,
-                      str(out / (script + '.xml'))], Path(script).stem)
+                with _scoped_env(python_env_updates, unset=PYTHON_CALL_SCRUB_ENV):
+                    call([sys.executable, 'scripts/test-class-python.py', script,
+                          str(out / (script + '.xml'))], Path(script).stem)
         if kind == 'perf':
             call([sys.executable, 'scripts/performance/schemas.py'], 'performance-schemas')
             mode = '--development-preflight' if development_preflight else '--preflight'
@@ -1589,8 +2067,17 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     except subprocess.CalledProcessError as error:
         failure = error
     finally:
-        result = report(plan, sorted(out.glob('*.xml')), inventory=entries,
-                        provenance={'sha': plan['sha'], 'run_id': os.getenv('GITHUB_RUN_ID')})
+        authoritative = authoritative_junit_paths(out)
+        expected_run_id = os.getenv('GITHUB_RUN_ID') or 'local'
+        expected_run_attempt = os.getenv('GITHUB_RUN_ATTEMPT') or '1'
+        expected_shard_id = os.getenv('AF_TEST_SHARD_ID') or '0'
+        write_junit_sidecar(
+            out, plan, kind, authoritative,
+            run_id=expected_run_id, run_attempt=expected_run_attempt, shard_id=expected_shard_id,
+        )
+        result = report(plan, authoritative, inventory=entries,
+                        provenance={'sha': plan['sha'], 'run_id': os.getenv('GITHUB_RUN_ID')},
+                        evidence_root=out)
         if skip_rust:
             result['rust'] = {
                 'state': 'NOT RUN',
@@ -1603,6 +2090,12 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
                 stream.write(summary(result))
     if failure:
         raise failure
+    if not skip_rust:
+        verify_junit_inventory_parity(
+            authoritative, entries, kind, out=out, sidecar=out / JUNIT_SIDECAR_FILENAME,
+            expected_plan=plan, expected_run_id=expected_run_id,
+            expected_run_attempt=expected_run_attempt, expected_shard_id=expected_shard_id,
+        )
     if skip_rust:
         # Do not emit a full `af.test-class-receipt/4` when Rust tests were omitted; record
         # the omission in a dedicated sidecar so receipt consumers never misread it.
@@ -1734,6 +2227,8 @@ def main():
     metrics.add_argument('--junit', nargs='*', default=[])
     metrics.add_argument('--steps', nargs='*', default=[])
     metrics.add_argument('--inventory')
+    metrics.add_argument('--sidecar')
+    metrics.add_argument('--shard-id')
     metrics.add_argument('--source-run', required=True)
     metrics.add_argument('--source-sha', required=True)
     metrics.add_argument('--replay', action='store_true')
@@ -1876,9 +2371,116 @@ def main():
             with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as stream:
                 stream.write(aggregate_summary(value))
     elif args.command == 'report':
-        value = report(read(args.plan), args.junit, args.steps,
+        plan = read(args.plan)
+        sidecar_path = Path(args.sidecar) if args.sidecar else None
+        out_parent = Path(os.path.abspath(str(args.output))).parent
+        evidence_root = None
+        verified_evidence_roots = None
+        if sidecar_path is not None:
+            if sidecar_path.is_symlink() or not sidecar_path.is_file():
+                raise ValueError(f'non-regular or symlink JUnit sidecar refused: {sidecar_path}')
+            if is_isolated_junit_path(sidecar_path) or _is_isolated_evidence_dir(sidecar_path.parent):
+                raise ValueError(f'isolated JUnit sidecar path refused: {sidecar_path}')
+            evidence_root = _normalize_out_evidence_root(sidecar_path.resolve().parent)
+            expected_run_id, expected_run_attempt = _parse_source_run(args.source_run)
+            expected_shard_id = args.shard_id or os.getenv('AF_TEST_SHARD_ID')
+            verify_junit_sidecar(
+                sidecar_path, args.junit, out=evidence_root, expected_plan=plan,
+                expected_run_id=expected_run_id, expected_run_attempt=expected_run_attempt,
+                expected_shard_id=expected_shard_id,
+            )
+        else:
+            junit_parents = [Path(os.path.abspath(str(p))).parent for p in args.junit]
+            under_out = bool(junit_parents) and all(
+                out_parent == parent or out_parent in parent.parents for parent in junit_parents
+            )
+            if not junit_parents:
+                evidence_root = _normalize_out_evidence_root(out_parent)
+            elif under_out and (
+                out_parent in junit_parents
+                or os.path.lexists(out_parent / JUNIT_SIDECAR_FILENAME)
+            ):
+                evidence_root = _normalize_out_evidence_root(out_parent)
+            else:
+                inferred = _infer_evidence_root(args.junit)
+                if inferred is not None:
+                    evidence_root = inferred
+                elif under_out:
+                    evidence_root = _normalize_out_evidence_root(out_parent)
+                else:
+                    evidence_root = _step_above_isolated_dir(junit_parents[0])
+            if not args.replay:
+                if not args.junit:
+                    candidate = evidence_root / JUNIT_SIDECAR_FILENAME if evidence_root is not None else None
+                    if candidate is not None and os.path.lexists(candidate):
+                        expected_run_id, expected_run_attempt = _parse_source_run(args.source_run)
+                        expected_shard_id = args.shard_id or os.getenv('AF_TEST_SHARD_ID')
+                        verify_junit_sidecar(
+                            candidate, args.junit, out=evidence_root, expected_plan=plan,
+                            expected_run_id=expected_run_id,
+                            expected_run_attempt=expected_run_attempt,
+                            expected_shard_id=expected_shard_id,
+                        )
+                else:
+                    sidecar_groups = {}
+                    unverified_paths = []
+                    for raw_path, parent in zip(args.junit, junit_parents):
+                        marker_root = _find_marker_evidence_root(parent)
+                        if (marker_root is not None
+                                and os.path.lexists(marker_root / JUNIT_SIDECAR_FILENAME)):
+                            sidecar_groups.setdefault(marker_root, []).append(raw_path)
+                        else:
+                            unverified_paths.append(raw_path)
+                    if len(sidecar_groups) == 1:
+                        root_dir, group_paths = next(iter(sidecar_groups.items()))
+                        expected_run_id, expected_run_attempt = _parse_source_run(args.source_run)
+                        expected_shard_id = args.shard_id or os.getenv('AF_TEST_SHARD_ID')
+                        evidence_root = root_dir
+                        # If any input falls outside the sole discovered sidecar root, pass all
+                        # inputs so verification fails closed with an outside-evidence-root refusal.
+                        checked_paths = args.junit if unverified_paths else group_paths
+                        verify_junit_sidecar(
+                            root_dir / JUNIT_SIDECAR_FILENAME, checked_paths, out=root_dir,
+                            expected_plan=plan, expected_run_id=expected_run_id,
+                            expected_run_attempt=expected_run_attempt,
+                            expected_shard_id=expected_shard_id,
+                        )
+                    elif len(sidecar_groups) > 1:
+                        if unverified_paths:
+                            raise ValueError(
+                                'JUnit path outside evidence root with sidecar manifest '
+                                f'(mixed verified/unverified roots refused): {unverified_paths[0]}'
+                            )
+                        expected_run_id, expected_run_attempt = _parse_source_run(args.source_run)
+                        expected_shard_id = args.shard_id or os.getenv('AF_TEST_SHARD_ID')
+                        seen_provenance = None
+                        seen_slots = set()
+                        verified_evidence_roots = {}
+                        for root_dir, group_paths in sidecar_groups.items():
+                            doc = verify_junit_sidecar(
+                                root_dir / JUNIT_SIDECAR_FILENAME, group_paths, out=root_dir,
+                                expected_plan=plan, expected_run_id=expected_run_id,
+                                expected_run_attempt=expected_run_attempt,
+                                expected_shard_id=expected_shard_id,
+                            )
+                            provenance_key = (doc['plan_sha256'], doc['run_id'], doc['run_attempt'])
+                            if seen_provenance is None:
+                                seen_provenance = provenance_key
+                            elif provenance_key != seen_provenance:
+                                raise ValueError(
+                                    'JUnit sidecars disagree on (plan_sha256, run_id, run_attempt)'
+                                )
+                            slot = (doc['class'], doc['shard_id'])
+                            if slot in seen_slots:
+                                raise ValueError(f'duplicate JUnit sidecar for class/shard {slot}')
+                            seen_slots.add(slot)
+                            for raw_path in group_paths:
+                                verified_evidence_roots[os.path.abspath(str(raw_path))] = root_dir
+        value = report(plan, args.junit, args.steps,
                        read(args.inventory) if args.inventory else None,
-                       {'source_run': args.source_run, 'source_sha': args.source_sha}, args.replay)
+                       {'source_run': args.source_run, 'source_sha': args.source_sha},
+                       args.replay, evidence_root=evidence_root,
+                       evidence_roots=verified_evidence_roots)
         write(args.output, value)
         print(summary(value))
         if os.getenv('GITHUB_STEP_SUMMARY'):
@@ -1890,6 +2492,6 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, KeyError, OSError, ET.ParseError, subprocess.CalledProcessError) as error:
         print(f'test-classes: {error}', file=sys.stderr)
         sys.exit(1)

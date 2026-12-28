@@ -16,6 +16,23 @@ import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 
+OUTER_GATE_SCRUB_ENV = (
+    'AF_GATE_NEXTEST_TARGET',
+    'AF_GATE_NEXTEST_RUN',
+    'AF_GATE_DIAGNOSTICS_DIR',
+    'AF_FOCUSED_TEST_EVIDENCE',
+    'AF_GATE_TEST_REPORT',
+    'AF_CHECK_REPORT',
+    'GITHUB_STEP_SUMMARY',
+)
+
+
+def scrub_outer_gate_env():
+    """Remove outer gate/CI reporting and target variables from Python test children so
+    unit tests cannot inherit or mutate the live CI job's summary or report targets."""
+    for key in OUTER_GATE_SCRUB_ENV:
+        os.environ.pop(key, None)
+
 
 def collect_test_ids(suite):
     ids = []
@@ -203,6 +220,7 @@ def run_sharded(script, output, workers):
 
 
 def main():
+    scrub_outer_gate_env()
     parser = argparse.ArgumentParser(add_help=False)
     selectors = parser.add_mutually_exclusive_group()
     selectors.add_argument('--tests-file')
