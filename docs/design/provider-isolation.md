@@ -58,7 +58,8 @@ Goal: make adding a future model Provider a **small, isolated change** (1 adapte
 To avoid Cargo dependency cycles (`af-runner` already depends on `af-contracts` and `af-telemetry`; `af-runner-*` crates depend on `af-runner` and `af-telemetry`; the `af` binary depends on all `af-runner-*` crates), shared provider interfaces live in a new dependency-neutral leaf crate **`af-provider-api`** sitting below all consumers:
 
 ```text
-af-provider-api              (leaf; zero workspace deps)
+af-provider-api              (leaf; zero workspace deps; zero af-telemetry edges)
+  ├── af-provider-custody    (sync shared-custody core & native CLI codecs; unsafe_code = "forbid"; zero af-telemetry edges)
   ├── af-contracts           (uses ProviderKindId, authority shape discriminators)
   ├── af-telemetry           (uses HarnessStreamParser trait & DecodedStreamEvent; parsers injected at runtime)
   ├── af-pipeline-config     (uses ProviderCapabilities for strict-schema preflight & validation policy)
@@ -69,7 +70,7 @@ af-provider-api              (leaf; zero workspace deps)
                               auth-handoff coordinator/guard, CLI parsing, and ALL_PROVIDERS registration table)
 ```
 
-Lower-layer crates (`af-contracts`, `af-pipeline-config`, `af-telemetry`) **never** import any concrete `af-runner-*` crate. The compiled/registered provider allowlist and capability descriptors are passed downward from `af` via a narrow `ProviderCatalogView` / `&[&ProviderDescriptor]` at load, compile/plan, replay, and dispatch boundaries.
+Lower-layer crates (`af-contracts`, `af-pipeline-config`, `af-telemetry`) **never** import any concrete `af-runner-*` crate, and neither `af-provider-api` nor `af-provider-custody` has any `af-telemetry` dependency edge. The compiled/registered provider allowlist and capability descriptors are passed downward from `af` via a narrow `ProviderCatalogView` / `&[&ProviderDescriptor]` at load, compile/plan, replay, and dispatch boundaries.
 
 ### Phase 1: Split `crates/af/src/providers.rs` behind narrow transport, discovery, and login/handoff capabilities (no schema break)
 
@@ -179,6 +180,40 @@ describe the reviewed test ownership, token-free preflight and separately opted-
    - Separate into:
      1. **Token-free preflight**: read-only `detect`, `status`, and `models` against a dedicated, preauthenticated test profile (never invoking interactive terminal login under ADR-0112).
      2. **Explicitly opted-in paid smoke**: binds that preauthenticated test profile to a committed trusted fixture with a bounded Task, runs `af task plan` → `af task run --confirm-plan <PLAN_ID>` → `af task output` in an isolated temp config/Store, and verifies real CLI settings/schema acceptance, terminal outcome/output, exact or explicitly unknown usage, and cleanup under the selected transcript policy.
+
+### Unified Provider & Shared Credential Custody Extension
+
+[ADR-2026-12-25-unified-provider-custody](../adr/2026-12-25-unified-provider-custody.md) extends
+this isolated provider architecture for multi-host AFL execution over shared credentials while
+preserving host-local single-host workflows ([ADR-2026-12-20](../adr/2026-12-20-admit-afl-codex-subscription-on-one-host.md))
+and all workspace isolation boundaries:
+
+- **Credential & Funding Separation (`vault:<context>/<alias>` vs. `local:<alias>`):**
+  - `afl-env/2` strictly separates `local:<alias>` (machine-local credentials managed through local
+    `af auth`) from `vault:<context>/<alias>` (shared custodied credentials authorized solely via
+    signed `afl-trust/1` and canonical `af-controller` Grant Authority).
+  - `bounded_distributed_hard_cap` fails closed before credential lookup on subscription CLIs.
+- **Custody Crate Boundary (`af-provider-custody`):**
+  - Isolates shared credential custody protocol primitives and native stock-CLI credential codecs
+    (`CodexFileTree` + `accountId` pin for stock unmodified `codex exec`; `LinuxSecretService`
+    backed by the simplest audited synchronous Linux `org.freedesktop.secrets` daemon + mandatory
+    `payer_pool` pin for stock unmodified `agy`, with zero custom forks).
+  - Enforces `unsafe_code = "forbid"`, a 100% synchronous core, and zero `af-telemetry` dependency
+    edges in both `af-provider-api` and `af-provider-custody`.
+- **Separated Custody & Execution Capabilities (`Capability::CustodyController` vs. `Capability::ProviderRunner`):**
+  - **`Capability::CustodyController`:** Held by the HA `af-custody-controller`, which is the sole
+    Etcd writer for `/af/v2/custody/<ctx>/*` on the RBAC-isolated custody Etcd deployment (using
+    `HttpEtcdV3Backend` + `MVCC_GUARD_KEY` headroom accounting). It manages 3-replica Cluster
+    Artifact CAS envelopes (`<= 1 MiB`, AES-256-GCM) protected by 2-of-3 Shamir + RFC 9180 HPKE
+    shares across 4 Custodians, mints one-use `share_accept_ticket`s directly to authenticated
+    runners (never to Client B), and coordinates Two-Phase `VETO`, fail-closed renewal recovery,
+    and Two-Phase `REWRAP`.
+  - **`Capability::ProviderRunner`:** Held by authenticated `ProviderRunner` instances that hold
+    zero Etcd write access (as do clients). A runner runs `CALL_ARM` binding
+    `(runner_id, runner_ephemeral_hpke_pubkey, lease_id)` before `CALL_ACCEPT`, redeems
+    `share_accept_ticket`s directly with share-holding Custodians over mTLS (`peer == ticket.runner_id`),
+    and executes unmodified stock CLIs under external network/process-group physical fencing that
+    attests physical cutoff before lease release.
 
 ---
 
