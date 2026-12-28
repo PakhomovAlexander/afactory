@@ -31,7 +31,7 @@ fn run_with_policy(
         })
         .collect();
     let suite = json!({
-        "schema": "afl/sim-suite@1",
+        "schema": "afl/sim-suite@2",
         "scenario": "language_inputs.afl",
         "mocks_mode": "strict",
         "policy": policy,

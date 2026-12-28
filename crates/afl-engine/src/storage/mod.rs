@@ -60,7 +60,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{io, path::Path};
 
 /// On-disk format identity.
-pub const STORE_ID: &str = "afl/store@37";
+pub const STORE_ID: &str = "afl/store@38";
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -74,7 +74,7 @@ pub enum Error {
     AlreadyExists,
     #[error("expected a private Store owned by the current user")]
     NotPrivate,
-    #[error("unrecognized or malformed afl/store@37 database")]
+    #[error("unrecognized or malformed afl/store@38 database")]
     Unrecognized,
     #[error("run is fenced by an active or committed live migration")]
     RunFenced,
@@ -1690,7 +1690,7 @@ mod expiry_tests {
             pin_digest: format!("sha256:{}", "a".repeat(64)),
             bytes: b"{}".to_vec(),
         };
-        let checkpoint = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"cancelled","value":"decide_expired"}}"#;
+        let checkpoint = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"cancelled","value":"decide_expired"}}"#;
         for winner in ["expiry", "consume", "deny"] {
             expirer.record_run(winner, &header).unwrap();
             let key = DecisionKey {

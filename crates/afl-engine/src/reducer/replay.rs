@@ -724,7 +724,7 @@ signature = "ed25519:{signature}"
             .unwrap();
         assert_eq!(
             Checkpoint::decode(&branch).unwrap().schema,
-            "afl/structural-checkpoint@7"
+            "afl/structural-checkpoint@8"
         );
         let witness = FrameKey::new(frame.as_str().replace("/ping", "/witness")).unwrap();
         assert!(store.checkpoint(&run.run_id, &witness).unwrap().is_some());

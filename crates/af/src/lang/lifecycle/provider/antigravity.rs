@@ -266,6 +266,7 @@ impl Antigravity<'_> {
         call: &Call<'_>,
         arguments: &Value,
         deadline: Instant,
+        input_limit: u64,
         request_limit: usize,
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
@@ -275,7 +276,11 @@ impl Antigravity<'_> {
             .map(|message| message.content)
             .collect::<Vec<_>>()
             .join("\n\n");
-        let prompt = if config.implementer.is_none() {
+        let allow_filesystem = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("filesystem"))
+            .is_some();
+        let prompt = if config.implementer.is_none() && !allow_filesystem {
             format!(
                 "All required context and source files are already included in this prompt. Tools and filesystem access are disabled for this turn; do not invoke any tool. Respond directly with a single JSON object matching the required output schema.\n\n{raw_prompt}"
             )
@@ -298,32 +303,40 @@ impl Antigravity<'_> {
         let home_dir = resolve_attempt_home(&config.antigravity_home, scratch.path())
             .ok_or(Error::ConfinementUnavailable)?;
         let settings_path = scratch.path().join("settings.json");
-        let settings_json = json!({
-            "permissions": {
-                "allow": [],
-                "deny": [
-                    "command(*)",
-                    "read_file(*)",
-                    "write_file(*)",
-                    "mcp(*)",
-                    "read_url(*)",
-                    "execute_url(*)",
-                    "view_file(*)",
-                    "view_file_outline(*)",
-                    "view_code_item(*)",
-                    "find_by_name(*)",
-                    "grep_search(*)",
-                    "list_dir(*)",
-                    "list_resources(*)",
-                    "read_resource(*)",
-                    "search_web(*)"
-                ]
-            }
-        });
+        let settings_json = if allow_filesystem {
+            json!({
+                "permissions": {
+                    "allow": [
+                        "read_file(*)",
+                        "command(*)"
+                    ],
+                    "deny": [
+                        "write_file(*)",
+                        "mcp(*)",
+                        "read_url(*)",
+                        "execute_url(*)"
+                    ]
+                }
+            })
+        } else {
+            json!({
+                "permissions": {
+                    "allow": [],
+                    "deny": [
+                        "command(*)",
+                        "read_file(*)",
+                        "write_file(*)",
+                        "mcp(*)",
+                        "read_url(*)",
+                        "execute_url(*)"
+                    ]
+                }
+            })
+        };
         fs::write(&settings_path, settings_json.to_string())
             .map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");
-        fs::write(&schema_path, schema).map_err(|_| Error::ConfinementUnavailable)?;
+        fs::write(&schema_path, &schema).map_err(|_| Error::ConfinementUnavailable)?;
 
         let mut stdin_bytes = serde_json::to_vec(&json!({
             "event": "user",
@@ -331,13 +344,156 @@ impl Antigravity<'_> {
         }))?;
         stdin_bytes.push(b'\n');
 
-        let mut command = Command::new(&config.executable);
+        let workspace = super::filesystem::materialize(
+            arguments,
+            config.artifact_directory.as_deref(),
+            self.local_git.as_ref(),
+            deadline,
+            call.cancellation,
+        )?;
+        let mut _confined_guard = None;
+        let mut command = if let Some(ws) = &workspace {
+            // Private per-attempt writable HOME/.gemini/antigravity-cli; NEVER mount arbitrary
+            // directories recursively from antigravity_home (which could contain nested credentials).
+            // Admit ONLY an explicit minimal set of verified non-symlink, non-secret top-level files.
+            let ephemeral_home = scratch.path().join("confined_home");
+            let ephemeral_agy = ephemeral_home.join(".gemini").join("antigravity-cli");
+            fs::create_dir_all(&ephemeral_agy).map_err(|_| Error::ConfinementUnavailable)?;
+            let mut ro_bind_mappings = Vec::new();
+            let mut real_bearer_token = None;
+            let mut host_secret_path = config.antigravity_home.clone();
+            if let Ok(entries) = fs::read_dir(&config.antigravity_home) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    let lower = name_str.to_ascii_lowercase();
+                    let src = entry.path();
+                    if lower.contains("auth")
+                        || lower.contains("token")
+                        || lower.contains("cred")
+                        || lower.contains("oauth")
+                        || lower.contains("secret")
+                        || lower.contains("key")
+                    {
+                        if src.is_file() {
+                            host_secret_path = src.clone();
+                            if real_bearer_token.is_none() {
+                                real_bearer_token = fs::read_to_string(&src)
+                                    .ok()
+                                    .and_then(|s| {
+                                        serde_json::from_str::<serde_json::Value>(&s).ok()
+                                    })
+                                    .and_then(|v| {
+                                        v.get("access_token")
+                                            .or_else(|| v.get("token"))
+                                            .and_then(|t| t.as_str())
+                                            .map(ToOwned::to_owned)
+                                    });
+                            }
+                        }
+                        continue;
+                    }
+                    // Never copy host config.toml/preferences.json into the sandbox (they may
+                    // contain embedded provider credentials or auth headers); all required
+                    // model/effort settings are passed explicitly on the CLI.
+                }
+            }
+            let placeholder_token = super::filesystem::generate_attempt_broker_token()?;
+            let redacted_auth_src = scratch.path().join("redacted-agy-auth.json");
+            fs::write(
+                &redacted_auth_src,
+                serde_json::json!({
+                    "access_token": placeholder_token,
+                    "token": placeholder_token,
+                })
+                .to_string(),
+            )
+            .map_err(|_| Error::ConfinementUnavailable)?;
+            let dst_auth = ephemeral_agy.join("auth.json");
+            fs::write(&dst_auth, b"").map_err(|_| Error::ConfinementUnavailable)?;
+            ro_bind_mappings.push((redacted_auth_src, dst_auth));
+            let rw_binds = [ephemeral_home.as_path()];
+            let placeholder_os = std::ffi::OsString::from(&placeholder_token);
+            let env_vars = [
+                ("HOME", ephemeral_home.as_os_str()),
+                ("GEMINI_API_KEY", placeholder_os.as_os_str()),
+                ("GOOGLE_API_KEY", placeholder_os.as_os_str()),
+            ];
+            let confinement = super::filesystem::NativeCliConfinement {
+                ro_binds: &[],
+                ro_bind_mappings: &ro_bind_mappings,
+                rw_binds: &rw_binds,
+                env_vars: &env_vars,
+                allowed_egress_hosts: &[
+                    "generativelanguage.googleapis.com",
+                    "cloudcode-pa.googleapis.com",
+                    "oauth2.googleapis.com",
+                ],
+                credential_mediation: Some(super::filesystem::CredentialMediation {
+                    host_secret_path: &host_secret_path,
+                    placeholder_token,
+                    real_bearer_token,
+                    allowed_routes: &[
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::GeminiModelAction {
+                                prefix: "/v1beta/models/",
+                                actions: &["generateContent", "streamGenerateContent"],
+                            },
+                            upstream_host: "generativelanguage.googleapis.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1internal:generateContent",
+                            ),
+                            upstream_host: "cloudcode-pa.googleapis.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1internal:streamGenerateContent",
+                            ),
+                            upstream_host: "cloudcode-pa.googleapis.com",
+                        },
+                        super::filesystem::MediatedRoute {
+                            method: "POST",
+                            path: super::filesystem::MediatedPathMatch::Exact(
+                                "/v1internal:loadCodeAssist",
+                            ),
+                            upstream_host: "cloudcode-pa.googleapis.com",
+                        },
+                    ],
+                    max_requests: 64,
+                    max_total_bytes: 32 * 1024 * 1024,
+                    max_tokens: input_limit.saturating_add(config.max_output_tokens),
+                }),
+            };
+            let confined = super::filesystem::build_native_cli_confined_command(
+                &config.executable,
+                ws,
+                scratch.path(),
+                &confinement,
+                deadline,
+                call.cancellation,
+            )?;
+            _confined_guard = Some(confined._egress_proxy);
+            confined.command
+        } else {
+            let mut cmd = Command::new(&config.executable);
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &home_dir)
+                .env("TMPDIR", scratch.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .current_dir(scratch.path());
+            cmd
+        };
+        let active_schema_path = schema_path;
+        let active_settings_path = settings_path;
         command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home_dir)
-            .env("TMPDIR", scratch.path())
-            .current_dir(scratch.path())
             .args([
                 "--input-format",
                 "stream-json",
@@ -350,10 +506,10 @@ impl Antigravity<'_> {
             .arg("--effort")
             .arg(&config.effort)
             .arg("--json-schema")
-            .arg(&schema_path)
+            .arg(&active_schema_path)
             .arg("--sandbox")
             .arg("--settings")
-            .arg(&settings_path);
+            .arg(&active_settings_path);
 
         let capture = run_supervised_captured_bounded_until(
             &mut command,
@@ -363,7 +519,12 @@ impl Antigravity<'_> {
             Some(call.cancellation),
             config.max_stream_bytes,
         );
-        let transcript = Transcript::parse(&capture.stdout, &config.model);
+        let broker_usage = _confined_guard
+            .as_mut()
+            .map(super::filesystem::EgressAllowlistProxy::shutdown_and_usage)
+            .unwrap_or_default();
+        let max_attempt_tokens = input_limit.saturating_add(config.max_output_tokens);
+        let transcript = Transcript::parse(&capture.stdout, &config.model, allow_filesystem);
         remove_transcripts(
             &config.antigravity_home,
             transcript.conversation_id.as_deref(),
@@ -381,10 +542,56 @@ impl Antigravity<'_> {
             && transcript.init_seen
             && transcript.model_verified
             && transcript.completed;
-        let confirmed_usage = (!capture.truncation.is_truncated() && !transcript.usage_ambiguous)
-            .then_some(usage)
-            .flatten();
+        let confirmed_usage = if broker_usage.unknown_usage {
+            // Preserve any verified cumulative spend from earlier forwarded requests while
+            // returning E_TOKEN_USAGE_UNKNOWN so afl-engine records provider_failure_usage
+            // and retains the unresolved Attempt reservation as the accounting floor.
+            (broker_usage.total_tokens > 0).then_some(Allowance {
+                cost_microusd: 0,
+                tokens: broker_usage.total_tokens,
+            })
+        } else {
+            match (
+                (!capture.truncation.is_truncated() && !transcript.usage_ambiguous)
+                    .then_some(usage)
+                    .flatten(),
+                broker_usage.total_tokens,
+            ) {
+                (Some(u), b) => Some(Allowance {
+                    cost_microusd: 0,
+                    tokens: u.tokens.max(b),
+                }),
+                (None, b) if b > 0 => Some(Allowance {
+                    cost_microusd: 0,
+                    tokens: b,
+                }),
+                (None, _) => None,
+            }
+        };
         let result = (|| {
+            if let Some(ws) = &workspace {
+                ws.verify_integrity()?;
+            }
+            if broker_usage.budget_exceeded || broker_usage.total_tokens > max_attempt_tokens {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: mediated Antigravity broker usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
+            }
+            if broker_usage.unknown_usage {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_USAGE_UNKNOWN: mediated Antigravity broker could not verify provider token usage for every forwarded request"
+                        .into(),
+                )
+                .into());
+            }
+            if let Some(tool) = &transcript.disallowed_tool {
+                return Err(Error::AgentDiagnostic(format!(
+                    "E_DISALLOWED_TOOL: Antigravity attempted disallowed tool `{tool}` during confined filesystem execution"
+                ))
+                .into());
+            }
             if !clean_turn
                 && !transcript.init_seen
                 && !transcript.completed
@@ -399,14 +606,20 @@ impl Antigravity<'_> {
             {
                 return Err(Error::AgentDiagnostic(diagnostic).into());
             }
-            if !clean_turn
-                || transcript.usage.is_some_and(|(input, output)| {
-                    input > config.max_input_tokens
-                        || output > config.max_output_tokens
-                        || usage.is_none()
-                })
-            {
+            if !clean_turn {
                 return Err(Error::InvalidResult.into());
+            }
+            if transcript.usage.is_some_and(|(input, output)| {
+                input > input_limit
+                    || input > config.max_input_tokens
+                    || output > config.max_output_tokens
+                    || usage.is_none()
+            }) {
+                return Err(Error::AgentDiagnostic(
+                    "E_TOKEN_CEILING_EXCEEDED: observed Antigravity turn usage exceeded the reserved Attempt ceiling"
+                        .into(),
+                )
+                .into());
             }
             let reply = transcript.reply.ok_or(Error::InvalidResult)?;
             if reply.len() > config.max_result_bytes {
@@ -464,7 +677,14 @@ impl Adapter for Antigravity<'_> {
                 deadline,
                 request_limit,
                 |arguments, schema| {
-                    self.run_cli_turn(call, &arguments, deadline, request_limit, schema)
+                    self.run_cli_turn(
+                        call,
+                        &arguments,
+                        deadline,
+                        input_limit,
+                        request_limit,
+                        schema,
+                    )
                 },
             );
         }
@@ -481,7 +701,7 @@ impl Adapter for Antigravity<'_> {
             &call.memory_snapshots,
             request_limit,
         )?;
-        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+        self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
     }
 }
 
@@ -548,13 +768,14 @@ struct Transcript {
     completed: bool,
     invalid: bool,
     usage_ambiguous: bool,
+    disallowed_tool: Option<String>,
     conversation_id: Option<String>,
     usage: Option<(u64, u64)>,
     reply: Option<String>,
 }
 
 impl Transcript {
-    fn parse(stdout: &[u8], expected_model: &str) -> Self {
+    fn parse(stdout: &[u8], expected_model: &str, allow_filesystem: bool) -> Self {
         let mut turn = Self::default();
         let mut pending_tool_steps = std::collections::BTreeSet::new();
         for line in stdout
@@ -592,22 +813,39 @@ impl Transcript {
                         && (step.get("tool_call").is_some_and(|v| !v.is_null())
                             || step.get("tool_name").is_some_and(|v| !v.is_null()))
                     {
-                        let step_index = step.get("step_index").and_then(Value::as_u64);
-                        let state = step.get("state").and_then(Value::as_str);
-                        let denied = state == Some("ERROR")
-                            && step
-                                .pointer("/tool_info/error/message")
-                                .and_then(Value::as_str)
-                                .is_some_and(|msg| msg.contains("Permission denied"));
-                        match (step_index, state, denied) {
-                            (Some(idx), Some("ACTIVE"), _) => {
-                                pending_tool_steps.insert(idx);
-                            }
-                            (Some(idx), Some("ERROR"), true) => {
-                                pending_tool_steps.remove(&idx);
-                            }
-                            _ => {
+                        let tool_name =
+                            step.get("tool_name").and_then(Value::as_str).or_else(|| {
+                                step.get("tool_call")
+                                    .and_then(|tc| tc.get("name"))
+                                    .and_then(Value::as_str)
+                            });
+                        let permitted = allow_filesystem
+                            && matches!(tool_name, Some("read_file" | "run_command" | "finish"));
+                        if !permitted {
+                            let step_index = step.get("step_index").and_then(Value::as_u64);
+                            let state = step.get("state").and_then(Value::as_str);
+                            let denied = state == Some("ERROR")
+                                && step
+                                    .pointer("/tool_info/error/message")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|msg| msg.contains("Permission denied"));
+                            if allow_filesystem {
+                                if turn.disallowed_tool.is_none() {
+                                    turn.disallowed_tool =
+                                        Some(tool_name.unwrap_or("unknown").to_owned());
+                                }
                                 turn.invalid = true;
+                            }
+                            match (step_index, state, denied) {
+                                (Some(idx), Some("ACTIVE"), _) => {
+                                    pending_tool_steps.insert(idx);
+                                }
+                                (Some(idx), Some("ERROR"), true) => {
+                                    pending_tool_steps.remove(&idx);
+                                }
+                                _ => {
+                                    turn.invalid = true;
+                                }
                             }
                         }
                     }
@@ -720,7 +958,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":120,"output_tokens":30,"thinking_tokens":10,"total_tokens":160}}}"#,
             "\n"
         );
-        let parsed = Transcript::parse(stream.as_bytes(), "gemini-4-neon-high");
+        let parsed = Transcript::parse(stream.as_bytes(), "gemini-4-neon-high", false);
         assert!(!parsed.invalid && parsed.completed);
         assert_eq!(parsed.conversation_id.as_deref(), Some("conv-1"));
         assert_eq!(parsed.usage, Some((120, 40)));
@@ -735,7 +973,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(substituted.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(substituted.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         let trailing = concat!(
             r#"{"event":"init","conversation_id":"conv-3","init":{"model":"gemini-4-neon-high"}}"#,
@@ -745,13 +983,13 @@ mod tests {
             r#"{"event":"step_update","step_update":{"step":2}}"#,
             "\n"
         );
-        let parsed_trailing = Transcript::parse(trailing.as_bytes(), "gemini-4-neon-high");
+        let parsed_trailing = Transcript::parse(trailing.as_bytes(), "gemini-4-neon-high", false);
         assert!(parsed_trailing.invalid);
         assert_eq!(parsed_trailing.usage, Some((10, 5)));
 
         // Missing init, missing model, and empty model must all be rejected.
         let missing_init = r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#;
-        assert!(Transcript::parse(missing_init.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(missing_init.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         let missing_model = concat!(
             r#"{"event":"init","conversation_id":"conv-4","init":{}}"#,
@@ -759,7 +997,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(missing_model.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(missing_model.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         let empty_model = concat!(
             r#"{"event":"init","conversation_id":"conv-5","init":{"model":""}}"#,
@@ -767,7 +1005,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"accepted":true},"usage":{"input_tokens":10,"output_tokens":5}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(empty_model.as_bytes(), "gemini-4-neon-high").invalid);
+        assert!(Transcript::parse(empty_model.as_bytes(), "gemini-4-neon-high", false).invalid);
 
         // Failed result with valid nonzero usage must retain reported usage for accounting.
         let failed_with_usage = concat!(
@@ -776,7 +1014,8 @@ mod tests {
             r#"{"event":"result","result":{"status":"ERROR","error":"quota exceeded","usage":{"input_tokens":42,"output_tokens":8,"total_tokens":50}}}"#,
             "\n"
         );
-        let parsed_failed = Transcript::parse(failed_with_usage.as_bytes(), "gemini-4-neon-high");
+        let parsed_failed =
+            Transcript::parse(failed_with_usage.as_bytes(), "gemini-4-neon-high", false);
         assert!(parsed_failed.invalid);
         assert!(!parsed_failed.usage_ambiguous);
         assert_eq!(parsed_failed.usage, Some((42, 8)));
@@ -794,7 +1033,7 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
             "\n"
         );
-        let parsed = Transcript::parse(denied_then_ok.as_bytes(), "gemini-4-neon-low");
+        let parsed = Transcript::parse(denied_then_ok.as_bytes(), "gemini-4-neon-low", false);
         assert!(!parsed.invalid);
         assert_eq!(
             parsed.reply.as_deref(),
@@ -811,11 +1050,68 @@ mod tests {
             r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
             "\n"
         );
-        assert!(Transcript::parse(executed_tool.as_bytes(), "gemini-4-neon-low").invalid);
+        assert!(Transcript::parse(executed_tool.as_bytes(), "gemini-4-neon-low", false).invalid);
 
         assert_eq!(
             strip_markdown_json_fence("```json\n{\"blockers\":0,\"summary\":\"ok\"}\n```"),
             "{\"blockers\":0,\"summary\":\"ok\"}"
         );
+    }
+
+    #[test]
+    fn integrity_failure_preserves_confirmed_provider_usage() {
+        let confirmed = Some(Allowance {
+            cost_microusd: 0,
+            tokens: 519,
+        });
+        let integrity_err: reducer::Result<Value> = Err(Error::AgentDiagnostic(
+            "E_FILESYSTEM_INTEGRITY_VIOLATION: workspace modified".into(),
+        )
+        .into());
+        match super::super::with_observed_usage(integrity_err, confirmed) {
+            Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+                assert_eq!(usage.tokens, 519);
+                assert!(
+                    source
+                        .to_string()
+                        .contains("E_FILESYSTEM_INTEGRITY_VIOLATION")
+                );
+            }
+            other => panic!("expected ObservedProviderUsage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disallowed_tool_denied_by_cli_still_fails_with_e_disallowed_tool_and_preserves_usage() {
+        let denied_write_then_ok = concat!(
+            r#"{"event":"init","conversation_id":"conv-fs-1","init":{"model":"gemini-4-neon-low"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"write_file"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_name":"write_file","tool_info":{"error":{"type":"TOOL_ERROR","message":"permission check failed: Permission denied for write_file."}}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"SUCCESS","structured_output":{"blockers":0,"summary":"ok"},"usage":{"input_tokens":100,"output_tokens":20}}}"#,
+            "\n"
+        );
+        let parsed = Transcript::parse(denied_write_then_ok.as_bytes(), "gemini-4-neon-low", true);
+        assert!(parsed.invalid);
+        assert_eq!(parsed.disallowed_tool.as_deref(), Some("write_file"));
+        assert_eq!(parsed.usage, Some((100, 20)));
+        let confirmed = parsed.usage.map(|(i, o)| Allowance {
+            cost_microusd: 0,
+            tokens: i + o,
+        });
+        let err: reducer::Result<Value> = Err(Error::AgentDiagnostic(format!(
+            "E_DISALLOWED_TOOL: Antigravity attempted disallowed tool `{}` during confined filesystem execution",
+            parsed.disallowed_tool.unwrap()
+        ))
+        .into());
+        match super::super::with_observed_usage(err, confirmed) {
+            Err(reducer::Error::ObservedProviderUsage { source, usage }) => {
+                assert_eq!(usage.tokens, 120);
+                assert!(source.to_string().contains("E_DISALLOWED_TOOL"));
+            }
+            other => panic!("expected ObservedProviderUsage, got {other:?}"),
+        }
     }
 }

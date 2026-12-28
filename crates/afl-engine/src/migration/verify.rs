@@ -10,9 +10,9 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    MigrationBindings, SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
-    check_structural_checkpoint, completed_call_value, decision_request_trigger,
-    is_teardown_failure_frame, read_call_checkpoint,
+    BODY_FAILURE_FRAME, MigrationBindings, SourceExecution, VERIFY_GOAL, call_checkpoint,
+    check_call_checkpoint, check_structural_checkpoint, completed_call_value,
+    decision_request_trigger, is_teardown_failure_frame, read_call_checkpoint,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -636,6 +636,9 @@ fn verify_with_target(
             source_was_terminal = true;
             continue;
         }
+        if frame.as_str() == BODY_FAILURE_FRAME {
+            continue;
+        }
         // Dispatch and claim evidence stays with the original publication owner.
         if dispatch_frames.contains(&frame)
             || merge_claim_frames.contains(&frame) && publication::valid_merge_claim(&bytes)
@@ -789,7 +792,7 @@ pub(crate) fn infer_from_frames(
 ) -> Option<String> {
     let checkpointed_steps: BTreeSet<String> = checkpoints
         .iter()
-        .filter(|frame| frame.as_str() != "fk1:$cli_terminal")
+        .filter(|frame| !matches!(frame.as_str(), "fk1:$cli_terminal" | BODY_FAILURE_FRAME))
         .filter_map(|frame| resolve_frame(old_ir, frame).map(|(opcode, _)| opcode.path.clone()))
         .collect();
     let completed_steps: BTreeSet<&str> = completed
@@ -1027,13 +1030,13 @@ fn same_registration(old_ir: &Ir, new_ir: &Ir, path: &str, expected_op: &str) ->
     let contains = |op: &&Opcode| op.path == path || is_descendant(&op.path, path);
     let old = old_ir.opcodes.iter().filter(contains);
     let new = new_ir.opcodes.iter().filter(contains);
-    old_ir
-        .opcodes
-        .iter()
-        .any(|op| op.path == path && op.op == expected_op)
-        && old
-            .map(|op| (&op.path, &op.op, &op.operands))
-            .eq(new.map(|op| (&op.path, &op.op, &op.operands)))
+    old_ir.opcodes.iter().any(|op| {
+        op.path == path
+            && op.op == expected_op
+            && (expected_op != "hook" || op.operands["event"] == "on_drain")
+    }) && old
+        .map(|op| (&op.path, &op.op, &op.operands))
+        .eq(new.map(|op| (&op.path, &op.op, &op.operands)))
 }
 
 /// Resolves the body and the hook's required prefix opcode, if any.
@@ -1187,7 +1190,7 @@ mod tests {
     #[test]
     fn inferred_restart_includes_the_decision_that_triggered_a_completed_hook() {
         let ir: Ir = serde_json::from_value(json!({
-            "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "issue",
+            "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "issue",
             "inputs": [], "outputs": [], "edges": [], "ir_digest": "", "opt_mode": "none",
             "opcodes": [
                 {"path": "notify_owner", "op": "hook", "operands": {
@@ -1217,7 +1220,7 @@ mod tests {
 
     fn frame_ir(opcodes: Value) -> Ir {
         serde_json::from_value(json!({
-            "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "issue",
+            "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "issue",
             "inputs": [], "outputs": [], "edges": [], "ir_digest": "", "opt_mode": "none",
             "opcodes": opcodes
         }))

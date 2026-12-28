@@ -1369,17 +1369,13 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     assert_eq!(
         versions,
         std::collections::BTreeMap::from([
-            // afl_sim::Suite::parse reads both versions for af lang test/dev. The v1
-            // quickstart is emitted by af lang init; v2 admits cumulative diff proofs.
-            // lang_cli::repository_proofs_require_the_v2_suite_in_schema_and_reader
-            // exercises both published schemas and the reader's version boundary.
-            ("afl-sim-suite", vec![1, 2]),
+            // afl-sim-suite-v1.json was retired per ADR-0145 Clause 2 (v2 only).
             ("afl-sim-test-report", vec![1, 2]),
-            // afl_engine's reducer writes and reads both: v7 for a completed block that
-            // registered cleanups, v6 for every other record.
+            // afl_engine's reducer writes and reads both: v8 for a completed block that
+            // registered cleanups, v7 for every other record.
             // run_teardown::a_second_store_handle_restores_the_completed_branch_cleanup
-            // exercises the v7 schema and its reader.
-            ("afl-structural-checkpoint", vec![6, 7]),
+            // exercises the v8 schema and its reader.
+            ("afl-structural-checkpoint", vec![7, 8]),
             // Provider-event containment and replay are covered by both wire generations below.
             ("cluster-direct-bundle", vec![4, 5]),
             ("performance-executor-request", vec![1, 2, 3]),

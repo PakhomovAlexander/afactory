@@ -2452,7 +2452,16 @@ impl BoundExecution {
             ))
         };
         let local_git = if local_operations.is_empty() {
-            None
+            let repository = config
+                .local_repositories
+                .get(&run.repository)
+                .unwrap_or_else(|| local_git::Configuration::read_only_git());
+            Some(local_git::LocalGit {
+                config: repository,
+                repository: &run.repository,
+                state,
+                run: &run.run_id,
+            })
         } else {
             let repository = config
                 .local_repositories
@@ -2465,6 +2474,7 @@ impl BoundExecution {
             }
             Some(local_git::LocalGit {
                 config: repository,
+                repository: &run.repository,
                 state,
                 run: &run.run_id,
             })
@@ -2901,6 +2911,22 @@ impl Host for Runtime<'_> {
             policy: pin.policy,
             env: pin.env,
         })
+    }
+
+    fn delegate_subrun_inputs(
+        &self,
+        parent_run_id: &str,
+        child_run_id: &str,
+        repository: &str,
+        inputs: &Value,
+    ) -> reducer::Result<()> {
+        local_git::delegate_repo_trees_to_child(
+            self.state,
+            parent_run_id,
+            child_run_id,
+            repository,
+            inputs,
+        )
     }
 
     fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
@@ -5591,6 +5617,7 @@ tokens = 0
         .unwrap();
         let local = local_git::LocalGit {
             config: &config,
+            repository: "local/example",
             state: &state,
             run: &effect_req.run_id,
         };

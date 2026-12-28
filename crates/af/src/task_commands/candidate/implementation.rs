@@ -316,9 +316,10 @@ pub(crate) fn proof(request: &Request, run: &Run, scope: &Scope) -> Result<Proof
     {
         return Err("Publication preparation differs from scoped native proof".into());
     }
-    let report =
-        super::super::task_report::read(&scope.task_state, &prior_tasks(run, &request.intent_id)?)?;
-    let unresolved = super::super::task_report::unresolved(&scope.task_state, &report)?;
+    let (report, unresolved) = super::super::task_report::read_pr(
+        &scope.task_state,
+        &prior_tasks(run, &request.intent_id)?,
+    )?;
     let task_report = super::super::task_report::markdown_pr_body(&report, unresolved);
     if task_report.len() > 48000 {
         return Err("Native scoped Task report exceeds publication proof bounds".into());
