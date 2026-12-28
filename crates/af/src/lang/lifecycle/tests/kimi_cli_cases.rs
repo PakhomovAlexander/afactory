@@ -456,7 +456,7 @@ fn an_oversized_kimi_prompt_fails_the_run_before_dispatch() {
     write_kimi_host(&f, &executable, None, 0);
     let mut host: Value =
         toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
-    host["execution"]["providers"]["kimi_cli"]["max_request_bytes"] = json!(64);
+    host["execution"]["providers"]["kimi_cli"]["max_request_bytes"] = json!(256);
     f.write("host.toml", &toml::to_string(&host).unwrap());
     f.write("inputs.json", "{}");
     let pin = f.pin(WORKFLOW, true);

@@ -3770,7 +3770,8 @@ workflow unavailable {{
             let pin = f.pin(&workflow, true);
             if alias == "sol" {
                 // A file at the expected name grants no access without operator registration.
-                assert_mount_refused(&f, &pin, false);
+                // The run's own copy is missing, so the run stays resumable.
+                assert_mount_refused(&f, &pin, true);
                 host["execution"]["providers"][provider]["codex_artifact_directory"] =
                     json!(f.dir.path().join("patches"));
                 f.write("host.toml", &toml::to_string(&host).unwrap());
@@ -6465,11 +6466,14 @@ workflow gated {
                 if mode != "too-large" {
                     assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
                 }
-                let failed = f.json(&start, 3, None);
-                let error = failed["error"].as_str().unwrap();
                 if mode == "too-large" {
-                    assert!(error.contains("pinned run reservation"), "{failed}");
+                    let failed = f.json(&start, 1, None);
+                    assert_eq!(failed["status"], "failed", "{failed}");
+                    let reason = failed["reason"].as_str().unwrap();
+                    assert!(reason.contains("InvalidArguments"), "{failed}");
                 } else {
+                    let failed = f.json(&start, 3, None);
+                    let error = failed["error"].as_str().unwrap();
                     assert!(error.contains("no confirmed outcome"), "{failed}");
                 }
                 assert!(
