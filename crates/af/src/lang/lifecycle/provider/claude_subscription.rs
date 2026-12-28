@@ -288,6 +288,7 @@ impl ClaudeSubscription<'_> {
         deadline: Instant,
         request_limit: usize,
         schema_override: Option<&Value>,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = self.config;
         let prompt = messages(arguments, false)?
@@ -309,6 +310,7 @@ impl ClaudeSubscription<'_> {
         // An empty private directory: neither a checkout nor the caller's TMPDIR is in reach.
         let scratch = tempfile::tempdir_in(&config.claude_config_dir)
             .map_err(|_| Error::ConfinementUnavailable)?;
+        preparation.finish();
         let login = run_supervised_captured_bounded_until(
             self.command(scratch.path())?
                 .args(["auth", "status", "--json"]),
@@ -449,32 +451,41 @@ impl Adapter for ClaudeSubscription<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let deadline = Instant::now()
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
-        let input_limit = self.input_limit(call)?;
-        let request_limit = self.request_limit(input_limit)?;
-        if let Some(implementer) = &self.config.implementer {
-            let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
-            return implementer.dispatch_turns(
-                repository,
-                call,
-                call.arguments.clone(),
-                deadline,
+        context::prepare_then_run(call.cancellation, |preparation| {
+            let deadline = Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?;
+            let input_limit = self.input_limit(call)?;
+            let request_limit = self.request_limit(input_limit)?;
+            if let Some(implementer) = &self.config.implementer {
+                let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
+                return implementer.dispatch_turns(
+                    repository,
+                    call,
+                    call.arguments.clone(),
+                    deadline,
+                    request_limit,
+                    |arguments, schema| {
+                        self.run_cli_turn(
+                            call,
+                            &arguments,
+                            deadline,
+                            request_limit,
+                            schema,
+                            preparation,
+                        )
+                    },
+                );
+            }
+            let mut arguments = call.arguments.clone();
+            context::prepare(
+                self.config.artifact_directory.as_deref(),
+                &mut arguments,
                 request_limit,
-                |arguments, schema| {
-                    self.run_cli_turn(call, &arguments, deadline, request_limit, schema)
-                },
-            );
-        }
-        let mut arguments = call.arguments.clone();
-        context::prepare(
-            self.config.artifact_directory.as_deref(),
-            &mut arguments,
-            request_limit,
-            self.local_git.as_ref(),
-        )?;
-        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+                self.local_git.as_ref(),
+            )?;
+            self.run_cli_turn(call, &arguments, deadline, request_limit, None, preparation)
+        })
     }
 }
 

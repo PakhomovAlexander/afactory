@@ -417,7 +417,13 @@ impl ProfileBudget {
 }
 
 fn io_at(path: &Path, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    // `O_NOFOLLOW` refuses a symlink. That is what the entry is, not a failure to read it.
+    let kind = if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+        io::ErrorKind::InvalidData
+    } else {
+        error.kind()
+    };
+    io::Error::new(kind, format!("{}: {error}", path.display()))
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -989,6 +995,16 @@ disabled = ["other"]
             fs::read(source.path().join("oauth/token.json")).unwrap(),
             b"new login"
         );
+    }
+
+    #[test]
+    fn a_symlinked_entry_is_invalid_and_not_unreadable() {
+        let source = tempfile::tempdir().unwrap();
+        symlink("/dev/null", source.path().join("device_id")).unwrap();
+        let Err(error) = Profile::stage(source.path()) else {
+            panic!("a symlinked profile entry was staged");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     }
 
     #[test]

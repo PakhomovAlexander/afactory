@@ -2679,8 +2679,7 @@ fn materialize_declared(
                 })?;
                 git.materialize_repo_tree(source_str, &target, deadline, cancellation)
                     .map_err(|err| match err {
-                        reducer::Error::Connector(Error::Cancelled | Error::TimedOut) => err,
-                        err if err.stops_teardown() => err,
+                        err if err.stops_teardown() || super::context::undecided(&err) => err,
                         err => Error::AgentDiagnostic(format!("E_FILESYSTEM_MOUNT_ERROR: {err:?}"))
                             .into(),
                     })?;

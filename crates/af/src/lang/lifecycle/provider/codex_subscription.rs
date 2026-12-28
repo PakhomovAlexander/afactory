@@ -400,6 +400,7 @@ impl Subscription<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_cli_turn(
         &self,
         call: &Call<'_>,
@@ -408,9 +409,10 @@ impl Subscription<'_> {
         input_limit: u64,
         request_limit: usize,
         schema_override: Option<&Value>,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = &self.config;
-        self.verify_live_grant(call)?;
+        preparation.authority(self.verify_live_grant(call))?;
         let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
@@ -471,6 +473,7 @@ impl Subscription<'_> {
             tempfile::tempdir_in(&config.codex_home).map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");
         fs::write(&schema_path, &schema).map_err(|_| Error::ConfinementUnavailable)?;
+        preparation.finish();
         let login = run_supervised_captured_bounded_until(
             self.command(scratch.path()).args(["login", "status"]),
             None,
@@ -972,59 +975,61 @@ impl Adapter for Subscription<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let deadline = Instant::now()
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
-        let input_limit = self.input_limit(call)?;
-        let request_limit = self.request_limit(input_limit)?;
-        if let Some(implementer) = &self.config.codex_implementer {
-            let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
-            return implementer.dispatch_turns(
-                repository,
-                call,
-                call.arguments.clone(),
-                deadline,
+        context::prepare_then_run(call.cancellation, |preparation| {
+            let deadline = Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?;
+            let input_limit = self.input_limit(call)?;
+            let request_limit = self.request_limit(input_limit)?;
+            if let Some(implementer) = &self.config.codex_implementer {
+                let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
+                return implementer.dispatch_turns(
+                    repository,
+                    call,
+                    call.arguments.clone(),
+                    deadline,
+                    request_limit,
+                    |arguments, schema| {
+                        self.run_cli_turn(
+                            call,
+                            &arguments,
+                            deadline,
+                            input_limit,
+                            request_limit,
+                            schema,
+                            preparation,
+                        )
+                    },
+                );
+            }
+            let mut arguments = call.arguments.clone();
+            context::prepare(
+                self.config.artifact_directory.as_deref(),
+                &mut arguments,
                 request_limit,
-                |arguments, schema| {
-                    self.run_cli_turn(
-                        call,
-                        &arguments,
-                        deadline,
-                        input_limit,
-                        request_limit,
-                        schema,
-                    )
-                },
-            );
-        }
-        let mut arguments = call.arguments.clone();
-        context::prepare(
-            self.config.artifact_directory.as_deref(),
-            &mut arguments,
-            request_limit,
-            self.local_git.as_ref(),
-        )?;
-        context::append_captured_memory_snapshots(
-            &mut arguments,
-            &call.memory_bindings,
-            &call.memory_snapshots,
-            request_limit,
-        )?;
-        match call.workspace_access {
-            Some("readonly") => {
-                if arguments
-                    .get("context")
-                    .and_then(|ctx| ctx.get("filesystem"))
-                    .is_some()
-                {
-                    return Err(Error::InvalidDeclaration.into());
-                }
-                let readonly_ws = self
-                    .config
-                    .readonly_workspace
-                    .as_deref()
-                    .ok_or(Error::InvalidDeclaration)?;
-                let derived_schema = match &self.config.result_schema {
+                self.local_git.as_ref(),
+            )?;
+            context::append_captured_memory_snapshots(
+                &mut arguments,
+                &call.memory_bindings,
+                &call.memory_snapshots,
+                request_limit,
+            )?;
+            match call.workspace_access {
+                Some("readonly") => {
+                    if arguments
+                        .get("context")
+                        .and_then(|ctx| ctx.get("filesystem"))
+                        .is_some()
+                    {
+                        return Err(Error::InvalidDeclaration.into());
+                    }
+                    let readonly_ws = self
+                        .config
+                        .readonly_workspace
+                        .as_deref()
+                        .ok_or(Error::InvalidDeclaration)?;
+                    let derived_schema = match &self.config.result_schema {
                     Some(_) => None,
                     None => Some(super::json_schema_from_ir_type(call.result_type).map_err(
                         |msg| {
@@ -1035,43 +1040,56 @@ impl Adapter for Subscription<'_> {
                         },
                     )?),
                 };
-                let result_schema = self
-                    .config
-                    .result_schema
-                    .as_ref()
-                    .or(derived_schema.as_ref())
-                    .ok_or(Error::InvalidDeclaration)?;
-                let per_turn_ceiling = self
-                    .config
-                    .max_input_tokens
-                    .checked_add(self.config.max_output_tokens)
-                    .ok_or(afl_engine::storage::Error::Budget)?;
-                super::readonly_workspace::dispatch_turns(
-                    readonly_ws,
+                    let result_schema = self
+                        .config
+                        .result_schema
+                        .as_ref()
+                        .or(derived_schema.as_ref())
+                        .ok_or(Error::InvalidDeclaration)?;
+                    let per_turn_ceiling = self
+                        .config
+                        .max_input_tokens
+                        .checked_add(self.config.max_output_tokens)
+                        .ok_or(afl_engine::storage::Error::Budget)?;
+                    super::antigravity::verify_readonly_workspace(
+                        readonly_ws,
+                        self.config.allow_user_home,
+                    )
+                    .map_err(crate::lang::lifecycle::failure)?;
+                    super::readonly_workspace::dispatch_turns(
+                        readonly_ws,
+                        call,
+                        arguments,
+                        result_schema,
+                        deadline,
+                        request_limit,
+                        per_turn_ceiling,
+                        || preparation.authority(self.verify_live_grant(call)),
+                        |turn_args, schema| {
+                            self.run_cli_turn(
+                                call,
+                                &turn_args,
+                                deadline,
+                                input_limit,
+                                request_limit,
+                                schema,
+                                preparation,
+                            )
+                        },
+                    )
+                }
+                None | Some("none") => self.run_cli_turn(
                     call,
-                    arguments,
-                    result_schema,
+                    &arguments,
                     deadline,
+                    input_limit,
                     request_limit,
-                    per_turn_ceiling,
-                    || self.verify_live_grant(call),
-                    |turn_args, schema| {
-                        self.run_cli_turn(
-                            call,
-                            &turn_args,
-                            deadline,
-                            input_limit,
-                            request_limit,
-                            schema,
-                        )
-                    },
-                )
+                    None,
+                    preparation,
+                ),
+                Some(_) => Err(Error::InvalidDeclaration.into()),
             }
-            None | Some("none") => {
-                self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
-            }
-            Some(_) => Err(Error::InvalidDeclaration.into()),
-        }
+        })
     }
 }
 
@@ -2020,7 +2038,8 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
         .unwrap_err();
     assert!(matches!(
         mixed_err,
-        reducer::Error::Connector(Error::InvalidDeclaration)
+        reducer::Error::NotDispatched(source)
+            if matches!(*source, reducer::Error::Connector(Error::InvalidDeclaration))
     ));
     assert!(
         !launch_log.exists(),
