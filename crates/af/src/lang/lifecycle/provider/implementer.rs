@@ -204,6 +204,7 @@ impl Configuration {
         call: &Call<'_>,
         mut arguments: Value,
         deadline: Instant,
+        preparation: &super::context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let repository = adapter.local_git.ok_or(Error::InvalidDeclaration)?;
         let output = self.output_tokens(adapter, call)?;
@@ -214,7 +215,9 @@ impl Configuration {
             arguments,
             deadline,
             adapter.config.max_request_bytes,
-            |arguments, schema| adapter.turn(call, arguments, deadline, output, schema),
+            |arguments, schema| {
+                adapter.turn(call, arguments, deadline, output, schema, preparation)
+            },
         )
     }
 
