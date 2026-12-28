@@ -12,7 +12,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Result, TrustDevInit, emit, io_failure, refused, text};
+use super::{Result, TrustDevInit, emit, host_failure, io_failure, refused, text};
 
 const HOST_ADMISSION: &str = "/etc/af/host-admission.toml";
 const DEV_SCHEMA: &str = "afl/unsafe-local-trust@1";
@@ -22,7 +22,7 @@ const DEV_PRINCIPAL: &str = "principal:afl-local-dev";
 #[serde(deny_unknown_fields)]
 pub(super) struct Host {
     #[serde(default)]
-    allow_unsafe_local_trust: bool,
+    pub(super) allow_unsafe_local_trust: bool,
     anchor: Option<TrustAnchor>,
     #[serde(default)]
     actors: BTreeMap<String, String>,
@@ -37,6 +37,14 @@ pub(super) struct Host {
     #[cfg(test)]
     #[serde(skip)]
     pub(super) publication_revocation_file: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    pub(super) system_profiles: Vec<super::provider_profiles::ProviderProfile>,
+    #[serde(skip)]
+    pub(super) user_profiles: Vec<super::provider_profiles::ProviderProfile>,
+    #[serde(skip)]
+    pub(super) bound_grant: Option<crate::auth::BoundUserGrant>,
+    #[serde(skip)]
+    pub(super) readonly_workspace_override: Option<std::path::PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -49,7 +57,137 @@ struct DevTrust {
 
 impl Host {
     pub(super) fn load() -> Result<Self> {
-        Ok(Self::read(None)?.unwrap_or_default())
+        let mut host = Self::read(None)?.unwrap_or_default();
+        host.system_profiles = super::provider_profiles::load_system_profiles()?;
+        if host.execution.is_none() && !host.system_profiles.is_empty() {
+            host.execution = Some(super::execution::Configuration::default_for_profiles());
+        }
+        Ok(host)
+    }
+
+    pub(super) fn attach_user_grant(&mut self, grant: crate::auth::BoundUserGrant) -> Result<()> {
+        self.user_profiles = super::provider_profiles::load_user_profiles()?;
+        self.bound_grant = Some(grant);
+        if self.execution.is_none() {
+            self.execution = Some(super::execution::Configuration::default_for_profiles());
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_antigravity(
+        &self,
+        alias: &str,
+        env_provider: &crate::lang::config::Provider,
+        wants_readonly_workspace: bool,
+        unsafe_local: bool,
+    ) -> Option<super::provider::antigravity::Configuration> {
+        let user_grant_local = unsafe_local && self.bound_grant.is_some();
+        let user_ws = |profile_ws: &Option<std::path::PathBuf>| {
+            if wants_readonly_workspace {
+                self.readonly_workspace_override
+                    .clone()
+                    .or_else(|| profile_ws.clone())
+            } else {
+                None
+            }
+        };
+        let system_ws = |profile_ws: &Option<std::path::PathBuf>| {
+            if !wants_readonly_workspace {
+                return None;
+            }
+            if user_grant_local {
+                profile_ws
+                    .clone()
+                    .or_else(|| self.readonly_workspace_override.clone())
+            } else {
+                profile_ws.clone()
+            }
+        };
+        if user_grant_local
+            && let Some(cfg) = self
+                .user_profiles
+                .iter()
+                .find(|p| p.matches(alias, env_provider))
+                .map(|p| p.to_antigravity(env_provider, user_ws(&p.readonly_workspace), true))
+        {
+            return Some(cfg);
+        }
+        if let Some(explicit) = self
+            .execution
+            .as_ref()
+            .and_then(|e| e.antigravity_explicit(alias))
+        {
+            let mut cfg = explicit.clone();
+            if wants_readonly_workspace && cfg.readonly_workspace.is_none() && user_grant_local {
+                cfg.readonly_workspace = self.readonly_workspace_override.clone();
+            }
+            return Some(cfg);
+        }
+        // Strict signed runs and host-admitted runs may only use root-admitted system profiles
+        // and their host-admitted workspace, never user-owned profiles or CLI overrides.
+        self.system_profiles
+            .iter()
+            .find(|p| p.matches(alias, env_provider))
+            .map(|p| p.to_antigravity(env_provider, system_ws(&p.readonly_workspace), false))
+    }
+
+    pub(super) fn resolve_codex_subscription(
+        &self,
+        alias: &str,
+        env_provider: &crate::lang::config::Provider,
+        wants_readonly_workspace: bool,
+        unsafe_local: bool,
+    ) -> Option<super::provider::codex_subscription::Configuration> {
+        let user_grant_local = unsafe_local && self.bound_grant.is_some();
+        let user_ws = |profile_ws: &Option<std::path::PathBuf>| {
+            if wants_readonly_workspace {
+                self.readonly_workspace_override
+                    .clone()
+                    .or_else(|| profile_ws.clone())
+            } else {
+                None
+            }
+        };
+        let system_ws = |profile_ws: &Option<std::path::PathBuf>| {
+            if !wants_readonly_workspace {
+                return None;
+            }
+            if user_grant_local {
+                profile_ws
+                    .clone()
+                    .or_else(|| self.readonly_workspace_override.clone())
+            } else {
+                profile_ws.clone()
+            }
+        };
+        if user_grant_local
+            && let Some(cfg) = self
+                .user_profiles
+                .iter()
+                .find(|p| p.matches(alias, env_provider))
+                .map(|p| {
+                    p.to_codex_subscription(env_provider, user_ws(&p.readonly_workspace), true)
+                })
+        {
+            return Some(cfg);
+        }
+        if let Some(explicit) = self
+            .execution
+            .as_ref()
+            .and_then(|e| e.codex_subscription_explicit(alias))
+        {
+            let mut cfg = explicit.clone();
+            if wants_readonly_workspace && cfg.readonly_workspace.is_none() && user_grant_local {
+                cfg.readonly_workspace = self.readonly_workspace_override.clone();
+            }
+            return Some(cfg);
+        }
+        // Strict signed runs and host-admitted runs may only use root-admitted system profiles
+        // and their host-admitted workspace, never user-owned profiles or CLI overrides.
+        self.system_profiles
+            .iter()
+            .find(|p| p.matches(alias, env_provider))
+            .map(|p| p.to_codex_subscription(env_provider, system_ws(&p.readonly_workspace), false))
     }
 
     pub(super) fn publication_revocations(&self) -> Result<BTreeSet<String>> {
@@ -91,7 +229,17 @@ impl Host {
         };
         #[cfg(not(test))]
         let file = root_file(&canonical)?;
-        toml::from_str(&text(file)?).map(Some).map_err(refused)
+        toml::from_str(&text(file)?).map(Some).map_err(|error| {
+            let message = error.to_string();
+            if message.contains("unknown field `codex_subscription`") {
+                refused(format!(
+                    "{}: {message} (hint: use plural `[execution.codex_subscriptions.<alias>]`)",
+                    canonical.display()
+                ))
+            } else {
+                refused(format!("{}: {message}", canonical.display()))
+            }
+        })
     }
 
     pub(super) fn actor(&self, unsafe_local: bool) -> Result<String> {
@@ -112,9 +260,9 @@ impl Host {
     ) -> Result<(VerifiedTrust, bool)> {
         let value: toml::Table = toml::from_str(bytes).map_err(refused)?;
         if value.get("schema").and_then(toml::Value::as_str) == Some(DEV_SCHEMA) {
-            if !opt_in || !self.allow_unsafe_local_trust {
+            if !opt_in || (!self.allow_unsafe_local_trust && self.bound_grant.is_none()) {
                 return Err(refused(
-                    "unsafe local trust requires host admission and --allow-unsafe-local-trust",
+                    "unsafe local trust requires host admission and --allow-unsafe-local-trust (or a grant-bound `af lang run`)",
                 ));
             }
             let dev: DevTrust = value.try_into().map_err(refused)?;
@@ -147,7 +295,10 @@ pub(super) fn root_file(path: &Path) -> Result<File> {
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(path)
         .map_err(|error| {
-            let failure = io_failure(error);
+            let failure = super::Failure {
+                message: format!("opening '{}': {error}", path.display()),
+                ..io_failure(error)
+            };
             // Some special files, such as sockets, fail before descriptor metadata is available.
             if failure.unavailable
                 && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_file())
@@ -157,7 +308,10 @@ pub(super) fn root_file(path: &Path) -> Result<File> {
                 failure
             }
         })?;
-    let metadata = file.metadata().map_err(io_failure)?;
+    let metadata = file.metadata().map_err(|error| super::Failure {
+        message: format!("stat '{}': {error}", path.display()),
+        ..io_failure(error)
+    })?;
     if !metadata.is_file() {
         return Err(refused(format!(
             "host admission requires a root-controlled regular file; '{}' is not a regular file",
@@ -224,8 +378,9 @@ pub(super) fn check_root_directories(path: &Path) -> Result<()> {
     for directory in path.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(directory).map_err(|error| super::Failure {
             message: format!(
-                "AFL cannot inspect ancestor directory '{}': {error}",
-                directory.display()
+                "AFL cannot inspect ancestor directory '{}' for '{}': {error}",
+                directory.display(),
+                path.display()
             ),
             ..io_failure(error)
         })?;
@@ -258,10 +413,8 @@ pub(super) fn require_private_user_dir(path: &Path, label: &str) -> Result<()> {
     #[cfg(not(test))]
     check_root_directories(path)?;
     let metadata = fs::symlink_metadata(path).map_err(|error| {
-        refused(format!(
-            "{label} '{}' cannot be inspected: {error}",
-            path.display()
-        ))
+        let message = format!("{label} '{}' cannot be inspected: {error}", path.display());
+        host_failure(error, message)
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(refused(format!(
@@ -395,5 +548,86 @@ mod tests {
         write_new(&path, b"original").unwrap();
         assert!(write_new(&path, b"replacement").unwrap_err().unavailable);
         assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    fn sample_env_provider(backend: &str) -> crate::lang::config::Provider {
+        crate::lang::config::Provider {
+            backend: backend.into(),
+            endpoint: "agy-cli".into(),
+            model: "gemini-2.5-pro".into(),
+            credential_ref: "default".into(),
+            reasoning_effort: "medium".into(),
+            max_attempt_cost_usd: toml::Spanned::new(0..0, 0.0),
+            budget_enforcement: crate::lang::config::BudgetEnforcement::SoftPerAttempt,
+        }
+    }
+
+    fn sample_user_profile(backend: &str) -> super::super::provider_profiles::ProviderProfile {
+        super::super::provider_profiles::ProviderProfile {
+            schema: super::super::provider_profiles::PROFILE_SCHEMA.into(),
+            name: "test".into(),
+            backend: backend.into(),
+            authority_instance_id: "local-test".into(),
+            executable: PathBuf::from("/tmp/fake-bin"),
+            executable_digest:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            home: PathBuf::from("/tmp/fake-home"),
+            credential_ref: "*".into(),
+            allowed_models: Vec::new(),
+            allowed_repositories: BTreeSet::new(),
+            max_attempts: 4,
+            max_attempt_ms: 60_000,
+            max_input_tokens: 100_000,
+            max_output_tokens: 16_000,
+            max_stream_bytes: 1_048_576,
+            max_result_bytes: 65_536,
+            max_request_bytes: Some(262_144),
+            result_schema: None,
+            readonly_workspace: None,
+            user_local: true,
+            source_path: None,
+        }
+    }
+
+    #[test]
+    fn strict_signed_runs_never_resolve_user_profiles() {
+        let mut host = Host::default();
+        host.user_profiles
+            .push(sample_user_profile(afl_engine::pool::ANTIGRAVITY_BACKEND));
+        host.user_profiles.push(sample_user_profile(
+            afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND,
+        ));
+        host.bound_grant = Some(crate::auth::BoundUserGrant {
+            grant_id: "grant-test".into(),
+            run_id: "run-1".into(),
+            reserved_tokens: 1_000,
+            reserved_cost_microusd: None,
+            strict_token_ceiling: false,
+            mode: crate::auth::GrantMode::ReadOnly,
+            providers: vec!["*".into()],
+            repositories: Vec::new(),
+            expires_at_ms: None,
+        });
+
+        let agy_env = sample_env_provider(afl_engine::pool::ANTIGRAVITY_BACKEND);
+        let codex_env = sample_env_provider(afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND);
+
+        assert!(
+            host.resolve_antigravity("test", &agy_env, false, false)
+                .is_none()
+        );
+        assert!(
+            host.resolve_codex_subscription("test", &codex_env, false, false)
+                .is_none()
+        );
+
+        let agy_cfg = host
+            .resolve_antigravity("test", &agy_env, false, true)
+            .unwrap();
+        assert!(agy_cfg.allow_user_home);
+        let codex_cfg = host
+            .resolve_codex_subscription("test", &codex_env, false, true)
+            .unwrap();
+        assert!(codex_cfg.allow_user_home);
     }
 }

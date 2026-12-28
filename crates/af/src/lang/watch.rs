@@ -22,11 +22,14 @@ pub(crate) struct WatchArgs {
     /// Identifier of the admitted run to watch
     pub(crate) run_id: String,
     /// Render a single snapshot and exit without entering the live refresh loop
-    #[arg(long)]
+    #[arg(long, conflicts_with = "jsonl")]
     pub(crate) once: bool,
     /// Emit the read-only run snapshot as machine-readable JSON
-    #[arg(long)]
+    #[arg(long, conflicts_with = "jsonl")]
     pub(crate) json: bool,
+    /// Stream one compact `afl/status@1` JSON line per observed state change until terminal
+    #[arg(long, conflicts_with_all = ["json", "once"])]
+    pub(crate) jsonl: bool,
     /// Refresh interval in milliseconds for live terminal updates
     #[arg(long, default_value_t = 500)]
     pub(crate) interval_ms: u64,
@@ -59,6 +62,54 @@ pub(crate) fn run(args: &WatchArgs) -> i32 {
             }
             Err(message) => super::fail("watch", Path::new(&args.run_id), args.json, &message, 3),
         };
+    }
+
+    if args.jsonl {
+        let stop = AtomicBool::new(false);
+        let interval = Duration::from_millis(args.interval_ms.clamp(50, 60_000));
+        return crate::interrupt::forwarding(&stop, || {
+            let mut last_line: Option<String> = None;
+            loop {
+                match load_snapshot(&store_path, &args.run_id) {
+                    Ok((snapshot, status)) => {
+                        let line = match serde_json::to_string(&jsonl_status_doc(&snapshot, status))
+                        {
+                            Ok(s) => s,
+                            Err(err) => {
+                                eprintln!("watch: failed to serialize status: {err}");
+                                return 1;
+                            }
+                        };
+                        if last_line.as_deref() != Some(line.as_str()) {
+                            let mut out = io::stdout().lock();
+                            match writeln!(out, "{line}").and_then(|()| out.flush()) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return 0,
+                                Err(err) => {
+                                    eprintln!("watch: write error: {err}");
+                                    return 1;
+                                }
+                            }
+                            last_line = Some(line);
+                        }
+                        if is_terminal_status(status) {
+                            return 0;
+                        }
+                    }
+                    Err(message) => {
+                        eprintln!("watch: {message}");
+                        return 3;
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return 0;
+                }
+                std::thread::sleep(interval);
+                if stop.load(Ordering::Relaxed) {
+                    return 0;
+                }
+            }
+        });
     }
 
     let stop = AtomicBool::new(false);
@@ -154,6 +205,45 @@ fn emit_snapshot(snapshot: &RunSnapshot, status: &'static str, json: bool) {
 
 fn is_terminal_status(status: &str) -> bool {
     matches!(status, "succeeded" | "cancelled" | "escalated" | "failed")
+}
+
+fn jsonl_status_doc(snapshot: &RunSnapshot, status: &'static str) -> serde_json::Value {
+    let active_frames: Vec<&str> = snapshot
+        .checkpoints
+        .iter()
+        .map(|cp| cp.frame.as_str())
+        .filter(|frame| *frame != TERMINAL_FRAME)
+        .collect();
+    let pending_decisions: Vec<serde_json::Value> = snapshot
+        .decisions
+        .iter()
+        .filter(|d| matches!(d.status, DecisionDisposition::Pending))
+        .map(|d| {
+            serde_json::json!({
+                "frame": d.frame.as_str(),
+                "step_id": d.step_id,
+                "nonce": d.nonce,
+            })
+        })
+        .collect();
+    let workflow_id = serde_json::from_slice::<serde_json::Value>(&snapshot.header_bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("workflow_id")
+                .or_else(|| v.get("workflow"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "schema": "afl/status@1",
+        "run_id": snapshot.run_id,
+        "workflow_id": workflow_id,
+        "pin_digest": snapshot.pin_digest,
+        "status": status,
+        "active_frames": active_frames,
+        "pending_decisions": pending_decisions,
+    })
 }
 
 /// Deterministically renders a human-readable TUI snapshot of an AFL run.

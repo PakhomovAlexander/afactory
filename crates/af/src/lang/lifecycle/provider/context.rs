@@ -6,14 +6,17 @@ use af_connector::Error;
 #[cfg(test)]
 use afl_engine::{reducer::execution::capture_memory_snapshots, storage::Store};
 use afl_engine::{
-    reducer::execution::{AgentMemoryBinding, AgentMemorySnapshot, memory_snapshot_digest},
+    reducer::{
+        self,
+        execution::{AgentMemoryBinding, AgentMemorySnapshot, memory_snapshot_digest},
+    },
     storage::MemoryScopeKey,
 };
 use afl_ir::value::ArtifactRef;
 use serde_json::{Value, json};
 
 use super::{LocalGit, digest, refused};
-use crate::lang::lifecycle::open_regular;
+use crate::lang::lifecycle::{io_failure, local_git::mount_error, open_regular};
 
 pub(super) fn check_artifact_directory(directory: &Path) -> super::Result<()> {
     crate::lang::lifecycle::host::require_canonical(directory, "AFL inference artifact directory")?;
@@ -27,12 +30,34 @@ pub(super) fn check_artifact_directory(directory: &Path) -> super::Result<()> {
     crate::lang::lifecycle::host::check_root_directories(&directory.join("artifact"))?;
     Ok(())
 }
+
+/// Marks an error found before any provider process or request started, so that a refusal fails
+/// the call. An interrupted preparation decided nothing and keeps the call unresolved.
+pub(in crate::lang::lifecycle) fn not_dispatched(
+    error: impl Into<reducer::Error>,
+) -> reducer::Error {
+    match error.into() {
+        error @ (reducer::Error::NotDispatched(_)
+        | reducer::Error::Connector(Error::Cancelled | Error::TimedOut)) => error,
+        error => reducer::Error::NotDispatched(Box::new(error)),
+    }
+}
+
 pub(super) fn prepare(
     directory: Option<&Path>,
     arguments: &mut Value,
     limit: usize,
     local_git: Option<&LocalGit<'_>>,
-) -> Result<(), Error> {
+) -> reducer::Result<()> {
+    prepare_inner(directory, arguments, limit, local_git).map_err(not_dispatched)
+}
+
+fn prepare_inner(
+    directory: Option<&Path>,
+    arguments: &mut Value,
+    limit: usize,
+    local_git: Option<&LocalGit<'_>>,
+) -> reducer::Result<()> {
     let mut include = Vec::new();
     if let Some(fs) = arguments
         .get("context")
@@ -74,7 +99,8 @@ pub(super) fn prepare(
                 return Err(Error::AgentDiagnostic(
                     "E_TOKEN_CEILING_EXCEEDED: pinned workspace header exceeds context max_tokens"
                         .into(),
-                ));
+                )
+                .into());
             }
         }
         include.push(json!(header));
@@ -108,14 +134,10 @@ pub(super) fn prepare(
             Some(repository) => repository.mount(name, &reference)?,
             None => None,
         };
-        let bytes = match local {
-            Some(bytes) => bytes,
-            None => read_text_artifact(directory, &reference)?,
+        let text = match local {
+            Some(bytes) => String::from_utf8(bytes).map_err(|_| Error::MountUnavailable)?,
+            None => read_text_artifact_inner(directory, &reference)?,
         };
-        if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
-            return Err(Error::MountUnavailable);
-        }
-        let text = String::from_utf8(bytes).map_err(|_| Error::MountUnavailable)?;
         include.push(json!(format!("Context artifact {name}:\n{text}")));
     }
     context["include"] = Value::Array(include);
@@ -128,20 +150,18 @@ pub(super) fn append_memory_snapshots(
     bindings: &[AgentMemoryBinding],
     store: &Store,
     limit: usize,
-) -> Result<(), Error> {
+) -> reducer::Result<()> {
     if bindings.is_empty() {
         return Ok(());
     }
     if bindings.iter().any(|binding| !binding.read_only) {
-        return Err(Error::InvalidDeclaration);
+        return Err(not_dispatched(Error::InvalidDeclaration));
     }
-    let snapshots = capture_memory_snapshots(store, bindings, limit).map_err(|err| match err {
-        afl_engine::reducer::Error::Store(afl_engine::storage::Error::BudgetExceeded) => {
-            Error::MountUnavailable
-        }
-        afl_engine::reducer::Error::Invalid(_) => Error::InvalidDeclaration,
-        _ => Error::MountUnavailable,
-    })?;
+    let snapshots =
+        capture_memory_snapshots(store, bindings, limit).map_err(|error| match error {
+            reducer::Error::Invalid(_) => not_dispatched(Error::InvalidDeclaration),
+            _ => not_dispatched(Error::MountUnavailable),
+        })?;
     append_captured_memory_snapshots(arguments, bindings, &snapshots, limit)
 }
 
@@ -153,15 +173,25 @@ pub(super) fn append_captured_memory_snapshots(
     bindings: &[AgentMemoryBinding],
     snapshots: &[AgentMemorySnapshot],
     limit: usize,
-) -> Result<(), Error> {
+) -> reducer::Result<()> {
+    append_captured_memory_snapshots_inner(arguments, bindings, snapshots, limit)
+        .map_err(not_dispatched)
+}
+
+fn append_captured_memory_snapshots_inner(
+    arguments: &mut Value,
+    bindings: &[AgentMemoryBinding],
+    snapshots: &[AgentMemorySnapshot],
+    limit: usize,
+) -> reducer::Result<()> {
     if bindings.is_empty() {
         if !snapshots.is_empty() {
-            return Err(Error::InvalidDeclaration);
+            return Err(Error::InvalidDeclaration.into());
         }
         return Ok(());
     }
     if bindings.len() != snapshots.len() {
-        return Err(Error::MountUnavailable);
+        return Err(Error::MountUnavailable.into());
     }
     let include = arguments["context"]["include"]
         .as_array_mut()
@@ -177,7 +207,7 @@ pub(super) fn append_captured_memory_snapshots(
             || MemoryScopeKey::parse(&snapshot.scope_key).is_err()
             || !matches!(snapshot.kind.as_str(), "key_value" | "event_log")
         {
-            return Err(Error::InvalidDeclaration);
+            return Err(Error::InvalidDeclaration.into());
         }
         let expected_digest = memory_snapshot_digest(
             &snapshot.name,
@@ -189,7 +219,7 @@ pub(super) fn append_captured_memory_snapshots(
         )
         .map_err(|_| Error::MountUnavailable)?;
         if snapshot.digest != expected_digest {
-            return Err(Error::MountUnavailable);
+            return Err(Error::MountUnavailable.into());
         }
         let rendered_payload = json!({
             "memory": snapshot.name,
@@ -213,12 +243,19 @@ pub(super) fn append_captured_memory_snapshots(
     Ok(())
 }
 
-fn read_text_artifact(
+pub(super) fn read_text_artifact(
     directory: Option<&Path>,
     reference: &ArtifactRef<'_>,
-) -> Result<Vec<u8>, Error> {
+) -> reducer::Result<String> {
+    read_text_artifact_inner(directory, reference).map_err(not_dispatched)
+}
+
+fn read_text_artifact_inner(
+    directory: Option<&Path>,
+    reference: &ArtifactRef<'_>,
+) -> reducer::Result<String> {
     if !reference.media_type.starts_with("text/") {
-        return Err(Error::MountUnavailable);
+        return Err(Error::MountUnavailable.into());
     }
     let filename = reference
         .digest
@@ -227,11 +264,14 @@ fn read_text_artifact(
     let directory = directory.ok_or(Error::MountUnavailable)?;
     let mut bytes = Vec::new();
     open_regular(&directory.join(filename))
-        .map_err(|_| Error::MountUnavailable)?
-        .take(reference.size + 1)
+        .map_err(mount_error)?
+        .take(reference.size.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::MountUnavailable)?;
-    Ok(bytes)
+        .map_err(|error| mount_error(io_failure(error)))?;
+    if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
+        return Err(Error::MountUnavailable.into());
+    }
+    String::from_utf8(bytes).map_err(|_| Error::MountUnavailable.into())
 }
 
 #[cfg(test)]
@@ -276,16 +316,38 @@ mod tests {
         assert_eq!(actual["context"]["mounts"], arguments["context"]["mounts"]);
         assert!(matches!(
             prepare(directory, &mut arguments.clone(), limit - 1, None),
-            Err(Error::MountUnavailable)
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::MountUnavailable))
         ));
         assert!(matches!(
             prepare(None, &mut arguments.clone(), limit, None),
-            Err(Error::MountUnavailable)
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::MountUnavailable))
         ));
         std::fs::write(first_path, "wrong\n").unwrap();
         assert!(matches!(
             prepare(directory, &mut arguments.clone(), limit, None),
-            Err(Error::MountUnavailable)
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::MountUnavailable))
+                    && !error.stops_teardown()
+        ));
+    }
+
+    #[test]
+    fn missing_text_mount_is_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = digest(b"text");
+        let mut arguments = json!({
+            "context": {
+                "include": [],
+                "mounts": {"requirements": format!("artifact:{id}@text/plain:4")},
+            },
+        });
+        assert!(matches!(
+            prepare(Some(dir.path()), &mut arguments, 4, None),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(&*error, reducer::Error::HostUnavailable(message)
+                    if message.contains("MountUnavailable"))
         ));
     }
 
@@ -357,7 +419,8 @@ mod tests {
         // Oversized snapshot fails closed.
         assert!(matches!(
             append_memory_snapshots(&mut base.clone(), &bindings, &store, 16),
-            Err(Error::MountUnavailable)
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::MountUnavailable))
         ));
 
         // Writable binding fails closed.
@@ -365,7 +428,8 @@ mod tests {
         writable[0].read_only = false;
         assert!(matches!(
             append_memory_snapshots(&mut base.clone(), &writable, &store, 4096),
-            Err(Error::InvalidDeclaration)
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::InvalidDeclaration))
         ));
     }
 
@@ -423,11 +487,13 @@ mod tests {
         let base = json!({"context": {"include": ["prompt"]}});
         assert!(matches!(
             append_memory_snapshots(&mut base.clone(), &kv_binding, &store, 4096),
-            Err(Error::MountUnavailable)
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::MountUnavailable))
         ));
         assert!(matches!(
             append_memory_snapshots(&mut base.clone(), &log_binding, &store, 4096),
-            Err(Error::MountUnavailable)
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::MountUnavailable))
         ));
     }
 }

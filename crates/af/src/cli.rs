@@ -122,6 +122,15 @@ pub(crate) fn usage_error(error: clap::Error) -> clap::Error {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
+    /// Authorize providers with time/budget session grants, approve-once, or standing mode
+    #[command(display_order = 36, disable_help_subcommand = true)]
+    Auth(crate::auth::AuthNamespace),
+    /// Enroll AFL provider profiles and inspect local/worker readiness
+    #[command(display_order = 37, disable_help_subcommand = true)]
+    Worker(crate::lang::provider_profiles::WorkerNamespace),
+    /// Dispatch and run AFL workflows across local or remote fleet workers
+    #[command(display_order = 38, disable_help_subcommand = true)]
+    Fleet(crate::fleet_run::FleetNamespace),
     /// Scaffold, verify, compile, simulate, and run AFL workflows
     #[command(display_order = 35, disable_help_subcommand = true)]
     Lang {

@@ -362,31 +362,30 @@ impl LocalGit<'_> {
         &self,
         name: &str,
         reference: &ArtifactRef<'_>,
-    ) -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
+    ) -> reducer::Result<Option<Vec<u8>>> {
         let kind = match (name, reference.media_type) {
             ("candidate_tree", TREE) => "tree",
             ("diff_patch" | "candidate_diff", PATCH) => "diff",
             _ => return Ok(None),
         };
-        let unavailable = |_| af_connector::Error::MountUnavailable;
         let path = self
             .state
             .object(&self.artifacts().kind(kind), reference.digest)
-            .map_err(unavailable)?;
+            .map_err(mount_error)?;
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound && kind == "diff" => {
                 return Ok(None);
             }
-            Err(_) => return Err(af_connector::Error::MountUnavailable),
+            Err(error) => return Err(mount_error(io_failure(error))),
             Ok(_) => {}
         }
         let limit = usize::try_from(reference.size)
             .ok()
             .filter(|&limit| limit <= MAX_TREE)
             .ok_or(af_connector::Error::MountUnavailable)?;
-        let bytes = read(&path, limit).map_err(unavailable)?;
+        let bytes = read(&path, limit).map_err(mount_error)?;
         if bytes.len() != limit || digest(&bytes) != reference.digest {
-            return Err(af_connector::Error::MountUnavailable);
+            return Err(af_connector::Error::MountUnavailable.into());
         }
         Ok(Some(bytes))
     }
@@ -486,6 +485,17 @@ impl LocalGit<'_> {
     }
 
     pub(super) fn implementer_source(
+        &self,
+        binding: SourceBinding<'_>,
+        limit: usize,
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> reducer::Result<Value> {
+        self.implementer_source_inner(binding, limit, deadline, call)
+            .map_err(super::provider::context::not_dispatched)
+    }
+
+    fn implementer_source_inner(
         &self,
         binding: SourceBinding<'_>,
         limit: usize,
@@ -1422,6 +1432,14 @@ pub(super) fn binding_error(error: super::Failure) -> reducer::Error {
     super::failure(error)
 }
 
+pub(super) fn mount_error(error: super::Failure) -> reducer::Error {
+    if error.unavailable {
+        reducer::Error::HostUnavailable(format!("MountUnavailable: {error:?}"))
+    } else {
+        af_connector::Error::MountUnavailable.into()
+    }
+}
+
 fn host_io_error(message: &'static str) -> reducer::Error {
     binding_error(io_failure(io::Error::other(message)))
 }
@@ -1935,6 +1953,40 @@ mod tests {
     }
 
     #[test]
+    fn local_tree_mount_distinguishes_missing_and_changed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let reference = ArtifactRef {
+            digest: &digest(b"tree"),
+            media_type: TREE,
+            size: 4,
+        };
+        let mount = || git.mount("candidate_tree", &reference);
+        assert!(matches!(
+            mount(),
+            Err(reducer::Error::HostUnavailable(message)) if message.contains("MountUnavailable")
+        ));
+        let path = state
+            .object(&git.artifacts().kind("tree"), reference.digest)
+            .unwrap();
+        for bytes in [b"Tree".as_slice(), b"tre".as_slice()] {
+            fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                mount(),
+                Err(reducer::Error::Connector(
+                    af_connector::Error::MountUnavailable
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn missing_local_patches_are_resumable() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -2012,6 +2064,7 @@ mod tests {
         ));
         let pin = config.declaration("local/example", CHECKOUT).unwrap();
         let call = Call {
+            workspace_access: None,
             frame: &afl_engine::storage::FrameKey::new("fk1:checkout").unwrap(),
             operation: CHECKOUT,
             arguments: &json!({"branch": "main"}),
@@ -2074,6 +2127,7 @@ mod tests {
             },
         };
         let call = Call {
+            workspace_access: None,
             frame: &effect.frame,
             operation,
             arguments: &arguments,
@@ -2165,6 +2219,7 @@ mod tests {
         let frame = FrameKey::new("fk1:seal").unwrap();
         let pin = config.declaration("local/example", SEAL).unwrap();
         let call = Call {
+            workspace_access: None,
             frame: &frame,
             operation: SEAL,
             arguments: &json!({"patch_ref": format!("artifact:{patch_digest}@text/x-patch:5")}),
@@ -2247,6 +2302,7 @@ mod tests {
             },
         };
         let call = Call {
+            workspace_access: None,
             frame: &effect.frame,
             operation: SEAL,
             arguments: &Value::Null,
@@ -2268,6 +2324,61 @@ mod tests {
         assert!(matches!(
             git.reconcile(&call, &effect),
             Err(reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn implementer_source_wraps_pre_dispatch_failures_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let pin = git.config.declaration(git.repository, CHECK).unwrap();
+        let call = Call {
+            workspace_access: None,
+            frame: &afl_engine::storage::FrameKey::new("fk1:implementer-source").unwrap(),
+            operation: CHECK,
+            arguments: &Value::Null,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let tree_ref = format!("artifact:{}@{TREE}:4", digest(b"tree"));
+        let source = |tree: &str| {
+            git.implementer_source(
+                SourceBinding {
+                    tree,
+                    base: "",
+                    prior: "",
+                    diff: "",
+                },
+                0,
+                Instant::now(),
+                &call,
+            )
+        };
+        assert!(matches!(
+            source(&tree_ref),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            source("invalid"),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Reference(_))
         ));
     }
 

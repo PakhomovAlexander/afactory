@@ -260,6 +260,8 @@ pub struct Call<'a> {
     /// Bounded read-only memory snapshots captured before reservation and bound into the effect.
     pub memory_snapshots: Vec<AgentMemorySnapshot>,
     pub read_only: bool,
+    /// Per-call workspace access mode (e.g. `Some("readonly")` or `None`).
+    pub workspace_access: Option<&'a str>,
     pub result_type: &'a Value,
     pub cancellation: &'a AtomicBool,
     /// Optional compiled pool placement reference (e.g. `env.bench_pool`).

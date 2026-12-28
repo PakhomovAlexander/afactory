@@ -29,7 +29,8 @@ use serde_json::Value;
 
 pub use af_redact::{
     MAX_CLI_LINE_CHARS, SECRET_NAME_PARTS, WITHHELD_LINE, bounded_cli_line, carries_auth_material,
-    is_lower_hex, looks_like_credential, name_is_credential, secret_name,
+    is_lower_hex, looks_like_credential, name_is_credential, prompt_carries_auth_material,
+    secret_name,
 };
 
 /// The version of these rules a blob records (`af/TelemetryBlob@1` `redaction`).

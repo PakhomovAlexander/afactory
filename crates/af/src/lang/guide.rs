@@ -23,6 +23,7 @@ const CONSTRUCTS: &[Construct] = &[
     Construct::new("outputs", "OutputsSection", "rc1"),
     Construct::new("limits", "AttrLimits", "rc1"),
     Construct::new("defaults", "DefaultsDecl", "rc1"),
+    Construct::new("schema", "SchemaDecl", "rc1"),
     Construct::new("agent", "AgentDecl", "rc1"),
     Construct::new("agent template", "AgentTemplateDecl", "rc1"),
     Construct::new("agent.run", "RunExpr", "rc1"),
@@ -95,6 +96,49 @@ impl Construct {
         entry["properties"] = json!([]);
         entry["examples"] = json!([]);
         match self.name {
+            "agent" => {
+                entry["properties"] = json!([
+                    property("provider", "Provider", true),
+                    property("timeout", "Duration", true),
+                    property("read_only", "Bool", false),
+                    property("workspace_access", "none | readonly | readwrite", false),
+                    property("result_schema", "SchemaName | BundledSchemaId", true),
+                    property("model", "Text", false),
+                    property("role", "Text", false),
+                    property("tools", "List<Tool>", false),
+                    property("memory", "List<Memory>", false)
+                ]);
+                entry["execution_modes"] = json!([
+                    {
+                        "mode": "zero_tool_read_only",
+                        "declaration": "read_only: true (workspace_access omitted or `none`)",
+                        "behavior": "Pure text/structured completion in an empty scratch directory; any tool call is rejected with E_READONLY_TOOL_ATTEMPT."
+                    },
+                    {
+                        "mode": "codebase_browsing_read_only",
+                        "declaration": "read_only: true, workspace_access: readonly",
+                        "behavior": "Sandboxed read-only inspection of a workspace (--workspace <DIR> or host readonly_workspace). agy allows read_file + read-only run_command; codex runs --sandbox read-only. Mutating/network/MCP/subagent tools fail with E_DISALLOWED_TOOL."
+                    },
+                    {
+                        "mode": "bounded_implementer",
+                        "declaration": "read_only: false, workspace_access: readwrite, tools: [exec.run, git.apply_patch]",
+                        "behavior": "Produces verified PatchCandidate diffs inside an isolated host-admitted implementer checkout."
+                    }
+                ]);
+                entry["examples"] = json!([
+                    r#"agent planner { provider: env.agy_neon, timeout: 6m, read_only: true, workspace_access: readonly, result_schema: ImplementationPlan }"#
+                ]);
+            }
+            "schema" => {
+                entry["properties"] = json!([property(
+                    "field",
+                    "Bool | Int | Text | List<T> | Optional<T> | LocalSchema",
+                    true
+                )]);
+                entry["examples"] = json!([
+                    r#"schema ImplementationPlan { summary: Text, steps: List<Text>, estimated_minutes: Optional<Int> }"#
+                ]);
+            }
             "decide" => {
                 entry["properties"] = json!([
                     property("choice", "List<Text>", true),
