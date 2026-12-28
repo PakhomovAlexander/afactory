@@ -759,7 +759,9 @@ fn benchmark_file_error(
 
 fn benchmark_mount_error(error: af_connector::Error) -> reducer::Error {
     match error {
-        af_connector::Error::MountUnavailable(message) => reducer::Error::HostUnavailable(message),
+        error @ af_connector::Error::MountUnavailable => {
+            reducer::Error::HostUnavailable(error.to_string())
+        }
         error => reducer::Error::Connector(error),
     }
 }
@@ -3377,10 +3379,9 @@ mod tests {
 
     #[test]
     fn benchmark_mount_errors_preserve_resumability() {
-        let message = "benchmark mount is unavailable";
         assert!(matches!(
-            benchmark_mount_error(af_connector::Error::MountUnavailable(message.into())),
-            reducer::Error::HostUnavailable(detail) if detail == message
+            benchmark_mount_error(af_connector::Error::MountUnavailable),
+            reducer::Error::HostUnavailable(_)
         ));
         assert!(matches!(
             benchmark_mount_error(af_connector::Error::InvalidDeclaration),
