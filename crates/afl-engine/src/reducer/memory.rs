@@ -93,7 +93,8 @@ impl Reducer<'_> {
                     .memory_kv_get(&scope, &memory_name, &key_bytes)?;
                 let result = match entry {
                     Some(entry) => {
-                        let val: Value = serde_json::from_slice(&entry.value)?;
+                        let val: Value = serde_json::from_slice(&entry.value)
+                            .map_err(|_| Error::Invalid("stored memory kv value"))?;
                         json!({
                             "found": true,
                             "value": {"some": val},
@@ -191,7 +192,8 @@ impl Reducer<'_> {
                 let mut entries = Vec::with_capacity(rows.len());
                 let mut parts = Vec::with_capacity(rows.len());
                 for row in rows {
-                    let value: Value = serde_json::from_slice(&row.payload)?;
+                    let value: Value = serde_json::from_slice(&row.payload)
+                        .map_err(|_| Error::Invalid("stored memory event_log payload"))?;
                     parts.push(format!("#{}:{}", row.seq, value));
                     entries.push(value);
                 }

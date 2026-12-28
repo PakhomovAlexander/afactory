@@ -1,7 +1,10 @@
 use std::{fs, path::Path};
 
 use afl_engine::{
-    reducer::{Error, Outcome, Program},
+    reducer::{
+        Error, Outcome, Program, checkpoint_cancellation,
+        execution::{AgentMemoryBinding, capture_memory_snapshots},
+    },
     storage::{
         BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, Error as StorageError,
         EventLogAppend, FrameKey, MemoryScopeKey, RunHeader, Store,
@@ -37,6 +40,119 @@ fn open_store_with_runs(runs: &[&str]) -> (tempfile::TempDir, std::path::PathBuf
             .unwrap();
     }
     (dir, path, store)
+}
+
+fn append_invalid_event(store: &mut Store, run_id: &str, scope: &MemoryScopeKey) {
+    store
+        .memory_event_log_append(&EventLogAppend {
+            run_id,
+            scope,
+            memory_name: "log",
+            idempotency_key: "seed",
+            join_barrier_epoch: 0,
+            canonical_frame_key: &FrameKey::new("fk1:seed").unwrap(),
+            local_seq: 0,
+            payload: b"invalid JSON",
+        })
+        .unwrap();
+}
+
+#[test]
+fn stored_memory_that_is_not_json_fails_the_run_and_later_teardown_runs() {
+    let source = r#"afl 1
+workflow invalid_stored_memory {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory log : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  cleanup(on: always) {
+    step witness = call kv.put(key: "witness", value: "done", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step read = call kv.get(key: "broken", timeout: 1m)
+    step recent = call log.recent(limit: 1, timeout: 1m)
+  }
+  outputs { done: true }
+}
+"#;
+    let (dir, _, mut store) = open_store_with_runs(&[]);
+    let program = compile(dir.path(), source);
+    let empty = json!({});
+    let check = |store: &Store, scope: &MemoryScopeKey, error: Error, expected: &str| {
+        assert!(matches!(error, Error::Invalid(message) if message == expected));
+        assert!(!error.stops_teardown());
+        let witness = store
+            .memory_kv_get(scope, "kv", br#""witness""#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(witness.value, br#""done""#);
+    };
+
+    let scope = MemoryScopeKey::for_run("bad-kv").unwrap();
+    store
+        .memory_kv_put(&scope, "kv", br#""broken""#, b"invalid JSON")
+        .unwrap();
+    let error = program
+        .start(&mut store, "bad-kv", &empty, &empty)
+        .unwrap_err();
+    check(&store, &scope, error, "stored memory kv value");
+
+    // Register the second run so its event can be seeded before workflow execution.
+    let header = store.run("bad-kv").unwrap().unwrap();
+    store.record_run("bad-log", &header).unwrap();
+    let scope = MemoryScopeKey::for_run("bad-log").unwrap();
+    append_invalid_event(&mut store, "bad-log", &scope);
+    let error = program.resume(&mut store, "bad-log").unwrap_err();
+    check(&store, &scope, error, "stored memory event_log payload");
+}
+
+#[test]
+fn unusable_memory_snapshots_do_not_stop_teardown() {
+    let (_dir, _, mut store) = open_store_with_runs(&["snapshots"]);
+    let scope = MemoryScopeKey::for_run("snapshots").unwrap();
+    let binding = |name: &str, kind: &str| AgentMemoryBinding {
+        name: name.into(),
+        scope_key: scope.as_str().into(),
+        kind: kind.into(),
+        min_trust: "Untrusted".into(),
+        read_only: true,
+    };
+    store
+        .memory_kv_put(&scope, "kv", br#""key""#, &[b'x'; 512])
+        .unwrap();
+    store
+        .memory_kv_put(&scope, "bad_key", b"invalid JSON", br#""value""#)
+        .unwrap();
+    append_invalid_event(&mut store, "snapshots", &scope);
+
+    for (binding, expected) in [
+        (binding("kv", "key_value"), "stored memory kv value"),
+        (binding("bad_key", "key_value"), "stored memory kv key"),
+        (
+            binding("log", "event_log"),
+            "stored memory event_log payload",
+        ),
+    ] {
+        let error = capture_memory_snapshots(&store, &[binding], 4096).unwrap_err();
+        assert!(matches!(error, Error::Invalid(message) if message == expected));
+        assert!(!error.stops_teardown());
+    }
+
+    let error = capture_memory_snapshots(&store, &[binding("kv", "key_value")], 256).unwrap_err();
+    assert!(matches!(error, Error::Store(StorageError::BudgetExceeded)));
+    assert!(!error.stops_teardown());
+}
+
+#[test]
+fn malformed_checkpoint_still_stops_teardown() {
+    let error = checkpoint_cancellation(b"invalid JSON").unwrap_err();
+    assert!(matches!(error, Error::Json(_)));
+    assert!(error.stops_teardown());
 }
 
 #[test]
@@ -110,23 +226,34 @@ workflow failed_memory_call {
   outputs { committed: first.committed }
 }
 "#;
-    let (dir, _, mut store) = open_store_with_runs(&[]);
+    let (dir, path, mut store) = open_store_with_runs(&[]);
     let program = compile(dir.path(), source);
     let empty = json!({});
     let run_id = "run";
     let scope = MemoryScopeKey::for_run(run_id).unwrap();
     let cleanup_key = br#""cleanup""#;
 
-    // Make the cleanup read return a resumable JSON error on the first attempt.
-    store
-        .memory_kv_put(&scope, "kv", cleanup_key, b"invalid JSON")
-        .unwrap();
-    assert!(matches!(
-        program.start(&mut store, run_id, &empty, &empty),
-        Err(Error::Json(_))
-    ));
     store
         .memory_kv_put(&scope, "kv", cleanup_key, br#""ready""#)
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TRIGGER refuse_cleanup_insert BEFORE INSERT ON memory_store
+        WHEN NEW.entry_key = CAST('"cleanup"' AS BLOB)
+        BEGIN SELECT RAISE(ABORT, 'refused'); END;
+        CREATE TRIGGER refuse_cleanup_update BEFORE UPDATE ON memory_store
+        WHEN NEW.entry_key = CAST('"cleanup"' AS BLOB)
+        BEGIN SELECT RAISE(ABORT, 'refused'); END;
+        "#,
+    )
+    .unwrap();
+    let error = program
+        .start(&mut store, run_id, &empty, &empty)
+        .unwrap_err();
+    assert!(matches!(error, Error::Store(_)));
+    assert!(error.stops_teardown());
+    conn.execute_batch("DROP TRIGGER refuse_cleanup_insert; DROP TRIGGER refuse_cleanup_update;")
         .unwrap();
 
     let message = StorageError::Conflict("memory cas_put idempotency key").to_string();
