@@ -350,6 +350,21 @@ fn recorded_merge_checks_binding_and_opening_authority_before_expiry() {
         publish(&mut store, &mut service, &expired_timing),
         Err(PublicationError::Approval(approval::Error::PendingExpired))
     ));
+    // A clock before the issue time is wrong, so it must not expire the decision.
+    let sample_regressed = || {
+        Ok(LiveAdmission {
+            observed_utc_ms: 1,
+            ..live(expired.now_ms, expired.revoked)
+        })
+    };
+    assert!(matches!(
+        publish(
+            &mut store,
+            &mut service,
+            &PublicationTiming::new(&sample_regressed, None)
+        ),
+        Err(PublicationError::Approval(approval::Error::Expired))
+    ));
     let revoked = BTreeSet::from([CI.into()]);
     assert!(matches!(
         prepare_relative(&mut store, &mut service, &revoked),
