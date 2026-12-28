@@ -147,7 +147,7 @@ impl Error {
                             | "memory kv_put idempotency key"
                             | "memory event_log idempotency key"
                             | "memory contract mismatch",
-                    ),
+                    ) | storage::Error::BudgetExceeded,
                 )
         ) {
             return false;
