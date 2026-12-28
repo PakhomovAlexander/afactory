@@ -431,7 +431,7 @@ impl Subscription<'_> {
             .ok_or(Error::InvalidDeclaration)?;
         let schema = serde_json::to_vec(active_schema)?;
         if prompt.len().saturating_add(schema.len()) > request_limit
-            || af_telemetry::redact::carries_auth_material(prompt.as_bytes())
+            || af_telemetry::redact::prompt_carries_auth_material(&prompt)
         {
             return Err(Error::InvalidArguments.into());
         }
