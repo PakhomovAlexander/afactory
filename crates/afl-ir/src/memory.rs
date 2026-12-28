@@ -87,14 +87,14 @@ pub(crate) fn conflict_hook(a: MemoryAccessKind, b: MemoryAccessKind) -> bool {
     !matches!((a, b), (MemoryAccessKind::Read, MemoryAccessKind::Read))
 }
 
-/// Rejects reading a Memory inside a concurrent barrier (`concurrent_depth > 0`)
-/// when the same arm has already emitted a deferred write to that Memory.
+/// Rejects a read when writes are deferred to a concurrent barrier and the
+/// same arm has already emitted a write to that Memory.
 pub(crate) fn check_read_not_after_write_in_barrier(
     scope: &Scope,
     memory: &MemoryIdentity,
     span: Span,
 ) -> Result<()> {
-    if scope.concurrent_depth > 0
+    if scope.deferred_outbox
         && scope
             .memory_accesses
             .iter()

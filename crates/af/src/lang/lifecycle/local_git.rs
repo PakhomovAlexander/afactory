@@ -663,8 +663,19 @@ impl LocalGit<'_> {
             );
             let message = "E_FILESYSTEM_MOUNT_ERROR: sanitized git materialization command failed";
             let status = out.status.map_err(|_| host_io_error(message))?;
-            if !status.success() || out.truncation.is_truncated() {
+            if out.truncation.is_truncated() {
                 return Err(reducer::Error::Invalid(message));
+            }
+            if !status.success() {
+                // `git apply` exits with 1 if the patch does not fit. Any other failure, such as
+                // a full disk, says nothing about the sealed input, whose digest is checked.
+                return Err(
+                    if args.first() == Some(&"apply") && status.code() == Some(1) {
+                        reducer::Error::Invalid(message)
+                    } else {
+                        host_io_error(message)
+                    },
+                );
             }
             Ok(out.stdout)
         };
@@ -2036,6 +2047,48 @@ mod tests {
                 ))
             ));
         }
+    }
+
+    #[test]
+    fn a_failed_git_process_is_no_verdict_on_a_repo_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "owner/repo",
+            state: &state,
+            run: "fixture",
+        };
+        let sha = "a".repeat(40);
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: git.artifacts().put("pack", b"pack").unwrap(),
+            base_sha: sha.clone(),
+            commit_sha: sha.clone(),
+            git_tree_sha: sha,
+            diff_ref: digest(&[]),
+            changed_paths: Vec::new(),
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: Some(git.repository.into()),
+            origin_issuer: Some(format!("local-git:{}", git.repository)),
+        };
+        let (tree_ref, _) = git.artifacts().save_tree(&tree, &[]).unwrap();
+        git.record_origin_attestation(&tree_ref, &tree).unwrap();
+
+        // `git init` fails with status 128, as it does on a full disk.
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(".git"), b"no repository").unwrap();
+        assert!(matches!(
+            git.materialize_repo_tree(
+                &tree_ref,
+                &target,
+                Instant::now() + std::time::Duration::from_secs(30),
+                &std::sync::atomic::AtomicBool::new(false),
+            ),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
     }
 
     #[test]

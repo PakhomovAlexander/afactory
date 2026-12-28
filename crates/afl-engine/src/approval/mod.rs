@@ -435,6 +435,18 @@ impl PreparedDecision {
         self.verify_inner(choice, receipt, run, admission, true)
     }
 
+    /// A clock before the issue time is wrong, so it must not expire a pending decision.
+    pub(crate) fn check_live_expiry(
+        &self,
+        status: &DecisionStatus,
+        sample: &crate::publication::LiveAdmission<'_>,
+    ) -> Result<()> {
+        if *status == DecisionStatus::Pending {
+            self.check_observed_issuance(sample.observed_utc_ms)?;
+        }
+        self.check_pending_expiry(status, sample.now_ms)
+    }
+
     pub(crate) fn check_observed_issuance(&self, observed_utc_ms: i64) -> Result<()> {
         if observed_utc_ms < self.issued_at_ms.0 {
             return Err(Error::Expired);
@@ -722,6 +734,15 @@ pub fn prepare(
     admission: &Admission<'_>,
 ) -> Result<PreparedDecision> {
     prepare_inner(store, spec, admission, admission.now_ms, None, true)
+}
+
+/// As [`prepare`], but it records nothing.
+pub(crate) fn validate(
+    store: &mut Store,
+    spec: &DecisionSpec,
+    admission: &Admission<'_>,
+) -> Result<PreparedDecision> {
+    prepare_inner(store, spec, admission, admission.now_ms, None, false)
 }
 
 pub(crate) fn prepare_relative(
