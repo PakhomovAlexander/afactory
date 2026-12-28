@@ -696,6 +696,8 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
         commit_prs = fetch(f'repos/{repository}/commits/{candidate_sha}/pulls?per_page=100')
         if not isinstance(commit_prs, list):
             raise AttestationError('malformed pull request list for candidate_sha')
+        if len(commit_prs) >= 100:
+            raise AttestationError('pr_list_truncated: commit pull request response hit page limit')
         for p in commit_prs:
             if isinstance(p, dict) and p.get('number'):
                 pr_number_set.add(int(p['number']))
@@ -722,6 +724,8 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
             ):
                 parent_prs = fetch(f'repos/{repository}/commits/{parent_sha}/pulls?per_page=100')
                 if isinstance(parent_prs, list):
+                    if len(parent_prs) >= 100:
+                        raise AttestationError('pr_list_truncated: parent commit pull request response hit page limit')
                     for p in parent_prs:
                         if isinstance(p, dict) and p.get('number'):
                             pr_number_set.add(int(p['number']))
@@ -733,6 +737,8 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
                 if _is_git_sha(parent_sha):
                     parent_prs = fetch(f'repos/{repository}/commits/{parent_sha}/pulls?per_page=100')
                     if isinstance(parent_prs, list):
+                        if len(parent_prs) >= 100:
+                            raise AttestationError('pr_list_truncated: parent commit pull request response hit page limit')
                         for p in parent_prs:
                             if isinstance(p, dict) and p.get('number'):
                                 pr_number_set.add(int(p['number']))
@@ -808,6 +814,18 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
             raise AttestationError(
                 f"executed_plan_context_mismatch: plan context {validated_plan['context']!r} != {expected_context!r}"
             )
+        if event == 'merge_group':
+            if validated_plan['sha'] is not None and validated_plan['sha'] != candidate_sha:
+                raise AttestationError(
+                    f"executed_plan_sha_mismatch: merge_group plan sha {validated_plan['sha']!r} != {candidate_sha!r}"
+                )
+        else:
+            pr_head_ref = (full_prs[0].get('head') or {}).get('ref')
+            if validated_plan['version'] is not None and pr_head_ref != 'release/v' + validated_plan['version']:
+                raise AttestationError(
+                    f"executed_plan_version_mismatch: PR head ref {pr_head_ref!r} != "
+                    f"'release/v{validated_plan['version']}'"
+                )
         immutable_labels = list(validated_plan['labels'])
         if event == 'pull_request':
             if live_labels != immutable_labels:

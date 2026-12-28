@@ -458,6 +458,80 @@ class TestReleaseQueueGraphQLCAS(unittest.TestCase):
         self.assertEqual(intents_after[intent_id]['state'], 'Completed')
         self.assertEqual(intents_after[intent_id]['active_run']['run_id'], '1003')
 
+    def test_reconcile_expired_lease_advances_completed_tag_and_pin_pr_without_double_probe(self):
+        fake = FakeGraphQLGitHub()
+        clock = MutableClock()
+        queue = rq.ReleaseQueue(rq.GitHubGraphQLStateBackend(REPO, api_caller=fake), clock=clock)
+
+        # Case 1: Lease expires while `tag` push was in_progress and remote tag succeeded ->
+        # reconciler MUST advance state out of Tagging to Qualifying and record peeled_tag_sha.
+        v_tag = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.12', SHA_A, '8001', 'push_main', repository=REPO, version='0.16.0-rc.12'
+        )
+        tag_intent_id = v_tag['intent_id']
+        lease_tag = queue.acquire_lease('release-resolve-8001-1', tag_intent_id, ttl_seconds=60)['lease']
+        queue.mark_operation(
+            tag_intent_id, 'tag', 'in_progress',
+            holder_id=lease_tag['holder_id'], fencing_epoch=lease_tag['fencing_epoch'],
+            lease_token=lease_tag['lease_token'],
+        )
+        clock.advance(90)
+        tag_probe_calls = []
+        report_tag = rq.reconcile(
+            queue,
+            probes={
+                'tag': lambda intent: (
+                    tag_probe_calls.append(intent['intent_id'])
+                    or {'exists': True, 'metadata': {'sha': SHA_A}}
+                ),
+            },
+        )
+        self.assertTrue(report_tag['mutated'])
+        self.assertEqual(tag_probe_calls, [tag_intent_id])
+        _, lease_after_tag, intents_after_tag = queue.read_snapshot()
+        self.assertFalse(lease_after_tag['active'])
+        self.assertEqual(intents_after_tag[tag_intent_id]['state'], 'Qualifying')
+        self.assertEqual(intents_after_tag[tag_intent_id]['operations']['tag']['status'], 'completed')
+        self.assertEqual(intents_after_tag[tag_intent_id]['commit_identities']['peeled_tag_sha'], SHA_A)
+
+        # Case 2: Lease expires while `pin_pr` was in_progress and pin PR was opened ->
+        # reconciler MUST advance directly to Completed in one probe, and dedup MUST NOT re-claim it.
+        lease_pin = queue.acquire_lease('release-pin-8001-1', tag_intent_id, ttl_seconds=60)['lease']
+        queue.transition_intent(
+            tag_intent_id, 'Pinning',
+            holder_id=lease_pin['holder_id'], fencing_epoch=lease_pin['fencing_epoch'],
+            lease_token=lease_pin['lease_token'],
+        )
+        queue.mark_operation(
+            tag_intent_id, 'pin_pr', 'in_progress',
+            holder_id=lease_pin['holder_id'], fencing_epoch=lease_pin['fencing_epoch'],
+            lease_token=lease_pin['lease_token'],
+        )
+        clock.advance(90)
+        pin_probe_calls = []
+        report_pin = rq.reconcile(
+            queue,
+            probes={
+                'pin_pr': lambda intent: (
+                    pin_probe_calls.append(intent['intent_id'])
+                    or {'exists': True, 'metadata': {'number': 1512, 'url': 'https://github.com/example/pull/1512'}}
+                ),
+            },
+        )
+        self.assertTrue(report_pin['mutated'])
+        self.assertEqual(pin_probe_calls, [tag_intent_id], 'pin_pr probe must not run twice on expired lease recovery')
+        _, lease_after_pin, intents_after_pin = queue.read_snapshot()
+        self.assertFalse(lease_after_pin['active'])
+        self.assertEqual(intents_after_pin[tag_intent_id]['state'], 'Completed')
+        self.assertEqual(intents_after_pin[tag_intent_id]['operations']['pin_pr']['status'], 'completed')
+        self.assertEqual(intents_after_pin[tag_intent_id]['operations']['pin_pr']['number'], 1512)
+        v_late = queue.deduplicate_release_trigger(
+            'v0.16.0-rc.12', SHA_A, '8002', 'push_tag', repository=REPO, version='0.16.0-rc.12',
+            active_run_checker=lambda _run_id: False,
+        )
+        self.assertTrue(v_late['duplicate_intent_trigger'])
+        self.assertEqual(v_late['reason'], 'intent_already_completed')
+
     def test_cli_full_release_lifecycle_transitions_out_of_tagging_to_completed(self):
         with tempfile.TemporaryDirectory() as tmp:
             bare = Path(tmp) / 'state.git'
@@ -1722,6 +1796,35 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         with self.assertRaisesRegex(ra.AttestationError, 'executed_plan_label_mismatch'):
             ra.resolve_candidate_prs(
                 run_mg, REPO, SHA_B, api_get=mg_full_api, executed_plan=exec_plan_mg
+            )
+
+        # Executed plan SHA mismatch on merge_group and version mismatch on pull_request MUST fail closed!
+        wrong_sha_mg_plan = tc.resolve([], 'merge_group', SHA_C, '0.16.0-rc.10')
+        with self.assertRaisesRegex(ra.AttestationError, 'executed_plan_sha_mismatch'):
+            ra.resolve_candidate_prs(
+                run_mg, REPO, SHA_B, api_get=mg_api, executed_plan=wrong_sha_mg_plan
+            )
+        wrong_ver_pr_plan = tc.resolve(['release:full'], 'release_pr', SHA_A, '0.16.0-rc.11')
+        with self.assertRaisesRegex(ra.AttestationError, 'executed_plan_version_mismatch'):
+            ra.resolve_candidate_prs(
+                run_pr_stub, REPO, SHA_A, api_get=fake_api, executed_plan=wrong_ver_pr_plan
+            )
+        # Non-main merge_group branch base and paginated PR list overflow MUST fail closed!
+        bad_mg_base = {
+            'event': 'merge_group',
+            'head_branch': f'gh-readonly-queue/release-2/pr-1475-{SHA_C[:10]}',
+            'pull_requests': [],
+        }
+        with self.assertRaisesRegex(ra.AttestationError, 'untrusted_merge_group_base'):
+            ra.resolve_candidate_prs(
+                bad_mg_base, REPO, SHA_B, api_get=mg_api, executed_plan=exec_plan_mg
+            )
+        with self.assertRaisesRegex(ra.AttestationError, 'pr_list_truncated'):
+            ra.resolve_candidate_prs(
+                {'event': 'pull_request', 'head_branch': 'release/v0.16.0-rc.10', 'pull_requests': []},
+                REPO, SHA_A,
+                api_get=lambda _ep: [{'number': i} for i in range(1, 101)],
+                executed_plan=exec_plan_fast,
             )
 
         # Multi-PR merge_group commit lineage discovers ALL PRs in the batch!

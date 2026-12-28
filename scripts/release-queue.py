@@ -1202,6 +1202,7 @@ def reconcile(queue, *, probes=None, stalled_threshold_seconds=DEFAULT_STALLED_T
             reconciled_ops = []
             if intent is not None:
                 ops = dict(intent['operations'])
+                identities = dict(intent['commit_identities'])
                 new_state = intent['state']
                 for effect in EXTERNAL_EFFECTS:
                     if ops[effect]['status'] == 'in_progress' and effect in probes:
@@ -1217,13 +1218,19 @@ def reconcile(queue, *, probes=None, stalled_threshold_seconds=DEFAULT_STALLED_T
                                     merged[key] = value
                             ops[effect] = merged
                             reconciled_ops.append({'effect': effect, 'outcome': 'reconciled_completed'})
-                            if effect == 'release_publish':
+                            if effect == 'tag':
+                                if _is_git_sha(merged.get('sha')):
+                                    identities['peeled_tag_sha'] = merged['sha']
+                                if new_state == 'Tagging':
+                                    new_state = 'Qualifying'
+                            elif effect == 'release_publish':
                                 new_state = 'Published'
                             elif effect == 'pin_pr':
-                                new_state = 'Pinning'
+                                new_state = 'Completed'
                 updated_intents[expired_intent_id] = validate_intent({
                     **intent,
                     'state': new_state,
+                    'commit_identities': identities,
                     'operations': ops,
                     'updated_at': now_iso,
                     'history': [
