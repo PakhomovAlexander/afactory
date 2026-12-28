@@ -648,14 +648,17 @@ fn check_open_preparation(relative: bool) {
         } else {
             &setup.subject.base_sha
         });
-        assert!(matches!(
-            (base_moved, prepare(&mut store, now_ms)),
-            (true, Err(PublicationError::Approval(Error::Binding)))
-                | (
-                    false,
-                    Err(PublicationError::Approval(Error::PendingExpired))
-                )
-        ));
+        let error = prepare(&mut store, now_ms).unwrap_err();
+        let expected = match (&error, base_moved, relative) {
+            (PublicationError::Approval(Error::Binding), true, _)
+            | (PublicationError::Approval(Error::PendingExpired), false, false) => true,
+            // The reducer needs the decision and the time to expire it.
+            (PublicationError::Approval(Error::PendingExpiry(decision, at_ms)), false, true) => {
+                **decision == key && *at_ms == now_ms
+            }
+            _ => false,
+        };
+        assert!(expected, "{error:?}");
         assert_eq!(
             approval::inspect(&store, &key).unwrap().1,
             DecisionStatus::Pending
