@@ -1451,12 +1451,16 @@ impl Reducer<'_> {
         if let Some(entry) = journal.as_ref() {
             entry.replay_body_failure(&frame)?;
         }
+        let registrations = journal.as_ref().map(Journal::registration_counts);
         let result = if operation == crate::subrun::SUBRUN_OP_ID {
             self.spawn_subrun(step, state, journal)
         } else {
             self.execute_call(ops, step, state, nested, frame.clone(), journal)
         };
-        if let Some(entry) = journal {
+        // Let hooks restore their teardown work when the failed call is replayed.
+        if let Some(entry) = journal
+            && registrations == Some(entry.registration_counts())
+        {
             entry.record_body_failure(frame, &result);
         }
         result
