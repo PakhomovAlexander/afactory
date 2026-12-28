@@ -1627,6 +1627,17 @@ workflow unavailable {
         ),
         migrated,
     );
+    // A different cutover is refused before the clock of the source run is recorded.
+    let clock = store.run_utc_upper(source_run_id, 0).unwrap();
+    let other = f.json(&incompatible, 3, None);
+    assert!(
+        other["error"]
+            .as_str()
+            .unwrap()
+            .contains("differs from the recorded migration"),
+        "{other}"
+    );
+    assert_eq!(store.run_utc_upper(source_run_id, 0).unwrap(), clock);
 
     let rejected = f.json(&["compile", "pipeline.afl", "--opt=default"], 1, None);
     assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
@@ -7995,6 +8006,42 @@ fn lifecycle_preserves_success_when_otlp_diagnostic_stderr_is_closed() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert_eq!(stage_7d_result(&output.stdout)["status"], "succeeded");
+}
+
+#[test]
+fn oneshot_error_after_the_run_names_the_recorded_run() {
+    let f = Fixture::new();
+    f.pin(SIMPLE, false);
+    let args = [
+        "lang",
+        "run",
+        "pipeline.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--policy",
+        "policy.toml",
+        "--input",
+        "count=2",
+        "--json",
+        "--out",
+        ".",
+    ];
+    let output = stage_7d_command(&f, &args).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    let error: Value = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    let message = error["error"].as_str().unwrap();
+    let run_id = message
+        .strip_prefix("AFL run ")
+        .and_then(|rest| rest.split_once(':'))
+        .unwrap_or_else(|| panic!("{message}"))
+        .0;
+    assert_eq!(f.json(&["status", run_id], 0, None)["status"], "succeeded");
 }
 
 #[test]
