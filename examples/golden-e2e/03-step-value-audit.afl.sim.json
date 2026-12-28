@@ -1,5 +1,5 @@
 {
-  "schema": "afl/sim-suite@1",
+  "schema": "afl/sim-suite@2",
   "scenario": "03-step-value-audit.afl",
   "mocks_mode": "strict",
   "policy": {

@@ -799,6 +799,36 @@ workflow watch_event {
     }
 
     #[test]
+    fn golden_e2e_suites_compile_and_simulate() {
+        let directory = workspace_root().join("examples/golden-e2e");
+        for (scenario, case_count) in [
+            ("01-parallel-research.afl", 3),
+            ("02-stateful-investigation.afl", 1),
+            ("03-step-value-audit.afl", 2),
+            ("04-pr-review-gate.afl", 2),
+            ("05-dev-issue-to-pr.afl", 3),
+        ] {
+            let suite_source =
+                std::fs::read_to_string(directory.join(format!("{scenario}.sim.json")))
+                    .unwrap_or_else(|error| panic!("{scenario} suite: {error}"));
+            let suite = Suite::parse(&suite_source)
+                .unwrap_or_else(|error| panic!("{scenario} suite: {error}"));
+            assert_eq!(suite.scenario, scenario);
+
+            let source = std::fs::read_to_string(directory.join(scenario))
+                .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            let compilation = afl_ir::compile(scenario, &source)
+                .unwrap_or_else(|error| panic!("{scenario}: {error:?}"));
+
+            let reports = suite.run(&compilation.ir, 1, false);
+            assert_eq!(reports.len(), case_count, "{scenario}");
+            for report in reports {
+                assert!(report.passed, "{scenario}: {}", report.failure_summary());
+            }
+        }
+    }
+
+    #[test]
     fn podcast_episode_passes_100_seed_fault_injected_simulation() {
         let root = workspace_root();
         let scenario_path = root.join("docs/design/afl-v1/scenarios/podcast-episode.afl");
