@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust};
@@ -181,6 +181,21 @@ pub(super) fn root_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound
+            && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
+        {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("'{}' is a symbolic link", path.display()),
+            )
+        } else {
+            error
+        }
+    })
+}
+
 pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
     if !path.is_absolute() {
         return Err(refused(format!(
@@ -188,7 +203,7 @@ pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
             path.display()
         )));
     }
-    let canonical = fs::canonicalize(path).map_err(|error| super::Failure {
+    let canonical = canonicalize(path).map_err(|error| super::Failure {
         message: format!(
             "{label} '{}' cannot be canonicalized: {error}",
             path.display()

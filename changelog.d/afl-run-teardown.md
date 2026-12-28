@@ -5,6 +5,7 @@
 - Restart AFL runs whose workflow uses an obligation or a grant, and check the calls and registrations that teardown bodies made.
 - Settle an expired AFL approval once when several processes resume the run, and match a publication call before reporting its approval as expired.
 - Keep AFL runs resumable after a lost clock reading, or a host file or stored object that cannot be read or written.
+- Keep an AFL run resumable when the base branch moves while its approval to open a pull request is pending.
 - Restart AFL runs with registrations made in decision hooks, bounded loops, monitors, unanimous grants and settled obligations.
 - Issue an AFL grant in a parallel arm when its request hook writes to memory.
 - Fail an AFL run when a local adapter refuses a call before it started anything, such as a stored patch that does not match its digest.

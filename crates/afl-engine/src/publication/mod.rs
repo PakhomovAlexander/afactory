@@ -486,10 +486,9 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         remote: &mut impl Remote,
     ) -> Result<PreparedDecision> {
-        let recorded = matches!(self.target, Target::Merge { .. })
-            && store
-                .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
-                .is_some();
+        let recorded = store
+            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+            .is_some();
         let (spec, pr) = self
             .bind_decision(store, spec, admission, remote, &|| Ok(()))
             .map_err(|error| {
@@ -527,10 +526,9 @@ impl Publication<'_> {
         timing: &PublicationTiming<'_>,
     ) -> Result<PreparedDecision> {
         let initial = timing.sample()?;
-        let recorded = matches!(self.target, Target::Merge { .. })
-            && store
-                .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
-                .is_some();
+        let recorded = store
+            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+            .is_some();
         let (spec, pr) = self
             .bind_decision(store, spec, &initial.admission(), remote, &|| {
                 timing.sample().map(drop)

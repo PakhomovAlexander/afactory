@@ -457,7 +457,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
 fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
     let invalid = || reducer::Error::Invalid("private AFL publication credentials");
     let access_error = |error| failure(io_failure(error));
-    if !path.is_absolute() || fs::canonicalize(path).map_err(access_error)? != path {
+    if !path.is_absolute() || host::canonicalize(path).map_err(access_error)? != path {
         return Err(invalid());
     }
     #[cfg(not(test))]
@@ -505,7 +505,7 @@ fn number(call: &Call<'_>, key: &str) -> reducer::Result<i64> {
 
 fn merge_repository(path: &Path) -> reducer::Result<&Path> {
     if !path.is_absolute()
-        || fs::canonicalize(path).map_err(|error| failure(io_failure(error)))? != path
+        || host::canonicalize(path).map_err(|error| failure(io_failure(error)))? != path
     {
         return Err(reducer::Error::Invalid("publication Git object repository"));
     }
@@ -558,6 +558,13 @@ mod tests {
             merge_repository(&repo),
             Err(reducer::Error::HostUnavailable(_))
         ));
+        let dangling = root.join("dangling");
+        symlink(&repo, &dangling).unwrap();
+        assert!(matches!(
+            merge_repository(&dangling),
+            Err(reducer::Error::Reference(_))
+        ));
+
         symlink(&repo, &repo).unwrap();
         assert!(matches!(
             merge_repository(&repo),
@@ -582,6 +589,13 @@ mod tests {
         assert!(matches!(
             private_path(&alias, true),
             Err(reducer::Error::Invalid(_))
+        ));
+
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        assert!(matches!(
+            private_path(&dangling, true),
+            Err(reducer::Error::Reference(_))
         ));
 
         let loop_path = root.join("loop");

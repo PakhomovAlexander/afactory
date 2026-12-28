@@ -576,6 +576,97 @@ fn publish_open(
 }
 
 #[test]
+fn publication_prepare_checks_recorded_open_decisions() {
+    check_open_preparation(false);
+}
+
+#[test]
+fn publication_prepare_relative_checks_recorded_open_decisions() {
+    check_open_preparation(true);
+}
+
+fn check_open_preparation(relative: bool) {
+    let directory = tempdir().unwrap();
+    let setup = setup(directory.path());
+    let mut store = Store::create(directory.path().join("store")).unwrap();
+    let mut service = setup.service();
+    let frame = FrameKey::new("fk1:open").unwrap();
+    let gate = FrameKey::new("fk1:gate").unwrap();
+    let publication = setup.open(&frame, &gate);
+    let ttl_ms = 60_000;
+    let spec = publication_spec(&setup, &mut store, false, ttl_ms);
+    let mut prepare = |store: &mut Store, now_ms| {
+        let mut remote = GitHub::new(REPO, &mut service);
+        if relative {
+            let sample = || {
+                Ok(LiveAdmission {
+                    trust: &setup.trust,
+                    revoked: BTreeSet::new(),
+                    now_ms,
+                    observed_utc_ms: now_ms,
+                })
+            };
+            publication.prepare_relative(
+                store,
+                spec.clone(),
+                &mut remote,
+                ttl_ms,
+                true,
+                &PublicationTiming::new(&sample, None),
+            )
+        } else {
+            let admission = Admission {
+                now_ms,
+                ..setup.admission()
+            };
+            publication.prepare(store, spec.clone(), &admission, &mut remote)
+        }
+    };
+    let set_base = |base: &str| {
+        git(directory.path(), &["update-ref", "refs/heads/main", base]);
+    };
+
+    set_base("candidate^");
+    assert!(matches!(
+        prepare(&mut store, NOW),
+        Err(PublicationError::BaseMoved)
+    ));
+    assert!(
+        store
+            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
+            .unwrap()
+            .is_none()
+    );
+
+    set_base(&setup.subject.base_sha);
+    let prepared = prepare(&mut store, NOW).unwrap();
+    let key = prepared.key().unwrap();
+    let expires = prepared.expires_at_ms();
+    for (now_ms, base_moved) in [(NOW, true), (expires, false), (expires, true)] {
+        set_base(if base_moved {
+            "candidate^"
+        } else {
+            &setup.subject.base_sha
+        });
+        let error = prepare(&mut store, now_ms).unwrap_err();
+        let expected = match (&error, base_moved, relative) {
+            (PublicationError::Approval(Error::Binding), true, _)
+            | (PublicationError::Approval(Error::PendingExpired), false, false) => true,
+            // The reducer needs the decision and the time to expire it.
+            (PublicationError::Approval(Error::PendingExpiry(decision, at_ms)), false, true) => {
+                **decision == key && *at_ms == now_ms
+            }
+            _ => false,
+        };
+        assert!(expected, "{error:?}");
+        assert_eq!(
+            approval::inspect(&store, &key).unwrap().1,
+            DecisionStatus::Pending
+        );
+    }
+}
+
+#[test]
 fn publication_checks_live_binding_before_expiry_without_a_vote() {
     let directory = tempdir().unwrap();
     let setup = setup(directory.path());
