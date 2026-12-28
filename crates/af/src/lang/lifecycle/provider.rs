@@ -832,6 +832,9 @@ impl Adapter for ProviderAdapter<'_> {
                     if self.config.model_route().is_some() {
                         arguments["max_output_tokens"] = Value::from(output);
                     }
+                    self.preflight(call, &arguments, &self.config.harness.result_schema, 1)?;
+                    self.connector.validate_arguments(AGENT, &arguments)?;
+                    self.connector.check_call_size(AGENT, &arguments)?;
                 }
                 preparation.finish();
                 let (value, usage) = afl_engine::pool::dispatch_remote_pool_call_with_usage(
@@ -997,6 +1000,54 @@ impl ProviderAdapter<'_> {
         })
     }
 
+    fn hard_cost_cap(&self) -> Option<u64> {
+        matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard)
+            .then_some(self.config.hard_cost_cap_microusd)
+    }
+
+    /// Prove before a local or remote dispatch that the prompt fits the limits of this call.
+    /// Returns the input limit and the exact model request of a route that has one.
+    fn preflight(
+        &self,
+        call: &Call<'_>,
+        arguments: &Value,
+        schema: &Value,
+        turns: u64,
+    ) -> reducer::Result<Option<(u64, String)>> {
+        let Some(route) = self.config.model_route() else {
+            return Ok(None);
+        };
+        let input_limit = arguments["context"]["max_tokens"]
+            .as_u64()
+            .ok_or(afl_engine::storage::Error::Budget)?;
+        let request = inference_request(arguments).map_err(context::not_dispatched)?;
+        let body = bounded_model_body(
+            &request,
+            schema,
+            self.config.pi.is_some(),
+            self.config.max_request_bytes,
+            input_limit,
+        )
+        .map_err(context::not_dispatched)?;
+        // Prove before dispatch that even the conservative 1-byte-per-token
+        // upper bound (body.len()) fits within the attempt's authorized
+        // token and cost ceilings (including the route's hard cost cap when
+        // hard enforcement is configured), so provider spend cannot exceed
+        // reserved or hard-capped limits on high-entropy inputs.
+        check_worst_case_budget(
+            &route.pricing,
+            body.len() as u64,
+            input_limit,
+            u64::from(request.max_output_tokens),
+            turns,
+            call.pin.ceiling,
+            self.hard_cost_cap(),
+        )
+        // The limits of one call are pinned, so no resume can make this prompt fit.
+        .map_err(|_| context::not_dispatched(Error::InvalidArguments))?;
+        Ok(Some((input_limit, body)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn turn_with_transport(
         &self,
@@ -1011,49 +1062,13 @@ impl ProviderAdapter<'_> {
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         self.materialize_memory_context(call, &mut arguments)?;
         let schema = result_schema.unwrap_or(&self.config.harness.result_schema);
-        let pi = self.config.pi.is_some();
         let turns = if self.config.codex_implementer.is_some() {
             implementer::TURNS
         } else {
             1u64
         };
-        let hard_cap = matches!(self.settings.budget_enforcement, BudgetEnforcement::Hard)
-            .then_some(self.config.hard_cost_cap_microusd);
-        let preflight = self
-            .config
-            .model_route()
-            .map(|route| {
-                let input_limit = arguments["context"]["max_tokens"]
-                    .as_u64()
-                    .ok_or(afl_engine::storage::Error::Budget)?;
-                let request = inference_request(&arguments).map_err(context::not_dispatched)?;
-                let body = bounded_model_body(
-                    &request,
-                    schema,
-                    pi,
-                    self.config.max_request_bytes,
-                    input_limit,
-                )
-                .map_err(context::not_dispatched)?;
-                // Prove before dispatch that even the conservative 1-byte-per-token
-                // upper bound (body.len()) fits within the attempt's authorized
-                // token and cost ceilings (including the route's hard cost cap when
-                // hard enforcement is configured), so provider spend cannot exceed
-                // reserved or hard-capped limits on high-entropy inputs.
-                check_worst_case_budget(
-                    &route.pricing,
-                    body.len() as u64,
-                    input_limit,
-                    u64::from(request.max_output_tokens),
-                    turns,
-                    call.pin.ceiling,
-                    hard_cap,
-                )
-                // The limits of one call are pinned, so no resume can make this prompt fit.
-                .map_err(|_| context::not_dispatched(Error::InvalidArguments))?;
-                Ok::<_, reducer::Error>((input_limit, body))
-            })
-            .transpose()?;
+        let hard_cap = self.hard_cost_cap();
+        let preflight = self.preflight(call, &arguments, schema, turns)?;
         let harness = &self.config.harness;
         let scoped_connector = harness
             .verify_executable()
@@ -1063,10 +1078,9 @@ impl ProviderAdapter<'_> {
                     .transpose()
             })
             .map_err(|error| context::not_dispatched(super::failure(error)))?;
-        scoped_connector
-            .as_ref()
-            .unwrap_or(&self.connector)
-            .validate_arguments(AGENT, &arguments)?;
+        let connector = scoped_connector.as_ref().unwrap_or(&self.connector);
+        connector.validate_arguments(AGENT, &arguments)?;
+        connector.check_call_size(AGENT, &arguments)?;
         let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
             operation: AGENT,
