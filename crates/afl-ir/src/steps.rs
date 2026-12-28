@@ -1350,9 +1350,10 @@ impl<'s> Compiler<'s> {
         if let Some(schema) = props.get("result_schema") {
             self.result_schema(schema)?;
         }
-        if let Some(ws) = props.get("workspace_access") {
-            parse_workspace_access(ws)?;
-        }
+        let workspace_access = props
+            .get("workspace_access")
+            .map(|ws| parse_workspace_access(ws))
+            .transpose()?;
         let read_only = props
             .get("read_only")
             .map(|expr| match expr.kind {
@@ -1367,6 +1368,13 @@ impl<'s> Compiler<'s> {
             .unwrap_or(false);
         if let Some(fs_expr) = props.get("filesystem_access") {
             let mode = parse_filesystem_access(fs_expr)?;
+            if matches!(workspace_access, Some("readonly" | "readwrite")) && mode != "none" {
+                return Err(error(
+                    "E0201",
+                    fs_expr.span,
+                    "workspace_access cannot be combined with filesystem_access",
+                ));
+            }
             if read_only && mode == "read_write" {
                 return Err(error(
                     "E0201",
@@ -1582,6 +1590,15 @@ impl<'s> Compiler<'s> {
             ctx_has_filesystem = ctx_val.context_has_filesystem;
             ctx_has_read_write = ctx_val.context_has_read_write;
             args.insert("context", ctx_val);
+        }
+        if matches!(workspace_access, Some("readonly" | "readwrite"))
+            && (fs_access != "none" || ctx_has_filesystem)
+        {
+            return Err(error(
+                "E0201",
+                fs_access_expr.map_or(span, |e| e.span),
+                "workspace_access cannot be combined with filesystem_access or context.filesystem",
+            ));
         }
         if (read_only || fs_access == "read_only") && ctx_has_read_write {
             return Err(error(

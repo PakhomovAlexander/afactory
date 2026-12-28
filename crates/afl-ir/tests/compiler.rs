@@ -3210,6 +3210,75 @@ fn readonly_workspace_access_call_round_trips_in_ir_v5_and_rejects_invalid_opera
 }
 
 #[test]
+fn workspace_access_cannot_be_combined_with_filesystem_access_or_context_filesystem() {
+    let combined_agent = r#"afl 1
+import "@af/git@1" as git
+
+workflow mixed_modes {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
+  step snap = call git.snapshot_repo@1(repo: in.repo, branch: "main", timeout: 2m)
+  agent reviewer {
+    provider: env.p
+    timeout: 5m
+    read_only: true
+    workspace_access: readonly
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: []
+    filesystem: {
+      entries: {
+        "repo": { source: snap.tree_ref, access: read_only }
+      }
+    }
+    max_tokens: 16000
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reviewer, context: ctx)
+  outputs { blockers: r.blockers }
+}
+"#;
+    let err = afl_ir::compile("mixed_modes.afl", combined_agent).unwrap_err();
+    assert!(err.diagnostics.iter().any(|d| d.code == "E0201"), "{err:?}");
+
+    let step_override = r#"afl 1
+import "@af/git@1" as git
+
+workflow mixed_override {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
+  step snap = call git.snapshot_repo@1(repo: in.repo, branch: "main", timeout: 2m)
+  agent reviewer {
+    provider: env.p
+    timeout: 5m
+    read_only: true
+    workspace_access: readonly
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: []
+    filesystem: {
+      entries: {
+        "repo": { source: snap.tree_ref, access: read_only }
+      }
+    }
+    max_tokens: 16000
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reviewer, context: ctx, filesystem_access: read_only)
+  outputs { blockers: r.blockers }
+}
+"#;
+    let err2 = afl_ir::compile("mixed_override.afl", step_override).unwrap_err();
+    assert!(
+        err2.diagnostics.iter().any(|d| d.code == "E0201"),
+        "{err2:?}"
+    );
+}
+
+#[test]
 fn explicit_filesystem_dataflow_phase1_conformance() {
     // 1. Valid snapshot_repo@1 + context.filesystem (explicit cwd + omitted cwd -> ".") + filesystem_access: read_only
     let valid = r#"afl 1

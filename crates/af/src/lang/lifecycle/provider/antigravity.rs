@@ -1100,6 +1100,13 @@ impl Adapter for Antigravity<'_> {
         )?;
         match call.workspace_access {
             Some("readonly") => {
+                if arguments
+                    .get("context")
+                    .and_then(|ctx| ctx.get("filesystem"))
+                    .is_some()
+                {
+                    return Err(Error::InvalidDeclaration.into());
+                }
                 let readonly_ws = self
                     .config
                     .readonly_workspace
@@ -1725,6 +1732,32 @@ mod tests {
         let (val, usage) = adapter.dispatch_with_usage(&ws_call, &effect).unwrap();
         assert_eq!(val, json!({"summary": "read ok"}));
         assert_eq!(usage.unwrap().tokens, 40);
+
+        // Combining workspace_access: readonly with context.filesystem must fail closed before launch.
+        let _ = fs::remove_file(&launch_log);
+        let fs_args = json!({
+            "context": {
+                "max_tokens": 2000,
+                "include": ["inspect"],
+                "mounts": {},
+                "filesystem": {"entries": {}}
+            }
+        });
+        let mixed_call = Call {
+            arguments: &fs_args,
+            ..ws_call
+        };
+        let mixed_err = adapter
+            .dispatch_with_usage(&mixed_call, &effect)
+            .unwrap_err();
+        assert!(matches!(
+            mixed_err,
+            reducer::Error::Connector(Error::InvalidDeclaration)
+        ));
+        assert!(
+            !launch_log.exists(),
+            "CLI must not launch when workspace_access and context.filesystem are combined"
+        );
     }
 
     #[test]

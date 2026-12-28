@@ -28,7 +28,7 @@ schema PlanEvaluation {
 // - `evaluator` (Astra / codex-cli) independently audits the plan against the same
 //   read-only workspace using the same explicit read-only tool allowlist.
 // Run one-shot with:
-//   af lang run readonly-codebase-plan.afl --workspace /path/to/repo --input goal="..."
+//   af lang run oneshot-readonly-codebase-plan.afl --workspace /path/to/repo --input goal="..."
 workflow readonly_codebase_plan {
   inputs {
     goal: Text
