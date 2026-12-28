@@ -491,7 +491,7 @@ impl ConnectorConfiguration {
             .get("recipient")
     }
 
-    fn verify_executable(&self) -> Result<()> {
+    pub(super) fn verify_executable(&self) -> Result<()> {
         verify_executable_file(&self.executable, &self.executable_digest)
     }
 

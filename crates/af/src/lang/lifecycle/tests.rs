@@ -3862,6 +3862,43 @@ workflow unavailable {{
         assert_eq!(f.json(&["status", &run], 0, None), status);
     }
 
+    #[test]
+    fn an_oversized_https_prompt_fails_the_run_before_dispatch() {
+        for (backend, source) in [
+            ("codex-personal", model_workflow(PROVIDER_WORKFLOW)),
+            ("pi-personal", pi_workflow()),
+        ] {
+            let f = Fixture::new();
+            let listener = configure(&f, backend);
+            let mut host: Value =
+                toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            for provider in host["execution"]["providers"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                provider["max_request_bytes"] = json!(64);
+            }
+            f.write("host.toml", &toml::to_string(&host).unwrap());
+            f.write("inputs.json", "{}");
+            let pin = f.pin(&source, true);
+            let (run, started) = local_git_cases::signed_start(&f, &pin, 1);
+            let started = started.unwrap();
+            assert!(
+                started["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("InvalidArguments")),
+                "{backend}: {started}"
+            );
+            let status = f.json(&["status", &run], 0, None);
+            assert_eq!(status["status"], "failed", "{backend}: {status}");
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+        }
+    }
+
     fn bind_frozen_route(
         route: &mut Value,
         provider: &str,

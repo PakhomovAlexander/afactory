@@ -1004,14 +1004,15 @@ impl ProviderAdapter<'_> {
                 let input_limit = arguments["context"]["max_tokens"]
                     .as_u64()
                     .ok_or(afl_engine::storage::Error::Budget)?;
-                let request = inference_request(&arguments)?;
+                let request = inference_request(&arguments).map_err(context::not_dispatched)?;
                 let body = bounded_model_body(
                     &request,
                     schema,
                     pi,
                     self.config.max_request_bytes,
                     input_limit,
-                )?;
+                )
+                .map_err(context::not_dispatched)?;
                 // Prove before dispatch that even the conservative 1-byte-per-token
                 // upper bound (body.len()) fits within the attempt's authorized
                 // token and cost ceilings (including the route's hard cost cap when
@@ -1029,9 +1030,14 @@ impl ProviderAdapter<'_> {
                 Ok::<_, reducer::Error>((input_limit, body))
             })
             .transpose()?;
-        let scoped_connector = result_schema
-            .map(|schema| self.config.harness.connector_with_result(schema))
-            .transpose()
+        let harness = &self.config.harness;
+        let scoped_connector = harness
+            .verify_executable()
+            .and_then(|()| {
+                result_schema
+                    .map(|schema| harness.connector_with_result(schema))
+                    .transpose()
+            })
             .map_err(|error| context::not_dispatched(super::failure(error)))?;
         let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
@@ -1337,7 +1343,7 @@ fn bounded_model_body(
     if body.len() > byte_limit
         || body.len() as u64 > input_limit.saturating_mul(MAX_BYTES_PER_INPUT_TOKEN)
     {
-        return Err(afl_engine::storage::Error::Budget.into());
+        return Err(Error::InvalidArguments.into());
     }
     Ok(body)
 }
