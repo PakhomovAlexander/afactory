@@ -290,7 +290,13 @@ impl Configuration {
             config.endpoint.clone(),
             config.environment_digest.clone(),
             staged.bearer.clone(),
-        )?;
+        )
+        // Only the credential was read just now, and the operator can still correct it.
+        .map_err(|error| {
+            reducer::Error::HostUnavailable(format!(
+                "the Kimi profile credential is unusable: {error}"
+            ))
+        })?;
         let permit = adapter.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
             operation: AGENT,

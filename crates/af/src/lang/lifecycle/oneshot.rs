@@ -1051,79 +1051,85 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
                     .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
                     .is_some();
                 if is_terminal {
-                    reconcile_bound_grant_for_run(
+                    // The reason the run stopped matters more than a failed settlement.
+                    let _ = reconcile_bound_grant_for_run(
                         &state.store_path(),
                         grant,
                         &context.run_id,
                         true,
-                    )?;
+                    );
                 }
             }
             return Err(err.for_run(&context.run_id));
         }
     };
 
-    let finished_at_ms = now()?;
-    let is_terminal = matches!(
-        status_doc.status,
-        "succeeded" | "failed" | "cancelled" | "escalated"
-    );
-    let usage = if let Some(grant) = &bound_grant {
-        reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, is_terminal)?
-            .expect("reconcile returns queried usage on Ok")
-            .trace
-    } else {
-        query_run_usage(&state.store_path(), &context.run_id)?.trace
-    };
+    // The run is recorded, so every error below has to name it.
+    let report = || -> Result<TraceRecord> {
+        let finished_at_ms = now()?;
+        let is_terminal = matches!(
+            status_doc.status,
+            "succeeded" | "failed" | "cancelled" | "escalated"
+        );
+        let usage = if let Some(grant) = &bound_grant {
+            reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, is_terminal)?
+                .expect("reconcile returns queried usage on Ok")
+                .trace
+        } else {
+            query_run_usage(&state.store_path(), &context.run_id)?.trace
+        };
 
-    // Persist durable per-run trace directory under `~/.local/state/af/afl/runs/<run_id>/`.
-    let run_dir = state.0.join("runs").join(&context.run_id);
-    fs::create_dir_all(&run_dir).map_err(refused)?;
-    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
-    fs::write(run_dir.join("inputs.json"), inputs.bytes.as_bytes()).map_err(refused)?;
+        // Persist durable per-run trace directory under `~/.local/state/af/afl/runs/<run_id>/`.
+        let run_dir = state.0.join("runs").join(&context.run_id);
+        fs::create_dir_all(&run_dir).map_err(refused)?;
+        let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+        fs::write(run_dir.join("inputs.json"), inputs.bytes.as_bytes()).map_err(refused)?;
 
-    let steps = collect_step_traces(&store, &context.run_id);
-    let trace_record = TraceRecord {
-        schema: "afl/trace@1".into(),
-        af_version: env!("CARGO_PKG_VERSION").into(),
-        run_id: context.run_id.clone(),
-        workflow_id: context.workflow.clone(),
-        pin_digest: pin_id.clone(),
-        grant_id: bound_grant.as_ref().map(|g| g.grant_id.clone()),
-        status: status_doc.status.into(),
-        started_at_ms,
-        finished_at_ms,
-        duration_ms: finished_at_ms.saturating_sub(started_at_ms),
-        usage,
-        outputs: status_doc.outputs.clone(),
-        reason: status_doc.reason.clone(),
-        steps,
-    };
-    let trace_path = run_dir.join("trace.json");
-    let trace_bytes = serde_json::to_string_pretty(&trace_record).map_err(invalid)?;
-    fs::write(&trace_path, &trace_bytes).map_err(refused)?;
+        let steps = collect_step_traces(&store, &context.run_id);
+        let trace_record = TraceRecord {
+            schema: "afl/trace@1".into(),
+            af_version: env!("CARGO_PKG_VERSION").into(),
+            run_id: context.run_id.clone(),
+            workflow_id: context.workflow.clone(),
+            pin_digest: pin_id.clone(),
+            grant_id: bound_grant.as_ref().map(|g| g.grant_id.clone()),
+            status: status_doc.status.into(),
+            started_at_ms,
+            finished_at_ms,
+            duration_ms: finished_at_ms.saturating_sub(started_at_ms),
+            usage,
+            outputs: status_doc.outputs.clone(),
+            reason: status_doc.reason.clone(),
+            steps,
+        };
+        let trace_path = run_dir.join("trace.json");
+        let trace_bytes = serde_json::to_string_pretty(&trace_record).map_err(invalid)?;
+        fs::write(&trace_path, &trace_bytes).map_err(refused)?;
 
-    if let Some(out_path) = &args.out {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(refused)?;
+        if let Some(out_path) = &args.out {
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(refused)?;
+            }
+            fs::write(out_path, &trace_bytes).map_err(refused)?;
         }
-        fs::write(out_path, &trace_bytes).map_err(refused)?;
-    }
 
-    if let Some(export) = export {
-        export.send(&state.store_path(), &store, &context.run_id);
-    }
+        if let Some(export) = export {
+            export.send(&state.store_path(), &store, &context.run_id);
+        }
 
-    let summary_human = format!(
-        "Run {} [{}] ({} ms, {})\n  trace: {}\n{}",
-        context.run_id,
-        trace_record.status,
-        trace_record.duration_ms,
-        format_usage_summary(&trace_record.usage),
-        trace_path.display(),
-        serde_json::to_string_pretty(&trace_record.outputs).unwrap_or_default(),
-    );
-    emit(args.json, &trace_record, &summary_human)?;
+        let summary_human = format!(
+            "Run {} [{}] ({} ms, {})\n  trace: {}\n{}",
+            context.run_id,
+            trace_record.status,
+            trace_record.duration_ms,
+            format_usage_summary(&trace_record.usage),
+            trace_path.display(),
+            serde_json::to_string_pretty(&trace_record.outputs).unwrap_or_default(),
+        );
+        emit(args.json, &trace_record, &summary_human)?;
+        Ok(trace_record)
+    };
+    let trace_record = report().map_err(|error| error.for_run(&context.run_id))?;
     let exit_code = oneshot_exit_code(&trace_record.status);
     if exit_code != 0 {
         return Err(super::Failure {

@@ -3389,7 +3389,7 @@ impl Host for Runtime<'_> {
                 )));
             }
             if run.run_id != self.root_run_id {
-                let store = self.state.store(false).map_err(super::failure)?;
+                let store = afl_engine::storage::Store::open(self.state.store_path())?;
                 let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)?;
                 if admitted_root != self.root_run_id {
                     return Err(reducer::Error::Reference(format!(

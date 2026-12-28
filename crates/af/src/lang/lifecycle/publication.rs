@@ -391,15 +391,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
             false,
             |_, target, remote| pending.check(target, remote).map_err(publication_error),
         )
-        .map_err(|error| match error {
-            reducer::Error::Invalid(
-                "compiled publication Git subject"
-                | "compiled merge Git subject"
-                | "compiled publication evidence"
-                | "GitHub publication host scope",
-            ) => approval::Error::Binding.into(),
-            error => error,
-        })
+        .map_err(pending_consumer_error)
     }
 
     fn publish(
@@ -539,11 +531,57 @@ fn publication_error(error: Error) -> reducer::Error {
     }
 }
 
+/// Keep the run resumable when live publication state cannot satisfy a pending decision.
+fn pending_consumer_error(error: reducer::Error) -> reducer::Error {
+    match error {
+        reducer::Error::Invalid(_) => approval::Error::Binding.into(),
+        reducer::Error::Reference(message) if message == Error::Report.to_string() => {
+            approval::Error::Binding.into()
+        }
+        reducer::Error::Reference(message) => reducer::Error::HostUnavailable(message),
+        error => error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{DirBuilderExt, symlink};
 
     use super::*;
+
+    #[test]
+    fn pending_consumer_errors_preserve_resumability() {
+        for error in [
+            reducer::Error::Invalid("GitHub PR body"),
+            reducer::Error::Invalid("publication snapshot binding"),
+            reducer::Error::Invalid("GitHub publication account"),
+            publication_error(Error::Report),
+        ] {
+            let error = pending_consumer_error(error);
+            assert!(matches!(
+                error,
+                reducer::Error::Approval(approval::Error::Binding)
+            ));
+            assert!(error.stops_teardown());
+        }
+
+        let message = "pin digest does not match";
+        let error = pending_consumer_error(reducer::Error::Reference(message.into()));
+        assert!(matches!(
+            &error,
+            reducer::Error::HostUnavailable(detail) if detail == message
+        ));
+        assert!(error.stops_teardown());
+
+        assert!(matches!(
+            pending_consumer_error(approval::Error::Expired.into()),
+            reducer::Error::Approval(approval::Error::Expired)
+        ));
+        assert!(matches!(
+            pending_consumer_error(reducer::Error::Deadline),
+            reducer::Error::Deadline
+        ));
+    }
 
     #[test]
     fn git_process_failure_is_resumable() {

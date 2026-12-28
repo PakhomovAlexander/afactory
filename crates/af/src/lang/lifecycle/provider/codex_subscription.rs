@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::Read,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
@@ -1596,6 +1596,29 @@ fn known_interpreter(token: &str) -> Option<&'static str> {
         .find(|&name| name == token)
 }
 
+fn interpreter_resolvable(directories: &[&str], cmd: &str) -> Result<bool> {
+    let mut unreadable = None;
+    for directory in directories {
+        match fs::metadata(Path::new(directory).join(cmd)) {
+            Ok(metadata) if metadata.is_file() && metadata.mode() & 0o111 != 0 => return Ok(true),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => unreadable = Some(error),
+        }
+    }
+    match unreadable {
+        Some(error) => {
+            let message = format!("checking the interpreter of the Codex executable: {error}");
+            Err(host_failure(error, message))
+        }
+        None => Ok(false),
+    }
+}
+
 fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     let mut file = crate::lang::lifecycle::open_regular(executable)?;
     let mut header = [0u8; 128];
@@ -1624,19 +1647,19 @@ fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     if cmd.starts_with('-') || cmd.contains('=') || cmd.contains('/') || tokens.next().is_some() {
         return Ok(());
     }
-    let resolvable = ["/usr/bin", "/bin"].iter().any(|dir| {
-        fs::metadata(Path::new(dir).join(cmd))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-    });
-    if !resolvable {
+    if !interpreter_resolvable(&["/usr/bin", "/bin"], cmd)? {
         let safe_cmd = match known_interpreter(cmd) {
             Some(known) => format!("`{known}`"),
             None => "the requested interpreter".to_owned(),
         };
-        return Err(refused(format!(
-            "AFL Codex subscription executable '{}' uses a `/usr/bin/env` shebang, but {safe_cmd} is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
-            executable.display(),
-        )));
+        // An interpreter can be installed again, so its absence at dispatch is a host failure.
+        return Err(host_failure(
+            io::ErrorKind::NotFound.into(),
+            format!(
+                "AFL Codex subscription executable '{}' uses a `/usr/bin/env` shebang, but {safe_cmd} is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
+                executable.display(),
+            ),
+        ));
     }
     Ok(())
 }
@@ -2061,7 +2084,22 @@ fn shebang_precheck_skips_ambiguous_env_option_forms() {
 
     let missing = dir.path().join("env-missing");
     fs::write(&missing, "#!/usr/bin/env nonexistent_afl_interp_999\n").unwrap();
-    assert!(check_shebang_resolvable(&missing).is_err());
+    // The run was admitted with this interpreter, so losing it must leave the run resumable.
+    let resumable = |failure| {
+        let error = context::prepare_then_run(&std::sync::atomic::AtomicBool::new(false), |_| {
+            Err::<(), _>(crate::lang::lifecycle::failure(failure))
+        })
+        .unwrap_err();
+        assert!(matches!(&error, reducer::Error::NotDispatched(source)
+            if matches!(**source, reducer::Error::HostUnavailable(_)) && source.stops_teardown()));
+    };
+    resumable(check_shebang_resolvable(&missing).unwrap_err());
+
+    let unreadable = "x".repeat(300);
+    resumable(interpreter_resolvable(&["/usr/bin"], &unreadable).unwrap_err());
+    // A directory that can be read still decides.
+    let directory = dir.path().to_str().unwrap();
+    assert!(!interpreter_resolvable(&[directory], "absent").unwrap());
 }
 
 #[cfg(test)]
