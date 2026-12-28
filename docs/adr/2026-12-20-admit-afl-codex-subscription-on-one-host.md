@@ -1,6 +1,6 @@
 # ADR-2026-12-20-admit-afl-codex-subscription-on-one-host: Admit AFL Codex subscription on one host
 
-**Status:** proposed (2026-12-20)
+**Status:** proposed (2026-12-20; extended for unified provider and shared credential custody by [ADR-2026-12-25-unified-provider-custody](2026-12-25-unified-provider-custody.md))
 
 AFL's signed HTTPS inference transport prices usage against a configured dollar ceiling.
 A person with a ChatGPT subscription signs in through the official Codex CLI, which owns its

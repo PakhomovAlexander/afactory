@@ -460,6 +460,12 @@ impl Store {
         };
 
         let tx = self.writer()?;
+        if !matches!(
+            super::migration::run_fence_status_tx(&tx, run_id)?,
+            super::RunFenceStatus::Unfenced
+        ) {
+            return Err(Error::RunFenced);
+        }
         let updated = tx.execute(
             "UPDATE monitor_epochs
              SET diff_epoch = ?1,
@@ -493,12 +499,6 @@ impl Store {
         }
         let mut inserted = None;
         if let Some((frame, bytes)) = checkpoint {
-            if !matches!(
-                super::migration::run_fence_status_tx(&tx, run_id)?,
-                super::RunFenceStatus::Unfenced
-            ) {
-                return Err(Error::RunFenced);
-            }
             if super::insert_checkpoint(&tx, run_id, frame, bytes)? {
                 inserted = Some(frame);
             }

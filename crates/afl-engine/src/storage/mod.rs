@@ -548,6 +548,9 @@ impl Store {
         bytes: &[u8],
     ) -> Result<bool> {
         let tx = self.writer()?;
+        if migration::run_fence_status_tx(&tx, &key.run_id)? != RunFenceStatus::Unfenced {
+            return Err(Error::RunFenced);
+        }
         if read_checkpoint(&tx, &key.run_id, frame)?.is_some()
             || tx.execute(
                 "UPDATE decisions AS d SET revoked = 1
@@ -566,9 +569,6 @@ impl Store {
             )? != 1
         {
             return Ok(false);
-        }
-        if migration::run_fence_status_tx(&tx, &key.run_id)? != RunFenceStatus::Unfenced {
-            return Err(Error::RunFenced);
         }
         insert_checkpoint(&tx, &key.run_id, frame, bytes)?;
         tx.commit()?;
@@ -1774,6 +1774,19 @@ mod expiry_tests {
                 assert_eq!(expirer.decision(&key).unwrap().unwrap().1, settled);
                 assert!(expirer.checkpoint(winner, &key.frame).unwrap().is_none());
             }
+            // A settled decision does not hide that the run has moved elsewhere.
+            voter
+                .connection()
+                .execute(
+                    "INSERT INTO migrations VALUES (?1, ?1, ?1 || '-target', 'old', 'new', 'step',
+                        'owner', 1, 'cutover_pending', NULL, 1, 1, NULL)",
+                    [winner],
+                )
+                .unwrap();
+            assert!(matches!(
+                expirer.expire_decision_with_checkpoint(&key, 10, &key.frame, checkpoint),
+                Err(Error::RunFenced)
+            ));
         }
     }
 }

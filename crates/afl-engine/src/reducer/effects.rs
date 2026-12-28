@@ -1596,11 +1596,11 @@ impl Reducer<'_> {
                         admission: live,
                     })?;
                     // The host may have answered slowly, and another process may have voted.
-                    let now_ms = timing.sample().map_err(publication_error)?.now_ms;
+                    let live = timing.sample().map_err(publication_error)?;
                     let (_, status) = approval::inspect(store, &key)?;
                     prepared
-                        .check_pending_expiry(&status, now_ms)
-                        .map_err(|error| error.at_decision(&key, now_ms))?;
+                        .check_live_expiry(&status, &live)
+                        .map_err(|error| error.at_decision(&key, live.now_ms))?;
                 }
                 return Err(Error::DecisionRequired(path.into()));
             } else {

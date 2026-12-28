@@ -498,21 +498,23 @@ impl Publication<'_> {
                     error
                 }
             })?;
-        let prepared = recorded
-            .then(|| -> Result<_> {
-                let prepared = approval::prepare(store, &spec, admission)?;
-                let (_, status) = approval::inspect(store, &prepared.key()?)?;
+        let check_expiry = |store: &Store, prepared: &PreparedDecision| -> Result<()> {
+            // Another process may have settled the decision that was recorded above.
+            if let Some((_, status)) = store.decision(&prepared.key()?)? {
                 prepared.check_pending_expiry(&status, admission.now_ms)?;
-                Ok(prepared)
-            })
-            .transpose()?;
+            }
+            Ok(())
+        };
+        if recorded {
+            let prepared = approval::validate(store, &spec, admission)?;
+            check_expiry(store, &prepared)?;
+        }
         if let Some(pr) = &pr {
             remote.check_merge(pr)?;
         }
-        Ok(match prepared {
-            Some(prepared) => prepared,
-            None => approval::prepare(store, &spec, admission)?,
-        })
+        let prepared = approval::prepare(store, &spec, admission)?;
+        check_expiry(store, &prepared)?;
+        Ok(prepared)
     }
 
     /// Prepare a lifecycle decision, preserving its original expiry on resume.
@@ -854,18 +856,18 @@ impl Publication<'_> {
         self.check_base(remote).map_err(binding_error)?;
         let preflight = timing.sample()?;
 
-        let check_pending_expiry = |store: &Store, now_ms| -> Result<()> {
+        let check_pending_expiry = |store: &Store, sample: &LiveAdmission<'_>| -> Result<()> {
             let (_, status) = store
                 .decision(approval.key)?
                 .ok_or(approval::Error::Binding)?;
-            Ok(prepared.check_pending_expiry(&status, now_ms)?)
+            Ok(prepared.check_live_expiry(&status, sample)?)
         };
         let merge_actor = if let Some(pr) = &current.pr {
             check_consumer(&prepared, &current, &run, &preflight.admission())?;
             if let Target::Merge { report, .. } = self.target {
                 report.check_opening_authority(&preflight)?;
             }
-            check_pending_expiry(store, preflight.now_ms)?;
+            check_pending_expiry(store, &preflight)?;
             remote.check_merge(pr)?;
             timing.sample()?;
             remote.merge_identity()?
@@ -878,7 +880,7 @@ impl Publication<'_> {
             if let Target::Merge { report, .. } = self.target {
                 report.check_opening_authority(sample)?;
             }
-            check_pending_expiry(store, admission.now_ms)?;
+            check_pending_expiry(store, sample)?;
             if !prepared.verify(choice, approval.signed, &run, &admission)? {
                 return Err(Error::Invalid("publication approval"));
             }
@@ -925,7 +927,7 @@ impl Publication<'_> {
             let live = timing.sample()?;
             check(store, &live)?;
             let final_sample = timing.sample()?;
-            check_pending_expiry(store, final_sample.now_ms)?;
+            check_pending_expiry(store, &final_sample)?;
             prepared.remaining_ms(final_sample.now_ms)?;
             approval::check_run(
                 &run,

@@ -316,7 +316,7 @@ impl<'s> Compiler<'s> {
                 handler_path.as_deref().unwrap(),
                 &handler.kind.body,
             )?;
-            if scope.concurrent_depth > 0 {
+            if scope.deferred_outbox {
                 crate::memory::check_read_after_write_in_barrier(
                     &scope.memory_accesses,
                     &nested.memory_accesses,

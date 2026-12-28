@@ -75,7 +75,8 @@ impl LiveGrantBinding {
             Some(&self.repository),
             required_mode,
         )
-        .map_err(reducer::Error::Reference)
+        // The owner can grant access again, so this is no verdict on the call.
+        .map_err(reducer::Error::HostUnavailable)
     }
 }
 
@@ -922,12 +923,21 @@ impl ProviderAdapter<'_> {
             .ok()
             .and_then(|ms| u64::try_from(ms).ok())
             .and_then(|ms| {
-                ms.checked_add(
-                    u64::try_from(deadline.checked_duration_since(Instant::now())?.as_millis())
-                        .ok()?,
-                )
+                let left = deadline.checked_duration_since(Instant::now())?.as_millis();
+                ms.checked_add(u64::try_from(left).ok().filter(|left| *left > 0)?)
             })
             .ok_or(reducer::Error::Deadline)?;
+        // The permit reports a passed deadline as a denial.
+        let denied = |error| {
+            let passed = super::now().map_or(true, |ms| {
+                u64::try_from(ms).map_or(true, |ms| ms >= deadline_unix_ms)
+            });
+            if passed {
+                reducer::Error::Deadline
+            } else {
+                reducer::Error::from(error)
+            }
+        };
         let challenge = InferenceChallenge::new(InferenceBinding {
             operation: AGENT.into(),
             resource: self.id.into(),
@@ -943,7 +953,8 @@ impl ProviderAdapter<'_> {
             max_output_tokens,
             deadline_unix_ms,
             attempts: 1,
-        })?;
+        })
+        .map_err(denied)?;
         let grant = challenge.grant().clone();
         let signature = minisign::sign(
             None,
@@ -953,11 +964,13 @@ impl ProviderAdapter<'_> {
             None,
         )
         .map_err(|_| Error::PermitDenied)?;
-        Ok(challenge.authorize(
-            &grant,
-            &signature.into_string(),
-            &self.config.minisign_public_key,
-        )?)
+        challenge
+            .authorize(
+                &grant,
+                &signature.into_string(),
+                &self.config.minisign_public_key,
+            )
+            .map_err(denied)
     }
 
     fn turn(
@@ -1050,6 +1063,10 @@ impl ProviderAdapter<'_> {
                     .transpose()
             })
             .map_err(|error| context::not_dispatched(super::failure(error)))?;
+        scoped_connector
+            .as_ref()
+            .unwrap_or(&self.connector)
+            .validate_arguments(AGENT, &arguments)?;
         let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
             operation: AGENT,

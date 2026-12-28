@@ -444,7 +444,11 @@ impl Antigravity<'_> {
         self
     }
 
-    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+    fn verify_live_grant(
+        &self,
+        call: &Call<'_>,
+        preparation: &context::Preparation,
+    ) -> reducer::Result<()> {
         if let Some(grant) = &self.live_grant {
             if grant.strict_token_ceiling {
                 return Err(Error::AgentDiagnostic(format!(
@@ -456,7 +460,7 @@ impl Antigravity<'_> {
             if call.pin.ceiling.tokens == 0 {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            grant.verify_active(call)?;
+            preparation.authority(grant.verify_active(call))?;
         }
         Ok(())
     }
@@ -553,7 +557,7 @@ impl Antigravity<'_> {
         preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = &self.config;
-        preparation.authority(self.verify_live_grant(call))?;
+        self.verify_live_grant(call, preparation)?;
         let mut prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
@@ -1154,7 +1158,7 @@ impl Adapter for Antigravity<'_> {
                         deadline,
                         request_limit,
                         per_turn_ceiling,
-                        || preparation.authority(self.verify_live_grant(call)),
+                        || self.verify_live_grant(call, preparation),
                         |turn_args, schema| {
                             self.run_cli_turn(
                                 call,
@@ -1704,10 +1708,31 @@ mod tests {
             .dispatch_with_usage(&plain_call, &effect)
             .unwrap_err();
         assert!(err.to_string().contains("E_HARD_TOKEN_CEILING_UNSUPPORTED"));
+        assert!(matches!(err, reducer::Error::NotDispatched(_)), "{err:?}");
         assert!(
             !launch_log.exists(),
             "CLI must not launch for token-budgeted grant"
         );
+
+        // An inactive grant is no verdict on the call, because the owner can grant access again.
+        let ungranted_adapter = Antigravity {
+            id: "agy",
+            config: config.clone(),
+            local_git: None,
+            schema: None,
+            live_grant: Some(super::super::LiveGrantBinding {
+                grant_id: "grant-ended".into(),
+                run_id: "run-1".into(),
+                repository: "local/dev".into(),
+                provider_backend: ANTIGRAVITY_BACKEND.into(),
+                strict_token_ceiling: false,
+            }),
+        };
+        let err = ungranted_adapter
+            .dispatch_with_usage(&plain_call, &effect)
+            .unwrap_err();
+        assert!(matches!(err, reducer::Error::HostUnavailable(_)), "{err:?}");
+        assert!(!launch_log.exists());
 
         // 2. Over-budget response on non-budgeted turn is rejected with observed usage preserved.
         let adapter = Antigravity {
