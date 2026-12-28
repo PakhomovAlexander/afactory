@@ -1884,7 +1884,13 @@ mod tests {
         let backup = path.with_extension("backup");
         fs::rename(&path, &backup).unwrap();
         if !missing {
-            std::os::unix::fs::symlink(&path, &path).unwrap();
+            // Opening a socket fails with ENXIO for every user, root included. Bind it through
+            // the directory descriptor, because socket addresses are short.
+            use std::os::fd::AsRawFd as _;
+            let directory = fs::File::open(dir.path()).unwrap();
+            let address = format!("/proc/self/fd/{}/socket", directory.as_raw_fd());
+            std::os::unix::net::UnixListener::bind(address).unwrap();
+            fs::rename(dir.path().join("socket"), &path).unwrap();
         }
         assert!(open_regular(&path).unwrap_err().unavailable);
 
