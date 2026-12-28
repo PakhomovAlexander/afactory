@@ -711,6 +711,34 @@ fn publication_checks_live_binding_before_expiry_without_a_vote() {
         check(&target),
         Err(PublicationError::Approval(Error::PendingExpired))
     ));
+    // A clock before the issue time is wrong, so it must not expire the decision.
+    let vote = signed(&prepared, "open_pr", |bytes| {
+        vec![proof(OWNER, &setup.fixture.owner, bytes)]
+    });
+    let regressed = || {
+        Ok(LiveAdmission {
+            trust: &setup.trust,
+            revoked: BTreeSet::new(),
+            now_ms: prepared.expires_at_ms(),
+            observed_utc_ms: NOW - 1,
+        })
+    };
+    let result = target.publish(
+        &mut store,
+        Approval {
+            key: &key,
+            choice: "open_pr",
+            signed: &vote,
+        },
+        &setup.admission(),
+        None,
+        &mut GitHub::new(REPO, &mut service),
+        &PublicationTiming::new(&regressed, None),
+    );
+    assert!(
+        matches!(result, Err(PublicationError::Approval(Error::Expired))),
+        "{result:?}"
+    );
     assert_eq!(
         approval::inspect(&store, &key).unwrap().1,
         DecisionStatus::Pending
