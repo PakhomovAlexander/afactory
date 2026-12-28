@@ -111,6 +111,13 @@ pub fn unwrap_some(value: &Value) -> Option<&Value> {
         .and_then(|obj| obj.get("some"))
 }
 
+fn artifact_of(value: &Value, media_type: &str) -> bool {
+    value
+        .as_str()
+        .and_then(ArtifactRef::parse)
+        .is_some_and(|artifact| artifact.media_type == media_type)
+}
+
 pub fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
     typed_with(
         value,
@@ -131,6 +138,8 @@ pub fn typed(value: &Value, ty: &Value, strict: bool) -> bool {
             "Principal" => value.as_str().is_some_and(principal),
             "Digest" | "@af/git@1.Sha" => value.as_str().is_some_and(is_digest),
             "ArtifactRef" => value.as_str().and_then(ArtifactRef::parse).is_some(),
+            "@af/git@1.RepoTree" => artifact_of(value, "application/vnd.afl.local-tree+json"),
+            "@std/fs@1.DirRef" => artifact_of(value, "application/vnd.afl.fs-dir+json"),
             "Uri" | "@std/types@1.Url" => {
                 value.as_str().is_some_and(|s| url::Url::parse(s).is_ok())
             }

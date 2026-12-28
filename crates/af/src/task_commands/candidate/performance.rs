@@ -240,8 +240,7 @@ pub(crate) fn proof(request: &ProofRequest, repo: &Path, state: &Path) -> Result
         request.verification.task_id.clone(),
         request.report.task_id.clone(),
     ];
-    let task_report = super::super::task_report::read(state, &tasks)?;
-    let unresolved = super::super::task_report::unresolved(state, &task_report)?;
+    let (task_report, unresolved) = super::super::task_report::read_pr(state, &tasks)?;
     let block = super::super::task_report::markdown_pr_body(&task_report, unresolved);
     let measured = serde_json::to_string_pretty(&completion).map_err(|e| e.to_string())?;
     let body = format!(

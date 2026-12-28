@@ -28,6 +28,7 @@ pub use authority::{
 };
 pub use expression::valid_refined_string;
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
+pub use steps::{is_nfc_path, unicode_case_fold};
 
 /// Maximum nesting depth permitted for recursive `@std/control@1.spawn_subrun@1`
 /// invocations (depth tiers `0..=4`; depth `5` is always refused).

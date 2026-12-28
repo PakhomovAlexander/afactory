@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use afl_engine::{
-    reducer::{Outcome, Program},
+    reducer::{Error, Outcome, Program},
     storage::{
         BarrierEventAppend, BarrierKvPut, BarrierOutbox, CasPutRequest, Error as StorageError,
         EventLogAppend, FrameKey, MemoryScopeKey, RunHeader, Store,
@@ -37,6 +37,109 @@ fn open_store_with_runs(runs: &[&str]) -> (tempfile::TempDir, std::path::PathBuf
             .unwrap();
     }
     (dir, path, store)
+}
+
+#[test]
+fn invalid_memory_call_does_not_stop_remaining_cleanup() {
+    let source = r#"afl 1
+workflow invalid_memory_cleanup {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  cleanup(on: always) {
+    step witness = call kv.put(key: "cleanup", value: "done", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step invalid = call kv.cas_put(
+      idempotency_key: ""
+      key: "body"
+      expected_version: 0
+      value: "ignored"
+      timeout: 1m
+    )
+  }
+  outputs { done: true }
+}
+"#;
+    let (dir, _, mut store) = open_store_with_runs(&[]);
+    let program = compile(dir.path(), source);
+    let empty = json!({});
+    let run_id = "run";
+    let result = program.start(&mut store, run_id, &empty, &empty);
+    assert!(matches!(
+        result,
+        Err(Error::Invalid("memory idempotency key"))
+    ));
+    let scope = MemoryScopeKey::for_run(run_id).unwrap();
+    let witness = store
+        .memory_kv_get(&scope, "kv", br#""cleanup""#)
+        .unwrap()
+        .unwrap();
+    assert_eq!(witness.value, br#""done""#);
+}
+
+#[test]
+fn failed_memory_call_is_replayed_after_interrupted_teardown() {
+    let source = r#"afl 1
+workflow failed_memory_call {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  cleanup(on: always) {
+    step read = call kv.get(key: "cleanup", timeout: 1m)
+    step finish = call kv.put(key: "cleanup", value: "done", timeout: 1m)
+  }
+  step first = call kv.cas_put(
+    idempotency_key: "shared"
+    key: "body"
+    expected_version: 0
+    value: "first"
+    timeout: 1m
+  )
+  step conflict = call kv.cas_put(
+    idempotency_key: "shared"
+    key: "body"
+    expected_version: 0
+    value: "different"
+    timeout: 1m
+  )
+  outputs { committed: first.committed }
+}
+"#;
+    let (dir, _, mut store) = open_store_with_runs(&[]);
+    let program = compile(dir.path(), source);
+    let empty = json!({});
+    let run_id = "run";
+    let scope = MemoryScopeKey::for_run(run_id).unwrap();
+    let cleanup_key = br#""cleanup""#;
+
+    // Make the cleanup read return a resumable JSON error on the first attempt.
+    store
+        .memory_kv_put(&scope, "kv", cleanup_key, b"invalid JSON")
+        .unwrap();
+    assert!(matches!(
+        program.start(&mut store, run_id, &empty, &empty),
+        Err(Error::Json(_))
+    ));
+    store
+        .memory_kv_put(&scope, "kv", cleanup_key, br#""ready""#)
+        .unwrap();
+
+    let message = StorageError::Conflict("memory cas_put idempotency key").to_string();
+    assert!(matches!(
+        program.resume(&mut store, run_id),
+        Err(Error::TeardownFailure { frame, message: saved })
+            if frame.as_str() == "fk1:conflict" && saved == message
+    ));
+    let witness = store
+        .memory_kv_get(&scope, "kv", cleanup_key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(witness.value, br#""done""#);
 }
 
 #[test]

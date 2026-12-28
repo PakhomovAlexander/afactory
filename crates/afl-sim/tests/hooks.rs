@@ -20,7 +20,7 @@ workflow drain_test {
 
 fn simulate(ir: &Ir, mocks: Value, expected: &str) -> CaseReport {
     let suite: Suite = serde_json::from_value(json!({
-        "schema": "afl/sim-suite@1",
+        "schema": "afl/sim-suite@2",
         "scenario": "hooks.afl",
         "mocks_mode": "strict",
         "policy": {},

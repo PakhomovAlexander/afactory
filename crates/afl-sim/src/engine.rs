@@ -914,7 +914,47 @@ impl<'a> Execution<'a> {
                     .iter()
                     .map(|v| self.value(v, scope, path))
                     .collect::<Result<Vec<_>>>()?;
-                json!({"include": include, "mounts": self.value(&args["mounts"], scope, path)?})
+                let mut ctx = json!({"include": include, "mounts": self.value(&args["mounts"], scope, path)?});
+                if let Some(fs) = args.get("filesystem") {
+                    let mut entries = Object::new();
+                    for (mount_path, entry) in fs["entries"].as_object().into_iter().flatten() {
+                        let source = self.value(&entry["source"], scope, path)?;
+                        let kind = text(&entry["kind"]);
+                        if kind == "artifact_file" {
+                            if let Some(parsed) =
+                                source.as_str().and_then(afl_ir::value::ArtifactRef::parse)
+                            {
+                                if matches!(
+                                    parsed.media_type,
+                                    "application/vnd.afl.local-tree+json"
+                                        | "application/vnd.afl.fs-dir+json"
+                                ) {
+                                    return Err(Stop::Invalid(fail(
+                                        "E_FILESYSTEM_MOUNT_ERROR",
+                                        format!(
+                                            "{frame}: generic ArtifactRef mount `{mount_path}` cannot carry structured media type `{}`",
+                                            parsed.media_type
+                                        ),
+                                    )));
+                                }
+                            }
+                        }
+                        let mut resolved = json!({
+                            "kind": kind,
+                            "source": source,
+                            "access": entry["access"],
+                        });
+                        if let Some(paths) = entry.get("paths") {
+                            resolved["paths"] = paths.clone();
+                        }
+                        entries.insert(mount_path.clone(), resolved);
+                    }
+                    ctx["filesystem"] = json!({
+                        "cwd": fs["cwd"],
+                        "entries": entries,
+                    });
+                }
+                ctx
             }
             "let" => self.value(args, scope, path)?,
             "require" => {
@@ -1743,7 +1783,7 @@ workflow kv_mem_check {
         assert_eq!(mocks["fan/b"], json!({"handle": null}));
 
         let suite: crate::Suite = serde_json::from_value(json!({
-            "schema": "afl/sim-suite@1",
+            "schema": "afl/sim-suite@2",
             "scenario": "kv_mem_check.afl",
             "mocks_mode": "strict",
             "policy": {},

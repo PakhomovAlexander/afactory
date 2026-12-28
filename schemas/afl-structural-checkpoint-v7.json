@@ -5,8 +5,7 @@
   "additionalProperties": false,
   "required": [
     "schema",
-    "control",
-    "cleanups"
+    "control"
   ],
   "properties": {
     "schema": {
@@ -253,26 +252,6 @@
       "additionalProperties": {
         "type": "string"
       }
-    },
-    "cleanups": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "path",
-          "captured"
-        ],
-        "properties": {
-          "path": {
-            "type": "string"
-          },
-          "captured": {
-            "$ref": "#/$defs/captured_state"
-          }
-        }
-      },
-      "minItems": 1
     }
   },
   "$defs": {
@@ -289,7 +268,8 @@
         "hook_trigger",
         "bench_roots",
         "exit_bench_roots",
-        "decision_hook"
+        "decision_hook",
+        "value_trust"
       ],
       "properties": {
         "values": {
@@ -355,6 +335,12 @@
           }
         },
         "exit_bench_roots": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "value_trust": {
           "type": "object",
           "additionalProperties": {
             "type": "string"

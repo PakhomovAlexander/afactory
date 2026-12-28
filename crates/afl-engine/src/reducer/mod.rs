@@ -125,12 +125,31 @@ impl Error {
         if matches!(
             self,
             Self::Pool(crate::pool::PoolError::WorkerFingerprintMismatch { .. })
-                | Self::Store(storage::Error::Conflict(
-                    "memory contract mismatch"
-                        | "memory cas_put idempotency key"
-                        | "memory kv_put idempotency key"
-                        | "memory event_log idempotency key",
-                ))
+                | Self::Store(
+                    storage::Error::Invalid(
+                        "memory contract"
+                            | "memory name"
+                            | "memory run scope"
+                            | "memory entity scope"
+                            | "memory scope key"
+                            | "memory version overflow"
+                            | "memory cas_put run_id"
+                            | "memory cas_put idempotency key"
+                            | "memory kv_put run_id"
+                            | "memory kv_put idempotency key"
+                            | "memory event_log run_id"
+                            | "memory event_log idempotency key"
+                            | "barrier epoch run_id"
+                            | "barrier epoch overflow"
+                            | "join_barrier_epoch"
+                            | "local_seq",
+                    ) | storage::Error::Conflict(
+                        "memory cas_put idempotency key"
+                            | "memory kv_put idempotency key"
+                            | "memory event_log idempotency key"
+                            | "memory contract mismatch",
+                    ),
+                )
         ) {
             return false;
         }
@@ -160,20 +179,15 @@ impl Error {
                 | Self::SettlementUnavailable(_)
         )
     }
+}
 
-    fn confirms_unknown_outcome(&self, expected: &FrameKey) -> bool {
-        match self {
-            Self::UnknownOutcome(frame) => frame == expected.as_str(),
-            Self::UncertainDispatch { frame, source } if frame == expected.as_str() => {
-                let refusal = match source.as_ref() {
-                    Self::NotDispatched(source) => source.as_ref(),
-                    source => source,
-                };
-                !refusal.stops_teardown() && !matches!(refusal, Self::WatchReadFailed(_))
-            }
-            _ => false,
-        }
+/// Returns the producer that an expression reads directly, also through a union coercion.
+fn reference_root(mut expression: &Value) -> Option<&str> {
+    while let Some(inner) = expression.pointer("/coerce/expression") {
+        expression = inner;
     }
+    let reference = expression.get("ref")?.as_str()?;
+    reference.split('.').next()
 }
 
 fn terminal_kind(terminal: &Result<Control>) -> &'static str {
@@ -414,6 +428,9 @@ impl Program {
             state.values.insert("run".into(), run.value());
         }
         state.values.insert("env".into(), env.clone());
+        state
+            .value_trust
+            .insert("env".into(), "PolicyLiteral".into());
         let mut policy = policy
             .as_object()
             .ok_or(Error::Invalid("policy bindings"))?
@@ -427,6 +444,9 @@ impl Program {
             validate_range(field, value, "policy outside range")?;
         }
         state.values.insert("policy".into(), Value::Object(policy));
+        state
+            .value_trust
+            .insert("policy".into(), "PolicyLiteral".into());
         let mut bound = serde_json::Map::new();
         let inputs = inputs.as_object().ok_or(Error::Invalid("input bindings"))?;
         for field in &ir.inputs {
@@ -468,6 +488,7 @@ impl Program {
             return Err(Error::Invalid("unknown input binding"));
         }
         state.values.insert("in".into(), Value::Object(bound));
+        state.value_trust.insert("in".into(), "Untrusted".into());
         Ok(state)
     }
 
@@ -491,10 +512,10 @@ impl Program {
             .checkpoint(run_id, &teardown_frame)?
             .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
             .transpose()?;
-        let body_failure_key = teardown_failure_key(&FrameKey::new("fk1:$body")?)?;
+        let body_failure_key = FrameKey::new(BODY_FAILURE_FRAME)?;
         let saved_body_failure = store
             .checkpoint(run_id, &body_failure_key)?
-            .map(|bytes| serde_json::from_slice::<(Option<FrameKey>, String)>(&bytes))
+            .map(|bytes| serde_json::from_slice::<(FrameKey, String)>(&bytes))
             .transpose()?;
         let mut journal = Some(Journal {
             store,
@@ -509,29 +530,13 @@ impl Program {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
-            failed_call: None,
-            saved_body_call: saved_body_failure
-                .as_ref()
-                .and_then(|(frame, _)| frame.as_ref()),
-            reconciled_body_call: false,
+            body_failure: None,
+            saved_body_failure: saved_body_failure.as_ref(),
         });
         let reducer = Reducer::default();
         let mut first_failure = None;
         let mut failures = Vec::new();
-        let mut terminal = reducer.block(&ops, "", &mut state, &mut journal);
-        let entry = journal.as_ref().expect("run journal");
-        if let Err(error) = &terminal
-            && error.stops_teardown()
-            && let Some((Some(frame), message)) = &saved_body_failure
-            && entry.failed_call.as_ref() == Some(frame)
-            && entry.reconciled_body_call
-            && error.confirms_unknown_outcome(frame)
-        {
-            terminal = Err(Error::TeardownFailure {
-                frame: frame.clone(),
-                message: message.clone(),
-            });
-        }
+        let terminal = reducer.block(&ops, "", &mut state, &mut journal);
         let mut body_failure = None;
         let result = match terminal {
             Err(error) if error.stops_teardown() => Err(error),
@@ -539,7 +544,12 @@ impl Program {
                 if saved_body_failure.is_none()
                     && let Err(error) = &terminal
                 {
-                    body_failure = Some(error.to_string());
+                    body_failure = journal
+                        .as_mut()
+                        .expect("run journal")
+                        .body_failure
+                        .take()
+                        .filter(|(_, message)| *message == error.to_string());
                 }
                 let terminal_kind = terminal_kind(&terminal);
                 let drain_frame = FrameKey::new("fk1:$drain")?;
@@ -657,8 +667,8 @@ impl Program {
             // Only an interrupted teardown needs to remember the failures.
             let entry = journal.as_mut().expect("run journal");
             let store = &mut *entry.store;
-            if let Some(message) = body_failure {
-                let bytes = serde_json::to_vec(&(&entry.failed_call, message))?;
+            if let Some(failure) = body_failure {
+                let bytes = serde_json::to_vec(&failure)?;
                 store.record_checkpoint(run_id, &body_failure_key, &bytes)?;
             }
             for (index, (frame, message, registrations)) in failures.iter().enumerate() {
@@ -1009,6 +1019,10 @@ struct State {
     /// Transient benchmark roots produced by the most recent terminal block exit
     /// (`continue`, `break`, `emit`, `yield`), keyed relative to `"$exit"`.
     exit_bench_roots: BTreeMap<String, String>,
+    /// Immutable Store-derived trust ceilings for bound values (`in`, `policy`, `env`,
+    /// `decide` endorsements, `call` outputs, `agent.run` outputs, and derived bindings)
+    /// used to authenticate filesystem provenance on live execution and replay.
+    value_trust: BTreeMap<String, String>,
 }
 
 enum RunBinding<'a> {
@@ -1111,17 +1125,21 @@ struct Checkpoint {
     cleanups: Vec<Cleanup>,
 }
 
-const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@6";
-const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@7";
+const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@7";
+const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@8";
 /// Frame that records a failure when teardown must be resumed.
 pub const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
 
+/// Frame that records a main-body failure when teardown must be resumed.
+pub const BODY_FAILURE_FRAME: &str = "fk1:$teardown/$body";
+
 /// Identifies the first teardown failure checkpoint and frame-qualified follow-ups.
 pub fn is_teardown_failure_frame(frame: &FrameKey) -> bool {
-    frame
-        .as_str()
-        .strip_prefix(TEARDOWN_FAILURE_FRAME)
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    frame.as_str() != BODY_FAILURE_FRAME
+        && frame
+            .as_str()
+            .strip_prefix(TEARDOWN_FAILURE_FRAME)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
@@ -1295,9 +1313,8 @@ struct Journal<'a, 'host> {
     barriers: Vec<BarrierScope>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
     in_teardown: bool,
-    failed_call: Option<FrameKey>,
-    saved_body_call: Option<&'a FrameKey>,
-    reconciled_body_call: bool,
+    body_failure: Option<(FrameKey, String)>,
+    saved_body_failure: Option<&'a (FrameKey, String)>,
 }
 
 impl Journal<'_, '_> {
@@ -1306,6 +1323,29 @@ impl Journal<'_, '_> {
             .iter_mut()
             .rev()
             .find_map(|barrier| barrier.hook_failed.as_mut())
+    }
+
+    fn replay_body_failure(&self, frame: &FrameKey) -> Result<()> {
+        if !self.in_teardown
+            && let Some((saved_frame, message)) = self.saved_body_failure
+            && saved_frame == frame
+        {
+            return Err(Error::TeardownFailure {
+                frame: frame.clone(),
+                message: message.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_body_failure<T>(&mut self, frame: FrameKey, result: &Result<T>) {
+        if !self.in_teardown
+            && self.body_failure.is_none()
+            && let Err(error) = result
+            && !error.stops_teardown()
+        {
+            self.body_failure = Some((frame, error.to_string()));
+        }
     }
 
     fn registration_counts(&self) -> (usize, usize, usize) {
@@ -1735,6 +1775,29 @@ impl Reducer<'_> {
                         }
                         _ => {}
                     }
+                    let step_trust: String = match step.opcode {
+                        "decide" => "HumanSigned".into(),
+                        "call" => effects::call_result_trust(*step, state)?,
+                        "let" | "context" => {
+                            if let Some(eff) = step.operands["effective_trust"].as_str() {
+                                eff.to_owned()
+                            } else if let Some(eff) = value
+                                .get("filesystem")
+                                .and_then(|f| f.get("effective_trust"))
+                                .and_then(Value::as_str)
+                            {
+                                eff.to_owned()
+                            } else if let Some(root) = reference_root(&step.operands["expression"])
+                                .and_then(|k| state.value_trust.get(k))
+                            {
+                                root.clone()
+                            } else {
+                                "PolicyLiteral".into()
+                            }
+                        }
+                        _ => "TaskOutput".into(),
+                    };
+                    state.value_trust.insert(step.path.into(), step_trust);
                     state.values.insert(step.path.into(), value);
                     let short = step.path.rsplit('/').next().unwrap_or(step.path);
                     state.settled.insert(short.to_owned());
@@ -2001,14 +2064,7 @@ impl Reducer<'_> {
             }
             result => (result, None),
         };
-        let control = control.inspect_err(|_| {
-            if step.opcode == "call"
-                && let Some(entry) = journal.as_mut()
-                && !entry.in_teardown
-            {
-                entry.failed_call.get_or_insert_with(|| key.clone());
-            }
-        })?;
+        let control = control?;
         if matches!(control, Control::Cancelled(_) | Control::Escalated(_))
             && state.hook_trigger.is_none()
             && state.decision_hook.is_none()
@@ -2247,7 +2303,16 @@ impl Reducer<'_> {
                     .as_str()
                     .is_some_and(|op| op.starts_with("@std/memory@1.")) =>
             {
-                return self.memory_op(step, state, journal);
+                let Some(entry) = journal.as_ref() else {
+                    return self.memory_op(step, state, journal);
+                };
+                let frame = state.frame(step.path)?;
+                entry.replay_body_failure(&frame)?;
+                let result = self.memory_op(step, state, journal);
+                if let Some(entry) = journal.as_mut() {
+                    entry.record_body_failure(frame, &result);
+                }
+                return result;
             }
             "grant" | "call" | "decide" => match opcode {
                 "grant" => self.grant_step(ops, step, state, journal),
@@ -3346,7 +3411,7 @@ mod checkpoint_tests {
         store.record_checkpoint(
             "run",
             &FrameKey::new("fk1:work/approval").unwrap(),
-            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"bind","value":{"choice":"approve"}}}"#,
+            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"bind","value":{"choice":"approve"}}}"#,
         ).unwrap();
 
         assert!(matches!(
@@ -3600,19 +3665,19 @@ mod checkpoint_tests {
         for (case, bytes) in [
             (
                 "positional",
-                br#"["afl/structural-checkpoint@6",{"transition":"bind","value":"replayed"}]"#.as_slice(),
+                br#"["afl/structural-checkpoint@7",{"transition":"bind","value":"replayed"}]"#.as_slice(),
             ),
             (
                 "positional-control",
-                br#"{"schema":"afl/structural-checkpoint@6","control":["bind",["replayed"]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":["bind",["replayed"]]}"#,
             ),
             (
                 "positional-outbox",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"deferred_writes":[[],[]]}"#,
             ),
             (
                 "positional-write",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},
                      "deferred_writes":{"event_appends":[],"kv_puts":[
                        ["run","idem","sha256:0000000000000000000000000000000000000000000000000000000000000000",
                         "kv","fk1:result",0,[1],[2]]
@@ -3620,16 +3685,16 @@ mod checkpoint_tests {
             ),
             (
                 "positional-hook-state",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},
-                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{}]}]}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},
+                     "drain_hooks":[{"path":"hook","captured":[{},[],{},[],"",[],null,null,{},{},{}]}]}"#,
             ),
             (
                 "duplicate-field",
-                br#"{"schema":"afl/structural-checkpoint@6","schema":"afl/structural-checkpoint@6","control":{"transition":"next"}}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#,
             ),
             (
                 "unknown-field",
-                br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"other":true}"#,
+                br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"other":true}"#,
             ),
         ] {
             let result = Checkpoint::decode(bytes);
@@ -3648,10 +3713,11 @@ mod checkpoint_tests {
                               "drain_hooks":[{"path":"hook","captured":{
                                 "values":{},"settled":[],"obligation_frames":{},"settled_obligations":[],
                                 "path":"hook","epochs":[["loop",0]],"hook_trigger":null,
-                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{}
+                                "decision_hook":["approve","fk1:approve"],"bench_roots":{},"exit_bench_roots":{},
+                                "value_trust":{}
                               }}],
                               "exit_bench_roots":{"":"fk1:suite"},
-                              "schema":"afl/structural-checkpoint@6"} "#;
+                              "schema":"afl/structural-checkpoint@7"} "#;
         let checkpoint = Checkpoint::decode(canonical).unwrap();
         assert!(matches!(checkpoint.control, Control::Bind(value) if value == json!(["replayed"])));
         assert!(checkpoint.deferred_writes.is_some());
@@ -3661,30 +3727,44 @@ mod checkpoint_tests {
             Some("fk1:suite")
         );
 
-        let obsolete_v5 =
-            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#;
-        assert!(matches!(
-            Checkpoint::decode(obsolete_v5),
-            Err(Error::Invalid("checkpoint schema"))
-        ));
-        let bad_roots = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"exit_bench_roots":[]}"#;
+        for obsolete in [
+            br#"{"schema":"afl/structural-checkpoint@5","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"bind","value":"replayed"}}"#.as_slice(),
+        ] {
+            assert!(matches!(
+                Checkpoint::decode(obsolete),
+                Err(Error::Invalid("checkpoint schema"))
+            ));
+        }
+        let bad_roots = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"exit_bench_roots":[]}"#;
         assert!(Checkpoint::decode(bad_roots).is_err());
     }
 
     #[test]
+    fn a_union_coercion_keeps_the_trust_root_of_its_source() {
+        let source = json!({"ref": "in.topic"});
+        let coerced = json!({"coerce": {"type": {}, "from": {}, "expression": source}});
+        let twice = json!({"coerce": {"type": {}, "from": {}, "expression": coerced}});
+        for expression in [&source, &coerced, &twice] {
+            assert_eq!(super::reference_root(expression), Some("in"));
+        }
+        assert_eq!(super::reference_root(&json!({"literal": "text"})), None);
+    }
+
+    #[test]
     fn structural_checkpoint_versions_track_nested_cleanups() {
-        let v6 = br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"}}"#;
-        let checkpoint = Checkpoint::decode(v6).unwrap();
+        let v7 = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#;
+        let checkpoint = Checkpoint::decode(v7).unwrap();
         assert!(checkpoint.cleanups.is_empty());
         assert_eq!(
             serde_json::to_vec(&checkpoint).unwrap().as_slice(),
-            v6.as_slice()
+            v7.as_slice()
         );
 
         for bytes in [
-            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@8","control":{"transition":"next"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@8","control":{"transition":"next"},"cleanups":[]}"#,
             br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"cleanups":[]}"#,
-            br#"{"schema":"afl/structural-checkpoint@6","control":{"transition":"next"},"cleanups":[]}"#,
         ] {
             assert!(matches!(
                 Checkpoint::decode(bytes),
@@ -3707,7 +3787,7 @@ mod checkpoint_tests {
             Err(Error::Invalid("checkpoint schema"))
         ));
         wire["schema"] = json!(CHECKPOINT_SCHEMA_WITH_CLEANUPS);
-        wire["cleanups"][0]["captured"] = json!([{}, [], {}, [], "", [], null, null, {}, {}]);
+        wire["cleanups"][0]["captured"] = json!([{}, [], {}, [], "", [], null, null, {}, {}, {}]);
         assert!(matches!(
             decode(&wire),
             Err(Error::Invalid("checkpoint object encoding"))
@@ -4226,9 +4306,8 @@ workflow fold_roots {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
-            failed_call: None,
-            saved_body_call: None,
-            reconciled_body_call: false,
+            body_failure: None,
+            saved_body_failure: None,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
@@ -4255,9 +4334,8 @@ workflow fold_roots {
             barriers: Vec::new(),
             pending_barrier_commit: None,
             in_teardown: false,
-            failed_call: None,
-            saved_body_call: None,
-            reconciled_body_call: false,
+            body_failure: None,
+            saved_body_failure: None,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)

@@ -8,4 +8,5 @@
 - Restart AFL runs with registrations made in decision hooks, bounded loops, monitors, unanimous grants and settled obligations.
 - Issue an AFL grant in a parallel arm when its request hook writes to memory.
 - Fail an AFL run when a local adapter refuses a call before it started anything, such as a stored patch that does not match its digest.
-- Finish an interrupted AFL teardown after a failed call and report the original failure.
+- Finish an interrupted AFL teardown after a failed call or monitor poll without trying it again, and report the original failure.
+- Fail an AFL run on a memory request that can never succeed, or a repository snapshot or checkout that is refused before it starts.
