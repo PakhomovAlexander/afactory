@@ -3445,6 +3445,16 @@ impl Host for Runtime<'_> {
                 .providers
                 .get(id)
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
+            if let Some(placement) = call.placement.filter(|_| adapter.local_only())
+                && self
+                    .pool_env
+                    .resolve_pool(placement)?
+                    .pool
+                    .effective_dispatch_mode()
+                    == afl_engine::pool::PoolDispatchMode::Remote
+            {
+                return Err(reducer::Error::Invalid(provider::LOCAL_ONLY));
+            }
             return adapter.authorize(self.trust, run, call);
         }
         if call.pin.kind == DispatchKind::RemoteMutation {
@@ -3536,8 +3546,18 @@ impl Host for Runtime<'_> {
     }
 
     fn memory_snapshot_limit(&self, call: &Call<'_>) -> usize {
-        call.provider
-            .and_then(|id| self.providers.get(id))
+        let Some(id) = call.provider else {
+            return 1024 * 1024;
+        };
+        // `authorize` refuses a call whose limit cannot be computed.
+        if let Some((adapter, _)) = self.subscriptions.get(id) {
+            return adapter.call_request_limit(call).unwrap_or(0);
+        }
+        if let Some((adapter, _)) = self.antigravity.get(id) {
+            return adapter.call_request_limit(call).unwrap_or(0);
+        }
+        self.providers
+            .get(id)
             .map_or(1024 * 1024, |(adapter, _)| adapter.max_request_bytes())
     }
 

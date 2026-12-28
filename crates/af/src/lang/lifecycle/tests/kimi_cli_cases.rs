@@ -477,6 +477,129 @@ fn an_oversized_kimi_prompt_fails_the_run_before_dispatch() {
 }
 
 #[test]
+fn a_kimi_call_is_refused_on_a_remote_pool_before_dispatch() {
+    use afl_engine::{
+        pool::{Os, PoolDispatchMode, PoolTarget},
+        reducer::{
+            Error,
+            execution::{Call, Host},
+        },
+        storage::{ConsumerBinding, EffectKey, EffectRequest, FrameKey},
+    };
+
+    let f = Fixture::new();
+    let executable = Path::new("/usr/bin/true").canonicalize().unwrap();
+    write_kimi_host(&f, &executable, None, 0);
+    let mut env = fs::read_to_string(f.dir.path().join("env.toml")).unwrap();
+    for (pool, mode) in [
+        ("near", "dispatch_mode = \"local\""),
+        (
+            "far",
+            "dispatch_mode = \"remote\"\nendpoint = \"ssh://worker.invalid\"",
+        ),
+    ] {
+        env.push_str(&format!(
+            r#"
+[pools.{pool}]
+os_targets = ["linux"]
+worker_fingerprint = "fixture"
+max_lanes = 1
+max_shm_bytes = 0
+placement_labels = []
+{mode}
+"#
+        ));
+    }
+    f.write("env.toml", &env);
+    let mut host: Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host["execution"]["providers"]["kimi_cli"]["environment_digest"] =
+        json!(digest(env.as_bytes()));
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    f.write("inputs.json", "{}");
+    let id = f.pin(WORKFLOW, true);
+
+    let host: host::Host = serde_json::from_value(host).unwrap();
+    let state = State(f.dir.path().join("state/afl"));
+    let pin = LoadedPin::reopen(&state, &id, &host, true).unwrap();
+    let inputs = Inputs::parse("{}".into()).unwrap();
+    let mut run = pin.context(&id, &inputs, &host, None).unwrap();
+    execution::BoundExecution::bind(&state, &mut run, &pin, &host).unwrap();
+    let bound = execution::BoundExecution::open(&state, &run)
+        .unwrap()
+        .unwrap();
+    let runtime = bound.runtime(&state, &host, &pin, &run, None).unwrap();
+    let frame = FrameKey::new("fk1:/response").unwrap();
+    let provider_pin = &bound.policy().providers["kimi_cli"];
+    let arguments = json!({
+        "provider": "kimi_cli",
+        "context": {"include": ["fixture prompt"], "mounts": {}, "max_tokens": 16000}
+    });
+    let result_type = json!({"kind": "schema", "value": ["@std/agent@1/ReviewReport"]});
+    let call = |placement| Call {
+        frame: &frame,
+        operation: PROVIDER,
+        arguments: &arguments,
+        provider: Some("kimi_cli"),
+        pin: provider_pin,
+        timeout: Duration::from_secs(5),
+        tools: &[],
+        memory_bindings: vec![],
+        memory_snapshots: vec![],
+        read_only: true,
+        result_type: &result_type,
+        cancellation: runtime.cancellation(),
+        placement,
+        pool_target: None,
+        local_launch_lock: None,
+        workspace_access: None,
+    };
+    for allowed in [None, Some("env.near")] {
+        runtime.authorize(&run, &call(allowed)).unwrap();
+    }
+    let refused = runtime.authorize(&run, &call(Some("env.far"))).unwrap_err();
+    assert!(
+        matches!(refused, Error::Invalid(provider::LOCAL_ONLY)),
+        "{refused:?}"
+    );
+    assert!(!refused.stops_teardown());
+
+    let mut remote = call(Some("env.far"));
+    remote.pool_target = Some(PoolTarget {
+        pool_id: "far".into(),
+        dispatch_mode: PoolDispatchMode::Remote,
+        endpoint: Some("http://127.0.0.1:9".into()),
+        worker_fingerprint: "fixture".into(),
+        worker_verifying_key: None,
+        lease_id: None,
+        os: Os::Linux,
+        free_disk_bytes: 0,
+        floor_bytes: 0,
+        readiness_timeout_ms: 1,
+    });
+    let effect = EffectRequest {
+        key: EffectKey {
+            authority_instance_id: provider_pin.authority_instance_id.clone(),
+            effect_id: "remote".into(),
+        },
+        run_id: run.run_id.clone(),
+        frame: frame.clone(),
+        idempotency_key: "remote".into(),
+        consumer: ConsumerBinding {
+            op_id: PROVIDER.into(),
+            args_jcs: vec![],
+        },
+    };
+    let (adapter, _) = runtime.adapter(&remote).unwrap();
+    let refused = adapter.dispatch_with_usage(&remote, &effect).unwrap_err();
+    assert!(
+        matches!(&refused, Error::NotDispatched(source)
+            if matches!(**source, Error::Invalid(provider::LOCAL_ONLY))),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn signed_kimi_cli_dispatches_native_review_and_preserves_attempts() {
     let Some(node) = node() else {
         assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
