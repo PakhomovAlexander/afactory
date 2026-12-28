@@ -46,7 +46,7 @@ workflow invalid_memory_cleanup {
   limits { max_active_wall: 10m, max_wall: 10m }
   memory kv : KeyValue<Text, Text> {
     scope: run
-    min_trust: TaskOutput
+    min_trust: Untrusted
   }
   cleanup(on: always) {
     step witness = call kv.put(key: "cleanup", value: "done", timeout: 1m)
@@ -89,7 +89,7 @@ workflow failed_memory_call {
   limits { max_active_wall: 10m, max_wall: 10m }
   memory kv : KeyValue<Text, Text> {
     scope: run
-    min_trust: TaskOutput
+    min_trust: Untrusted
   }
   cleanup(on: always) {
     step read = call kv.get(key: "cleanup", timeout: 1m)
