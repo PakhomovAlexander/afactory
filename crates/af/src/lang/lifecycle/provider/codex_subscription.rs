@@ -394,6 +394,11 @@ impl Subscription<'_> {
             .ok_or_else(|| afl_engine::storage::Error::Budget.into())
     }
 
+    /// The bytes one call may send, which also bound the memory captured for it.
+    pub(in super::super) fn call_request_limit(&self, call: &Call<'_>) -> reducer::Result<usize> {
+        self.request_limit(self.input_limit(call)?)
+    }
+
     fn request_limit(&self, input_limit: u64) -> reducer::Result<usize> {
         let token_byte_bound =
             usize::try_from(input_limit.saturating_mul(super::MAX_BYTES_PER_INPUT_TOKEN))

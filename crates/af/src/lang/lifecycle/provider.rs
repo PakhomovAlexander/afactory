@@ -699,7 +699,15 @@ impl ProviderWorkerHandler<'_> {
     }
 }
 
+/// Refusal of a remote placement for an adapter that only runs locally.
+pub(super) const LOCAL_ONLY: &str = "this AFL provider cannot run on a remote worker pool";
+
 impl ProviderAdapter<'_> {
+    /// These adapters start a program on this machine; a remote worker cannot run them.
+    pub(super) fn local_only(&self) -> bool {
+        self.config.codex_implementer.is_some() || self.config.kimi_cli.is_some()
+    }
+
     pub(super) fn max_request_bytes(&self) -> usize {
         self.config.max_request_bytes
     }
@@ -812,30 +820,31 @@ impl Adapter for ProviderAdapter<'_> {
             if let Some(target) = call.pool_target.as_ref()
                 && target.dispatch_mode == afl_engine::pool::PoolDispatchMode::Remote
             {
-                if self.config.codex_implementer.is_none() {
-                    if let Some(route) = &self.config.pi {
-                        route.prepare_context(
-                            &mut arguments,
-                            self.config.max_request_bytes,
-                            self.local_git.as_ref(),
-                        )?;
-                    } else if self.config.has_declared_context(call.arguments) {
-                        context::prepare(
-                            self.config.codex_artifact_directory.as_deref(),
-                            &mut arguments,
-                            self.config.max_request_bytes,
-                            self.local_git.as_ref(),
-                        )?;
-                    }
-                    self.materialize_memory_context(call, &mut arguments)?;
-                    let output = self.output_tokens(call)?;
-                    if self.config.model_route().is_some() {
-                        arguments["max_output_tokens"] = Value::from(output);
-                    }
-                    self.preflight(call, &arguments, &self.config.harness.result_schema, 1)?;
-                    self.connector.validate_arguments(AGENT, &arguments)?;
-                    self.connector.check_call_size(AGENT, &arguments)?;
+                if self.local_only() {
+                    return Err(reducer::Error::Invalid(LOCAL_ONLY));
                 }
+                if let Some(route) = &self.config.pi {
+                    route.prepare_context(
+                        &mut arguments,
+                        self.config.max_request_bytes,
+                        self.local_git.as_ref(),
+                    )?;
+                } else if self.config.has_declared_context(call.arguments) {
+                    context::prepare(
+                        self.config.codex_artifact_directory.as_deref(),
+                        &mut arguments,
+                        self.config.max_request_bytes,
+                        self.local_git.as_ref(),
+                    )?;
+                }
+                self.materialize_memory_context(call, &mut arguments)?;
+                let output = self.output_tokens(call)?;
+                if self.config.model_route().is_some() {
+                    arguments["max_output_tokens"] = Value::from(output);
+                }
+                self.preflight(call, &arguments, &self.config.harness.result_schema, 1)?;
+                self.connector.validate_arguments(AGENT, &arguments)?;
+                self.connector.check_call_size(AGENT, &arguments)?;
                 preparation.finish();
                 let (value, usage) = afl_engine::pool::dispatch_remote_pool_call_with_usage(
                     target,

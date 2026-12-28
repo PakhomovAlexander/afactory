@@ -226,6 +226,55 @@ fn dispatches(f: &Fixture) -> String {
 }
 
 #[test]
+fn memory_for_an_antigravity_call_is_captured_within_its_request_limit() {
+    use afl_engine::{
+        reducer::execution::{Call, Host},
+        storage::FrameKey,
+    };
+
+    // Without `max_request_bytes` the token limit of the call bounds its bytes.
+    for (request_bytes, expected) in [(None, 1024), (Some(2 * 1024 * 1024), 4096), (Some(64), 64)] {
+        let f = Fixture::new();
+        let id = configure(&f, "observed");
+        let mut host: Value =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        if let Some(bytes) = request_bytes {
+            host["execution"]["antigravity"]["agy_reviewer"]["max_request_bytes"] = json!(bytes);
+        }
+        let host: host::Host = serde_json::from_value(host).unwrap();
+        let state = State(f.dir.path().join("state/afl"));
+        let pin = LoadedPin::reopen(&state, &id, &host, false).unwrap();
+        let inputs = Inputs::parse(r#"{"excerpt":"fn main() {}"}"#.into()).unwrap();
+        let mut run = pin.context(&id, &inputs, &host, Some(STARTER)).unwrap();
+        execution::BoundExecution::bind(&state, &mut run, &pin, &host).unwrap();
+        let bound = execution::BoundExecution::open(&state, &run)
+            .unwrap()
+            .unwrap();
+        let runtime = bound.runtime(&state, &host, &pin, &run, None).unwrap();
+        let frame = FrameKey::new("fk1:critique").unwrap();
+        let call = Call {
+            frame: &frame,
+            operation: "@std/agent@1.run@1",
+            arguments: &json!({"context": {"include": [], "mounts": {}, "max_tokens": 1024}}),
+            provider: Some("agy_reviewer"),
+            pin: &bound.policy().providers["agy_reviewer"],
+            timeout: std::time::Duration::from_secs(5),
+            tools: &[],
+            memory_bindings: vec![],
+            memory_snapshots: vec![],
+            read_only: true,
+            result_type: &Value::Null,
+            cancellation: runtime.cancellation(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+            workspace_access: None,
+        };
+        assert_eq!(runtime.memory_snapshot_limit(&call), expected);
+    }
+}
+
+#[test]
 fn antigravity_runs_critic_then_verifier_with_observed_usage_and_transcript_cleanup() {
     let f = Fixture::new();
     let pin = configure(&f, "observed");
