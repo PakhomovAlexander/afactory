@@ -127,7 +127,7 @@ endif
 	$(if $(filter changelog-notes,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/changelog-notes: NOT RUN ===",$(CI_STEP) --stage release changelog-notes python3 scripts/changelog-notes.py --check)
 	$(if $(filter quarantine-scan-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/quarantine-scan-tests: NOT RUN ===",$(CI_STEP) --stage release quarantine-scan-tests python3 scripts/test-class-python.py test-test-quarantine.py "$(BASE_EVIDENCE)/test-test-quarantine.py.xml")
 	$(if $(filter af-pin-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin-tests: NOT RUN ===",$(CI_STEP) --stage release af-pin-tests python3 scripts/test-class-python.py test-af-pin.py "$(BASE_EVIDENCE)/test-af-pin.py.xml")
-	$(if $(filter af-pin,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin: NOT RUN ===",$(CI_STEP) --stage release af-pin env AF_PIN_TARGET_BASE="$${AF_HARNESS_PR_BASE-}" python3 scripts/af-pin.py --check)
+	$(if $(filter af-pin,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin: NOT RUN ===",$(CI_STEP) --stage release af-pin env AF_PIN_TARGET_BASE="$${AF_HARNESS_PR_BASE-}" AF_PIN_PUBLISHED_REPO="$${AF_PIN_PUBLISHED_REPO-}" python3 scripts/af-pin.py --check)
 	$(if $(filter telemetry-contract,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/telemetry-contract: NOT RUN ===",$(CI_STEP) --stage release telemetry-contract python3 -I scripts/test-performance.py --module test_telemetry_bench_contracts)
 
 # Offline advisory orchestration checks against the native inspection fixture, the pull

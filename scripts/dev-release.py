@@ -60,6 +60,190 @@ RECEIPT_FIELDS = ('status', 'at', 'source', 'checks', 'planned_paths', 'paths', 
                   'creation', 'merge_method', 'sha_preserved')
 
 
+PIN_JOB_NAMES = frozenset({'pin the release in .af/af.lock', 'pin'})
+SIGN_BUNDLE_JOB_NAMES = frozenset({'sign release bundle', 'sign-bundle'})
+QUALIFY_AGGREGATE_JOB_NAMES = frozenset({'aggregate exact-payload qualification', 'qualify-aggregate'})
+PUBLISH_JOB_NAMES = frozenset({'publish', 'sign and publish'})
+CANONICAL_VERDICT_CHECK = 'ci / gate-verdict'
+_SHARDED_CLASS_RE = re.compile(
+    r'^validation / class ([a-z0-9_-]+) shard ([1-9][0-9]*)/([1-9][0-9]*) \((ubuntu-latest|macos-latest)\)$'
+)
+_UNSHARDED_CLASS_RE = re.compile(
+    r'^validation / class ([a-z0-9_-]+) \((ubuntu-latest|macos-latest)\)$'
+)
+_VALIDATION_PLACEHOLDER_NAMES = frozenset({
+    'validation / base',
+    'validation / base-smoke',
+    'validation / build-test-archive',
+    'validation / classes',
+    'validation / classes-sharded',
+    'validation / check',
+})
+
+
+def _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted):
+    """Verify exact job roster for legacy/shadow, Linux-only-check, or split-base cutover."""
+    hosted_names = {'validation / ' + job for job in hosted}
+    expected_pairs = {(os_name, c) for os_name in ('ubuntu-latest', 'macos-latest') for c in selected_classes}
+    unsharded_classes = {'validation / class %s (%s)' % (c, os_name) for os_name, c in expected_pairs}
+    base_jobs = {
+        'validation / base (ubuntu-latest)',
+        'validation / base (macos-latest)',
+    }
+    legacy_checks = {
+        'validation / check (ubuntu-latest)',
+        'validation / check (macos-latest)',
+    }
+    linux_check = {'validation / check (ubuntu-latest)'}
+    legacy = {'validation / resolve', 'validation / lint'} | base_jobs | legacy_checks | unsharded_classes | hosted_names
+    linux_only_check = legacy - {'validation / check (macos-latest)'}
+    if observed_names == legacy or observed_names == linux_only_check:
+        check_jobs = legacy_checks if observed_names == legacy else linux_check
+        upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | unsharded_classes | hosted_names))
+        causal_dependencies = {
+            name: ('validation / resolve',)
+            for name in base_jobs | unsharded_classes | hosted_names
+        }
+        for name in {'validation / lint'} | check_jobs:
+            causal_dependencies[name] = upstream_of_gates
+        placeholder_expansions = {
+            'validation / base': base_jobs,
+            'validation / classes': unsharded_classes,
+            'validation / check': check_jobs,
+        }
+        return observed_names, causal_dependencies, placeholder_expansions
+
+    base_lint_jobs = {'validation / base-lint-policy (ubuntu-latest)'}
+    base_smoke_jobs = {
+        'validation / base-smoke (ubuntu-latest)',
+        'validation / base-smoke (macos-latest)',
+    }
+    archive_jobs = {
+        'validation / build-test-archive (ubuntu-latest)',
+        'validation / build-test-archive (macos-latest)',
+    }
+    split_base_fixed = (
+        {'validation / resolve', 'validation / lint'}
+        | linux_check
+        | base_lint_jobs
+        | base_smoke_jobs
+        | archive_jobs
+        | hosted_names
+    )
+    if not split_base_fixed <= observed_names:
+        return None
+    remainder = observed_names - split_base_fixed
+    class_os_by_name = {}
+    if remainder == unsharded_classes:
+        for os_name, c in expected_pairs:
+            class_os_by_name['validation / class %s (%s)' % (c, os_name)] = os_name
+    else:
+        sharded = {}
+        unsharded_seen = set()
+        for name in remainder:
+            m = _SHARDED_CLASS_RE.fullmatch(name)
+            if m:
+                cls, shard_id, shard_count, os_name = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4)
+                pair = (os_name, cls)
+                if pair not in expected_pairs or shard_id > shard_count:
+                    return None
+                entry = sharded.setdefault(pair, (shard_count, set()))
+                if entry[0] != shard_count or shard_id in entry[1]:
+                    return None
+                entry[1].add(shard_id)
+                class_os_by_name[name] = os_name
+                continue
+            u = _UNSHARDED_CLASS_RE.fullmatch(name)
+            if u:
+                pair = (u.group(2), u.group(1))
+                if pair not in expected_pairs or pair in unsharded_seen:
+                    return None
+                unsharded_seen.add(pair)
+                class_os_by_name[name] = u.group(2)
+                continue
+            return None
+        if set(sharded) & unsharded_seen:
+            return None
+        if set(sharded) | unsharded_seen != expected_pairs:
+            return None
+        if not all(seen == set(range(1, count + 1)) for count, seen in sharded.values()):
+            return None
+    class_jobs = set(remainder)
+    upstream_of_gates = tuple(sorted(
+        {'validation / resolve'} | base_lint_jobs | archive_jobs | base_smoke_jobs | class_jobs | hosted_names
+    ))
+    causal_dependencies = {
+        name: ('validation / resolve',)
+        for name in base_lint_jobs | archive_jobs | hosted_names
+    }
+    for os_name in ('ubuntu-latest', 'macos-latest'):
+        causal_dependencies['validation / base-smoke (%s)' % os_name] = (
+            'validation / resolve',
+            'validation / build-test-archive (%s)' % os_name,
+        )
+    for name, os_name in class_os_by_name.items():
+        causal_dependencies[name] = (
+            'validation / resolve',
+            'validation / build-test-archive (%s)' % os_name,
+        )
+    for name in {'validation / lint'} | linux_check:
+        causal_dependencies[name] = upstream_of_gates
+    placeholder_expansions = {
+        'validation / base-smoke': base_smoke_jobs,
+        'validation / build-test-archive': archive_jobs,
+        'validation / classes': class_jobs,
+        'validation / classes-sharded': class_jobs,
+        'validation / check': linux_check,
+    }
+    return observed_names, causal_dependencies, placeholder_expansions
+
+
+def _matches_release_pr_validation_roster(observed_names, selected_classes, hosted):
+    """Verify exact job roster for legacy/shadow, Linux-only-check, or split-base cutover."""
+    return _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted) is not None
+
+
+def _required_verdict_mode(checks):
+    names = {c.get('name') for c in checks if isinstance(c, dict) and c.get('name')}
+    if CANONICAL_VERDICT_CHECK in names:
+        return 'canonical' if names == {CANONICAL_VERDICT_CHECK} else 'shadow'
+    return 'legacy'
+
+
+def _is_qualify_job_name(name):
+    text = str(name or '')
+    return text in QUALIFY_AGGREGATE_JOB_NAMES or text.startswith(('qualify ', 'qualify-'))
+
+
+def _publication_topology_passed(release_jobs, *, is_prerelease):
+    """Accept legacy single-job publication or separated sign-bundle/qualify/publish topology."""
+    separated = any(
+        j.get('name') in SIGN_BUNDLE_JOB_NAMES
+        or _is_qualify_job_name(j.get('name'))
+        or j.get('name') == 'publish'
+        for j in release_jobs
+    )
+    if not separated:
+        return any(j.get('name') == 'sign and publish' and j.get('conclusion') == 'success'
+                   for j in release_jobs)
+    sign_ok = any(j.get('name') in SIGN_BUNDLE_JOB_NAMES and j.get('conclusion') == 'success'
+                  for j in release_jobs)
+    publish_ok = any(j.get('name') in PUBLISH_JOB_NAMES and j.get('conclusion') == 'success'
+                     for j in release_jobs)
+    if not is_prerelease:
+        skipped_qualify = [
+            j.get('name') for j in release_jobs
+            if _is_qualify_job_name(j.get('name')) and j.get('conclusion') == 'skipped'
+        ]
+        if skipped_qualify:
+            raise Refusal('release_workflow_failed: stable release cannot skip exact-payload qualification: '
+                          + ', '.join(skipped_qualify))
+        qualify_ok = any(j.get('name') in QUALIFY_AGGREGATE_JOB_NAMES and j.get('conclusion') == 'success'
+                         for j in release_jobs)
+        return bool(sign_ok and qualify_ok and publish_ok)
+    return bool(sign_ok and publish_ok)
+
+
 def canonical_workflow(path, expected):
     if not isinstance(path, str):
         return False
@@ -1026,20 +1210,12 @@ class Controller:
             raise Refusal('checks_rejected: release CI ' + str(selected.get('conclusion')))
         if evidence is None:
             return None
-        base_jobs = {'validation / base (%s)' % os_name for os_name in ('ubuntu-latest', 'macos-latest')}
-        class_jobs = {
-            'validation / class %s (%s)' % (c, os_name)
-            for os_name in ('ubuntu-latest', 'macos-latest')
-            for c in plan['selected']
-        }
-        check_jobs = {'validation / check (%s)' % os_name for os_name in ('ubuntu-latest', 'macos-latest')}
         hosted = resolver.catalog()['hosted_checks']
-        hosted_jobs = {'validation / ' + job for job in hosted}
-        required = {'validation / resolve', 'validation / lint'} | base_jobs | class_jobs | check_jobs | hosted_jobs
         if attempt == 1:
             jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
             names = [j['name'] for j in jobs]
-            if len(names) != len(set(names)) or required != set(names):
+            if len(names) != len(set(names)) or not _matches_release_pr_validation_roster(
+                    set(names), plan['selected'], hosted):
                 raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
             latest_jobs = [(attempt, job) for job in jobs]
         else:
@@ -1048,18 +1224,20 @@ class Controller:
                 a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
                 for a in range(1, attempt + 1)
             }
-            upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | class_jobs | hosted_jobs))
-            causal_dependencies = {
-                name: ('validation / resolve',)
-                for name in base_jobs | class_jobs | hosted_jobs
+            observed_names = {
+                j['name']
+                for items in jobs_by_attempt.values()
+                for j in items
+                if isinstance(j, dict) and isinstance(j.get('name'), str)
             }
-            for name in {'validation / lint'} | check_jobs:
-                causal_dependencies[name] = upstream_of_gates
-            placeholder_expansions = {
-                'validation / base': base_jobs,
-                'validation / classes': class_jobs,
-                'validation / check': check_jobs,
-            }
+            topology = _resolve_release_pr_validation_topology(
+                observed_names - _VALIDATION_PLACEHOLDER_NAMES,
+                plan['selected'],
+                hosted,
+            )
+            if topology is None:
+                raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+            required, causal_dependencies, placeholder_expansions = topology
             try:
                 effective = ledger.resolve_effective_jobs(
                     jobs_by_attempt,
@@ -1112,6 +1290,7 @@ class Controller:
             raise Refusal('checks_rejected: required PR checks failed')
         if any(c['bucket'] != 'pass' for c in checks):
             return None
+        verdict_mode = _required_verdict_mode(checks)
         observed = self.api('actions/runs/' + str(selected['id']))
         if any(observed.get(k) != selected.get(k) for k in
                ('head_sha', 'workflow_id', 'path', 'event', 'head_branch', 'pull_requests',
@@ -1122,7 +1301,8 @@ class Controller:
         if self.latest_pr_run(pr, workflow) != selected:
             return None
         return [{'workflow': policy['workflow'], 'run_id': selected['id'],
-                 'attempt': attempt, 'plan': plan, 'plan_artifact': {k: artifact[k] for k in
+                 'attempt': attempt, 'plan': plan, 'verdict_mode': verdict_mode,
+                 'plan_artifact': {k: artifact[k] for k in
                      ('id', 'name', 'digest')}, 'jobs': [{k: j[k] for k in
                      ('id', 'name', 'status', 'conclusion', 'head_sha', 'run_id')} for j in jobs]}, *checks]
 
@@ -1542,15 +1722,15 @@ class Controller:
     def publication_jobs_pass(self, release_run):
         jobs = self.api('actions/runs/' + str(release_run['id']) + '/jobs?per_page=100')['jobs']
         # The pin-only job is downstream of publication and has independent policy.
-        release_jobs = [j for j in jobs if j['name'] != 'pin the release in .af/af.lock']
+        release_jobs = [j for j in jobs if j.get('name') not in PIN_JOB_NAMES]
         failed = [j['name'] for j in release_jobs
                   if j.get('conclusion') in ('failure', 'cancelled', 'timed_out',
                                              'action_required', 'startup_failure', 'stale')]
         if failed:
             raise Refusal('release_workflow_failed: ' + ', '.join(failed) +
                           '; inspect release workflow run ' + str(release_run['id']))
-        published = any(j['name'] == 'sign and publish' and j.get('conclusion') == 'success'
-                        for j in release_jobs)
+        is_prerelease = '-rc.' in self.state['plan']['version']
+        published = _publication_topology_passed(release_jobs, is_prerelease=is_prerelease)
         if release_run.get('status') == 'completed' and not published:
             raise Refusal('release_workflow_failed: completed run ' + str(release_run['id']) +
                           ' has no successful publication join; inspect workflow prerequisites')

@@ -68,7 +68,7 @@ jobs:
           elif [ "$EVENT_NAME" = pull_request ]; then
             python3 scripts/test-classes.py plan --context pr --event "$GITHUB_EVENT_PATH" --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = merge_group ]; then
-            python3 scripts/test-classes.py plan --context merge_group --event "$GITHUB_EVENT_PATH" --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
+            python3 scripts/test-classes.py plan --context merge_group --event "$GITHUB_EVENT_PATH" --sha "${GITHUB_SHA:-}" --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
           elif [ "$RELEASE" = true ]; then
             echo 'Release validation requires a bound plan' >&2
             exit 1
@@ -174,9 +174,15 @@ jobs:
       - name: Always-on format, lint, policy and binary smoke
         env:
           AF_CI_METRICS: target/base-metrics.jsonl
-          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           AF_HARNESS_EXACT_RELEASE: ${{ inputs.exact_release }}
+          AF_PIN_PUBLISHED_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "$EVENT_NAME" = merge_group ] && [ -n "$AF_HARNESS_PR_BASE" ]; then
+            git cat-file -e "$AF_HARNESS_PR_BASE^{commit}" || git fetch --no-tags origin "$AF_HARNESS_PR_BASE"
+          fi
           python3 -I scripts/worker-admission.py supervise -- bash -euo pipefail -c '
             make fmt lint base-check
             python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
@@ -1029,9 +1035,16 @@ jobs:
       - name: Always-on Linux format, lint and policy checks
         env:
           AF_CI_METRICS: target/base-metrics.jsonl
-          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           AF_HARNESS_EXACT_RELEASE: ${{ inputs.exact_release }}
-        run: make fmt lint base-check
+          AF_PIN_PUBLISHED_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$EVENT_NAME" = merge_group ] && [ -n "$AF_HARNESS_PR_BASE" ]; then
+            git cat-file -e "$AF_HARNESS_PR_BASE^{commit}" || git fetch --no-tags origin "$AF_HARNESS_PR_BASE"
+          fi
+          make fmt lint base-check
       - name: Release contract tests under AF sandbox conditions
         shell: bash
         run: python3 -I scripts/run-sandbox-release-contract.py
