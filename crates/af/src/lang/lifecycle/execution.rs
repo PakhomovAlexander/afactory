@@ -566,7 +566,7 @@ fn validate_bench_signing_key(
     if !path.is_absolute() {
         return Err(invalid());
     }
-    let canonical = fs::canonicalize(path).map_err(io_failure)?;
+    let canonical = host::canonicalize(path).map_err(io_failure)?;
     if canonical != path {
         return Err(invalid());
     }
@@ -754,6 +754,15 @@ fn benchmark_file_error(
         binding_error(error)
     } else {
         reducer::Error::Invalid(detail)
+    }
+}
+
+fn benchmark_mount_error(error: af_connector::Error) -> reducer::Error {
+    match error {
+        error @ af_connector::Error::MountUnavailable => {
+            reducer::Error::HostUnavailable(error.to_string())
+        }
+        error => reducer::Error::Connector(error),
     }
 }
 
@@ -959,7 +968,7 @@ struct BenchHarnessAdapter<'a> {
 fn benchmark_directory(path: &Path, detail: &'static str) -> reducer::Result<PathBuf> {
     let file_error = |error| benchmark_file_error(io_failure(error), detail, false);
     if !path.is_absolute()
-        || fs::canonicalize(path).map_err(file_error)? != path
+        || host::canonicalize(path).map_err(file_error)? != path
         || !fs::metadata(path).map_err(file_error)?.is_dir()
     {
         return Err(reducer::Error::Invalid(detail));
@@ -996,10 +1005,10 @@ impl BenchHarnessAdapter<'_> {
                     "benchmark toolchain overlaps private invocation files",
                 ));
             }
-            mounts.push(ReadOnlyMount::directory(
-                format!("toolchain_{index}"),
-                canonical,
-            )?);
+            mounts.push(
+                ReadOnlyMount::directory(format!("toolchain_{index}"), canonical)
+                    .map_err(benchmark_mount_error)?,
+            );
         }
         Ok(mounts)
     }
@@ -1105,8 +1114,10 @@ impl BenchHarnessAdapter<'_> {
             reference.size,
             mount_ref,
             snapshot_file,
-        )?;
-        let ro_mount = ReadOnlyMount::file("patch", canonical_snapshot)?;
+        )
+        .map_err(benchmark_mount_error)?;
+        let ro_mount =
+            ReadOnlyMount::file("patch", canonical_snapshot).map_err(benchmark_mount_error)?;
         Ok((unix_mount, ro_mount, bytes))
     }
 
@@ -3365,6 +3376,36 @@ mod tests {
     use super::*;
     use afl_engine::publication::{MERGE, OPEN};
     use serde_json::json;
+
+    #[test]
+    fn benchmark_mount_errors_preserve_resumability() {
+        assert!(matches!(
+            benchmark_mount_error(af_connector::Error::MountUnavailable),
+            reducer::Error::HostUnavailable(_)
+        ));
+        assert!(matches!(
+            benchmark_mount_error(af_connector::Error::InvalidDeclaration),
+            reducer::Error::Connector(af_connector::Error::InvalidDeclaration)
+        ));
+    }
+
+    #[test]
+    fn benchmark_directory_distinguishes_missing_paths_from_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        let detail = "invalid benchmark directory";
+        assert!(matches!(
+            benchmark_directory(&missing, detail),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            benchmark_directory(&link, detail),
+            Err(reducer::Error::Invalid("invalid benchmark directory"))
+        ));
+    }
 
     fn with_bench_patch_dispatch(
         check: impl FnOnce(&Path, &Path, &dyn Fn() -> reducer::Result<Value>),
