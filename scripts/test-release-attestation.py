@@ -2401,27 +2401,294 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
         self.assertGreaterEqual(len(update_calls), 2, 'CASConflictError retry must execute under real gh exit=1')
 
 
+    def test_sign_and_verify_supports_passphrase_encrypted_key_and_domain_key_separation(self):
+        if shutil.which('minisign') is None:
+            self.skipTest('minisign not installed')
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            att_path = p / 'attestation.json'
+            att_path.write_text('{"schema": "af.release-validation-attestation/1"}\n', encoding='utf-8')
+
+            # 1. Passphrase-encrypted key: missing passphrase fails closed without hanging;
+            #    correct passphrase signs and verifies against both 2-line and 1-line pubkey files.
+            enc_sec = p / 'enc.key'
+            enc_pub = p / 'enc.pub'
+            subprocess.run(
+                ['minisign', '-G', '-s', str(enc_sec), '-p', str(enc_pub)],
+                input='s3cr3t-pass\ns3cr3t-pass\n',
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with self.assertRaisesRegex(ra.AttestationError, 'minisign sign failed'):
+                ra.sign_attestation_file(att_path, enc_sec)
+
+            sig_path = ra.sign_attestation_file(att_path, enc_sec, passphrase='s3cr3t-pass')
+            self.assertTrue(ra.verify_attestation_signature(att_path, enc_pub, sig_path))
+
+            # 1-line base64 public key file (as written from GitHub Actions vars.AF_ATTESTATION_PUBLIC_KEY).
+            b64_line = ra._extract_minisign_public_key_b64(enc_pub)
+            one_line_pub = p / 'one-line.pub'
+            one_line_pub.write_text(b64_line + '\n', encoding='utf-8')
+            self.assertTrue(ra.verify_attestation_signature(att_path, one_line_pub, sig_path))
+
+            # 2. Domain separation: signing with non-attestation trusted comment (e.g. SHA256SUMS release tag)
+            #    MUST be rejected by verify_attestation_signature even under the same key!
+            release_comment_sig = p / 'release-domain.minisig'
+            subprocess.run(
+                ['minisign', '-S', '-s', str(enc_sec), '-m', str(att_path),
+                 '-x', str(release_comment_sig), '-t', 'af v0.16.0-rc.10'],
+                input='s3cr3t-pass\n',
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            with self.assertRaisesRegex(ra.AttestationError, 'attestation_trusted_comment_domain_mismatch'):
+                ra.verify_attestation_signature(att_path, enc_pub, release_comment_sig)
+
+            with self.assertRaisesRegex(ra.AttestationError, 'invalid_attestation_trusted_comment'):
+                ra.sign_attestation_file(att_path, enc_sec, trusted_comment='af v0.16.0-rc.10', passphrase='s3cr3t-pass')
+
+            # 3. Key separation: refusing attestation public key that matches production release.pub.
+            with self.assertRaisesRegex(ra.AttestationError, 'forbidden_shared_release_key'):
+                ra.verify_attestation_signature(
+                    att_path, enc_pub, sig_path, forbidden_public_key_path=one_line_pub
+                )
+
+            # 4. CLI `sign --passphrase-env` passes passphrase via environment (never argv).
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, _tb, _fp = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+            stmt = ra.issue_attestation(
+                repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+            )
+            stmt_path = p / 'stmt.json'
+            stmt_path.write_bytes(ra.canonical_json_bytes(stmt))
+            cli_sig = p / 'stmt.json.minisig'
+            with mock.patch.dict(os.environ, {'TEST_ATTEST_PASS': 's3cr3t-pass'}):
+                rc = ra.main([
+                    'sign', '--attestation', str(stmt_path),
+                    '--minisign-key', str(enc_sec),
+                    '--passphrase-env', 'TEST_ATTEST_PASS',
+                    '--signature-output', str(cli_sig),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(ra.verify_attestation_signature(stmt_path, enc_pub, cli_sig))
+
+    def test_verify_candidate_harness_inventory_digest_reads_git_blob_and_rejects_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, git, _trusted_sha, candidate_sha, _tree = self._make_git_repo(tmp)
+            # Missing inventory.json fails closed.
+            with self.assertRaisesRegex(ra.AttestationError, 'missing_candidate_harness_inventory'):
+                ra.verify_candidate_harness_inventory_digest(repo, candidate_sha, HARNESS_DIGEST)
+
+            inv = repo / 'fixtures/performance/kernel-measure/inventory.json'
+            inv.parent.mkdir(parents=True, exist_ok=True)
+            inv.write_text(
+                json.dumps({'schema': 'af.perf-kernel-inventory/1', 'harness_digest': HARNESS_DIGEST}) + '\n',
+                encoding='utf-8',
+            )
+            git('add', '.')
+            git('commit', '-qm', 'add harness inventory')
+            inv_sha = git('rev-parse', 'HEAD')
+
+            self.assertEqual(
+                ra.verify_candidate_harness_inventory_digest(repo, inv_sha, HARNESS_DIGEST),
+                HARNESS_DIGEST,
+            )
+            with self.assertRaisesRegex(ra.AttestationError, 'candidate_harness_inventory_mismatch'):
+                ra.verify_candidate_harness_inventory_digest(repo, inv_sha, 'sha256:' + '9' * 64)
+
+    def test_fetch_paginated_github_collection_aggregates_past_100_and_enforces_total_count(self):
+        from unittest import mock
+
+        # 1. Default runner invokes `gh api --paginate --slurp` and aggregates multiple pages past 100.
+        page1_jobs = [
+            {'id': 1000 + i, 'name': f'helper-job-{i}', 'status': 'completed',
+             'conclusion': 'success', 'labels': ['ubuntu-latest']}
+            for i in range(100)
+        ]
+        page2_jobs = [
+            {'id': 2001, 'name': 'late-failed-job', 'status': 'completed',
+             'conclusion': 'failure', 'labels': ['ubuntu-latest']},
+            {'id': 2002, 'name': 'helper-job-0', 'status': 'completed',
+             'conclusion': 'success', 'labels': ['ubuntu-latest']},
+        ]
+        slurped_jobs = [
+            {'total_count': 102, 'jobs': page1_jobs},
+            {'total_count': 102, 'jobs': page2_jobs},
+        ]
+        seen_cmds = []
+
+        def fake_check_output(cmd, text=True, timeout=120):
+            seen_cmds.append(cmd)
+            return json.dumps(slurped_jobs)
+
+        with mock.patch.object(ra.subprocess, 'check_output', side_effect=fake_check_output):
+            fetched = ra.fetch_run_attempt_jobs(REPO, 90001, 1)
+
+        self.assertEqual(len(fetched), 102)
+        self.assertEqual(
+            seen_cmds[0],
+            ['gh', 'api', '--paginate', '--slurp', f'repos/{REPO}/actions/runs/90001/attempts/1/jobs?per_page=100'],
+        )
+        # Forged duplicate job on page 2 is caught (never silently dropped past 100!).
+        with self.assertRaisesRegex(ra.AttestationError, 'forged_duplicate_job_name'):
+            ra.verify_producing_jobs({1: fetched}, ['helper-job-0', 'late-failed-job'], 1)
+        # Failed job on page 2 (without duplicate) is caught (never silently dropped past 100!).
+        with self.assertRaisesRegex(ra.AttestationError, 'job_not_successful'):
+            ra.verify_producing_jobs({1: fetched[:-1]}, ['helper-job-0', 'late-failed-job'], 1)
+
+        # 2. Artifacts past 100 entries across multiple pages are aggregated completely.
+        page1_arts = [{'id': 3000 + i, 'name': f'extra-{i}'} for i in range(100)]
+        page2_arts = [{'id': 4001, 'name': 'af-v0.16.0-rc.10-x86_64-unknown-linux-musl.tar.gz'}]
+        arts = ra.fetch_run_artifacts(
+            REPO,
+            90001,
+            api_paginate_slurp=lambda ep: [
+                {'total_count': 101, 'artifacts': page1_arts},
+                {'total_count': 101, 'artifacts': page2_arts},
+            ],
+        )
+        self.assertEqual(len(arts), 101)
+        self.assertEqual(arts[-1]['id'], 4001)
+
+        # 3. Truncated response (len(items) != total_count) fails closed!
+        with self.assertRaisesRegex(ra.AttestationError, 'api_pagination_count_mismatch'):
+            ra.fetch_run_attempt_jobs(
+                REPO, 90001, 1,
+                api_paginate_slurp=lambda ep: [{'total_count': 102, 'jobs': page1_jobs}],
+            )
+
+        # 4. Mid-pagination total_count mutation fails closed!
+        with self.assertRaisesRegex(ra.AttestationError, 'api_pagination_total_count_changed'):
+            ra.fetch_run_artifacts(
+                REPO, 90001,
+                api_paginate_slurp=lambda ep: [
+                    {'total_count': 101, 'artifacts': page1_arts},
+                    {'total_count': 102, 'artifacts': page2_arts},
+                ],
+            )
+
+        # 5. Page-shift duplicate item ID across pages fails closed!
+        with self.assertRaisesRegex(ra.AttestationError, 'api_pagination_duplicate_item_id'):
+            ra.fetch_run_artifacts(
+                REPO, 90001,
+                api_paginate_slurp=lambda ep: [
+                    {'total_count': 2, 'artifacts': [{'id': 500, 'name': 'a'}]},
+                    {'total_count': 2, 'artifacts': [{'id': 500, 'name': 'a'}]},
+                ],
+            )
+
+        # 6. Envelope with mismatched total_count passed directly to verify_producing_jobs fails closed.
+        with self.assertRaisesRegex(ra.AttestationError, 'api_pagination_count_mismatch'):
+            ra.verify_producing_jobs(
+                {1: {'total_count': 102, 'jobs': page1_jobs}},
+                ['helper-job-0'],
+                1,
+            )
+
 class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
     def test_reconcile_and_attest_workflows_enforce_b1_contracts(self):
+        try:
+            import yaml
+        except ImportError:
+            yaml = None
+
         reconcile_yml = (ROOT / '.github/workflows/reconcile-release.yml').read_text(encoding='utf-8')
+        self.assertNotIn('workflow_dispatch:', reconcile_yml, 'reconcile-release must not expose secrets on workflow_dispatch')
+        self.assertIn('environment: release-reconcile', reconcile_yml)
         self.assertIn('workflows: ["CI", "Release"]', reconcile_yml)
         self.assertIn("cron: '*/5 * * * *'", reconcile_yml)
         # Reconcile MUST NOT share release-executor-singleton with release.yml publish/pin jobs!
         self.assertIn('group: release-reconcile-singleton', reconcile_yml)
         self.assertNotIn('group: release-executor-singleton', reconcile_yml)
         self.assertIn('cancel-in-progress: false', reconcile_yml)
+        self.assertIn('AF_RELEASE_APP_PRIVATE_KEY is missing in protected environment release-reconcile', reconcile_yml)
         self.assertIn('scripts/release-queue.py', reconcile_yml)
         self.assertIn('verify-chain', reconcile_yml)
         self.assertIn('reconcile', reconcile_yml)
 
         attest_yml = (ROOT / '.github/workflows/attest-release.yml').read_text(encoding='utf-8')
+        # B1: Strictly workflow_run from main (never workflow_dispatch), least-privilege top-level permissions.
+        self.assertNotIn('workflow_dispatch:', attest_yml)
+        self.assertNotIn('secrets.MINISIGN_SECRET_KEY', attest_yml)
         self.assertIn('workflows: ["CI"]', attest_yml)
         self.assertIn('types: [completed]', attest_yml)
         self.assertIn('github.event.workflow_run.head_repository.full_name == github.repository', attest_yml)
-        self.assertIn('attestations: write', attest_yml)
-        self.assertIn('id-token: write', attest_yml)
-        self.assertIn('pull-requests: read', attest_yml)
         self.assertIn('ref: main', attest_yml)
+
+        # B2: Strict 3-job VM isolation via pure stdlib section checks (always runs even without PyYAML).
+        val_section = attest_yml.split('\n  validate-producer:\n', 1)[1].split('\n  verify-harness:\n', 1)[0]
+        harness_section = attest_yml.split('\n  verify-harness:\n', 1)[1].split('\n  attest:\n', 1)[0]
+        attest_section = attest_yml.split('\n  attest:\n', 1)[1]
+
+        self.assertNotIn('secrets.', val_section)
+        self.assertNotIn('git worktree add', val_section)
+        self.assertNotIn('verify-harness', val_section)
+        self.assertNotIn('id-token:', val_section)
+        self.assertNotIn('attestations:', val_section)
+
+        self.assertIn('needs: [validate-producer]', harness_section)
+        self.assertNotIn('environment:', harness_section)
+        self.assertNotIn('secrets.', harness_section)
+        self.assertNotIn('id-token:', harness_section)
+        self.assertNotIn('attestations:', harness_section)
+        self.assertNotIn('actions:', harness_section)
+        self.assertNotIn('pull-requests:', harness_section)
+        self.assertIn('contents: read', harness_section)
+        self.assertIn('unset ACTIONS_ID_TOKEN_REQUEST_TOKEN', harness_section)
+        self.assertIn('git worktree add', harness_section)
+        self.assertIn('scripts/release-attestation.py verify-harness --cli-root . --root', harness_section)
+
+        self.assertIn('needs: [validate-producer, verify-harness]', attest_section)
+        self.assertIn('environment: release-attestation', attest_section)
+        self.assertNotIn('git worktree add', attest_section, 'signing job must never check out candidate worktree')
+        self.assertNotIn('scripts/release-attestation.py verify-harness', attest_section)
+        self.assertIn('att.verify_candidate_harness_inventory_digest', attest_section)
+
+        # B3: Paginated GitHub API fetches with total_count verification (no raw unpaginated per_page=100 queries).
+        self.assertIn('att.fetch_run_attempt_jobs', attest_section)
+        self.assertIn('att.fetch_run_artifacts', attest_section)
+        self.assertNotIn('/jobs?per_page=100', attest_yml)
+        self.assertNotIn('/artifacts?per_page=100', attest_yml)
+
+        if yaml is not None:
+            reconcile_doc = yaml.safe_load(reconcile_yml)
+            reconcile_on = reconcile_doc.get('on', reconcile_doc.get(True))
+            self.assertNotIn('workflow_dispatch', reconcile_on)
+            self.assertIn('workflow_run', reconcile_on)
+            self.assertIn('schedule', reconcile_on)
+            self.assertEqual(reconcile_doc['jobs']['reconcile'].get('environment'), 'release-reconcile')
+
+            attest_doc = yaml.safe_load(attest_yml)
+            attest_on = attest_doc.get('on', attest_doc.get(True))
+            self.assertEqual(sorted(attest_on.keys()), ['workflow_run'])
+            self.assertEqual(attest_doc['permissions'], {'contents': 'read'})
+            jobs = attest_doc['jobs']
+            self.assertEqual(list(jobs.keys()), ['validate-producer', 'verify-harness', 'attest'])
+            self.assertEqual(jobs['validate-producer']['permissions'], {'contents': 'read', 'actions': 'read'})
+            self.assertIsNone(jobs['validate-producer'].get('environment'))
+            self.assertEqual(jobs['verify-harness']['needs'], ['validate-producer'])
+            self.assertEqual(jobs['verify-harness']['permissions'], {'contents': 'read'})
+            self.assertIsNone(jobs['verify-harness'].get('environment'))
+            self.assertEqual(jobs['attest']['needs'], ['validate-producer', 'verify-harness'])
+            self.assertEqual(jobs['attest'].get('environment'), 'release-attestation')
+            self.assertEqual(jobs['attest']['permissions'], {
+                'contents': 'read',
+                'actions': 'read',
+                'pull-requests': 'read',
+                'attestations': 'write',
+                'id-token': 'write',
+            })
+
         # Producer/orchestration validation MUST precede git fetch, candidate worktree creation, and verify-harness!
         self.assertIn('scripts/release-attestation.py validate-producer', attest_yml)
         self.assertIn('--metadata-only', attest_yml)
@@ -2443,15 +2710,18 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('att.verify_executed_tree_matches_candidate', attest_yml)
         self.assertIn('expected_catalog_sha256=', attest_yml)
         self.assertIn("executed_plan['catalog_sha256'] != plan['catalog_sha256']", attest_yml)
-        # Harness step MUST strip OIDC/token env vars before creating candidate worktree or calling verify-harness!
-        self.assertIn('unset ACTIONS_ID_TOKEN_REQUEST_TOKEN', attest_yml)
-        # MINISIGN_SECRET_KEY MUST be isolated strictly in the final signing step (after issue),
-        # never exported during candidate worktree/harness/issue steps, and key_file MUST be cleaned in EXIT trap!
+        # Dedicated AF_ATTESTATION_SIGNING_KEY MUST be isolated strictly in the final signing step (after issue),
+        # fail closed if missing, support passphrase via --passphrase-env, and clean key_file in EXIT trap!
         sign_split = attest_yml.split('- name: Sign verified attestation statement', 1)
         self.assertEqual(len(sign_split), 2)
         pre_sign, sign_section = sign_split
-        self.assertNotIn('secrets.MINISIGN_SECRET_KEY', pre_sign)
-        self.assertIn('secrets.MINISIGN_SECRET_KEY', sign_section)
+        self.assertNotIn('secrets.AF_ATTESTATION_SIGNING_KEY', pre_sign)
+        self.assertNotIn('secrets.AF_ATTESTATION_SIGNING_PASSPHRASE', pre_sign)
+        self.assertIn('secrets.AF_ATTESTATION_SIGNING_KEY', sign_section)
+        self.assertIn('secrets.AF_ATTESTATION_SIGNING_PASSPHRASE', sign_section)
+        self.assertIn('--passphrase-env AF_ATTESTATION_SIGNING_PASSPHRASE', sign_section)
+        self.assertIn('refusing unsigned attestation', sign_section)
+        self.assertIn('exit 1', sign_section)
         self.assertIn('trap cleanup_key EXIT', sign_section)
         self.assertIn('rm -f "$key_file"', sign_section)
         self.assertIn('scripts/release-attestation.py sign', sign_section)
@@ -2487,11 +2757,17 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('AF_RELEASE_APP_TOKEN', release_yml)
         resolve_section = release_yml.split('\n  resolve:\n', 1)[1].split('\n  check:\n', 1)[0]
         self.assertIn('AF_ATTESTATION_REVOCATION_EPOCH', resolve_section)
+        self.assertIn('AF_ATTESTATION_PUBLIC_KEY', resolve_section)
+        self.assertIn('resolve_attempt: ${{ github.run_attempt }}', resolve_section)
         self.assertIn('Install signature verifier for exact-SHA reuse', resolve_section)
         publish_section = release_yml.split('\n  publish:\n', 1)[1].split('\n  pin:\n', 1)[0]
+        self.assertIn('name: release-test-selection-${{ needs.resolve.outputs.resolve_attempt }}', publish_section)
+        self.assertNotIn('name: release-test-selection-${{ github.run_attempt }}', publish_section)
         self.assertIn('download-verified-artifacts', publish_section)
         self.assertIn('AF_ATTESTATION_REVOCATION_EPOCH', publish_section)
+        self.assertIn('AF_ATTESTATION_PUBLIC_KEY', publish_section)
         self.assertIn('--min-revocation-epoch', publish_section)
+        self.assertNotIn('--public-key crates/af/keys/release.pub', publish_section)
         self.assertNotIn('gh run download "$ATTESTED_RUN_ID"', publish_section)
         self.assertIn('acquire-lease', publish_section)
         self.assertIn('--state Signing', publish_section)
@@ -2523,6 +2799,7 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('--state Qualifying', resolve_sh)
         self.assertIn('intent_id=$intent_id', resolve_sh)
         self.assertIn('AF_RELEASE_APP_TOKEN must not be GITHUB_TOKEN', resolve_sh)
+        self.assertNotIn('crates/af/keys/release.pub', resolve_sh, 'resolve-release.sh must never default attestation verification to release.pub')
 
     def test_pin_release_sh_refuses_github_token_disguised_as_app_token(self):
         script = (ROOT / 'scripts/pin-release.sh').read_text(encoding='utf-8')

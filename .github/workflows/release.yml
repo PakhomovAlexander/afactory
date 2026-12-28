@@ -43,6 +43,7 @@ jobs:
       duplicate_intent_trigger: ${{ steps.resolve.outputs.duplicate_intent_trigger }}
       reuse_attested: ${{ steps.resolve.outputs.reuse_attested }}
       attested_run_id: ${{ steps.resolve.outputs.attested_run_id }}
+      resolve_attempt: ${{ github.run_attempt }}
       build_matrix: ${{ steps.platforms.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,6 +87,7 @@ jobs:
           AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
           AF_ENABLE_EXACT_SHA_REUSE: ${{ vars.AF_ENABLE_EXACT_SHA_REUSE || 'false' }}
           AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
+          AF_ATTESTATION_PUBLIC_KEY: ${{ vars.AF_ATTESTATION_PUBLIC_KEY }}
         run: bash scripts/resolve-release.sh
       - name: Retain immutable release test selection
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -249,7 +251,7 @@ jobs:
         if: needs.resolve.outputs.reuse_attested == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-test-selection-${{ github.run_attempt }}
+          name: release-test-selection-${{ needs.resolve.outputs.resolve_attempt }}
           path: target/release-tests
       - name: Download and verify attested candidate archives (exact-SHA reuse)
         if: needs.resolve.outputs.reuse_attested == 'true'
@@ -260,14 +262,29 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           SOURCE_SHA: ${{ github.sha }}
           AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
+          AF_ATTESTATION_PUBLIC_KEY: ${{ vars.AF_ATTESTATION_PUBLIC_KEY }}
         shell: bash
         run: |
           set -euo pipefail
           [[ -n "$ATTESTED_RUN_ID" ]] || { echo "reuse_attested=true requires attested_run_id" >&2; exit 1; }
+          attest_pubkey=""
+          cleanup_pubkey() {
+            rm -f "$RUNNER_TEMP/attestation.pub"
+          }
+          trap cleanup_pubkey EXIT
+          if [[ -f crates/af/keys/attestation.pub ]]; then
+            attest_pubkey="crates/af/keys/attestation.pub"
+          elif [[ -n "${AF_ATTESTATION_PUBLIC_KEY:-}" ]]; then
+            (umask 077 && printf '%s\n' "$AF_ATTESTATION_PUBLIC_KEY" > "$RUNNER_TEMP/attestation.pub")
+            attest_pubkey="$RUNNER_TEMP/attestation.pub"
+          else
+            echo "reuse_attested=true requires dedicated attestation public key (crates/af/keys/attestation.pub or vars.AF_ATTESTATION_PUBLIC_KEY); refusing release.pub reuse" >&2
+            exit 1
+          fi
           python3 -I scripts/release-attestation.py download-verified-artifacts \
             --attestation target/release-tests/attestation.json \
             --signature target/release-tests/attestation.json.minisig \
-            --public-key crates/af/keys/release.pub \
+            --public-key "$attest_pubkey" \
             --repository "$GH_REPO" \
             --tag "$RELEASE_TAG" \
             --source-sha "$SOURCE_SHA" \

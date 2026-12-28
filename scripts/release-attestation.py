@@ -29,6 +29,7 @@ _tc_spec.loader.exec_module(tc)
 
 ATTESTATION_SCHEMA = 'af.release-validation-attestation/1'
 ATTESTATION_VERIFY_SCHEMA = 'af.release-attestation-verification/1'
+ATTESTATION_TRUSTED_COMMENT_PREFIX = 'af-release-attestation/v1 '
 DEFAULT_ATTESTATION_TTL_HOURS = 24
 DEFAULT_REVOCATION_EPOCH = 1
 ALLOWED_PRODUCER_EVENTS = frozenset({'pull_request', 'merge_group'})
@@ -344,6 +345,8 @@ def is_admitted_platform_runner(labels, platform):
 
 _HARNESS_SCRUB_EXACT = frozenset({
     'MINISIGN_SECRET_KEY',
+    'AF_ATTESTATION_SIGNING_KEY',
+    'AF_ATTESTATION_SIGNING_PASSPHRASE',
     'GH_TOKEN',
     'GITHUB_TOKEN',
     'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
@@ -358,8 +361,10 @@ _HARNESS_SCRUB_SUFFIXES = (
     '_SECRET',
     '_SECRET_KEY',
     '_PRIVATE_KEY',
+    '_SIGNING_KEY',
     '_TOKEN',
     '_PASSWORD',
+    '_PASSPHRASE',
 )
 
 
@@ -409,6 +414,154 @@ def verify_exact_harness(root=ROOT, *, pr_base=None, cli_root=None):
     return normalized
 
 
+def verify_candidate_harness_inventory_digest(repo_root, candidate_sha, expected_harness_digest):
+    """Cross-check harness_digest purely from candidate's committed inventory.json git blob."""
+    if not _is_git_sha(candidate_sha):
+        raise AttestationError(f'invalid candidate_sha for harness inventory check: {candidate_sha!r}')
+    if not _is_sha256_digest(expected_harness_digest):
+        raise AttestationError(f'invalid expected_harness_digest: {expected_harness_digest!r}')
+    inv_path = 'fixtures/performance/kernel-measure/inventory.json'
+    try:
+        raw = subprocess.check_output(
+            ['git', 'show', f'{candidate_sha}:{inv_path}'],
+            cwd=repo_root,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or '').strip()
+        raise AttestationError(
+            f'missing_candidate_harness_inventory: cannot read {inv_path} at {candidate_sha}: {detail}'
+        ) from None
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise AttestationError(f'invalid_candidate_harness_inventory: {error}') from None
+    if not isinstance(doc, dict) or doc.get('schema') != 'af.perf-kernel-inventory/1':
+        raise AttestationError('invalid_candidate_harness_inventory: unexpected schema')
+    actual = doc.get('harness_digest')
+    if not _is_sha256_digest(actual) or actual != expected_harness_digest:
+        raise AttestationError(
+            f'candidate_harness_inventory_mismatch: committed inventory {actual!r} '
+            f'!= verified harness_digest {expected_harness_digest!r}'
+        )
+    return actual
+
+
+def _unwrap_collection(raw, items_key, label):
+    """Accept either a plain list or a {total_count, <items_key>} page envelope; fail closed on mismatch."""
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        items = raw.get(items_key)
+        total = raw.get('total_count')
+        if not isinstance(items, list):
+            raise AttestationError(f'{label} must contain a list under {items_key!r}')
+        if type(total) is not int or total < 0:
+            raise AttestationError(f'{label} missing non-negative integer total_count')
+        if len(items) != total:
+            raise AttestationError(
+                f'api_pagination_count_mismatch: {label} has {len(items)} {items_key}, '
+                f'expected total_count={total}'
+            )
+        return items
+    raise AttestationError(f'{label} must be a list')
+
+
+def fetch_paginated_github_collection(endpoint, items_key, *, api_paginate_slurp=None):
+    """Fetch all pages of a GitHub Actions collection via `gh api --paginate --slurp` and assert total_count."""
+    if not isinstance(endpoint, str) or not endpoint:
+        raise AttestationError(f'invalid API endpoint: {endpoint!r}')
+    if not isinstance(items_key, str) or not items_key:
+        raise AttestationError(f'invalid items_key: {items_key!r}')
+
+    def default_paginate_slurp(ep):
+        raw = subprocess.check_output(
+            ['gh', 'api', '--paginate', '--slurp', ep],
+            text=True,
+            timeout=120,
+        )
+        return json.loads(raw)
+
+    fetch = api_paginate_slurp or default_paginate_slurp
+    pages = fetch(endpoint)
+    if not isinstance(pages, list) or not pages:
+        raise AttestationError(f'api_pagination_empty_response: {endpoint} returned no pages')
+
+    expected_total = None
+    items = []
+    seen_ids = set()
+    for page_index, page in enumerate(pages, start=1):
+        if not isinstance(page, dict):
+            raise AttestationError(
+                f'api_pagination_malformed_page: {endpoint} page {page_index} is not an object'
+            )
+        total = page.get('total_count')
+        if type(total) is not int or total < 0:
+            raise AttestationError(
+                f'api_pagination_missing_total_count: {endpoint} page {page_index} total_count={total!r}'
+            )
+        if expected_total is None:
+            expected_total = total
+        elif total != expected_total:
+            raise AttestationError(
+                f'api_pagination_total_count_changed: {endpoint} page {page_index} reported '
+                f'total_count={total}, previously {expected_total}'
+            )
+        page_items = page.get(items_key)
+        if not isinstance(page_items, list):
+            raise AttestationError(
+                f'api_pagination_malformed_items: {endpoint} page {page_index} missing list {items_key!r}'
+            )
+        for item in page_items:
+            if not isinstance(item, dict):
+                raise AttestationError(
+                    f'api_pagination_malformed_item: {endpoint} page {page_index} has non-object entry'
+                )
+            item_id = item.get('id')
+            if item_id is not None:
+                if item_id in seen_ids:
+                    raise AttestationError(
+                        f'api_pagination_duplicate_item_id: {endpoint} returned duplicate {items_key} id={item_id!r}'
+                    )
+                seen_ids.add(item_id)
+            items.append(item)
+
+    if len(items) != expected_total:
+        raise AttestationError(
+            f'api_pagination_count_mismatch: {endpoint} returned {len(items)} {items_key}, '
+            f'expected total_count={expected_total}'
+        )
+    return items
+
+
+def fetch_run_attempt_jobs(repository, run_id, attempt, *, api_paginate_slurp=None):
+    """Fetch complete paginated jobs for a specific run attempt and assert total_count."""
+    if not _is_repo(repository):
+        raise AttestationError(f'invalid repository: {repository!r}')
+    if type(run_id) is not int or run_id < 1:
+        raise AttestationError(f'invalid run_id: {run_id!r}')
+    if type(attempt) is not int or attempt < 1:
+        raise AttestationError(f'invalid attempt: {attempt!r}')
+    endpoint = f'repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100'
+    return fetch_paginated_github_collection(
+        endpoint, 'jobs', api_paginate_slurp=api_paginate_slurp
+    )
+
+
+def fetch_run_artifacts(repository, run_id, *, api_paginate_slurp=None):
+    """Fetch complete paginated artifacts for a workflow run and assert total_count."""
+    if not _is_repo(repository):
+        raise AttestationError(f'invalid repository: {repository!r}')
+    if type(run_id) is not int or run_id < 1:
+        raise AttestationError(f'invalid run_id: {run_id!r}')
+    endpoint = f'repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100'
+    return fetch_paginated_github_collection(
+        endpoint, 'artifacts', api_paginate_slurp=api_paginate_slurp
+    )
+
+
 def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_targets, selected_classes,
                                *, required_platforms=tc.REQUIRED_RELEASE_PLATFORMS):
     """Derive complete required job names, target->job_id map, and verified platform matrix.
@@ -433,11 +586,10 @@ def derive_producer_job_inputs(jobs_by_attempt, current_attempt, required_target
     observed_by_name = {}
     latest_by_name = {}
     for attempt in range(1, current_attempt + 1):
-        jobs = jobs_by_attempt.get(attempt)
-        if jobs is None:
-            jobs = jobs_by_attempt.get(str(attempt), [])
-        if not isinstance(jobs, list):
-            raise AttestationError(f'jobs list for attempt {attempt} must be a list')
+        raw_jobs = jobs_by_attempt.get(attempt)
+        if raw_jobs is None:
+            raw_jobs = jobs_by_attempt.get(str(attempt), [])
+        jobs = _unwrap_collection(raw_jobs, 'jobs', f'jobs list for attempt {attempt}')
         for job in jobs:
             if not isinstance(job, dict) or not isinstance(job.get('name'), str) or not job['name']:
                 raise AttestationError(f'malformed job entry in attempt {attempt}')
@@ -666,9 +818,10 @@ def extract_executed_validation_plan(artifacts_metadata, jobs_by_attempt, run_id
     """Load and verify the immutable `validation-plan-{attempt}` artifact executed by CI."""
     resolve_attempt = None
     for attempt in range(1, current_attempt + 1):
-        jobs = jobs_by_attempt.get(attempt)
-        if jobs is None:
-            jobs = jobs_by_attempt.get(str(attempt), [])
+        raw_jobs = jobs_by_attempt.get(attempt)
+        if raw_jobs is None:
+            raw_jobs = jobs_by_attempt.get(str(attempt), [])
+        jobs = _unwrap_collection(raw_jobs, 'jobs', f'jobs list for attempt {attempt}')
         for job in jobs:
             if not isinstance(job, dict):
                 continue
@@ -680,8 +833,9 @@ def extract_executed_validation_plan(artifacts_metadata, jobs_by_attempt, run_id
         raise AttestationError('missing_resolve_job: producing run has no successful validation resolve job')
 
     expected_artifact_name = f'validation-plan-{resolve_attempt}'
+    artifacts_list = _unwrap_collection(artifacts_metadata, 'artifacts', 'artifacts_metadata')
     matches = []
-    for artifact in artifacts_metadata:
+    for artifact in artifacts_list:
         if not isinstance(artifact, dict) or artifact.get('name') != expected_artifact_name:
             continue
         if artifact.get('expired'):
@@ -1080,11 +1234,10 @@ def verify_producing_jobs(jobs_by_attempt, required_job_names, current_attempt):
     # Check every attempt 1..=current_attempt for duplicate/forged same-name jobs
     latest_by_name = {}
     for attempt in range(1, current_attempt + 1):
-        jobs = jobs_by_attempt.get(attempt)
-        if jobs is None:
-            jobs = jobs_by_attempt.get(str(attempt), [])
-        if not isinstance(jobs, list):
-            raise AttestationError(f'jobs list for attempt {attempt} must be a list')
+        raw_jobs = jobs_by_attempt.get(attempt)
+        if raw_jobs is None:
+            raw_jobs = jobs_by_attempt.get(str(attempt), [])
+        jobs = _unwrap_collection(raw_jobs, 'jobs', f'jobs list for attempt {attempt}')
         counts = Counter(j.get('name') for j in jobs if isinstance(j, dict))
         duplicates = sorted(name for name, cnt in counts.items() if cnt > 1)
         if duplicates:
@@ -1221,10 +1374,9 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
     # Authenticate target artifacts: unique, unexpired, owned by this exact run_id and head_sha
     tag = 'v' + version
     expected_names = {f'af-{tag}-{target}.tar.gz': target for target in sorted(set(required_targets))}
-    if not isinstance(artifacts_metadata, list):
-        raise AttestationError('artifacts_metadata must be a list')
+    artifacts_list = _unwrap_collection(artifacts_metadata, 'artifacts', 'artifacts_metadata')
     matched = {}
-    for artifact in artifacts_metadata:
+    for artifact in artifacts_list:
         if not isinstance(artifact, dict):
             continue
         name = artifact.get('name')
@@ -1309,13 +1461,40 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
     return run_id, run_attempt, event, verified_artifacts
 
 
-def sign_attestation_file(attestation_path, secret_key_path, *, sig_path=None, trusted_comment=None):
+def _extract_minisign_public_key_b64(public_key_path):
+    """Extract the single base64 public key line from a minisign .pub file (1-line or 2-line)."""
+    path = Path(public_key_path)
+    if not path.is_file():
+        raise AttestationError(f'attestation public key not found: {path}')
+    lines = [line.strip() for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    key_lines = [line for line in lines if not line.startswith('untrusted comment:')]
+    if len(key_lines) != 1:
+        raise AttestationError(f'malformed minisign public key file: {path}')
+    return key_lines[0]
+
+
+def sign_attestation_file(attestation_path, secret_key_path, *, sig_path=None,
+                          trusted_comment=None, passphrase=None):
     attestation_path = Path(attestation_path)
     sig_path = Path(sig_path) if sig_path else Path(str(attestation_path) + '.minisig')
-    comment = trusted_comment or f'af-release-attestation {attestation_path.name}'
+    comment = trusted_comment or f'{ATTESTATION_TRUSTED_COMMENT_PREFIX}{attestation_path.name}'
+    if not isinstance(comment, str) or not comment.startswith(ATTESTATION_TRUSTED_COMMENT_PREFIX):
+        raise AttestationError(
+            f'invalid_attestation_trusted_comment: trusted comment must start with '
+            f'{ATTESTATION_TRUSTED_COMMENT_PREFIX!r}'
+        )
+    if any(ch in comment for ch in ('\n', '\r', '\0')):
+        raise AttestationError('invalid_attestation_trusted_comment: control characters forbidden')
+    if passphrase is not None:
+        if not isinstance(passphrase, str) or any(ch in passphrase for ch in ('\n', '\r', '\0')):
+            raise AttestationError('invalid minisign passphrase')
+        stdin_text = (passphrase + '\n') if passphrase else ''
+    else:
+        stdin_text = ''
     proc = subprocess.run(
-        ['minisign', '-S', '-W', '-s', str(secret_key_path),
+        ['minisign', '-S', '-s', str(secret_key_path),
          '-m', str(attestation_path), '-x', str(sig_path), '-t', comment],
+        input=stdin_text,
         capture_output=True,
         text=True,
         timeout=30,
@@ -1325,18 +1504,26 @@ def sign_attestation_file(attestation_path, secret_key_path, *, sig_path=None, t
     return sig_path
 
 
-def verify_attestation_signature(attestation_path, public_key_path, sig_path=None):
+def verify_attestation_signature(attestation_path, public_key_path, sig_path=None, *,
+                                 expected_trusted_comment_prefix=ATTESTATION_TRUSTED_COMMENT_PREFIX,
+                                 forbidden_public_key_path=None):
     attestation_path = Path(attestation_path)
     sig_path = Path(sig_path) if sig_path else Path(str(attestation_path) + '.minisig')
     if not attestation_path.is_file():
         raise AttestationError(f'attestation file not found: {attestation_path}')
     if not sig_path.is_file():
         raise AttestationError(f'attestation signature file not found: {sig_path}')
-    if not Path(public_key_path).is_file():
-        raise AttestationError(f'attestation public key not found: {public_key_path}')
+    pubkey_b64 = _extract_minisign_public_key_b64(public_key_path)
+    if forbidden_public_key_path is not None and Path(forbidden_public_key_path).is_file():
+        forbidden_b64 = _extract_minisign_public_key_b64(forbidden_public_key_path)
+        if pubkey_b64 == forbidden_b64:
+            raise AttestationError(
+                'forbidden_shared_release_key: attestation public key must be distinct from '
+                f'production release signing key ({forbidden_public_key_path})'
+            )
     proc = subprocess.run(
-        ['minisign', '-V', '-q', '-m', str(attestation_path),
-         '-x', str(sig_path), '-p', str(public_key_path)],
+        ['minisign', '-V', '-Q', '-m', str(attestation_path),
+         '-x', str(sig_path), '-P', pubkey_b64],
         capture_output=True,
         text=True,
         timeout=30,
@@ -1345,6 +1532,13 @@ def verify_attestation_signature(attestation_path, public_key_path, sig_path=Non
         raise AttestationError(
             f'invalid_attestation_signature: {proc.stderr.strip() or proc.stdout.strip()}'
         )
+    verified_comment = proc.stdout.strip()
+    if expected_trusted_comment_prefix:
+        if not verified_comment.startswith(expected_trusted_comment_prefix):
+            raise AttestationError(
+                f'attestation_trusted_comment_domain_mismatch: expected trusted comment prefix '
+                f'{expected_trusted_comment_prefix!r}, got {verified_comment!r}'
+            )
     return True
 
 
@@ -1610,7 +1804,13 @@ def download_verified_artifacts(*, attestation_path, signature_path, public_key_
     if type(min_revocation_epoch) is not int or min_revocation_epoch < 1:
         raise AttestationError(f'invalid min_revocation_epoch: {min_revocation_epoch!r}')
 
-    verify_attestation_signature(attestation_path, public_key_path, signature_path)
+    release_pub = Path(repo_root) / 'crates/af/keys/release.pub'
+    verify_attestation_signature(
+        attestation_path,
+        public_key_path,
+        signature_path,
+        forbidden_public_key_path=release_pub if release_pub.is_file() else None,
+    )
     statement = validate_attestation_structure(
         json.loads(Path(attestation_path).read_text(encoding='utf-8'))
     )
@@ -1764,11 +1964,13 @@ def main(argv=None):
     iss.add_argument('--revocation-epoch', type=int, default=DEFAULT_REVOCATION_EPOCH)
     iss.add_argument('--ttl-hours', type=int, default=DEFAULT_ATTESTATION_TTL_HOURS)
     iss.add_argument('--minisign-key', default='')
+    iss.add_argument('--passphrase-env', default='')
     iss.add_argument('--output', required=True)
 
     sgn = sub.add_parser('sign')
     sgn.add_argument('--attestation', required=True)
     sgn.add_argument('--minisign-key', required=True)
+    sgn.add_argument('--passphrase-env', default='')
     sgn.add_argument('--signature-output', default='')
 
     ver = sub.add_parser('verify')
@@ -1859,8 +2061,12 @@ def main(argv=None):
         att_path = Path(args.attestation)
         statement = json.loads(att_path.read_text(encoding='utf-8'))
         validate_attestation_structure(statement)
+        passphrase = os.environ.get(args.passphrase_env) if args.passphrase_env else None
         sig_path = sign_attestation_file(
-            att_path, args.minisign_key, sig_path=args.signature_output or None
+            att_path,
+            args.minisign_key,
+            sig_path=args.signature_output or None,
+            passphrase=passphrase,
         )
         print(json.dumps({'attestation': str(att_path), 'signature': str(sig_path)}, sort_keys=True))
         return 0
@@ -1897,13 +2103,20 @@ def main(argv=None):
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(canonical_json_bytes(statement))
         if args.minisign_key:
-            sign_attestation_file(out_path, args.minisign_key)
+            passphrase = os.environ.get(args.passphrase_env) if args.passphrase_env else None
+            sign_attestation_file(out_path, args.minisign_key, passphrase=passphrase)
         print(json.dumps(statement, indent=2, sort_keys=True))
         return 0
 
     if args.command == 'verify':
         try:
-            verify_attestation_signature(args.attestation, args.public_key, args.signature)
+            release_pub = Path(args.repo_root) / 'crates/af/keys/release.pub'
+            verify_attestation_signature(
+                args.attestation,
+                args.public_key,
+                args.signature,
+                forbidden_public_key_path=release_pub if release_pub.is_file() else None,
+            )
             statement = json.loads(Path(args.attestation).read_text(encoding='utf-8'))
             tag_binding = json.loads(Path(args.remote_tag_binding).read_text(encoding='utf-8'))
             final_plan = json.loads(Path(args.final_tagged_plan).read_text(encoding='utf-8'))

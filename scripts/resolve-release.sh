@@ -194,20 +194,33 @@ if [[ -n "$tag" && "$duplicate_intent_trigger" != "true" &&
       -n "${AF_RELEASE_ATTESTATION_FILE:-}" && -n "${AF_RELEASE_ATTESTATION_SIG:-}" &&
       -n "${AF_RELEASE_TAG_BINDING_FILE:-}" ]]; then
   attest_script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release-attestation.py"
-  attest_out="$(mktemp)"
-  python3 -I "$attest_script" verify \
-    --attestation "$AF_RELEASE_ATTESTATION_FILE" \
-    --signature "$AF_RELEASE_ATTESTATION_SIG" \
-    --public-key "${AF_RELEASE_ATTESTATION_PUBKEY:-crates/af/keys/release.pub}" \
-    --remote-tag-binding "$AF_RELEASE_TAG_BINDING_FILE" \
-    --final-tagged-plan target/release-tests/plan.json \
-    --repository "${GH_REPO:-${GITHUB_REPOSITORY:-}}" \
-    --trusted-orchestration-sha "${AF_TRUSTED_ORCHESTRATION_SHA:-$head}" \
-    --min-revocation-epoch "${AF_ATTESTATION_REVOCATION_EPOCH:-1}" \
-    --github-output "$attest_out" >/dev/null || true
-  reuse_attested="$(sed -n 's/^reuse_attested=//p' "$attest_out" | tail -1)"
-  attested_run_id="$(sed -n 's/^attested_run_id=//p' "$attest_out" | tail -1)"
-  rm -f "$attest_out"
+  attest_pubkey="${AF_RELEASE_ATTESTATION_PUBKEY:-}"
+  attest_pubkey_tmp=""
+  if [[ -z "$attest_pubkey" && -f crates/af/keys/attestation.pub ]]; then
+    attest_pubkey="crates/af/keys/attestation.pub"
+  elif [[ -z "$attest_pubkey" && -n "${AF_ATTESTATION_PUBLIC_KEY:-}" ]]; then
+    attest_pubkey_tmp="$(mktemp)"
+    chmod 600 "$attest_pubkey_tmp"
+    printf '%s\n' "$AF_ATTESTATION_PUBLIC_KEY" > "$attest_pubkey_tmp"
+    attest_pubkey="$attest_pubkey_tmp"
+  fi
+  if [[ -n "$attest_pubkey" ]]; then
+    attest_out="$(mktemp)"
+    python3 -I "$attest_script" verify \
+      --attestation "$AF_RELEASE_ATTESTATION_FILE" \
+      --signature "$AF_RELEASE_ATTESTATION_SIG" \
+      --public-key "$attest_pubkey" \
+      --remote-tag-binding "$AF_RELEASE_TAG_BINDING_FILE" \
+      --final-tagged-plan target/release-tests/plan.json \
+      --repository "${GH_REPO:-${GITHUB_REPOSITORY:-}}" \
+      --trusted-orchestration-sha "${AF_TRUSTED_ORCHESTRATION_SHA:-$head}" \
+      --min-revocation-epoch "${AF_ATTESTATION_REVOCATION_EPOCH:-1}" \
+      --github-output "$attest_out" >/dev/null || true
+    reuse_attested="$(sed -n 's/^reuse_attested=//p' "$attest_out" | tail -1)"
+    attested_run_id="$(sed -n 's/^attested_run_id=//p' "$attest_out" | tail -1)"
+    rm -f "$attest_out"
+  fi
+  [[ -n "$attest_pubkey_tmp" ]] && rm -f "$attest_pubkey_tmp"
   if [[ "$reuse_attested" == "true" ]]; then
     [[ "$AF_RELEASE_ATTESTATION_FILE" -ef target/release-tests/attestation.json ]] || \
       cp -f "$AF_RELEASE_ATTESTATION_FILE" target/release-tests/attestation.json

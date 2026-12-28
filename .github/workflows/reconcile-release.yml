@@ -11,12 +11,6 @@ on:
     types: [completed]
   schedule:
     - cron: '*/5 * * * *'
-  workflow_dispatch:
-    inputs:
-      stalled_threshold_seconds:
-        description: Seconds before an unstarted release trigger is flagged stalled
-        type: string
-        default: '120'
 
 permissions:
   contents: read
@@ -29,9 +23,8 @@ concurrency:
 jobs:
   reconcile:
     name: reconcile durable release queue
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true'
+    if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true'
+    environment: release-reconcile
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -56,10 +49,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ -n "$AF_RELEASE_APP_PRIVATE_KEY" ]]; then
-            python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
-              --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+          if [[ -z "${AF_RELEASE_APP_PRIVATE_KEY:-}" ]]; then
+            echo "reconcile-release: AF_RELEASE_APP_ID is configured but AF_RELEASE_APP_PRIVATE_KEY is missing in protected environment release-reconcile" >&2
+            exit 1
           fi
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+            --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
       - name: Verify durable state commit parent chain
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
@@ -71,7 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
           GH_REPO: ${{ github.repository }}
-          STALLED_THRESHOLD: ${{ inputs.stalled_threshold_seconds || '120' }}
+          STALLED_THRESHOLD: ${{ vars.AF_RELEASE_STALLED_THRESHOLD_SECONDS || '120' }}
         run: |
           set -euo pipefail
           mkdir -p target/release-queue
