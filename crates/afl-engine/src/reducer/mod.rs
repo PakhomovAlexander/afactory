@@ -225,12 +225,6 @@ impl Program {
                     .join("\n"),
             )
         })?;
-        let ops = &compilation.ir.opcodes;
-        // A branch or match used as an expression is a pure block, which the parser keeps free
-        // of cleanups, so every cleanup is a top-level opcode.
-        for cleanup in ops.iter().filter(|op| op.op == "cleanup") {
-            check_cleanup_ancestry(&cleanup.path, ops.iter().map(Step::from))?;
-        }
         Ok(Self {
             ir: compilation.ir,
             closure_digest: source.closure_digest().into(),
@@ -1471,7 +1465,7 @@ impl Reducer<'_> {
                 continue;
             }
             if step.opcode == "cleanup" {
-                // Binding replay can evaluate IR supplied outside Program compilation.
+                // The compiler refuses these, but binding replay can evaluate IR from elsewhere.
                 if self.replay.is_some() {
                     check_cleanup_ancestry(step.path, ops.iter().copied())?;
                 }
@@ -2436,7 +2430,7 @@ mod checkpoint_tests {
     }
 
     #[test]
-    fn cleanup_compilation_refuses_unsupported_ancestors() {
+    fn cleanup_ancestry_refuses_unsupported_ancestors() {
         let cleanup = teardown_op("outer/arm/cleanup", "cleanup", json!({"on": "always"}));
         for enclosing in [
             "revise",

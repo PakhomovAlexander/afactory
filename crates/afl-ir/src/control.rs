@@ -1366,6 +1366,7 @@ workflow w {{
         let source = workflow(body);
         let err = crate::compile("cleanup.afl", &source).err().unwrap();
         assert_eq!(err.diagnostics[0].code, "E0301");
+        assert!(err.diagnostics[0].message.contains("cleanup is only"));
     }
 
     #[test]
@@ -1380,6 +1381,33 @@ workflow w {{
         assert_misplaced_cleanup(
             "cleanup(on: always) { cleanup(on: always) { let witness = true } }",
         );
+    }
+
+    #[test]
+    fn cleanup_in_loop_is_rejected() {
+        assert_misplaced_cleanup(
+            "inputs { items: List<Text> }
+  step seen = for_each item in in.items with (max_items: 4) {
+    cleanup(on: always) { let witness = true }
+    emit item
+  }",
+        );
+    }
+
+    #[test]
+    fn cleanup_in_subflow_is_rejected() {
+        let source = workflow("step seen = call inner()").replace(
+            "afl 1\n",
+            "afl 1
+subflow inner() -> Bool {
+  cleanup(on: always) { let witness = true }
+  emit true
+}
+",
+        );
+        let err = crate::compile("cleanup.afl", &source).err().unwrap();
+        assert_eq!(err.diagnostics[0].code, "E0301");
+        assert!(err.diagnostics[0].message.contains("cleanup is only"));
     }
 
     #[test]
