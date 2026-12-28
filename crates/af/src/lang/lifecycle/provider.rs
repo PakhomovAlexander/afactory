@@ -546,7 +546,9 @@ fn check_host_file(path: &Path) -> Result<()> {
     super::host::require_canonical(path, "AFL provider authority file")?;
     #[cfg(not(test))]
     super::host::check_root_directories(path)?;
-    let metadata = super::open_regular(path)?.metadata().map_err(refused)?;
+    let metadata = super::open_regular(path)?
+        .metadata()
+        .map_err(super::io_failure)?;
     if !cfg!(test) && metadata.uid() != 0 {
         return Err(refused(format!(
             "AFL provider authority requires host-controlled private files: '{}' is owned by uid {}, expected uid 0",
@@ -684,6 +686,7 @@ impl ProviderWorkerHandler<'_> {
                     .and_then(|transport| transport.with_invocation(identity, mode))
                     .map_err(|error| error.to_string())?,
                 fence,
+                &context::Preparation::new(),
             )
             .map(|(value, usage)| (value, usage.map(Into::into)))
             .map_err(|error| match error {
@@ -795,72 +798,75 @@ impl Adapter for ProviderAdapter<'_> {
         call: &Call<'_>,
         effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let start = Instant::now();
-        let mut arguments = call.arguments.clone();
-        arguments["model"] = Value::String(self.settings.model.clone());
-        let deadline = start
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
-        if self.config.model_route().is_some() {
-            arguments["effort"] = Value::String(self.settings.reasoning_effort.clone());
-        }
-        if let Some(target) = call.pool_target.as_ref()
-            && target.dispatch_mode == afl_engine::pool::PoolDispatchMode::Remote
-        {
-            if self.config.codex_implementer.is_none() {
-                if let Some(route) = &self.config.pi {
-                    route.prepare_context(
-                        &mut arguments,
-                        self.config.max_request_bytes,
-                        self.local_git.as_ref(),
-                    )?;
-                } else if self.config.has_declared_context(call.arguments) {
-                    context::prepare(
-                        self.config.codex_artifact_directory.as_deref(),
-                        &mut arguments,
-                        self.config.max_request_bytes,
-                        self.local_git.as_ref(),
-                    )?;
-                }
-                self.materialize_memory_context(call, &mut arguments)?;
-                let output = self.output_tokens(call)?;
-                if self.config.model_route().is_some() {
-                    arguments["max_output_tokens"] = Value::from(output);
-                }
+        context::prepare_then_run(call.cancellation, |preparation| {
+            let start = Instant::now();
+            let mut arguments = call.arguments.clone();
+            arguments["model"] = Value::String(self.settings.model.clone());
+            let deadline = start
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?;
+            if self.config.model_route().is_some() {
+                arguments["effort"] = Value::String(self.settings.reasoning_effort.clone());
             }
-            let (value, usage) = afl_engine::pool::dispatch_remote_pool_call_with_usage(
-                target,
-                call,
-                effect,
-                Some(arguments),
-            )?;
-            return Ok((value, usage.map(Into::into)));
-        }
-        if let Some(implementer) = &self.config.codex_implementer {
-            return implementer.dispatch(self, call, arguments, deadline);
-        }
-        if let Some(cli) = &self.config.kimi_cli {
-            return cli.dispatch(self, call, arguments, deadline);
-        }
-        if let Some(route) = &self.config.pi {
-            route.prepare_context(
-                &mut arguments,
-                self.config.max_request_bytes,
-                self.local_git.as_ref(),
-            )?;
-        } else if self.config.has_declared_context(call.arguments) {
-            context::prepare(
-                self.config.codex_artifact_directory.as_deref(),
-                &mut arguments,
-                self.config.max_request_bytes,
-                self.local_git.as_ref(),
-            )?;
-        }
-        let output = self.output_tokens(call)?;
-        if self.config.model_route().is_some() {
-            arguments["max_output_tokens"] = Value::from(output);
-        }
-        self.turn(call, arguments, deadline, output, None)
+            if let Some(target) = call.pool_target.as_ref()
+                && target.dispatch_mode == afl_engine::pool::PoolDispatchMode::Remote
+            {
+                if self.config.codex_implementer.is_none() {
+                    if let Some(route) = &self.config.pi {
+                        route.prepare_context(
+                            &mut arguments,
+                            self.config.max_request_bytes,
+                            self.local_git.as_ref(),
+                        )?;
+                    } else if self.config.has_declared_context(call.arguments) {
+                        context::prepare(
+                            self.config.codex_artifact_directory.as_deref(),
+                            &mut arguments,
+                            self.config.max_request_bytes,
+                            self.local_git.as_ref(),
+                        )?;
+                    }
+                    self.materialize_memory_context(call, &mut arguments)?;
+                    let output = self.output_tokens(call)?;
+                    if self.config.model_route().is_some() {
+                        arguments["max_output_tokens"] = Value::from(output);
+                    }
+                }
+                preparation.finish();
+                let (value, usage) = afl_engine::pool::dispatch_remote_pool_call_with_usage(
+                    target,
+                    call,
+                    effect,
+                    Some(arguments),
+                )?;
+                return Ok((value, usage.map(Into::into)));
+            }
+            if let Some(implementer) = &self.config.codex_implementer {
+                return implementer.dispatch(self, call, arguments, deadline, preparation);
+            }
+            if let Some(cli) = &self.config.kimi_cli {
+                return cli.dispatch(self, call, arguments, deadline, preparation);
+            }
+            if let Some(route) = &self.config.pi {
+                route.prepare_context(
+                    &mut arguments,
+                    self.config.max_request_bytes,
+                    self.local_git.as_ref(),
+                )?;
+            } else if self.config.has_declared_context(call.arguments) {
+                context::prepare(
+                    self.config.codex_artifact_directory.as_deref(),
+                    &mut arguments,
+                    self.config.max_request_bytes,
+                    self.local_git.as_ref(),
+                )?;
+            }
+            let output = self.output_tokens(call)?;
+            if self.config.model_route().is_some() {
+                arguments["max_output_tokens"] = Value::from(output);
+            }
+            self.turn(call, arguments, deadline, output, None, preparation)
+        })
     }
 
     fn reconcile(
@@ -961,6 +967,7 @@ impl ProviderAdapter<'_> {
         deadline: Instant,
         max_output_tokens: u32,
         result_schema: Option<&Value>,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let https = self.https()?;
         call.with_local_worker_fence_usage(|fence| {
@@ -972,6 +979,7 @@ impl ProviderAdapter<'_> {
                 result_schema,
                 https,
                 fence,
+                preparation,
             )
         })
     }
@@ -986,6 +994,7 @@ impl ProviderAdapter<'_> {
         result_schema: Option<&Value>,
         mut https: HttpsInference,
         fence: Option<&af_connector::WorkerFence>,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         self.materialize_memory_context(call, &mut arguments)?;
         let schema = result_schema.unwrap_or(&self.config.harness.result_schema);
@@ -1026,7 +1035,9 @@ impl ProviderAdapter<'_> {
                     turns,
                     call.pin.ceiling,
                     hard_cap,
-                )?;
+                )
+                // The limits of one call are pinned, so no resume can make this prompt fit.
+                .map_err(|_| context::not_dispatched(Error::InvalidArguments))?;
                 Ok::<_, reducer::Error>((input_limit, body))
             })
             .transpose()?;
@@ -1049,6 +1060,7 @@ impl ProviderAdapter<'_> {
             timeout: deadline.saturating_duration_since(Instant::now()),
             cancellation: call.cancellation,
         };
+        preparation.finish();
         if let Some((route, (input_limit, expected_body))) =
             self.config.model_route().zip(preflight)
         {

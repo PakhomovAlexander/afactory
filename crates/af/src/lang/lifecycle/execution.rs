@@ -1512,6 +1512,13 @@ impl BenchHarnessAdapter<'_> {
             local_git::verify_program(&self.git).map_err(|error| {
                 benchmark_file_error(error, "invalid benchmark Git executable", false)
             })?;
+            let directory = self
+                .artifact_directory
+                .as_ref()
+                .ok_or(reducer::Error::Invalid(
+                    "missing benchmark artifact directory",
+                ))?;
+            benchmark_directory(directory, "invalid benchmark artifact directory")?;
             // A failed or interrupted Git process does not prove a refusal.
             *started = true;
             let (commit, tree, pack) = af_source_git::Repo::open(&repo, Path::new("/dev/null"))

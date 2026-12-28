@@ -102,6 +102,8 @@ impl Configuration {
     }
 
     fn overlay(&self, scratch: &Path, base: String, pack: String) -> reducer::Result<Overlay> {
+        let scratch =
+            host::canonicalize(scratch).map_err(|error| binding_error(io_failure(error)))?;
         Ok(Overlay::new(
             OverlayScope {
                 base_tree_ref: pack,
@@ -109,7 +111,7 @@ impl Configuration {
                 changed_paths: self.changed_paths.clone(),
             },
             self.git.clone(),
-            scratch.to_owned(),
+            scratch,
             BTreeMap::new(),
             [],
         )?)
@@ -216,7 +218,10 @@ impl LocalGit<'_> {
             .state
             .object(&self.artifacts().kind("origin"), parsed.digest)?;
         if record_exists(&path)? {
-            read_bounded(&path, MAX_TREE).map(|_| ())
+            if read(&path, MAX_TREE)? != record {
+                return Err(refused("conflicting RepoTree origin attestation"));
+            }
+            Ok(())
         } else {
             host::write_new(&path, &record)
         }

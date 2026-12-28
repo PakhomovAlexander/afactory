@@ -1,6 +1,11 @@
 //! Resolve declared read-only context before a signed inference turn.
 
-use std::{io::Read, path::Path};
+use std::{
+    cell::Cell,
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use af_connector::Error;
 #[cfg(test)]
@@ -31,16 +36,67 @@ pub(super) fn check_artifact_directory(directory: &Path) -> super::Result<()> {
     Ok(())
 }
 
+/// Whether a preparation step stopped without a verdict: it was interrupted, or a tool or the
+/// confinement of the host failed. Such an error keeps the call unresolved.
+pub(super) fn undecided(error: &reducer::Error) -> bool {
+    matches!(
+        error,
+        reducer::Error::Connector(
+            Error::Cancelled | Error::TimedOut | Error::ConfinementUnavailable | Error::AgentFailed
+        )
+    )
+}
+
 /// Marks an error found before any provider process or request started, so that a refusal fails
-/// the call. An interrupted preparation decided nothing and keeps the call unresolved.
+/// the call. An undecided error keeps the call unresolved.
 pub(in crate::lang::lifecycle) fn not_dispatched(
     error: impl Into<reducer::Error>,
 ) -> reducer::Error {
     match error.into() {
-        error @ (reducer::Error::NotDispatched(_)
-        | reducer::Error::Connector(Error::Cancelled | Error::TimedOut)) => error,
+        error @ reducer::Error::NotDispatched(_) => error,
+        error if undecided(&error) => error,
         error => reducer::Error::NotDispatched(Box::new(error)),
     }
+}
+
+/// The part of an agent call that runs before any provider process or request starts.
+pub(super) struct Preparation(Cell<bool>);
+
+impl Preparation {
+    pub(super) fn new() -> Self {
+        Self(Cell::new(true))
+    }
+
+    /// Call this right before the first provider process or request can start.
+    pub(super) fn finish(&self) {
+        self.0.set(false);
+    }
+
+    /// An authority check depends on what the owner grants later, so its refusal is no verdict.
+    pub(super) fn authority<T>(&self, result: reducer::Result<T>) -> reducer::Result<T> {
+        if result.is_err() {
+            self.finish();
+        }
+        result
+    }
+}
+
+/// Runs one agent call. This is the one place that decides what an error means: a refusal during
+/// the preparation fails the call, and any error after it leaves the call unresolved.
+pub(super) fn prepare_then_run<T>(
+    cancellation: &AtomicBool,
+    run: impl FnOnce(&Preparation) -> reducer::Result<T>,
+) -> reducer::Result<T> {
+    let preparation = Preparation::new();
+    run(&preparation).map_err(|error| {
+        if preparation.0.get() && !cancellation.load(Ordering::Relaxed) {
+            return not_dispatched(error);
+        }
+        match error {
+            reducer::Error::NotDispatched(source) => *source,
+            error => error,
+        }
+    })
 }
 
 pub(super) fn prepare(
@@ -349,6 +405,40 @@ mod tests {
                 if matches!(&*error, reducer::Error::HostUnavailable(message)
                     if message.contains("MountUnavailable"))
         ));
+    }
+
+    #[test]
+    fn only_a_refusal_during_the_preparation_fails_the_call() {
+        let settle = |cancelled: bool, run: &dyn Fn(&Preparation) -> reducer::Result<()>| {
+            prepare_then_run(&AtomicBool::new(cancelled), |preparation| run(preparation))
+                .unwrap_err()
+        };
+        let refused = || reducer::Error::from(Error::InvalidDeclaration);
+        assert!(matches!(
+            settle(false, &|_| Err(refused())),
+            reducer::Error::NotDispatched(source)
+                if matches!(*source, reducer::Error::Connector(Error::InvalidDeclaration))
+        ));
+        let unresolved = |error| !matches!(error, reducer::Error::NotDispatched(_));
+        assert!(unresolved(settle(true, &|_| Err(refused()))));
+        assert!(unresolved(settle(false, &|preparation| {
+            preparation.finish();
+            Err(not_dispatched(refused()))
+        })));
+        assert!(unresolved(settle(false, &|preparation| {
+            preparation.authority(Err(refused()))
+        })));
+        for error in [
+            Error::Cancelled,
+            Error::TimedOut,
+            Error::ConfinementUnavailable,
+            Error::AgentFailed,
+        ] {
+            let error = std::cell::RefCell::new(Some(error));
+            assert!(unresolved(settle(false, &|_| {
+                Err(error.borrow_mut().take().unwrap().into())
+            })));
+        }
     }
 
     #[test]

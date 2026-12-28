@@ -3865,9 +3865,17 @@ workflow unavailable {{
 
     #[test]
     fn an_oversized_https_prompt_fails_the_run_before_dispatch() {
-        for (backend, source) in [
-            ("codex-personal", model_workflow(PROVIDER_WORKFLOW)),
-            ("pi-personal", pi_workflow()),
+        // This prompt fits the transport limit, but not the pinned token ceiling of one call.
+        let long = |source: String| source.replace("fixture prompt", &"long ".repeat(400));
+        for (backend, source, limit) in [
+            ("codex-personal", model_workflow(PROVIDER_WORKFLOW), 64),
+            (
+                "codex-personal",
+                long(model_workflow(PROVIDER_WORKFLOW)),
+                4096,
+            ),
+            ("pi-personal", pi_workflow(), 64),
+            ("pi-personal", long(pi_workflow()), 4096),
         ] {
             let f = Fixture::new();
             let listener = configure(&f, backend);
@@ -3879,7 +3887,7 @@ workflow unavailable {{
                 .unwrap()
                 .values_mut()
             {
-                provider["max_request_bytes"] = json!(64);
+                provider["max_request_bytes"] = json!(limit);
             }
             f.write("host.toml", &toml::to_string(&host).unwrap());
             f.write("inputs.json", "{}");

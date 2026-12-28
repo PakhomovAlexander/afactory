@@ -164,6 +164,7 @@ impl Configuration {
         call: &Call<'_>,
         mut arguments: Value,
         deadline: Instant,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = adapter.config;
         let operation = Operation::new(
@@ -251,7 +252,8 @@ impl Configuration {
                 &adapter.settings.endpoint,
                 private.path(),
             )
-            .map_err(reducer::Error::Reference)?;
+            // The error does not say whether the host or the profile failed.
+            .map_err(reducer::Error::HostUnavailable)?;
         let cli = command("kimi", &prompt, Some(&staged.alias))
             .and_then(|command| command.resolve().map_err(|error| error.to_string()))
             .map_err(|_| context::not_dispatched(Error::InvalidArguments))?;
@@ -300,6 +302,7 @@ impl Configuration {
             cancellation: call.cancellation,
         };
         let mut capture = Capture::default();
+        preparation.finish();
         let execution = permit.native(&invocation, runtime, |scope| {
             run(&mut command, scope, &mut capture, &self.binding, |request| {
                 let body = admitted_body(&request, &endpoint, &staged.upstream_model, input_limit, scope)?;
