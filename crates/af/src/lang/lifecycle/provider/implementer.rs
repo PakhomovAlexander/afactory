@@ -32,9 +32,9 @@ pub(super) const TURNS: u64 = 4;
 const APPLY_REJECTED: &str = "git.apply_patch rejected the previous patch: git apply could not place it on source_tree, even with recounted hunks and reduced context. Return a single complete incremental unified diff against the same source_tree. Every hunk must have exact, unmodified context lines copied from source_tree, correct @@ line counts, and --- a/<path> and +++ b/<path> headers for listed paths only.";
 const PROFILE: &str = "task";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Configuration {
+pub(in crate::lang::lifecycle) struct Configuration {
     artifact_directory: PathBuf,
 }
 

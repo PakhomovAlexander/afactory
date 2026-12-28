@@ -561,6 +561,13 @@ impl Ir {
         {
             return Err("invalid monitor operands".into());
         }
+        if self
+            .opcodes
+            .iter()
+            .any(|opcode| opcode.op == "call" && !call_operands(&opcode.operands))
+        {
+            return Err("invalid call operands".into());
+        }
         let digest = self.compute_digest();
         if self.ir_digest != digest {
             return Err("IR digest does not match the document".into());
@@ -636,6 +643,27 @@ fn monitor_operands(value: &Json) -> bool {
                 && grant["max_sends"].as_u64().is_some_and(|n| n > 0)
                 && grant["expires_ms"].as_u64().is_some_and(|ms| ms > 0)
         })
+}
+
+fn call_operands(value: &Json) -> bool {
+    let Some(operands) = value.as_object() else {
+        return false;
+    };
+    match operands.get("workspace_access") {
+        None => true,
+        Some(ws) => {
+            operands.get("operation").and_then(Json::as_str) == Some("@std/agent@1.run@1")
+                && match ws.as_str() {
+                    Some("readonly") => {
+                        operands.get("read_only").and_then(Json::as_bool) == Some(true)
+                    }
+                    Some("readwrite") => {
+                        operands.get("read_only").and_then(Json::as_bool) == Some(false)
+                    }
+                    _ => false,
+                }
+        }
+    }
 }
 
 fn closed_fields(value: &Json, fields: &[&str]) -> bool {

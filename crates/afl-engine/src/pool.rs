@@ -3216,6 +3216,7 @@ worker_verifying_key = "{}"
                     placement: Some("env.fixture"),
                     pool_target: Some(lease.target()),
                     local_launch_lock: None,
+                    workspace_access: None,
                 };
                 let persisted = PersistedRemoteTarget::from_target(
                     call.pool_target.as_ref().unwrap(),

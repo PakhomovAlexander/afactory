@@ -297,6 +297,7 @@ fn transport_fixture_process() {
         placement: None,
         pool_target: None,
         local_launch_lock: None,
+        workspace_access: None,
     };
     assert!(runtime.authorize(&run, &call).is_ok());
     let (adapter, live) = runtime.adapter(&call).unwrap();

@@ -29,8 +29,11 @@ mod decisions;
 mod execution;
 mod host;
 mod local_git;
+pub(crate) mod oneshot;
 mod provider;
+pub(crate) mod provider_profiles;
 mod publication;
+mod readonly_connectors;
 mod restart;
 pub(crate) use provider::inference_harness;
 pub(crate) use restart::Restart;
@@ -283,32 +286,43 @@ fn open_regular(path: &Path) -> Result<fs::File> {
 }
 
 fn read_text(path: &Path) -> Result<String> {
+    if path == Path::new("-") {
+        return text(io::stdin());
+    }
     text(open_regular(path)?)
+}
+
+pub(crate) fn admit_afl_state_dir(
+    state_root: &Path,
+    create: bool,
+) -> std::result::Result<PathBuf, String> {
+    let path = state_root.join("afl");
+    if create {
+        fs::create_dir_all(state_root).map_err(|error| error.to_string())?;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+    {
+        return Err("AFL state must be a private user-owned directory".to_string());
+    }
+    Ok(path)
 }
 
 struct State(PathBuf);
 
 impl State {
     fn locate(create: bool) -> Result<Self> {
-        let path = crate::xdg_state_root().map_err(refused)?.join("afl");
-        if create {
-            let parent = path.parent().expect("AFL state has a parent");
-            fs::create_dir_all(parent).map_err(refused)?;
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(refused(error)),
-            }
-        }
-        let metadata = fs::symlink_metadata(&path).map_err(refused)?;
-        if !metadata.is_dir()
-            || metadata.mode() & 0o077 != 0
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-        {
-            return Err(refused("AFL state must be a private user-owned directory"));
-        }
+        let root = crate::xdg_state_root().map_err(refused)?;
+        let path = admit_afl_state_dir(&root, create).map_err(refused)?;
         Ok(Self(path))
     }
 
@@ -430,6 +444,13 @@ impl LoadedPin {
             let provider = provider::alias(&args["provider"])
                 .and_then(|id| environment.provider(id))
                 .ok_or_else(|| refused("AFL agent provider must reference a declared env alias"))?;
+            if provider.backend == afl_engine::pool::ANTIGRAVITY_BACKEND {
+                provider::antigravity::check_model_effort_pairing(
+                    &provider.model,
+                    &provider.reasoning_effort,
+                )
+                .map_err(refused)?;
+            }
             if let Some(model) = args.get("model")
                 && model["expression"]["literal"].as_str() != Some(provider.model.as_str())
             {
@@ -796,6 +817,14 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
 pub(super) fn start(args: &Start) -> i32 {
     let run = || start_run(args, &host::Host::load()?, &State::locate(false)?);
     finish("start", &args.pin, args.json, run())
+}
+
+pub(super) fn run_oneshot(args: &oneshot::RunArgs) -> i32 {
+    oneshot::run_oneshot(args)
+}
+
+pub(super) fn trace(args: &oneshot::TraceArgs) -> i32 {
+    oneshot::trace(args)
 }
 
 #[derive(Serialize)]
@@ -1205,8 +1234,25 @@ pub(super) fn resume(args: &Resume) -> i32 {
         let state = State::locate(false)?;
         let mut store = state.store(false)?;
         let export = super::otlp::Export::observe(&mut store);
-        let host = host::Host::load()?;
+        let mut host = host::Host::load()?;
         let root = approval::admitted_root_id(&store, &args.run.run_id).map_err(refused)?;
+        let bound_grant = match oneshot::load_run_grant_binding(&state, &root)? {
+            Some((grant, readonly_ws)) => {
+                crate::auth::verify_bound_grant_active(
+                    &grant.grant_id,
+                    &root,
+                    &["*".to_owned()],
+                    None,
+                    crate::auth::GrantMode::ReadOnly,
+                )
+                .map_err(refused)?;
+                host.attach_user_grant(grant.clone())?;
+                host.readonly_workspace_override = readonly_ws;
+                Some(grant)
+            }
+            None => None,
+        };
+        let allow_unsafe_resume = args.allow_unsafe_local_trust || bound_grant.is_some();
         reconcile_revoked(&state, &mut store, &root, &host)?;
         let clustered = cluster_slot::bound(&state, &root)?;
         let (context, mut pin) = load_run_pin(
@@ -1214,7 +1260,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
             &mut store,
             &args.run.run_id,
             &host,
-            args.allow_unsafe_local_trust,
+            allow_unsafe_resume,
             !clustered,
         )?;
         if root == context.run_id {
@@ -1225,7 +1271,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
                     &mut store,
                     &context.run_id,
                     &host,
-                    args.allow_unsafe_local_trust,
+                    allow_unsafe_resume,
                     true,
                 )?;
             }
@@ -1233,7 +1279,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
             approval::check_run(&context, &pin.trust, &host.revoked_principals, at)
                 .map_err(refused)?;
             let inputs = run_inputs(&state, &context)?;
-            return advance(
+            let adv = advance(
                 &state,
                 &mut store,
                 &context,
@@ -1242,21 +1288,64 @@ pub(super) fn resume(args: &Resume) -> i32 {
                 &host,
                 slot.as_ref(),
                 None,
-            )?
-            .execution_result(args.run.json, &state, &store, export);
+            );
+            let status_doc = match adv {
+                Ok(doc) => {
+                    if let Some(grant) = &bound_grant {
+                        let is_terminal = matches!(
+                            doc.status,
+                            "succeeded" | "failed" | "cancelled" | "escalated"
+                        );
+                        oneshot::reconcile_bound_grant_for_run(
+                            &state.store_path(),
+                            grant,
+                            &context.run_id,
+                            is_terminal,
+                        )?;
+                    }
+                    doc
+                }
+                Err(err) => {
+                    if let Some(grant) = &bound_grant {
+                        let is_terminal = store
+                            .inspect_run(&context.run_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
+                            .is_some();
+                        if is_terminal {
+                            oneshot::reconcile_bound_grant_for_run(
+                                &state.store_path(),
+                                grant,
+                                &context.run_id,
+                                true,
+                            )?;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            return status_doc.execution_result(args.run.json, &state, &store, export);
         }
-        let (parent, mut parent_pin) =
-            load_run_pin(&state, &mut store, &root, &host, false, !clustered)?;
+        let (parent, mut parent_pin) = load_run_pin(
+            &state,
+            &mut store,
+            &root,
+            &host,
+            allow_unsafe_resume,
+            !clustered,
+        )?;
         let slot = cluster_slot::Slot::open(&state, &mut store, &parent, &host)?;
         if slot.is_some() {
-            (_, parent_pin) = load_run_pin(&state, &mut store, &root, &host, false, true)?;
+            (_, parent_pin) =
+                load_run_pin(&state, &mut store, &root, &host, allow_unsafe_resume, true)?;
         }
         let at = store.record_run_utc_upper(&root, now()?).map_err(refused)?;
         approval::check_run(&parent, &parent_pin.trust, &host.revoked_principals, at)
             .map_err(refused)?;
         if terminal(&store, &context)?.is_none() {
             let inputs = run_inputs(&state, &parent)?;
-            advance(
+            let adv = advance(
                 &state,
                 &mut store,
                 &parent,
@@ -1265,7 +1354,42 @@ pub(super) fn resume(args: &Resume) -> i32 {
                 &host,
                 slot.as_ref(),
                 None,
-            )?;
+            );
+            match adv {
+                Ok(doc) => {
+                    if let Some(grant) = &bound_grant {
+                        let is_terminal = matches!(
+                            doc.status,
+                            "succeeded" | "failed" | "cancelled" | "escalated"
+                        );
+                        oneshot::reconcile_bound_grant_for_run(
+                            &state.store_path(),
+                            grant,
+                            &parent.run_id,
+                            is_terminal,
+                        )?;
+                    }
+                }
+                Err(err) => {
+                    if let Some(grant) = &bound_grant {
+                        let is_terminal = store
+                            .inspect_run(&parent.run_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
+                            .is_some();
+                        if is_terminal {
+                            oneshot::reconcile_bound_grant_for_run(
+                                &state.store_path(),
+                                grant,
+                                &parent.run_id,
+                                true,
+                            )?;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
         terminal(&store, &context)?
             .unwrap_or_else(|| Status::new(&context, "running"))

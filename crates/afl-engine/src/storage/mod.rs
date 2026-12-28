@@ -923,8 +923,8 @@ impl Store {
                 tx.execute(
                     "INSERT INTO operation_attempts
                          (authority_id, effect_id, run_id, cost_microusd, tokens,
-                          reserved_cost_microusd, reserved_tokens, launched)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?5, 0)",
+                          reserved_cost_microusd, reserved_tokens, launched, usage_reported)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?4, ?5, 0, 0)",
                     params![
                         key.authority_instance_id,
                         key.effect_id,
@@ -1138,7 +1138,8 @@ impl Store {
         let tx = self.writer()?;
         if tx.execute(
             "UPDATE operation_attempts SET watch_retry_at = ?3,
-                 cost_microusd = coalesce(?4, cost_microusd), tokens = coalesce(?5, tokens)
+                 cost_microusd = coalesce(?4, cost_microusd), tokens = coalesce(?5, tokens),
+                 usage_reported = CASE WHEN ?4 IS NOT NULL THEN 1 ELSE usage_reported END
              WHERE authority_id = ?1 AND effect_id = ?2 AND watch_dispatched = 1
                AND watch_retry_at IS NULL AND watch_result IS NULL
                AND (cost_microusd >= ?4 AND tokens >= ?5 OR ?4 IS NULL)
@@ -1400,7 +1401,7 @@ impl Store {
                 i64::try_from(usage.tokens).map_err(|_| Error::Budget)?,
             );
             if tx.execute(
-                "UPDATE operation_attempts SET cost_microusd = ?3, tokens = ?4
+                "UPDATE operation_attempts SET cost_microusd = ?3, tokens = ?4, usage_reported = 1
                  WHERE authority_id = ?1 AND effect_id = ?2 AND launched = 1
                    AND cost_microusd >= ?3 AND tokens >= ?4",
                 params![key.authority_instance_id, key.effect_id, amount.0, amount.1],
