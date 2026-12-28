@@ -309,7 +309,11 @@ impl Subscription<'_> {
         self
     }
 
-    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+    fn verify_live_grant(
+        &self,
+        call: &Call<'_>,
+        preparation: &context::Preparation,
+    ) -> reducer::Result<()> {
         if let Some(grant) = &self.live_grant {
             if grant.strict_token_ceiling {
                 return Err(Error::AgentDiagnostic(format!(
@@ -321,7 +325,7 @@ impl Subscription<'_> {
             if call.pin.ceiling.tokens == 0 {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            grant.verify_active(call)?;
+            preparation.authority(grant.verify_active(call))?;
         }
         Ok(())
     }
@@ -412,7 +416,7 @@ impl Subscription<'_> {
         preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = &self.config;
-        preparation.authority(self.verify_live_grant(call))?;
+        self.verify_live_grant(call, preparation)?;
         let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
@@ -1064,7 +1068,7 @@ impl Adapter for Subscription<'_> {
                         deadline,
                         request_limit,
                         per_turn_ceiling,
-                        || preparation.authority(self.verify_live_grant(call)),
+                        || self.verify_live_grant(call, preparation),
                         |turn_args, schema| {
                             self.run_cli_turn(
                                 call,
