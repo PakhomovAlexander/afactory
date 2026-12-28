@@ -1,6 +1,6 @@
 //! The issue implementer owns one patch, one check and one typed reply.
 
-use std::{io::Read, path::PathBuf, time::Instant};
+use std::{path::PathBuf, time::Instant};
 
 use af_connector::Error;
 use afl_engine::{
@@ -15,13 +15,14 @@ use afl_ir::value::ArtifactRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{ProviderAdapter, digest, refused, with_observed_usage};
+use super::{
+    ProviderAdapter,
+    context::{not_dispatched, read_text_artifact},
+    refused, with_observed_usage,
+};
 use crate::lang::{
     config::{BudgetEnforcement, Provider},
-    lifecycle::{
-        local_git::{APPLY, CHECK, LocalGit, SourceBinding},
-        open_regular,
-    },
+    lifecycle::local_git::{APPLY, CHECK, LocalGit, SourceBinding},
 };
 
 const ALIAS: &str = "codex_sol";
@@ -229,7 +230,14 @@ impl Configuration {
     where
         F: FnMut(Value, Option<&Value>) -> reducer::Result<(Value, Option<Allowance>)>,
     {
-        let (input, mounts) = bindings(call)?;
+        let (input, mounts) = bindings(call).map_err(not_dispatched)?;
+        let role = call.arguments["role"]
+            .as_str()
+            .filter(|role| !role.trim().is_empty())
+            .ok_or_else(|| not_dispatched(Error::InvalidDeclaration))?;
+        let include = arguments["context"]["include"]
+            .as_array_mut()
+            .ok_or_else(|| not_dispatched(Error::InvalidDeclaration))?;
         let requirements = self.requirements(mounts.requirements, limit)?;
         let source = repository.implementer_source(
             SourceBinding {
@@ -242,13 +250,6 @@ impl Configuration {
             deadline,
             call,
         )?;
-        let role = call.arguments["role"]
-            .as_str()
-            .filter(|role| !role.trim().is_empty())
-            .ok_or(Error::InvalidDeclaration)?;
-        let include = arguments["context"]["include"]
-            .as_array_mut()
-            .ok_or(Error::InvalidDeclaration)?;
         include.extend([
             json!(format!("Implementer role: {role}")),
             json!(format!("Implementation input for round {}: {}", input.round, call.arguments["input"])),
@@ -310,26 +311,11 @@ impl Configuration {
         with_observed_usage(result, observed)
     }
 
-    fn requirements(&self, value: &str, limit: usize) -> Result<String, Error> {
+    fn requirements(&self, value: &str, limit: usize) -> reducer::Result<String> {
         let reference = ArtifactRef::parse(value)
-            .filter(|artifact| {
-                artifact.media_type.starts_with("text/") && artifact.size <= limit as u64
-            })
-            .ok_or(Error::MountUnavailable)?;
-        let filename = reference
-            .digest
-            .strip_prefix("sha256:")
-            .ok_or(Error::MountUnavailable)?;
-        let mut bytes = Vec::new();
-        open_regular(&self.artifact_directory.join(filename))
-            .map_err(|_| Error::MountUnavailable)?
-            .take(reference.size + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::MountUnavailable)?;
-        if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
-            return Err(Error::MountUnavailable);
-        }
-        String::from_utf8(bytes).map_err(|_| Error::MountUnavailable)
+            .filter(|artifact| artifact.size <= limit as u64)
+            .ok_or_else(|| not_dispatched(Error::MountUnavailable))?;
+        read_text_artifact(Some(&self.artifact_directory), &reference)
     }
 }
 
@@ -442,4 +428,88 @@ fn check_action_schema_pins_exact_tree_ref_and_profile() {
         schema["properties"]["profile"],
         json!({"type": "string", "enum": [PROFILE]})
     );
+}
+
+#[cfg(test)]
+#[test]
+fn implementer_preflight_classifies_declarations_and_requirements() {
+    use crate::lang::lifecycle::{State, local_git};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = State(dir.path().into());
+    let repository = LocalGit {
+        config: local_git::Configuration::read_only_git(),
+        repository: "local/example",
+        state: &state,
+        run: "fixture",
+    };
+    let config = Configuration {
+        artifact_directory: dir.path().into(),
+    };
+    let pin = repository
+        .config
+        .declaration(repository.repository, CHECK)
+        .unwrap();
+    let id = super::digest(b"text");
+    let valid = json!({
+        "role": "Implementer",
+        "input": {"round": 0, "base_sha": "", "base_tree_ref": "", "prior_sha": ""},
+        "context": {
+            "include": [],
+            "mounts": {
+                "requirements": format!("artifact:{id}@text/plain:4"),
+                "source_tree": "",
+                "prior_diff": "",
+            },
+        },
+    });
+    let dispatch = |arguments: &Value| {
+        let call = Call {
+            workspace_access: None,
+            frame: &storage::FrameKey::new("fk1:implementer").unwrap(),
+            operation: CHECK,
+            arguments,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        config.dispatch_turns(
+            repository,
+            &call,
+            arguments.clone(),
+            Instant::now(),
+            4,
+            |_, _| panic!("preflight failures must occur before any turn"),
+        )
+    };
+    for pointer in ["/input", "/role", "/context/include"] {
+        let mut invalid = valid.clone();
+        *invalid.pointer_mut(pointer).unwrap() = Value::Null;
+        assert!(matches!(
+            dispatch(&invalid),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Connector(Error::InvalidDeclaration))
+        ));
+    }
+    assert!(matches!(
+        dispatch(&valid),
+        Err(reducer::Error::NotDispatched(error))
+            if matches!(&*error, reducer::Error::HostUnavailable(message)
+                if message.contains("MountUnavailable"))
+    ));
+    std::fs::write(dir.path().join(&id[7..]), b"Text").unwrap();
+    assert!(matches!(
+        dispatch(&valid),
+        Err(reducer::Error::NotDispatched(error))
+            if matches!(*error, reducer::Error::Connector(Error::MountUnavailable))
+    ));
 }
