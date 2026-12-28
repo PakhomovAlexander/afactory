@@ -218,6 +218,14 @@ fn io_failure(error: io::Error) -> Failure {
     }
 }
 
+/// The classification of `io_failure` with a message that names what was read.
+fn host_failure(error: io::Error, message: impl Into<String>) -> Failure {
+    Failure {
+        message: message.into(),
+        ..io_failure(error)
+    }
+}
+
 fn load_failure(error: package::LoadError) -> Failure {
     Failure {
         exit: super::load_exit(&error),

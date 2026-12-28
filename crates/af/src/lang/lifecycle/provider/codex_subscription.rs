@@ -30,6 +30,7 @@ use crate::lang::{
     config::Provider,
     lifecycle::{
         execution::verify_executable_file,
+        host_failure, io_failure,
         local_git::{self, APPLY, CHECK},
     },
 };
@@ -247,15 +248,16 @@ impl Configuration {
             )?;
             check_shebang_resolvable(&self.executable)?;
             let metadata = fs::symlink_metadata(&self.codex_home).map_err(|error| {
-                refused(format!(
+                let message = format!(
                     "checking Codex home `{}`: {error}",
                     self.codex_home.display()
-                ))
+                );
+                host_failure(error, message)
             })?;
             let expected_uid = nix::unistd::geteuid().as_raw();
             let mode = metadata.mode() & 0o7777;
             if !self.codex_home.is_absolute()
-                || self.codex_home.canonicalize().map_err(refused)? != self.codex_home
+                || self.codex_home.canonicalize().map_err(io_failure)? != self.codex_home
                 || !metadata.is_dir()
                 || metadata.mode() & 0o077 != 0
                 || metadata.uid() != expected_uid
@@ -433,12 +435,12 @@ impl Subscription<'_> {
         if prompt.len().saturating_add(schema.len()) > request_limit
             || af_telemetry::redact::prompt_carries_auth_material(&prompt)
         {
-            return Err(Error::InvalidArguments.into());
+            return Err(context::not_dispatched(Error::InvalidArguments));
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
             .verify_installation()
-            .map_err(|err| reducer::Error::Reference(err.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         // Use the enrolled profile's private filesystem location, independent of a
         // caller's TMPDIR or a candidate checkout's project configuration.
         let scratch =
@@ -489,7 +491,13 @@ impl Subscription<'_> {
                 &config.executable,
                 config.code_mode_host_digest.as_deref(),
             )
-            .map_err(Error::AgentDiagnostic)?;
+            .map_err(|error| {
+                context::not_dispatched(if error.unavailable {
+                    crate::lang::lifecycle::failure(error)
+                } else {
+                    Error::AgentDiagnostic(error.message).into()
+                })
+            })?;
         }
         let workspace = super::filesystem::materialize(
             arguments,
@@ -1070,94 +1078,103 @@ impl Adapter for Subscription<'_> {
 fn verify_codex_code_mode_host(
     codex_executable: &std::path::Path,
     admitted_digest: Option<&str>,
-) -> std::result::Result<(), String> {
+) -> Result<()> {
     let expected_digest = admitted_digest
         .filter(|d| {
             d.strip_prefix("sha256:")
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         })
-        .ok_or_else(|| {
-            "E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"
-                .to_owned()
-        })?;
-    let canonical_codex = std::fs::canonicalize(codex_executable).map_err(|_| {
-        format!(
-            "E_HELPER_BINARY_INVALID: cannot canonicalize codex executable `{}`",
-            codex_executable.display()
+        .ok_or_else(|| refused("E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"))?;
+    let canonical_codex = std::fs::canonicalize(codex_executable).map_err(|error| {
+        host_failure(
+            error,
+            format!(
+                "E_HELPER_BINARY_INVALID: cannot canonicalize codex executable `{}`",
+                codex_executable.display()
+            ),
         )
     })?;
     let dir = canonical_codex.parent().ok_or_else(|| {
-        "E_HELPER_BINARY_MISSING: codex executable has no canonical parent directory".to_owned()
+        refused("E_HELPER_BINARY_MISSING: codex executable has no canonical parent directory")
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir_meta = std::fs::metadata(dir).map_err(|_| {
-            format!(
-                "E_HELPER_BINARY_INVALID: cannot stat canonical parent `{}`",
-                dir.display()
+        let dir_meta = std::fs::metadata(dir).map_err(|error| {
+            host_failure(
+                error,
+                format!(
+                    "E_HELPER_BINARY_INVALID: cannot stat canonical parent `{}`",
+                    dir.display()
+                ),
             )
         })?;
         if dir_meta.uid() != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: canonical parent `{}` must be root-owned",
                 dir.display()
-            ));
+            )));
         }
         if dir_meta.permissions().mode() & 0o022 != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: canonical parent `{}` must not be group/world writable",
                 dir.display()
-            ));
+            )));
         }
     }
     let helper = dir.join("codex-code-mode-host");
-    let meta = std::fs::symlink_metadata(&helper).map_err(|_| {
-        format!(
-            "E_HELPER_BINARY_MISSING: required helper `{}` is absent",
-            helper.display()
+    let meta = std::fs::symlink_metadata(&helper).map_err(|error| {
+        host_failure(
+            error,
+            format!(
+                "E_HELPER_BINARY_MISSING: required helper `{}` is absent",
+                helper.display()
+            ),
         )
     })?;
     if !meta.file_type().is_file() {
-        return Err(format!(
+        return Err(refused(format!(
             "E_HELPER_BINARY_INVALID: `{}` must be a regular file (not a symlink/dir)",
             helper.display()
-        ));
+        )));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if meta.uid() != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: `{}` must be root-owned",
                 helper.display()
-            ));
+            )));
         }
         let mode = meta.permissions().mode();
         if mode & 0o111 == 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: `{}` is not executable",
                 helper.display()
-            ));
+            )));
         }
         if mode & 0o022 != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: `{}` must not be writable by group or other",
                 helper.display()
-            ));
+            )));
         }
     }
-    let bytes = std::fs::read(&helper).map_err(|_| {
-        format!(
-            "E_HELPER_BINARY_INVALID: failed reading `{}` for digest verification",
-            helper.display()
+    let bytes = std::fs::read(&helper).map_err(|error| {
+        host_failure(
+            error,
+            format!(
+                "E_HELPER_BINARY_INVALID: failed reading `{}` for digest verification",
+                helper.display()
+            ),
         )
     })?;
     if super::digest(&bytes) != expected_digest {
-        return Err(format!(
+        return Err(refused(format!(
             "E_HELPER_BINARY_INVALID: `{}` SHA-256 digest does not match admitted digest",
             helper.display()
-        ));
+        )));
     }
     Ok(())
 }
@@ -1560,7 +1577,7 @@ fn known_interpreter(token: &str) -> Option<&'static str> {
 fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     let mut file = crate::lang::lifecycle::open_regular(executable)?;
     let mut header = [0u8; 128];
-    let len = file.read(&mut header).map_err(refused)?;
+    let len = file.read(&mut header).map_err(io_failure)?;
     let bytes = &header[..len];
     let Some(rest) = bytes.strip_prefix(b"#!") else {
         return Ok(());

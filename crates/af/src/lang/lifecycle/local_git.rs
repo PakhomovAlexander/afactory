@@ -492,7 +492,7 @@ impl LocalGit<'_> {
         call: &Call<'_>,
     ) -> reducer::Result<Value> {
         self.implementer_source_inner(binding, limit, deadline, call)
-            .map_err(|error| reducer::Error::NotDispatched(Box::new(error)))
+            .map_err(super::provider::context::not_dispatched)
     }
 
     fn implementer_source_inner(

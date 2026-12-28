@@ -31,8 +31,16 @@ pub(super) fn check_artifact_directory(directory: &Path) -> super::Result<()> {
     Ok(())
 }
 
-pub(super) fn not_dispatched(error: impl Into<reducer::Error>) -> reducer::Error {
-    reducer::Error::NotDispatched(Box::new(error.into()))
+/// Marks an error found before any provider process or request started, so that a refusal fails
+/// the call. An interrupted preparation decided nothing and keeps the call unresolved.
+pub(in crate::lang::lifecycle) fn not_dispatched(
+    error: impl Into<reducer::Error>,
+) -> reducer::Error {
+    match error.into() {
+        error @ (reducer::Error::NotDispatched(_)
+        | reducer::Error::Connector(Error::Cancelled | Error::TimedOut)) => error,
+        error => reducer::Error::NotDispatched(Box::new(error)),
+    }
 }
 
 pub(super) fn prepare(

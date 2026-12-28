@@ -3770,17 +3770,17 @@ workflow unavailable {{
             let pin = f.pin(&workflow, true);
             if alias == "sol" {
                 // A file at the expected name grants no access without operator registration.
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, false);
                 host["execution"]["providers"][provider]["codex_artifact_directory"] =
                     json!(f.dir.path().join("patches"));
                 f.write("host.toml", &toml::to_string(&host).unwrap());
                 let path = f.dir.path().join("patches").join(&reference.digest[7..]);
                 fs::remove_file(&path).unwrap();
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, true);
                 let mut changed = patch.clone();
                 changed[0] ^= 1;
                 fs::write(&path, changed).unwrap();
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, false);
                 fs::write(path, &patch).unwrap();
             }
             let Some(listener) = listener else {
@@ -3845,18 +3845,20 @@ workflow unavailable {{
         }
     }
 
-    fn assert_mount_refused(f: &Fixture, pin: &str) {
-        let (run, started) = local_git_cases::signed_start(f, pin, 3);
+    /// A refused mount fails the run. One the host could not read leaves it resumable.
+    fn assert_mount_refused(f: &Fixture, pin: &str, unavailable: bool) {
+        let (run, started) = local_git_cases::signed_start(f, pin, if unavailable { 3 } else { 1 });
         let started = started.unwrap();
+        let message = started[if unavailable { "error" } else { "reason" }]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
         assert!(
-            started["error"]
-                .as_str()
-                .unwrap()
-                .contains(&af_connector::Error::MountUnavailable.to_string()),
+            message.contains(&af_connector::Error::MountUnavailable.to_string()),
             "{started}"
         );
         let status = f.json(&["status", &run], 0, None);
-        let _ = f.json(&["resume", &run], 3, None);
+        assert_eq!(status["status"] == "failed", !unavailable, "{status}");
+        let _ = f.json(&["resume", &run], if unavailable { 3 } else { 1 }, None);
         assert_eq!(f.json(&["status", &run], 0, None), status);
     }
 

@@ -29,7 +29,7 @@ use super::{
 };
 use crate::lang::{
     config::Provider,
-    lifecycle::{execution::verify_executable_file, local_git},
+    lifecycle::{execution::verify_executable_file, host_failure, io_failure, local_git},
 };
 
 const ZERO_TOOL_DIRECTIVE: &str = "\
@@ -305,15 +305,17 @@ impl Configuration {
         if self.allow_user_home {
             verify_user_executable_file(&self.executable, &self.executable_digest)?;
             let metadata = fs::symlink_metadata(&self.antigravity_home).map_err(|error| {
-                refused(format!(
+                let message = format!(
                     "checking Antigravity home `{}`: {error}",
                     self.antigravity_home.display()
-                ))
+                );
+                host_failure(error, message)
             })?;
             let expected_uid = nix::unistd::geteuid().as_raw();
             let mode = metadata.mode() & 0o7777;
             if !self.antigravity_home.is_absolute()
-                || self.antigravity_home.canonicalize().map_err(refused)? != self.antigravity_home
+                || self.antigravity_home.canonicalize().map_err(io_failure)?
+                    != self.antigravity_home
                 || !metadata.is_dir()
                 || metadata.mode() & 0o077 != 0
                 || metadata.uid() != expected_uid
@@ -351,10 +353,11 @@ pub(in crate::lang::lifecycle) fn verify_readonly_workspace(
         )));
     }
     let canonical = fs::canonicalize(workspace).map_err(|error| {
-        refused(format!(
+        let message = format!(
             "checking readonly_workspace `{}`: {error}",
             workspace.display()
-        ))
+        );
+        host_failure(error, message)
     })?;
     if canonical != workspace {
         return Err(refused(format!(
@@ -363,7 +366,7 @@ pub(in crate::lang::lifecycle) fn verify_readonly_workspace(
             canonical.display()
         )));
     }
-    let metadata = fs::symlink_metadata(&canonical).map_err(refused)?;
+    let metadata = fs::symlink_metadata(&canonical).map_err(io_failure)?;
     if !metadata.is_dir() {
         return Err(refused(format!(
             "readonly_workspace `{}` is not a directory",
@@ -389,22 +392,24 @@ pub(in crate::lang::lifecycle) fn verify_user_executable_file(
     path: &Path,
     expected_digest: &str,
 ) -> Result<()> {
-    let canonical = fs::canonicalize(path)
-        .map_err(|error| refused(format!("checking executable `{}`: {error}", path.display())))?;
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        let message = format!("checking executable `{}`: {error}", path.display());
+        host_failure(error, message)
+    })?;
     if !path.is_absolute() || canonical != path {
         return Err(refused(format!(
             "executable `{}` must be a canonical absolute path",
             path.display()
         )));
     }
-    let metadata = fs::symlink_metadata(&canonical).map_err(refused)?;
+    let metadata = fs::symlink_metadata(&canonical).map_err(io_failure)?;
     if !metadata.is_file() || metadata.mode() & 0o022 != 0 {
         return Err(refused(format!(
             "executable `{}` must be a regular non-group/world-writable file",
             canonical.display()
         )));
     }
-    let bytes = fs::read(&canonical).map_err(refused)?;
+    let bytes = fs::read(&canonical).map_err(io_failure)?;
     let actual = digest(&bytes);
     if actual != expected_digest {
         return Err(refused(format!(
@@ -582,12 +587,12 @@ impl Antigravity<'_> {
         if prompt.len().saturating_add(schema.len()) > request_limit
             || af_telemetry::redact::prompt_carries_auth_material(&prompt)
         {
-            return Err(Error::InvalidArguments.into());
+            return Err(context::not_dispatched(Error::InvalidArguments));
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
             .verify_installation()
-            .map_err(|err| reducer::Error::Reference(err.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         let scratch = tempfile::tempdir_in(&config.antigravity_home)
             .map_err(|_| Error::ConfinementUnavailable)?;
         let home_dir = resolve_attempt_home(&config.antigravity_home, scratch.path())

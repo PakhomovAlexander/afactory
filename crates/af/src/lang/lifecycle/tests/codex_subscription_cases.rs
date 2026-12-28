@@ -713,7 +713,9 @@ protected_paths = []
         "inputs.json",
         &json!({"requirements": oversized_ref}).to_string(),
     );
-    let (_, failed) = signed_start(&f, &pin, 3);
+    let (_, failed) = signed_start(&f, &pin, 1);
+    // Refused before the provider process started, so the run ends.
+    assert_eq!(failed["status"], "failed", "{failed}");
     assert!(
         failed.to_string().contains("MountUnavailable")
             || failed.to_string().contains("InvalidArguments"),

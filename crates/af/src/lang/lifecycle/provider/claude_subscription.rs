@@ -300,12 +300,12 @@ impl ClaudeSubscription<'_> {
             || schema.len() > MAX_SCHEMA_ARGUMENT_BYTES
             || af_telemetry::redact::prompt_carries_auth_material(&prompt)
         {
-            return Err(Error::InvalidArguments.into());
+            return Err(context::not_dispatched(Error::InvalidArguments));
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
             .verify_installation()
-            .map_err(|err| reducer::Error::Reference(err.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         // An empty private directory: neither a checkout nor the caller's TMPDIR is in reach.
         let scratch = tempfile::tempdir_in(&config.claude_config_dir)
             .map_err(|_| Error::ConfinementUnavailable)?;

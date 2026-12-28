@@ -12,7 +12,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Result, TrustDevInit, emit, io_failure, refused, text};
+use super::{Result, TrustDevInit, emit, host_failure, io_failure, refused, text};
 
 const HOST_ADMISSION: &str = "/etc/af/host-admission.toml";
 const DEV_SCHEMA: &str = "afl/unsafe-local-trust@1";
@@ -413,10 +413,8 @@ pub(super) fn require_private_user_dir(path: &Path, label: &str) -> Result<()> {
     #[cfg(not(test))]
     check_root_directories(path)?;
     let metadata = fs::symlink_metadata(path).map_err(|error| {
-        refused(format!(
-            "{label} '{}' cannot be inspected: {error}",
-            path.display()
-        ))
+        let message = format!("{label} '{}' cannot be inspected: {error}", path.display());
+        host_failure(error, message)
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(refused(format!(

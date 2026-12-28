@@ -39,7 +39,7 @@ pub(super) mod antigravity;
 pub(super) mod claude_subscription;
 mod codex;
 pub(super) mod codex_subscription;
-mod context;
+pub(super) mod context;
 mod filesystem;
 mod implementer;
 pub(super) mod kimi_cli;
@@ -1032,7 +1032,7 @@ impl ProviderAdapter<'_> {
         let scoped_connector = result_schema
             .map(|schema| self.config.harness.connector_with_result(schema))
             .transpose()
-            .map_err(|error| reducer::Error::Reference(error.message))?;
+            .map_err(|error| context::not_dispatched(super::failure(error)))?;
         let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
             operation: AGENT,
