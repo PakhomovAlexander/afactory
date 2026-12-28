@@ -2038,7 +2038,8 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
         .unwrap_err();
     assert!(matches!(
         mixed_err,
-        reducer::Error::Connector(Error::InvalidDeclaration)
+        reducer::Error::NotDispatched(source)
+            if matches!(*source, reducer::Error::Connector(Error::InvalidDeclaration))
     ));
     assert!(
         !launch_log.exists(),

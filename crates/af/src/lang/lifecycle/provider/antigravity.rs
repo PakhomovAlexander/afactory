@@ -1772,7 +1772,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             mixed_err,
-            reducer::Error::Connector(Error::InvalidDeclaration)
+            reducer::Error::NotDispatched(source)
+                if matches!(*source, reducer::Error::Connector(Error::InvalidDeclaration))
         ));
         assert!(
             !launch_log.exists(),
