@@ -840,6 +840,7 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             '.github/workflows/reconcile-release.yml',
             '.github/actions/sccache-cache/action.yml',
             '.github/actions/cargo-cache/action.yml',
+            '.config/devrec/.devrec/fragments/tests-scripts-fixture.json',
             'scripts/test-classes.py',
             'scripts/release-test-policy.py',
             'scripts/release_policy.py',
@@ -1016,6 +1017,7 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
 
             # Simulate post-merge verification when main has advanced past pre-merge trusted_sha
             # (candidate_sha != trusted_sha) while orchestration tree digest stays identical!
+            expected_target_args = [arg for t in TARGETS for arg in ('--expected-target', t)]
             rc = ra.main([
                 'verify',
                 '--attestation', str(att_path),
@@ -1025,6 +1027,9 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 '--final-tagged-plan', str(plan_path),
                 '--repository', REPO,
                 '--trusted-orchestration-sha', candidate_sha,
+                '--expected-harness-digest', HARNESS_DIGEST,
+                '--expected-devrec-digest', DEVREC_DIGEST,
+                *expected_target_args,
                 '--repo-root', str(repo),
                 '--github-output', str(out_path),
                 '--strict',
@@ -1047,6 +1052,9 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 '--final-tagged-plan', str(plan_path),
                 '--repository', REPO,
                 '--trusted-orchestration-sha', mutated_main_sha,
+                '--expected-harness-digest', HARNESS_DIGEST,
+                '--expected-devrec-digest', DEVREC_DIGEST,
+                *expected_target_args,
                 '--repo-root', str(repo),
                 '--github-output', str(out_path_mut),
                 '--strict',
@@ -1066,6 +1074,9 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 '--final-tagged-plan', str(plan_path),
                 '--repository', REPO,
                 '--trusted-orchestration-sha', candidate_sha,
+                '--expected-harness-digest', HARNESS_DIGEST,
+                '--expected-devrec-digest', DEVREC_DIGEST,
+                *expected_target_args,
                 '--repo-root', str(repo),
                 '--github-output', str(out_path2),
                 '--strict',
@@ -1073,13 +1084,98 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             self.assertEqual(rc_tampered, 1)
             self.assertIn('reuse_attested=false', out_path2.read_text(encoding='utf-8'))
 
+    def test_verify_cli_computes_and_enforces_harness_devrec_and_targets_by_default(self):
+        if shutil.which('minisign') is None:
+            self.skipTest('minisign not installed')
+        import io
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
+            run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, tag_binding, final_plan = (
+                self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
+            )
+            orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
+            statement = ra.issue_attestation(
+                repository=REPO, run_metadata=run_meta, jobs_by_attempt=jobs_by_attempt,
+                required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+            )
+            sec_key = Path(tmp) / 'attest.key'
+            pub_key = Path(tmp) / 'attest.pub'
+            subprocess.run(['minisign', '-G', '-W', '-s', str(sec_key), '-p', str(pub_key)],
+                           check=True, capture_output=True)
+            att_path = Path(tmp) / 'attestation.json'
+            att_path.write_bytes(ra.canonical_json_bytes(statement))
+            sig_path = ra.sign_attestation_file(att_path, sec_key)
+            binding_path = Path(tmp) / 'binding.json'
+            plan_path = Path(tmp) / 'plan.json'
+            binding_path.write_text(json.dumps(tag_binding), encoding='utf-8')
+            plan_path.write_text(json.dumps(final_plan), encoding='utf-8')
+
+            base_argv = [
+                'verify',
+                '--attestation', str(att_path),
+                '--signature', str(sig_path),
+                '--public-key', str(pub_key),
+                '--remote-tag-binding', str(binding_path),
+                '--final-tagged-plan', str(plan_path),
+                '--repository', REPO,
+                '--trusted-orchestration-sha', candidate_sha,
+                '--repo-root', str(repo),
+                '--strict',
+            ]
+            matching_matrix = {'include': [{'target': t} for t in TARGETS]}
+
+            # Default CLI path (no --expected-* flags) computes all three from --repo-root and succeeds when matching.
+            out_ok = Path(tmp) / 'out_ok'
+            with (mock.patch.object(ra, 'verify_exact_harness', return_value=HARNESS_DIGEST) as mock_h,
+                  mock.patch.object(ra, 'compute_devrec_digest', return_value=DEVREC_DIGEST) as mock_d,
+                  mock.patch.object(ra.release_policy, 'build_matrix', return_value=matching_matrix) as mock_m):
+                rc_ok = ra.main([*base_argv, '--github-output', str(out_ok)])
+            self.assertEqual(rc_ok, 0)
+            self.assertIn('reuse_attested=true', out_ok.read_text(encoding='utf-8'))
+            mock_h.assert_called_once_with(str(repo))
+            mock_d.assert_called_once_with(str(repo))
+            mock_m.assert_called_once_with(Path(repo))
+
+            # Drift in ANY of harness_digest, devrec_digest, or build_matrix targets MUST fail closed on default CLI!
+            drift_cases = (
+                ('harness_drift', 'sha256:' + '9' * 64, DEVREC_DIGEST, matching_matrix, 'harness_digest_mismatch'),
+                ('devrec_drift', HARNESS_DIGEST, 'sha256:' + '8' * 64, matching_matrix, 'devrec_digest_mismatch'),
+                ('target_drift', HARNESS_DIGEST, DEVREC_DIGEST,
+                 {'include': [{'target': TARGETS[0]}, {'target': 'riscv64gc-unknown-linux-musl'}]},
+                 'required_targets_mismatch'),
+            )
+            for label, h_val, d_val, m_val, expected_reason in drift_cases:
+                with self.subTest(case=label):
+                    out_file = Path(tmp) / f'out_{label}'
+                    stdout_buf = io.StringIO()
+                    with (mock.patch.object(ra, 'verify_exact_harness', return_value=h_val),
+                          mock.patch.object(ra, 'compute_devrec_digest', return_value=d_val),
+                          mock.patch.object(ra.release_policy, 'build_matrix', return_value=m_val),
+                          mock.patch.object(sys, 'stdout', stdout_buf)):
+                        rc = ra.main([*base_argv, '--github-output', str(out_file)])
+                    self.assertEqual(rc, 1)
+                    self.assertIn('reuse_attested=false', out_file.read_text(encoding='utf-8'))
+                    verdict = json.loads(stdout_buf.getvalue())
+                    self.assertFalse(verdict['reuse_attested'])
+                    self.assertTrue(any(expected_reason in r for r in verdict['reasons']), verdict)
+
     def test_altered_checkout_local_composite_action_and_policy_script_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, git, trusted_sha, candidate_sha, _tree = self._make_git_repo(tmp)
             _, entries = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
             self.assertIn('.github/actions/sccache-cache/action.yml', entries)
+            self.assertIn('.config/devrec/.devrec/fragments/tests-scripts-fixture.json', entries)
             self.assertIn('.github/workflows/ci.yml', entries)
             self.assertIn('scripts/test-classes.py', entries)
+            # Batch git blob digest MUST match on-disk compute_orchestration_digest identically.
+            git_digest, git_entries = ra.compute_git_orchestration_digest(repo, candidate_sha)
+            disk_digest, disk_entries = ra.compute_orchestration_digest(repo)
+            self.assertEqual(git_digest, disk_digest)
+            self.assertEqual(git_entries, disk_entries)
             # Negative case: candidate PR alters checkout-local composite action without touching validate.yml!
             action = repo / '.github/actions/sccache-cache/action.yml'
             action.write_text('# malicious candidate action override\n', encoding='utf-8')
@@ -1108,6 +1204,17 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
             tampered_policy_sha = git('rev-parse', 'HEAD')
             with self.assertRaisesRegex(ra.AttestationError, 'untrusted_orchestration_mutation'):
                 ra.verify_candidate_orchestration_unchanged(repo, tampered_policy_sha, trusted_sha)
+
+            # Negative case: candidate PR or main mutates DevRec record under .config/devrec/
+            git('reset', '--hard', trusted_sha)
+            (repo / '.config/devrec/.devrec/fragments/tests-scripts-fixture.json').write_text(
+                '{"mutated": true}\n', encoding='utf-8'
+            )
+            git('add', '.')
+            git('commit', '-qm', 'tamper devrec fragment')
+            tampered_devrec_sha = git('rev-parse', 'HEAD')
+            with self.assertRaisesRegex(ra.AttestationError, 'untrusted_orchestration_mutation'):
+                ra.verify_candidate_orchestration_unchanged(repo, tampered_devrec_sha, trusted_sha)
 
     def test_substituted_producer_fork_workflow_artifact_and_tarball_tamper_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1222,42 +1329,56 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
     def test_synthetic_pr_merge_wf_sha_and_post_merge_main_advance_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, git, trusted_sha, candidate_sha, candidate_tree = self._make_git_repo(tmp)
-            # Advance main with an unrelated non-orchestration commit, then create a 2-parent
-            # synthetic PR merge commit (distinct from both trusted_sha and candidate_sha).
+            # Case A: Clean synthetic PR merge commit when main has NOT advanced past PR base:
+            # 2-parent merge of (trusted_sha, candidate_sha) has synth_merge_sha != candidate_sha
+            # AND synth_merge_sha^{tree} == candidate_sha^{tree}.
+            git('checkout', '-q', '-b', 'clean-synth-merge', trusted_sha)
+            git('merge', '--no-ff', '-qm', 'clean synthetic PR merge commit', candidate_sha)
+            clean_synth_sha = git('rev-parse', 'HEAD')
+            self.assertNotEqual(clean_synth_sha, trusted_sha)
+            self.assertNotEqual(clean_synth_sha, candidate_sha)
+            self.assertEqual(git('rev-parse', f'{clean_synth_sha}^{{tree}}'), candidate_tree)
+
+            # Case B: Main advances with an unrelated non-orchestration commit, then GitHub creates
+            # a 2-parent synthetic PR merge commit whose tree DIVERGES from candidate_sha^{tree}!
             git('checkout', '-q', '-b', 'main-advance', trusted_sha)
             (repo / 'README.md').write_text('post-base main commit\n', encoding='utf-8')
             git('add', '.')
             git('commit', '-qm', 'main advance without orchestration change')
             main_advanced_sha = git('rev-parse', 'HEAD')
-            git('merge', '--no-ff', '-qm', 'synthetic PR merge commit', candidate_sha)
-            synth_merge_sha = git('rev-parse', 'HEAD')
-            self.assertNotEqual(synth_merge_sha, trusted_sha)
-            self.assertNotEqual(synth_merge_sha, candidate_sha)
+            git('merge', '--no-ff', '-qm', 'diverged synthetic PR merge commit', candidate_sha)
+            diverged_synth_sha = git('rev-parse', 'HEAD')
+            self.assertNotEqual(git('rev-parse', f'{diverged_synth_sha}^{{tree}}'), candidate_tree)
 
             run_meta, jobs_by_attempt, req_jobs, artifacts_meta, job_map, tar_dir, zip_dir, qid, tag_binding, final_plan = (
                 self._producer_inputs(tmp, trusted_sha=trusted_sha, candidate_sha=candidate_sha, candidate_tree=candidate_tree)
             )
-            run_meta_synth = dict(
+            run_meta_clean_synth = dict(
                 run_meta,
                 referenced_workflows=[{
                     'path': f'{REPO}/.github/workflows/validate.yml@refs/pull/1475/merge',
-                    'sha': synth_merge_sha,
+                    'sha': clean_synth_sha,
+                }],
+            )
+            run_meta_diverged_synth = dict(
+                run_meta,
+                referenced_workflows=[{
+                    'path': f'{REPO}/.github/workflows/validate.yml@refs/pull/1475/merge',
+                    'sha': diverged_synth_sha,
                 }],
             )
             orch_digest, _ = ra.verify_candidate_orchestration_unchanged(repo, candidate_sha, trusted_sha)
 
-            # Issuance succeeds with wf_sha == synth_merge_sha (!= trusted_sha, != candidate_sha).
+            # Issuance and validate-producer SUCCEED when synthetic merge tree == candidate_sha^{tree}.
             statement = ra.issue_attestation(
-                repository=REPO, run_metadata=run_meta_synth, jobs_by_attempt=jobs_by_attempt,
+                repository=REPO, run_metadata=run_meta_clean_synth, jobs_by_attempt=jobs_by_attempt,
                 required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
                 qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
                 orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
                 artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
             )
-
-            # validate-producer CLI succeeds on synthetic merge wf_sha.
             run_json = Path(tmp) / 'run.json'
-            run_json.write_text(json.dumps(run_meta_synth), encoding='utf-8')
+            run_json.write_text(json.dumps(run_meta_clean_synth), encoding='utf-8')
             rc_val = ra.main([
                 'validate-producer',
                 '--repository', REPO,
@@ -1266,6 +1387,56 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 '--repo-root', str(repo),
             ])
             self.assertEqual(rc_val, 0)
+
+            # Issuance and validate-producer MUST FAIL CLOSED when main advanced and
+            # synthetic merge tree diverged from candidate_sha^{tree}!
+            with self.assertRaisesRegex(ra.AttestationError, 'synthetic_merge_tree_mismatch'):
+                ra.issue_attestation(
+                    repository=REPO, run_metadata=run_meta_diverged_synth, jobs_by_attempt=jobs_by_attempt,
+                    required_job_names=req_jobs, artifacts_metadata=artifacts_meta,
+                    qualification_identity=qid, trusted_orchestration_sha=trusted_sha,
+                    orchestration_tree_digest=orch_digest, tarball_dir=tar_dir,
+                    artifact_zip_dir=zip_dir, job_id_by_target=job_map, repo_root=repo,
+                )
+            run_json_div = Path(tmp) / 'run_diverged.json'
+            run_json_div.write_text(json.dumps(run_meta_diverged_synth), encoding='utf-8')
+            with self.assertRaisesRegex(ra.AttestationError, 'synthetic_merge_tree_mismatch'):
+                ra.main([
+                    'validate-producer',
+                    '--repository', REPO,
+                    '--run-metadata', str(run_json_div),
+                    '--trusted-orchestration-sha', trusted_sha,
+                    '--repo-root', str(repo),
+                ])
+
+            # resolve_candidate_prs accepts executed_plan at clean_synth_sha, and rejects diverged_synth_sha!
+            pr_api = lambda _ep: {
+                'number': 1475,
+                'labels': [],
+                'head': {'sha': candidate_sha, 'ref': 'release/v0.16.0-rc.10', 'repo': {'full_name': REPO}},
+                'base': {'ref': 'main', 'repo': {'full_name': REPO}},
+            }
+            clean_plan = tc.resolve([], 'release_pr', clean_synth_sha, '0.16.0-rc.10')
+            pr_info_clean = ra.resolve_candidate_prs(
+                dict(run_meta_clean_synth, pull_requests=[{'number': 1475}]),
+                REPO, candidate_sha, api_get=pr_api, repo_root=repo, executed_plan=clean_plan,
+            )
+            self.assertEqual(pr_info_clean['pr_numbers'], [1475])
+
+            diverged_plan = tc.resolve([], 'release_pr', diverged_synth_sha, '0.16.0-rc.10')
+            with self.assertRaisesRegex(ra.AttestationError, 'synthetic_merge_tree_mismatch'):
+                ra.resolve_candidate_prs(
+                    dict(run_meta_diverged_synth, pull_requests=[{'number': 1475}]),
+                    REPO, candidate_sha, api_get=pr_api, repo_root=repo, executed_plan=diverged_plan,
+                )
+
+            # Unrelated executed_plan SHA matching neither candidate_sha nor wf_sha MUST fail closed.
+            unrelated_plan = tc.resolve([], 'release_pr', main_advanced_sha, '0.16.0-rc.10')
+            with self.assertRaisesRegex(ra.AttestationError, 'executed_plan_sha_mismatch'):
+                ra.resolve_candidate_prs(
+                    dict(run_meta_clean_synth, pull_requests=[{'number': 1475}]),
+                    REPO, candidate_sha, api_get=pr_api, repo_root=repo, executed_plan=unrelated_plan,
+                )
 
             # Unfetched/unknown wf_sha MUST fail closed with uninspectable_orchestration_commit.
             unknown_wf_run = dict(
@@ -1748,6 +1919,14 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                 run_pr_stub, REPO, SHA_A, api_get=fake_api, executed_plan=exec_plan_fast
             )
 
+        # Catalog drift between CI executed_plan and trusted main catalog MUST fail closed on both PR and merge_group!
+        stale_catalog = '0' * 64
+        with self.assertRaisesRegex(ra.AttestationError, 'executed_plan_catalog_mismatch'):
+            ra.resolve_candidate_prs(
+                run_pr_stub, REPO, SHA_A, api_get=fake_api,
+                executed_plan=exec_plan_full, expected_catalog_sha256=stale_catalog,
+            )
+
         # Fork PR / wrong base / mismatched head_sha MUST fail closed!
         for err_pattern, bad_pr in (
             ('untrusted_pr_head_repo', pr_payload(1475, labels=[], head_repo='forker/afactory')),
@@ -2034,6 +2213,89 @@ class TestTrustedProducerAndAttestation(unittest.TestCase):
                     run_id=90001, output_dir=dist_dir, repo_root=ROOT, artifact_fetcher=nested_fetcher,
                 )
 
+            # Negative 3: revoked epoch (min_revocation_epoch > statement.revocation_epoch) MUST fail closed!
+            with self.assertRaisesRegex(ra.AttestationError, 'attestation_revoked'):
+                ra.download_verified_artifacts(
+                    attestation_path=att_path, signature_path=sig_path, public_key_path=pub_key,
+                    repository=REPO, tag='v0.16.0-rc.10', source_sha=candidate_sha,
+                    run_id=90001, output_dir=dist_dir, repo_root=ROOT, artifact_fetcher=good_fetcher,
+                    min_revocation_epoch=2,
+                )
+
+            # Negative 4: expired attestation MUST fail closed in download_verified_artifacts!
+            future_clock = MutableClock(ra.parse_iso(statement['expires_at']) + dt.timedelta(seconds=1))
+            with self.assertRaisesRegex(ra.AttestationError, 'attestation_expired'):
+                ra.download_verified_artifacts(
+                    attestation_path=att_path, signature_path=sig_path, public_key_path=pub_key,
+                    repository=REPO, tag='v0.16.0-rc.10', source_sha=candidate_sha,
+                    run_id=90001, output_dir=dist_dir, repo_root=ROOT, artifact_fetcher=good_fetcher,
+                    clock=future_clock,
+                )
+
+            # Negative 5: CLI download-verified-artifacts enforces --min-revocation-epoch!
+            with self.assertRaisesRegex(ra.AttestationError, 'attestation_revoked'):
+                ra.main([
+                    'download-verified-artifacts',
+                    '--attestation', str(att_path),
+                    '--signature', str(sig_path),
+                    '--public-key', str(pub_key),
+                    '--repository', REPO,
+                    '--tag', 'v0.16.0-rc.10',
+                    '--source-sha', candidate_sha,
+                    '--run-id', '90001',
+                    '--min-revocation-epoch', '2',
+                    '--output-dir', str(dist_dir),
+                    '--repo-root', str(ROOT),
+                ])
+
+    def test_verify_candidate_devrec_digest_matches_head_and_rejects_drift(self):
+        # Verify compute_git_devrec_digest on a real committed snapshot of this repo's DevRec policy
+        # matches compute_devrec_digest, and rejects any DevRec policy drift in a candidate commit.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'devrec-repo'
+            repo.mkdir()
+            env = {
+                **os.environ,
+                'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
+                'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid',
+            }
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=repo, env=env, text=True).strip()
+
+            git('init', '-q', '-b', 'main')
+            shutil.copytree(ROOT / '.config/devrec', repo / '.config/devrec')
+            for rel in (
+                '.github/workflows/ci.yml',
+                '.github/workflows/validate.yml',
+                'scripts/test-classes.py',
+                'scripts/devrec_records.py',
+            ):
+                dst = repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / rel, dst)
+            git('add', '.')
+            git('commit', '-qm', 'base devrec state')
+            base_sha = git('rev-parse', 'HEAD')
+            expected_digest = ra.compute_devrec_digest(repo)
+
+            # Exact committed tree matches expected_digest.
+            self.assertEqual(
+                ra.verify_candidate_devrec_digest(repo, base_sha, expected_digest),
+                expected_digest,
+            )
+
+            # Mutating a release-pr-input file (or DevRec record) in a later commit changes projected digest -> fails closed!
+            (repo / 'scripts/test-classes.py').write_text(
+                (repo / 'scripts/test-classes.py').read_text(encoding='utf-8') + '\n# drift\n',
+                encoding='utf-8',
+            )
+            git('add', '.')
+            git('commit', '-qm', 'drifted devrec input')
+            drifted_sha = git('rev-parse', 'HEAD')
+            with self.assertRaisesRegex(ra.AttestationError, 'candidate_devrec_digest_mismatch'):
+                ra.verify_candidate_devrec_digest(repo, drifted_sha, expected_digest)
+
     def test_mint_github_app_token_uses_https_urllib_and_masks_output(self):
         import io
         from unittest import mock
@@ -2163,9 +2425,10 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         # Producer/orchestration validation MUST precede git fetch, candidate worktree creation, and verify-harness!
         self.assertIn('scripts/release-attestation.py validate-producer', attest_yml)
         self.assertIn('--metadata-only', attest_yml)
+        self.assertIn('git_fetch_origin()', attest_yml)
         self.assertLess(
             attest_yml.index('--metadata-only'),
-            attest_yml.index('git fetch -q origin "$candidate_sha"'),
+            attest_yml.index('git_fetch_origin "$candidate_sha"'),
         )
         self.assertLess(
             attest_yml.index('scripts/release-attestation.py validate-producer'),
@@ -2175,6 +2438,11 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
             attest_yml.index('scripts/release-attestation.py validate-producer'),
             attest_yml.index('scripts/release-attestation.py verify-harness --cli-root . --root'),
         )
+        # Candidate DevRec policy digest, synthetic merge tree equality, and executed plan catalog equality MUST be checked!
+        self.assertIn('att.verify_candidate_devrec_digest', attest_yml)
+        self.assertIn('att.verify_executed_tree_matches_candidate', attest_yml)
+        self.assertIn('expected_catalog_sha256=', attest_yml)
+        self.assertIn("executed_plan['catalog_sha256'] != plan['catalog_sha256']", attest_yml)
         # Harness step MUST strip OIDC/token env vars before creating candidate worktree or calling verify-harness!
         self.assertIn('unset ACTIONS_ID_TOKEN_REQUEST_TOKEN', attest_yml)
         # MINISIGN_SECRET_KEY MUST be isolated strictly in the final signing step (after issue),
@@ -2217,8 +2485,13 @@ class TestWorkflowsAndAppTriggerContracts(unittest.TestCase):
         self.assertIn('!cancelled()', release_yml)
         self.assertIn('AF_RELEASE_APP_ID', release_yml)
         self.assertIn('AF_RELEASE_APP_TOKEN', release_yml)
+        resolve_section = release_yml.split('\n  resolve:\n', 1)[1].split('\n  check:\n', 1)[0]
+        self.assertIn('AF_ATTESTATION_REVOCATION_EPOCH', resolve_section)
+        self.assertIn('Install signature verifier for exact-SHA reuse', resolve_section)
         publish_section = release_yml.split('\n  publish:\n', 1)[1].split('\n  pin:\n', 1)[0]
         self.assertIn('download-verified-artifacts', publish_section)
+        self.assertIn('AF_ATTESTATION_REVOCATION_EPOCH', publish_section)
+        self.assertIn('--min-revocation-epoch', publish_section)
         self.assertNotIn('gh run download "$ATTESTED_RUN_ID"', publish_section)
         self.assertIn('acquire-lease', publish_section)
         self.assertIn('--state Signing', publish_section)

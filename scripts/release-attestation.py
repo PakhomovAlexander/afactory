@@ -54,6 +54,7 @@ TRUSTED_ORCHESTRATION_FILES = (
 )
 TRUSTED_ORCHESTRATION_PREFIXES = (
     '.github/actions/',
+    '.config/devrec/',
 )
 
 HOSTED_RUNNER_LABELS = frozenset({
@@ -207,25 +208,95 @@ def _git_orchestration_tree_map(repo_root, commit_sha):
     return tree_map
 
 
+def _git_read_blobs_batch(repo_root, blob_oids):
+    """Read git blobs in a single `git cat-file --batch` invocation."""
+    unique_oids = sorted(set(blob_oids))
+    if not unique_oids:
+        return {}
+    stdin_bytes = ('\n'.join(unique_oids) + '\n').encode('ascii')
+    try:
+        proc = subprocess.run(
+            ['git', 'cat-file', '--batch'],
+            cwd=repo_root,
+            input=stdin_bytes,
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or b'').decode('utf-8', errors='replace').strip()
+        raise AttestationError(f'uninspectable_git_blob: git cat-file --batch failed: {detail}') from None
+    data = proc.stdout
+    pos = 0
+    result = {}
+    for expected_oid in unique_oids:
+        nl = data.find(b'\n', pos)
+        if nl == -1:
+            raise AttestationError(f'truncated git cat-file --batch output for {expected_oid}')
+        header = data[pos:nl].decode('utf-8')
+        pos = nl + 1
+        parts = header.split()
+        if len(parts) != 3 or parts[1] != 'blob':
+            raise AttestationError(f'unexpected git cat-file --batch header: {header!r}')
+        oid, _kind, size_str = parts
+        size = int(size_str)
+        blob = data[pos:pos + size]
+        if len(blob) != size:
+            raise AttestationError(f'truncated blob body for {oid}')
+        pos += size
+        if data[pos:pos + 1] != b'\n':
+            raise AttestationError(f'missing trailing newline after blob {oid}')
+        pos += 1
+        result[oid] = blob
+    return result
+
+
 def compute_git_orchestration_digest(repo_root, commit_sha):
     """Compute canonical orchestration digest directly from a git commit object."""
     tree_map = _git_orchestration_tree_map(repo_root, commit_sha)
     if not tree_map:
         raise AttestationError(f'no trusted orchestration files found in commit {commit_sha}')
+    blobs = _git_read_blobs_batch(repo_root, [blob_oid for _mode, blob_oid in tree_map.values()])
     entries = {}
     for rel, (_mode, blob_oid) in sorted(tree_map.items()):
-        blob = subprocess.run(
-            ['git', 'cat-file', 'blob', blob_oid],
-            cwd=repo_root,
-            capture_output=True,
-            check=True,
-            timeout=30,
-        ).stdout
-        entries[rel] = hashlib.sha256(blob).hexdigest()
+        entries[rel] = hashlib.sha256(blobs[blob_oid]).hexdigest()
     digest = hashlib.sha256()
     for rel, content_sha in sorted(entries.items()):
         digest.update(rel.encode('utf-8') + b'\0' + content_sha.encode('ascii') + b'\0')
     return 'sha256:' + digest.hexdigest(), entries
+
+
+def _git_commit_tree(repo_root, commit_sha):
+    if not _is_git_sha(commit_sha):
+        raise AttestationError(f'invalid commit SHA for tree inspection: {commit_sha!r}')
+    try:
+        tree_sha = subprocess.check_output(
+            ['git', 'rev-parse', '--verify', f'{commit_sha}^{{tree}}'],
+            cwd=repo_root,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        ).strip()
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or '').strip()
+        raise AttestationError(
+            f'uninspectable_commit_tree: cannot resolve tree for {commit_sha}: {detail}'
+        ) from None
+    if not _is_git_sha(tree_sha):
+        raise AttestationError(f'invalid tree SHA resolved for {commit_sha}: {tree_sha!r}')
+    return tree_sha
+
+
+def verify_executed_tree_matches_candidate(repo_root, executed_sha, candidate_sha, *, label='executed_commit'):
+    """Fail closed if an executed commit's tree diverges from candidate_sha^{tree}."""
+    candidate_tree = _git_commit_tree(repo_root, candidate_sha)
+    executed_tree = _git_commit_tree(repo_root, executed_sha)
+    if executed_tree != candidate_tree:
+        raise AttestationError(
+            f'synthetic_merge_tree_mismatch: {label} {executed_sha} tree {executed_tree} '
+            f'!= candidate {candidate_sha} tree {candidate_tree}'
+        )
+    return candidate_tree
 
 
 def verify_candidate_orchestration_unchanged(repo_root, candidate_sha, trusted_orchestration_sha):
@@ -660,7 +731,7 @@ def extract_executed_validation_plan(artifacts_metadata, jobs_by_attempt, run_id
 
 def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
                           api_get=None, repo_root=None, trusted_base_sha=None,
-                          executed_plan=None):
+                          executed_plan=None, expected_catalog_sha256=None):
     """Resolve unambiguous PR provenance, enforce repo/base/head checks, and bind CI-time labels.
 
     - Resolves ephemeral `merge_group` commits via `head_branch` (`gh-readonly-queue/main/pr-<N>-...`),
@@ -805,6 +876,13 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
     })
 
     if executed_plan is not None:
+        expected_cat = expected_catalog_sha256 or hashlib.sha256(tc.catalog_bytes()).hexdigest()
+        raw_cat = executed_plan.get('catalog_sha256') if isinstance(executed_plan, dict) else None
+        if raw_cat != expected_cat:
+            raise AttestationError(
+                f'executed_plan_catalog_mismatch: CI executed catalog_sha256 {raw_cat!r} '
+                f'!= trusted {expected_cat!r}'
+            )
         try:
             validated_plan = tc.validate_plan(executed_plan)
         except (ValueError, KeyError, TypeError) as error:
@@ -815,7 +893,7 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
                 f"executed_plan_context_mismatch: plan context {validated_plan['context']!r} != {expected_context!r}"
             )
         if event == 'merge_group':
-            if validated_plan['sha'] is not None and validated_plan['sha'] != candidate_sha:
+            if validated_plan['sha'] != candidate_sha:
                 raise AttestationError(
                     f"executed_plan_sha_mismatch: merge_group plan sha {validated_plan['sha']!r} != {candidate_sha!r}"
                 )
@@ -826,12 +904,46 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
                     f"executed_plan_version_mismatch: PR head ref {pr_head_ref!r} != "
                     f"'release/v{validated_plan['version']}'"
                 )
+            plan_sha = validated_plan['sha']
+            if not _is_git_sha(plan_sha):
+                raise AttestationError(
+                    f'executed_plan_sha_mismatch: pull_request plan sha {plan_sha!r} is not a valid commit SHA'
+                )
+            ref_wf_shas = sorted({
+                wf.get('sha')
+                for wf in (run_metadata.get('referenced_workflows') or [])
+                if isinstance(wf, dict) and _is_git_sha(wf.get('sha'))
+            })
+            if ref_wf_shas and plan_sha != candidate_sha and plan_sha not in ref_wf_shas:
+                raise AttestationError(
+                    f'executed_plan_sha_mismatch: pull_request plan sha {plan_sha} matches neither '
+                    f'candidate {candidate_sha} nor referenced workflow SHAs {ref_wf_shas}'
+                )
+            if plan_sha != candidate_sha:
+                if repo_root is None:
+                    raise AttestationError(
+                        f'synthetic_merge_tree_unverifiable: repo_root required to verify executed_plan '
+                        f'sha {plan_sha} tree matches candidate {candidate_sha}'
+                    )
+                verify_executed_tree_matches_candidate(
+                    repo_root, plan_sha, candidate_sha, label='executed_plan'
+                )
         immutable_labels = list(validated_plan['labels'])
         if event == 'pull_request':
             if live_labels != immutable_labels:
                 raise AttestationError(
                     f'post_ci_label_mutation: live PR labels {live_labels!r} differ from '
                     f'immutable CI executed plan labels {immutable_labels!r}'
+                )
+            resolved_from_trusted = tc.resolve(
+                immutable_labels, 'release_pr', validated_plan['sha'], validated_plan['version']
+            )
+            if (resolved_from_trusted['catalog_sha256'] != validated_plan['catalog_sha256']
+                    or resolved_from_trusted['selected'] != validated_plan['selected']
+                    or resolved_from_trusted['profile'] != validated_plan['profile']):
+                raise AttestationError(
+                    'executed_plan_selection_mismatch: pull_request executed CI plan differs '
+                    'from trusted resolution'
                 )
             labels = immutable_labels
         else:
@@ -846,7 +958,8 @@ def resolve_candidate_prs(run_metadata, repository, candidate_sha, *,
             resolved_from_live = tc.resolve(
                 live_labels, 'merge_group', validated_plan['sha'], validated_plan['version']
             )
-            if (resolved_from_live['selected'] != validated_plan['selected']
+            if (resolved_from_live['catalog_sha256'] != validated_plan['catalog_sha256']
+                    or resolved_from_live['selected'] != validated_plan['selected']
                     or resolved_from_live['profile'] != validated_plan['profile']):
                 raise AttestationError(
                     'executed_plan_selection_mismatch: merge_group PR labels resolve differently from executed CI plan'
@@ -886,6 +999,74 @@ def compute_devrec_digest(root=ROOT):
     payload = {'pr_validation': pr_val, 'build_matrix': matrix}
     raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
     return 'sha256:' + hashlib.sha256(raw).hexdigest()
+
+
+def _extract_git_paths(repo_root, commit_sha, paths, dest_dir):
+    """Extract exact committed paths from commit_sha into dest_dir without mutating working tree."""
+    if not _is_git_sha(commit_sha):
+        raise AttestationError(f'invalid commit SHA for archive extraction: {commit_sha!r}')
+    if not paths:
+        return
+    try:
+        proc = subprocess.run(
+            ['git', 'ls-tree', '-rz', '--full-tree', commit_sha + '^{commit}', '--', *paths],
+            cwd=repo_root,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or b'').decode('utf-8', errors='replace').strip()
+        raise AttestationError(
+            f'uninspectable_commit_paths: cannot inspect {paths!r} in {commit_sha}: {detail}'
+        ) from None
+    entries = []
+    for raw in proc.stdout.split(b'\0'):
+        if not raw:
+            continue
+        meta, path_bytes = raw.split(b'\t', 1)
+        mode, kind, oid = meta.decode('utf-8').split()
+        rel = path_bytes.decode('utf-8')
+        if kind != 'blob' or mode not in ('100644', '100755') or not devrec_records.relative(rel):
+            raise AttestationError(f'untrusted mode/kind/path {mode} {kind} {rel!r} in {commit_sha}')
+        entries.append((rel, oid))
+    blobs = _git_read_blobs_batch(repo_root, [oid for _, oid in entries])
+    dest_root = Path(dest_dir)
+    for rel, oid in entries:
+        out_path = dest_root / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(blobs[oid])
+
+
+def compute_git_devrec_digest(repo_root, commit_sha):
+    """Compute canonical DevRec policy digest directly from a committed git tree."""
+    with tempfile.TemporaryDirectory(prefix='af-git-devrec-') as tmp:
+        stage = Path(tmp).resolve()
+        _extract_git_paths(repo_root, commit_sha, ['.config/devrec'], stage)
+        if not (stage / '.config/devrec').is_dir():
+            raise AttestationError(f'missing_devrec_state: commit {commit_sha} has no .config/devrec directory')
+        projected = devrec_records.project(stage)
+        membership = devrec_records.bodies(projected, 'release-pr-input')
+        file_paths = sorted(
+            path for path, kind in membership.items()
+            if kind == 'file' and devrec_records.relative(path) and ':' not in path
+        )
+        if file_paths:
+            _extract_git_paths(repo_root, commit_sha, file_paths, stage)
+        return compute_devrec_digest(stage)
+
+
+def verify_candidate_devrec_digest(repo_root, commit_sha, expected_devrec_digest, *, label='candidate'):
+    """Fail closed if commit_sha's projected DevRec validation/release policy differs from expected."""
+    if not _is_sha256_digest(expected_devrec_digest):
+        raise AttestationError(f'invalid expected_devrec_digest: {expected_devrec_digest!r}')
+    actual_digest = compute_git_devrec_digest(repo_root, commit_sha)
+    if actual_digest != expected_devrec_digest:
+        raise AttestationError(
+            f'candidate_devrec_digest_mismatch: {label} {commit_sha} devrec_digest '
+            f'{actual_digest} != trusted {expected_devrec_digest}'
+        )
+    return actual_digest
 
 
 def verify_producing_jobs(jobs_by_attempt, required_job_names, current_attempt):
@@ -1016,17 +1197,26 @@ def verify_producing_run_and_artifacts(*, run_metadata, artifacts_metadata,
     # SHA), never `main` HEAD. Verify that every executed `wf_sha` has the exact same trusted
     # orchestration tree (workflows, local composite actions, policy scripts) as `trusted_orchestration_sha`.
     for wf_sha in matched_wf_shas:
-        if wf_sha == trusted_orchestration_sha:
-            continue
-        if orchestration_verifier is not None:
-            orchestration_verifier(wf_sha, trusted_orchestration_sha)
-        elif repo_root is not None:
-            verify_candidate_orchestration_unchanged(repo_root, wf_sha, trusted_orchestration_sha)
-        else:
-            raise AttestationError(
-                f'reusable_workflow_sha_mismatch: {wf_sha} != trusted {trusted_orchestration_sha} '
-                '(repo_root required to verify executed workflow orchestration tree)'
-            )
+        if wf_sha != trusted_orchestration_sha:
+            if orchestration_verifier is not None:
+                orchestration_verifier(wf_sha, trusted_orchestration_sha)
+            elif repo_root is not None:
+                verify_candidate_orchestration_unchanged(repo_root, wf_sha, trusted_orchestration_sha)
+            else:
+                raise AttestationError(
+                    f'reusable_workflow_sha_mismatch: {wf_sha} != trusted {trusted_orchestration_sha} '
+                    '(repo_root required to verify executed workflow orchestration tree)'
+                )
+        if event == 'pull_request' or wf_sha != commit_sha:
+            if wf_sha != commit_sha:
+                if repo_root is None:
+                    raise AttestationError(
+                        f'synthetic_merge_tree_unverifiable: repo_root required to verify executed '
+                        f'workflow {wf_sha} tree matches candidate {commit_sha}'
+                    )
+                verify_executed_tree_matches_candidate(
+                    repo_root, wf_sha, commit_sha, label='referenced_workflow'
+                )
 
     # Authenticate target artifacts: unique, unexpired, owned by this exact run_id and head_sha
     tag = 'v' + version
@@ -1399,12 +1589,15 @@ def verify_attestation(statement, *, remote_tag_binding, final_tagged_plan,
 
 def download_verified_artifacts(*, attestation_path, signature_path, public_key_path,
                                 repository, tag, source_sha, run_id, output_dir,
-                                repo_root=ROOT, artifact_fetcher=None):
+                                repo_root=ROOT, artifact_fetcher=None,
+                                min_revocation_epoch=DEFAULT_REVOCATION_EPOCH,
+                                clock=utc_now):
     """Download attested release tarballs strictly by immutable artifact_id into flat output_dir.
 
-    Re-verifies the minisign signature on the attestation, fetches each archive strictly by
-    `artifacts[*].artifact_id`, enforces single-file flat zip layout (no nested subdirectories),
-    and verifies every extracted tarball's SHA-256 and byte length against the signed statement.
+    Re-verifies the minisign signature on the attestation, re-enforces revocation epoch and
+    expiration bounds, fetches each archive strictly by `artifacts[*].artifact_id`, enforces
+    single-file flat zip layout (no nested subdirectories), and verifies every extracted
+    tarball's SHA-256 and byte length against the signed statement.
     """
     if not _is_repo(repository):
         raise AttestationError(f'invalid repository: {repository!r}')
@@ -1414,11 +1607,25 @@ def download_verified_artifacts(*, attestation_path, signature_path, public_key_
         raise AttestationError(f'invalid run_id: {run_id!r}')
     if not isinstance(tag, str) or not tag.startswith('v'):
         raise AttestationError(f'invalid release tag: {tag!r}')
+    if type(min_revocation_epoch) is not int or min_revocation_epoch < 1:
+        raise AttestationError(f'invalid min_revocation_epoch: {min_revocation_epoch!r}')
 
     verify_attestation_signature(attestation_path, public_key_path, signature_path)
     statement = validate_attestation_structure(
         json.loads(Path(attestation_path).read_text(encoding='utf-8'))
     )
+    if statement['revocation_epoch'] < min_revocation_epoch:
+        raise AttestationError(
+            f"attestation_revoked: revocation_epoch {statement['revocation_epoch']} "
+            f"< minimum {min_revocation_epoch}"
+        )
+    now = clock()
+    if parse_iso(statement['expires_at']) <= now:
+        raise AttestationError(f"attestation_expired: expired at {statement['expires_at']}")
+    if parse_iso(statement['issued_at']) > now + dt.timedelta(minutes=5):
+        raise AttestationError(
+            f"attestation_future_issued: issued_at {statement['issued_at']} is in the future"
+        )
     if statement['repository'] != repository:
         raise AttestationError(
             f"repository_mismatch: attestation {statement['repository']!r} != {repository!r}"
@@ -1573,6 +1780,9 @@ def main(argv=None):
     ver.add_argument('--repository', required=True)
     ver.add_argument('--trusted-orchestration-sha', required=True)
     ver.add_argument('--orchestration-digest', default='')
+    ver.add_argument('--expected-harness-digest', default='')
+    ver.add_argument('--expected-devrec-digest', default='')
+    ver.add_argument('--expected-target', action='append', default=[])
     ver.add_argument('--repo-root', default=str(ROOT))
     ver.add_argument('--min-revocation-epoch', type=int, default=DEFAULT_REVOCATION_EPOCH)
     ver.add_argument('--github-output', default='')
@@ -1588,6 +1798,7 @@ def main(argv=None):
     dl.add_argument('--run-id', type=int, required=True)
     dl.add_argument('--output-dir', required=True)
     dl.add_argument('--repo-root', default=str(ROOT))
+    dl.add_argument('--min-revocation-epoch', type=int, default=DEFAULT_REVOCATION_EPOCH)
 
     args = parser.parse_args(argv)
 
@@ -1629,6 +1840,10 @@ def main(argv=None):
             if wf_sha != args.trusted_orchestration_sha and wf_sha != head_sha:
                 verify_candidate_orchestration_unchanged(
                     args.repo_root, wf_sha, args.trusted_orchestration_sha
+                )
+            if event == 'pull_request' or wf_sha != head_sha:
+                verify_executed_tree_matches_candidate(
+                    args.repo_root, wf_sha, head_sha, label='referenced_workflow'
                 )
         print(json.dumps({
             'run_id': run_id,
@@ -1697,6 +1912,16 @@ def main(argv=None):
                 orch_digest, _ = compute_git_orchestration_digest(
                     args.repo_root, args.trusted_orchestration_sha
                 )
+            expected_harness = args.expected_harness_digest or verify_exact_harness(args.repo_root)
+            expected_devrec = args.expected_devrec_digest or compute_devrec_digest(args.repo_root)
+            expected_targets = (
+                sorted(set(args.expected_target))
+                if args.expected_target
+                else sorted(
+                    row['target']
+                    for row in release_policy.build_matrix(Path(args.repo_root))['include']
+                )
+            )
             verdict = verify_attestation(
                 statement,
                 remote_tag_binding=tag_binding,
@@ -1704,9 +1929,12 @@ def main(argv=None):
                 expected_repository=args.repository,
                 expected_trusted_orchestration_sha=args.trusted_orchestration_sha,
                 expected_orchestration_digest=orch_digest,
+                expected_harness_digest=expected_harness,
+                expected_devrec_digest=expected_devrec,
+                expected_targets=expected_targets,
                 min_revocation_epoch=args.min_revocation_epoch,
             )
-        except (AttestationError, ValueError, KeyError, OSError, json.JSONDecodeError) as error:
+        except (AttestationError, ValueError, KeyError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
             verdict = {
                 'schema': ATTESTATION_VERIFY_SCHEMA,
                 'reuse_attested': False,
@@ -1736,6 +1964,7 @@ def main(argv=None):
             run_id=args.run_id,
             output_dir=args.output_dir,
             repo_root=args.repo_root,
+            min_revocation_epoch=args.min_revocation_epoch,
         )
         print(json.dumps({'artifacts': extracted}, indent=2, sort_keys=True))
         return 0

@@ -69,6 +69,14 @@ jobs:
             python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
               --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
           fi
+      - name: Install signature verifier for exact-SHA reuse
+        if: vars.AF_ENABLE_EXACT_SHA_REUSE == 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
       - name: Decide whether this commit is a release, and tag it
         id: resolve
         env:
@@ -77,6 +85,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
           AF_ENABLE_EXACT_SHA_REUSE: ${{ vars.AF_ENABLE_EXACT_SHA_REUSE || 'false' }}
+          AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
         run: bash scripts/resolve-release.sh
       - name: Retain immutable release test selection
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -250,6 +259,7 @@ jobs:
           ATTESTED_RUN_ID: ${{ needs.resolve.outputs.attested_run_id }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           SOURCE_SHA: ${{ github.sha }}
+          AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -262,6 +272,7 @@ jobs:
             --tag "$RELEASE_TAG" \
             --source-sha "$SOURCE_SHA" \
             --run-id "$ATTESTED_RUN_ID" \
+            --min-revocation-epoch "$AF_ATTESTATION_REVOCATION_EPOCH" \
             --output-dir dist
       - name: Acquire durable release lease and transition intent to Signing
         if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''

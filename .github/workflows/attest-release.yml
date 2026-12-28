@@ -94,12 +94,20 @@ jobs:
           candidate_sha="$(python3 -c 'import json; print(json.load(open("target/attestation/run.json"))["head_sha"])')"
           run_attempt="$(python3 -c 'import json; print(json.load(open("target/attestation/run.json")).get("run_attempt", 1))')"
           # Fetch candidate SHA and any referenced reusable workflow SHAs (including PR merge commits)
-          # so orchestration immutability is proven BEFORE creating any candidate worktree.
-          git fetch -q origin "$candidate_sha"
+          # using an ephemeral credential helper (checkout keeps persist-credentials: false) so
+          # orchestration immutability and tree equality are proven BEFORE creating any candidate worktree.
+          git_fetch_origin() {
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=false git \
+              -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false \
+              -c http.extraheader= -c credential.helper= \
+              -c 'credential.helper=!f() { echo username=x-access-token; echo password=$GH_TOKEN; }; f' \
+              fetch -q origin "$@"
+          }
+          git_fetch_origin "$candidate_sha"
           while IFS= read -r wf_sha; do
             [[ -n "$wf_sha" ]] || continue
             if ! git cat-file -e "${wf_sha}^{commit}" 2>/dev/null; then
-              git fetch -q origin "$wf_sha" 2>/dev/null || true
+              git_fetch_origin "$wf_sha" 2>/dev/null || true
             fi
           done < <(python3 -c '
           import json
@@ -109,7 +117,7 @@ jobs:
           ')
           while IFS= read -r pr_num; do
             [[ -n "$pr_num" ]] || continue
-            git fetch -q origin "refs/pull/${pr_num}/merge" 2>/dev/null || true
+            git_fetch_origin "refs/pull/${pr_num}/merge" 2>/dev/null || true
           done < <(python3 -c '
           import json
           run = json.load(open("target/attestation/run.json"))
@@ -167,7 +175,7 @@ jobs:
           }
           trap cleanup_zips EXIT
           python3 -I - "$PRODUCER_RUN_ID" "$RUN_ATTEMPT" "$GH_REPO" "$CANDIDATE_SHA" "$TRUSTED_SHA" "$HARNESS_DIGEST" "$zip_dir" <<'PYPREP'
-          import importlib.util, json, re, subprocess, sys
+          import hashlib, importlib.util, json, re, subprocess, sys
           from pathlib import Path
 
           run_id, max_attempt, repo, candidate_sha, trusted_sha, harness_digest, zip_dir_str = (
@@ -217,6 +225,21 @@ jobs:
           tree_sha = subprocess.check_output(['git', 'rev-parse', f'{candidate_sha}^{{tree}}'], text=True).strip()
           targets = sorted(row['target'] for row in release_policy.build_matrix(Path('.'))['include'])
           devrec_digest = att.compute_devrec_digest(Path('.'))
+          # Verify candidate commit's projected DevRec policy matches trusted main's devrec_digest
+          # and (for pull_request or distinct referenced workflow SHAs) that the executed tree matches candidate_sha^{tree}.
+          att.verify_candidate_devrec_digest(Path('.'), candidate_sha, devrec_digest, label='candidate')
+          _, _, _, _, matched_wf_shas = att.validate_producer_run_metadata(
+              run_meta, repo, expected_commit_sha=candidate_sha
+          )
+          for wf_sha in matched_wf_shas:
+              if run_meta.get('event') == 'pull_request' or wf_sha != candidate_sha:
+                  att.verify_executed_tree_matches_candidate(
+                      Path('.'), wf_sha, candidate_sha, label='referenced_workflow'
+                  )
+              if wf_sha != candidate_sha:
+                  att.verify_candidate_devrec_digest(
+                      Path('.'), wf_sha, devrec_digest, label='referenced_workflow'
+                  )
 
           # Download candidate tarballs strictly by immutable artifact_id, verify outer .zip
           # digest against GitHub's API artifact.digest BEFORE extracting inner .tar.gz.
@@ -260,6 +283,7 @@ jobs:
 
           event = run_meta.get('event')
           candidate_context = 'merge_group' if event == 'merge_group' else 'release_pr'
+          trusted_catalog_sha256 = hashlib.sha256(tc.catalog_bytes()).hexdigest()
           pr_info = att.resolve_candidate_prs(
               run_meta,
               repo,
@@ -267,6 +291,7 @@ jobs:
               repo_root='.',
               trusted_base_sha=trusted_sha,
               executed_plan=executed_plan,
+              expected_catalog_sha256=trusted_catalog_sha256,
           )
           pr_numbers = pr_info['pr_numbers']
           labels = pr_info['labels']
@@ -279,6 +304,17 @@ jobs:
               'peeled_tag_sha': None,
           }
           plan = tc.resolve(labels, candidate_context, candidate_sha, version)
+          if executed_plan['catalog_sha256'] != plan['catalog_sha256']:
+              raise SystemExit(
+                  f"executed_plan_catalog_mismatch: CI executed catalog {executed_plan['catalog_sha256']} "
+                  f"!= trusted main catalog {plan['catalog_sha256']}"
+              )
+          if (executed_plan['selected'] != plan['selected']
+                  or executed_plan['profile'] != plan['profile']):
+              raise SystemExit(
+                  f"executed_plan_selection_mismatch: CI executed {executed_plan['profile']}/{executed_plan['selected']} "
+                  f"!= trusted main {plan['profile']}/{plan['selected']}"
+              )
           required_jobs, job_id_by_target, verified_matrix = att.derive_producer_job_inputs(
               jobs_by_attempt, max_attempt, targets, plan['selected']
           )
