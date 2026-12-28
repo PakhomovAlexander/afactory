@@ -2012,6 +2012,7 @@ mod tests {
         ));
         let pin = config.declaration("local/example", CHECKOUT).unwrap();
         let call = Call {
+            workspace_access: None,
             frame: &afl_engine::storage::FrameKey::new("fk1:checkout").unwrap(),
             operation: CHECKOUT,
             arguments: &json!({"branch": "main"}),
@@ -2074,6 +2075,7 @@ mod tests {
             },
         };
         let call = Call {
+            workspace_access: None,
             frame: &effect.frame,
             operation,
             arguments: &arguments,
@@ -2165,6 +2167,7 @@ mod tests {
         let frame = FrameKey::new("fk1:seal").unwrap();
         let pin = config.declaration("local/example", SEAL).unwrap();
         let call = Call {
+            workspace_access: None,
             frame: &frame,
             operation: SEAL,
             arguments: &json!({"patch_ref": format!("artifact:{patch_digest}@text/x-patch:5")}),
@@ -2247,6 +2250,7 @@ mod tests {
             },
         };
         let call = Call {
+            workspace_access: None,
             frame: &effect.frame,
             operation: SEAL,
             arguments: &Value::Null,

@@ -51,6 +51,10 @@ pub enum DeclarationKind<'s> {
         package: Node<PackageRef<'s>>,
         properties: Vec<Property<'s>>,
     },
+    Schema {
+        name: Name<'s>,
+        fields: Vec<Node<Field<'s>>>,
+    },
     Agent(Agent<'s>),
     Workflow {
         name: Name<'s>,

@@ -1651,10 +1651,12 @@ fn monitor_grant_round_trips_in_ir_v5_and_v4_is_refused() {
     let monitor = parsed.opcodes.iter().find(|op| op.op == "monitor").unwrap();
     assert_eq!(monitor.operands["grant"]["name"], "reminder_grant");
 
-    let mut old = parsed;
-    old.schema = "afl/ir@4".into();
-    let error = old.check_identity().unwrap_err();
-    assert!(error.contains("expected afl/ir@5"), "{error}");
+    for legacy in ["afl/ir@3", "afl/ir@4"] {
+        let mut old = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
+        old.schema = legacy.into();
+        let error = old.check_identity().unwrap_err();
+        assert!(error.contains("expected afl/ir@5"), "{error}");
+    }
 }
 
 #[test]
@@ -3173,6 +3175,121 @@ workflow suspend_and_hooks {
             "message: \"cleanup\", execution_mode: \"suspend_wait\", suspend_timeout: 1m, timeout: 30s",
         ),
         "E0701",
+    );
+}
+
+#[test]
+fn readonly_workspace_access_call_round_trips_in_ir_v5_and_rejects_invalid_operands() {
+    let artifact = verify(include_str!(
+        "../../../docs/design/afl-v1/scenarios/oneshot-readonly-codebase-plan.afl"
+    ));
+    assert_eq!(artifact.ir.schema, "afl/ir@5");
+    let current_json = serde_json::to_string(&artifact.ir).unwrap();
+    let parsed = afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@5 parses cleanly");
+    let call = parsed
+        .opcodes
+        .iter()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .expect("readonly workspace call opcode");
+    assert_eq!(call.operands["workspace_access"], "readonly");
+
+    let mut bad_ws = afl_ir::Ir::parse_identity(&current_json).unwrap();
+    let call = bad_ws
+        .opcodes
+        .iter_mut()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .unwrap();
+    call.operands["workspace_access"] = serde_json::json!("none");
+    let err = bad_ws.check_identity().unwrap_err();
+    assert!(err.contains("invalid call operands"), "{err}");
+
+    let mut conflict = afl_ir::Ir::parse_identity(&current_json).unwrap();
+    let call = conflict
+        .opcodes
+        .iter_mut()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .unwrap();
+    call.operands["read_only"] = serde_json::json!(false);
+    let err = conflict.check_identity().unwrap_err();
+    assert!(err.contains("invalid call operands"), "{err}");
+
+    let mut non_agent = parsed;
+    let call = non_agent
+        .opcodes
+        .iter_mut()
+        .find(|op| op.op == "call" && op.operands.get("workspace_access").is_some())
+        .unwrap();
+    call.operands["operation"] = serde_json::json!("@af/git@1.read_files@1");
+    let err = non_agent.check_identity().unwrap_err();
+    assert!(err.contains("invalid call operands"), "{err}");
+}
+
+#[test]
+fn workspace_access_cannot_be_combined_with_filesystem_access_or_context_filesystem() {
+    let combined_agent = r#"afl 1
+import "@af/git@1" as git
+
+workflow mixed_modes {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
+  step snap = call git.snapshot_repo@1(repo: in.repo, branch: "main", timeout: 2m)
+  agent reviewer {
+    provider: env.p
+    timeout: 5m
+    read_only: true
+    workspace_access: readonly
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: []
+    filesystem: {
+      entries: {
+        "repo": { source: snap.tree_ref, access: read_only }
+      }
+    }
+    max_tokens: 16000
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reviewer, context: ctx)
+  outputs { blockers: r.blockers }
+}
+"#;
+    let err = afl_ir::compile("mixed_modes.afl", combined_agent).unwrap_err();
+    assert!(err.diagnostics.iter().any(|d| d.code == "E0201"), "{err:?}");
+
+    let step_override = r#"afl 1
+import "@af/git@1" as git
+
+workflow mixed_override {
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 10m, max_wall: 20m, max_cost_usd: 1 }
+  step snap = call git.snapshot_repo@1(repo: in.repo, branch: "main", timeout: 2m)
+  agent reviewer {
+    provider: env.p
+    timeout: 5m
+    read_only: true
+    workspace_access: readonly
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx {
+    include: []
+    filesystem: {
+      entries: {
+        "repo": { source: snap.tree_ref, access: read_only }
+      }
+    }
+    max_tokens: 16000
+    on_overflow: fail
+  }
+  step r = agent.run(agent: reviewer, context: ctx, filesystem_access: read_only)
+  outputs { blockers: r.blockers }
+}
+"#;
+    let err2 = afl_ir::compile("mixed_override.afl", step_override).unwrap_err();
+    assert!(
+        err2.diagnostics.iter().any(|d| d.code == "E0201"),
+        "{err2:?}"
     );
 }
 
