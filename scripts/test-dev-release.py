@@ -1560,7 +1560,8 @@ def _release_cli_template(root):
                  'scripts/release_policy.py', 'scripts/devrec_records.py', 'scripts/af-pin.py',
                  '.github/workflows/release.yml', 'scripts/changelog-notes.py',
                  'CHANGELOG.md', 'rust-toolchain.toml', '.github/workflows/ci.yml',
-                 '.github/workflows/validate.yml', 'scripts/test-classes.py'):
+                 '.github/workflows/validate.yml', 'scripts/test-classes.py',
+                 '.config/test-quarantine.json'):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(key / name, target)

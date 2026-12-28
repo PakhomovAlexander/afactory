@@ -12,9 +12,283 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 sys.dont_write_bytecode = True
+
+
+def _strip_yaml_comment(text: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def _split_yaml_mapping(text: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == ":" and (i + 1 == n or text[i + 1] in (" ", "\t")):
+                return text[:i].strip(), text[i + 1 :].strip()
+        i += 1
+    return None
+
+
+def _parse_yaml_scalar(raw: str):
+    val = _strip_yaml_comment(raw).strip()
+    if not val:
+        return None
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        return (
+            inner.replace(r"\n", "\n")
+            .replace(r"\t", "\t")
+            .replace(r"\"", '"')
+            .replace(r"\\", "\\")
+        )
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        items = []
+        buf: list[str] = []
+        in_single = False
+        in_double = False
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if in_single:
+                buf.append(ch)
+                if ch == "'":
+                    if i + 1 < len(inner) and inner[i + 1] == "'":
+                        buf.append(inner[i + 1])
+                        i += 2
+                        continue
+                    in_single = False
+            elif in_double:
+                buf.append(ch)
+                if ch == "\\" and i + 1 < len(inner):
+                    buf.append(inner[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+            else:
+                if ch == "'":
+                    in_single = True
+                    buf.append(ch)
+                elif ch == '"':
+                    in_double = True
+                    buf.append(ch)
+                elif ch == ",":
+                    items.append(_parse_yaml_scalar("".join(buf)))
+                    buf = []
+                else:
+                    buf.append(ch)
+            i += 1
+        if buf:
+            items.append(_parse_yaml_scalar("".join(buf)))
+        return items
+    if val in ("true", "True"):
+        return True
+    if val in ("false", "False"):
+        return False
+    if val in ("null", "Null", "NULL", "~"):
+        return None
+    if re.fullmatch(r"-?[0-9]+", val):
+        return int(val)
+    return val
+
+
+def _load_yaml_subset(text: str):
+    """Stdlib-only YAML subset loader sufficient for GitHub Actions workflows/actions."""
+    lines = text.splitlines()
+    n = len(lines)
+
+    def next_nonempty(idx: int) -> int:
+        while idx < n:
+            stripped = lines[idx].strip()
+            if stripped and not stripped.startswith("#"):
+                return idx
+            idx += 1
+        return n
+
+    def indent_of(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    def parse_block_scalar(idx: int, parent_indent: int, style: str, chomp: str) -> tuple[str, int]:
+        raw_lines: list[str] = []
+        block_indent: int | None = None
+        while idx < n:
+            line = lines[idx]
+            if not line.strip():
+                raw_lines.append("")
+                idx += 1
+                continue
+            ind = indent_of(line)
+            if ind <= parent_indent:
+                break
+            if block_indent is None:
+                block_indent = ind
+            raw_lines.append(line[block_indent:] if len(line) >= block_indent else line.lstrip(" "))
+            idx += 1
+        trailing_blanks = 0
+        while raw_lines and raw_lines[-1] == "":
+            raw_lines.pop()
+            trailing_blanks += 1
+        if style == ">":
+            folded: list[str] = []
+            for part in raw_lines:
+                if part == "":
+                    folded.append("\n")
+                elif folded and folded[-1] != "\n":
+                    folded[-1] = folded[-1] + " " + part
+                else:
+                    folded.append(part)
+            body = "".join(folded)
+        else:
+            body = "\n".join(raw_lines)
+        if not body and chomp != "+":
+            return "", idx
+        if chomp == "-":
+            return body, idx
+        if chomp == "+":
+            return body + "\n" * (1 + trailing_blanks if body else trailing_blanks), idx
+        return body + "\n", idx
+
+    def parse_value(val_str: str, idx: int, key_indent: int):
+        clean = _strip_yaml_comment(val_str).strip()
+        m = re.fullmatch(r"([|>])([-+]?)", clean)
+        if m:
+            return parse_block_scalar(idx, key_indent, m.group(1), m.group(2))
+        if clean:
+            return _parse_yaml_scalar(clean), idx
+        nxt = next_nonempty(idx)
+        if nxt >= n:
+            return None, nxt
+        nxt_ind = indent_of(lines[nxt])
+        if nxt_ind > key_indent:
+            return parse_node(nxt, nxt_ind)
+        if nxt_ind == key_indent and (lines[nxt][nxt_ind:] == "-" or lines[nxt][nxt_ind:].startswith("- ")):
+            return parse_sequence(nxt, nxt_ind)
+        return None, idx
+
+    def parse_sequence(idx: int, seq_indent: int):
+        result = []
+        while True:
+            idx = next_nonempty(idx)
+            if idx >= n:
+                break
+            line = lines[idx]
+            ind = indent_of(line)
+            if ind != seq_indent:
+                break
+            content = line[ind:]
+            if content == "-":
+                idx += 1
+                nxt = next_nonempty(idx)
+                if nxt < n and indent_of(lines[nxt]) > seq_indent:
+                    val, idx = parse_node(nxt, indent_of(lines[nxt]))
+                    result.append(val)
+                else:
+                    result.append(None)
+                continue
+            if not content.startswith("- "):
+                break
+            rest = content[2:]
+            entry_indent = seq_indent + 2
+            pair = _split_yaml_mapping(rest)
+            if pair is not None:
+                k_raw, v_raw = pair
+                key = str(_parse_yaml_scalar(k_raw))
+                val, idx = parse_value(v_raw, idx + 1, entry_indent)
+                item = {key: val}
+                nxt = next_nonempty(idx)
+                if nxt < n and indent_of(lines[nxt]) == entry_indent:
+                    extra, idx = parse_mapping(nxt, entry_indent)
+                    item.update(extra)
+                result.append(item)
+            else:
+                val, idx = parse_value(rest, idx + 1, entry_indent)
+                result.append(val)
+        return result, idx
+
+    def parse_mapping(idx: int, map_indent: int):
+        result = {}
+        while True:
+            idx = next_nonempty(idx)
+            if idx >= n:
+                break
+            line = lines[idx]
+            ind = indent_of(line)
+            if ind != map_indent:
+                break
+            content = line[ind:]
+            if content == "-" or content.startswith("- "):
+                break
+            pair = _split_yaml_mapping(content)
+            if pair is None:
+                raise ValueError(f"Unsupported YAML line {idx + 1}: {line!r}")
+            k_raw, v_raw = pair
+            key = str(_parse_yaml_scalar(k_raw))
+            val, idx = parse_value(v_raw, idx + 1, map_indent)
+            result[key] = val
+        return result, idx
+
+    def parse_node(idx: int, node_indent: int):
+        content = lines[idx][node_indent:]
+        if content == "-" or content.startswith("- "):
+            return parse_sequence(idx, node_indent)
+        return parse_mapping(idx, node_indent)
+
+    start = next_nonempty(0)
+    if start >= n:
+        return {}
+    doc, _ = parse_node(start, indent_of(lines[start]))
+    return doc
 
 ROOT = Path(__file__).resolve().parents[1]
 MIRROR_SCRIPT = ROOT / "scripts" / "cargo-mirror.py"
@@ -359,7 +633,7 @@ class CargoMirrorCliTest(unittest.TestCase):
 class CargoActionWorkflowAndImageContractTest(unittest.TestCase):
     def test_cargo_cache_action_declares_kind_matches_warmer_key_and_enforces_mirror_modes(self) -> None:
         text = CARGO_CACHE_ACTION.read_text(encoding="utf-8")
-        doc = yaml.safe_load(text)
+        doc = _load_yaml_subset(text)
         self.assertIn("kind", doc["inputs"])
 
         steps = doc["runs"]["steps"]
@@ -379,7 +653,7 @@ class CargoActionWorkflowAndImageContractTest(unittest.TestCase):
 
         # Exercise config, mirror-verify, and save-guard shell steps directly, proving
         # byte-for-byte cache key parity with cargo-mirror-warm.yml!
-        warm_doc = yaml.safe_load(MIRROR_WORKFLOW.read_text(encoding="utf-8"))
+        warm_doc = _load_yaml_subset(MIRROR_WORKFLOW.read_text(encoding="utf-8"))
         warm_key_script = next(
             s for s in warm_doc["jobs"]["warm"]["steps"] if s.get("id") == "mirror-key"
         )["run"]
@@ -658,7 +932,7 @@ fi
 
     def test_cargo_mirror_warm_workflow_checks_both_manifests_offline(self) -> None:
         text = MIRROR_WORKFLOW.read_text(encoding="utf-8")
-        doc = yaml.safe_load(text)
+        doc = _load_yaml_subset(text)
         on_block = doc.get(True) or doc.get("on")
         self.assertIn("schedule", on_block)
         self.assertIn("push", on_block)
@@ -779,7 +1053,7 @@ fi
             self.assertIn(token, ci_stage)
 
         # performance-images.yml builds and verifies ci-linux
-        perf_img_doc = yaml.safe_load(PERF_IMAGES_WORKFLOW.read_text(encoding="utf-8"))
+        perf_img_doc = _load_yaml_subset(PERF_IMAGES_WORKFLOW.read_text(encoding="utf-8"))
         self.assertIn("ci-linux", perf_img_doc["jobs"]["publish"]["strategy"]["matrix"]["recipe"])
 
         # macOS Packer template + provision.sh
