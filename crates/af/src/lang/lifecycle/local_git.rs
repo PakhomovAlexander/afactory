@@ -946,7 +946,12 @@ impl LocalGit<'_> {
         Ok(())
     }
 
-    fn snapshot_repo(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
+    fn snapshot_repo(
+        &self,
+        call: &Call<'_>,
+        deadline: Instant,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         let repository = &self.config.repository;
         canonical(repository).map_err(|error| {
             if error.unavailable {
@@ -987,6 +992,7 @@ impl LocalGit<'_> {
         }
         let repo_slug = Some(self.repository.to_owned());
         let origin_issuer = Some(format!("local-git:{}", self.repository));
+        *started = true;
         let (commit_sha, git_tree_sha, shallow_roots, pack) = source
             .capture_repo_snapshot(
                 &self.config.git,
@@ -1039,6 +1045,13 @@ impl LocalGit<'_> {
         canonical(repository).map_err(binding_error)?;
         let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
         let branch = field(call, "branch")?;
+        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+            && req_repo != self.repository
+        {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+            ));
+        }
         *started = true;
         let (base, git_tree_sha, pack) = source
             .capture_branch_pack(
@@ -1055,13 +1068,6 @@ impl LocalGit<'_> {
             return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
         }
         let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
-        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
-            && req_repo != self.repository
-        {
-            return Err(reducer::Error::Invalid(
-                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
-            ));
-        }
         let repo_slug = Some(self.repository.to_owned());
         let origin_issuer = Some(format!("local-git:{}", self.repository));
         let tree = OverlayTree {
@@ -1109,8 +1115,7 @@ impl LocalGit<'_> {
         match call.operation {
             SNAPSHOT => {
                 verify_program(&self.config.git).map_err(binding_error)?;
-                *started = true;
-                self.snapshot_repo(call, deadline)
+                self.snapshot_repo(call, deadline, started)
             }
             CHECKOUT => {
                 verify_program(&self.config.git).map_err(binding_error)?;
@@ -2026,6 +2031,108 @@ mod tests {
         assert!(matches!(
             git.checkout(&call, Instant::now() + call.timeout, &mut false),
             Err(reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    fn dispatch_capture_error(
+        root: &Path,
+        repository: &Path,
+        operation: &str,
+        repo: &str,
+    ) -> reducer::Error {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let state = State(root.to_path_buf());
+        let config = Configuration {
+            repository: repository.to_path_buf(),
+            git: Configuration::read_only_git().git().canonicalize().unwrap(),
+            branches: BTreeSet::from(["main".into()]),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let pin = config.declaration(git.repository, operation).unwrap();
+        let arguments = json!({"branch": "main", "repo": repo});
+        let id = digest(operation.as_bytes());
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: id.clone(),
+            },
+            run_id: git.run.into(),
+            frame: FrameKey::new("fk1:capture").unwrap(),
+            idempotency_key: id,
+            consumer: ConsumerBinding {
+                op_id: operation.into(),
+                args_jcs: serde_json::to_vec(&arguments).unwrap(),
+            },
+        };
+        let call = Call {
+            frame: &effect.frame,
+            operation,
+            arguments: &arguments,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        git.dispatch(&call, &effect).unwrap_err()
+    }
+
+    #[test]
+    fn snapshot_refuses_symlink_before_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("repo-link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(matches!(
+            dispatch_capture_error(&root, &link, SNAPSHOT, "local/example"),
+            reducer::Error::NotDispatched(source)
+                if matches!(*source, reducer::Error::Invalid("local repository path"))
+                    && !source.stops_teardown()
+        ));
+    }
+
+    #[test]
+    fn missing_snapshot_repository_is_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing");
+        assert!(matches!(
+            dispatch_capture_error(&root, &missing, SNAPSHOT, "local/example"),
+            reducer::Error::NotDispatched(source)
+                if matches!(*source, reducer::Error::HostUnavailable(_)) && source.stops_teardown()
+        ));
+    }
+
+    #[test]
+    fn checkout_refuses_mismatched_repo_before_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(matches!(
+            dispatch_capture_error(&root, &root, CHECKOUT, "other/repo"),
+            reducer::Error::NotDispatched(source)
+                if !source.stops_teardown()
+                    && matches!(
+                        *source,
+                        reducer::Error::Invalid(
+                            "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository"
+                        )
+                    )
         ));
     }
 
