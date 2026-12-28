@@ -553,6 +553,26 @@ class CargoRewrite(TempDir):
         with self.assertRaises(ContractError):
             nightly.rewrite_manifest('[package]\nversion = "1.0.0"\n', "x")
 
+    def test_pinned_workspace_members_stay_untouched_when_workspace_version_rewrites(self):
+        copy = self.path("pinned-tree")
+        os.makedirs(os.path.join(copy, "crates/af"))
+        os.makedirs(os.path.join(copy, "crates/pinned"))
+        with open(os.path.join(copy, "Cargo.toml"), "w") as stream:
+            stream.write('[workspace]\nresolver = "3"\nmembers = ["crates/af", "crates/pinned"]\n\n'
+                         '[workspace.package]\nversion = "0.14.0-rc.3"\nedition = "2024"\n')
+        with open(os.path.join(copy, "crates/af/Cargo.toml"), "w") as stream:
+            stream.write(member("af"))
+        with open(os.path.join(copy, "crates/pinned/Cargo.toml"), "w") as stream:
+            stream.write('[package]\nname = "pinned"\nversion = "0.1.0"\nedition.workspace = true\n')
+        with open(os.path.join(copy, "Cargo.lock"), "w") as stream:
+            stream.write('version = 4\n\n[[package]]\nname = "af"\nversion = "0.14.0-rc.3"\n\n'
+                         '[[package]]\nname = "pinned"\nversion = "0.1.0"\n')
+        self.assertEqual(nightly.workspace_members(copy), ["af"])
+        self.assertEqual(nightly.rewrite_source(copy, "0.14.0-nightly.20261029"), "0.14.0-rc.3")
+        rewritten_lock = read(os.path.join(copy, "Cargo.lock")).decode()
+        self.assertIn('name = "af"\nversion = "0.14.0-nightly.20261029"', rewritten_lock)
+        self.assertIn('name = "pinned"\nversion = "0.1.0"', rewritten_lock)
+
     def test_a_rewritten_copy_passes_the_hermetic_locked_offline_resolver_model(self):
         copy = self.path("tree")
         os.makedirs(copy)
@@ -702,7 +722,7 @@ class CargoRewrite(TempDir):
         packages = json.loads(result.stdout)["packages"]
         names = nightly.workspace_members(copy)
         self.assertEqual(sorted((p["name"], p["version"]) for p in packages
-                                if p["source"] is None),
+                                if p["name"] in names and p["source"] is None),
                          sorted((name, version) for name in names))
 
 

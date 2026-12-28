@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "af-connector"
-version = "0.16.0-rc.10"
+version = "0.1.0"
 dependencies = [
  "af-extension",
  "cc",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "af-extension"
-version = "0.16.0-rc.10"
+version = "0.1.0"
 dependencies = [
  "af-process",
  "af-redact",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "af-process"
-version = "0.16.0-rc.10"
+version = "0.1.0"
 dependencies = [
  "nix 0.31.3",
  "serde",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "af-redact"
-version = "0.16.0-rc.10"
+version = "0.1.0"
 
 [[package]]
 name = "af-runner"

@@ -24,6 +24,73 @@ jobs:
     with:
       release: ${{ startsWith(github.head_ref, 'release/') }}
 
-  afl-native-reference:
+  afl-scope:
+    name: classify AFL native reference scope
     if: ${{ !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+      reason: ${{ steps.scope.outputs.reason }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether AFL native reference qualification is required
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I scripts/afl-reference-scope.py \
+            --event-name "$EVENT_NAME" \
+            --head-ref "$HEAD_REF" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  afl-native-reference:
+    needs: afl-scope
+    if: ${{ !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) && needs.afl-scope.outputs.run == 'true' }}
     uses: ./.github/workflows/afl-native-reference.yml
+
+  afl-native-reference-gate:
+    name: AFL native reference gate
+    needs: [afl-scope, afl-native-reference]
+    if: ${{ always() && !cancelled() && !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Enforce AFL native reference qualification outcome
+        env:
+          SCOPE_RESULT: ${{ needs.afl-scope.result }}
+          SCOPE_RUN: ${{ needs.afl-scope.outputs.run }}
+          SCOPE_REASON: ${{ needs.afl-scope.outputs.reason }}
+          AFL_RESULT: ${{ needs.afl-native-reference.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCOPE_RESULT" != "success" ]]; then
+            echo "afl-scope failed ($SCOPE_RESULT)" >&2
+            exit 1
+          fi
+          if [[ "$SCOPE_RUN" == "true" ]]; then
+            if [[ "$AFL_RESULT" != "success" ]]; then
+              echo "afl-native-reference required ($SCOPE_REASON) but finished with: $AFL_RESULT" >&2
+              exit 1
+            fi
+            echo "AFL native reference passed ($SCOPE_REASON)"
+          elif [[ "$SCOPE_RUN" == "false" ]]; then
+            if [[ "$AFL_RESULT" != "skipped" && "$AFL_RESULT" != "success" ]]; then
+              echo "unexpected afl-native-reference result: $AFL_RESULT" >&2
+              exit 1
+            fi
+            echo "AFL native reference skipped ($SCOPE_REASON)"
+          else
+            echo "unexpected afl-scope run output: $SCOPE_RUN" >&2
+            exit 1
+          fi
