@@ -180,6 +180,7 @@ impl ProviderProfile {
             readonly_workspace,
             max_request_bytes: self.max_request_bytes,
             codex_implementer: None,
+            code_mode_host_digest: None,
             allow_user_home: self.user_local && allow_user_grant_local,
         }
     }

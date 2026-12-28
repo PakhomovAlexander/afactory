@@ -1177,7 +1177,10 @@ class Controller:
         branch = 'release/v' + version
         if self.git('ls-remote', 'origin', 'refs/heads/' + branch):
             raise Refusal('branch_collision: no durable matching reservation')
-        if json.loads(self.gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number')):
+        existing_prs = json.loads(
+            self.gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,state')
+        )
+        if any(row.get('state') != 'CLOSED' for row in existing_prs):
             raise Refusal('pr_collision: no durable matching reservation')
         profile = self.args.profile or 'fast'
         self.state = {'schema': SCHEMA, 'plan': {
@@ -1276,6 +1279,8 @@ class Controller:
         p = self.state['plan']
         rows = json.loads(self.gh('pr', 'list', '--head', p['branch'], '--state', 'all',
                                   '--json', 'number,url,state,isDraft,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels'))
+        rows = [row for row in rows
+                if row.get('state') != 'CLOSED' or row.get('headRefOid') == self.state['candidate']]
         if len(rows) > 1:
             raise Refusal('pr_collision: multiple PRs')
         if rows:

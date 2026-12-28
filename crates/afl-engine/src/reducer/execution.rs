@@ -427,6 +427,18 @@ pub trait Host {
         ))
     }
 
+    /// Persist host-side run-scoped artifact delegations (such as `RepoTree` origin
+    /// attestations) when an authorized parent run admits a child subrun with explicit `inputs`.
+    fn delegate_subrun_inputs(
+        &self,
+        _parent_run_id: &str,
+        _child_run_id: &str,
+        _repository: &str,
+        _inputs: &Value,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Return an independently admitted adapter whose declaration matches the call pin.
     fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)>;
 

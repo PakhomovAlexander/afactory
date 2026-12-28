@@ -333,7 +333,11 @@ impl<'s> Parser<'s> {
         value: impl FnOnce(&mut Self, &Name<'s>) -> Result<Expression<'s>>,
     ) -> Result<Property<'s>> {
         let start = self.start();
-        let name = self.member()?;
+        let name = if self.at(crate::TokenKind::StringLiteral) {
+            self.take_name()
+        } else {
+            self.member()?
+        };
         self.expect(Colon, "':'")?;
         let value = value(self, &name)?;
         Ok(self.node(start, PropertyKind { name, value }))

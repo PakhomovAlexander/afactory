@@ -1,5 +1,5 @@
 //! Durable SQLite persistence for 4-state live migration cutovers and the
-//! paid-key Copy-on-Write (COW) index backed by `afl/store@37`.
+//! paid-key Copy-on-Write (COW) index backed by `afl/store@38`.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};

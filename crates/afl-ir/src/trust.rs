@@ -82,6 +82,7 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         | "@af/github@2.list_issues@1"
         | "@af/github@2.list_workflow_runs@1"
         | "@af/git@1.read_files@1"
+        | "@af/git@1.snapshot_repo@1"
         | "@af/git@1.checkout_worktree@1"
         | "@af/git@1.release_worktree@1"
         | "@af/review@1.summarize_reviews@1"

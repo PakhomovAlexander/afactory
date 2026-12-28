@@ -32,6 +32,17 @@ impl Trust {
     pub fn satisfies(self, floor: Self) -> bool {
         self.meet(floor) == floor
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Untrusted => "Untrusted",
+            Self::TaskOutput => "TaskOutput",
+            Self::VerifiedOp => "VerifiedOp",
+            Self::PolicyLiteral => "PolicyLiteral",
+            Self::HumanSigned => "HumanSigned",
+            Self::Top => "Top",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +84,9 @@ impl Type {
             }
             (Type::Scalar(a), Type::Scalar(b))
                 if (a == "Uri" && b == "@std/types@1.Url")
-                    || (a == "Text" && b == "Identifier") =>
+                    || (a == "Text" && b == "Identifier")
+                    || (a == "ArtifactRef"
+                        && matches!(b.as_str(), "@af/git@1.RepoTree" | "@std/fs@1.DirRef")) =>
             {
                 true
             }
@@ -183,6 +196,10 @@ pub struct Value {
     pub(crate) key_provenance: KeyProvenance,
     #[serde(skip)]
     pub(crate) escaped_entry_handle: bool,
+    #[serde(skip)]
+    pub(crate) context_has_filesystem: bool,
+    #[serde(skip)]
+    pub(crate) context_has_read_write: bool,
 }
 
 impl Value {
@@ -199,6 +216,8 @@ impl Value {
             traps: false,
             key_provenance: KeyProvenance::None,
             escaped_entry_handle: false,
+            context_has_filesystem: false,
+            context_has_read_write: false,
         }
     }
 

@@ -1,86 +1,61 @@
 afl 1
+import "@af/git@1" as git
 
-import "@af/workspace@1" as workspace
-
-schema PlanStep {
-  title: Text
-  files: List<Text>
-  verification_command: Text
-  estimated_minutes: Optional<Int>
-}
-
-schema ImplementationPlan {
-  executive_summary: Text
-  steps: List<PlanStep>
-  risks: List<Text>
-}
-
-schema PlanEvaluation {
-  approved: Bool
-  blocking_gaps: List<Text>
-  feedback: Text
-}
-
-// Canonical read-only codebase planning workflow:
-// - `planner` (Neon / agy-cli) browses the live repository in AF-mediated read-only mode
-//   (`workspace_access: readonly`) using the explicit read-only workspace tool allowlist
-//   (`workspace.list_files`, `workspace.read_file`, `workspace.search`).
-// - `evaluator` (Astra / codex-cli) independently audits the plan against the same
-//   read-only workspace using the same explicit read-only tool allowlist.
-// Run one-shot with:
-//   af lang run readonly-codebase-plan.afl --workspace /path/to/repo --input goal="..."
 workflow readonly_codebase_plan {
   inputs {
-    goal: Text
+    repo: git.RepoSlug within policy.allowed_repos
+    branch: git.Branch = "main"
+    research_report_ref: ArtifactRef
+    planning_brief: Text
   }
 
   limits {
-    max_wall: 20m
-    max_active_wall: 20m
+    max_wall: 60m
+    max_active_wall: 50m
     max_cost_usd: 1
   }
 
-  agent planner {
+  step codebase = call git.snapshot_repo@1(
+    repo: in.repo
+    branch: in.branch
+    history: "shallow:64"
+    timeout: 2m
+  )
+
+  agent neon_planner {
     provider: env.agy_neon
-    timeout: 6m
+    timeout: 8m
     read_only: true
-    workspace_access: readonly
-    tools: [workspace.list_files, workspace.read_file, workspace.search]
-    result_schema: ImplementationPlan
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
   }
 
-  agent evaluator {
+  agent astra_evaluator {
     provider: env.codex_astra
-    timeout: 6m
+    timeout: 8m
     read_only: true
-    workspace_access: readonly
-    tools: [workspace.list_files, workspace.read_file, workspace.search]
-    result_schema: PlanEvaluation
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/EvalVerdict"
   }
 
-  context goal_ctx {
-    include: [in.goal]
-    max_tokens: 16000
+  context plan_ctx {
+    include: [in.planning_brief]
+    filesystem: {
+      cwd: "repo"
+      entries: {
+        "repo": { source: codebase.tree_ref, access: read_only }
+        "docs/ci_research_report.md": { source: in.research_report_ref, access: read_only }
+      }
+    }
+    max_tokens: 48000
     on_overflow: truncate_tail
   }
 
-  step draft = agent.run(
-    agent: planner
-    context: goal_ctx
-    role: "Inspect the codebase in the read-only workspace and produce a concrete, file-referenced ImplementationPlan for the stated goal."
-  )
-
-  step audit = agent.run(
-    agent: evaluator
-    context: goal_ctx
-    role: "Independently inspect the same read-only workspace to verify every referenced file, symbol, and verification command in the proposed ImplementationPlan."
-    input: draft
-  )
+  step draft = agent.run(agent: neon_planner, context: plan_ctx)
+  step verdict = agent.run(agent: astra_evaluator, context: plan_ctx, input: { plan: draft })
 
   outputs {
-    approved: audit.approved
-    summary: draft.executive_summary
-    plan: draft
-    evaluation: audit
+    commit_sha: codebase.commit_sha
+    accepted: verdict.accepted
   }
 }

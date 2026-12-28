@@ -40,6 +40,7 @@ pub(super) mod claude_subscription;
 mod codex;
 pub(super) mod codex_subscription;
 mod context;
+mod filesystem;
 mod implementer;
 pub(super) mod kimi_cli;
 mod pi;

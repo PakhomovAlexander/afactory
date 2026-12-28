@@ -174,7 +174,7 @@ policy_admin_signatures = [{{signer = "test_admin", signature = "ed25519:{}"}}]
 
 pub(super) fn simulated_call_suite(scenario: &str, mocks: Value, expect: Value) -> Value {
     serde_json::json!({
-        "schema": "afl/sim-suite@1",
+        "schema": "afl/sim-suite@2",
         "scenario": scenario,
         "mocks_mode": "strict",
         "policy": {},
