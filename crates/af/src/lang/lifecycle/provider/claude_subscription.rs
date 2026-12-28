@@ -298,7 +298,7 @@ impl ClaudeSubscription<'_> {
         let schema = serde_json::to_string(schema_override.unwrap_or(&config.result_schema))?;
         if prompt.len().saturating_add(schema.len()) > request_limit
             || schema.len() > MAX_SCHEMA_ARGUMENT_BYTES
-            || af_telemetry::redact::carries_auth_material(prompt.as_bytes())
+            || af_telemetry::redact::prompt_carries_auth_material(&prompt)
         {
             return Err(Error::InvalidArguments.into());
         }
