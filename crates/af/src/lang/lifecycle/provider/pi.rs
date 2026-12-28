@@ -34,7 +34,7 @@ impl Route {
         arguments: &mut Value,
         limit: usize,
         local_git: Option<&LocalGit<'_>>,
-    ) -> Result<(), Error> {
+    ) -> afl_engine::reducer::Result<()> {
         super::context::prepare(
             self.artifact_directory.as_deref(),
             arguments,

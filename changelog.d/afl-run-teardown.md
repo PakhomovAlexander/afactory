@@ -11,3 +11,4 @@
 - Fail an AFL run when a local adapter refuses a call before it started anything, such as a stored patch that does not match its digest.
 - Finish an interrupted AFL teardown after a failed call or monitor poll without trying it again, and report the original failure.
 - Fail an AFL run on a memory request that can never succeed, on stored memory that is not valid JSON or too large for an agent call, or a repository snapshot or checkout that is refused before it starts.
+- Fail an AFL agent call, and run the teardown, when it is refused before a provider process or request started, such as a mounted artifact that does not match its digest.

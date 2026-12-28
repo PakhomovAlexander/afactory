@@ -1846,6 +1846,7 @@ workflow local_git_fixture {
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let sample = || {
             Ok(afl_engine::publication::LiveAdmission {

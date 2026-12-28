@@ -27,6 +27,7 @@ const AGENT_PROPS: &[&str] = &[
     "role",
     "placement",
     "read_only",
+    "workspace_access",
     "filesystem_access",
     "tools",
     "memory",
@@ -1347,8 +1348,12 @@ impl<'s> Compiler<'s> {
         props.extend(specific);
         validate_timing(&props)?;
         if let Some(schema) = props.get("result_schema") {
-            result_schema(schema)?;
+            self.result_schema(schema)?;
         }
+        let workspace_access = props
+            .get("workspace_access")
+            .map(|ws| parse_workspace_access(ws))
+            .transpose()?;
         let read_only = props
             .get("read_only")
             .map(|expr| match expr.kind {
@@ -1363,6 +1368,13 @@ impl<'s> Compiler<'s> {
             .unwrap_or(false);
         if let Some(fs_expr) = props.get("filesystem_access") {
             let mode = parse_filesystem_access(fs_expr)?;
+            if matches!(workspace_access, Some("readonly" | "readwrite")) && mode != "none" {
+                return Err(error(
+                    "E0201",
+                    fs_expr.span,
+                    "workspace_access cannot be combined with filesystem_access",
+                ));
+            }
             if read_only && mode == "read_write" {
                 return Err(error(
                     "E0201",
@@ -1404,8 +1416,12 @@ impl<'s> Compiler<'s> {
         let mut props = self.defaults.get(AGENT).cloned().unwrap_or_default();
         props.extend(self.agent_properties(agent)?);
         props.extend(run);
-        let schema = result_schema(required(&props, "result_schema", span, "E0201")?)?;
-        let read_only = props
+        let schema = self.result_schema(required(&props, "result_schema", span, "E0201")?)?;
+        let workspace_access = props
+            .get("workspace_access")
+            .map(|expr| parse_workspace_access(expr))
+            .transpose()?;
+        let explicit_read_only = props
             .get("read_only")
             .map(|expr| match expr.kind {
                 ExpressionKind::Literal(Literal::Bool(value)) => Ok(value),
@@ -1415,8 +1431,26 @@ impl<'s> Compiler<'s> {
                     "read_only must be a Boolean literal",
                 )),
             })
-            .transpose()?
-            .unwrap_or(false);
+            .transpose()?;
+        if workspace_access == Some("readonly") && explicit_read_only == Some(false) {
+            return Err(error(
+                "E0201",
+                props["workspace_access"].span,
+                "workspace_access: readonly conflicts with read_only: false (set read_only: true or omit read_only)",
+            ));
+        }
+        if workspace_access == Some("readwrite") && explicit_read_only == Some(true) {
+            return Err(error(
+                "E0201",
+                props["workspace_access"].span,
+                "workspace_access: readwrite conflicts with read_only: true",
+            ));
+        }
+        let read_only = match (explicit_read_only, workspace_access) {
+            (Some(v), _) => v,
+            (None, Some("readonly")) => true,
+            (None, _) => false,
+        };
         let mut agent_memories = Vec::new();
         let mut seen_memory_paths = std::collections::BTreeSet::new();
         let mut memory_trust = Trust::TaskOutput;
@@ -1498,14 +1532,18 @@ impl<'s> Compiler<'s> {
                 }
                 _ => return Err(error("E0407", tool.span, "unknown tool reference")),
             };
+            let is_readonly_ws_tool = matches!(
+                (package, operation.as_str()),
+                (catalog::WORKSPACE, "list_files" | "read_file" | "search")
+            );
             if version != "1"
-                || !matches!(
+                || !(matches!(
                     (package, operation.as_str()),
                     (catalog::EXEC, "run")
                         | (catalog::GIT, "apply_patch")
                         | (catalog::PODCAST, "script_outline")
                         | (catalog::MEDIA, "generate_art")
-                )
+                ) || (is_readonly_ws_tool && workspace_access == Some("readonly")))
                 || read_only && package == catalog::GIT
             {
                 return Err(error(
@@ -1519,6 +1557,13 @@ impl<'s> Compiler<'s> {
                 return Err(error("E0407", tool.span, "duplicate agent tool"));
             }
             tools.push(id);
+        }
+        if workspace_access == Some("readonly") && !props.contains_key("tools") {
+            tools.extend([
+                format!("{}.list_files@1", catalog::WORKSPACE),
+                format!("{}.read_file@1", catalog::WORKSPACE),
+                format!("{}.search@1", catalog::WORKSPACE),
+            ]);
         }
         let fs_access_expr = props.get("filesystem_access").copied();
         let fs_access = fs_access_expr
@@ -1545,6 +1590,15 @@ impl<'s> Compiler<'s> {
             ctx_has_filesystem = ctx_val.context_has_filesystem;
             ctx_has_read_write = ctx_val.context_has_read_write;
             args.insert("context", ctx_val);
+        }
+        if matches!(workspace_access, Some("readonly" | "readwrite"))
+            && (fs_access != "none" || ctx_has_filesystem)
+        {
+            return Err(error(
+                "E0201",
+                fs_access_expr.map_or(span, |e| e.span),
+                "workspace_access cannot be combined with filesystem_access or context.filesystem",
+            ));
         }
         if (read_only || fs_access == "read_only") && ctx_has_read_write {
             return Err(error(
@@ -1614,6 +1668,11 @@ impl<'s> Compiler<'s> {
         }
         if !agent_memories.is_empty() {
             operands["memory"] = json!(agent_memories);
+        }
+        if let Some(ws) = workspace_access
+            && ws != "none"
+        {
+            operands["workspace_access"] = json!(ws);
         }
         if let Some(pool) = placement {
             operands["placement"] = json!(format!("env.{pool}"));
@@ -2012,18 +2071,63 @@ impl<'s> Compiler<'s> {
         }
         Ok((value.reference(path), bound.add(pause_bound, span)?))
     }
+    pub(crate) fn result_schema(&self, expr: &Expression<'_>) -> Result<Type> {
+        if let ExpressionKind::Name(name) = &expr.kind {
+            if let Some(schema) = self.schemas.get(name.kind) {
+                return Ok(schema.clone());
+            }
+            return Err(self.unknown_schema_error(name.kind, expr.span));
+        }
+        if let Some(id) = string(expr) {
+            if let Some(schema) = catalog::schema(&id) {
+                return Ok(schema);
+            }
+            if let Some(local_name) = id.strip_prefix("@local/").or(Some(id.as_str()))
+                && let Some(schema) = self.schemas.get(local_name)
+            {
+                return Ok(schema.clone());
+            }
+            return Err(self.unknown_schema_error(&id, expr.span));
+        }
+        Err(error(
+            "E0201",
+            expr.span,
+            "result_schema must identify a declared local schema or a bundled versioned record",
+        ))
+    }
+
+    fn unknown_schema_error(&self, requested: &str, span: Span) -> crate::Error {
+        let local_hint = if self.schemas.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<&str> = self.schemas.keys().map(String::as_str).collect();
+            format!("; declared local schemas: {}", names.join(", "))
+        };
+        error(
+            "E0201",
+            span,
+            format!(
+                "unknown result_schema `{requested}` (expected a declared local schema or bundled record such as `@std/agent@1/ReviewReport`, `@std/agent@1/EvalVerdict`{local_hint})"
+            ),
+        )
+    }
 }
 
-fn result_schema(expr: &Expression<'_>) -> Result<Type> {
-    string(expr)
-        .and_then(|id| catalog::schema(&id))
-        .ok_or_else(|| {
-            error(
-                "E0201",
-                expr.span,
-                "result_schema must identify a bundled versioned record",
-            )
-        })
+fn parse_workspace_access(expr: &Expression<'_>) -> Result<&'static str> {
+    let raw: Option<String> = match &expr.kind {
+        ExpressionKind::Name(name) => Some(name.kind.to_owned()),
+        _ => string(expr),
+    };
+    match raw.as_deref() {
+        Some("none") => Ok("none"),
+        Some("readonly") => Ok("readonly"),
+        Some("readwrite") => Ok("readwrite"),
+        _ => Err(error(
+            "E0201",
+            expr.span,
+            "workspace_access must be `none`, `readonly`, or `readwrite`",
+        )),
+    }
 }
 
 #[cfg(test)]

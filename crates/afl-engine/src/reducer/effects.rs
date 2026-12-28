@@ -2163,6 +2163,10 @@ fn make_call<'a>(
         memory_bindings,
         memory_snapshots: Vec::new(),
         read_only,
+        workspace_access: step
+            .operands
+            .get("workspace_access")
+            .and_then(Value::as_str),
         result_type: &step.operands["result_type"],
         placement: step.operands["placement"].as_str(),
         pool_target: None,
@@ -2637,6 +2641,7 @@ fn dispatch_watch_attempts(
         memory_bindings: Vec::new(),
         memory_snapshots: Vec::new(),
         read_only: true,
+        workspace_access: None,
         result_type: &watch["return_type"],
         placement: None,
         pool_target: None,

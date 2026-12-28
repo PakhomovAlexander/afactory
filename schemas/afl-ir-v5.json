@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-ir:4",
+  "$id": "urn:af:schema:afl-ir:5",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -250,6 +250,30 @@
                         "minimum": 1
                       }
                     }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "call"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "operands": {
+                "type": "object",
+                "properties": {
+                  "workspace_access": {
+                    "enum": [
+                      "readonly",
+                      "readwrite"
+                    ]
                   }
                 }
               }

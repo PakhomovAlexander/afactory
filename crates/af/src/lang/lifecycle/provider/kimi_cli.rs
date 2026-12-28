@@ -29,7 +29,7 @@ use super::{AGENT, ProviderAdapter, Route, context, refused};
 use crate::lang::{
     config::{BudgetEnforcement, Provider},
     lifecycle::{
-        digest,
+        digest, io_failure,
         local_git::{APPLY, CHECK, SourceBinding},
         open_regular,
     },
@@ -114,7 +114,7 @@ impl Configuration {
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(&self.entrypoint)?;
         let file = open_regular(&self.entrypoint)?;
-        let metadata = file.metadata().map_err(refused)?;
+        let metadata = file.metadata().map_err(io_failure)?;
         if !cfg!(test) && metadata.uid() != 0 {
             return Err(refused(format!(
                 "AFL Kimi CLI entrypoint must be host-controlled: '{}' is owned by uid {}, expected uid 0",
@@ -232,7 +232,7 @@ impl Configuration {
             .ok_or(Error::InvalidArguments)?;
 
         self.verify_entrypoint()
-            .map_err(|error| reducer::Error::Reference(error.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         let private = tempfile::Builder::new()
             .prefix("af-kimi-afl-")
             .tempdir()
@@ -258,7 +258,7 @@ impl Configuration {
         let runtime = &config.harness.executable;
         let modules = self
             .modules()
-            .map_err(|error| reducer::Error::Reference(error.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         let mut command = node_prompt(
             runtime,
             &self.entrypoint,
@@ -405,7 +405,7 @@ impl ModuleBudget {
     ) -> super::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = fs::symlink_metadata(directory).map_err(refused)?;
+        let metadata = fs::symlink_metadata(directory).map_err(io_failure)?;
         let host_owned = |metadata: &fs::Metadata| {
             metadata.mode() & 0o022 == 0 && (cfg!(test) || metadata.uid() == 0)
         };
@@ -422,13 +422,13 @@ impl ModuleBudget {
                 "AFL Kimi CLI modules must be host-controlled directories and regular files",
             ));
         }
-        for child in fs::read_dir(directory).map_err(refused)? {
+        for child in fs::read_dir(directory).map_err(io_failure)? {
             self.entries = self
                 .entries
                 .checked_sub(1)
                 .ok_or_else(|| refused("Kimi CLI module count exceeds its bound"))?;
-            let path = child.map_err(refused)?.path();
-            let metadata = fs::symlink_metadata(&path).map_err(refused)?;
+            let path = child.map_err(io_failure)?.path();
+            let metadata = fs::symlink_metadata(&path).map_err(io_failure)?;
             if metadata.is_dir() {
                 self.read(root, &path, files)?;
                 continue;
@@ -453,7 +453,7 @@ fn bounded_digest(file: fs::File, limit: u64) -> super::Result<(u64, String)> {
     let mut reader = file.take(limit + 1);
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let count = reader.read(&mut buffer).map_err(refused)?;
+        let count = reader.read(&mut buffer).map_err(io_failure)?;
         if count == 0 {
             break;
         }

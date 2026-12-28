@@ -2086,6 +2086,7 @@ workflow unavailable {
         placement: None,
         pool_target: None,
         local_launch_lock: None,
+        workspace_access: None,
         cancellation: &cancel,
     };
 
@@ -3771,17 +3772,17 @@ workflow unavailable {{
             let pin = f.pin(&workflow, true);
             if alias == "sol" {
                 // A file at the expected name grants no access without operator registration.
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, false);
                 host["execution"]["providers"][provider]["codex_artifact_directory"] =
                     json!(f.dir.path().join("patches"));
                 f.write("host.toml", &toml::to_string(&host).unwrap());
                 let path = f.dir.path().join("patches").join(&reference.digest[7..]);
                 fs::remove_file(&path).unwrap();
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, true);
                 let mut changed = patch.clone();
                 changed[0] ^= 1;
                 fs::write(&path, changed).unwrap();
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, false);
                 fs::write(path, &patch).unwrap();
             }
             let Some(listener) = listener else {
@@ -3846,18 +3847,20 @@ workflow unavailable {{
         }
     }
 
-    fn assert_mount_refused(f: &Fixture, pin: &str) {
-        let (run, started) = local_git_cases::signed_start(f, pin, 3);
+    /// A refused mount fails the run. One the host could not read leaves it resumable.
+    fn assert_mount_refused(f: &Fixture, pin: &str, unavailable: bool) {
+        let (run, started) = local_git_cases::signed_start(f, pin, if unavailable { 3 } else { 1 });
         let started = started.unwrap();
+        let message = started[if unavailable { "error" } else { "reason" }]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
         assert!(
-            started["error"]
-                .as_str()
-                .unwrap()
-                .contains(&af_connector::Error::MountUnavailable.to_string()),
+            message.contains(&af_connector::Error::MountUnavailable.to_string()),
             "{started}"
         );
         let status = f.json(&["status", &run], 0, None);
-        let _ = f.json(&["resume", &run], 3, None);
+        assert_eq!(status["status"] == "failed", !unavailable, "{status}");
+        let _ = f.json(&["resume", &run], if unavailable { 3 } else { 1 }, None);
         assert_eq!(f.json(&["status", &run], 0, None), status);
     }
 
@@ -7921,4 +7924,282 @@ fn stage_7d_export_refusal_preserves_result_and_watch_prints_lifecycle_lines() {
             assert!(human.contains("\nRun reached terminal state `succeeded`.\n"));
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn grant_backed_resume_error_retains_reservation_and_subrun_executes_under_root_grant() {
+    use afl_engine::subrun::derive_child_run_id;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let f = Fixture::new();
+    let read_op = "@af/git@1.read_files@1";
+    let mut trust: toml::Table =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    trust.remove("root_signatures");
+    trust.remove("policy_admin_signatures");
+    trust["packages"]["@std/control@1"]["allowed_ops"] =
+        toml::Value::try_from(json!(["decide", "spawn_subrun"])).unwrap();
+    trust["packages"]["@af/git@1"]["allowed_ops"] =
+        toml::Value::try_from(json!(["read_files"])).unwrap();
+    trust["packages"]["@af/git@1"]["allowed_effect_classes"] =
+        toml::Value::try_from(json!(["read_only"])).unwrap();
+    trust["workflows"]["gated"]["allowed_ops"] = toml::Value::try_from(json!([
+        "@std/control@1.spawn_subrun@1",
+        "@std/control@1.decide@1",
+        read_op
+    ]))
+    .unwrap();
+    trust["workflows"]["unavailable"]["allowed_ops"] =
+        toml::Value::try_from(json!([read_op])).unwrap();
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+
+    let ws_root = f.dir.path().join("ws");
+    let patches_dir = f.dir.path().join("patches");
+    fs::create_dir_all(&ws_root).unwrap();
+    fs::create_dir_all(&patches_dir).unwrap();
+    fs::write(ws_root.join("hello.txt"), "hello from subrun\n").unwrap();
+    let ws_canon = fs::canonicalize(&ws_root).unwrap();
+    let patches_canon = fs::canonicalize(&patches_dir).unwrap();
+    let git_canon = fs::canonicalize("/usr/bin/git").unwrap();
+
+    f.write(
+        "env.toml",
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n",
+    );
+    let mut host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    host.push_str(&format!(
+        "\n[execution.clock]\nmax_slew_ppm = 100500\nutc_error_ms = 25\n\
+         [execution.run_ceiling]\ncost_microusd = 0\ntokens = 0\n\
+         [execution.local_repositories.\"local/example\"]\n\
+         repository = {:?}\n\
+         git = {:?}\n\
+         branches = [\"main\"]\n\
+         changed_paths = [\"hello.txt\"]\n\
+         patch_directory = {:?}\n",
+        ws_canon.to_string_lossy(),
+        git_canon.to_string_lossy(),
+        patches_canon.to_string_lossy(),
+    ));
+    f.write("host.toml", &host);
+    f.write("inputs.json", "{}");
+
+    let child_pin = f.pin_source(
+        "child/child.afl",
+        r#"afl 1
+import "@af/git@1" as git
+workflow unavailable {
+  limits { max_wall: 1m, max_active_wall: 30s }
+  step files = call git.read_files@1(
+    paths: ["hello.txt"]
+    timeout: 30s
+  )
+  outputs { count: files.count }
+}
+"#,
+        false,
+    );
+    let parent_pin = f.pin(
+        &format!(
+            r#"afl 1
+import "@std/control@1" as control
+import "@af/git@1" as git
+workflow gated {{
+  limits {{ max_wall: 4m, max_active_wall: 1m, max_subrun_depth: 1 }}
+  step child = call control.spawn_subrun@1(
+    target: "unavailable",
+    pin_digest: "{child_pin}",
+    authority_ops: ["{read_op}"],
+    inputs: {{}},
+    child_max_active_wall: 30s,
+    child_max_wall: 1m,
+    child_admission_wait: 10s,
+    parent_slot_reacquire_wait: 10s
+  )
+  step root_files = call git.read_files@1(
+    paths: ["hello.txt"]
+    timeout: 30s
+  )
+  step confirm = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1m, bind: [child.outputs_digest])
+  outputs {{ id: child.child_run_id, status: child.status }}
+}}
+"#
+        ),
+        true,
+    );
+
+    let parse_harness_json = |bytes: &[u8]| -> Value {
+        let text = String::from_utf8_lossy(bytes);
+        let start = text
+            .find('{')
+            .unwrap_or_else(|| panic!("expected JSON object in output:\n{text}"));
+        let end = text
+            .rfind('}')
+            .unwrap_or_else(|| panic!("expected JSON closing brace in output:\n{text}"));
+        serde_json::from_str(&text[start..=end])
+            .unwrap_or_else(|e| panic!("invalid JSON in output ({e}):\n{text}"))
+    };
+
+    // Issue a real user grant in the fixture's isolated XDG_STATE_HOME.
+    let grant_out = stage_7d_command(
+        &f,
+        &[
+            "auth",
+            "grant",
+            "--providers",
+            "*",
+            "--ttl",
+            "1h",
+            "--tokens",
+            "100000",
+            "--mode",
+            "all",
+            "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        grant_out.status.success(),
+        "auth grant failed: {}",
+        String::from_utf8_lossy(&grant_out.stderr)
+    );
+    let grant_doc = parse_harness_json(&grant_out.stdout);
+    let grant_id = grant_doc["grant"]["id"].as_str().unwrap().to_owned();
+
+    // Admit the root run while subrun capacity is busy so it stays nonterminal before spawning the child.
+    let challenge = f.requester_challenge(&parent_pin);
+    let preimage = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, preimage.as_bytes());
+    let binding: Value = serde_json::from_str(preimage).unwrap();
+    let run_id = binding["run"]["run_id"].as_str().unwrap().to_owned();
+
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(f.dir.path().join("state/afl/runs.sqlite-afl-subrun"))
+        .unwrap();
+    rustix::fs::flock(&lease, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let busy = f.run(&Fixture::signed_args(&parent_pin, &challenge, &proof), None);
+    assert!(!busy.status.success());
+
+    // Bind the root run to the user grant and reserve a slot under the root run ID.
+    let auth_status = || -> Value {
+        let out = stage_7d_command(&f, &["auth", "status", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        parse_harness_json(&out.stdout)
+    };
+    // Reserve & persist the run grant binding inside the fixture state dir.
+    {
+        let state = State(f.dir.path().join("state/afl"));
+        let ledger_path = f.dir.path().join("state/af/auth/grants.json");
+        let mut ledger: Value =
+            serde_json::from_str(&fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        ledger["grants"][0]["reservations"] = json!([{
+            "run_id": run_id,
+            "reserved_tokens": 10000,
+            "reserved_cost_microusd": 0,
+            "created_at_ms": now().unwrap(),
+            "status": "active"
+        }]);
+        fs::write(&ledger_path, serde_json::to_vec_pretty(&ledger).unwrap()).unwrap();
+        let bound = crate::auth::BoundUserGrant {
+            grant_id: grant_id.clone(),
+            run_id: run_id.clone(),
+            reserved_tokens: 10_000,
+            reserved_cost_microusd: None,
+            strict_token_ceiling: false,
+            mode: crate::auth::GrantMode::All,
+            providers: vec!["*".into()],
+            repositories: Vec::new(),
+            expires_at_ms: None,
+        };
+        oneshot::save_run_grant_binding(&state, &run_id, &parent_pin, &bound, None).unwrap();
+    }
+    assert_eq!(auth_status()["grants"][0]["active_reservations"], 1);
+
+    // 1) Resuming while subrun capacity is still locked fails inside advance on a nonterminal run.
+    //    The active grant reservation must NOT be retired or converted to unknown_usage.
+    let retry_busy = stage_7d_command(&f, &["lang", "resume", &run_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(!retry_busy.status.success());
+    let status_after_err = auth_status();
+    assert_eq!(status_after_err["grants"][0]["active_reservations"], 1);
+    assert_eq!(status_after_err["grants"][0]["runs_used"], 0);
+    assert_eq!(status_after_err["grants"][0]["reserved_tokens"], 10000);
+
+    // 2) Release the lock and resume: the child subrun calls `@af/review@1.summarize_reviews@1`
+    //    and must be authorized under the root grant reservation after lineage verification.
+    drop(lease);
+    let waiting_out = stage_7d_command(&f, &["lang", "resume", &run_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        waiting_out.status.success(),
+        "resume after transient error failed: {}\n{}",
+        String::from_utf8_lossy(&waiting_out.stdout),
+        String::from_utf8_lossy(&waiting_out.stderr),
+    );
+    let waiting = parse_harness_json(&waiting_out.stdout);
+    assert_eq!(waiting["status"], "waiting_decision");
+    assert_eq!(auth_status()["grants"][0]["active_reservations"], 1);
+
+    // 3) Verify both root and descendant subrun attempt usage are aggregated into root grant reconciliation.
+    let child_id = derive_child_run_id(&run_id, &FrameKey::new("fk1:child").unwrap()).unwrap();
+    let store_path = f.dir.path().join("state/afl/runs.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        let updated_root = conn
+            .execute(
+                "UPDATE operation_attempts
+                 SET tokens = 100, reserved_tokens = 100, cost_microusd = 3, reserved_cost_microusd = 3, usage_reported = 1
+                 WHERE run_id = ?1",
+                [run_id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(updated_root, 1, "expected root operation attempt row");
+        let updated_child = conn
+            .execute(
+                "UPDATE operation_attempts
+                 SET tokens = 321, reserved_tokens = 321, cost_microusd = 7, reserved_cost_microusd = 7, usage_reported = 1
+                 WHERE run_id = ?1",
+                [child_id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            updated_child, 1,
+            "expected child subrun operation attempt row"
+        );
+    }
+    let queried = oneshot::query_run_usage(&store_path, &run_id).unwrap();
+    assert!(!queried.unknown_usage);
+    assert_eq!(queried.trace.tokens, 421);
+    assert_eq!(queried.trace.cost_microusd, 10);
+
+    // 4) Decide to completion; root reconciliation settles the grant with root + descendant usage.
+    let decision_preimage = fixture_jcs(
+        &waiting["pending_decisions"][0]["choice_preimages"]["yes"]["canonical_jcs_object"],
+    );
+    let receipt = json!({
+        "schema": "afl/signed-decision@3",
+        "canonical_preimage_jcs": decision_preimage,
+        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, decision_preimage.as_bytes())}],
+    });
+    let done = f.json(
+        &["decide", &run_id, "--step", "confirm", "--choice", "yes"],
+        0,
+        Some(&receipt),
+    );
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["outputs"]["id"], child_id);
+    let final_status = auth_status();
+    assert_eq!(final_status["grants"][0]["active_reservations"], 0);
+    assert_eq!(final_status["grants"][0]["runs_used"], 1);
+    assert_eq!(final_status["grants"][0]["tokens_used"], 421);
+    assert_eq!(final_status["grants"][0]["cost_microusd_used"], 10);
 }
