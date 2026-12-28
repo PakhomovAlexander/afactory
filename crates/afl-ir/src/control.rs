@@ -1233,7 +1233,7 @@ workflow arm_drain {
             "cleanup.afl",
             r#"afl 1
 workflow cleanup_reads {
-  limits { max_active_wall: 10m, max_wall: 10m }
+  limits { max_active_wall: 20m, max_wall: 20m }
   memory kv : KeyValue<Identifier, Text> {
     scope: run
     min_trust: Untrusted
@@ -1272,7 +1272,7 @@ workflow cleanup_reads {
             "cleanup.afl",
             r#"afl 1
 workflow cleanup_writes {
-  limits { max_active_wall: 10m, max_wall: 10m }
+  limits { max_active_wall: 20m, max_wall: 20m }
   memory kv : KeyValue<Identifier, Text> {
     scope: run
     min_trust: Untrusted
@@ -1337,6 +1337,6 @@ workflow arm_reads {
         )
         .err()
         .unwrap();
-        assert_eq!(err.code, "E0407");
+        assert_eq!(err.diagnostics[0].code, "E0407");
     }
 }
