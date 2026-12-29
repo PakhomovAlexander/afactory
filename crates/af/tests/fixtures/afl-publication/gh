@@ -98,7 +98,8 @@ if method == "POST":
         if (state / "kill-on-post").exists():
             os.kill(os.getppid(), signal.SIGKILL)
 elif endpoint == "user":
-    result = {"login": "publisher"}
+    login = state / "login"
+    result = {"login": login.read_text() if login.exists() else "publisher"}
 elif endpoint.startswith(f"repos/{repo}/git/ref/heads/"):
     branch = unquote(endpoint.split("/git/ref/heads/", 1)[1])
     result = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": oid(branch)}}
