@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -490,6 +491,273 @@ class DecideFixturesAndPostInc02FlowTests(unittest.TestCase):
             self.assertIn("max_wall: 6m", wf_src)
             self.assertIn("expires: 1m", wf_src)
             self.assertNotIn("expires: 5m", wf_src)
+
+    def test_make_dev_trust_toml_emits_pure_for_std_control_and_preserves_other_classes(self) -> None:
+        seed = bytes(range(32))
+        toml_text = mod._make_dev_trust_toml(
+            "ga20_trust_class_check",
+            seed,
+            allowed_ops=[
+                "@std/control@1.decide@1",
+                "@std/agent@1.run@1",
+                "@std/git@1.status@1",
+            ],
+        )
+        doc = tomllib.loads(toml_text)
+        pkgs = doc["packages"]
+        self.assertEqual(pkgs["@std/control@1"]["allowed_ops"], ["decide"])
+        self.assertEqual(pkgs["@std/control@1"]["allowed_effect_classes"], ["pure"])
+        self.assertEqual(pkgs["@std/agent@1"]["allowed_ops"], ["run"])
+        self.assertEqual(pkgs["@std/agent@1"]["allowed_effect_classes"], ["sandbox_exec"])
+        self.assertEqual(pkgs["@std/git@1"]["allowed_ops"], ["status"])
+        self.assertEqual(pkgs["@std/git@1"]["allowed_effect_classes"], ["read_only"])
+
+    def test_decide_trial_handles_oneshot_exit_1_waiting_decision_without_duplicate_run(self) -> None:
+        """Regression test for real oneshot exit_code=1 on waiting_decision + pure @std/control@1 trust."""
+        with tempfile.TemporaryDirectory(prefix="ga20-exit1-waiting-") as td:
+            run_log = Path(td) / "run_calls.ndjson"
+            stub_af = Path(td) / "stub-af-exit1"
+            stub_af.write_text(
+                f"#!{sys.executable}\n"
+                + r"""import json, os, pathlib, sqlite3, sys, tomllib
+
+args = sys.argv[1:]
+run_log = pathlib.Path("""
+                + repr(str(run_log))
+                + r""")
+state_dir = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "afl"
+state_dir.mkdir(parents=True, exist_ok=True)
+cfg_dir = pathlib.Path(os.environ["XDG_CONFIG_HOME"]) / "af" / "providers.d"
+cfg_dir.mkdir(parents=True, exist_ok=True)
+db_path = state_dir / "runs.sqlite"
+
+def ensure_db():
+    con = sqlite3.connect(str(db_path))
+    con.executescript('''
+        CREATE TABLE IF NOT EXISTS store_identity (format TEXT);
+        CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, pin_digest TEXT, admitted_at_ms INTEGER);
+        CREATE TABLE IF NOT EXISTS checkpoints (run_id TEXT, frame_key TEXT, checkpoint BLOB);
+        CREATE TABLE IF NOT EXISTS effects (authority_id TEXT, effect_id TEXT, run_id TEXT, frame_key TEXT, op_id TEXT, state TEXT);
+        CREATE TABLE IF NOT EXISTS operation_attempts (authority_id TEXT, effect_id TEXT, run_id TEXT, cost_microusd INTEGER, tokens INTEGER, reserved_cost_microusd INTEGER, reserved_tokens INTEGER, launched INTEGER, usage_reported INTEGER, provider_failure_usage TEXT);
+        CREATE TABLE IF NOT EXISTS decisions (run_id TEXT, frame_key TEXT, step_id TEXT, nonce TEXT, expires_at_ms INTEGER, revoked INTEGER);
+        CREATE TABLE IF NOT EXISTS obligations (run_id TEXT, obligation_name TEXT, frame_key TEXT, on_mode TEXT, settled INTEGER);
+        CREATE TABLE IF NOT EXISTS migrations (migration_id TEXT, source_run_id TEXT, target_run_id TEXT, state TEXT);
+    ''')
+    if not con.execute("SELECT 1 FROM store_identity").fetchone():
+        con.execute("INSERT INTO store_identity VALUES ('afl/store@38')")
+    con.commit()
+    return con
+
+def log_witness(role):
+    codex_home = pathlib.Path(os.getcwd()) / "codex-home"
+    with (codex_home / "witness.ndjson").open("a") as fh:
+        fh.write(json.dumps({"event": "entered", "role": role, "pid": 1, "mode": "normal"}) + "\n")
+        fh.write(json.dumps({"event": "committed", "role": role, "pid": 1, "commit_id": f"commit-{role}-1"}) + "\n")
+        fh.write(json.dumps({"event": "replied", "role": role, "pid": 1}) + "\n")
+
+if args[:2] == ["worker", "enroll-provider"]:
+    prof = cfg_dir / "personal.toml"
+    prof.write_text("max_input_tokens = 200000\nmax_output_tokens = 64000\n")
+    print(json.dumps({"path": str(prof)}))
+    sys.exit(0)
+if args[:2] == ["auth", "grant"]:
+    print(json.dumps({"grant": {"id": "grant-stub-exit1"}}))
+    sys.exit(0)
+if args[:2] == ["lang", "check"]:
+    print(json.dumps({"schema": "afl/diagnostics@1", "error_count": 0}))
+    sys.exit(0)
+if args[:3] == ["lang", "pkg", "lock"]:
+    print(json.dumps({"lock": "afl.lock"}))
+    sys.exit(0)
+if args[:2] == ["lang", "trust-preimage"]:
+    print("canonical-preimage")
+    sys.exit(0)
+if args[:2] == ["lang", "pin"]:
+    print(json.dumps({"error": "unsafe local trust requires host admission"}))
+    sys.exit(3)
+if args[:2] == ["lang", "run"]:
+    wf_text = pathlib.Path("wf.afl").read_text()
+    with run_log.open("a") as lf:
+        lf.write(json.dumps({"args": args, "has_trust": "--trust" in args}) + "\n")
+    if "--trust" in args:
+        trust_path = pathlib.Path(args[args.index("--trust") + 1])
+        wrapper = tomllib.loads(trust_path.read_text())
+        inner = tomllib.loads(wrapper["trust"])
+        ctrl_eff = inner.get("packages", {}).get("@std/control@1", {}).get("allowed_effect_classes")
+        agent_eff = inner.get("packages", {}).get("@std/agent@1", {}).get("allowed_effect_classes")
+        if ctrl_eff != ["pure"] or agent_eff != ["sandbox_exec"]:
+            print(json.dumps({"error": "AFL trust refused: operation outside signed package"}))
+            sys.exit(3)
+    con = ensure_db()
+    run_id = "run-exec-exit1-wait"
+    pin = "sha256:" + "e" * 64
+    con.execute("INSERT OR REPLACE INTO runs VALUES (?, ?, 1000)", (run_id, pin))
+    if "ga20_waiting_decision" in wf_text:
+        log_witness("critic")
+        con.execute("INSERT INTO checkpoints VALUES (?, 'fk1:critique', ?)", (run_id, b'{"schema":"afl/structural-checkpoint@7"}'))
+        con.execute("INSERT INTO effects VALUES ('a', 'e1', ?, 'fk1:critique', '@std/agent@1.run@1', 'completed')", (run_id,))
+        con.execute("INSERT INTO operation_attempts VALUES ('a', 'e1', ?, 0, 15, 0, 5120, 1, 1, NULL)", (run_id,))
+    con.commit()
+    con.close()
+    # Real oneshot_exit_code returns 1 for any non-"succeeded" status, including waiting_decision.
+    print(json.dumps({"schema": "afl/trace@1", "run_id": run_id, "pin_digest": pin, "status": "waiting_decision"}))
+    sys.exit(1)
+if args[:2] == ["lang", "status"]:
+    print(json.dumps({"schema": "afl/status@1", "run_id": args[2], "status": "waiting_decision"}))
+    sys.exit(0)
+if args[:2] == ["lang", "resume"]:
+    wf_text = pathlib.Path("wf.afl").read_text()
+    resume_flag = pathlib.Path(os.getcwd()) / "resume_seen"
+    if "ga20_expired_decision" in wf_text and resume_flag.exists():
+        con = ensure_db()
+        con.execute("INSERT INTO checkpoints VALUES (?, 'fk1:teardown_witness', ?)", (args[2], b'{"schema":"afl/structural-checkpoint@8"}'))
+        con.commit()
+        con.close()
+        print(json.dumps({"schema": "afl/status@1", "run_id": args[2], "status": "cancelled", "reason": "decide_expired"}))
+        sys.exit(0)
+    resume_flag.write_text("1")
+    print(json.dumps({"schema": "afl/status@1", "run_id": args[2], "status": "waiting_decision"}))
+    sys.exit(0)
+if args[:2] == ["lang", "decide"] and "--inspect" in args:
+    print(json.dumps({
+        "schema": "afl/decision@3",
+        "run_id": args[2],
+        "choice_preimages": {
+            "approve": {"canonical_jcs_object": {"choice": "approve", "run_id": args[2]}},
+            "deny": {"canonical_jcs_object": {"choice": "deny", "run_id": args[2]}},
+        },
+    }))
+    sys.exit(0)
+if args[:2] == ["lang", "decide"] and "--choice" in args:
+    choice = args[args.index("--choice") + 1]
+    receipt = json.loads(sys.stdin.read())
+    assert receipt["schema"] == "afl/signed-decision@3"
+    con = ensure_db()
+    if choice == "approve":
+        log_witness("verifier")
+        con.execute("INSERT INTO effects VALUES ('a', 'e2', ?, 'fk1:verdict', '@std/agent@1.run@1', 'completed')", (args[2],))
+        con.execute("INSERT INTO operation_attempts VALUES ('a', 'e2', ?, 0, 15, 0, 5120, 1, 1, NULL)", (args[2],))
+        con.commit()
+        con.close()
+        print(json.dumps({"schema": "afl/status@1", "run_id": args[2], "status": "succeeded"}))
+        sys.exit(0)
+    con.close()
+    print(json.dumps({"schema": "afl/status@1", "run_id": args[2], "status": "cancelled", "reason": "approval declined"}))
+    sys.exit(0)
+sys.exit(99)
+""",
+                encoding="utf-8",
+            )
+            os.chmod(stub_af, 0o700)
+            real_home = Path.home().resolve()
+
+            t03 = mod._run_t03_waiting_decision_approve(stub_af, real_home)
+            t03_calls = [json.loads(line) for line in run_log.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(t03_calls), 1, f"T03 fired duplicate fallback lang run: {t03_calls}")
+            self.assertEqual(t03["verdict"], "PASS", t03["assertions"])
+            self.assertEqual(t03["outcome_class"], "completed")
+            self.assertEqual(t03["effect_witness"]["per_role_counts"], {"critic": 1, "verifier": 1})
+            self.assertEqual(t03["effect_witness"]["external_commits"], 2)
+            self.assertEqual(t03["effect_witness"]["duplicate_commits"], 0)
+            self.assertNotIn("oneshot_grant_only_probe", [e["phase"] for e in t03["redacted_evidence"]])
+            t03_phases = {tr["phase"]: tr for tr in t03["state_transitions"]}
+            self.assertEqual(t03_phases["started_waiting_decision"]["exit_code"], 1)
+            self.assertIn("decide_choice_approve", t03_phases)
+            self.assertEqual(mod.evaluate_trial_invariants(t03), [])
+
+            run_log.unlink()
+            t06b = mod._run_t06b_denied_decision_choice_deny(stub_af, real_home)
+            t06b_calls = [json.loads(line) for line in run_log.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(t06b_calls), 1, f"T06b fired duplicate fallback lang run: {t06b_calls}")
+            self.assertEqual(t06b["verdict"], "PASS", t06b["assertions"])
+            self.assertEqual(t06b["outcome_class"], "cancelled")
+            self.assertEqual(t06b["effect_witness"]["external_commits"], 0)
+            self.assertNotIn("oneshot_grant_only_probe", [e["phase"] for e in t06b["redacted_evidence"]])
+            t06b_phases = {tr["phase"]: tr for tr in t06b["state_transitions"]}
+            self.assertEqual(t06b_phases["started_waiting_decision"]["exit_code"], 1)
+            self.assertIn("decide_choice_deny", t06b_phases)
+            self.assertEqual(mod.evaluate_trial_invariants(t06b), [])
+
+            run_log.unlink()
+            t07b = mod._attempt_decide_workflow_trial(
+                stub_af,
+                real_home,
+                trial_id="T07b_expired_decision_decide_expired",
+                title="Expired workflow decide(...) test",
+                category="expired_decision",
+                workflow_id="ga20_expired_decision",
+                workflow_src=mod.DECIDE_EXPIRED_WORKFLOW,
+                choice="approve",
+                wait_for_expiry_s=0.01,
+                expected_final_status="cancelled",
+                expected_reason_substr="decide_expired",
+                expected_cleanup_count=1,
+                expected_max_commits=0,
+                gating_refs=["PR #1501"],
+            )
+            t07b_calls = [json.loads(line) for line in run_log.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(t07b_calls), 1, f"T07b fired duplicate lang run: {t07b_calls}")
+            self.assertEqual(t07b["verdict"], "PASS", t07b["assertions"])
+            self.assertEqual(t07b["outcome_class"], "cancelled")
+            self.assertEqual(t07b["hooks_and_cleanups"]["cleanup_executed"], 1)
+            self.assertEqual(mod.evaluate_trial_invariants(t07b), [])
+
+    def test_decide_trial_fails_closed_when_oneshot_nonzero_is_not_valid_waiting_decision(self) -> None:
+        """Non-zero lang run without waiting_decision (or exit 3 even with waiting_decision) MUST fail closed."""
+        cases = [
+            ("exit1_failed_status", 1, {"schema": "afl/trace@1", "run_id": "run-fail", "status": "failed", "error": "boom"}),
+            ("exit3_forged_waiting", 3, {"schema": "afl/trace@1", "run_id": "run-refused", "status": "waiting_decision"}),
+        ]
+        real_home = Path.home().resolve()
+        for label, run_rc, run_payload in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(prefix=f"ga20-{label}-") as td:
+                decide_marker = Path(td) / "decide_called"
+                stub_af = Path(td) / "stub-af-fail"
+                stub_af.write_text(
+                    f"#!{sys.executable}\n"
+                    + "import json, os, pathlib, sys\n"
+                    + "args = sys.argv[1:]\n"
+                    + f"decide_marker = pathlib.Path({str(decide_marker)!r})\n"
+                    + 'cfg_dir = pathlib.Path(os.environ["XDG_CONFIG_HOME"]) / "af" / "providers.d"\n'
+                    + "cfg_dir.mkdir(parents=True, exist_ok=True)\n"
+                    + 'if args[:2] == ["worker", "enroll-provider"]:\n'
+                    + '    prof = cfg_dir / "personal.toml"\n'
+                    + '    prof.write_text("max_input_tokens = 4096\\nmax_output_tokens = 1024\\n")\n'
+                    + '    print(json.dumps({"path": str(prof)}))\n'
+                    + "    sys.exit(0)\n"
+                    + 'if args[:2] == ["auth", "grant"]:\n'
+                    + '    print(json.dumps({"grant": {"id": "grant-fail-case"}}))\n'
+                    + "    sys.exit(0)\n"
+                    + 'if args[:2] == ["lang", "check"]:\n'
+                    + '    print(json.dumps({"schema": "afl/diagnostics@1", "error_count": 0}))\n'
+                    + "    sys.exit(0)\n"
+                    + 'if args[:3] == ["lang", "pkg", "lock"]:\n'
+                    + '    print(json.dumps({"lock": "afl.lock"}))\n'
+                    + "    sys.exit(0)\n"
+                    + 'if args[:2] == ["lang", "trust-preimage"]:\n'
+                    + '    print("canonical-preimage")\n'
+                    + "    sys.exit(0)\n"
+                    + 'if args[:2] == ["lang", "pin"]:\n'
+                    + '    print(json.dumps({"error": "unexpected pin failure"}))\n'
+                    + "    sys.exit(1)\n"
+                    + 'if args[:2] == ["lang", "run"]:\n'
+                    + f"    print(json.dumps({run_payload!r}))\n"
+                    + f"    sys.exit({run_rc})\n"
+                    + 'if args[:2] in (["lang", "decide"], ["lang", "resume"], ["lang", "status"]):\n'
+                    + '    decide_marker.write_text("CALLED")\n'
+                    + "    sys.exit(99)\n"
+                    + "sys.exit(99)\n",
+                    encoding="utf-8",
+                )
+                os.chmod(stub_af, 0o700)
+                trial = mod._run_t03_waiting_decision_approve(stub_af, real_home)
+                self.assertEqual(trial["verdict"], "FAIL", trial)
+                self.assertEqual(trial["outcome_class"], "failed", trial)
+                self.assertFalse(decide_marker.exists(), "_complete_waiting_decision must NOT run on invalid exit/status")
+                phases = [tr["phase"] for tr in trial["state_transitions"]]
+                self.assertNotIn("started_waiting_decision", phases)
+                self.assertNotIn("idempotent_resume_while_waiting_decision", phases)
+                self.assertNotIn("decide_choice_approve", phases)
 
     def test_decide_trials_complete_cleanly_post_inc02_without_deadlock(self) -> None:
         """Proves T03 and T06b are decoupled from inc02_hit and pass once oneshot admits --trust."""

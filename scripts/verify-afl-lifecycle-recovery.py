@@ -887,7 +887,7 @@ def _make_dev_trust_toml(
         if "." in op:
             pkg, rest = op.split(".", 1)
             op_name = rest.split("@", 1)[0]
-            eff = "sandbox_exec" if pkg == "@std/agent@1" else "read_only"
+            eff = "sandbox_exec" if pkg == "@std/agent@1" else ("pure" if pkg == "@std/control@1" else "read_only")
             ops_s, eff_s = pkg_ops.setdefault(pkg, (set(), set()))
             ops_s.add(op_name)
             eff_s.add(eff)
@@ -2455,10 +2455,12 @@ def _attempt_decide_workflow_trial(
         evidence.append({"phase": "oneshot_run", "exit_code": run_res["exit_code"], "stdout": run_res["stdout"][:600]})
         snap = read_store_snapshot(fixture.root)
         err_text = str((run_res["json"] or {}).get("error") or run_res["stdout"] or run_res["stderr"])
+        run_res_waiting = isinstance(run_res["json"], dict) and run_res["json"].get("status") == "waiting_decision"
 
-        # If `--trust` was passed and hit INC-02 or host policy, also verify plain `--grant` behavior.
+        # If `--trust` was passed and hit INC-02 or host policy (not cleanly waiting_decision),
+        # also verify plain `--grant` behavior.
         plain_err = ""
-        if run_res["exit_code"] != 0 and "--trust" in oneshot_args:
+        if not run_res_waiting and run_res["exit_code"] != 0 and "--trust" in oneshot_args:
             plain_res = run_cli(
                 af_bin,
                 fixture.root,
@@ -2468,7 +2470,7 @@ def _attempt_decide_workflow_trial(
             plain_err = str((plain_res["json"] or {}).get("error") or plain_res["stdout"] or plain_res["stderr"])
             evidence.append({"phase": "oneshot_grant_only_probe", "exit_code": plain_res["exit_code"], "stdout": plain_res["stdout"][:400]})
 
-        if run_res["exit_code"] == 0 and isinstance(run_res["json"], dict) and run_res["json"].get("status") == "waiting_decision":
+        if run_res["exit_code"] in (0, 1) and run_res_waiting:
             run_id = run_res["json"].get("run_id") or (snap["runs"][0]["run_id"] if snap["runs"] else None)
             pin_digest = run_res["json"].get("pin_digest") or (snap["runs"][0]["pin_digest"] if snap["runs"] else None)
             w_wait = parse_witness_log(fixture.codex_home)
