@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -72,6 +73,10 @@ def _clean_hygiene(tracked: int = 3) -> dict:
     }
 
 
+def _clean_budgets(step_timeout_s: int = 20) -> dict:
+    return MOD._make_budgets(step_timeout_s=step_timeout_s)
+
+
 def _post_observer(url: str, token: str, payload: dict) -> dict:
     req = urllib.request.Request(
         url,
@@ -82,6 +87,88 @@ def _post_observer(url: str, token: str, payload: dict) -> dict:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=10.0) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _build_full_case_limit_2(
+    observations: list[dict],
+    *,
+    clock_id: str = "observer:testclock",
+    barrier_enabled: bool = True,
+) -> dict:
+    case = {
+        "construct": "for_each",
+        "configured_limit": 2,
+        "expected_jobs": ["job-1", "job-2", "job-3"],
+        "expected_clock_id": clock_id,
+        "barrier_enabled": barrier_enabled,
+        "exit_code": 0,
+        "run_status": "succeeded",
+        "join_output_order": ["job-1", "job-2", "job-3"],
+        "budgets": _clean_budgets(),
+        "accounting": _clean_accounting(),
+        "cleanup_check": _clean_hygiene(),
+        "sqlite_integrity_ok": True,
+        "observations": observations,
+    }
+    case["evaluation"] = MOD.evaluate_limit_2_case(case)
+    return case
+
+
+def _build_full_case_limit_1(
+    observations: list[dict],
+    *,
+    clock_id: str = "observer:testclock",
+    barrier_enabled: bool = False,
+) -> dict:
+    case = {
+        "construct": "for_each",
+        "configured_limit": 1,
+        "expected_jobs": ["job-1", "job-2", "job-3"],
+        "expected_clock_id": clock_id,
+        "barrier_enabled": barrier_enabled,
+        "exit_code": 0,
+        "run_status": "succeeded",
+        "join_output_order": ["job-1", "job-2", "job-3"],
+        "budgets": _clean_budgets(),
+        "accounting": _clean_accounting(),
+        "cleanup_check": _clean_hygiene(),
+        "sqlite_integrity_ok": True,
+        "observations": observations,
+    }
+    case["evaluation"] = MOD.evaluate_limit_1_case(case)
+    return case
+
+
+def _build_full_document(cases: dict[str, dict], *, clock_id: str = "observer:testclock") -> dict:
+    verdicts = {name: rec["evaluation"]["verdict"] for name, rec in cases.items()}
+    overall = MOD.aggregate_verdict(verdicts)
+    return {
+        "schema": MOD.SCHEMA_VERSION,
+        "generated_utc": "2026-12-29T12:00:00Z",
+        "policy": {
+            "speedup_inference_prohibited": True,
+            "public_performance_claim": False,
+            "clock_source_requirement": "single_process_time_monotonic_ns",
+        },
+        "environment": {"os": "Darwin", "arch": "arm64"},
+        "observer": {
+            "clock_id": clock_id,
+            "clock_type": MOD.CLOCK_TYPE,
+            "single_process_observer": True,
+            "origin_ns": 1000,
+        },
+        "verdict": overall,
+        "summary": {
+            "total_cases": len(cases),
+            "passed": sum(1 for v in verdicts.values() if v == MOD.VERDICT_PASS),
+            "failed": sum(1 for v in verdicts.values() if v == MOD.VERDICT_FAIL),
+            "inconclusive": sum(1 for v in verdicts.values() if v == MOD.VERDICT_INCONCLUSIVE),
+            "passed_cases": [k for k, v in verdicts.items() if v == MOD.VERDICT_PASS],
+            "failed_cases": [k for k, v in verdicts.items() if v == MOD.VERDICT_FAIL],
+            "inconclusive_cases": [k for k, v in verdicts.items() if v == MOD.VERDICT_INCONCLUSIVE],
+        },
+        "cases": cases,
+    }
 
 
 class IntervalMathTests(unittest.TestCase):
@@ -147,8 +234,10 @@ class LimitEvaluationPositiveAndNegativeTests(unittest.TestCase):
             "exit_code": 0,
             "run_status": "succeeded",
             "join_output_order": ["job-1", "job-2", "job-3"],
+            "budgets": _clean_budgets(),
             "accounting": _clean_accounting(),
             "cleanup_check": _clean_hygiene(),
+            "sqlite_integrity_ok": True,
             "observations": observations,
         }
 
@@ -162,8 +251,10 @@ class LimitEvaluationPositiveAndNegativeTests(unittest.TestCase):
             "exit_code": 0,
             "run_status": "succeeded",
             "join_output_order": ["job-1", "job-2", "job-3"],
+            "budgets": _clean_budgets(),
             "accounting": _clean_accounting(),
             "cleanup_check": _clean_hygiene(),
+            "sqlite_integrity_ok": True,
             "observations": observations,
         }
 
@@ -184,6 +275,27 @@ class LimitEvaluationPositiveAndNegativeTests(unittest.TestCase):
         self.assertEqual(ev["first_pair_overlap_ns"], 100)
         self.assertTrue(ev["third_waited_for_capacity"])
         self.assertEqual(ev["third_wait_gap_ns"], 10)
+
+    def test_limit_2_fewer_than_three_expected_jobs_is_inconclusive_no_index_error(self) -> None:
+        for expected in ([], ["job-1"], ["job-1", "job-2"]):
+            case = self._base_limit_2_case([_obs(j, 100, 200) for j in expected])
+            case["expected_jobs"] = expected
+            ev = MOD.evaluate_limit_2_case(case)
+            self.assertEqual(ev["verdict"], MOD.VERDICT_INCONCLUSIVE)
+            self.assertTrue(any("expected_three_jobs_for_limit_2" in r for r in ev["reasons"]))
+
+    def test_limit_2_barrier_disabled_fails(self) -> None:
+        case = self._base_limit_2_case(
+            [
+                _obs("job-1", 100, 400),
+                _obs("job-2", 120, 220),
+                _obs("job-3", 230, 350),
+            ]
+        )
+        case["barrier_enabled"] = False
+        ev = MOD.evaluate_limit_2_case(case)
+        self.assertEqual(ev["verdict"], MOD.VERDICT_FAIL)
+        self.assertIn("pair_barrier_must_be_enabled_at_limit_2", ev["reasons"])
 
     def test_limit_2_no_overlap_peak_one_fails(self) -> None:
         case = self._base_limit_2_case(
@@ -253,6 +365,25 @@ class LimitEvaluationPositiveAndNegativeTests(unittest.TestCase):
         ev = MOD.evaluate_limit_1_case(case)
         self.assertEqual(ev["verdict"], MOD.VERDICT_FAIL)
         self.assertIn("pair_barrier_must_be_disabled_at_limit_1", ev["reasons"])
+
+    def test_strict_int_rejects_booleans_for_configured_limit_and_exit_code(self) -> None:
+        case1 = self._base_limit_1_case(
+            [_obs("job-1", 100, 200), _obs("job-2", 210, 310), _obs("job-3", 320, 420)]
+        )
+        case1["configured_limit"] = True
+        case1["exit_code"] = False
+        ev1 = MOD.evaluate_limit_1_case(case1)
+        self.assertEqual(ev1["verdict"], MOD.VERDICT_FAIL)
+        self.assertIn("unexpected_configured_limit:True", ev1["reasons"])
+        self.assertIn("nonzero_exit_code:False", ev1["reasons"])
+
+        case2 = self._base_limit_2_case(
+            [_obs("job-1", 100, 400), _obs("job-2", 120, 220), _obs("job-3", 230, 350)]
+        )
+        case2["exit_code"] = False
+        ev2 = MOD.evaluate_limit_2_case(case2)
+        self.assertEqual(ev2["verdict"], MOD.VERDICT_FAIL)
+        self.assertIn("nonzero_exit_code:False", ev2["reasons"])
 
     def test_unsynchronized_dual_clock_ids_is_inconclusive(self) -> None:
         case = self._base_limit_2_case(
@@ -362,29 +493,42 @@ class LimitEvaluationPositiveAndNegativeTests(unittest.TestCase):
 class ControlCaseEvaluationTests(unittest.TestCase):
     def test_timeout_case_pass_and_negative_controls(self) -> None:
         ok_case = {
+            "configured_limit": 2,
             "timeout_job": "job-2",
             "expected_jobs": ["job-1", "job-2", "job-3"],
             "expected_clock_id": "observer:testclock",
-            "exit_code": 1,
-            "run_status": "failed",
+            "exit_code": 3,
+            "run_status": "running",
             "join_output_order": None,
             "wall_elapsed_ns": 2_400_000_000,
             "hung_sleep_ns": 12_000_000_000,
+            "budgets": _clean_budgets(step_timeout_s=2),
+            "accounting": _clean_accounting(attempts=2, tokens=5270),
             "cleanup_check": _clean_hygiene(2),
-            "cleanup_hook_observed": True,
+            "sqlite_integrity_ok": True,
+            "cleanup_hook_observed": False,
             "observations": [_obs("job-1", 100, 200), _obs("job-2", 210, None)],
         }
         self.assertEqual(MOD.evaluate_timeout_case(ok_case)["verdict"], MOD.VERDICT_PASS)
 
-        # Negative: exited 0 or hung past sleep bound
+        # Negative: exited 0, hung past sleep bound, corrupt sqlite, missing run_id
         bad = copy.deepcopy(ok_case)
         bad["exit_code"] = 0
         bad["run_status"] = "succeeded"
         bad["wall_elapsed_ns"] = 13_000_000_000
+        bad["sqlite_integrity_ok"] = False
+        bad["accounting"] = {}
         ev_bad = MOD.evaluate_timeout_case(bad)
         self.assertEqual(ev_bad["verdict"], MOD.VERDICT_FAIL)
         self.assertIn("timeout_exited_zero", ev_bad["reasons"])
         self.assertIn("timeout_reported_succeeded", ev_bad["reasons"])
+        self.assertIn("sqlite_integrity_failed_after_timeout", ev_bad["reasons"])
+        self.assertIn("missing_run_id", ev_bad["reasons"])
+
+        # Negative: boolean exit_code rejected
+        bool_bad = copy.deepcopy(ok_case)
+        bool_bad["exit_code"] = True
+        self.assertEqual(MOD.evaluate_timeout_case(bool_bad)["verdict"], MOD.VERDICT_FAIL)
 
         # Negative: timeout job never observed -> INCONCLUSIVE
         missing = copy.deepcopy(ok_case)
@@ -393,34 +537,45 @@ class ControlCaseEvaluationTests(unittest.TestCase):
 
     def test_error_case_pass_and_negative_controls(self) -> None:
         ok_case = {
+            "configured_limit": 2,
             "error_job": "job-2",
             "expected_jobs": ["job-1", "job-2", "job-3"],
             "expected_clock_id": "observer:testclock",
-            "exit_code": 1,
-            "run_status": "failed",
+            "exit_code": 3,
+            "run_status": "running",
             "join_output_order": None,
+            "budgets": _clean_budgets(step_timeout_s=15),
+            "accounting": _clean_accounting(attempts=2, tokens=5270),
             "cleanup_check": _clean_hygiene(2),
-            "cleanup_hook_observed": True,
+            "sqlite_integrity_ok": True,
+            "cleanup_hook_observed": False,
             "observations": [_obs("job-1", 100, 200), _obs("job-2", 210, 260)],
         }
         self.assertEqual(MOD.evaluate_error_case(ok_case)["verdict"], MOD.VERDICT_PASS)
 
         bad = copy.deepcopy(ok_case)
         bad["join_output_order"] = ["job-1", "job-2", "job-3"]
+        bad["sqlite_integrity_ok"] = False
+        bad["accounting"] = {}
         ev_bad = MOD.evaluate_error_case(bad)
         self.assertEqual(ev_bad["verdict"], MOD.VERDICT_FAIL)
         self.assertIn("error_emitted_join_output", ev_bad["reasons"])
+        self.assertIn("sqlite_integrity_failed_after_error", ev_bad["reasons"])
+        self.assertIn("missing_run_id", ev_bad["reasons"])
 
     def test_cancellation_case_pass_and_negative_controls(self) -> None:
         ok_case = {
+            "configured_limit": 2,
             "cancel_job": "job-1",
             "expected_jobs": ["job-1", "job-2", "job-3"],
             "expected_clock_id": "observer:testclock",
             "signal_sent": "SIGTERM",
             "exit_code": -15,
-            "run_status": None,
+            "run_status": "running",
             "shutdown_duration_ns": 350_000_000,
             "max_shutdown_ns": 8_000_000_000,
+            "budgets": _clean_budgets(step_timeout_s=25),
+            "accounting": _clean_accounting(attempts=1, tokens=5120),
             "cleanup_check": _clean_hygiene(2),
             "sqlite_integrity_ok": True,
             "observations": [_obs("job-1", 100, None)],
@@ -430,52 +585,73 @@ class ControlCaseEvaluationTests(unittest.TestCase):
         bad = copy.deepcopy(ok_case)
         bad["sqlite_integrity_ok"] = False
         bad["cleanup_check"]["leaked_pids"] = [8888]
+        bad["accounting"] = {}
         ev_bad = MOD.evaluate_cancellation_case(bad)
         self.assertEqual(ev_bad["verdict"], MOD.VERDICT_FAIL)
         self.assertIn("sqlite_integrity_failed_after_cancellation", ev_bad["reasons"])
         self.assertIn("leaked_child_processes:8888", ev_bad["reasons"])
+        self.assertIn("missing_run_id", ev_bad["reasons"])
 
 
-class SchemaPolicyRedactionAndLiveObserverTests(unittest.TestCase):
-    def _sample_doc(self, verdict: str = MOD.VERDICT_PASS) -> dict:
-        return {
-            "schema": MOD.SCHEMA_VERSION,
-            "generated_utc": "2026-12-29T12:00:00Z",
-            "policy": {
-                "speedup_inference_prohibited": True,
-                "public_performance_claim": False,
-                "clock_source_requirement": "single_process_time_monotonic_ns",
-            },
-            "environment": {"os": "Darwin", "arch": "arm64"},
-            "observer": {
-                "clock_id": "observer:abc123",
-                "clock_type": MOD.CLOCK_TYPE,
-                "single_process_observer": True,
-                "origin_ns": 1000,
-            },
-            "verdict": verdict,
-            "cases": {
-                "limit_1_for_each": {"evaluation": {"verdict": verdict}},
-            },
-        }
+class SchemaPolicyRedactionAndEvaluateTests(unittest.TestCase):
+    def _valid_pass_doc(self) -> dict:
+        c2 = _build_full_case_limit_2(
+            [_obs("job-1", 100, 400), _obs("job-2", 120, 220), _obs("job-3", 230, 350)]
+        )
+        c1 = _build_full_case_limit_1(
+            [_obs("job-1", 500, 600), _obs("job-2", 610, 710), _obs("job-3", 720, 820)]
+        )
+        return _build_full_document({"limit_2_for_each": c2, "limit_1_for_each": c1})
 
-    def test_schema_validation_rejects_speedup_keys_and_unredacted_paths(self) -> None:
-        doc = self._sample_doc()
+    def _valid_fail_doc(self) -> dict:
+        c2_seq = _build_full_case_limit_2(
+            [_obs("job-1", 100, 200), _obs("job-2", 210, 310), _obs("job-3", 320, 420)]
+        )
+        c1 = _build_full_case_limit_1(
+            [_obs("job-1", 500, 600), _obs("job-2", 610, 710), _obs("job-3", 720, 820)]
+        )
+        return _build_full_document({"limit_2_for_each": c2_seq, "limit_1_for_each": c1})
+
+    def test_schema_validation_rejects_speedup_substrings_missing_budgets_and_unredacted_paths(self) -> None:
+        doc = self._valid_pass_doc()
         self.assertEqual(MOD.validate_measurement_document(doc), [])
 
-        with_speedup = copy.deepcopy(doc)
-        with_speedup["cases"]["limit_1_for_each"]["speedup_ratio"] = 1.9
-        errs = MOD.validate_measurement_document(with_speedup)
-        self.assertTrue(any("forbidden_speedup_key" in e for e in errs))
+        # Substring speedup key anywhere in document is rejected
+        for bad_key in ("speedup_ratio", "measured_speedup", "observed_speed_up", "my_Speedup_X"):
+            with_speedup = copy.deepcopy(doc)
+            with_speedup["cases"]["limit_1_for_each"][bad_key] = 1.9
+            errs = MOD.validate_measurement_document(with_speedup)
+            self.assertTrue(any("forbidden_speedup_key" in e for e in errs), bad_key)
 
-        leaked = copy.deepcopy(doc)
-        leaked["cases"]["limit_1_for_each"]["stderr_excerpt"] = "error in /Users/alice/secret"
-        errs_leak = MOD.validate_measurement_document(
-            leaked, forbidden_substrings=["/Users/alice"]
-        )
-        self.assertTrue(any("unredacted_path" in e for e in errs_leak))
+        # Missing budgets fails closed
+        no_budgets = copy.deepcopy(doc)
+        del no_budgets["cases"]["limit_1_for_each"]["budgets"]
+        errs_b = MOD.validate_measurement_document(no_budgets)
+        self.assertTrue(any("missing_budgets" in e for e in errs_b), errs_b)
 
-        redacted = MOD.redact_paths(leaked, [("/Users/alice", "<home>")])
+        # Unknown case name fails closed
+        unknown_case = copy.deepcopy(doc)
+        unknown_case["cases"]["bogus_case"] = {"evaluation": {"verdict": "PASS"}, "observations": []}
+        errs_u = MOD.validate_measurement_document(unknown_case)
+        self.assertTrue(any("unknown_case:bogus_case" in e for e in errs_u), errs_u)
+
+        # Default redaction regexes fire even when forbidden_substrings is None
+        for leaked_val in (
+            "error in /Users/alice/private/key.pem",
+            "path /home/bob/work/secret",
+            "tmp /private/var/folders/xx/yy/T/file",
+            "token ghp_1234567890abcdef123456",
+            "contact alice@example.com",
+        ):
+            leaked = copy.deepcopy(doc)
+            leaked["cases"]["limit_1_for_each"]["stderr_excerpt"] = leaked_val
+            errs_leak = MOD.validate_measurement_document(leaked)
+            self.assertTrue(any("redaction_leak" in e for e in errs_leak), leaked_val)
+
+        # Explicit redaction helper scrubs paths cleanly
+        leaked_path = copy.deepcopy(doc)
+        leaked_path["cases"]["limit_1_for_each"]["stderr_excerpt"] = "error in /Users/alice/secret"
+        redacted = MOD.redact_paths(leaked_path, [("/Users/alice", "<home>")])
         self.assertEqual(
             MOD.validate_measurement_document(redacted, forbidden_substrings=["/Users/alice"]),
             [],
@@ -484,6 +660,88 @@ class SchemaPolicyRedactionAndLiveObserverTests(unittest.TestCase):
             redacted["cases"]["limit_1_for_each"]["stderr_excerpt"],
             "error in <home>/secret",
         )
+
+    def test_cli_evaluate_recomputes_observations_and_rejects_all_adversarial_payloads(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga23-eval-adv-") as tmp:
+            tmp_dir = Path(tmp)
+
+            def run_eval(name: str, content: str | dict) -> tuple[int, str]:
+                path = tmp_dir / f"{name}.json"
+                if isinstance(content, str):
+                    path.write_text(content, encoding="utf-8")
+                else:
+                    path.write_text(json.dumps(content), encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(SCRIPT_PATH), "--evaluate", str(path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                return proc.returncode, proc.stderr
+
+            # 1. Valid PASS -> exit 0
+            rc, err = run_eval("valid_pass", self._valid_pass_doc())
+            self.assertEqual(rc, 0, err)
+
+            # 2. Valid FAIL (limit=2 sequential, truthful FAIL verdict) -> exit 1
+            rc, err = run_eval("valid_fail", self._valid_fail_doc())
+            self.assertEqual(rc, 1, err)
+
+            # 3. Valid INCONCLUSIVE (missing 3rd job, truthful INCONCLUSIVE verdict) -> exit 2
+            inc_case = _build_full_case_limit_2([_obs("job-1", 100, 300), _obs("job-2", 150, 450)])
+            rc, err = run_eval("valid_inconclusive", _build_full_document({"limit_2_for_each": inc_case}))
+            self.assertEqual(rc, 2, err)
+
+            # 4. Flipped verdict ("FAIL" forged to "PASS" on sequential limit=2) -> exit 2
+            forged_limit2 = copy.deepcopy(self._valid_fail_doc())
+            forged_limit2["verdict"] = MOD.VERDICT_PASS
+            forged_limit2["cases"]["limit_2_for_each"]["evaluation"]["verdict"] = MOD.VERDICT_PASS
+            forged_limit2["cases"]["limit_2_for_each"]["evaluation"]["reasons"] = []
+            rc, err = run_eval("forged_limit2_pass", forged_limit2)
+            self.assertEqual(rc, 2, err)
+            self.assertIn("evaluation_mismatch", err)
+
+            # 5. Dual clock IDs with forged PASS -> exit 2
+            dual_clock = copy.deepcopy(self._valid_pass_doc())
+            dual_clock["cases"]["limit_2_for_each"]["observations"][2]["clock_id"] = "host-b:other"
+            rc, err = run_eval("forged_dual_clock", dual_clock)
+            self.assertEqual(rc, 2, err)
+
+            # 6. Missing 3rd job (2 of 3 observed) with forged PASS -> exit 2
+            missing_job = copy.deepcopy(self._valid_pass_doc())
+            missing_job["cases"]["limit_2_for_each"]["observations"].pop()
+            rc, err = run_eval("forged_missing_job", missing_job)
+            self.assertEqual(rc, 2, err)
+
+            # 7. Non-monotonic end_ns < start_ns with forged PASS -> exit 2
+            non_mono = copy.deepcopy(self._valid_pass_doc())
+            non_mono["cases"]["limit_2_for_each"]["observations"][0]["start_ns"] = 1000
+            non_mono["cases"]["limit_2_for_each"]["observations"][0]["end_ns"] = 900
+            rc, err = run_eval("forged_non_monotonic", non_mono)
+            self.assertEqual(rc, 2, err)
+
+            # 8. Limit=1 with overlap and forged PASS -> exit 2
+            overlap_l1 = copy.deepcopy(self._valid_pass_doc())
+            overlap_l1["cases"]["limit_1_for_each"]["observations"][1]["start_ns"] = 550
+            overlap_l1["cases"]["limit_1_for_each"]["observations"][1]["duration_ns"] = 160
+            rc, err = run_eval("forged_limit1_overlap", overlap_l1)
+            self.assertEqual(rc, 2, err)
+
+            # 9. Unredacted user home path -> exit 2
+            unredacted = copy.deepcopy(self._valid_pass_doc())
+            unredacted["cases"]["limit_1_for_each"]["stderr_excerpt"] = "/Users/alice/private/key.pem"
+            rc, err = run_eval("unredacted_home", unredacted)
+            self.assertEqual(rc, 2, err)
+            self.assertIn("unredacted_macos_home_path", err)
+
+            # 10. Malformed JSON -> exit 2 cleanly with JSON error (zero traceback)
+            rc, err = run_eval("malformed", "{bad json")
+            self.assertEqual(rc, 2, err)
+            self.assertNotIn("Traceback", err)
+            parsed_err = json.loads(err)
+            self.assertFalse(parsed_err["valid"])
+            self.assertEqual(parsed_err["verdict"], MOD.VERDICT_INCONCLUSIVE)
 
     def test_live_monotonic_observer_barrier_limit_2_overlap_and_limit_1_serial(self) -> None:
         observer = MOD.MonotonicObserverServer()
@@ -539,6 +797,7 @@ class SchemaPolicyRedactionAndLiveObserverTests(unittest.TestCase):
                     "exit_code": 0,
                     "run_status": "succeeded",
                     "join_output_order": ["job-1", "job-2", "job-3"],
+                    "budgets": _clean_budgets(),
                     "accounting": _clean_accounting(),
                     "cleanup_check": _clean_hygiene(),
                     "observations": snap2["observations"],
@@ -574,6 +833,7 @@ class SchemaPolicyRedactionAndLiveObserverTests(unittest.TestCase):
                     "exit_code": 0,
                     "run_status": "succeeded",
                     "join_output_order": ["job-1", "job-2", "job-3"],
+                    "budgets": _clean_budgets(),
                     "accounting": _clean_accounting(),
                     "cleanup_check": _clean_hygiene(),
                     "observations": snap_seq2["observations"],
@@ -597,6 +857,7 @@ class SchemaPolicyRedactionAndLiveObserverTests(unittest.TestCase):
                     "exit_code": 0,
                     "run_status": "succeeded",
                     "join_output_order": ["job-1", "job-2", "job-3"],
+                    "budgets": _clean_budgets(),
                     "accounting": _clean_accounting(),
                     "cleanup_check": _clean_hygiene(),
                     "observations": snap1["observations"],
@@ -607,17 +868,6 @@ class SchemaPolicyRedactionAndLiveObserverTests(unittest.TestCase):
             self.assertFalse(ev1["any_overlap"])
         finally:
             observer.close()
-
-    def test_cli_evaluate_mode_exit_codes(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="ga23-eval-cli-") as tmp:
-            for verdict, expected_rc in (
-                (MOD.VERDICT_PASS, 0),
-                (MOD.VERDICT_FAIL, 1),
-                (MOD.VERDICT_INCONCLUSIVE, 2),
-            ):
-                p = Path(tmp) / f"{verdict.lower()}.json"
-                p.write_text(json.dumps(self._sample_doc(verdict)), encoding="utf-8")
-                self.assertEqual(MOD.main(["--evaluate", str(p)]), expected_rc)
 
 
 if __name__ == "__main__":

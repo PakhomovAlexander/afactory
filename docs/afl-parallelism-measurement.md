@@ -45,8 +45,10 @@ At `limit = 2`, the observer holds arrival #1 on a bounded `threading.Condition`
 
 - **Strict pairwise overlap:** Intervals `[s_a, e_a]` and `[s_b, e_b]` strictly overlap iff `max(s_a, s_b) < min(e_a, e_b)`. Touching endpoints (`e_a == s_b`) represent sequential handoff with `overlap_ns == 0`.
 - **Peak concurrency:** Computed via half-open sweep-line over exact integer nanosecond endpoints, sorting end events (`-1`) before start events (`+1`) at identical timestamps so sequential handoffs do not inflate peak concurrency.
-- **No speedup inference:** The schema validator (`validate_measurement_document`) requires `policy.speedup_inference_prohibited == true`, `policy.public_performance_claim == false`, and rejects any document containing speedup/throughput keys (`speedup`, `speedup_ratio`, `parallel_speedup`, `efficiency`, `x_faster`, etc.).
-- **Redaction:** Local host paths (`$HOME`, scratch root, and `af` binary path) are scrubbed to `<home>`, `<scratch>`, and `<af-binary>` before serialization and checked by `find_unredacted_paths`.
+- **No speedup inference:** The schema validator (`validate_measurement_document`) requires `policy.speedup_inference_prohibited == true`, `policy.public_performance_claim == false`, and rejects any key containing `speedup`/`speed_up` (outside `$.policy.speedup_inference_prohibited`) or throughput/efficiency labels (`efficiency`, `throughput_gain`, `x_faster`, etc.).
+- **Structured budgets & accounting:** Every case record includes a structured `budgets` object (`workflow_max_wall`, `workflow_max_active_wall`, `workflow_max_cost_usd`, `step_timeout_s`, `step_retries`, `context_max_tokens`, provider token caps, and grant budget mode), `accounting` (`run_id`, `pin_digest`, `attempts`, `tokens`), `cleanup_check`, and `sqlite_integrity_ok`.
+- **Fail-closed offline re-evaluation (`--evaluate`):** `--evaluate` never trusts precomputed verdicts; it recomputes every known case directly from raw `observations` and `observer.clock_id`, rejects unknown cases, tampered metrics/verdicts, missing observations/budgets, and malformed JSON (exit `2` with structured JSON error, zero traceback), and unconditionally enforces default path/secret/email redaction checks (`/Users/...`, `/home/...`, `/var/folders/...`, tokens, private keys, emails).
+- **Redaction:** Local host paths (`$HOME`, scratch root, and `af` binary path) are scrubbed to `<home>`, `<scratch>`, and `<af-binary>` before serialization and checked by both default regex scans and explicit substring scans.
 
 ## Exit Codes and Verdicts
 
@@ -68,7 +70,7 @@ python3 -I -B scripts/measure-afl-parallelism.py \
   --out /tmp/afl-parallelism-report.json
 ```
 
-Validate an existing measurement artifact offline (exits `0` for `PASS`, `1` for `FAIL`, `2` for `INCONCLUSIVE` or schema/policy violation):
+Validate and recompute an existing measurement artifact offline (exits `0` for valid `PASS`, `1` for valid `FAIL`, `2` for `INCONCLUSIVE`, tampered verdict/metrics, redaction/policy violation, or malformed JSON):
 
 ```sh
 python3 -I -B scripts/measure-afl-parallelism.py --evaluate /tmp/afl-parallelism-report.json

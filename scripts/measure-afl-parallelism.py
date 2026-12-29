@@ -308,7 +308,12 @@ def evaluate_cleanup_hygiene(cleanup_check: Any) -> tuple[bool, list[str]]:
     return len(reasons) == 0, reasons
 
 
-def _check_accounting(accounting: Any, min_attempts: int) -> list[str]:
+def _check_accounting(
+    accounting: Any,
+    min_attempts: int,
+    *,
+    require_tokens: bool = True,
+) -> list[str]:
     reasons: list[str] = []
     if not isinstance(accounting, dict):
         return ["missing_accounting"]
@@ -321,25 +326,94 @@ def _check_accounting(accounting: Any, min_attempts: int) -> list[str]:
     attempts = accounting.get("attempts")
     if not _is_strict_int(attempts) or attempts < min_attempts:
         reasons.append(f"insufficient_recorded_attempts:{attempts}<{min_attempts}")
-    tokens = accounting.get("tokens")
-    if not _is_strict_int(tokens) or tokens <= 0:
-        reasons.append(f"missing_or_zero_recorded_tokens:{tokens}")
+    if require_tokens:
+        tokens = accounting.get("tokens")
+        if not _is_strict_int(tokens) or tokens <= 0:
+            reasons.append(f"missing_or_zero_recorded_tokens:{tokens}")
     return reasons
+
+
+def _check_budgets(budgets: Any) -> list[str]:
+    reasons: list[str] = []
+    if not isinstance(budgets, dict):
+        return ["missing_budgets"]
+    for str_key in ("workflow_max_wall", "workflow_max_active_wall", "grant_mode"):
+        val = budgets.get(str_key)
+        if not isinstance(val, str) or not val:
+            reasons.append(f"invalid_budget_field:{str_key}")
+    for nonneg_int_key in ("workflow_max_cost_usd", "step_retries"):
+        val = budgets.get(nonneg_int_key)
+        if not _is_strict_int(val) or val < 0:
+            reasons.append(f"invalid_budget_field:{nonneg_int_key}")
+    for pos_int_key in (
+        "step_timeout_s",
+        "context_max_tokens",
+        "provider_max_input_tokens",
+        "provider_max_output_tokens",
+    ):
+        val = budgets.get(pos_int_key)
+        if not _is_strict_int(val) or val <= 0:
+            reasons.append(f"invalid_budget_field:{pos_int_key}")
+    grant_budget = budgets.get("grant_token_budget")
+    if not (
+        (isinstance(grant_budget, str) and bool(grant_budget))
+        or (_is_strict_int(grant_budget) and grant_budget > 0)
+    ):
+        reasons.append("invalid_budget_field:grant_token_budget")
+    return reasons
+
+
+def _make_budgets(step_timeout_s: int) -> dict[str, Any]:
+    return {
+        "workflow_max_wall": "5m",
+        "workflow_max_active_wall": "5m",
+        "workflow_max_cost_usd": 1,
+        "step_timeout_s": step_timeout_s,
+        "step_retries": 0,
+        "context_max_tokens": 512,
+        "provider_max_input_tokens": 4096,
+        "provider_max_output_tokens": 1024,
+        "provider_max_attempt_cost_usd": 0.0,
+        "grant_mode": "read-only",
+        "grant_token_budget": "unlimited",
+        "grant_budget_enforcement": "unlimited",
+    }
 
 
 def evaluate_limit_2_case(case: dict[str, Any]) -> dict[str, Any]:
     """Evaluate a 3-job concurrency=2 trial fail-closed."""
-    expected_jobs = list(case.get("expected_jobs", DEFAULT_JOBS))
+    raw_expected = case.get("expected_jobs", DEFAULT_JOBS)
+    if (
+        not isinstance(raw_expected, (list, tuple))
+        or len(raw_expected) != 3
+        or not all(isinstance(j, str) and bool(j) for j in raw_expected)
+    ):
+        return {
+            "verdict": VERDICT_INCONCLUSIVE,
+            "reasons": [
+                f"expected_three_jobs_for_limit_2:{len(raw_expected) if isinstance(raw_expected, (list, tuple)) else type(raw_expected).__name__}"
+            ],
+            "peak_concurrency": None,
+            "first_pair_overlapped": None,
+            "first_pair_overlap_ns": None,
+            "third_waited_for_capacity": None,
+            "third_wait_gap_ns": None,
+            "pairwise_overlaps": [],
+        }
+    expected_jobs = list(raw_expected)
     configured_limit = case.get("configured_limit", 2)
     validation = validate_observations(
         case.get("observations"),
         expected_jobs,
         expected_clock_id=case.get("expected_clock_id"),
     )
-    if not validation["ok"]:
+    if not validation["ok"] or len(validation["complete_intervals"]) != 3:
+        reasons_inc = list(validation["reasons"])
+        if len(validation["complete_intervals"]) != 3 and not reasons_inc:
+            reasons_inc.append(f"expected_three_complete_intervals:{len(validation['complete_intervals'])}")
         return {
             "verdict": VERDICT_INCONCLUSIVE,
-            "reasons": validation["reasons"],
+            "reasons": reasons_inc,
             "peak_concurrency": None,
             "first_pair_overlapped": None,
             "first_pair_overlap_ns": None,
@@ -364,16 +438,19 @@ def evaluate_limit_2_case(case: dict[str, Any]) -> dict[str, Any]:
     third_waited = third["start_ns"] >= first_pair_end
 
     reasons: list[str] = []
-    if configured_limit != 2:
+    if not _is_strict_int(configured_limit) or configured_limit != 2:
         reasons.append(f"unexpected_configured_limit:{configured_limit}")
-    if case.get("exit_code") != 0:
-        reasons.append(f"nonzero_exit_code:{case.get('exit_code')}")
+    if case.get("barrier_enabled") is not True:
+        reasons.append("pair_barrier_must_be_enabled_at_limit_2")
+    exit_code = case.get("exit_code")
+    if not _is_strict_int(exit_code) or exit_code != 0:
+        reasons.append(f"nonzero_exit_code:{exit_code}")
     if case.get("run_status") != "succeeded":
         reasons.append(f"run_not_succeeded:{case.get('run_status')}")
-    if peak > configured_limit:
-        reasons.append(f"peak_exceeded_configured_limit:{peak}>{configured_limit}")
-    elif peak < configured_limit:
-        reasons.append(f"limit_2_peak_below_expected:{peak}<{configured_limit}")
+    if peak > 2:
+        reasons.append(f"peak_exceeded_configured_limit:{peak}>2")
+    elif peak < 2:
+        reasons.append(f"limit_2_peak_below_expected:{peak}<2")
     if not first_pair_overlapped:
         reasons.append("limit_2_first_pair_no_overlap")
     if not third_waited:
@@ -407,17 +484,35 @@ def evaluate_limit_2_case(case: dict[str, Any]) -> dict[str, Any]:
 
 def evaluate_limit_1_case(case: dict[str, Any]) -> dict[str, Any]:
     """Evaluate a 3-job concurrency=1 or sequential control trial fail-closed."""
-    expected_jobs = list(case.get("expected_jobs", DEFAULT_JOBS))
+    raw_expected = case.get("expected_jobs", DEFAULT_JOBS)
+    if (
+        not isinstance(raw_expected, (list, tuple))
+        or len(raw_expected) != 3
+        or not all(isinstance(j, str) and bool(j) for j in raw_expected)
+    ):
+        return {
+            "verdict": VERDICT_INCONCLUSIVE,
+            "reasons": [
+                f"expected_three_jobs_for_limit_1:{len(raw_expected) if isinstance(raw_expected, (list, tuple)) else type(raw_expected).__name__}"
+            ],
+            "peak_concurrency": None,
+            "any_overlap": None,
+            "pairwise_overlaps": [],
+        }
+    expected_jobs = list(raw_expected)
     configured_limit = case.get("configured_limit", 1)
     validation = validate_observations(
         case.get("observations"),
         expected_jobs,
         expected_clock_id=case.get("expected_clock_id"),
     )
-    if not validation["ok"]:
+    if not validation["ok"] or len(validation["complete_intervals"]) != 3:
+        reasons_inc = list(validation["reasons"])
+        if len(validation["complete_intervals"]) != 3 and not reasons_inc:
+            reasons_inc.append(f"expected_three_complete_intervals:{len(validation['complete_intervals'])}")
         return {
             "verdict": VERDICT_INCONCLUSIVE,
-            "reasons": validation["reasons"],
+            "reasons": reasons_inc,
             "peak_concurrency": None,
             "any_overlap": None,
             "pairwise_overlaps": [],
@@ -432,12 +527,13 @@ def evaluate_limit_1_case(case: dict[str, Any]) -> dict[str, Any]:
     any_overlap = any(pair["strict_overlap"] for pair in pairs)
 
     reasons: list[str] = []
-    if configured_limit != 1:
+    if not _is_strict_int(configured_limit) or configured_limit != 1:
         reasons.append(f"unexpected_configured_limit:{configured_limit}")
     if case.get("barrier_enabled") is not False:
         reasons.append("pair_barrier_must_be_disabled_at_limit_1")
-    if case.get("exit_code") != 0:
-        reasons.append(f"nonzero_exit_code:{case.get('exit_code')}")
+    exit_code = case.get("exit_code")
+    if not _is_strict_int(exit_code) or exit_code != 0:
+        reasons.append(f"nonzero_exit_code:{exit_code}")
     if case.get("run_status") != "succeeded":
         reasons.append(f"run_not_succeeded:{case.get('run_status')}")
     if peak > 1:
@@ -469,7 +565,10 @@ def evaluate_limit_1_case(case: dict[str, Any]) -> dict[str, Any]:
 def evaluate_timeout_case(case: dict[str, Any]) -> dict[str, Any]:
     """Evaluate step timeout enforcement, failure truthfulness, and process-group cleanup."""
     timeout_job = case.get("timeout_job", "job-2")
-    expected_jobs = list(case.get("expected_jobs", DEFAULT_JOBS))
+    raw_expected = case.get("expected_jobs", DEFAULT_JOBS)
+    if not isinstance(raw_expected, (list, tuple)) or not raw_expected:
+        return {"verdict": VERDICT_INCONCLUSIVE, "reasons": ["invalid_expected_jobs"]}
+    expected_jobs = list(raw_expected)
     validation = validate_observations(
         case.get("observations"),
         expected_jobs,
@@ -482,24 +581,33 @@ def evaluate_timeout_case(case: dict[str, Any]) -> dict[str, Any]:
     if timeout_job not in validation["started_jobs"]:
         return {"verdict": VERDICT_INCONCLUSIVE, "reasons": [f"timeout_job_not_observed:{timeout_job}"]}
 
-    reasons: list[str] = []
-    if case.get("exit_code") == 0:
-        reasons.append("timeout_exited_zero")
-    if case.get("run_status") == "succeeded":
-        reasons.append("timeout_reported_succeeded")
-    if case.get("join_output_order") is not None:
-        reasons.append("timeout_emitted_join_output")
-
     elapsed_ns = case.get("wall_elapsed_ns")
     hung_sleep_ns = case.get("hung_sleep_ns")
     if not _is_strict_int(elapsed_ns) or not _is_strict_int(hung_sleep_ns):
         return {"verdict": VERDICT_INCONCLUSIVE, "reasons": ["missing_timeout_wall_bounds"]}
+
+    reasons: list[str] = []
+    configured_limit = case.get("configured_limit", 2)
+    if not _is_strict_int(configured_limit) or configured_limit < 1:
+        reasons.append(f"unexpected_configured_limit:{configured_limit}")
+    exit_code = case.get("exit_code")
+    if not _is_strict_int(exit_code) or exit_code == 0:
+        reasons.append("timeout_exited_zero" if exit_code == 0 and _is_strict_int(exit_code) else f"invalid_exit_code:{exit_code}")
+    if case.get("run_status") == "succeeded":
+        reasons.append("timeout_reported_succeeded")
+    if case.get("join_output_order") is not None:
+        reasons.append("timeout_emitted_join_output")
     if elapsed_ns >= hung_sleep_ns:
         reasons.append(f"timeout_not_enforced_within_bound:{elapsed_ns}>={hung_sleep_ns}")
 
     cleanup_ok, cleanup_reasons = evaluate_cleanup_hygiene(case.get("cleanup_check"))
     if not cleanup_ok:
         reasons.extend(cleanup_reasons)
+
+    if case.get("sqlite_integrity_ok") is not True:
+        reasons.append("sqlite_integrity_failed_after_timeout")
+
+    reasons.extend(_check_accounting(case.get("accounting"), min_attempts=1, require_tokens=False))
 
     return {
         "verdict": VERDICT_PASS if not reasons else VERDICT_FAIL,
@@ -514,7 +622,10 @@ def evaluate_timeout_case(case: dict[str, Any]) -> dict[str, Any]:
 def evaluate_error_case(case: dict[str, Any]) -> dict[str, Any]:
     """Evaluate deterministic job failure propagation and cleanup hygiene."""
     error_job = case.get("error_job", "job-2")
-    expected_jobs = list(case.get("expected_jobs", DEFAULT_JOBS))
+    raw_expected = case.get("expected_jobs", DEFAULT_JOBS)
+    if not isinstance(raw_expected, (list, tuple)) or not raw_expected:
+        return {"verdict": VERDICT_INCONCLUSIVE, "reasons": ["invalid_expected_jobs"]}
+    expected_jobs = list(raw_expected)
     validation = validate_observations(
         case.get("observations"),
         expected_jobs,
@@ -527,8 +638,12 @@ def evaluate_error_case(case: dict[str, Any]) -> dict[str, Any]:
         return {"verdict": VERDICT_INCONCLUSIVE, "reasons": [f"error_job_not_observed:{error_job}"]}
 
     reasons: list[str] = []
-    if case.get("exit_code") == 0:
-        reasons.append("error_exited_zero")
+    configured_limit = case.get("configured_limit", 2)
+    if not _is_strict_int(configured_limit) or configured_limit < 1:
+        reasons.append(f"unexpected_configured_limit:{configured_limit}")
+    exit_code = case.get("exit_code")
+    if not _is_strict_int(exit_code) or exit_code == 0:
+        reasons.append("error_exited_zero" if exit_code == 0 and _is_strict_int(exit_code) else f"invalid_exit_code:{exit_code}")
     if case.get("run_status") == "succeeded":
         reasons.append("error_reported_succeeded")
     if case.get("join_output_order") is not None:
@@ -537,6 +652,11 @@ def evaluate_error_case(case: dict[str, Any]) -> dict[str, Any]:
     cleanup_ok, cleanup_reasons = evaluate_cleanup_hygiene(case.get("cleanup_check"))
     if not cleanup_ok:
         reasons.extend(cleanup_reasons)
+
+    if case.get("sqlite_integrity_ok") is not True:
+        reasons.append("sqlite_integrity_failed_after_error")
+
+    reasons.extend(_check_accounting(case.get("accounting"), min_attempts=1, require_tokens=False))
 
     return {
         "verdict": VERDICT_PASS if not reasons else VERDICT_FAIL,
@@ -549,7 +669,10 @@ def evaluate_error_case(case: dict[str, Any]) -> dict[str, Any]:
 def evaluate_cancellation_case(case: dict[str, Any]) -> dict[str, Any]:
     """Evaluate SIGTERM cancellation, worker+descendant reaping, and SQLite integrity."""
     cancel_job = case.get("cancel_job", "job-1")
-    expected_jobs = list(case.get("expected_jobs", DEFAULT_JOBS))
+    raw_expected = case.get("expected_jobs", DEFAULT_JOBS)
+    if not isinstance(raw_expected, (list, tuple)) or not raw_expected:
+        return {"verdict": VERDICT_INCONCLUSIVE, "reasons": ["invalid_expected_jobs"]}
+    expected_jobs = list(raw_expected)
     validation = validate_observations(
         case.get("observations"),
         expected_jobs,
@@ -570,8 +693,12 @@ def evaluate_cancellation_case(case: dict[str, Any]) -> dict[str, Any]:
         return {"verdict": VERDICT_INCONCLUSIVE, "reasons": ["missing_shutdown_timing"]}
 
     reasons: list[str] = []
-    if case.get("exit_code") == 0:
-        reasons.append("cancellation_exited_zero")
+    configured_limit = case.get("configured_limit", 2)
+    if not _is_strict_int(configured_limit) or configured_limit < 1:
+        reasons.append(f"unexpected_configured_limit:{configured_limit}")
+    exit_code = case.get("exit_code")
+    if not _is_strict_int(exit_code) or exit_code == 0:
+        reasons.append("cancellation_exited_zero" if exit_code == 0 and _is_strict_int(exit_code) else f"invalid_exit_code:{exit_code}")
     if case.get("run_status") == "succeeded":
         reasons.append("cancellation_reported_succeeded")
     if shutdown_ns > max_shutdown_ns:
@@ -584,6 +711,8 @@ def evaluate_cancellation_case(case: dict[str, Any]) -> dict[str, Any]:
     if case.get("sqlite_integrity_ok") is not True:
         reasons.append("sqlite_integrity_failed_after_cancellation")
 
+    reasons.extend(_check_accounting(case.get("accounting"), min_attempts=1, require_tokens=False))
+
     return {
         "verdict": VERDICT_PASS if not reasons else VERDICT_FAIL,
         "reasons": reasons,
@@ -591,6 +720,31 @@ def evaluate_cancellation_case(case: dict[str, Any]) -> dict[str, Any]:
         "shutdown_duration_ns": shutdown_ns,
         "max_shutdown_ns": max_shutdown_ns,
     }
+
+
+CASE_EVALUATORS = {
+    "limit_2_for_each": evaluate_limit_2_case,
+    "limit_2_parallel": evaluate_limit_2_case,
+    "limit_1_for_each": evaluate_limit_1_case,
+    "sequential_control": evaluate_limit_1_case,
+    "timeout_propagation": evaluate_timeout_case,
+    "error_propagation": evaluate_error_case,
+    "cancellation_and_cleanup": evaluate_cancellation_case,
+}
+
+
+DEFAULT_REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unredacted_macos_home_path", re.compile(r"/Users/[^/\s\"']+")),
+    ("unredacted_linux_home_path", re.compile(r"/home/[^/\s\"']+")),
+    ("unredacted_macos_temp_path", re.compile(r"/(?:private/)?var/folders/[^\s\"']+")),
+    ("leaked_github_token", re.compile(r"\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]+\b")),
+    ("leaked_api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")),
+    ("leaked_google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
+    ("leaked_aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("leaked_private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("leaked_bearer_token", re.compile(r"Bearer\s+[A-Za-z0-9._~+/-]{12,}")),
+    ("leaked_email_address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+)
 
 
 def aggregate_verdict(case_verdicts: dict[str, str]) -> str:
@@ -637,16 +791,49 @@ def redact_paths(obj: Any, replacements: list[tuple[str, str]]) -> Any:
     return obj
 
 
+def _is_forbidden_speedup_key(key: str, parent_path: str) -> bool:
+    lower = key.lower()
+    if parent_path == "$.policy" and lower == "speedup_inference_prohibited":
+        return False
+    if "speedup" in lower or "speed_up" in lower:
+        return True
+    return lower in FORBIDDEN_SPEEDUP_KEYS
+
+
 def _find_forbidden_keys(obj: Any, path: str = "$") -> list[str]:
     hits: list[str] = []
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if isinstance(key, str) and key.lower() in FORBIDDEN_SPEEDUP_KEYS:
+            if isinstance(key, str) and _is_forbidden_speedup_key(key, path):
                 hits.append(f"{path}.{key}")
             hits.extend(_find_forbidden_keys(value, f"{path}.{key}"))
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
             hits.extend(_find_forbidden_keys(item, f"{path}[{idx}]"))
+    return hits
+
+
+def find_default_redaction_leaks(obj: Any) -> list[str]:
+    """Scan a serialized document for default unredacted paths, secrets, and emails."""
+    hits: list[str] = []
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, str):
+            for label, pattern in DEFAULT_REDACTION_PATTERNS:
+                if pattern.search(node):
+                    hits.append(f"{label}:{path}")
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    for label, pattern in DEFAULT_REDACTION_PATTERNS:
+                        if pattern.search(k):
+                            hits.append(f"{label}:{path}.<key>")
+                walk(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                walk(item, f"{path}[{idx}]")
+
+    walk(obj, "$")
     return hits
 
 
@@ -672,11 +859,26 @@ def find_unredacted_paths(obj: Any, forbidden_substrings: list[str]) -> list[str
     return hits
 
 
+_RECOMPUTED_MATCH_KEYS = (
+    "verdict",
+    "reasons",
+    "peak_concurrency",
+    "first_pair_overlapped",
+    "first_pair_overlap_ns",
+    "third_waited_for_capacity",
+    "third_wait_gap_ns",
+    "any_overlap",
+    "timeout_job_observed",
+    "error_job_observed",
+    "cancel_job_observed",
+)
+
+
 def validate_measurement_document(
     doc: Any,
     forbidden_substrings: list[str] | None = None,
 ) -> list[str]:
-    """Validate `af-parallelism-measurement/1` schema, policy invariants, and redaction."""
+    """Validate `af-parallelism-measurement/1` schema, recomputing every case fail-closed."""
     errors: list[str] = []
     if not isinstance(doc, dict):
         return ["document_not_object"]
@@ -695,6 +897,7 @@ def validate_measurement_document(
             errors.append("invalid_clock_source_requirement")
 
     observer = doc.get("observer")
+    observer_clock_id: str | None = None
     if not isinstance(observer, dict):
         errors.append("missing_observer")
     else:
@@ -704,28 +907,76 @@ def validate_measurement_document(
             errors.append("invalid_observer_clock_type")
         if not isinstance(observer.get("clock_id"), str) or not observer.get("clock_id"):
             errors.append("missing_observer_clock_id")
+        else:
+            observer_clock_id = observer["clock_id"]
 
     cases = doc.get("cases")
     if not isinstance(cases, dict) or not cases:
         errors.append("missing_cases")
     else:
-        case_verdicts: dict[str, str] = {}
+        recomputed_verdicts: dict[str, str] = {}
         for name, entry in cases.items():
+            if name not in CASE_EVALUATORS:
+                errors.append(f"unknown_case:{name}")
+                continue
             if not isinstance(entry, dict):
                 errors.append(f"case_{name}_not_object")
                 continue
-            ev = entry.get("evaluation")
-            verdict = ev.get("verdict") if isinstance(ev, dict) else None
-            if verdict not in {VERDICT_PASS, VERDICT_FAIL, VERDICT_INCONCLUSIVE}:
-                errors.append(f"case_{name}_invalid_verdict:{verdict}")
-            else:
-                case_verdicts[name] = verdict
-        expected_verdict = aggregate_verdict(case_verdicts)
+            if not isinstance(entry.get("observations"), list):
+                errors.append(f"case_{name}_missing_observations")
+                continue
+
+            for b_err in _check_budgets(entry.get("budgets")):
+                errors.append(f"case_{name}_{b_err}")
+
+            if (
+                observer_clock_id is not None
+                and entry.get("expected_clock_id") is not None
+                and entry.get("expected_clock_id") != observer_clock_id
+            ):
+                errors.append(f"case_{name}_expected_clock_id_mismatch")
+
+            eval_input = dict(entry)
+            if observer_clock_id is not None:
+                eval_input["expected_clock_id"] = observer_clock_id
+            recomputed = CASE_EVALUATORS[name](eval_input)
+            recomputed_verdict = recomputed["verdict"]
+            recomputed_verdicts[name] = recomputed_verdict
+
+            stored_ev = entry.get("evaluation")
+            if not isinstance(stored_ev, dict):
+                errors.append(f"case_{name}_missing_evaluation")
+                continue
+            for field in _RECOMPUTED_MATCH_KEYS:
+                if field in recomputed and stored_ev.get(field) != recomputed[field]:
+                    errors.append(
+                        f"case_{name}_evaluation_mismatch:{field}:{stored_ev.get(field)}!={recomputed[field]}"
+                    )
+
+        expected_verdict = aggregate_verdict(recomputed_verdicts)
         if doc.get("verdict") != expected_verdict:
             errors.append(f"verdict_mismatch:{doc.get('verdict')}!={expected_verdict}")
 
+        summary = doc.get("summary")
+        if isinstance(summary, dict):
+            expected_counts = {
+                "total_cases": len(recomputed_verdicts),
+                "passed": sum(1 for v in recomputed_verdicts.values() if v == VERDICT_PASS),
+                "failed": sum(1 for v in recomputed_verdicts.values() if v == VERDICT_FAIL),
+                "inconclusive": sum(
+                    1 for v in recomputed_verdicts.values() if v == VERDICT_INCONCLUSIVE
+                ),
+            }
+            for k, expected_val in expected_counts.items():
+                actual_val = summary.get(k)
+                if not _is_strict_int(actual_val) or actual_val != expected_val:
+                    errors.append(f"summary_mismatch:{k}:{actual_val}!={expected_val}")
+
     for forbidden_hit in _find_forbidden_keys(doc):
         errors.append(f"forbidden_speedup_key:{forbidden_hit}")
+
+    for default_leak in find_default_redaction_leaks(doc):
+        errors.append(f"redaction_leak:{default_leak}")
 
     if forbidden_substrings:
         for leak in find_unredacted_paths(doc, forbidden_substrings):
@@ -1879,8 +2130,10 @@ def run_installed_suite(
                 "error_message": error_message,
                 "wall_elapsed_ns": res["wall_elapsed_ns"],
                 "join_output_order": join_order,
+                "budgets": _make_budgets(step_timeout_s=20),
                 "accounting": accounting,
                 "cleanup_check": cleanup,
+                "sqlite_integrity_ok": check_sqlite_integrity(sandbox.state_dir),
                 "observations": snap["observations"],
                 "stderr_excerpt": res["stderr_excerpt"],
             }
@@ -1927,8 +2180,10 @@ def run_installed_suite(
                 "error_message": error_message,
                 "wall_elapsed_ns": res["wall_elapsed_ns"],
                 "join_output_order": join_order,
+                "budgets": _make_budgets(step_timeout_s=20),
                 "accounting": accounting,
                 "cleanup_check": cleanup,
+                "sqlite_integrity_ok": check_sqlite_integrity(sandbox.state_dir),
                 "observations": snap["observations"],
                 "stderr_excerpt": res["stderr_excerpt"],
             }
@@ -1972,8 +2227,10 @@ def run_installed_suite(
                 "error_message": error_message,
                 "wall_elapsed_ns": res["wall_elapsed_ns"],
                 "join_output_order": join_order,
+                "budgets": _make_budgets(step_timeout_s=20),
                 "accounting": accounting,
                 "cleanup_check": cleanup,
+                "sqlite_integrity_ok": check_sqlite_integrity(sandbox.state_dir),
                 "observations": snap["observations"],
                 "stderr_excerpt": res["stderr_excerpt"],
             }
@@ -2012,8 +2269,10 @@ def run_installed_suite(
                 "error_message": error_message,
                 "wall_elapsed_ns": res["wall_elapsed_ns"],
                 "join_output_order": join_order,
+                "budgets": _make_budgets(step_timeout_s=20),
                 "accounting": accounting,
                 "cleanup_check": cleanup,
+                "sqlite_integrity_ok": check_sqlite_integrity(sandbox.state_dir),
                 "observations": snap["observations"],
                 "stderr_excerpt": res["stderr_excerpt"],
             }
@@ -2070,6 +2329,7 @@ def run_installed_suite(
                 "error_message": error_message,
                 "wall_elapsed_ns": res["wall_elapsed_ns"],
                 "join_output_order": join_order,
+                "budgets": _make_budgets(step_timeout_s=step_timeout_s),
                 "accounting": accounting,
                 "cleanup_check": cleanup,
                 "sqlite_integrity_ok": check_sqlite_integrity(sandbox.state_dir),
@@ -2126,6 +2386,7 @@ def run_installed_suite(
                 "error_message": error_message,
                 "wall_elapsed_ns": res["wall_elapsed_ns"],
                 "join_output_order": join_order,
+                "budgets": _make_budgets(step_timeout_s=15),
                 "accounting": accounting,
                 "cleanup_check": cleanup,
                 "sqlite_integrity_ok": check_sqlite_integrity(sandbox.state_dir),
@@ -2240,6 +2501,7 @@ def run_installed_suite(
                 "run_status": cancel_status,
                 "shutdown_duration_ns": shutdown_duration_ns,
                 "max_shutdown_ns": int(max_shutdown_s * 1_000_000_000),
+                "budgets": _make_budgets(step_timeout_s=25),
                 "accounting": cancel_accounting,
                 "cleanup_check": cleanup,
                 "sqlite_integrity_ok": sqlite_ok,
@@ -2317,11 +2579,17 @@ def run_installed_suite(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--af", type=Path, help="Path to the installed `af` executable.")
+    parser.add_argument(
+        "--af",
+        "--af-bin",
+        dest="af",
+        type=Path,
+        help="Path to the installed `af` executable.",
+    )
     parser.add_argument(
         "--evaluate",
         type=Path,
-        help="Validate an existing `af-parallelism-measurement/1` JSON report offline.",
+        help="Validate and recompute an existing `af-parallelism-measurement/1` JSON report offline.",
     )
     parser.add_argument("--out", type=Path, help="Write JSON report to this path.")
     parser.add_argument("--source-sha", help="Optional source commit SHA recorded in metadata.")
@@ -2339,10 +2607,32 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.evaluate is not None:
-        raw = json.loads(args.evaluate.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(args.evaluate.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "valid": False,
+                        "verdict": VERDICT_INCONCLUSIVE,
+                        "errors": [f"malformed_json_or_io:{type(exc).__name__}"],
+                    }
+                )
+                + "\n"
+            )
+            return 2
         errors = validate_measurement_document(raw)
         if errors:
-            sys.stderr.write(json.dumps({"valid": False, "errors": errors}) + "\n")
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "valid": False,
+                        "verdict": VERDICT_INCONCLUSIVE,
+                        "errors": errors,
+                    }
+                )
+                + "\n"
+            )
             return 2
         return verdict_exit_code(raw["verdict"])
 
