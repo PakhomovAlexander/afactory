@@ -298,6 +298,7 @@ data. Do not remove a directory while a controller holds its lease.
 python3 -I scripts/test-dev-release.py
 python3 -I scripts/test-release-contract.py
 python3 -I scripts/test-release-resolve.py
+python3 -I scripts/test-release-manifest.py
 ```
 
 Tests use disposable local Git remotes and a fake GitHub transport; they never mutate live GitHub,
@@ -410,3 +411,61 @@ credentials and failures remain independent of readiness. Release lookup include
 pages, independently of surviving Git refs, with a 1000-record observation limit. Secret readiness
 reads only names metadata with unique names and complete totals, under the same record limit;
 incomplete or unobservable collections refuse planning or recovery rather than imply absence.
+
+## Per-version release manifest and qualification gate
+
+Every candidate and stable version binds one immutable `af.release-manifest/1` document
+(`scripts/release-manifest.py` and `./dev release manifest --repo OWNER/REPO --state-dir DIR`)
+reusing the release controller's exclusive mode-0700 repository lease (`lock`) and `run.json`
+reservation without altering `af.dev-release-run/3` state parity.
+
+The manifest binds exact repository, approved source SHA, tagged/merged release commit SHA,
+version, target list from `scripts/release_policy.py --matrix` (`aarch64-apple-darwin`,
+`aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl`), archive and extracted `af`
+executable SHA-256 digests, Minisign signature and provenance status, `install.sh` (verifying
+embedded `RELEASE_PUB` matches `crates/af/keys/release.pub`), `.af/af.lock` digest and pin
+status, deterministic component revisions (schemas, examples, policy, fixtures, tests, and
+`scripts/release-contract.json`), `AFL_REFERENCE_APPROVED_LOCK` disposition, upstream GA
+receipt digests (`01`, `06`, `11`, `18`, `20`, `21`), and explicit spend/signing authority.
+Excluded GA IDs (`10`, `19`, `26`, `35`) are never required and are refused if supplied.
+
+### Fail-closed invariants and invalidation
+
+- **Idempotent duplicate reuse:** Repeating a request with identical inputs produces the same
+  `manifest_sha256`, reuses the existing candidate, completed steps, and valid qualification
+  receipts (`25`, `28`, `32`), and never allocates a second version or adds a second charge.
+- **Interrupted resume:** `release-manifest.py resume` (or `./dev release manifest --resume-manifest`)
+  reconciles the active reservation, resumes only incomplete safe steps, and fails closed on
+  any input drift (`manifest_drift`).
+- **Concurrent cuts:** A concurrent request against the same `--state-dir` fails closed on the
+  shared repository lease (`concurrent_release`); requesting a second version while an active
+  reservation exists fails closed (`version_conflict`).
+- **Integrity and authority:** Wrong archive or executable hashes, missing or invalid Minisign
+  signatures or trusted comments, drifted or failed `.af/af.lock` pins, stale `release-contract.json`,
+  missing/stale/blocked upstream receipts, and missing/expired/unsigned spend grants all fail
+  closed. Source rehearsals stay explicitly `mode = "provisional"` until signed artifacts exist.
+- **Change invalidation:** Any changed bound input yields a new `manifest_sha256`, archives the
+  superseded manifest under `<state>/manifest/history/`, and invalidates prior qualification gate
+  results (`25`, `28`, `32`) so stale gate receipts cannot be reused.
+- **Native reference lock (`AFL_REFERENCE_APPROVED_LOCK`):** Because `crates/af-connector`
+  inherits `version.workspace = true`, every version bump invalidates the repository variable
+  `AFL_REFERENCE_APPROVED_LOCK`. Cross-OS native extension qualification stays recorded as
+  `stale_hold` (`cross_os_claim_eligible: false`) until an authorized repository administrator
+  refreshes `AFL_REFERENCE_APPROVED_LOCK` for the frozen candidate and passes a verified
+  `afl/ext-test-report@1` report.
+
+### Workflow integration and downstream inputs
+
+`.github/workflows/release.yml` runs `scripts/release-manifest.py build` inside `publish` right
+after restoring or retaining the signed bundle (and before uploading release assets), retaining
+the immutable `release-manifest-vVERSION-SHA` artifact for 90 days. A read-only `qualify` job
+(`permissions: contents: read`, no secrets) independently verifies the manifest and emitted
+inputs before publication completes. From one verified manifest, `emit-inputs` produces
+target-specific checksums (`checksums/<target>.sha256`, `checksums/targets.json`), lock check
+inputs (`lock/pin-check-input.json`), GitHub docs inputs (`docs/ga-11-github-docs.json`),
+website inputs (`docs/ga-12-website-manifest.json`), local VM qualification inputs
+(`qualification/ga-25-local-input.json`), two-host distributed qualification inputs
+(`qualification/ga-28-distributed-input.json`), and final anonymous download replay inputs
+(`qualification/ga-32-replay-input.json`), all bound to one `manifest_sha256` and indexed by
+`inputs-index.json`.
+

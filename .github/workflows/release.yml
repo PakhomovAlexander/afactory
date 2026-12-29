@@ -757,10 +757,14 @@ jobs:
     permissions:
       contents: write
       actions: read
+    outputs:
+      manifest_artifact: ${{ steps.manifest.outputs.manifest_artifact }}
+      bundle_artifact: ${{ steps.manifest.outputs.bundle_artifact }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: Install pinned Rust toolchain for DevRec
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
@@ -802,6 +806,56 @@ jobs:
         with:
           name: ${{ needs.qualify-aggregate.outputs.aggregate_artifact_name }}
           path: target/qualify-aggregate
+      - name: Generate and verify immutable release manifest
+        id: manifest
+        shell: bash
+        env:
+          TEST_PLAN: ${{ needs.resolve.outputs.test_plan }}
+          EVIDENCE_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.resolve.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse HEAD^)"
+          rm -rf target/release-manifest
+          mkdir -p target/release-manifest/inputs
+          python3 -I scripts/release-manifest.py build \
+            --repo "${{ github.repository }}" \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --source-sha "$source_sha" \
+            --release-commit-sha "${{ github.sha }}" \
+            --assets-dir . \
+            --dist-dir dist \
+            --test-plan-json "$TEST_PLAN" \
+            --run-url "$EVIDENCE_URL" \
+            --release-url "$RELEASE_URL" \
+            --pin-mode prospective \
+            --output target/release-manifest/manifest.json \
+            --emit-inputs-dir target/release-manifest/inputs
+          manifest_artifact="release-manifest-${RELEASE_TAG}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}"
+          bundle_artifact="release-qualify-bundle-${RELEASE_TAG}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "manifest_artifact=${manifest_artifact}"
+            echo "bundle_artifact=${bundle_artifact}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Retain immutable release manifest and qualification inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.manifest.outputs.manifest_artifact }}
+          path: target/release-manifest/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Retain signed publication bundle for read-only manifest qualification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.manifest.outputs.bundle_artifact }}
+          path: |
+            dist/
+            SHA256SUMS
+            SHA256SUMS.minisig
+            install.sh
+          retention-days: 7
+          if-no-files-found: error
       - name: Release notes from CHANGELOG.md
         shell: bash
         run: |
@@ -909,17 +963,84 @@ jobs:
             rm -f "$lease_file"
           fi
 
-  # Publication opens a pin-only PR; CI and a second human merge pin the repository.
-  # No deploy key or main-ruleset bypass is used. Missing PAT fails before install.
-  pin:
-    # Stable display identity used by the performance handoff; success means PR preparation.
-    name: pin the release in .af/af.lock
+  # Read-only qualification handoff: independently verifies the immutable per-version
+  # release manifest and emitted GA 11/12/25/28/32 inputs against exact checked-out source.
+  qualify:
+    name: qualify release manifest
     needs: [resolve, publish]
     if: >-
       !cancelled() && needs.resolve.result == 'success' &&
       needs.resolve.outputs.tag != '' &&
       needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
       needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - name: Install signature verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+          minisign -v
+      - name: Download immutable release manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.publish.outputs.manifest_artifact }}
+          path: target/release-manifest
+      - name: Download signed publication bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.publish.outputs.bundle_artifact }}
+          path: target/signed-bundle
+      - name: Verify immutable release manifest and emitted qualification inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release-manifest.py verify \
+            --manifest target/release-manifest/manifest.json \
+            --repo-root . \
+            --assets-dir target/signed-bundle \
+            --dist-dir target/signed-bundle/dist \
+            --inputs-dir target/release-manifest/inputs \
+            --require-signed
+          python3 -I - <<'PYSUMMARY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          import importlib.util
+          spec = importlib.util.spec_from_file_location('rm', Path('scripts/release-manifest.py'))
+          rm = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(rm)
+          manifest = json.loads(Path('target/release-manifest/manifest.json').read_text())
+          summary = rm.render_markdown({'manifest': manifest}) + '\n'
+          if os.getenv('GITHUB_STEP_SUMMARY'):
+              with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as stream:
+                  stream.write(summary)
+          PYSUMMARY
+
+  # Publication opens a pin-only PR; CI and a second human merge pin the repository.
+  # No deploy key or main-ruleset bypass is used. Missing PAT fails before install.
+  pin:
+    # Stable display identity used by the performance handoff; success means PR preparation.
+    name: pin the release in .af/af.lock
+    needs: [resolve, publish, qualify]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
+      needs.publish.result == 'success' &&
+      needs.qualify.result == 'success'
     concurrency:
       group: release-executor-singleton
       cancel-in-progress: false

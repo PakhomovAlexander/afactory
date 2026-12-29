@@ -3601,5 +3601,54 @@ Path(os.environ['CAPTURE_FILE']).write_text(json.dumps({
             self.assertEqual(exec_pin['reason'], 'mixed_release_pin_pr')
 
 
+class ReleaseManifestContract(unittest.TestCase):
+    def test_release_workflow_generates_and_qualifies_immutable_manifest_before_pin(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
+        jobs = workflow_text.jobs(workflow)
+        self.assertIn('qualify', jobs)
+        self.assertLess(workflow.index('\n  publish:\n'), workflow.index('\n  qualify:\n'))
+        self.assertLess(workflow.index('\n  qualify:\n'), workflow.index('\n  pin:\n'))
+
+        publish_text = '\n'.join(jobs['publish'])
+        self.assertIn('fetch-depth: 2', publish_text)
+        self.assertIn('python3 -I scripts/release-manifest.py build', publish_text)
+        self.assertIn('name: release-manifest-${{ needs.resolve.outputs.tag }}-${{ github.sha }}', publish_text)
+        # Manifest generation must happen before Publish uploads any release asset.
+        self.assertLess(
+            publish_text.index('Generate and verify immutable release manifest'),
+            publish_text.index('- name: Publish'),
+        )
+
+        qualify_text = '\n'.join(jobs['qualify'])
+        self.assertEqual(workflow_text.key(jobs['qualify'], 'needs'), '[resolve, publish]')
+        self.assertIn('contents: read', qualify_text)
+        self.assertNotIn(': write', qualify_text)
+        self.assertNotIn('secrets.', qualify_text)
+        self.assertNotIn('GH_TOKEN', qualify_text)
+        self.assertIn('persist-credentials: false', qualify_text)
+        self.assertIn('python3 -I scripts/release-manifest.py verify', qualify_text)
+        self.assertIn('--require-signed', qualify_text)
+
+    def test_release_manifest_policy_targets_and_excluded_ga_invariants(self):
+        import release_policy
+        rm = telemetry_lab.script_module(str(ROOT / 'scripts/release-manifest.py'))
+        matrix_targets = sorted(row['target'] for row in release_policy.build_matrix(ROOT)['include'])
+        self.assertEqual(
+            matrix_targets,
+            ['aarch64-apple-darwin', 'aarch64-unknown-linux-musl', 'x86_64-unknown-linux-musl'],
+        )
+        self.assertEqual(rm.REQUIRED_UPSTREAM_RECEIPTS, ('01', '06', '11', '18', '20', '21'))
+        self.assertIn('19', rm.EXCLUDED_GA_IDS)
+        self.assertNotIn('19', rm.REQUIRED_UPSTREAM_RECEIPTS)
+        self.assertEqual(rm.QUALIFICATION_GATES, ('25', '28', '32'))
+        schema = rm.manifest_schema()
+        self.assertEqual(schema['title'], 'af.release-manifest/1')
+        self.assertNotIn('19', json.dumps(schema))
+
+        docs = (ROOT / 'docs/dev-release.md').read_text(encoding='utf-8')
+        self.assertIn('af.release-manifest/1', docs)
+        self.assertIn('AFL_REFERENCE_APPROVED_LOCK', docs)
+
+
 if __name__ == '__main__':
     unittest.main()

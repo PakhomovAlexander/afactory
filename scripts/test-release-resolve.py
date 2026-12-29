@@ -513,6 +513,52 @@ fi''')
         self.assertEqual(json.loads(values['test_plan'])['profile'], 'full')
         self.assertFalse(self.api_log.exists())
 
+    def test_resolved_test_plan_binds_release_manifest_and_refuses_stale_plan(self):
+        import importlib.util
+        result, values = self.resolve(labels=['release:fast'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan_path = self.repo / 'target/release-tests/plan.json'
+        plan = json.loads(plan_path.read_text(encoding='utf-8'))
+        self.assertEqual(plan, json.loads(values['test_plan']))
+
+        spec = importlib.util.spec_from_file_location(
+            'resolve_release_manifest', SCRIPT.parent / 'release-manifest.py'
+        )
+        rm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rm)
+
+        bound = rm._resolve_test_plan(
+            test_plan_file=plan_path,
+            release_commit_sha=self.release,
+            version='1.0.1',
+        )
+        self.assertEqual(bound['profile'], 'fast')
+        self.assertEqual(bound['selected_classes'], plan['selected'])
+        self.assertRegex(bound['test_plan_sha256'], r'^sha256:[0-9a-f]{64}$')
+
+        # Mismatched release SHA or version MUST fail closed.
+        with self.assertRaisesRegex(rm.ManifestError, 'stale_validation_plan'):
+            rm._resolve_test_plan(
+                test_plan_file=plan_path,
+                release_commit_sha=self.base,
+                version='1.0.1',
+            )
+        with self.assertRaisesRegex(rm.ManifestError, 'stale_validation_plan'):
+            rm._resolve_test_plan(
+                test_plan_file=plan_path,
+                release_commit_sha=self.release,
+                version='1.0.2',
+            )
+        # Tampered catalog digest inside retained plan MUST fail closed.
+        tampered = copy.deepcopy(plan)
+        tampered['catalog_sha256'] = '0' * 64
+        with self.assertRaisesRegex(rm.ManifestError, 'stale_validation_plan'):
+            rm._resolve_test_plan(
+                test_plan_json=json.dumps(tampered),
+                release_commit_sha=self.release,
+                version='1.0.1',
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
