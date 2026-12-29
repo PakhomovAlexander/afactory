@@ -2906,6 +2906,63 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_effect_with_an_unsupported_shape_keeps_the_run_resumable() {
+        let request = |bound: Value| EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "agent".into(),
+                effect_id: hash(b"effect"),
+            },
+            run_id: "source".into(),
+            frame: FrameKey::new("fk1:ask").unwrap(),
+            idempotency_key: hash(b"effect"),
+            consumer: crate::storage::ConsumerBinding {
+                op_id: "@std/agent@1.run@1".into(),
+                args_jcs: canonical(&bound).unwrap(),
+            },
+        };
+        for bound in [
+            json!({}),
+            json!({"memory_snapshots": {}}),
+            json!({"memory_snapshots": [{"name": "notes"}]}),
+        ] {
+            let error = recorded_memory_snapshots(&request(bound), &[]).unwrap_err();
+            assert!(error.stops_teardown(), "{error:?}");
+        }
+        let git = json!({
+            "repository": "local/example", "base": "a", "head": "b",
+            "cumulative_diff_digest": {"$digest": "c"}, "changed_paths": [],
+        });
+        recorded_git_subject(&request(json!({"git": git}))).unwrap();
+        for field in ["repository", "cumulative_diff_digest", "changed_paths"] {
+            let mut git = git.clone();
+            git[field] = json!(1);
+            let error = recorded_git_subject(&request(json!({"git": git}))).unwrap_err();
+            assert!(error.stops_teardown(), "{field}: {error:?}");
+        }
+        for argument in [
+            json!({"$i64": 1}),
+            json!({"$i64": "x"}),
+            json!({"$new": "x"}),
+        ] {
+            let error = recorded_arguments(&argument).unwrap_err();
+            assert!(error.stops_teardown(), "{argument}: {error:?}");
+        }
+
+        // A readable record that does not match the call still fails it.
+        let binding = AgentMemoryBinding {
+            name: "notes".into(),
+            scope_key: MemoryScopeKey::for_run("source").unwrap().as_str().into(),
+            kind: "key_value".into(),
+            min_trust: "Untrusted".into(),
+            read_only: true,
+        };
+        let empty = request(json!({"memory_snapshots": []}));
+        assert!(recorded_memory_snapshots(&empty, &[]).unwrap().is_empty());
+        let error = recorded_memory_snapshots(&empty, &[binding]).unwrap_err();
+        assert!(!error.stops_teardown(), "{error:?}");
+    }
+
+    #[test]
     fn hook_frame_keeps_captured_review_dependencies_at_their_original_address() {
         let state = State {
             epochs: vec![("loop".into(), 1)],
