@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
@@ -392,24 +393,31 @@ pub(in crate::lang::lifecycle) fn verify_user_executable_file(
     path: &Path,
     expected_digest: &str,
 ) -> Result<()> {
+    let not_canonical = || {
+        refused(format!(
+            "executable `{}` must be a canonical absolute path",
+            path.display()
+        ))
+    };
+    if !path.is_absolute() {
+        return Err(not_canonical());
+    }
     let canonical = host::canonicalize(path).map_err(|error| {
         let message = format!("checking executable `{}`: {error}", path.display());
         host_failure(error, message)
     })?;
-    if !path.is_absolute() || canonical != path {
-        return Err(refused(format!(
-            "executable `{}` must be a canonical absolute path",
-            path.display()
-        )));
+    if canonical != path {
+        return Err(not_canonical());
     }
-    let metadata = fs::symlink_metadata(&canonical).map_err(io_failure)?;
-    if !metadata.is_file() || metadata.mode() & 0o022 != 0 {
+    let mut file = crate::lang::lifecycle::open_regular(&canonical)?;
+    if file.metadata().map_err(io_failure)?.mode() & 0o022 != 0 {
         return Err(refused(format!(
             "executable `{}` must be a regular non-group/world-writable file",
             canonical.display()
         )));
     }
-    let bytes = fs::read(&canonical).map_err(io_failure)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_failure)?;
     let actual = digest(&bytes);
     if actual != expected_digest {
         return Err(refused(format!(

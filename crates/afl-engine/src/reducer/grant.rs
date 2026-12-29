@@ -351,7 +351,7 @@ impl Reducer<'_> {
                     {
                         let bytes = store
                             .checkpoint(&exec.run.run_id, &frame)?
-                            .ok_or(Error::Invalid("grant checkpoint"))?;
+                            .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
                         return Ok(Checkpoint::decode(&bytes)?.control);
                     }
                     _ => return Err(Error::Invalid("grant decision already settled")),
@@ -460,7 +460,7 @@ impl Reducer<'_> {
             .ok_or(Error::Invalid("grant execution journal"))?
             .store
             .grant(&run_id, &grant_frame)?
-            .ok_or(Error::Invalid("missing persisted grant record"))?;
+            .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
 
         let targets: Vec<String> = serde_json::from_slice(&record.targets_json)?;
         if !targets.iter().any(|t| t == operation) {
@@ -468,7 +468,9 @@ impl Reducer<'_> {
         }
 
         let scope: Value = serde_json::from_slice(&record.scope_jcs)?;
-        let scope_obj = scope.as_object().ok_or(Error::Invalid("grant scope"))?;
+        let scope_obj = scope
+            .as_object()
+            .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
         let args_obj = arguments
             .as_object()
             .ok_or(Error::Invalid("call arguments"))?;
@@ -659,7 +661,7 @@ impl Reducer<'_> {
             let bytes = record
                 .result
                 .as_deref()
-                .ok_or(Error::Invalid("completed suspend_wait result"))?;
+                .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
             let value: Value = serde_json::from_slice(bytes)?;
             let store = &mut journal
                 .as_mut()

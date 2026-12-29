@@ -1618,7 +1618,8 @@ fn interpreter_resolvable(directories: &[&str], cmd: &str) -> Result<bool> {
     match unreadable {
         Some(error) => {
             let message = format!("checking the interpreter of the Codex executable: {error}");
-            Err(host_failure(error, message))
+            // Any broken host directory can be repaired, even a symlink loop.
+            Err(host_failure(io::ErrorKind::Other.into(), message))
         }
         None => Ok(false),
     }
@@ -2102,8 +2103,10 @@ fn shebang_precheck_skips_ambiguous_env_option_forms() {
 
     let unreadable = "x".repeat(300);
     resumable(interpreter_resolvable(&["/usr/bin"], &unreadable).unwrap_err());
-    // A directory that can be read still decides.
     let directory = dir.path().to_str().unwrap();
+    std::os::unix::fs::symlink("looped", dir.path().join("looped")).unwrap();
+    resumable(interpreter_resolvable(&[directory], "looped").unwrap_err());
+    // A directory that can be read still decides.
     assert!(!interpreter_resolvable(&[directory], "absent").unwrap());
 }
 

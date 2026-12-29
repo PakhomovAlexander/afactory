@@ -53,6 +53,7 @@ enum Pending {
     ChecksPendingBeforeVote,
     ChecksPendingWithVote,
     DeniedBeforeCheckpoint,
+    DeniedWithQuorum,
 }
 
 impl Host for ClockHost<'_> {
@@ -103,7 +104,11 @@ impl Host for ClockHost<'_> {
 
     fn decision(&self, prepared: &PreparedDecision) -> ReduceResult<Option<DecisionResponse>> {
         match self.pending {
-            Some(Pending::ChecksPendingBeforeVote | Pending::DeniedBeforeCheckpoint) => {
+            Some(
+                Pending::ChecksPendingBeforeVote
+                | Pending::DeniedBeforeCheckpoint
+                | Pending::DeniedWithQuorum,
+            ) => {
                 return Ok(None);
             }
             Some(Pending::ChecksPendingWithVote) if self.late_ms.get() > 0 => {}
@@ -265,6 +270,11 @@ fn expired_merge_approval_is_settled_when_required_checks_become_pending() {
 #[test]
 fn recorded_denial_counts_the_sponsors_the_publication_adapter_excluded() {
     run_merge(None, true, Some(Pending::DeniedBeforeCheckpoint));
+}
+
+#[test]
+fn recorded_denial_is_settled_when_required_checks_become_pending() {
+    run_merge(None, true, Some(Pending::DeniedWithQuorum));
 }
 
 #[test]
@@ -560,7 +570,9 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
     if let Some(pending) = pending {
         if matches!(
             pending,
-            Pending::ChecksPendingBeforeVote | Pending::DeniedBeforeCheckpoint
+            Pending::ChecksPendingBeforeVote
+                | Pending::DeniedBeforeCheckpoint
+                | Pending::DeniedWithQuorum
         ) {
             assert!(
                 matches!(&outcome, Ok(Outcome::Waiting(key)) if Some(key) == decision.as_ref())
@@ -571,13 +583,20 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
                 "{pending:?}: {outcome:?}"
             );
         }
-        host.late_ms
-            .set(if pending == Pending::DeniedBeforeCheckpoint {
+        host.late_ms.set(
+            if matches!(
+                pending,
+                Pending::DeniedBeforeCheckpoint | Pending::DeniedWithQuorum
+            ) {
                 1_000
             } else {
                 120_000
-            });
-        if pending == Pending::DeniedBeforeCheckpoint {
+            },
+        );
+        if matches!(
+            pending,
+            Pending::DeniedBeforeCheckpoint | Pending::DeniedWithQuorum
+        ) {
             // The process stopped after it recorded the denial, before the frame checkpoint.
             let key = decision.as_ref().unwrap();
             let (prepared, _) = approval::inspect(&store, key).unwrap();
@@ -604,7 +623,10 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
         }
         if matches!(
             pending,
-            Pending::ChecksPendingBeforeVote | Pending::ChecksPendingWithVote
+            Pending::ChecksPendingBeforeVote
+                | Pending::ChecksPendingWithVote
+                | Pending::DeniedBeforeCheckpoint
+                | Pending::DeniedWithQuorum
         ) {
             host.service.borrow_mut().checks = false;
         }
@@ -631,6 +653,13 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
                 assert_eq!(
                     outcome.unwrap(),
                     Outcome::Escalated("decide_unsatisfiable_escalated".into())
+                );
+                assert_eq!(status, DecisionStatus::Denied);
+            }
+            Pending::DeniedWithQuorum => {
+                assert_eq!(
+                    outcome.unwrap(),
+                    Outcome::Cancelled(approval::DECLINED.into())
                 );
                 assert_eq!(status, DecisionStatus::Denied);
             }

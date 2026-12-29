@@ -967,6 +967,114 @@ workflow obligation_wf {
 }
 
 #[test]
+fn a_recorded_grant_with_an_unsupported_scope_shape_keeps_the_run_resumable() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow grant_shape_wf {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits {
+    max_active_wall: 20m
+    max_wall: 1h
+    max_cost_usd: 1
+  }
+  obligation finish(on: always) {
+    step settle = call notify.send@1(recipient: policy.owners, message: "obligation_settled", timeout: 30s)
+  }
+  step wt = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: 1, timeout: 1m)
+  step tag_grant = grant(policy.owners) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 30m
+  }
+  step alert = call notify.send@1(recipient: policy.owners, message: "before_tag", timeout: 30s)
+  step tag = call git.tag@1(repo: in.repo, sha: wt.base_sha, grant: tag_grant, timeout: 1m)
+  outputs { commit: tag.commit_sha }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let host = MockHost::new("grant_shape_wf");
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run-grant-shape",
+        "grant_shape_wf",
+        &program.ir().ir_digest,
+    );
+    let inputs = json!({ "repo": REPO });
+
+    // Stop after the grant was issued and before the call that uses it.
+    host.adapter.fail_notify.store(true, Ordering::SeqCst);
+    resume_suspend_workflow(&program, &mut store, &run, &host, &inputs).unwrap_err();
+    let changed = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE grants SET scope_jcs = ?1", [b"[]".as_slice()])
+        .unwrap();
+    assert_eq!(changed, 1);
+    *host.adapter.reconcile_result.borrow_mut() = Some(json!({}));
+
+    let error = resume_suspend_workflow(&program, &mut store, &run, &host, &inputs).unwrap_err();
+    assert!(error.stops_teardown(), "{error:?}");
+    assert!(
+        error.to_string().contains("recorded effect shape"),
+        "{error}"
+    );
+    assert_eq!(store.unsettled_obligations(&run.run_id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_drain_hook_registered_by_a_drain_hook_runs_once() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow nested_drain_wf {
+  limits {
+    max_active_wall: 5m
+    max_wall: 10m
+    max_cost_usd: 1
+  }
+  hook outer on_drain() for nested_drain_wf {
+    hook inner on_drain() for nested_drain_wf {
+      step alert = call notify.send@1(recipient: policy.owners, message: "inner", timeout: 30s)
+    }
+    step alert = call notify.send@1(recipient: policy.owners, message: "outer", timeout: 30s)
+  }
+  hook second on_drain() for nested_drain_wf {
+    step alert = call notify.send@1(recipient: policy.owners, message: "second", timeout: 30s)
+  }
+  outputs { done: true }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let host = MockHost::new("nested_drain_wf");
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run-nested-drain",
+        "nested_drain_wf",
+        &program.ir().ir_digest,
+    );
+    let outcome = resume_suspend_workflow(&program, &mut store, &run, &host, &json!({})).unwrap();
+    assert_eq!(outcome, RunOutcome::Succeeded(json!({ "done": true })));
+    assert_eq!(
+        host.adapter.notify_messages.borrow().as_slice(),
+        &["outer", "second", "inner"]
+    );
+}
+
+#[test]
 fn loop_obligations_reopen_after_partial_drain() {
     let dir = tempdir().unwrap();
     let program = compile(
