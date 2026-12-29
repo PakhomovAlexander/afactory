@@ -348,24 +348,18 @@ impl PublicationAdapter for GitHubPublication<'_> {
             });
             recheck_pending_consumer(result, recorded, || decision_recorded(store))?;
         }
-        let mut entered = false;
         let result = self.with_target(
             call,
             &mut *store,
             call.deadline,
             true,
             |store, target, remote| {
-                entered = true;
                 target
                     .prepare_relative(store, spec, remote, ttl_ms, record, timing)
                     .map_err(publication_error)
             },
         );
-        if entered {
-            result
-        } else {
-            recheck_pending_consumer(result, recorded, || decision_recorded(store))
-        }
+        recheck_pending_consumer(result, recorded, || decision_recorded(store))
     }
 
     fn lookup(
@@ -440,8 +434,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
         };
         let open_pin = if call.call.operation == OPEN {
             let run = approval::read_run(store, &approval.key.run_id, admission.trust)?;
-            let bytes = self.state.get("pin", &run.pin_digest).map_err(failure)?;
-            Some(serde_json::from_str::<Pin>(&bytes)?)
+            Some(read_open_pin(self.state, &run.pin_digest, status)?)
         } else {
             None
         };
@@ -460,37 +453,53 @@ impl PublicationAdapter for GitHubPublication<'_> {
             public_key: &self.config.publisher_key,
             sign: &sign,
         });
+        let key = approval.key;
         let mut entered = false;
-        let result = self.with_target(call, store, deadline, true, |store, target, remote| {
-            entered = true;
-            target
-                .publish(
-                    store,
-                    approval,
-                    admission,
-                    publisher.as_ref(),
-                    remote,
-                    timing,
-                )
-                .map_err(|error| match error {
-                    Error::AmbiguousEffect => {
-                        reducer::Error::UnknownOutcome(call.call.frame.as_str().to_owned())
-                    }
-                    error => publication_error(error),
-                })
-        });
-        let receipt = result.map_err(|error| {
-            if entered {
-                error
-            } else {
-                pending_consumer_error(error)
-            }
+        let result = self.with_target(
+            call,
+            &mut *store,
+            deadline,
+            true,
+            |store, target, remote| {
+                entered = true;
+                target
+                    .publish(
+                        store,
+                        approval,
+                        admission,
+                        publisher.as_ref(),
+                        remote,
+                        timing,
+                    )
+                    .map_err(|error| match error {
+                        Error::AmbiguousEffect => {
+                            reducer::Error::UnknownOutcome(call.call.frame.as_str().to_owned())
+                        }
+                        error => publication_error(error),
+                    })
+            },
+        );
+        let receipt = recheck_pending_consumer(result, !entered, || {
+            let (_, status) = approval::inspect(store, key)?;
+            Ok(status == DecisionStatus::Pending)
         })?;
         #[cfg(test)]
         if fs::remove_file(self.state.0.join("stop-after-publication-result")).is_ok() {
             std::process::exit(99);
         }
         Ok(receipt.call_result(self.repository))
+    }
+}
+
+fn read_open_pin(state: &State, pin_digest: &str, status: DecisionStatus) -> reducer::Result<Pin> {
+    let result = state
+        .get("pin", pin_digest)
+        .map_err(failure)
+        .and_then(|bytes| serde_json::from_str(&bytes).map_err(Into::into));
+    if status == DecisionStatus::Pending {
+        result.map_err(pending_consumer_error)
+    } else {
+        result
     }
 }
 
@@ -566,13 +575,13 @@ fn publication_error(error: Error) -> reducer::Error {
 
 fn recheck_pending_consumer<T>(
     result: reducer::Result<T>,
-    recorded: bool,
+    preserve_on_error: bool,
     recheck: impl FnOnce() -> reducer::Result<bool>,
 ) -> reducer::Result<T> {
     let Err(error) = result else {
         return result;
     };
-    Err(if recorded || recheck()? {
+    Err(if preserve_on_error || recheck()? {
         pending_consumer_error(error)
     } else {
         error
