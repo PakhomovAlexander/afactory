@@ -172,6 +172,10 @@ impl Configuration {
         Ok(())
     }
 
+    pub(super) fn local_repositories(&self) -> &BTreeMap<String, local_git::Configuration> {
+        &self.local_repositories
+    }
+
     fn clock_contract_for(
         &self,
         operation: &str,

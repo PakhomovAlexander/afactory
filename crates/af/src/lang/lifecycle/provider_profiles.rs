@@ -18,8 +18,9 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::lang::lifecycle::host;
 #[cfg(not(test))]
-use crate::lang::lifecycle::{host, text};
+use crate::lang::lifecycle::text;
 use crate::lang::{
     config::Provider,
     lifecycle::{
@@ -284,16 +285,17 @@ fn load_profiles_from_dir(dir: &Path, user_local: bool) -> Result<Vec<ProviderPr
             }
         };
         let mut profile: ProviderProfile = toml::from_str(&raw).map_err(|err| {
-            refused(format!(
-                "invalid provider profile `{}`: {err}",
-                path.display()
+            refused(host::safe_toml_parse_error(
+                "provider profile",
+                &path,
+                &raw,
+                &err,
             ))
         })?;
         if profile.schema != PROFILE_SCHEMA {
             return Err(refused(format!(
-                "provider profile `{}` has unsupported schema `{}` (expected `{PROFILE_SCHEMA}`)",
+                "provider profile `{}` has unsupported schema (expected `{PROFILE_SCHEMA}`)",
                 path.display(),
-                profile.schema
             )));
         }
         if !matches!(
@@ -301,9 +303,8 @@ fn load_profiles_from_dir(dir: &Path, user_local: bool) -> Result<Vec<ProviderPr
             ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND
         ) {
             return Err(refused(format!(
-                "provider profile `{}` has unsupported backend `{}`",
+                "provider profile `{}` has unsupported backend (expected `{ANTIGRAVITY_BACKEND}` or `{CODEX_SUBSCRIPTION_BACKEND}`)",
                 path.display(),
-                profile.backend
             )));
         }
         if let Some(turns) = profile.max_readonly_turns {

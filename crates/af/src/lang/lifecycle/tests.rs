@@ -9984,3 +9984,583 @@ fn artifact_commands_do_not_expose_internal_sqlite_path_on_cantopen() {
         );
     }
 }
+
+#[test]
+fn lang_doctor_reports_group_writable_store_ancestor_and_static_prompt_preflight_warns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    // 1. Clean 0700 state dir passes `af lang doctor`.
+    let clean_dir = f.dir.path().join("clean-state");
+    fs::create_dir_all(&clean_dir).unwrap();
+    fs::set_permissions(&clean_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let ok_doc = f.json(
+        &["doctor", "--state-dir", clean_dir.to_str().unwrap()],
+        0,
+        None,
+    );
+    assert_eq!(ok_doc["schema"], "afl/doctor@1");
+    assert_eq!(ok_doc["ok"], true);
+
+    // 2. Group-writable 0775 parent directory fails `af lang doctor` with exact path & mode.
+    let shared_parent = f.dir.path().join("shared-parent");
+    let nested_state = shared_parent.join("afl");
+    fs::create_dir_all(&nested_state).unwrap();
+    fs::set_permissions(&shared_parent, fs::Permissions::from_mode(0o775)).unwrap();
+    fs::set_permissions(&nested_state, fs::Permissions::from_mode(0o700)).unwrap();
+    let bad_doc = f.json(
+        &["doctor", "--state-dir", nested_state.to_str().unwrap()],
+        1,
+        None,
+    );
+    assert_eq!(bad_doc["schema"], "afl/doctor@1");
+    assert_eq!(bad_doc["ok"], false);
+    let store_check = bad_doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "store.permissions")
+        .unwrap();
+    assert_eq!(store_check["status"], "error");
+    let detail = store_check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("0775") && detail.contains(&shared_parent.display().to_string()),
+        "expected exact path and mode in doctor detail: {detail}"
+    );
+
+    // 3. `af lang check --json` emits E0806 warning when a static literal matches auth markers.
+    let marker = format!("Never emit {}", "refresh_token");
+    let workflow = format!(
+        r#"afl 1
+workflow check_warn {{
+  inputs {{ note: Text }}
+  limits {{ max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }}
+  agent reviewer {{
+    provider: env.personal
+    timeout: 5s
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context candidate {{
+    include: [in.note, "{marker}"]
+    max_tokens: 1024
+    on_overflow: fail
+  }}
+  step r = agent.run(agent: reviewer, context: candidate, role: "critic")
+  outputs {{ verdict: r }}
+}}
+"#
+    );
+    f.write("warn.afl", &workflow);
+    f.json(&["pkg", "lock", "warn.afl"], 0, None);
+    let checked = f.json(&["check", "warn.afl"], 0, None);
+    assert_eq!(checked["schema"], "afl/diagnostics@1");
+    assert_eq!(checked["error_count"], 0);
+    assert_eq!(checked["warning_count"], 1);
+    assert_eq!(checked["diagnostics"][0]["code"], "E0806");
+    assert_eq!(checked["diagnostics"][0]["severity"], "warning");
+    assert!(
+        checked["diagnostics"][0]["primary_span"]["line"]
+            .as_u64()
+            .is_some_and(|line| line > 1),
+        "expected real source line span instead of 1:1: {checked}"
+    );
+}
+
+#[test]
+fn lang_doctor_handles_regular_file_fresh_xdg_absent_host_redacted_parse_errors_and_local_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let find_check = |doc: &Value, name: &str| -> Value {
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("missing doctor check `{name}` in {doc}"))
+            .clone()
+    };
+
+    // 1. User-owned mode-0600 regular file at --state-dir MUST fail store.permissions.
+    let f = Fixture::new();
+    let regular_file = f.dir.path().join("state-file");
+    fs::write(&regular_file, b"not a dir").unwrap();
+    fs::set_permissions(&regular_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let file_doc = f.json(
+        &["doctor", "--state-dir", regular_file.to_str().unwrap()],
+        1,
+        None,
+    );
+    assert_eq!(file_doc["ok"], false);
+    let store_file_check = find_check(&file_doc, "store.permissions");
+    assert_eq!(store_file_check["status"], "error");
+    assert!(
+        store_file_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a directory"),
+        "expected non-directory diagnostic: {store_file_check}"
+    );
+
+    // 2. Fresh uncreated XDG state hierarchy (missing intermediate dirs) under private ancestor passes.
+    let fresh_state = f.dir.path().join("fresh-xdg/nested/afl");
+    let fresh_doc = f.json(
+        &["doctor", "--state-dir", fresh_state.to_str().unwrap()],
+        0,
+        None,
+    );
+    assert_eq!(fresh_doc["ok"], true);
+    let fresh_check = find_check(&fresh_doc, "store.permissions");
+    assert_eq!(fresh_check["status"], "ok");
+    assert!(
+        fresh_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist yet"),
+        "expected absent creatable suffix distinction: {fresh_check}"
+    );
+
+    // 3. Absent host admission file MUST NOT report loaded/ok; uses warn status and exits 0.
+    let f_absent = Fixture::new();
+    fs::remove_file(f_absent.dir.path().join("host.toml")).unwrap();
+    let absent_state = f_absent.dir.path().join("clean-state");
+    fs::create_dir_all(&absent_state).unwrap();
+    fs::set_permissions(&absent_state, fs::Permissions::from_mode(0o700)).unwrap();
+    let absent_doc = f_absent.json(
+        &["doctor", "--state-dir", absent_state.to_str().unwrap()],
+        0,
+        None,
+    );
+    assert_eq!(absent_doc["ok"], true);
+    let absent_host = find_check(&absent_doc, "host.admission");
+    assert_eq!(absent_host["status"], "warn");
+    let absent_detail = absent_host["detail"].as_str().unwrap();
+    assert!(
+        absent_detail.contains("absent") && !absent_detail.contains("loaded host admission"),
+        "expected absent host admission status: {absent_host}"
+    );
+
+    // 4. Malformed host admission AND malformed system provider profile redact secret sentinels
+    // in both JSON and human output while reporting file + location + failure category.
+    let f_bad_host = Fixture::new();
+    f_bad_host.write(
+        "host.toml",
+        "allow_unsafe_local_trust = false\napi_key = \"fixture-host-secret-777\"\n",
+    );
+    let bad_host_doc = f_bad_host.json(
+        &["doctor", "--state-dir", fresh_state.to_str().unwrap()],
+        1,
+        None,
+    );
+    let bad_host_check = find_check(&bad_host_doc, "host.admission");
+    assert_eq!(bad_host_check["status"], "error");
+    let bad_host_detail = bad_host_check["detail"].as_str().unwrap();
+    assert!(
+        bad_host_detail.contains("host.toml")
+            && bad_host_detail.contains("line 2")
+            && bad_host_detail.contains("unknown configuration field"),
+        "expected safe host parse diagnostic: {bad_host_detail}"
+    );
+    assert!(
+        !bad_host_detail.contains("fixture-host-secret-777")
+            && !bad_host_detail.contains("api_key"),
+        "leaked host secret sentinel in JSON: {bad_host_detail}"
+    );
+    // Also verify human output omits secret sentinel.
+    let human_bad_host = f_bad_host
+        .command(&[])
+        .env(
+            "AF_TEST_AFL_ARGS",
+            serde_json::to_string(&vec![
+                "lang".to_owned(),
+                "doctor".to_owned(),
+                "--state-dir".to_owned(),
+                fresh_state.display().to_string(),
+            ])
+            .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(human_bad_host.status.code(), Some(1));
+    let human_host_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&human_bad_host.stdout),
+        String::from_utf8_lossy(&human_bad_host.stderr)
+    );
+    assert!(
+        !human_host_text.contains("fixture-host-secret-777")
+            && !human_host_text.contains("api_key"),
+        "leaked host secret sentinel in human output: {human_host_text}"
+    );
+
+    // Malformed system provider profile with invalid-type secret value sentinel.
+    let f_bad_prof = Fixture::new();
+    let prof_dir = f_bad_prof.dir.path().join("sys-providers");
+    fs::create_dir_all(&prof_dir).unwrap();
+    fs::write(
+        prof_dir.join("bad.toml"),
+        "schema = \"af/provider-profile@1\"\nmax_attempts = \"sk-ant-api03-profile-secret-888\"\n",
+    )
+    .unwrap();
+    let prof_out = f_bad_prof
+        .command(&["doctor", "--state-dir", fresh_state.to_str().unwrap()])
+        .env("AF_TEST_AFL_PROVIDERS_DIR", &prof_dir)
+        .output()
+        .unwrap();
+    let prof_doc = Fixture::json_output(&["doctor"], 1, prof_out);
+    let prof_detail = find_check(&prof_doc, "host.admission")["detail"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        prof_detail.contains("bad.toml")
+            && prof_detail.contains("line 2")
+            && !prof_detail.contains("sk-ant-api03-profile-secret-888"),
+        "provider profile parse error leaked secret or lacked location: {prof_detail}"
+    );
+
+    // 5. local_repositories canonicality, gitfile ownership, and patch_directory checks.
+    let f_git = Fixture::new();
+    let git_bin = fs::canonicalize(
+        ["/usr/bin/git", "/bin/git"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("git binary present"),
+    )
+    .unwrap();
+    let real_repo = f_git.dir.path().join("real-repo");
+    fs::create_dir_all(&real_repo).unwrap();
+    let init_status = Command::new(&git_bin)
+        .current_dir(&real_repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(init_status.success());
+    let canonical_repo = fs::canonicalize(&real_repo).unwrap();
+
+    // Symlinked ancestor pointing to the valid repo.
+    let symlink_parent = f_git.dir.path().join("repo-link");
+    std::os::unix::fs::symlink(&canonical_repo, &symlink_parent).unwrap();
+
+    // Root-owned canonical directory (e.g. /usr) for passing patch_dir AND failing gitfile target.
+    let root_canonical_dir = fs::canonicalize("/usr").unwrap();
+    let non_canonical_patch = root_canonical_dir.join("bin/..");
+    let user_owned_patch = f_git.dir.path().join("user-patch");
+    fs::create_dir_all(&user_owned_patch).unwrap();
+    let user_owned_patch_canonical = fs::canonicalize(&user_owned_patch).unwrap();
+
+    // Checkout owned by invoking user, but `.git` gitfile points to root-owned dir.
+    let dubious_repo = f_git.dir.path().join("dubious-gitfile-repo");
+    fs::create_dir_all(&dubious_repo).unwrap();
+    fs::write(
+        dubious_repo.join(".git"),
+        format!("gitdir: {}\n", root_canonical_dir.display()),
+    )
+    .unwrap();
+    let canonical_dubious_repo = fs::canonicalize(&dubious_repo).unwrap();
+
+    // Unadmitted executable scripts that would create marker files if spawned by `af lang doctor`.
+    let marker_writable = f_git.dir.path().join("unadmitted-writable-ran.marker");
+    let writable_git = f_git.dir.path().join("fake-git-writable.sh");
+    fs::write(
+        &writable_git,
+        format!("#!/bin/sh\ntouch '{}'\n", marker_writable.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&writable_git, fs::Permissions::from_mode(0o777)).unwrap();
+    let canonical_writable_git = fs::canonicalize(&writable_git).unwrap();
+
+    let marker_user = f_git.dir.path().join("unadmitted-user-ran.marker");
+    let user_git = f_git.dir.path().join("fake-git-user.sh");
+    fs::write(
+        &user_git,
+        format!("#!/bin/sh\ntouch '{}'\n", marker_user.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&user_git, fs::Permissions::from_mode(0o755)).unwrap();
+    let canonical_user_git = fs::canonicalize(&user_git).unwrap();
+
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f_git.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = toml::Value::try_from(json!({
+        "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+        "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+        "local_repositories": {
+            "clean/repo": {
+                "repository": canonical_repo,
+                "git": git_bin,
+                "branches": ["main"],
+                "changed_paths": [],
+                "patch_directory": root_canonical_dir,
+            },
+            "symlink/repo": {
+                "repository": symlink_parent,
+                "git": git_bin,
+                "branches": ["main"],
+                "changed_paths": [],
+                "patch_directory": non_canonical_patch,
+            },
+            "dubious/repo": {
+                "repository": canonical_dubious_repo,
+                "git": git_bin,
+                "branches": ["main"],
+                "changed_paths": [],
+                "patch_directory": user_owned_patch_canonical,
+            },
+            "unadmitted/writable-git": {
+                "repository": canonical_repo,
+                "git": canonical_writable_git,
+                "branches": ["main"],
+                "changed_paths": [],
+            },
+            "unadmitted/user-git": {
+                "repository": canonical_repo,
+                "git": canonical_user_git,
+                "branches": ["main"],
+                "changed_paths": [],
+            },
+        }
+    }))
+    .unwrap();
+    host.as_table_mut()
+        .unwrap()
+        .insert("execution".into(), execution);
+    f_git.write("host.toml", &toml::to_string(&host).unwrap());
+
+    let git_doc = f_git.json(
+        &["doctor", "--state-dir", fresh_state.to_str().unwrap()],
+        1,
+        None,
+    );
+    assert!(
+        !marker_writable.exists(),
+        "doctor must refuse unadmitted writable git executable without spawning it"
+    );
+    assert_eq!(
+        find_check(&git_doc, "local_repository.unadmitted/writable-git")["status"],
+        "error"
+    );
+    if nix::unistd::geteuid().as_raw() != 0 {
+        assert!(
+            !marker_user.exists(),
+            "doctor must refuse user-owned git executable without spawning it"
+        );
+        let user_git_check = find_check(&git_doc, "local_repository.unadmitted/user-git");
+        assert_eq!(user_git_check["status"], "error");
+        assert!(
+            user_git_check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("expected uid 0")
+                || user_git_check["detail"].as_str().unwrap().contains("root"),
+            "expected root-ownership rejection on unadmitted git executable: {user_git_check}"
+        );
+    }
+    assert_eq!(
+        find_check(&git_doc, "local_repository.clean/repo")["status"],
+        "ok"
+    );
+    assert_eq!(
+        find_check(&git_doc, "local_repository.clean/repo.patch_directory")["status"],
+        "ok"
+    );
+
+    let sym_repo = find_check(&git_doc, "local_repository.symlink/repo");
+    assert_eq!(sym_repo["status"], "error");
+    assert!(
+        sym_repo["detail"]
+            .as_str()
+            .unwrap()
+            .contains("is not canonical; use")
+            && sym_repo["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&canonical_repo.display().to_string()),
+        "expected canonical spelling for symlink repo: {sym_repo}"
+    );
+
+    let non_canon_patch = find_check(&git_doc, "local_repository.symlink/repo.patch_directory");
+    assert_eq!(non_canon_patch["status"], "error");
+    assert!(
+        non_canon_patch["detail"]
+            .as_str()
+            .unwrap()
+            .contains("is not canonical; use"),
+        "expected canonical check failure on patch_directory with `..`: {non_canon_patch}"
+    );
+
+    if nix::unistd::geteuid().as_raw() != 0 {
+        let dubious = find_check(&git_doc, "local_repository.dubious/repo");
+        assert_eq!(dubious["status"], "error");
+        assert!(
+            dubious["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&root_canonical_dir.display().to_string())
+                && dubious["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("dubious ownership")
+                && dubious["hint"].as_str().unwrap().contains("chown -R"),
+            "expected gitfile target ownership diagnostic with chown -R hint: {dubious}"
+        );
+
+        let user_patch = find_check(&git_doc, "local_repository.dubious/repo.patch_directory");
+        assert_eq!(user_patch["status"], "error");
+        assert!(
+            user_patch["detail"]
+                .as_str()
+                .unwrap()
+                .contains("expected uid 0"),
+            "expected root-ownership enforcement on patch_directory: {user_patch}"
+        );
+    }
+}
+
+#[test]
+fn static_prompt_preflight_e0806_matches_rendered_prompt_and_real_spans() {
+    let f = Fixture::new();
+
+    // 1. Adjacent split markers, concatenation, let bindings, and record keys in `input` all trigger
+    // E0806 with distinct real source spans on both `check` and `validate`, preserving exit 0.
+    let p1 = "refresh_";
+    let p2 = "token";
+    let key = format!("{p1}{p2}");
+    let workflow_hits = format!(
+        r#"afl 1
+workflow preflight_hits {{
+  inputs {{ note: Text }}
+  limits {{ max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }}
+  agent reviewer {{
+    provider: env.personal
+    timeout: 5s
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  let part = "{p1}"
+  context split_ctx {{
+    include: ["{p1}", "{p2}"]
+    max_tokens: 1024
+    on_overflow: fail
+  }}
+  context concat_ctx {{
+    include: [part + "{p2}"]
+    max_tokens: 1024
+    on_overflow: fail
+  }}
+  context clean_ctx {{
+    include: ["safe summary"]
+    max_tokens: 1024
+    on_overflow: fail
+  }}
+  step s_split = agent.run(agent: reviewer, context: split_ctx, role: "critic")
+  step s_concat = agent.run(agent: reviewer, context: concat_ctx, role: "critic")
+  step s_record_key = agent.run(agent: reviewer, context: clean_ctx, role: "critic", input: {{ {key}: in.note }})
+  outputs {{ verdict: s_record_key }}
+}}
+"#
+    );
+    f.write("hits.afl", &workflow_hits);
+    f.json(&["pkg", "lock", "hits.afl"], 0, None);
+    for verb in ["check", "validate"] {
+        let doc = f.json(&[verb, "hits.afl"], 0, None);
+        assert_eq!(doc["error_count"], 0, "{verb}: {doc}");
+        assert_eq!(doc["warning_count"], 3, "{verb}: {doc}");
+        let diags = doc["diagnostics"].as_array().unwrap();
+        let lines: std::collections::BTreeSet<u64> = diags
+            .iter()
+            .map(|d| {
+                assert_eq!(d["code"], "E0806");
+                assert_eq!(d["severity"], "warning");
+                let line = d["primary_span"]["line"].as_u64().unwrap();
+                assert!(line > 1, "{verb}: span must not be hardcoded 1:1: {d}");
+                line
+            })
+            .collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "{verb}: expected 3 distinct source lines for split_ctx, concat_ctx, and s_record_key: {diags:?}"
+        );
+    }
+
+    // 2. Unused context, Boolean comparison operands, and dynamic gaps between split pieces MUST
+    // NOT emit E0806 false positives.
+    let workflow_clean = format!(
+        r#"afl 1
+workflow preflight_clean {{
+  inputs {{ note: Text }}
+  limits {{ max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }}
+  agent reviewer {{
+    provider: env.personal
+    timeout: 5s
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context unused_dirty {{
+    include: ["{key}"]
+    max_tokens: 1024
+    on_overflow: fail
+  }}
+  context dynamic_gap {{
+    include: ["{p1}", in.note, "{p2}"]
+    max_tokens: 1024
+    on_overflow: fail
+  }}
+  step r1 = agent.run(agent: reviewer, context: dynamic_gap, role: "critic", input: ("{key}" == "other"))
+  step r2 = agent.run(agent: reviewer, context: dynamic_gap, role: "critic", input: ("{key}" == in.note))
+  outputs {{ verdict: r2 }}
+}}
+"#
+    );
+    f.write("clean.afl", &workflow_clean);
+    f.json(&["pkg", "lock", "clean.afl"], 0, None);
+    for verb in ["check", "validate"] {
+        let doc = f.json(&[verb, "clean.afl"], 0, None);
+        assert_eq!(doc["error_count"], 0, "{verb}: {doc}");
+        assert_eq!(
+            doc["warning_count"], 0,
+            "{verb}: expected zero false positives for unused context / bool comparisons / dynamic gap: {doc}"
+        );
+    }
+
+    // 3. Cross-boundary split across `role` and `context.include` triggers E0806 at the call site.
+    let workflow_boundary = format!(
+        r#"afl 1
+workflow preflight_boundary {{
+  limits {{ max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }}
+  agent reviewer {{
+    provider: env.personal
+    timeout: 5s
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context tail_ctx {{
+    include: ["{p2}"]
+    max_tokens: 1024
+    on_overflow: fail
+  }}
+  step cross = agent.run(agent: reviewer, context: tail_ctx, role: "{p1}")
+  outputs {{ verdict: cross }}
+}}
+"#
+    );
+    f.write("boundary.afl", &workflow_boundary);
+    f.json(&["pkg", "lock", "boundary.afl"], 0, None);
+    let boundary_doc = f.json(&["check", "boundary.afl"], 0, None);
+    assert_eq!(boundary_doc["warning_count"], 1, "{boundary_doc}");
+    assert!(
+        boundary_doc["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("`cross`"),
+        "expected cross-boundary warning attributed to `cross`: {boundary_doc}"
+    );
+    assert!(
+        boundary_doc["diagnostics"][0]["primary_span"]["line"]
+            .as_u64()
+            .unwrap()
+            >= 15,
+        "expected span pointing at step `cross`: {boundary_doc}"
+    );
+}

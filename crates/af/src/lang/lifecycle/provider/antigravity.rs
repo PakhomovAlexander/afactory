@@ -63,32 +63,8 @@ pub(crate) fn check_model_effort_pairing(
     Ok(())
 }
 
-fn sanitize_stderr_excerpt(stderr: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(stderr);
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    if af_telemetry::redact::carries_auth_material(line.as_bytes())
-        || af_telemetry::redact::looks_like_credential(line)
-    {
-        return Some("<stderr omitted: matched auth-material filter>".into());
-    }
-    Some(af_telemetry::redact::bounded_cli_line(line))
-}
-
 fn first_schema_error(validator: &jsonschema::Validator, value: &Value) -> Option<String> {
-    let err = validator.iter_errors(value).next()?;
-    let instance_path = err.instance_path().to_string();
-    let path_label = if instance_path.is_empty() {
-        "<root>"
-    } else {
-        instance_path.as_str()
-    };
-    let detail = err.to_string();
-    let safe_detail = if af_telemetry::redact::carries_auth_material(detail.as_bytes()) {
-        "<redacted schema validation detail>".to_string()
-    } else {
-        detail.chars().take(200).collect()
-    };
-    Some(format!("at `{path_label}`: {safe_detail}"))
+    super::format_schema_violation(validator, value)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -251,6 +227,7 @@ impl Configuration {
         let count = bounded_subscription_attempts(
             &pin.program.ir().opcodes,
             id,
+            "AFL Antigravity",
             self.max_attempt_ms,
             self.implementer.is_some(),
         )?;
@@ -606,10 +583,20 @@ impl Antigravity<'_> {
             .or(derived_schema.as_ref())
             .ok_or(Error::InvalidDeclaration)?;
         let schema = serde_json::to_vec(active_schema)?;
-        if prompt.len().saturating_add(schema.len()) > request_limit
-            || af_telemetry::redact::prompt_carries_auth_material(&prompt)
-        {
-            return Err(Error::InvalidArguments.into());
+        let total_request_bytes = prompt.len().saturating_add(schema.len());
+        if total_request_bytes > request_limit {
+            return Err(Error::AgentDiagnostic(format!(
+                "[E_PROMPT_TOO_LARGE] provider `{}` prompt+schema ({total_request_bytes} bytes) exceeded request_limit ({request_limit} bytes)",
+                self.id
+            ))
+            .into());
+        }
+        if af_telemetry::redact::prompt_carries_auth_material(&prompt) {
+            return Err(Error::AgentDiagnostic(format!(
+                "[E_REDACT_AUTH_MATERIAL] provider `{}` prompt matched auth-material redaction filter (content redacted)",
+                self.id
+            ))
+            .into());
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
@@ -958,7 +945,7 @@ impl Antigravity<'_> {
                     .provider_error
                     .as_deref()
                     .map(str::to_owned)
-                    .or_else(|| sanitize_stderr_excerpt(&capture.stderr))
+                    .or_else(|| super::sanitize_cli_stderr(&capture.stderr))
                     .unwrap_or_else(|| "no stderr output".into());
                 return Err(Error::AgentDiagnostic(format!(
                     "[E_PROVIDER_CLI_EXIT] provider `{}` (`agy`) failed ({code_desc}): {detail}",
@@ -1035,6 +1022,7 @@ impl Antigravity<'_> {
                 ))
             })?;
             if af_telemetry::redact::carries_auth_material(reply.as_bytes())
+                || af_telemetry::redact::looks_like_credential(&reply)
                 || value_carries_auth_material(&value)
             {
                 return Err(Error::AgentDiagnostic(format!(
@@ -1138,13 +1126,15 @@ impl Adapter for Antigravity<'_> {
             );
         }
         let mut arguments = call.arguments.clone();
-        context::prepare(
+        context::prepare_for_subscription(
+            self.id,
             self.config.artifact_directory.as_deref(),
             &mut arguments,
             request_limit,
             self.local_git.as_ref(),
         )?;
-        context::append_captured_memory_snapshots(
+        context::append_captured_memory_snapshots_for_subscription(
+            self.id,
             &mut arguments,
             &call.memory_bindings,
             &call.memory_snapshots,
@@ -1915,5 +1905,162 @@ mod tests {
             }
             other => panic!("expected ObservedProviderUsage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn antigravity_readonly_near_limit_inspect_and_oversized_mount_return_e_prompt_too_large() {
+        use afl_engine::storage::FrameKey;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agy_home = dir.path().join("agy-home");
+        fs::create_dir_all(&agy_home).unwrap();
+        fs::set_permissions(&agy_home, fs::Permissions::from_mode(0o700)).unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("note.txt"), "hello-agy").unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+
+        let fake_agy = dir.path().join("fake-agy");
+        let script = "#!/bin/sh\nset -eu\ncat >/dev/null\nprintf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"model\":\"gemini-4-neon-high\"}}'\nprintf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"structured_output\":{\"action\":\"inspect\",\"tool\":\"read_file\",\"path\":\"note.txt\",\"pattern\":null,\"result\":null},\"usage\":{\"input_tokens\":25,\"output_tokens\":15}}}'\n";
+        fs::write(&fake_agy, script).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe_digest = digest(script.as_bytes());
+
+        let result_type = json!({
+            "kind": "record",
+            "value": {"summary": {"kind": "scalar", "value": "Text"}}
+        });
+        let config = Configuration {
+            pin_digest: None,
+            repository: None,
+            allowed_repositories: Default::default(),
+            authority_instance_id: "agy-test".into(),
+            executable: fs::canonicalize(&fake_agy).unwrap(),
+            executable_digest: exe_digest,
+            antigravity_home: fs::canonicalize(&agy_home).unwrap(),
+            credential_ref: "*".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: "high".into(),
+            max_attempts: 4,
+            max_attempt_ms: 30_000,
+            max_input_tokens: 2000,
+            max_output_tokens: 200,
+            max_stream_bytes: 65_536,
+            max_result_bytes: 16_384,
+            result_schema: None,
+            artifact_directory: Some(fs::canonicalize(&artifacts).unwrap()),
+            readonly_workspace: Some(fs::canonicalize(&ws).unwrap()),
+            max_readonly_turns: None,
+            max_request_bytes: Some(2550),
+            implementer: None,
+            allow_user_home: true,
+        };
+        let adapter = Antigravity {
+            id: "agy_ro",
+            config,
+            local_git: None,
+            schema: None,
+            live_grant: None,
+        };
+        let frame = FrameKey::new("fk1:agy-ro").unwrap();
+        let pin = OperationPin {
+            adapter_digest: "sha256:test".into(),
+            authority_instance_id: "agy-test".into(),
+            kind: DispatchKind::Provider,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 20_000,
+            },
+        };
+        let cancel = AtomicBool::new(false);
+        let tools = vec![json!(super::super::readonly_workspace::READ_FILE_TOOL)];
+        let effect = EffectRequest {
+            key: afl_engine::storage::EffectKey {
+                authority_instance_id: "a1".into(),
+                effect_id: "e1".into(),
+            },
+            run_id: "run-1".into(),
+            frame: frame.clone(),
+            idempotency_key: "k1".into(),
+            consumer: afl_engine::storage::ConsumerBinding {
+                op_id: AGENT.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+
+        // 1. Near-limit readonly inspection overflow returns E_PROMPT_TOO_LARGE from
+        // readonly_workspace::dispatch_turns and preserves prior-turn usage.
+        // Using newlines keeps the raw turn-1 prompt under request_limit while the JSON-escaped
+        // arguments + schema exceed request_limit as soon as the inspect result is appended.
+        let filler = "\n".repeat(700);
+        let ro_args = json!({
+            "context": {"max_tokens": 1000, "include": [filler], "mounts": {}}
+        });
+        let ro_call = Call {
+            frame: &frame,
+            operation: AGENT,
+            provider: Some("agy_ro"),
+            arguments: &ro_args,
+            result_type: &result_type,
+            read_only: true,
+            tools: &tools,
+            workspace_access: Some("readonly"),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+            timeout: Duration::from_secs(10),
+            pin: &pin,
+            cancellation: &cancel,
+        };
+        let err = adapter.dispatch_with_usage(&ro_call, &effect).unwrap_err();
+        match err {
+            reducer::Error::ObservedProviderUsage { source, usage } => {
+                assert_eq!(usage.tokens, 40, "prior-turn usage must be retained");
+                assert!(
+                    source.to_string().contains("E_PROMPT_TOO_LARGE")
+                        && source.to_string().contains("readonly inspection"),
+                    "expected readonly_workspace E_PROMPT_TOO_LARGE, got: {source}"
+                );
+            }
+            other => {
+                panic!("expected ObservedProviderUsage with E_PROMPT_TOO_LARGE, got: {other:?}")
+            }
+        }
+
+        // 2. Oversized mounted artifact returns E_PROMPT_TOO_LARGE instead of MountUnavailable.
+        let oversized = vec![b'z'; 3000];
+        let oversized_digest = digest(&oversized);
+        fs::write(
+            artifacts.join(oversized_digest.strip_prefix("sha256:").unwrap()),
+            &oversized,
+        )
+        .unwrap();
+        let mount_args = json!({
+            "context": {
+                "max_tokens": 1000,
+                "include": ["check"],
+                "mounts": {
+                    "big": format!("artifact:{oversized_digest}@text/plain:{}", oversized.len())
+                }
+            }
+        });
+        let mount_call = Call {
+            arguments: &mount_args,
+            tools: &[],
+            workspace_access: None,
+            ..ro_call
+        };
+        let mount_err = adapter
+            .dispatch_with_usage(&mount_call, &effect)
+            .unwrap_err();
+        assert!(
+            mount_err.to_string().contains("E_PROMPT_TOO_LARGE"),
+            "expected E_PROMPT_TOO_LARGE for oversized Antigravity mount: {mount_err}"
+        );
     }
 }

@@ -458,6 +458,12 @@ workflow w {
             "expect_input declares a different PR number.",
             &["Check the observed arguments and expected inputs before changing the fixture."],
         ),
+        "E0806" => (
+            "Static prompt matched auth-material redaction filter",
+            "A literal prompt string in an agent step matches AF's auth-material filter and will be rejected at runtime by native CLI providers with [E_REDACT_AUTH_MATERIAL].",
+            "context.include contains a literal token or login-URL marker substring.",
+            &["Reword static prompt text so it does not include literal auth marker substrings."],
+        ),
         "E0901" => (
             "Feature deferred",
             "The recognized construct or option is unavailable in offline RC1.",
