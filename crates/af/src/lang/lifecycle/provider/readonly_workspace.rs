@@ -172,12 +172,13 @@ where
             if !tracker.can_cover_next_turn(call.pin.ceiling.tokens) {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            let turn =
-                run_turn(arguments.clone(), Some(&turn_schema)).map_err(|error| match error {
-                    // An earlier turn already reached the provider.
-                    reducer::Error::NotDispatched(source) if turn_index > 0 => *source,
-                    error => error,
-                });
+            let turn = match run_turn(arguments.clone(), Some(&turn_schema)) {
+                // An earlier turn already reached the provider.
+                Err(reducer::Error::NotDispatched(source)) if turn_index > 0 => {
+                    return Err(*source);
+                }
+                turn => turn,
+            };
             let reply = tracker.record_turn(turn)?;
             let action = reply
                 .get("action")
