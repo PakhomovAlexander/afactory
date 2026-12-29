@@ -210,6 +210,10 @@ fn launch(
     if context.repository != job.repository {
         return Err(refused(MISMATCH));
     }
+    // The independently provisioned job authenticates the exact input bytes
+    // above. Its authority is rechecked at claim. The ordinary host's
+    // require_inputs_signature rule needs no extra user action on this path,
+    // but a supplied principal proof must still be valid.
     if let Some(signature) = signature {
         pin.trust
             .verify_principal(
@@ -220,8 +224,6 @@ fn launch(
                 inputs.bytes.as_bytes(),
             )
             .map_err(refused)?;
-    } else if host.require_inputs_signature {
-        return Err(refused(MISSING));
     }
     approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
     host.managed = Some(access.clone());

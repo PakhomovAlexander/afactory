@@ -10,7 +10,11 @@ const INPUT: &str = r#"{"count":3}"#;
 impl Fixture {
     fn protected(&self, args: &[&str]) -> Command {
         let mut cmd = self.command(args);
-        cmd.env("AF_TEST_EXECUTION_ROOT", self.dir.path().join("control"));
+        // Like the production /private/etc root, avoid the macOS /var symlink.
+        cmd.env(
+            "AF_TEST_EXECUTION_ROOT",
+            self.dir.path().canonicalize().unwrap().join("control"),
+        );
         cmd
     }
     fn checked(&self, args: &[&str], exit: i32) -> Value {
@@ -98,6 +102,62 @@ credential_ref = "fixture://afl"
             "expires_at_ms":4_070_908_800_000_i64,"required_effects":[]}
     });
     (f, authority)
+}
+
+fn require_signed_inputs(f: &Fixture) {
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "host.toml",
+        &format!("require_inputs_signature = true\n{host}"),
+    );
+}
+
+#[test]
+fn managed_run_and_start_authenticate_exact_inputs_without_user_signing() {
+    for use_start in [false, true] {
+        let (f, doc) = prepared();
+        require_signed_inputs(&f);
+        let pin = doc["job"]["pin_digest"].as_str().unwrap();
+        let start = ["start", pin, "--inputs", "inputs.json", "--job", "job-1"];
+        let args = if use_start { &start } else { RUN };
+        let mut denied = doc.clone();
+        denied["admitted"] = json!(false);
+        f.activate(&denied);
+        assert_eq!(f.checked(args, 3)["code"], "E_OWNER_DENIED");
+
+        f.activate(&doc);
+        // A trailing LF is canonical too, but changes the authorized bytes.
+        f.write("inputs.json", &format!("{INPUT}\n"));
+        assert_eq!(f.checked(args, 1)["code"], "E_SUBJECT_MISMATCH");
+        f.write("inputs.json", INPUT);
+        if use_start {
+            let wrong = sign(&f.starter, b"other inputs");
+            let mut signed = start.to_vec();
+            signed.extend(["--inputs-signature", &wrong]);
+            assert_eq!(f.checked(&signed, 3)["publish"], false);
+        }
+        let root = f.dir.path().join("control");
+        assert_eq!(fs::read_dir(root.join("records")).unwrap().count(), 0);
+        assert!(!root.join("afl/runs.sqlite").exists());
+
+        let completed = f.checked(args, 0);
+        assert_eq!(completed["execution_verified"], true);
+        assert_eq!(completed["outputs"], json!({"value":4}));
+        assert_eq!(f.checked(VERIFY, 0)["run_id"], completed["run_id"]);
+    }
+}
+
+#[test]
+fn ordinary_start_still_requires_a_signature_when_configured() {
+    let f = Fixture::new();
+    require_signed_inputs(&f);
+    let pin = f.pin(SIMPLE, false);
+    f.write("inputs.json", INPUT);
+    let mut start = vec!["start", &pin, "--inputs", "inputs.json"];
+    f.json(&start, 3, None);
+    let signature = sign(&f.starter, INPUT.as_bytes());
+    start.extend(["--inputs-signature", &signature]);
+    assert_eq!(f.json(&start, 0, None)["status"], "succeeded");
 }
 
 #[test]
@@ -299,6 +359,77 @@ fn a_signature_never_substitutes_for_missing_required_work() {
     assert_eq!(check["requirements_met"], false);
     assert_eq!(check["publish"], false);
     assert!(check.get("outputs").is_none());
+}
+
+#[test]
+fn interrupted_claim_spends_both_identifiers_before_staging_inputs() {
+    for point in ["reserved", "created", "synced"] {
+        let (f, mut doc) = prepared();
+        f.activate(&doc);
+        let interrupted = f
+            .protected(RUN)
+            .env("AF_TEST_AFL_INTERRUPT_CLAIM", point)
+            .output()
+            .unwrap();
+        assert_eq!(interrupted.status.code(), Some(86), "{point}");
+        let root = f.dir.path().join("control");
+        let dir = root.join("records/job-1");
+        assert_eq!(dir.exists(), point != "reserved");
+        assert!(!dir.join("claim").exists());
+        assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+
+        // A new job cannot reuse the challenge. A new challenge cannot
+        // reuse the job either, even before the job directory exists.
+        doc["job"]["job_id"] = json!("job-2");
+        f.activate(&doc);
+        assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+        assert!(!root.join("records/job-2").exists());
+        doc["job"]["job_id"] = json!("job-1");
+        doc["job"]["challenge"] = json!(digest(b"fresh"));
+        f.activate(&doc);
+        assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+        assert!(!root.join("afl/runs.sqlite").exists());
+        assert!(
+            !root
+                .join("afl")
+                .join(format!(
+                    "inputs-{}",
+                    digest_name(&digest(INPUT.as_bytes())).unwrap()
+                ))
+                .exists()
+        );
+
+        // Neither rejected combination should consume the fresh pair.
+        doc["job"]["job_id"] = json!("job-2");
+        f.activate(&doc);
+        assert_eq!(f.checked(RUN, 0)["execution_verified"], true);
+    }
+}
+
+#[test]
+fn a_missing_claim_index_cannot_reset_a_populated_host() {
+    let (f, mut doc) = prepared();
+    f.activate(&doc);
+    assert_eq!(f.checked(RUN, 0)["execution_verified"], true);
+    let root = f.dir.path().join("control");
+    let index = root.join("records/.claims.sqlite");
+    fs::rename(&index, root.join("unavailable")).unwrap();
+    doc["job"]["job_id"] = json!("job-2");
+    f.activate(&doc);
+    assert_eq!(
+        f.checked(RUN, 3)["code"],
+        "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+    );
+    assert!(!index.exists());
+    assert!(!root.join("records/job-2").exists());
+    // An empty replacement is not a fresh installation either.
+    fs::File::create(&index).unwrap();
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        f.checked(RUN, 3)["code"],
+        "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+    );
+    assert!(!root.join("records/job-2").exists());
 }
 
 #[test]

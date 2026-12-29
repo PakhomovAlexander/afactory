@@ -29,7 +29,7 @@ impl Store {
         {
             let mut query = tx.prepare(
                 "SELECT e.frame_key, e.op_id, e.effect_id, e.args_jcs, e.result, c.checkpoint,
-                        a.usage_reported, a.tokens
+                        a.usage_reported
                  FROM effects e
                  JOIN operation_attempts a USING (run_id, authority_id, effect_id)
                  JOIN checkpoints c USING (run_id, frame_key)
@@ -58,9 +58,8 @@ impl Store {
                 {
                     return Err(Error::Invalid("unsupported execution effect"));
                 }
-                if operation == "@std/agent@1.run@1"
-                    && (!row.get::<_, bool>(6)? || row.get::<_, i64>(7)? <= 0)
-                {
+                // The token count starts at the reservation and can settle to zero.
+                if operation == "@std/agent@1.run@1" && !row.get::<_, bool>(6)? {
                     return Err(Error::Missing("provider usage"));
                 }
                 let args: Vec<u8> = row.get(3)?;
@@ -282,6 +281,26 @@ mod tests {
             .record_reconciliation(&partial, &storage::EffectState::Ambiguous)
             .unwrap();
         assert!(store.execution_evidence(&run.run_id).is_err());
+    }
+
+    #[test]
+    fn provider_evidence_distinguishes_reported_zero_from_missing_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, run) = admitted(&dir);
+        let zero = reserve(&mut store, &run, AGENT, "zero");
+        assert!(store.claim_operation_launch(&zero.key, None).unwrap());
+        settle(&mut store, &zero, Some(Allowance { tokens: 0, ..USAGE }));
+        let evidence = store.execution_evidence(&run.run_id).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].frame, "fk1:zero");
+
+        let missing = reserve(&mut store, &run, AGENT, "missing");
+        assert!(store.claim_operation_launch(&missing.key, None).unwrap());
+        settle(&mut store, &missing, None);
+        assert!(matches!(
+            store.execution_evidence(&run.run_id),
+            Err(Error::Missing("provider usage"))
+        ));
     }
 
     #[test]

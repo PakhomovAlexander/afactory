@@ -1,6 +1,6 @@
 # Protected AFL execution on one host
 
-**Local implementation, pending AF verification and platform qualification.**
+**Local implementation. Platform qualification is required before deployment.**
 This is a service contract for an isolated worker. It does not provision a host,
 change an existing installation or grant permission to execute a job.
 [Design decision](adr/2026-12-29-attest-admitted-afl-execution.md)
@@ -42,6 +42,12 @@ and an already installed, signed, safe Pin. Either `--job` or enrollment selects
 the protected path. An explicit job without a service fails closed. An unenrolled
 host retains existing authoring and ordinary run behavior. An ordinary run has no
 protected execution proof. A protected consumer must always require one.
+
+On a managed host, the independently provisioned job authorizes the exact
+input bytes. AFactory checks their digest and canonical encoding before
+claiming the job. Neither managed entry point needs the requester to sign.
+A signature supplied to managed `start` must still verify. The ordinary
+`start` path continues to enforce the host's `require_inputs_signature` setting.
 
 A successful managed run returns `afl/verified-result@1`. The result bytes are
 canonical JSON of the terminal outputs, excluding the CLI wrapper and any
@@ -111,12 +117,18 @@ a shared account or untrusted processes under either UID is ineligible.
   exact set without depending on parallel completion order. Unknown
   data-dependent requests cannot be admitted through a wildcard.
 - The runner owns the private `afl/` directory containing the Pin and Store.
-  It consumes the job ID and challenge by exclusive directory creation in
-  `records/`, then persists the claim before staging inputs. Interrupted
-  claims remain spent. The runner checks authorization at dispatch and
-  completion. It records only successful native output and a completion
+  It spends the job ID and challenge together in a single durable insert in
+  `records/.claims.sqlite`. Each column is unique. The runner initializes
+  this private index in an empty records directory. Preserve it and its
+  journal across restarts. Only after the insert commits does the runner
+  create the job directory and persist the claim before staging inputs.
+  Interruption after the insert leaves both identifiers spent. The runner
+  checks authorization at dispatch and completion. It records only
+  successful native output and a completion
   manifest derived from a consistent Store snapshot. Missing checkpoints,
   unmetered provider calls and partial attempts cannot yield usable evidence.
+  An explicit report of zero tokens is valid usage evidence. A missing
+  report still prevents issuance.
 - A service manager supplies `issuer.sock` and starts the same trusted binary
   with the internal `--afl-execution-issuer` switch and a connected Unix socket
   on standard input. The runner sends a preflight or seal signal and the

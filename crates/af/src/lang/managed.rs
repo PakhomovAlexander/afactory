@@ -278,22 +278,19 @@ impl Access {
         self.recheck()?;
         let dir = self.directory()?;
         let parent = dir.parent().ok_or(INVALID)?;
-        let nonce = parent.join(format!(
-            ".challenge-{}",
-            self.job.challenge.strip_prefix("sha256:").ok_or(INVALID)?
-        ));
-        for path in [&dir, &nonce] {
-            fs::DirBuilder::new()
-                .mode(0o750)
-                .create(path)
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::AlreadyExists => "E_ADMISSION_USED",
-                    _ => UNAVAILABLE,
-                })?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o750))
-                .map_err(|_| UNAVAILABLE)?;
-        }
+        consume_admission(parent, &self.job.job_id, &self.job.challenge)?;
+        #[cfg(test)]
+        interrupt_claim("reserved");
+        fs::DirBuilder::new()
+            .mode(0o750)
+            .create(&dir)
+            .map_err(|_| UNAVAILABLE)?;
+        #[cfg(test)]
+        interrupt_claim("created");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).map_err(|_| UNAVAILABLE)?;
         sync_directory(parent)?;
+        #[cfg(test)]
+        interrupt_claim("synced");
         let bytes =
             serde_json::to_vec(&(&self.job, run_id, self.generation)).map_err(|_| INVALID)?;
         publish(&dir, "claim", &bytes)?;
@@ -386,6 +383,68 @@ impl Access {
             verified.run_id().into(),
             serde_json::from_slice(&result).map_err(|_| MISMATCH)?,
         ))
+    }
+}
+
+/// One atomic insert spends both identifiers. Never derive whether either is
+/// free from the presence of a job directory or a later completion record.
+fn consume_admission(records: &Path, job: &str, challenge: &str) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let path = records.join(".claims.sqlite");
+    // Serialize first use. A missing or empty index among existing records
+    // must never be mistaken for a fresh installation.
+    let directory = File::open(records).map_err(|_| UNAVAILABLE)?;
+    fs2::FileExt::lock_exclusive(&directory).map_err(|_| UNAVAILABLE)?;
+    let fresh = fs::read_dir(records)
+        .map_err(|_| UNAVAILABLE)?
+        .next()
+        .is_none();
+    if fresh {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| UNAVAILABLE)?;
+    }
+    let meta = fs::symlink_metadata(&path).map_err(|_| UNAVAILABLE)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(UNAVAILABLE);
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;")
+        .map_err(|_| UNAVAILABLE)?;
+    if fresh {
+        db.execute_batch(
+            "CREATE TABLE spent (job TEXT PRIMARY KEY, challenge TEXT NOT NULL UNIQUE) STRICT;",
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        directory.sync_all().map_err(|_| UNAVAILABLE)?;
+    }
+    drop(directory);
+    match db.execute(
+        "INSERT INTO spent(job, challenge) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+        (job, challenge),
+    ) {
+        Ok(1) => sync_directory(records),
+        Ok(0) => Err("E_ADMISSION_USED"),
+        _ => Err(UNAVAILABLE),
+    }
+}
+
+#[cfg(test)]
+fn interrupt_claim(point: &str) {
+    if std::env::var("AF_TEST_AFL_INTERRUPT_CLAIM").as_deref() == Ok(point) {
+        std::process::exit(86);
     }
 }
 

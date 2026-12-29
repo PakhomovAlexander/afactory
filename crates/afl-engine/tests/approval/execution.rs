@@ -2244,7 +2244,7 @@ fn authorize_dispatch_denies_provider_after_claim_without_sending() {
 fn execution_evidence_matches_the_metered_reducer_dispatches() {
     struct RecordingProvider {
         calls: RefCell<Vec<EffectRequest>>,
-        report_usage: bool,
+        report_second_usage: bool,
     }
     impl Adapter for RecordingProvider {
         fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
@@ -2260,10 +2260,16 @@ fn execution_evidence_matches_the_metered_reducer_dispatches() {
             call: &Call<'_>,
             effect: &EffectRequest,
         ) -> Result<(Value, Option<Allowance>)> {
-            Ok((
-                self.dispatch(call, effect)?,
-                self.report_usage.then_some(call.pin.ceiling),
-            ))
+            // Vary only the second report between explicit zero and missing.
+            let usage = if call.frame.as_str() == "fk1:second" {
+                self.report_second_usage.then_some(Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                })
+            } else {
+                Some(call.pin.ceiling)
+            };
+            Ok((self.dispatch(call, effect)?, usage))
         }
     }
 
@@ -2276,10 +2282,10 @@ fn execution_evidence_matches_the_metered_reducer_dispatches() {
     let program = pinned(path, Some(PROVIDER_SOURCE));
     fs::write(path.join("trust.toml"), Fixture::new().trust_document()).unwrap();
     let (inputs, policy) = bindings(PROVIDER);
-    for report_usage in [true, false] {
+    for report_second_usage in [true, false] {
         let adapter = RecordingProvider {
             calls: RefCell::default(),
-            report_usage,
+            report_second_usage,
         };
         let mut host = TestHost::new(path, &pin, "provider");
         host.recording_provider = Some(&adapter);
@@ -2288,7 +2294,7 @@ fn execution_evidence_matches_the_metered_reducer_dispatches() {
         let context = program
             .execution_context(context, &inputs, &policy, &pin)
             .unwrap();
-        let db = path.join(format!("metered-{report_usage}.sqlite"));
+        let db = path.join(format!("metered-{report_second_usage}.sqlite"));
         let mut store = Store::create(&db).unwrap();
         approval::admit_local_actor(
             &mut store,
@@ -2310,7 +2316,7 @@ fn execution_evidence_matches_the_metered_reducer_dispatches() {
             .execution_evidence(&context.run_id);
         let calls = adapter.calls.borrow();
         assert_eq!(calls.len(), 2);
-        if !report_usage {
+        if !report_second_usage {
             assert!(matches!(
                 evidence,
                 Err(StoreError::Missing("provider usage"))
