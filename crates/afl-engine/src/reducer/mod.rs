@@ -542,6 +542,7 @@ impl Program {
                             &state,
                             &mut journal,
                         );
+                        // A hook body registers no hooks (see `block`), so only this hook is left.
                         journal.as_mut().expect("run journal").drain_hooks.clear();
                         (frame, start, result)
                     } else if !entry.drain_hooks.is_empty() {

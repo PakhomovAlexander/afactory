@@ -659,7 +659,7 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
             Pending::DeniedWithQuorum => {
                 assert_eq!(
                     outcome.unwrap(),
-                    Outcome::Cancelled(approval::DECLINED.into())
+                    Outcome::Cancelled("Merge declined".into())
                 );
                 assert_eq!(status, DecisionStatus::Denied);
             }

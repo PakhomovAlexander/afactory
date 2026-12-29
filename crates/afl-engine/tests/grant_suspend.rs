@@ -985,6 +985,9 @@ workflow grant_shape_wf {
     max_wall: 1h
     max_cost_usd: 1
   }
+  hook alert on_exhaust(target: tag_grant) for grant_shape_wf {
+    step sent = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 30s)
+  }
   obligation finish(on: always) {
     step settle = call notify.send@1(recipient: policy.owners, message: "obligation_settled", timeout: 30s)
   }
@@ -995,9 +998,9 @@ workflow grant_shape_wf {
     max_sends: 1
     expires: 30m
   }
-  step alert = call notify.send@1(recipient: policy.owners, message: "before_tag", timeout: 30s)
-  step tag = call git.tag@1(repo: in.repo, sha: wt.base_sha, grant: tag_grant, timeout: 1m)
-  outputs { commit: tag.commit_sha }
+  step first = call git.tag@1(repo: in.repo, sha: wt.base_sha, grant: tag_grant, timeout: 1m)
+  step second = call git.tag@1(repo: in.repo, sha: first.commit_sha, grant: tag_grant, timeout: 1m)
+  outputs { commit: second.commit_sha }
 }
 "#;
     let program = compile(dir.path(), source);
@@ -1013,7 +1016,7 @@ workflow grant_shape_wf {
     );
     let inputs = json!({ "repo": REPO });
 
-    // Stop after the grant was issued and before the call that uses it.
+    // Stop in the exhaust hook of the second call, which reads the grant again after a resume.
     host.adapter.fail_notify.store(true, Ordering::SeqCst);
     resume_suspend_workflow(&program, &mut store, &run, &host, &inputs).unwrap_err();
     let changed = rusqlite::Connection::open(&path)
@@ -1033,7 +1036,7 @@ workflow grant_shape_wf {
 }
 
 #[test]
-fn a_drain_hook_registered_by_a_drain_hook_runs_once() {
+fn a_drain_hook_in_the_body_of_a_drain_hook_is_not_registered() {
     let dir = tempdir().unwrap();
     let source = r#"afl 1
 import "@std/notify@1" as notify
@@ -1044,6 +1047,7 @@ workflow nested_drain_wf {
     max_wall: 10m
     max_cost_usd: 1
   }
+  // Hooks do not nest: a hook body runs its steps and registers no other hook.
   hook outer on_drain() for nested_drain_wf {
     hook inner on_drain() for nested_drain_wf {
       step alert = call notify.send@1(recipient: policy.owners, message: "inner", timeout: 30s)
@@ -1070,7 +1074,7 @@ workflow nested_drain_wf {
     assert_eq!(outcome, RunOutcome::Succeeded(json!({ "done": true })));
     assert_eq!(
         host.adapter.notify_messages.borrow().as_slice(),
-        &["outer", "second", "inner"]
+        &["outer", "second"]
     );
 }
 
