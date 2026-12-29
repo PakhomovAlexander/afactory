@@ -2425,6 +2425,11 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
                 .record_checkpoint("source", &effect.frame, bytes)
                 .unwrap();
         }
+        if case == "wrong-authority" {
+            // A recorded teardown failure must not hide the effect or drop the fence.
+            let frame = FrameKey::new(afl_engine::reducer::TEARDOWN_FAILURE_FRAME).unwrap();
+            store.record_checkpoint("source", &frame, b"{}").unwrap();
+        }
         drop(store);
         let mut store = Store::open(dir.path().join("afl-store.sqlite")).unwrap();
         let input = VerificationInput {

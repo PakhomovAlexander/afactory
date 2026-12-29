@@ -876,6 +876,9 @@ fn prepare_inner(
     if let Some(current) = recover(store, prepared.clone())? {
         return Ok(current);
     }
+    if store.checkpoint(&spec.run_id, &spec.frame)?.is_some() {
+        return Err(crate::storage::Error::Conflict("decision checkpoint").into());
+    }
     if spec.expires_at_ms <= admission.now_ms {
         return Err(Error::Expired);
     }

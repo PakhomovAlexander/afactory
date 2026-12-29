@@ -667,6 +667,56 @@ fn check_open_preparation(relative: bool) {
 }
 
 #[test]
+fn publication_reports_a_committed_expiry_before_reading_the_moved_base() {
+    let directory = tempdir().unwrap();
+    let setup = setup(directory.path());
+    let mut store = Store::create(directory.path().join("store")).unwrap();
+    let mut service = setup.service();
+    let frame = FrameKey::new("fk1:open").unwrap();
+    let gate = FrameKey::new("fk1:gate").unwrap();
+    let publication = setup.open(&frame, &gate);
+    let ttl_ms = 60_000;
+    let spec = publication_spec(&setup, &mut store, false, ttl_ms);
+    // Another process expired the decision and committed this checkpoint.
+    store
+        .record_checkpoint(&spec.run_id, &spec.frame, b"{}")
+        .unwrap();
+    git(
+        directory.path(),
+        &["update-ref", "refs/heads/main", "candidate^"],
+    );
+    let sample = || {
+        Ok(LiveAdmission {
+            trust: &setup.trust,
+            revoked: BTreeSet::new(),
+            now_ms: NOW,
+            observed_utc_ms: NOW,
+        })
+    };
+    let mut remote = GitHub::new(REPO, &mut service);
+    let relative = publication.prepare_relative(
+        &mut store,
+        spec.clone(),
+        &mut remote,
+        ttl_ms,
+        false,
+        &PublicationTiming::new(&sample, None),
+    );
+    let absolute = publication.prepare(&mut store, spec, &setup.admission(), &mut remote);
+    for result in [relative, absolute] {
+        assert!(
+            matches!(
+                result,
+                Err(PublicationError::Approval(Error::Store(
+                    afl_engine::storage::Error::Conflict("decision checkpoint")
+                )))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn publication_checks_live_binding_before_expiry_without_a_vote() {
     let directory = tempdir().unwrap();
     let setup = setup(directory.path());
