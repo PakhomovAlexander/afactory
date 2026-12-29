@@ -18,3 +18,4 @@
 - Refuse an AFL migration to a program with a cleanup where the engine cannot run it.
 - Keep the user grant of an AFL run reserved until its teardown has finished, so a denied run can be resumed.
 - Keep an AFL run resumable when required checks are unmet, or the pull request changed, while its merge approval is pending.
+- Keep an AFL run resumable when a stored publication record has an unsupported format, or a host tool or directory cannot be checked.
