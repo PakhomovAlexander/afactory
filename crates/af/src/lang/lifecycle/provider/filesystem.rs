@@ -566,11 +566,129 @@ fn parse_broker_usage_settlement(
     Some(tot)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) struct ScopedUpstreamHeader {
+    pub(super) upstream_host: String,
+    pub(super) name: String,
+    pub(super) value: String,
+}
+
+pub(super) fn is_valid_header_value(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Headers unconditionally reserved by the host broker in mediated mode and never forwarded
+/// from the untrusted sandbox process, even if the host does not supply a replacement.
+#[cfg(any(target_os = "linux", test))]
+const BROKER_RESERVED_INCOMING_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "authorization",
+    "x-goog-api-key",
+    "x-api-key",
+    "chatgpt-account-id",
+];
+
+#[cfg(any(target_os = "linux", test))]
+fn build_mediated_upstream_headers(
+    forward_headers: &[(String, String)],
+    connection_nominated: &[String],
+    upstream_host: &str,
+    extra_upstream_headers: &[ScopedUpstreamHeader],
+    auth_scheme: &str,
+    real_bearer_token: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let mut hdr_map = serde_json::Map::new();
+    for (k, v) in forward_headers {
+        let trimmed_k = k.trim();
+        let k_lower = trimmed_k.to_ascii_lowercase();
+        if BROKER_RESERVED_INCOMING_HEADERS.contains(&k_lower.as_str()) {
+            continue;
+        }
+        if connection_nominated
+            .iter()
+            .any(|nom| nom.eq_ignore_ascii_case(&k_lower))
+        {
+            continue;
+        }
+        if extra_upstream_headers
+            .iter()
+            .any(|eh| eh.name.eq_ignore_ascii_case(&k_lower))
+        {
+            continue;
+        }
+        if !is_valid_header_name(trimmed_k) || !is_valid_header_value(v) {
+            continue;
+        }
+        hdr_map.insert(trimmed_k.to_owned(), Value::String(v.clone()));
+    }
+    for eh in extra_upstream_headers {
+        if eh.upstream_host.eq_ignore_ascii_case(upstream_host)
+            && is_valid_header_name(&eh.name)
+            && is_valid_header_value(&eh.value)
+        {
+            hdr_map.insert(eh.name.clone(), Value::String(eh.value.clone()));
+        }
+    }
+    if let Some(real_token) = real_bearer_token
+        && is_valid_header_value(real_token)
+    {
+        match auth_scheme {
+            "Authorization" => {
+                hdr_map.insert(
+                    "Authorization".into(),
+                    Value::String(format!("Bearer {real_token}")),
+                );
+            }
+            header_name => {
+                hdr_map.insert(header_name.into(), Value::String(real_token.to_owned()));
+            }
+        }
+    }
+    hdr_map
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct CredentialMediation<'a> {
     pub(super) host_secret_path: &'a Path,
     pub(super) placeholder_token: String,
     pub(super) real_bearer_token: Option<String>,
+    pub(super) extra_upstream_headers: Vec<ScopedUpstreamHeader>,
     pub(super) allowed_routes: &'a [MediatedRoute],
     pub(super) max_requests: usize,
     pub(super) max_total_bytes: usize,
@@ -606,6 +724,10 @@ pub(super) struct NativeCliConfinement<'a> {
     pub(super) rw_binds: &'a [&'a Path],
     pub(super) env_vars: &'a [(&'a str, &'a std::ffi::OsStr)],
     pub(super) allowed_egress_hosts: &'a [&'a str],
+    /// Dedicated `(flag, template)` pairs whose value receives `{proxy_url}` substitution
+    /// inside the loopback egress bridge and is inserted right after `program`, never rewriting
+    /// unrelated CLI arguments or paths.
+    pub(super) proxy_url_args: &'a [(&'a str, &'a str)],
     pub(super) credential_mediation: Option<CredentialMediation<'a>>,
 }
 
@@ -851,6 +973,7 @@ fn read_and_verify_tls_client_hello(
 struct ProxyMediationConfig {
     placeholder_token: String,
     real_bearer_token: Option<String>,
+    extra_upstream_headers: Vec<ScopedUpstreamHeader>,
     allowed_routes: Vec<MediatedRoute>,
     max_requests: usize,
     max_total_bytes: usize,
@@ -976,6 +1099,7 @@ fn handle_mediated_http_request(
     let mut auth_header: Option<&'static str> = None;
     let mut content_length: usize = 0;
     let mut forward_headers: Vec<(String, String)> = Vec::new();
+    let mut connection_nominated: Vec<String> = Vec::new();
     for line in header_text.lines().skip(1) {
         if line.is_empty() {
             break;
@@ -1018,10 +1142,13 @@ fn handle_mediated_http_request(
             }
             continue;
         }
-        if matches!(
-            key_lower.as_str(),
-            "host" | "connection" | "proxy-connection" | "transfer-encoding"
-        ) {
+        if key_lower == "connection" {
+            for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                connection_nominated.push(token.to_ascii_lowercase());
+            }
+            continue;
+        }
+        if BROKER_RESERVED_INCOMING_HEADERS.contains(&key_lower.as_str()) {
             continue;
         }
         forward_headers.push((k.trim().to_owned(), val.to_owned()));
@@ -1101,23 +1228,14 @@ fn handle_mediated_http_request(
     // Forward strictly on the host side over verified HTTPS (system CAs + hostname check,
     // no redirects). Pass request metadata + real bearer token ONLY over a private inherited
     // stdin pipe (NEVER in argv or environment variables), with bounded response bytes & deadline.
-    let mut hdr_map = serde_json::Map::new();
-    for (k, v) in forward_headers {
-        hdr_map.insert(k, Value::String(v));
-    }
-    if let Some(real_token) = &mediation.real_bearer_token {
-        match auth_scheme {
-            "Authorization" => {
-                hdr_map.insert(
-                    "Authorization".into(),
-                    Value::String(format!("Bearer {real_token}")),
-                );
-            }
-            header_name => {
-                hdr_map.insert(header_name.into(), Value::String(real_token.clone()));
-            }
-        }
-    }
+    let hdr_map = build_mediated_upstream_headers(
+        &forward_headers,
+        &connection_nominated,
+        upstream_host,
+        &mediation.extra_upstream_headers,
+        auth_scheme,
+        mediation.real_bearer_token.as_deref(),
+    );
     let now = Instant::now();
     if mediation.stop.load(Ordering::SeqCst) || now >= mediation.deadline {
         let _ = client.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n");
@@ -1650,6 +1768,7 @@ impl EgressAllowlistProxy {
         let mediation_cfg = mediation.map(|m| ProxyMediationConfig {
             placeholder_token: m.placeholder_token.clone(),
             real_bearer_token: m.real_bearer_token.clone(),
+            extra_upstream_headers: m.extra_upstream_headers.clone(),
             allowed_routes: m.allowed_routes.to_vec(),
             max_requests: m.max_requests.max(1),
             max_total_bytes: m.max_total_bytes.max(1024),
@@ -1735,11 +1854,14 @@ impl EgressAllowlistProxy {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const EGRESS_BRIDGE_SCRIPT: &str = r#"import os, signal, socket, subprocess, sys, threading
 
 sock_path = sys.argv[1]
-target = sys.argv[2:]
+proxy_arg_pairs = int(sys.argv[2])
+pair_end = 3 + 2 * proxy_arg_pairs
+raw_pairs = sys.argv[3:pair_end]
+target = sys.argv[pair_end:]
 
 def pump(src, dst):
     try:
@@ -1803,7 +1925,12 @@ env["GEMINI_API_BASE_URL"] = proxy_url
 env["NO_PROXY"] = "127.0.0.1,localhost"
 env["no_proxy"] = "127.0.0.1,localhost"
 
-proc = subprocess.Popen(target, env=env)
+injected = []
+for idx in range(0, len(raw_pairs), 2):
+    injected.append(raw_pairs[idx])
+    injected.append(raw_pairs[idx + 1].replace("{proxy_url}", proxy_url))
+resolved_target = [target[0]] + injected + target[1:]
+proc = subprocess.Popen(resolved_target, env=env)
 def forward(sig, _frame):
     try:
         proc.send_signal(sig)
@@ -2433,7 +2560,11 @@ pub(super) fn build_native_cli_confined_command(
             .arg(python3)
             .arg(&bridge_path)
             .arg(&egress_proxy.socket_path)
-            .arg(program);
+            .arg(confinement.proxy_url_args.len().to_string());
+        for (flag, template) in confinement.proxy_url_args {
+            cmd.arg(flag).arg(template);
+        }
+        cmd.arg(program);
         Ok(ConfinedNativeCli {
             command: cmd,
             _egress_proxy: egress_proxy,
@@ -3607,10 +3738,12 @@ mod tests {
             rw_binds: &rw_binds,
             env_vars: &env_vars,
             allowed_egress_hosts: &["api.openai.com", "chatgpt.com"],
+            proxy_url_args: &[],
             credential_mediation: Some(CredentialMediation {
                 host_secret_path: &persistent_auth,
                 placeholder_token: random_nonce.clone(),
                 real_bearer_token: Some("SYNTHETIC-PERSISTENT-PROFILE-SECRET-42".into()),
+                extra_upstream_headers: Vec::new(),
                 allowed_routes: &[
                     MediatedRoute {
                         method: "POST",
@@ -4595,5 +4728,161 @@ for bad_req in (
                 || err.to_string().contains("corrupt"),
             "err: {err}"
         );
+    }
+
+    #[test]
+    fn mediated_upstream_headers_strip_account_id_scope_host_and_filter_controls() {
+        let sandbox_headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("ChatGPT-Account-Id".into(), "forged-sandbox-acct".into()),
+            (
+                "chatgpt-account-id".into(),
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+            ("Authorization".into(), "Bearer forged".into()),
+            ("x-api-key".into(), "forged-api-key".into()),
+            ("x-goog-api-key".into(), "forged-goog-key".into()),
+            ("Keep-Alive".into(), "timeout=5".into()),
+            ("X-Custom-Hop".into(), "should-strip".into()),
+            ("X-Crlf-Header".into(), "bad\r\nX-Injected: evil".into()),
+            ("X-Safe".into(), "ok-value".into()),
+        ];
+        let nominated = vec!["x-custom-hop".to_owned()];
+
+        // 1. Even with NO host extra_upstream_headers, sandbox chatgpt-account-id and all
+        //    reserved/hop-by-hop/control-char headers MUST be stripped.
+        let hdrs_no_extra = build_mediated_upstream_headers(
+            &sandbox_headers,
+            &nominated,
+            "chatgpt.com",
+            &[],
+            "Authorization",
+            Some("real-host-token"),
+        );
+        assert!(
+            !hdrs_no_extra
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("chatgpt-account-id")),
+            "sandbox chatgpt-account-id must be stripped even when host provides none: {hdrs_no_extra:?}"
+        );
+        assert_eq!(
+            hdrs_no_extra.get("Authorization").and_then(Value::as_str),
+            Some("Bearer real-host-token")
+        );
+        assert!(!hdrs_no_extra.contains_key("x-api-key"));
+        assert!(!hdrs_no_extra.contains_key("x-goog-api-key"));
+        assert!(!hdrs_no_extra.contains_key("Keep-Alive"));
+        assert!(!hdrs_no_extra.contains_key("X-Custom-Hop"));
+        assert!(!hdrs_no_extra.contains_key("X-Crlf-Header"));
+        assert_eq!(
+            hdrs_no_extra.get("X-Safe").and_then(Value::as_str),
+            Some("ok-value")
+        );
+
+        // 2. Host chatgpt-account-id scoped to chatgpt.com is injected on chatgpt.com,
+        //    and NEVER leaked to api.openai.com; host values with control chars are filtered out.
+        let scoped_headers = vec![
+            ScopedUpstreamHeader {
+                upstream_host: "chatgpt.com".into(),
+                name: "chatgpt-account-id".into(),
+                value: "real-host-acct-123".into(),
+            },
+            ScopedUpstreamHeader {
+                upstream_host: "chatgpt.com".into(),
+                name: "x-bad-control".into(),
+                value: "evil\nvalue".into(),
+            },
+        ];
+        let hdrs_chatgpt = build_mediated_upstream_headers(
+            &sandbox_headers,
+            &nominated,
+            "chatgpt.com",
+            &scoped_headers,
+            "Authorization",
+            Some("real-host-token"),
+        );
+        assert_eq!(
+            hdrs_chatgpt
+                .get("chatgpt-account-id")
+                .and_then(Value::as_str),
+            Some("real-host-acct-123")
+        );
+        assert!(!hdrs_chatgpt.contains_key("x-bad-control"));
+
+        let hdrs_openai = build_mediated_upstream_headers(
+            &sandbox_headers,
+            &nominated,
+            "api.openai.com",
+            &scoped_headers,
+            "Authorization",
+            Some("real-host-token"),
+        );
+        assert!(
+            !hdrs_openai
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("chatgpt-account-id")),
+            "chatgpt-account-id must not leak to api.openai.com: {hdrs_openai:?}"
+        );
+    }
+
+    #[test]
+    fn egress_bridge_script_substitutes_only_dedicated_proxy_url_args() {
+        let Some(python3) = ["/usr/bin/python3", "/opt/homebrew/bin/python3"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bridge_path = dir.path().join("bridge.py");
+        fs::write(&bridge_path, EGRESS_BRIDGE_SCRIPT).unwrap();
+
+        // Create a directory literally named AF_MEDIATED_PROXY_URL to prove unrelated paths
+        // and CLI arguments (including executable and schema paths) are NEVER rewritten.
+        let tricky_dir = dir.path().join("AF_MEDIATED_PROXY_URL");
+        fs::create_dir(&tricky_dir).unwrap();
+        let fake_cli = tricky_dir.join("codex-fake");
+        fs::write(
+            &fake_cli,
+            format!("#!{python3}\nimport json, sys\nprint(json.dumps(sys.argv))\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let schema_arg = tricky_dir.join("schema.json");
+        let dummy_sock = dir.path().join("dummy.sock");
+
+        let output = std::process::Command::new(python3)
+            .arg(&bridge_path)
+            .arg(&dummy_sock)
+            .arg("1")
+            .arg("-c")
+            .arg("model_providers.af_broker.base_url=\"{proxy_url}/backend-api/codex\"")
+            .arg(&fake_cli)
+            .arg("--output-schema")
+            .arg(&schema_arg)
+            .arg("literal-{proxy_url}-untouched")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "bridge failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let argv: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(argv[0], fake_cli.to_string_lossy());
+        assert_eq!(argv[1], "-c");
+        assert!(
+            argv[2].starts_with("model_providers.af_broker.base_url=\"http://127.0.0.1:")
+                && argv[2].ends_with("/backend-api/codex\""),
+            "dedicated base_url arg must expand proxy_url: {}",
+            argv[2]
+        );
+        assert_eq!(argv[3], "--output-schema");
+        assert_eq!(argv[4], schema_arg.to_string_lossy());
+        assert_eq!(argv[5], "literal-{proxy_url}-untouched");
     }
 }

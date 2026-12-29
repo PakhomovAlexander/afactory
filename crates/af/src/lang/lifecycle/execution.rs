@@ -136,6 +136,11 @@ impl Configuration {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn provider_config(&self, id: &str) -> Option<&provider::Configuration> {
+        self.providers.get(id)
+    }
+
     pub(super) fn antigravity_explicit(
         &self,
         alias: &str,
@@ -200,7 +205,8 @@ pub(super) struct ConnectorConfiguration {
     pub(super) repositories: BTreeSet<String>,
     pub(super) protocol: Protocol,
     pub(super) operation: ToolDescriptor,
-    pub(super) result_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) result_schema: Option<Value>,
     pub(super) ceiling: Allowance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) clock_contract: Option<ClockContract>,
@@ -453,6 +459,7 @@ impl ConnectorConfiguration {
                 EffectClass::Pure | EffectClass::ReadOnly
             )
             || self.authority_instance_id.is_empty()
+            || !self.result_schema.as_ref().is_some_and(Value::is_object)
         {
             return Err(refused("invalid AFL local connector declaration"));
         }
@@ -507,8 +514,19 @@ impl ConnectorConfiguration {
         Ok(())
     }
 
+    pub(super) fn verify_executable_and_descriptor(&self) -> Result<()> {
+        self.verify_executable()?;
+        let placeholder = serde_json::json!({});
+        Operation::new(self.operation.clone(), &placeholder).map_err(refused)?;
+        Ok(())
+    }
+
     pub(super) fn connector(&self) -> Result<Connector> {
-        self.connector_with_result(&self.result_schema)
+        let result_schema = self
+            .result_schema
+            .as_ref()
+            .ok_or_else(|| refused(af_connector::Error::InvalidDeclaration))?;
+        self.connector_with_result(result_schema)
     }
 
     pub(super) fn connector_with_result(&self, result: &Value) -> Result<Connector> {
@@ -2863,7 +2881,7 @@ impl BoundExecution {
                         live,
                     ),
                 );
-            } else if pin.environment.provider(id).is_some_and(|provider| {
+            } else if let Some(env_provider) = pin.environment.provider(id).filter(|provider| {
                 provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
             }) {
                 let route = config
@@ -2881,8 +2899,25 @@ impl BoundExecution {
                         "AFL Claude subscription route differs from the signed run",
                     ));
                 }
-                claude_subscriptions
-                    .insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
+                let live_grant =
+                    host.bound_grant
+                        .as_ref()
+                        .map(|bound| provider::LiveGrantBinding {
+                            grant_id: bound.grant_id.clone(),
+                            run_id: run.run_id.clone(),
+                            repository: run.repository.clone(),
+                            provider_backend: env_provider.backend.clone(),
+                            strict_token_ceiling: bound.strict_token_ceiling,
+                        });
+                claude_subscriptions.insert(
+                    id.as_str(),
+                    (
+                        route
+                            .adapter(id, pin, local_git)?
+                            .with_live_grant(live_grant),
+                        live,
+                    ),
+                );
             } else {
                 let repository = config.local_repositories.get(&run.repository);
                 let config = config
@@ -7406,7 +7441,7 @@ int main(int argc, char **argv) {
                         effect_class: EffectClass::ReadOnly,
                         max_result_bytes: 1024,
                     },
-                    result_schema: json!({"type": "object"}),
+                    result_schema: Some(json!({"type": "object"})),
                     ceiling: Allowance {
                         cost_microusd: 0,
                         tokens: 0,

@@ -309,6 +309,99 @@ fn finish_cmd(res: Result<(), String>) -> i32 {
 #[cfg(test)]
 thread_local! {
     static TEST_NOW_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    static TEST_AUTH_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_auth_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_AUTH_DIR.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = TEST_AUTH_DIR.with(|cell| cell.borrow_mut().replace(dir.to_path_buf()));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn test_issue_and_reserve_unlimited_grant(
+    auth_root: &Path,
+    grant_id: &str,
+    run_id: &str,
+    provider_backend: &str,
+    repository: &str,
+) {
+    test_issue_and_reserve_unlimited_grant_with_expiry(
+        auth_root,
+        grant_id,
+        run_id,
+        provider_backend,
+        repository,
+        None,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_issue_and_reserve_unlimited_grant_with_expiry(
+    auth_root: &Path,
+    grant_id: &str,
+    run_id: &str,
+    provider_backend: &str,
+    repository: &str,
+    expires_at_ms: Option<i64>,
+) {
+    let key = load_or_create_signing_key(auth_root).unwrap();
+    let pub_b64 = URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes());
+    let now = now_ms().unwrap();
+    let scope = GrantScope {
+        id: grant_id.to_owned(),
+        kind: if expires_at_ms.is_some() {
+            GrantKind::Session
+        } else {
+            GrantKind::Standing
+        },
+        mode: GrantMode::All,
+        providers: vec![provider_backend.to_owned()],
+        repositories: vec![repository.to_owned()],
+        issued_at_ms: now,
+        expires_at_ms,
+        token_budget: None,
+        strict_token_ceiling: false,
+        max_cost_microusd: None,
+        max_runs: None,
+        note: None,
+    };
+    let rec = GrantRecord {
+        signature: sign_scope(&key, &scope).unwrap(),
+        scope,
+        revoked: false,
+        revoked_at_ms: None,
+        tokens_used: 0,
+        cost_microusd_used: 0,
+        runs_used: 0,
+        recent_run_ids: vec![run_id.to_owned()],
+        reservations: vec![RunReservation {
+            run_id: run_id.to_owned(),
+            reserved_tokens: DEFAULT_UNLIMITED_GRANT_CEILING_TOKENS,
+            reserved_cost_microusd: 0,
+            created_at_ms: now,
+            status: ReservationStatus::Active,
+        }],
+        reconciled_run_ids: Vec::new(),
+    };
+    let ledger = GrantLedger {
+        schema: LEDGER_SCHEMA.into(),
+        public_key: pub_b64,
+        grants: vec![rec],
+    };
+    save_ledger(auth_root, &ledger).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock_ledger(auth_root: &Path) -> nix::fcntl::Flock<fs::File> {
+    lock_ledger(auth_root).unwrap()
 }
 
 #[cfg(test)]
@@ -338,7 +431,13 @@ pub(crate) fn now_ms() -> Result<i64, String> {
 }
 
 fn auth_dir(create: bool) -> Result<PathBuf, String> {
-    let base = if let Some(override_dir) = std::env::var_os("AF_TEST_AUTH_DIR") {
+    #[cfg(test)]
+    let thread_override = TEST_AUTH_DIR.with(|cell| cell.borrow().clone());
+    #[cfg(not(test))]
+    let thread_override: Option<PathBuf> = None;
+    let base = if let Some(override_dir) = thread_override {
+        override_dir
+    } else if let Some(override_dir) = std::env::var_os("AF_TEST_AUTH_DIR") {
         PathBuf::from(override_dir)
     } else {
         crate::xdg_state_root()?.join("af/auth")
@@ -1518,7 +1617,6 @@ pub(crate) fn verify_bound_grant_active(
     repo: Option<&str>,
     required_mode: GrantMode,
 ) -> Result<(), String> {
-    let now = now_ms()?;
     let dir = auth_dir(false)?;
     let _lock = lock_ledger(&dir)?;
     let Some((ledger, vk)) = load_ledger(&dir)? else {
@@ -1539,6 +1637,9 @@ pub(crate) fn verify_bound_grant_active(
     if record.revoked {
         return Err(format!("bound auth grant `{grant_id}` has been revoked"));
     }
+    // Sample the clock under the ledger lock after loading and verifying the record so a
+    // grant that expires while this check waited on the lock cannot be authorized.
+    let now = now_ms()?;
     if let Some(exp) = record.scope.expires_at_ms
         && now >= exp
     {
@@ -1756,6 +1857,55 @@ mod tests {
         assert!(
             !bound_unlimited.strict_token_ceiling,
             "explicitly unlimited grant should not set strict_token_ceiling"
+        );
+    }
+
+    #[test]
+    fn verify_bound_grant_active_rejects_expiry_while_waiting_for_ledger_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_root = dir.path().join("auth");
+        fs::create_dir(&auth_root).unwrap();
+        fs::set_permissions(
+            &auth_root,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+
+        let expires_at_ms = now_ms().unwrap() + 120;
+        test_issue_and_reserve_unlimited_grant_with_expiry(
+            &auth_root,
+            "grant-expiring-lock",
+            "run-expiring-lock",
+            "codex_subscription",
+            "local/dev",
+            Some(expires_at_ms),
+        );
+
+        let held_lock = lock_ledger(&auth_root).unwrap();
+        let auth_for_worker = auth_root.clone();
+        let worker = std::thread::spawn(move || {
+            with_test_auth_dir(&auth_for_worker, || {
+                verify_bound_grant_active(
+                    "grant-expiring-lock",
+                    "run-expiring-lock",
+                    &["codex_subscription".to_owned()],
+                    Some("local/dev"),
+                    GrantMode::ReadOnly,
+                )
+            })
+        });
+
+        // Hold the ledger lock past expiry so the worker enters verify_bound_grant_active
+        // while the grant is still valid and acquires the lock after expiry.
+        while now_ms().unwrap() < expires_at_ms + 40 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(held_lock);
+
+        let err = worker.join().unwrap().unwrap_err();
+        assert!(
+            err.contains("has expired"),
+            "expected expired grant refusal after waiting on lock, got: {err}"
         );
     }
 }

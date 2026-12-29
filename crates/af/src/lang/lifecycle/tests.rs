@@ -2161,6 +2161,590 @@ workflow unavailable {
     assert_ne!(digest_v1, digest_v2);
 }
 
+#[test]
+fn ordinary_local_connector_refuses_omitted_result_schema() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("conn");
+    fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let canon_exe = exe.canonicalize().unwrap();
+    let args_schema = json!({"type": "object", "additionalProperties": false});
+    let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+    let conn_json = json!({
+        "executable": canon_exe,
+        "executable_digest": digest(&fs::read(&canon_exe).unwrap()),
+        "authority_instance_id": "local-conn",
+        "repositories": ["local/example"],
+        "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+        "operation": {
+            "name": "@af/github@2.fetch_issue@2",
+            "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+            "args_schema": args_schema,
+            "effect_class": "read_only",
+            "max_result_bytes": 512
+        },
+        "ceiling": {"cost_microusd": 0, "tokens": 0}
+    });
+    let connector: execution::ConnectorConfiguration = serde_json::from_value(conn_json).unwrap();
+    assert!(connector.result_schema.is_none());
+    // Ordinary non-provider connector fails closed both at connector construction and at
+    // host planning (via BoundExecution / connector.connector()).
+    assert!(connector.connector().is_err());
+
+    let f = Fixture::new();
+    let uid = nix::unistd::geteuid().as_raw().to_string();
+    let root_pub = public(&f.root);
+    let host_json = json!({
+        "anchor": {
+            "minimum_serial": 1,
+            "roots": {"threshold": 1, "keys": {"root": root_pub}},
+            "policy_admins": {"threshold": 1, "keys": {"root": root_pub}}
+        },
+        "actors": {(uid): STARTER},
+        "execution": {
+            "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+            "connectors": {
+                "@af/github@2.fetch_issue@2": {
+                    "executable": canon_exe,
+                    "executable_digest": digest(&fs::read(&canon_exe).unwrap()),
+                    "authority_instance_id": "local-conn",
+                    "repositories": ["local/example"],
+                    "protocol": af_connector::protocol::Protocol::rc1(
+                        af_connector::schema_digest(&json!({})).unwrap(),
+                        af_connector::schema_digest(&json!({})).unwrap(),
+                    ).unwrap(),
+                    "operation": {
+                        "name": "@af/github@2.fetch_issue@2",
+                        "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                        "args_schema": args_schema,
+                        "effect_class": "read_only",
+                        "max_result_bytes": 512
+                    },
+                    "ceiling": {"cost_microusd": 0, "tokens": 0}
+                }
+            }
+        }
+    });
+    let host: host::Host = serde_json::from_value(host_json).unwrap();
+    let workflow = r#"afl 1
+import "@af/github@2" as gh
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step issue = call gh.fetch_issue@2(repo: "local/example", issue_number: 1, timeout: 1m)
+  outputs { title: issue.title }
+}
+"#;
+    f.write("workflow.afl", workflow);
+    f.write(
+        "env.toml",
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n",
+    );
+    f.json(&["pkg", "lock", "workflow.afl"], 0, None);
+    let pin = LoadedPin::load(
+        f.dir.path().join("workflow.afl"),
+        f.dir.path().join("env.toml"),
+        f.dir.path().join("trust.toml"),
+        None,
+        None,
+        |trust| host.verify(trust, false, now()?),
+    )
+    .unwrap();
+    let state_dir = f.dir.path().join("state-conn");
+    fs::create_dir(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = State(state_dir);
+    let encoded_pin = serde_json::to_vec(&pin.pin).unwrap();
+    let pin_id = digest(&encoded_pin);
+    state.put("pin", &pin_id, &encoded_pin).ok().unwrap();
+    let inputs = Inputs::parse("{}".into()).ok().unwrap();
+    let mut run = pin.context(&pin_id, &inputs, &host, None).ok().unwrap();
+    let err = match execution::BoundExecution::bind(&state, &mut run, &pin, &host) {
+        Ok(()) => panic!("ordinary local connector without result_schema must fail declaration"),
+        Err(err) => err,
+    };
+    assert!(
+        err.message
+            .contains("invalid AFL local connector declaration"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn https_provider_and_remote_worker_omit_result_schema_derive_validate_and_normalize() {
+    use afl_engine::{
+        pool::{RemoteAllowance, RemoteDispatchRequest, WorkerCallHandler},
+        reducer::execution::{Adapter, Call},
+        storage::{ConsumerBinding, EffectKey, EffectRequest, FrameKey},
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
+
+    let f = Fixture::new();
+    // Compile a minimal C connector harness that relays req.inference and echoes the returned
+    // JSON bytes directly as the result payload, so we exercise the real connector + derived
+    // Operation validator + optional normalization on the generic afl-https-inference path.
+    let harness_c = f.dir.path().join("echo-harness.c");
+    let harness_bin = f.dir.path().join("echo-harness");
+    fs::write(
+        &harness_c,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CHECK(cond) do { if (!(cond)) _exit(__LINE__); } while (0)
+
+static void xfer(void *buf, size_t n, int wr) {
+    char *p = buf;
+    while (n) {
+        ssize_t k = wr ? write(0, p, n) : read(0, p, n);
+        CHECK(k > 0);
+        p += k;
+        n -= (size_t)k;
+    }
+}
+static void recv_frame(char *buf, size_t cap) {
+    uint8_t hdr[4];
+    xfer(hdr, 4, 0);
+    size_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16)
+               | ((uint32_t)hdr[2] << 8) | hdr[3];
+    CHECK(len > 0 && len < cap);
+    xfer(buf, len, 0);
+    buf[len] = '\0';
+}
+static void send_frame(const char *s) {
+    size_t len = strlen(s);
+    uint8_t hdr[4] = {len >> 24, len >> 16, len >> 8, len};
+    xfer(hdr, 4, 1);
+    xfer((void *)s, len, 1);
+}
+int main(int argc, char **argv) {
+    CHECK(argc == 3 && strcmp(argv[1], "--rpc-fd") == 0 && strcmp(argv[2], "0") == 0);
+    char frame[8192];
+    recv_frame(frame, sizeof frame);
+    CHECK(strstr(frame, "\"method\":\"hello\""));
+    send_frame(frame);
+    recv_frame(frame, sizeof frame);
+    char *permit = strstr(frame, "\"permits\":[\"");
+    CHECK(permit);
+    permit += strlen("\"permits\":[\"");
+    char req[512];
+    int n = snprintf(req, sizeof req,
+        "{\"method\":\"req.inference\",\"params\":{\"permit\":\"%.64s\","
+        "\"request\":{\"model\":\"fixture-model\",\"effort\":\"low\","
+        "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+        "\"max_output_tokens\":12}}}", permit);
+    CHECK(n > 0 && (size_t)n < sizeof req);
+    send_frame(req);
+    recv_frame(frame, sizeof frame);
+    char *bytes = strstr(frame, "\"bytes\":[");
+    CHECK(bytes);
+    bytes += strlen("\"bytes\":[");
+    char payload[4096];
+    size_t plen = 0;
+    while (*bytes && *bytes != ']') {
+        char *end = NULL;
+        long v = strtol(bytes, &end, 10);
+        CHECK(end != bytes && plen + 1 < sizeof payload);
+        payload[plen++] = (char)v;
+        bytes = end;
+        if (*bytes == ',') bytes++;
+    }
+    payload[plen] = '\0';
+    char out[4608];
+    int on = snprintf(out, sizeof out, "{\"method\":\"result\",\"params\":%s}", payload);
+    CHECK(on > 0 && (size_t)on < sizeof out);
+    send_frame(out);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("cc")
+            .arg(&harness_c)
+            .arg("-o")
+            .arg(&harness_bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&harness_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let secret = f.dir.path().join("signer.key");
+    let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    fs::write(&secret, keys.sk.to_box(None).unwrap().into_string()).unwrap();
+    let public_key = keys.pk.to_box().unwrap().into_string();
+    let bearer = f.dir.path().join("bearer");
+    fs::write(&bearer, "fixture-bearer").unwrap();
+    for file in [&secret, &bearer] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let env = r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 100500
+[providers.fixture]
+backend = "afl-https-inference"
+endpoint = "https://fixture.invalid/inference"
+model = "fixture-model"
+reasoning_effort = "low"
+max_attempt_cost_usd = 0.25
+budget_enforcement = "hard"
+credential_ref = "fixture://afl"
+"#;
+    let workflow = r#"afl 1
+schema Wrapper {
+  some: Text
+}
+schema CustomTriage {
+  blockers: Int
+  confidence: Optional<Int>
+  notes: Optional<Text>
+  wrapper: Optional<Wrapper>
+}
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent reader {
+    provider: env.fixture
+    read_only: true
+    timeout: 1m
+    result_schema: CustomTriage
+  }
+  context ctx { include: ["check"], max_tokens: 100, on_overflow: fail }
+  step response = agent.run(agent: reader, context: ctx)
+  outputs { triage: response }
+}
+"#;
+    f.write("env.toml", env);
+    f.write("workflow.afl", workflow);
+    f.json(&["pkg", "lock", "workflow.afl"], 0, None);
+    let socket_path = f.dir.path().join("https-fixture.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+
+    let args_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "context", "model"],
+        "properties": {
+            "provider": {"const": "fixture"},
+            "context": {"type": "object"},
+            "model": {"const": "fixture-model"}
+        }
+    });
+    let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+    let uid = nix::unistd::geteuid().as_raw().to_string();
+    let root_pub = public(&f.root);
+    // Deliberately OMIT `result_schema` from `providers.fixture.harness`!
+    let host_json = json!({
+        "anchor": {
+            "minimum_serial": 1,
+            "roots": {"threshold": 1, "keys": {"root": root_pub}},
+            "policy_admins": {"threshold": 1, "keys": {"root": root_pub}}
+        },
+        "actors": {(uid): STARTER},
+        "execution": {
+            "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 250000, "tokens": 120},
+            "providers": {
+                "fixture": {
+                    "harness": {
+                        "executable": harness_bin.canonicalize().unwrap(),
+                        "executable_digest": digest(&fs::read(&harness_bin).unwrap()),
+                        "authority_instance_id": "local-fixture",
+                        "repositories": ["local/example"],
+                        "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+                        "operation": {
+                            "name": "@std/agent@1.run@1",
+                            "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                            "args_schema": args_schema,
+                            "effect_class": "inference",
+                            "max_result_bytes": 512
+                        },
+                        "ceiling": {"cost_microusd": 250000, "tokens": 120}
+                    },
+                    "environment_digest": digest(env.as_bytes()),
+                    "endpoint": {
+                        "hostname": "fixture.invalid",
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "path": "/inference"
+                    },
+                    "credential_ref": "fixture://afl",
+                    "bearer_file": bearer.canonicalize().unwrap(),
+                    "minisign_secret_key": secret.canonicalize().unwrap(),
+                    "minisign_public_key": public_key,
+                    "max_request_bytes": 4096,
+                    "max_response_bytes": 512,
+                    "max_output_tokens": 12,
+                    "hard_cost_cap_microusd": 250000,
+                    "fixture_socket": socket_path
+                }
+            }
+        }
+    });
+    let host: host::Host = serde_json::from_value(host_json).unwrap();
+    let state_dir = f.dir.path().join("state-https");
+    fs::create_dir(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = State(state_dir);
+
+    let pin = LoadedPin::load(
+        f.dir.path().join("workflow.afl"),
+        f.dir.path().join("env.toml"),
+        f.dir.path().join("trust.toml"),
+        None,
+        None,
+        |trust| host.verify(trust, false, now()?),
+    )
+    .unwrap();
+    let encoded_pin = serde_json::to_vec(&pin.pin).unwrap();
+    let pin_id = digest(&encoded_pin);
+    state.put("pin", &pin_id, &encoded_pin).ok().unwrap();
+    let inputs = Inputs::parse("{}".into()).ok().unwrap();
+    let mut run = pin.context(&pin_id, &inputs, &host, None).ok().unwrap();
+    // 1. Planning & runtime construction MUST succeed when provider harness omits result_schema.
+    execution::BoundExecution::bind(&state, &mut run, &pin, &host)
+        .ok()
+        .unwrap();
+    let bound = execution::BoundExecution::open(&state, &run)
+        .ok()
+        .unwrap()
+        .unwrap();
+    let runtime = bound.runtime(&state, &host, &pin, &run, None).ok().unwrap();
+    let adapter = runtime.provider_adapter("fixture").unwrap();
+
+    let step_op = pin
+        .program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.path == "response")
+        .unwrap();
+    let result_type = &step_op.operands["result_type"];
+    let provider_pin = &bound.policy().providers["fixture"];
+    let frame = FrameKey::new("fk1:response").unwrap();
+    let cancel = AtomicBool::new(false);
+    let call_args = json!({
+        "provider": "fixture",
+        "model": "fixture-model",
+        "context": {"include": ["check"], "mounts": {}, "max_tokens": 100}
+    });
+    let call = Call {
+        frame: &frame,
+        operation: "@std/agent@1.run@1",
+        arguments: &call_args,
+        provider: Some("fixture"),
+        pin: provider_pin,
+        timeout: Duration::from_secs(15),
+        tools: &[],
+        memory_bindings: vec![],
+        memory_snapshots: vec![],
+        read_only: true,
+        result_type,
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        workspace_access: None,
+        cancellation: &cancel,
+    };
+    let effect = EffectRequest {
+        key: EffectKey {
+            authority_instance_id: "local-fixture".into(),
+            effect_id: "e1".into(),
+        },
+        run_id: run.run_id.clone(),
+        frame: frame.clone(),
+        idempotency_key: "idem-1".into(),
+        consumer: ConsumerBinding {
+            op_id: "@std/agent@1.run@1".into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+
+    let valid_wire = r#"{"blockers":7,"confidence":42,"notes":null,"wrapper":{"some":"value"}}"#;
+    let invalid_wire = r#"{"blockers":"wrong","confidence":42,"notes":null,"wrapper":null}"#;
+
+    // Spawn responder serving 4 requests:
+    // (1) local valid, (2) local invalid, (3) remote execute, (4) remote reconcile.
+    let listener_clone = listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for idx in 0..4 {
+            let (mut sock, _) = listener_clone.accept().unwrap();
+            let mut req_bytes = Vec::new();
+            sock.read_to_end(&mut req_bytes).unwrap();
+            let resp = match idx {
+                0 | 2 => valid_wire.to_owned(),
+                1 => invalid_wire.to_owned(),
+                3 => {
+                    let req: Value = serde_json::from_slice(&req_bytes).unwrap();
+                    assert_eq!(req["method"], "GET");
+                    json!({
+                        "schema": "afl/inference-completed@1",
+                        "identity": req["identity"],
+                        "response": valid_wire,
+                    })
+                    .to_string()
+                }
+                _ => unreachable!(),
+            };
+            sock.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    // 2. Local generic HTTPS dispatch derives schema, validates wire JSON, and normalizes Optional<T>.
+    let (value, _) = adapter.dispatch_with_usage(&call, &effect).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "blockers": 7,
+            "confidence": {"some": 42},
+            "notes": null,
+            "wrapper": {"some": {"some": "value"}}
+        })
+    );
+
+    // 3. Invalid wire payload is rejected by the derived connector validator.
+    let invalid_err = adapter
+        .dispatch_with_usage(&call, &effect)
+        .expect_err("invalid wire reply must be rejected by derived validator");
+    assert!(
+        matches!(
+            invalid_err,
+            afl_engine::reducer::Error::Connector(af_connector::Error::InvalidResult)
+        ),
+        "unexpected error: {invalid_err:?}"
+    );
+
+    // 4. Remote ProviderWorkerHandler dispatch & reconciliation resolve call.result_type from the
+    //    authenticated pinned IR when harness.result_schema is omitted.
+    let provider_cfg = host
+        .execution
+        .as_ref()
+        .unwrap()
+        .provider_config("fixture")
+        .unwrap();
+    let (decl, handler) = provider_cfg.worker_handler("fixture", &pin).ok().unwrap();
+    let remote_req = RemoteDispatchRequest {
+        schema: "afl/worker-dispatch@1".into(),
+        pool_id: "bench_pool".into(),
+        worker_fingerprint: "fp1".into(),
+        lease_id: "lease-1".into(),
+        adapter_digest: decl.adapter_digest.clone(),
+        run_id: run.run_id.clone(),
+        frame: "fk1:response".into(),
+        idempotency_key: "idem-remote-1".into(),
+        operation: "@std/agent@1.run@1".into(),
+        provider: Some("fixture".into()),
+        arguments: call_args.clone(),
+        tools: vec![],
+        read_only: true,
+        ceiling: Some(RemoteAllowance::from(decl.ceiling)),
+        timeout_ms: 15_000,
+    };
+    let expected_normalized = json!({
+        "blockers": 7,
+        "confidence": {"some": 42},
+        "notes": null,
+        "wrapper": {"some": {"some": "value"}}
+    });
+    let (remote_exec, _) = handler.execute(&remote_req, &cancel).unwrap();
+    assert_eq!(remote_exec, expected_normalized);
+
+    let (remote_reconcile, _) = handler.reconcile(&remote_req, &cancel).unwrap().unwrap();
+    assert_eq!(remote_reconcile, expected_normalized);
+
+    // 5. Forged/unrecognized frame is refused fail-closed without calling the provider.
+    let forged = RemoteDispatchRequest {
+        frame: "fk1:forged_step".into(),
+        ..remote_req.clone()
+    };
+    let forged_err = handler
+        .execute(&forged, &cancel)
+        .expect_err("forged remote frame must be rejected fail-closed");
+    assert!(
+        forged_err
+            .to_string()
+            .contains("does not match an admitted pinned call"),
+        "{forged_err}"
+    );
+
+    // 6. A second workflow Pin sharing the exact same environment, provider config (omitted
+    //    result_schema), and call frame (`fk1:response`) but with a different result schema gets
+    //    a distinct adapter_digest and is refused before execution or reconciliation against the
+    //    first Pin's worker handler.
+    let workflow_b = r#"afl 1
+schema AlternateReply {
+  summary: Text
+  approved: Bool
+}
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent reader {
+    provider: env.fixture
+    read_only: true
+    timeout: 1m
+    result_schema: AlternateReply
+  }
+  context ctx { include: ["check"], max_tokens: 100, on_overflow: fail }
+  step response = agent.run(agent: reader, context: ctx)
+  outputs { triage: response }
+}
+"#;
+    f.write("workflow_b.afl", workflow_b);
+    f.json(&["pkg", "lock", "workflow_b.afl"], 0, None);
+    let pin_b = LoadedPin::load(
+        f.dir.path().join("workflow_b.afl"),
+        f.dir.path().join("env.toml"),
+        f.dir.path().join("trust.toml"),
+        None,
+        None,
+        |trust| host.verify(trust, false, now()?),
+    )
+    .unwrap();
+    let decl_b = provider_cfg
+        .declaration("fixture", &pin_b, None)
+        .unwrap_or_else(|err| panic!("second pin declaration failed: {}", err.message));
+    assert_ne!(
+        decl.adapter_digest, decl_b.adapter_digest,
+        "omitted result_schema adapter_digest must bind workflow Pin IR identity"
+    );
+    let cross_pin_req = RemoteDispatchRequest {
+        adapter_digest: decl_b.adapter_digest.clone(),
+        ..remote_req
+    };
+    let cross_exec_err = handler
+        .execute(&cross_pin_req, &cancel)
+        .expect_err("cross-Pin execute must be rejected before provider invocation");
+    assert!(
+        cross_exec_err
+            .to_string()
+            .contains("request outside host provider scope"),
+        "{cross_exec_err}"
+    );
+    let cross_reconcile_err = handler
+        .reconcile(&cross_pin_req, &cancel)
+        .expect_err("cross-Pin reconcile must be rejected before provider reconciliation");
+    assert!(
+        cross_reconcile_err
+            .to_string()
+            .contains("request outside host provider scope"),
+        "{cross_reconcile_err}"
+    );
+
+    server.join().unwrap();
+}
+
 #[cfg(target_os = "linux")]
 mod effects {
     use super::*;

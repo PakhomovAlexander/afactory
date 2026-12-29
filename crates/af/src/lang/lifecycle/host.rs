@@ -518,6 +518,7 @@ mod tests {
             max_request_bytes: Some(262_144),
             result_schema: None,
             readonly_workspace: None,
+            max_readonly_turns: None,
             user_local: true,
             source_path: None,
         }
