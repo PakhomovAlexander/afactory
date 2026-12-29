@@ -313,10 +313,13 @@ Either is fine; the prefixes are used but not required. Domain terms keep their 
   ([ADR-0142](docs/adr/0142-carry-the-af-task-report-in-every-pull-request.md)): run
   `af task report TASK_ID...` from the repository (with the same `--state` if you used one)
   and paste its whole output, both markers included, into the template's `af task report`
-  section. It is read-only and names Providers only by kind and model. The `PR report`
-  workflow requires exactly one well-formed block and visible prose under both `## What`
-  and `## Why`. Dependabot and this repository's `release/` pull requests are exempt.
-  `python3 scripts/check-pr-report.py --body FILE` runs the same check locally.
+  section. It is read-only and names Providers only by kind and model. A signed AFL run
+  report verified in the same workflow run also satisfies the report requirement. Any legacy
+  block present must be well formed. The workflow requires visible prose under both `## What`
+  and `## Why`. Dependabot and this repository's `release/` pull requests are exempt from
+  the native description check. `python3 scripts/check-pr-report.py --body FILE` checks the
+  description locally with the legacy report requirement.
+  [Hosted AFL reports](docs/afl-publication.md#hosted-pull-request-verification)
 - The description states additions and deletions per area in the template's `Lines added`
   section ([ADR-0195](docs/adr/0195-state-the-lines-a-pull-request-adds-per-directory-and-check-them.md)).
   `python3 scripts/pr-lines.py` prints the title and one `Area`/`Changes`/`+`/`−`/`Share of additions`

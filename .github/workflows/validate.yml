@@ -34,6 +34,7 @@ jobs:
       RUSTC_WRAPPER: ""
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
+      plan_artifact: ${{ steps.retain.outputs.artifact-id }}
       selected: ${{ steps.plan.outputs.selected }}
       e2e: ${{ steps.plan.outputs.e2e }}
       perf: ${{ steps.plan.outputs.perf }}
@@ -66,6 +67,7 @@ jobs:
             python3 scripts/test-classes.py plan --context local --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
           fi
       - name: Retain the plan
+        id: retain
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validation-plan-${{ github.run_attempt }}
@@ -229,9 +231,10 @@ jobs:
           ln -s "$linker" "$RUNNER_TEMP/af-linker/ld.lld"
           echo "$RUNNER_TEMP/af-linker" >> "$GITHUB_PATH"
           echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Restore the resolved plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: validation-plan-${{ github.run_attempt }}
+          artifact-ids: ${{ needs.resolve.outputs.plan_artifact }}
           path: target/test-classes
       - name: Provide OpenSSH for authenticated Fleet acceptance
         if: matrix.class == 'e2e'
@@ -413,13 +416,14 @@ jobs:
         if: env.NOBUILD != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: validation-*-${{ github.run_attempt }}
+          pattern: 'validation-{base,class,container,telemetry-smoke,telemetry-runtime-smoke}-*'
           path: target/class-receipts
       - name: Require resolver, base and every selected class
         if: env.NOBUILD != 'true'
         env:
           PLAN: ${{ needs.resolve.outputs.plan }}
           JOB_RESULTS: ${{ toJSON(needs) }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           RELEASE: ${{ inputs.release }}
         run: |
           set -eu
@@ -428,7 +432,9 @@ jobs:
           set -- Linux
           if [ "$RELEASE" = true ]; then set -- Linux macOS; fi
           python3 -c 'import json; p=json.load(open("target/test-classes/plan.json")); print("\n".join(c+": "+p["classes"][c]["state"]+" ("+p["classes"][c]["reason"]+")" for c in p["classes"]))' >> "$GITHUB_STEP_SUMMARY"
-          python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json             --needs target/test-classes/needs.json --evidence target/class-receipts --platforms "$@"
+          python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
+            --needs target/test-classes/needs.json --evidence target/class-receipts \
+            --run-attempt "$RUN_ATTEMPT" --platforms "$@"
 
       - name: Retain aggregate metrics
         if: always() && env.NOBUILD != 'true'
@@ -471,13 +477,14 @@ jobs:
         if: env.NOBUILD != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: validation-*-${{ github.run_attempt }}
+          pattern: 'validation-{base,class,container,telemetry-smoke,telemetry-runtime-smoke}-*'
           path: target/class-receipts
       - name: Require resolver, base and every selected class
         if: env.NOBUILD != 'true'
         env:
           PLAN: ${{ needs.resolve.outputs.plan }}
           JOB_RESULTS: ${{ toJSON(needs) }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           RELEASE: ${{ inputs.release }}
         run: |
           set -eu
@@ -486,7 +493,9 @@ jobs:
           set -- Linux
           if [ "$RELEASE" = true ]; then set -- Linux macOS; fi
           python3 -c 'import json; p=json.load(open("target/test-classes/plan.json")); print("\n".join(c+": "+p["classes"][c]["state"]+" ("+p["classes"][c]["reason"]+")" for c in p["classes"]))' >> "$GITHUB_STEP_SUMMARY"
-          python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json             --needs target/test-classes/needs.json --evidence target/class-receipts --platforms "$@"
+          python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
+            --needs target/test-classes/needs.json --evidence target/class-receipts \
+            --run-attempt "$RUN_ATTEMPT" --platforms "$@"
 
       - name: Retain aggregate metrics
         if: always() && env.NOBUILD != 'true'

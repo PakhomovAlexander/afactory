@@ -162,7 +162,7 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
                         r'^      (release|exact_release|test_plan): (.+)$', '\n'.join(lines), re.M))
         resolved = "${{ needs.resolve.outputs.tag != '' }}"
         self.assertEqual(callers, {
-            ('ci.yml', 'validation'): {'release': "${{ startsWith(github.head_ref, 'release/') }}"},
+            ('ci.yml', 'validation'): {},
             ('release-validation-proof.yml', 'validate'): {
                 'release': 'true', 'test_plan': '${{ needs.proof.outputs.test_plan }}'},
             ('release.yml', 'check'): {
@@ -221,12 +221,22 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
         self.assertIn('ready_for_review', ci)
         guard = "!(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft)"
         ci_jobs = workflow_text.jobs(ci)
+        self.assertIn(
+            "group: ci-${{ github.workflow }}-${{ github.ref }}"
+            "${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.draft && '-draft' || '' }}",
+            ci)
         for job_name in ('validation', 'afl-native-reference'):
             self.assertIn(guard, workflow_text.key(ci_jobs[job_name], 'if') or '')
         validate = (workflows / 'validate.yml').read_text()
         val_jobs = workflow_text.jobs(validate)
+        self.assertIn('plan_artifact: ${{ steps.retain.outputs.artifact-id }}', '\n'.join(val_jobs['resolve']))
+        self.assertIn('artifact-ids: ${{ needs.resolve.outputs.plan_artifact }}', '\n'.join(val_jobs['classes']))
         for gate in ('lint', 'check'):
             self.assertEqual(workflow_text.key(val_jobs[gate], 'if'), 'always() && !cancelled()')
+            job = '\n'.join(val_jobs[gate])
+            self.assertIn("pattern: 'validation-{base,class,container,telemetry-smoke,telemetry-runtime-smoke}-*'", job)
+            self.assertIn('RUN_ATTEMPT: ${{ github.run_attempt }}', job)
+            self.assertIn('--run-attempt "$RUN_ATTEMPT"', job)
 
     @fixture_umask()
     def check_nobuild_recipe(self, recipe, scratch, summary):
