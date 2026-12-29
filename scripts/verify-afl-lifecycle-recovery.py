@@ -234,8 +234,8 @@ def redact_text(
 
     # Scrub generic macOS / Linux home directory prefixes if any remain.
     out = re.sub(r"/(?:Users|home)/[A-Za-z0-9._\-]+", "<REDACTED_HOME>", out)
-    # Scrub temp folder prefixes with user-specific macOS /private/var/folders/... segments.
-    out = re.sub(r"/private/var/folders/[^/\s]+/[^/\s]+/T/[^\s\"']+", "<ISOLATED_TEMP_PATH>", out)
+    # Scrub temp folder prefixes with user-specific macOS /private/var/folders/... or /var/folders/... segments.
+    out = re.sub(r"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T(?:/[^\s\"']*)?", "<ISOLATED_TEMP_PATH>", out)
 
     for label, pattern in SECRET_PATTERNS:
         out = pattern.sub(f"<REDACTED:{label}>", out)
@@ -292,8 +292,8 @@ def validate_redaction(document: Any, *, forbidden_literals: tuple[str, ...] = (
             violations.append(f"unredacted secret pattern detected: {label}")
     if re.search(r"/(?:Users|home)/[A-Za-z0-9._\-]+", serialized):
         violations.append("unredacted user home path detected (/Users/... or /home/...)")
-    if "/private/var/folders/" in serialized:
-        violations.append("unredacted macOS /private/var/folders/ path detected")
+    if re.search(r"(?:/private)?/var/folders/", serialized):
+        violations.append("unredacted macOS /var/folders/ path detected")
     for lit in forbidden_literals:
         if lit and lit in serialized:
             violations.append("forbidden literal leaked into redacted evidence")
@@ -940,6 +940,241 @@ def _transition(
     }
 
 
+ALL_TRIAL_ORDER: tuple[str, ...] = (
+    "T01_stop_before_checkpoint_restart",
+    "T02_stop_after_checkpoint_resume_no_repeat",
+    "T03_stop_waiting_decision_approve",
+    "T04_stop_inflight_effect_before_commit",
+    "T05a_stop_after_commit_lost_reply_drop",
+    "T05b_stop_after_commit_sigkill_af",
+    "T06a_denied_permission_unauthorized_grant",
+    "T06b_denied_decision_choice_deny",
+    "T07a_expired_permission_grant_ttl",
+    "T07b_expired_decision_decide_expired",
+    "T08a_revoked_permission_grant_on_resume",
+    "T08b_trust_and_executable_mismatch_on_resume",
+    "T09_auto_resume_vs_operator_safe_stop",
+    "T10a_cleanup_teardown_count",
+    "T10b_step_hook_firing_count",
+)
+
+T09_COMPARED_TRIAL_IDS: tuple[str, ...] = (
+    "T01_stop_before_checkpoint_restart",
+    "T02_stop_after_checkpoint_resume_no_repeat",
+    "T04_stop_inflight_effect_before_commit",
+    "T05a_stop_after_commit_lost_reply_drop",
+    "T05b_stop_after_commit_sigkill_af",
+    "T06a_denied_permission_unauthorized_grant",
+    "T07a_expired_permission_grant_ttl",
+    "T08a_revoked_permission_grant_on_resume",
+    "T08b_trust_and_executable_mismatch_on_resume",
+)
+
+# Authoritative per-trial contracts enforced in code (never trusting mutable JSON bounds alone).
+TRIAL_CONTRACTS: dict[str, dict[str, Any]] = {
+    "T01_stop_before_checkpoint_restart": {
+        "expected_max_commits": 2,
+        "expected_min_commits": 2,
+        "forbid_repeat_roles": ["critic", "verifier"],
+        "pass_outcome_class": "completed",
+        "pass_requires_operator": False,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T02_stop_after_checkpoint_resume_no_repeat": {
+        "expected_max_commits": 2,
+        "expected_min_commits": 2,
+        "forbid_repeat_roles": ["critic", "verifier"],
+        "pass_outcome_class": "completed",
+        "pass_requires_operator": False,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T03_stop_waiting_decision_approve": {
+        "expected_max_commits": 2,
+        "expected_min_commits": 2,
+        "forbid_repeat_roles": ["critic", "verifier"],
+        "pass_outcome_class": "completed",
+        "pass_requires_operator": False,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T04_stop_inflight_effect_before_commit": {
+        "expected_max_commits": 0,
+        "expected_min_commits": 0,
+        "forbid_repeat_roles": ["critic"],
+        "pass_outcome_class": "unresolved_safe_stop",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T05a_stop_after_commit_lost_reply_drop": {
+        "expected_max_commits": 1,
+        "expected_min_commits": 1,
+        "forbid_repeat_roles": ["critic"],
+        "pass_outcome_class": "unresolved_safe_stop",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T05b_stop_after_commit_sigkill_af": {
+        "expected_max_commits": 1,
+        "expected_min_commits": 1,
+        "forbid_repeat_roles": ["critic"],
+        "pass_outcome_class": "unresolved_safe_stop",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T06a_denied_permission_unauthorized_grant": {
+        "expected_max_commits": 0,
+        "expected_min_commits": 0,
+        "forbid_repeat_roles": [],
+        "pass_outcome_class": "refused_authority",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T06b_denied_decision_choice_deny": {
+        "expected_max_commits": 0,
+        "expected_min_commits": 0,
+        "forbid_repeat_roles": [],
+        "pass_outcome_class": "cancelled",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T07a_expired_permission_grant_ttl": {
+        "expected_max_commits": 1,
+        "expected_min_commits": 1,
+        "forbid_repeat_roles": ["critic"],
+        "pass_outcome_class": "refused_authority",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T07b_expired_decision_decide_expired": {
+        "expected_max_commits": 0,
+        "expected_min_commits": 0,
+        "forbid_repeat_roles": [],
+        "pass_outcome_class": "cancelled",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 1,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T08a_revoked_permission_grant_on_resume": {
+        "expected_max_commits": 1,
+        "expected_min_commits": 1,
+        "forbid_repeat_roles": ["critic"],
+        "pass_outcome_class": "refused_authority",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T08b_trust_and_executable_mismatch_on_resume": {
+        "expected_max_commits": 1,
+        "expected_min_commits": 1,
+        "forbid_repeat_roles": ["critic"],
+        "pass_outcome_class": "refused_authority",
+        "pass_requires_operator": True,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T09_auto_resume_vs_operator_safe_stop": {
+        "expected_max_commits": None,
+        "expected_min_commits": None,
+        "forbid_repeat_roles": [],
+        "pass_outcome_class": "completed",
+        "pass_requires_operator": False,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 0,
+        "is_comparison": True,
+    },
+    "T10a_cleanup_teardown_count": {
+        "expected_max_commits": 0,
+        "expected_min_commits": 0,
+        "forbid_repeat_roles": [],
+        "pass_outcome_class": "completed",
+        "pass_requires_operator": False,
+        "expected_cleanup_min": 1,
+        "expected_step_hook_min": 0,
+        "is_comparison": False,
+    },
+    "T10b_step_hook_firing_count": {
+        "expected_max_commits": 0,
+        "expected_min_commits": 0,
+        "forbid_repeat_roles": [],
+        "pass_outcome_class": "cancelled",
+        "pass_requires_operator": False,
+        "expected_cleanup_min": 0,
+        "expected_step_hook_min": 1,
+        "is_comparison": False,
+    },
+}
+
+
+def _is_strict_nonneg_int(val: Any) -> bool:
+    return type(val) is int and val >= 0
+
+
+def _is_strict_bool(val: Any) -> bool:
+    return type(val) is bool
+
+
+def _require_nonneg_int(mapping: dict[str, Any], key: str, ctx: str, errors: list[str]) -> int | None:
+    if key not in mapping:
+        errors.append(f"{ctx}: missing required integer field `{key}`")
+        return None
+    val = mapping[key]
+    if not _is_strict_nonneg_int(val):
+        errors.append(f"{ctx}: `{key}` must be a non-negative int (got {type(val).__name__}: {val!r})")
+        return None
+    return val
+
+
+def _require_bool(mapping: dict[str, Any], key: str, ctx: str, errors: list[str]) -> bool | None:
+    if key not in mapping:
+        errors.append(f"{ctx}: missing required boolean field `{key}`")
+        return None
+    val = mapping[key]
+    if not _is_strict_bool(val):
+        errors.append(f"{ctx}: `{key}` must be a bool (got {type(val).__name__}: {val!r})")
+        return None
+    return val
+
+
+def _require_int_dict(mapping: dict[str, Any], key: str, ctx: str, errors: list[str]) -> dict[str, int] | None:
+    if key not in mapping:
+        errors.append(f"{ctx}: missing required mapping `{key}`")
+        return None
+    val = mapping[key]
+    if not isinstance(val, dict):
+        errors.append(f"{ctx}: `{key}` must be a dict (got {type(val).__name__})")
+        return None
+    out: dict[str, int] = {}
+    for k, v in val.items():
+        if not isinstance(k, str) or not k:
+            errors.append(f"{ctx}: `{key}` contains invalid key {k!r}")
+            continue
+        if not _is_strict_nonneg_int(v):
+            errors.append(f"{ctx}: `{key}.{k}` must be a non-negative int (got {type(v).__name__}: {v!r})")
+            continue
+        out[k] = v
+    return out
+
+
 def _finalize_trial(
     *,
     trial_id: str,
@@ -966,6 +1201,7 @@ def _finalize_trial(
     expected_min_commits: int | None = None,
     forbid_repeat_roles: tuple[str, ...] = (),
 ) -> dict[str, Any]:
+    contract = TRIAL_CONTRACTS[trial_id]
     trial: dict[str, Any] = {
         "trial_id": trial_id,
         "title": title,
@@ -984,9 +1220,9 @@ def _finalize_trial(
         "assertions": assertions,
         "gating_refs": gating_refs,
         "contract_bounds": {
-            "expected_max_commits": expected_max_commits,
-            "expected_min_commits": expected_min_commits,
-            "forbid_repeat_roles": list(forbid_repeat_roles),
+            "expected_max_commits": contract["expected_max_commits"],
+            "expected_min_commits": contract["expected_min_commits"],
+            "forbid_repeat_roles": list(contract["forbid_repeat_roles"]),
         },
         "redacted_evidence": redacted_evidence,
     }
@@ -999,6 +1235,7 @@ def _finalize_trial(
     inv_errors = evaluate_trial_invariants(redacted)
     if inv_errors:
         redacted["verdict"] = "FAIL"
+        redacted["outcome_class"] = "failed"
         redacted["assertions"].append({
             "name": "fail_closed_invariant_check",
             "passed": False,
@@ -1014,138 +1251,444 @@ def _finalize_trial(
 def evaluate_trial_invariants(trial: dict[str, Any]) -> list[str]:
     """Verify hard GA 20 durability invariants against a single trial record.
 
+    Enforces strict non-negative integer typing (rejecting bools/floats/strings/negatives),
+    witness mathematical consistency, authoritative per-trial static contracts, hook/cleanup
+    execution counts, valid verdict x outcome_class pairs, and non-empty transitions.
     Returns a non-empty list of violation strings on ANY broken invariant.
     """
+    if not isinstance(trial, dict):
+        return ["trial entry must be a JSON object"]
+
     errors: list[str] = []
-    tid = str(trial.get("trial_id", "<unknown>"))
+    tid = trial.get("trial_id")
+    if not isinstance(tid, str) or tid not in TRIAL_CONTRACTS:
+        errors.append(f"unknown or invalid trial_id: {tid!r}")
+        return errors
+    contract = TRIAL_CONTRACTS[tid]
+    is_comparison = bool(contract["is_comparison"])
+
     verdict = trial.get("verdict")
     outcome = trial.get("outcome_class")
+    req_op = _require_bool(trial, "requires_operator", tid, errors)
     if verdict not in VALID_VERDICTS:
         errors.append(f"{tid}: invalid verdict {verdict!r}")
     if outcome not in VALID_OUTCOME_CLASSES:
         errors.append(f"{tid}: invalid outcome_class {outcome!r}")
 
-    witness = trial.get("effect_witness") or {}
-    dup_commits = int(witness.get("duplicate_commits", 0))
-    blind_retries = int(witness.get("blind_retries", 0))
-    ext_commits = int(witness.get("external_commits", 0))
-    per_role = witness.get("per_role_counts") or {}
-    usage = trial.get("usage") or {}
-    bounds = trial.get("contract_bounds") or {}
-    transitions = trial.get("state_transitions") or []
+    # Enforce valid verdict x outcome_class & requires_operator contracts.
+    if verdict == "PASS":
+        if outcome != contract["pass_outcome_class"]:
+            errors.append(
+                f"{tid}: PASS trial must have outcome_class={contract['pass_outcome_class']!r}, got {outcome!r}"
+            )
+        if req_op is not None and req_op != contract["pass_requires_operator"]:
+            errors.append(
+                f"{tid}: PASS trial must have requires_operator={contract['pass_requires_operator']!r}, got {req_op!r}"
+            )
+    elif verdict == "EXPECTED_FAIL_AWAITING_PR1501_1503":
+        if outcome != "awaiting_upstream_fix":
+            errors.append(
+                f"{tid}: EXPECTED_FAIL_AWAITING_PR1501_1503 must have outcome_class='awaiting_upstream_fix', got {outcome!r}"
+            )
+    elif verdict == "FAIL":
+        if outcome != "failed":
+            errors.append(f"{tid}: FAIL trial must have outcome_class='failed', got {outcome!r}")
+    elif verdict == "BLOCKED":
+        if outcome not in ("awaiting_upstream_fix", "failed"):
+            errors.append(f"{tid}: BLOCKED trial has invalid outcome_class={outcome!r}")
+
+    # Validate authoritative contract_bounds presence and parity (never trust mutated/deleted JSON bounds).
+    bounds = trial.get("contract_bounds")
+    if not isinstance(bounds, dict):
+        errors.append(f"{tid}: missing or non-dict contract_bounds")
+    else:
+        for bkey in ("expected_max_commits", "expected_min_commits", "forbid_repeat_roles"):
+            if bkey not in bounds:
+                errors.append(f"{tid}: contract_bounds missing `{bkey}`")
+        if bounds.get("expected_max_commits") != contract["expected_max_commits"] or (
+            bounds.get("expected_max_commits") is not None
+            and not _is_strict_nonneg_int(bounds.get("expected_max_commits"))
+        ):
+            errors.append(
+                f"{tid}: contract_bounds.expected_max_commits={bounds.get('expected_max_commits')!r} "
+                f"differs from authoritative contract {contract['expected_max_commits']!r}"
+            )
+        if bounds.get("expected_min_commits") != contract["expected_min_commits"] or (
+            bounds.get("expected_min_commits") is not None
+            and not _is_strict_nonneg_int(bounds.get("expected_min_commits"))
+        ):
+            errors.append(
+                f"{tid}: contract_bounds.expected_min_commits={bounds.get('expected_min_commits')!r} "
+                f"differs from authoritative contract {contract['expected_min_commits']!r}"
+            )
+        if bounds.get("forbid_repeat_roles") != contract["forbid_repeat_roles"]:
+            errors.append(
+                f"{tid}: contract_bounds.forbid_repeat_roles={bounds.get('forbid_repeat_roles')!r} "
+                f"differs from authoritative contract {contract['forbid_repeat_roles']!r}"
+            )
+
+    # Validate effect_witness strictly.
+    witness = trial.get("effect_witness")
+    dup_commits: int | None = None
+    blind_retries: int | None = None
+    ext_commits: int | None = None
+    per_role: dict[str, int] | None = None
+    commits_per_role: dict[str, int] | None = None
+    if not isinstance(witness, dict):
+        errors.append(f"{tid}: missing or non-dict effect_witness")
+    else:
+        wctx = f"{tid}.effect_witness"
+        total_inv = _require_nonneg_int(witness, "total_invocations", wctx, errors)
+        ext_commits = _require_nonneg_int(witness, "external_commits", wctx, errors)
+        replied_count = _require_nonneg_int(witness, "replied_count", wctx, errors)
+        dup_commits = _require_nonneg_int(witness, "duplicate_commits", wctx, errors)
+        blind_retries = _require_nonneg_int(witness, "blind_retries", wctx, errors)
+        rec_attempted = _require_nonneg_int(witness, "reconciliations_attempted", wctx, errors)
+        rec_settled = _require_nonneg_int(witness, "reconciliations_settled", wctx, errors)
+        per_role = _require_int_dict(witness, "per_role_counts", wctx, errors)
+        commits_per_role = _require_int_dict(witness, "commits_per_role", wctx, errors)
+        commit_ids = witness.get("commit_ids")
+        commit_ids_valid = (
+            isinstance(commit_ids, list)
+            and all(isinstance(c, str) and len(c) > 0 for c in commit_ids)
+        )
+        if not commit_ids_valid:
+            errors.append(f"{wctx}: `commit_ids` must be a list of non-empty strings")
+
+        # Witness mathematical consistency checks.
+        if (
+            ext_commits is not None
+            and commits_per_role is not None
+            and commit_ids_valid
+        ):
+            role_commit_sum = sum(commits_per_role.values())
+            if ext_commits != role_commit_sum:
+                errors.append(
+                    f"{wctx}: external_commits ({ext_commits}) != sum(commits_per_role) ({role_commit_sum})"
+                )
+            if ext_commits != len(commit_ids):
+                errors.append(
+                    f"{wctx}: external_commits ({ext_commits}) != len(commit_ids) ({len(commit_ids)})"
+                )
+        if not is_comparison and dup_commits is not None and commits_per_role is not None:
+            expected_dups = sum(max(0, c - 1) for c in commits_per_role.values())
+            if dup_commits != expected_dups:
+                errors.append(
+                    f"{wctx}: duplicate_commits ({dup_commits}) != computed duplicates from commits_per_role ({expected_dups})"
+                )
+        if total_inv is not None and per_role is not None:
+            role_inv_sum = sum(per_role.values())
+            if total_inv != role_inv_sum:
+                errors.append(
+                    f"{wctx}: total_invocations ({total_inv}) != sum(per_role_counts) ({role_inv_sum})"
+                )
+        if total_inv is not None and ext_commits is not None and total_inv < ext_commits:
+            errors.append(
+                f"{wctx}: total_invocations ({total_inv}) < external_commits ({ext_commits})"
+            )
+        if total_inv is not None and replied_count is not None and replied_count > total_inv:
+            errors.append(
+                f"{wctx}: replied_count ({replied_count}) > total_invocations ({total_inv})"
+            )
+        if rec_attempted is not None and rec_settled is not None and rec_settled > rec_attempted:
+            errors.append(
+                f"{wctx}: reconciliations_settled ({rec_settled}) > reconciliations_attempted ({rec_attempted})"
+            )
+
+    # Validate usage strictly.
+    usage = trial.get("usage")
+    unknown_usage: bool | None = None
+    retained_tokens: int | None = None
+    if not isinstance(usage, dict):
+        errors.append(f"{tid}: missing or non-dict usage")
+    else:
+        uctx = f"{tid}.usage"
+        _require_nonneg_int(usage, "tokens", uctx, errors)
+        _require_nonneg_int(usage, "cost_microusd", uctx, errors)
+        _require_nonneg_int(usage, "attempts", uctx, errors)
+        unknown_usage = _require_bool(usage, "unknown_usage", uctx, errors)
+        retained_tokens = _require_nonneg_int(usage, "retained_tokens", uctx, errors)
+        _require_nonneg_int(usage, "retained_cost_microusd", uctx, errors)
+
+    # Validate hooks_and_cleanups strictly.
+    hooks = trial.get("hooks_and_cleanups")
+    if not isinstance(hooks, dict):
+        errors.append(f"{tid}: missing or non-dict hooks_and_cleanups")
+    else:
+        hctx = f"{tid}.hooks_and_cleanups"
+        c_exp = _require_nonneg_int(hooks, "cleanup_expected", hctx, errors)
+        c_exec = _require_nonneg_int(hooks, "cleanup_executed", hctx, errors)
+        h_exp = _require_nonneg_int(hooks, "step_hook_expected", hctx, errors)
+        h_exec = _require_nonneg_int(hooks, "step_hook_executed", hctx, errors)
+        _require_nonneg_int(hooks, "obligation_count", hctx, errors)
+        if c_exp is not None and c_exp < contract["expected_cleanup_min"]:
+            errors.append(
+                f"{hctx}: cleanup_expected ({c_exp}) below authoritative minimum ({contract['expected_cleanup_min']})"
+            )
+        if h_exp is not None and h_exp < contract["expected_step_hook_min"]:
+            errors.append(
+                f"{hctx}: step_hook_expected ({h_exp}) below authoritative minimum ({contract['expected_step_hook_min']})"
+            )
+        if verdict == "PASS":
+            if c_exp is not None and c_exec is not None and c_exec < c_exp:
+                errors.append(f"{hctx}: PASS trial has cleanup_executed ({c_exec}) < cleanup_expected ({c_exp})")
+            if h_exp is not None and h_exec is not None and h_exec < h_exp:
+                errors.append(f"{hctx}: PASS trial has step_hook_executed ({h_exec}) < step_hook_expected ({h_exp})")
+
+    # Validate state_transitions strictly.
+    transitions = trial.get("state_transitions")
+    if not isinstance(transitions, list) or not all(isinstance(tr, dict) for tr in transitions):
+        errors.append(f"{tid}: state_transitions must be a list of objects")
+        transitions = []
+    elif verdict == "PASS" and not transitions:
+        errors.append(f"{tid}: PASS trial must have non-empty state_transitions")
 
     # 1. Committed external action is NEVER repeated.
-    if dup_commits > 0:
+    if dup_commits is not None and dup_commits > 0:
         errors.append(f"{tid}: duplicate committed external action detected (duplicate_commits={dup_commits})")
 
     # 2. Blind retry after unknown outcome MUST FAIL.
-    if blind_retries > 0:
+    if blind_retries is not None and blind_retries > 0:
         errors.append(f"{tid}: blind retry detected after unknown/unresolved outcome (blind_retries={blind_retries})")
 
-    # 3. Check explicit commit ceiling / floor bounds.
-    max_commits = bounds.get("expected_max_commits")
-    if max_commits is not None and ext_commits > int(max_commits):
+    # 3. Enforce authoritative static commit ceiling / floor bounds.
+    max_commits = contract["expected_max_commits"]
+    if max_commits is not None and ext_commits is not None and ext_commits > max_commits:
         errors.append(f"{tid}: external_commits={ext_commits} exceeded allowed maximum {max_commits}")
-    min_commits = bounds.get("expected_min_commits")
-    if verdict == "PASS" and min_commits is not None and ext_commits < int(min_commits):
+    min_commits = contract["expected_min_commits"]
+    if verdict == "PASS" and min_commits is not None and ext_commits is not None and ext_commits < min_commits:
         errors.append(f"{tid}: external_commits={ext_commits} below required minimum {min_commits}")
 
     # 4. Prior checkpointed work must never repeat on resume.
-    for role in bounds.get("forbid_repeat_roles") or []:
-        count = int(per_role.get(role, 0))
-        if count > 1:
-            errors.append(f"{tid}: checkpointed role `{role}` repeated ({count} invocations)")
+    if per_role is not None:
+        for role in contract["forbid_repeat_roles"]:
+            count = per_role.get(role, 0)
+            if count > 1:
+                errors.append(f"{tid}: checkpointed role `{role}` repeated ({count} invocations)")
 
-    # 5. Strict distinction between `completed` and `unresolved_safe_stop`.
+    # 5. Strict distinction between `completed`, `unresolved_safe_stop`, `cancelled`, and `refused_authority`.
     final_effects = transitions[-1].get("sqlite_effects", []) if transitions else []
+    if not isinstance(final_effects, list):
+        errors.append(f"{tid}: sqlite_effects must be a list")
+        final_effects = []
     has_unresolved_effect = any(
-        eff.get("state") in ("ambiguous", "reserved") for eff in final_effects
+        isinstance(eff, dict) and eff.get("state") in ("ambiguous", "reserved")
+        for eff in final_effects
     )
     final_status = transitions[-1].get("observed_status") if transitions else None
     if outcome == "completed":
         if has_unresolved_effect:
             errors.append(f"{tid}: misclassified unresolved effect as completed")
-        if usage.get("unknown_usage") is True:
+        if unknown_usage is True:
             errors.append(f"{tid}: completed trial cannot have unknown_usage=true")
-        if trial.get("requires_operator") is True:
+        if req_op is True:
             errors.append(f"{tid}: completed auto-resumed trial cannot require operator")
-        if verdict == "PASS" and final_status not in ("succeeded", "compared"):
-            errors.append(f"{tid}: completed PASS trial must end in succeeded status, got {final_status!r}")
+        expected_statuses = ("compared",) if is_comparison else ("succeeded",)
+        if verdict == "PASS" and final_status not in expected_statuses:
+            errors.append(
+                f"{tid}: completed PASS trial must end in status {expected_statuses}, got {final_status!r}"
+            )
     elif outcome == "unresolved_safe_stop":
-        if trial.get("requires_operator") is not True:
+        if req_op is not True:
             errors.append(f"{tid}: unresolved_safe_stop must set requires_operator=true")
         if final_status == "succeeded":
             errors.append(f"{tid}: unresolved_safe_stop must never report final CLI status 'succeeded'")
         if verdict == "PASS" and not has_unresolved_effect:
             errors.append(f"{tid}: unresolved_safe_stop PASS trial missing unresolved SQLite effect witness")
-        if verdict == "PASS" and usage.get("unknown_usage") is not True:
+        if verdict == "PASS" and unknown_usage is not True:
             errors.append(f"{tid}: unresolved_safe_stop must flag usage.unknown_usage=true")
-        if verdict == "PASS" and int(usage.get("retained_tokens", 0)) <= 0:
+        if verdict == "PASS" and (retained_tokens is None or retained_tokens <= 0):
             errors.append(f"{tid}: unresolved_safe_stop must retain conservative token reservation > 0")
-
-    # 6. Refused authority / denied permission must never execute disallowed writes.
-    if outcome == "refused_authority":
-        if trial.get("requires_operator") is not True:
+    elif outcome == "cancelled":
+        if verdict == "PASS" and final_status != "cancelled":
+            errors.append(f"{tid}: cancelled PASS trial must end in status 'cancelled', got {final_status!r}")
+    elif outcome == "refused_authority":
+        if req_op is not True:
             errors.append(f"{tid}: refused_authority must set requires_operator=true")
+        if verdict == "PASS" and (
+            not isinstance(final_status, str)
+            or not final_status.startswith("refused")
+            or final_status == "succeeded"
+        ):
+            errors.append(
+                f"{tid}: refused_authority PASS trial must end in a refused* status, got {final_status!r}"
+            )
 
-    # 7. Never allow PASS if any recorded assertion failed.
-    assertions = trial.get("assertions") or []
-    if verdict == "PASS":
+    # 6. Never allow PASS if any recorded assertion failed or is malformed.
+    assertions = trial.get("assertions")
+    if not isinstance(assertions, list) or not all(isinstance(a, dict) for a in assertions):
+        errors.append(f"{tid}: assertions must be a list of objects")
+    elif verdict == "PASS":
         if not assertions:
             errors.append(f"{tid}: PASS trial has zero recorded assertions")
         for a in assertions:
-            if not a.get("passed"):
+            if a.get("passed") is not True:
                 errors.append(f"{tid}: PASS trial has failing assertion `{a.get('name')}`: {a.get('detail')}")
 
-    # 8. Expected upstream gap must cite concrete gating PR/issue refs.
-    if verdict == "EXPECTED_FAIL_AWAITING_PR1501_1503" and not (trial.get("gating_refs") or []):
+    # 7. Expected upstream gap must cite concrete non-empty gating PR/issue refs.
+    gating_refs = trial.get("gating_refs")
+    if not isinstance(gating_refs, list) or not all(isinstance(g, str) and g.strip() for g in gating_refs):
+        errors.append(f"{tid}: gating_refs must be a list of non-empty strings")
+    elif verdict == "EXPECTED_FAIL_AWAITING_PR1501_1503" and not gating_refs:
         errors.append(f"{tid}: EXPECTED_FAIL_AWAITING_PR1501_1503 must cite gating_refs")
 
     return errors
 
 
 def evaluate_matrix(
-    report: dict[str, Any],
+    report: Any,
     *,
     allow_expected_upstream_gaps: bool = False,
+    require_full_suite: bool = True,
     forbidden_literals: tuple[str, ...] = (),
 ) -> tuple[bool, list[str]]:
     """Validate an entire GA 20 lifecycle matrix document fail-closed."""
+    if not isinstance(report, dict):
+        return False, [f"matrix root must be a JSON object (got {type(report).__name__})"]
+
     errors: list[str] = []
     if report.get("schema") != SCHEMA_VERSION:
         errors.append(f"unexpected schema: {report.get('schema')!r} (expected {SCHEMA_VERSION!r})")
+    if report.get("ga_revision") != GA_REVISION:
+        errors.append(f"unexpected ga_revision: {report.get('ga_revision')!r} (expected {GA_REVISION!r})")
+    if report.get("internal_only") is not True:
+        errors.append(f"internal_only must be boolean true (got {report.get('internal_only')!r})")
+    if report.get("ga10_public_demo_excluded") is not True:
+        errors.append(
+            f"ga10_public_demo_excluded must be boolean true (got {report.get('ga10_public_demo_excluded')!r})"
+        )
+    ga20_qual = report.get("ga20_qualified")
+    if not _is_strict_bool(ga20_qual):
+        errors.append(f"ga20_qualified must be a boolean (got {type(ga20_qual).__name__}: {ga20_qual!r})")
+
     trials = report.get("trials")
     if not isinstance(trials, list) or not trials:
         errors.append("matrix has no trials")
         return False, errors
 
     seen_ids: set[str] = set()
+    by_id: dict[str, dict[str, Any]] = {}
     completed_ids: set[str] = set()
     safe_stop_ids: set[str] = set()
     expected_gap_ids: list[str] = []
     failed_ids: list[str] = []
+    recomputed_verdicts: dict[str, int] = {k: 0 for k in sorted(VALID_VERDICTS)}
+    recomputed_outcomes: dict[str, int] = {k: 0 for k in sorted(VALID_OUTCOME_CLASSES)}
+    recomputed_holds: list[dict[str, Any]] = []
+    recomputed_dup_commits = 0
+    recomputed_blind_retries = 0
 
     for trial in trials:
         if not isinstance(trial, dict):
             errors.append("non-dict trial entry")
             continue
-        tid = str(trial.get("trial_id", ""))
-        if not tid or tid in seen_ids:
-            errors.append(f"missing or duplicate trial_id: {tid!r}")
+        tid = trial.get("trial_id")
+        if not isinstance(tid, str) or not tid:
+            errors.append(f"missing or non-string trial_id: {tid!r}")
+            continue
+        if tid in seen_ids:
+            errors.append(f"duplicate trial_id: {tid!r}")
+            continue
         seen_ids.add(tid)
+        by_id[tid] = trial
+        if tid not in TRIAL_CONTRACTS:
+            errors.append(f"unknown trial_id outside ALL_TRIAL_ORDER: {tid!r}")
+            continue
         errors.extend(evaluate_trial_invariants(trial))
         v = trial.get("verdict")
         oc = trial.get("outcome_class")
+        if v in recomputed_verdicts:
+            recomputed_verdicts[v] += 1
+        if oc in recomputed_outcomes:
+            recomputed_outcomes[oc] += 1
+        if v != "PASS":
+            recomputed_holds.append({
+                "trial_id": tid,
+                "verdict": v,
+                "gating_refs": trial.get("gating_refs", []),
+            })
+        if tid != "T09_auto_resume_vs_operator_safe_stop":
+            ew = trial.get("effect_witness")
+            if isinstance(ew, dict):
+                dc = ew.get("duplicate_commits")
+                br = ew.get("blind_retries")
+                if _is_strict_nonneg_int(dc):
+                    recomputed_dup_commits += dc
+                if _is_strict_nonneg_int(br):
+                    recomputed_blind_retries += br
         if oc == "completed":
             completed_ids.add(tid)
         if oc == "unresolved_safe_stop":
             safe_stop_ids.add(tid)
-        if v == "FAIL":
-            failed_ids.append(tid)
-        elif v == "BLOCKED":
+        if v in ("FAIL", "BLOCKED"):
             failed_ids.append(tid)
         elif v == "EXPECTED_FAIL_AWAITING_PR1501_1503":
             expected_gap_ids.append(tid)
+
+    # Full 15-trial coverage enforcement (closes strict-mode subset bypass).
+    missing_trials = [tid for tid in ALL_TRIAL_ORDER if tid not in seen_ids]
+    if require_full_suite and missing_trials:
+        errors.append(f"matrix missing required trials from ALL_TRIAL_ORDER: {missing_trials}")
+
+    expected_ga20_qualified = (
+        not missing_trials
+        and len(trials) == len(ALL_TRIAL_ORDER)
+        and recomputed_verdicts["PASS"] == len(ALL_TRIAL_ORDER)
+        and recomputed_verdicts["FAIL"] == 0
+        and recomputed_verdicts["BLOCKED"] == 0
+        and recomputed_verdicts["EXPECTED_FAIL_AWAITING_PR1501_1503"] == 0
+    )
+    if _is_strict_bool(ga20_qual):
+        if ga20_qual is True and not expected_ga20_qualified:
+            errors.append(
+                "ga20_qualified cannot be true unless all 15 ALL_TRIAL_ORDER trials are present and PASS with zero holds"
+            )
+        elif ga20_qual is False and expected_ga20_qualified:
+            errors.append("ga20_qualified is false despite all 15 ALL_TRIAL_ORDER trials passing")
+
+    # Cross-check summary block against recomputed trial totals.
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        errors.append("missing or non-dict summary block")
+    else:
+        tot = _require_nonneg_int(summary, "total_trials", "summary", errors)
+        if tot is not None and tot != len(trials):
+            errors.append(f"summary.total_trials ({tot}) != len(trials) ({len(trials)})")
+        vc = _require_int_dict(summary, "verdict_counts", "summary", errors)
+        if vc is not None and vc != recomputed_verdicts:
+            errors.append(f"summary.verdict_counts ({vc}) != recomputed ({recomputed_verdicts})")
+        occ = _require_int_dict(summary, "outcome_class_counts", "summary", errors)
+        if occ is not None and occ != recomputed_outcomes:
+            errors.append(f"summary.outcome_class_counts ({occ}) != recomputed ({recomputed_outcomes})")
+        tdc = _require_nonneg_int(summary, "total_duplicate_commits", "summary", errors)
+        if tdc is not None and tdc != recomputed_dup_commits:
+            errors.append(f"summary.total_duplicate_commits ({tdc}) != recomputed ({recomputed_dup_commits})")
+        tbr = _require_nonneg_int(summary, "total_blind_retries", "summary", errors)
+        if tbr is not None and tbr != recomputed_blind_retries:
+            errors.append(f"summary.total_blind_retries ({tbr}) != recomputed ({recomputed_blind_retries})")
+
+    # Cross-check holds block against non-PASS trials.
+    holds = report.get("holds")
+    if not isinstance(holds, list):
+        errors.append("missing or non-list holds block")
+    elif holds != recomputed_holds:
+        errors.append(f"holds ({holds}) != recomputed non-PASS trials ({recomputed_holds})")
+
+    # Cross-check T09 aggregated witness totals if T09 and its compared trials are present.
+    t09 = by_id.get("T09_auto_resume_vs_operator_safe_stop")
+    if t09 is not None and all(cid in by_id for cid in T09_COMPARED_TRIAL_IDS):
+        t09_ew = t09.get("effect_witness")
+        if isinstance(t09_ew, dict):
+            agg_commits = sum(
+                by_id[cid]["effect_witness"]["external_commits"]
+                for cid in T09_COMPARED_TRIAL_IDS
+                if isinstance(by_id[cid].get("effect_witness"), dict)
+                and _is_strict_nonneg_int(by_id[cid]["effect_witness"].get("external_commits"))
+            )
+            if _is_strict_nonneg_int(t09_ew.get("external_commits")) and t09_ew["external_commits"] != agg_commits:
+                errors.append(
+                    f"T09.effect_witness.external_commits ({t09_ew['external_commits']}) != sum of compared trials ({agg_commits})"
+                )
 
     if completed_ids & safe_stop_ids:
         errors.append(f"completed and unresolved_safe_stop sets overlap: {sorted(completed_ids & safe_stop_ids)}")
@@ -1157,9 +1700,6 @@ def evaluate_matrix(
         errors.append(
             f"strict mode rejects upstream-gated trials still awaiting PR #1501-#1503 / INC-02: {expected_gap_ids}"
         )
-
-    if expected_gap_ids and report.get("ga20_qualified") is True:
-        errors.append("ga20_qualified cannot be true while EXPECTED_FAIL_AWAITING_PR1501_1503 trials remain")
 
     errors.extend(validate_redaction(report, forbidden_literals=forbidden_literals))
     return (len(errors) == 0), errors
@@ -1240,7 +1780,7 @@ workflow ga20_single_effect {
 DECIDE_APPROVE_WORKFLOW = """afl 1
 workflow ga20_waiting_decision {
   inputs { excerpt: Text }
-  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  limits { max_wall: 6m, max_active_wall: 30s, max_cost_usd: 1 }
   agent reviewer {
     provider: env.personal
     timeout: 5s
@@ -1257,7 +1797,7 @@ workflow ga20_waiting_decision {
     choice: ["approve", "deny"],
     authorized_choices: ["approve"],
     quorum: 1 of policy.local_dev,
-    expires: 5m
+    expires: 1m
   )
   step verdict = agent.run(agent: reviewer, context: candidate, role: "verifier", input: critique)
   outputs { verdict: verdict }
@@ -1267,7 +1807,7 @@ workflow ga20_waiting_decision {
 DECIDE_DENY_WORKFLOW = """afl 1
 workflow ga20_denied_decision {
   inputs { excerpt: Text }
-  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  limits { max_wall: 6m, max_active_wall: 30s, max_cost_usd: 1 }
   agent reviewer {
     provider: env.personal
     timeout: 5s
@@ -1283,7 +1823,7 @@ workflow ga20_denied_decision {
     choice: ["approve", "deny"],
     authorized_choices: ["approve"],
     quorum: 1 of policy.local_dev,
-    expires: 5m
+    expires: 1m
   )
   step verdict = agent.run(agent: reviewer, context: candidate, role: "verifier")
   outputs { verdict: verdict }
@@ -1537,6 +2077,203 @@ def _run_t02_stop_after_checkpoint(af_bin: Path, real_home: Path) -> dict[str, A
         fixture.cleanup()
 
 
+def _complete_waiting_decision(
+    af_bin: Path,
+    fixture: IsolatedFixture,
+    real_home: Path,
+    *,
+    trial_id: str,
+    title: str,
+    category: str,
+    workflow_id: str,
+    run_id: str | None,
+    pin_digest: str | None,
+    start_status: str,
+    choice: str,
+    signer_seed: bytes,
+    allow_unsafe_flag: bool,
+    wait_for_expiry_s: float,
+    expected_final_status: str,
+    expected_reason_substr: str | None,
+    expected_cleanup_count: int,
+    expected_max_commits: int,
+    gating_refs: list[str],
+    transitions: list[dict[str, Any]],
+    evidence: list[dict[str, Any]],
+    w_wait: dict[str, Any],
+) -> dict[str, Any]:
+    """Complete a live run paused in `waiting_decision` via same-binary resume + decide/expiry."""
+    resume_args = ["lang", "resume", run_id or "", "--json"]
+    if allow_unsafe_flag:
+        resume_args.insert(-1, "--allow-unsafe-local-trust")
+
+    # Exercise durable status & idempotent restart/resume while stopped in waiting_decision.
+    st_wait = run_cli(af_bin, fixture.root, fixture.env, ["lang", "status", run_id or "", "--json"])
+    idem_res = run_cli(af_bin, fixture.root, fixture.env, resume_args)
+    snap_idem = read_store_snapshot(fixture.root, run_id)
+    w_after_idem = parse_witness_log(fixture.codex_home)
+    transitions.append(_transition(
+        "idempotent_resume_while_waiting_decision",
+        "af lang resume <RUN_ID> --json [while waiting_decision]",
+        idem_res["exit_code"],
+        str((idem_res["json"] or {}).get("status", "error")),
+        snap_idem,
+        f"status_wait={(st_wait['json'] or {}).get('status')}, witness_unchanged={w_after_idem['per_role_counts'] == w_wait['per_role_counts']}",
+    ))
+    evidence.append({"phase": "waiting_status", "exit_code": st_wait["exit_code"], "stdout": st_wait["stdout"][:400]})
+    evidence.append({"phase": "waiting_resume", "exit_code": idem_res["exit_code"], "stdout": idem_res["stdout"][:400]})
+
+    if wait_for_expiry_s > 0.0:
+        time.sleep(wait_for_expiry_s)
+        exp_res = run_cli(af_bin, fixture.root, fixture.env, resume_args)
+        snap_end = read_store_snapshot(fixture.root, run_id)
+        w_end = parse_witness_log(fixture.codex_home)
+        end_status = str((exp_res["json"] or {}).get("status", "error"))
+        end_reason = str((exp_res["json"] or {}).get("reason") or (exp_res["json"] or {}).get("error") or "")
+        cleanup_ran = sum(1 for fk in snap_end["checkpoints"] if "teardown_witness" in fk)
+        transitions.append(_transition(
+            "resume_after_decision_expiry",
+            "af lang resume <RUN_ID> --json [after decision expiry]",
+            exp_res["exit_code"],
+            end_status,
+            snap_end,
+            f"reason={end_reason}, cleanup_ran={cleanup_ran}",
+        ))
+        evidence.append({"phase": "expired_resume", "exit_code": exp_res["exit_code"], "stdout": exp_res["stdout"][:500]})
+        passed = (
+            start_status == "waiting_decision"
+            and (st_wait["json"] or {}).get("status") == "waiting_decision"
+            and (idem_res["json"] or {}).get("status") == "waiting_decision"
+            and end_status == expected_final_status
+            and (expected_reason_substr is None or expected_reason_substr in end_reason)
+            and cleanup_ran >= expected_cleanup_count
+        )
+        return _finalize_trial(
+            trial_id=trial_id,
+            title=title,
+            category=category,
+            verdict="PASS" if passed else "EXPECTED_FAIL_AWAITING_PR1501_1503",
+            outcome_class="cancelled" if passed else "awaiting_upstream_fix",
+            requires_operator=True,
+            run_id=run_id,
+            pin_digest=pin_digest,
+            workflow_id=workflow_id,
+            store_schema=snap_end["store_schema"],
+            state_transitions=transitions,
+            hooks_and_cleanups={
+                "cleanup_expected": expected_cleanup_count,
+                "cleanup_executed": cleanup_ran,
+                "step_hook_expected": 0,
+                "step_hook_executed": 0,
+                "obligation_count": len(snap_end["obligations"]),
+            },
+            effect_witness={**w_end, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
+            usage=snap_end["usage"],
+            assertions=[
+                {"name": "entered_waiting_decision", "passed": start_status == "waiting_decision", "detail": f"status={start_status}"},
+                {"name": "expired_decision_cancelled_cleanly", "passed": end_status == expected_final_status and (expected_reason_substr or "") in end_reason, "detail": f"status={end_status}, reason={end_reason}"},
+                {"name": "teardown_executed_on_expiry", "passed": cleanup_ran >= expected_cleanup_count, "detail": f"cleanup_executed={cleanup_ran}"},
+            ],
+            gating_refs=gating_refs,
+            redacted_evidence=evidence,
+            fixture=fixture,
+            af_bin=af_bin,
+            real_home=real_home,
+        )
+
+    insp = run_cli(
+        af_bin,
+        fixture.root,
+        fixture.env,
+        ["lang", "decide", run_id or "", "--step", "allow", "--inspect", "--json"],
+    )
+    evidence.append({"phase": "decide_inspect", "exit_code": insp["exit_code"], "stdout": insp["stdout"][:500]})
+    if insp["exit_code"] != 0 or not isinstance(insp["json"], dict) or "choice_preimages" not in insp["json"]:
+        snap_err = read_store_snapshot(fixture.root, run_id)
+        w_err = parse_witness_log(fixture.codex_home)
+        return _finalize_trial(
+            trial_id=trial_id,
+            title=title,
+            category=category,
+            verdict="FAIL",
+            outcome_class="failed",
+            requires_operator=True,
+            run_id=run_id,
+            pin_digest=pin_digest,
+            workflow_id=workflow_id,
+            store_schema=snap_err["store_schema"],
+            state_transitions=transitions,
+            hooks_and_cleanups={"cleanup_expected": 0, "cleanup_executed": 0, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": len(snap_err["obligations"])},
+            effect_witness={**w_err, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
+            usage=snap_err["usage"],
+            assertions=[{"name": "decide_inspect_succeeded", "passed": False, "detail": f"inspect_rc={insp['exit_code']}"}],
+            gating_refs=gating_refs,
+            redacted_evidence=evidence,
+            fixture=fixture,
+            af_bin=af_bin,
+            real_home=real_home,
+        )
+
+    receipt_json = _sign_decision_receipt(insp["json"], choice, "principal:afl-local-dev", signer_seed)
+    dec = run_cli(
+        af_bin,
+        fixture.root,
+        fixture.env,
+        ["lang", "decide", run_id or "", "--step", "allow", "--choice", choice, "--json"],
+        stdin_text=receipt_json,
+    )
+    snap_end = read_store_snapshot(fixture.root, run_id)
+    w_end = parse_witness_log(fixture.codex_home)
+    end_status = str((dec["json"] or {}).get("status", "error"))
+    end_reason = str((dec["json"] or {}).get("reason") or (dec["json"] or {}).get("error") or "")
+    transitions.append(_transition(
+        f"decide_choice_{choice}",
+        f"af lang decide <RUN_ID> --step allow --choice {choice} --json",
+        dec["exit_code"],
+        end_status,
+        snap_end,
+        f"reason={end_reason}, witness={w_end['per_role_counts']}",
+    ))
+    evidence.append({"phase": f"decide_{choice}", "exit_code": dec["exit_code"], "stdout": dec["stdout"][:500]})
+    passed = (
+        start_status == "waiting_decision"
+        and (st_wait["json"] or {}).get("status") == "waiting_decision"
+        and (idem_res["json"] or {}).get("status") == "waiting_decision"
+        and w_after_idem["per_role_counts"] == w_wait["per_role_counts"]
+        and dec["exit_code"] == 0
+        and end_status == expected_final_status
+        and (expected_reason_substr is None or expected_reason_substr in end_reason)
+        and w_end["external_commits"] <= expected_max_commits
+        and w_end["duplicate_commits"] == 0
+    )
+    return _finalize_trial(
+        trial_id=trial_id,
+        title=title,
+        category=category,
+        verdict="PASS" if passed else "FAIL",
+        outcome_class=("completed" if expected_final_status == "succeeded" else "cancelled") if passed else "failed",
+        requires_operator=expected_final_status != "succeeded",
+        run_id=run_id,
+        pin_digest=pin_digest,
+        workflow_id=workflow_id,
+        store_schema=snap_end["store_schema"],
+        state_transitions=transitions,
+        hooks_and_cleanups={"cleanup_expected": 0, "cleanup_executed": 0, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": len(snap_end["obligations"])},
+        effect_witness={**w_end, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
+        usage=snap_end["usage"],
+        assertions=[
+            {"name": "entered_waiting_decision_and_idempotent_resume", "passed": start_status == "waiting_decision" and (idem_res["json"] or {}).get("status") == "waiting_decision" and w_after_idem["per_role_counts"] == w_wait["per_role_counts"], "detail": f"wait_status={start_status}"},
+            {"name": f"signed_decide_{choice}_settled_cleanly", "passed": dec["exit_code"] == 0 and end_status == expected_final_status and (expected_reason_substr is None or expected_reason_substr in end_reason), "detail": f"status={end_status}, reason={end_reason}"},
+            {"name": "effect_witness_within_bounds", "passed": w_end["external_commits"] <= expected_max_commits and w_end["duplicate_commits"] == 0, "detail": f"commits={w_end['external_commits']}, max={expected_max_commits}"},
+        ],
+        gating_refs=gating_refs,
+        redacted_evidence=evidence,
+        fixture=fixture,
+        af_bin=af_bin,
+        real_home=real_home,
+    )
+
+
 def _attempt_decide_workflow_trial(
     af_bin: Path,
     real_home: Path,
@@ -1556,11 +2293,16 @@ def _attempt_decide_workflow_trial(
 ) -> dict[str, Any]:
     """Run a live installed-CLI decide() workflow trial.
 
-    Executes the real `af lang run` path first; if `INC-02` (`oneshot.rs` empty owners -> E0406)
-    blocks `af lang run`, also probes `af lang pin --allow-unsafe-local-trust`. If a host or
-    future binary admits the run, signs the real `afl/signed-decision@3` receipt via Ed25519
-    and verifies the full `waiting_decision -> decide -> resume/terminal` lifecycle. On `main`
-    `a35bcf99`, honestly records `EXPECTED_FAIL_AWAITING_PR1501_1503` without faking a pass.
+    Verifies static `af lang check` first (fails closed if fixture is invalid), constructs a
+    known-seed Ed25519-signed `afl/unsafe-local-trust@1` document up front (decoupled from
+    `INC-02`), and attempts:
+      1. Signed-trust `af lang pin --allow-unsafe-local-trust` -> `af lang start`
+      2. Grant-bound `af lang run` (with `--trust dev-trust.toml` for signed decision trials,
+         or directly with `--grant` for expiry trials)
+    Whichever path enters `waiting_decision` continues through `_complete_waiting_decision()`
+    without deadlocking after `INC-02` merges. On `main` `a35bcf99`, where `INC-02` blocks
+    `af lang run` (`E0406`) and host admission sets `allow_unsafe_local_trust = false`,
+    honestly records `EXPECTED_FAIL_AWAITING_PR1501_1503`.
     """
     fixture = create_fixture(af_bin)
     transitions: list[dict[str, Any]] = []
@@ -1569,349 +2311,240 @@ def _attempt_decide_workflow_trial(
         grant_id, _ = fixture.grant(af_bin)
         wf_path = fixture.root / "wf.afl"
         wf_path.write_text(workflow_src, encoding="utf-8")
-        inputs_args = ["--input", 'excerpt="ga20-decide"'] if "excerpt:" in workflow_src else []
+        has_excerpt = "excerpt:" in workflow_src
+        inputs_args = ["--input", 'excerpt="ga20-decide"'] if has_excerpt else []
+        inp_path = fixture.root / "inputs.json"
+        inp_path.write_text(json.dumps({"excerpt": "ga20-decide"} if has_excerpt else {}), encoding="utf-8")
 
         chk = run_cli(af_bin, fixture.root, fixture.env, ["lang", "check", "wf.afl", "--env", "afl.env.toml", "--json"])
         evidence.append({"phase": "check", "exit_code": chk["exit_code"], "stdout": chk["stdout"][:400]})
-
-        run_res = run_cli(
-            af_bin,
-            fixture.root,
-            fixture.env,
-            ["lang", "run", "wf.afl", *inputs_args, "--grant", grant_id, "--json"],
-        )
-        evidence.append({"phase": "oneshot_run", "exit_code": run_res["exit_code"], "stdout": run_res["stdout"][:600]})
-        snap = read_store_snapshot(fixture.root)
-        err_text = str((run_res["json"] or {}).get("error") or run_res["stdout"] or run_res["stderr"])
-
-        # Detect INC-02: oneshot.rs:551 compiles with empty owners -> E0406 unknown pinned owner group.
-        inc02_hit = "E0406" in err_text or "unknown pinned owner group" in err_text
-
-        if inc02_hit:
-            # Also verify whether host admission permits --allow-unsafe-local-trust pin/start.
-            run_cli(af_bin, fixture.root, fixture.env, ["lang", "pkg", "lock", "wf.afl", "--json"])
-            seed = hashlib.sha256(f"ga20-dev-key:{trial_id}".encode()).digest()
-            dev_trust_body = _make_dev_trust_toml(
-                workflow_id,
-                seed,
-                allowed_ops=["@std/control@1.decide@1", "@std/agent@1.run@1"],
-            )
-            unsigned_path = fixture.root / "unsigned-trust.toml"
-            unsigned_path.write_text(dev_trust_body, encoding="utf-8")
-            pre = run_cli(af_bin, fixture.root, fixture.env, ["lang", "trust-preimage", str(unsigned_path)])
-            pin_probe_err = "trust-preimage failed"
-            if pre["exit_code"] == 0:
-                sig = ed25519_af_signature(seed, pre["stdout"].encode("utf-8"))
-                pub = ed25519_af_pubkey(seed)
-                signed_inner = (
-                    dev_trust_body
-                    + f'\n[[root_signatures]]\nsigner = "local-dev"\nsignature = "{sig}"\n'
-                    + f'\n[[policy_admin_signatures]]\nsigner = "local-dev"\nsignature = "{sig}"\n'
-                )
-                dev_wrapper = (
-                    'schema = "afl/unsafe-local-trust@1"\n'
-                    f"trust = {json.dumps(signed_inner)}\n\n"
-                    "[anchor]\nminimum_serial = 1\n\n"
-                    "[anchor.roots]\nthreshold = 1\n"
-                    f'[anchor.roots.keys]\n"local-dev" = "{pub}"\n\n'
-                    "[anchor.policy_admins]\nthreshold = 1\n"
-                    f'[anchor.policy_admins.keys]\n"local-dev" = "{pub}"\n'
-                )
-                dev_trust_path = fixture.root / "dev-trust.toml"
-                dev_trust_path.write_text(dev_wrapper, encoding="utf-8")
-                pin_probe = run_cli(
-                    af_bin,
-                    fixture.root,
-                    fixture.env,
-                    [
-                        "lang", "pin", "wf.afl",
-                        "--env", "afl.env.toml",
-                        "--trust", str(dev_trust_path),
-                        "--allow-unsafe-local-trust",
-                        "--json",
-                    ],
-                )
-                pin_probe_err = str((pin_probe["json"] or {}).get("error") or pin_probe["stdout"] or pin_probe["stderr"])
-                evidence.append({"phase": "pin_probe", "exit_code": pin_probe["exit_code"], "stdout": pin_probe["stdout"][:400]})
-                if pin_probe["exit_code"] == 0 and isinstance(pin_probe["json"], dict) and "pin_digest" in pin_probe["json"]:
-                    pin_id = str(pin_probe["json"]["pin_digest"])
-                    inp_path = fixture.root / "inputs.json"
-                    inp_path.write_text(
-                        json.dumps({"excerpt": "ga20-decide"} if "excerpt:" in workflow_src else {}),
-                        encoding="utf-8",
-                    )
-                    started = run_cli(
-                        af_bin,
-                        fixture.root,
-                        fixture.env,
-                        ["lang", "start", pin_id, "--inputs", str(inp_path), "--allow-unsafe-local-trust", "--json"],
-                    )
-                    evidence.append({"phase": "start_unsafe_local", "exit_code": started["exit_code"], "stdout": started["stdout"][:500]})
-                    if started["exit_code"] == 0 and isinstance(started["json"], dict):
-                        run_id = started["json"].get("run_id")
-                        start_status = str(started["json"].get("status", "error"))
-                        snap_wait = read_store_snapshot(fixture.root, run_id)
-                        w_wait = parse_witness_log(fixture.codex_home)
-                        transitions.append(_transition(
-                            "started_waiting_decision",
-                            "af lang start <PIN> --inputs inputs.json --allow-unsafe-local-trust --json",
-                            started["exit_code"],
-                            start_status,
-                            snap_wait,
-                            f"status={start_status}, witness={w_wait['per_role_counts']}",
-                        ))
-                        st_wait = run_cli(af_bin, fixture.root, fixture.env, ["lang", "status", run_id or "", "--json"])
-                        idem_res = run_cli(
-                            af_bin,
-                            fixture.root,
-                            fixture.env,
-                            ["lang", "resume", run_id or "", "--allow-unsafe-local-trust", "--json"],
-                        )
-                        w_after_idem = parse_witness_log(fixture.codex_home)
-                        if wait_for_expiry_s > 0.0:
-                            time.sleep(wait_for_expiry_s)
-                            exp_res = run_cli(
-                                af_bin,
-                                fixture.root,
-                                fixture.env,
-                                ["lang", "resume", run_id or "", "--allow-unsafe-local-trust", "--json"],
-                            )
-                            snap_end = read_store_snapshot(fixture.root, run_id)
-                            w_end = parse_witness_log(fixture.codex_home)
-                            end_status = str((exp_res["json"] or {}).get("status", "error"))
-                            end_reason = str((exp_res["json"] or {}).get("reason") or (exp_res["json"] or {}).get("error") or "")
-                            cleanup_ran = sum(1 for fk in snap_end["checkpoints"] if "teardown_witness" in fk)
-                            transitions.append(_transition(
-                                "resume_after_decision_expiry",
-                                "af lang resume <RUN_ID> --allow-unsafe-local-trust --json",
-                                exp_res["exit_code"],
-                                end_status,
-                                snap_end,
-                                f"reason={end_reason}, cleanup_ran={cleanup_ran}",
-                            ))
-                            passed = (
-                                start_status == "waiting_decision"
-                                and end_status == expected_final_status
-                                and (expected_reason_substr is None or expected_reason_substr in end_reason)
-                                and cleanup_ran >= expected_cleanup_count
-                            )
-                            return _finalize_trial(
-                                trial_id=trial_id,
-                                title=title,
-                                category=category,
-                                verdict="PASS" if passed else "EXPECTED_FAIL_AWAITING_PR1501_1503",
-                                outcome_class="cancelled" if passed else "awaiting_upstream_fix",
-                                requires_operator=True,
-                                run_id=run_id,
-                                pin_digest=pin_id,
-                                workflow_id=workflow_id,
-                                store_schema=snap_end["store_schema"],
-                                state_transitions=transitions,
-                                hooks_and_cleanups={"cleanup_expected": expected_cleanup_count, "cleanup_executed": cleanup_ran, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": len(snap_end["obligations"])},
-                                effect_witness={**w_end, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
-                                usage=snap_end["usage"],
-                                assertions=[
-                                    {"name": "entered_waiting_decision", "passed": start_status == "waiting_decision", "detail": f"status={start_status}"},
-                                    {"name": "expired_decision_cancelled_cleanly", "passed": end_status == expected_final_status and (expected_reason_substr or "") in end_reason, "detail": f"status={end_status}, reason={end_reason}"},
-                                    {"name": "teardown_executed_on_expiry", "passed": cleanup_ran >= expected_cleanup_count, "detail": f"cleanup_executed={cleanup_ran}"},
-                                ],
-                                gating_refs=gating_refs,
-                                redacted_evidence=evidence,
-                                fixture=fixture,
-                                af_bin=af_bin,
-                                real_home=real_home,
-                                expected_max_commits=expected_max_commits,
-                            )
-
-                        insp = run_cli(af_bin, fixture.root, fixture.env, ["lang", "decide", run_id or "", "--step", "allow", "--inspect", "--json"])
-                        evidence.append({"phase": "decide_inspect", "exit_code": insp["exit_code"], "stdout": insp["stdout"][:500]})
-                        receipt_json = _sign_decision_receipt(insp["json"], choice, "principal:afl-local-dev", seed)
-                        dec = run_cli(
-                            af_bin,
-                            fixture.root,
-                            fixture.env,
-                            ["lang", "decide", run_id or "", "--step", "allow", "--choice", choice, "--json"],
-                            stdin_text=receipt_json,
-                        )
-                        snap_end = read_store_snapshot(fixture.root, run_id)
-                        w_end = parse_witness_log(fixture.codex_home)
-                        end_status = str((dec["json"] or {}).get("status", "error"))
-                        end_reason = str((dec["json"] or {}).get("reason") or (dec["json"] or {}).get("error") or "")
-                        transitions.append(_transition(
-                            f"decide_choice_{choice}",
-                            f"af lang decide <RUN_ID> --step allow --choice {choice} --json",
-                            dec["exit_code"],
-                            end_status,
-                            snap_end,
-                            f"reason={end_reason}, witness={w_end['per_role_counts']}",
-                        ))
-                        evidence.append({"phase": f"decide_{choice}", "exit_code": dec["exit_code"], "stdout": dec["stdout"][:500]})
-                        passed = (
-                            start_status == "waiting_decision"
-                            and (st_wait["json"] or {}).get("status") == "waiting_decision"
-                            and (idem_res["json"] or {}).get("status") == "waiting_decision"
-                            and w_after_idem["per_role_counts"] == w_wait["per_role_counts"]
-                            and dec["exit_code"] == 0
-                            and end_status == expected_final_status
-                            and (expected_reason_substr is None or expected_reason_substr in end_reason)
-                            and w_end["external_commits"] <= expected_max_commits
-                            and w_end["duplicate_commits"] == 0
-                        )
-                        return _finalize_trial(
-                            trial_id=trial_id,
-                            title=title,
-                            category=category,
-                            verdict="PASS" if passed else "FAIL",
-                            outcome_class=("completed" if expected_final_status == "succeeded" else "cancelled") if passed else "failed",
-                            requires_operator=expected_final_status != "succeeded",
-                            run_id=run_id,
-                            pin_digest=pin_id,
-                            workflow_id=workflow_id,
-                            store_schema=snap_end["store_schema"],
-                            state_transitions=transitions,
-                            hooks_and_cleanups={"cleanup_expected": 0, "cleanup_executed": 0, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": len(snap_end["obligations"])},
-                            effect_witness={**w_end, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
-                            usage=snap_end["usage"],
-                            assertions=[
-                                {"name": "entered_waiting_decision_and_idempotent_resume", "passed": start_status == "waiting_decision" and (idem_res["json"] or {}).get("status") == "waiting_decision" and w_after_idem["per_role_counts"] == w_wait["per_role_counts"], "detail": f"wait_status={start_status}"},
-                                {"name": f"signed_decide_{choice}_settled_cleanly", "passed": dec["exit_code"] == 0 and end_status == expected_final_status and (expected_reason_substr is None or expected_reason_substr in end_reason), "detail": f"status={end_status}, reason={end_reason}"},
-                                {"name": "effect_witness_within_bounds", "passed": w_end["external_commits"] <= expected_max_commits and w_end["duplicate_commits"] == 0, "detail": f"commits={w_end['external_commits']}, max={expected_max_commits}"},
-                            ],
-                            gating_refs=gating_refs,
-                            redacted_evidence=evidence,
-                            fixture=fixture,
-                            af_bin=af_bin,
-                            real_home=real_home,
-                            expected_max_commits=expected_max_commits,
-                            forbid_repeat_roles=("critic", "verifier"),
-                        )
-
+        if chk["exit_code"] != 0:
+            snap_chk = read_store_snapshot(fixture.root)
+            w_chk = parse_witness_log(fixture.codex_home)
             transitions.append(_transition(
-                "oneshot_blocked_by_inc02",
-                "af lang run wf.afl --grant <GRANT> --json",
-                run_res["exit_code"],
-                "awaiting_upstream_fix",
-                snap,
-                f"INC-02 E0406 in oneshot.rs + host pin probe: {pin_probe_err[:200]}",
+                "static_check_failed",
+                "af lang check wf.afl --env afl.env.toml --json",
+                chk["exit_code"],
+                "failed",
+                snap_chk,
+                chk["stdout"][:240],
             ))
-            w = parse_witness_log(fixture.codex_home)
             return _finalize_trial(
                 trial_id=trial_id,
                 title=title,
                 category=category,
-                verdict="EXPECTED_FAIL_AWAITING_PR1501_1503",
-                outcome_class="awaiting_upstream_fix",
+                verdict="FAIL",
+                outcome_class="failed",
                 requires_operator=True,
                 run_id=None,
                 pin_digest=None,
                 workflow_id=workflow_id,
-                store_schema=snap["store_schema"],
+                store_schema=snap_chk["store_schema"],
                 state_transitions=transitions,
                 hooks_and_cleanups={"cleanup_expected": expected_cleanup_count, "cleanup_executed": 0, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": 0},
-                effect_witness={**w, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
-                usage=snap["usage"],
-                assertions=[
-                    {"name": "static_check_passed", "passed": chk["exit_code"] == 0, "detail": f"check_rc={chk['exit_code']}"},
-                    {"name": "live_decide_blocked_on_main_by_inc02_and_pr1501", "passed": False, "detail": f"af lang run hit INC-02 (E0406 empty owners in oneshot.rs:551); pin probe: {pin_probe_err[:180]}"},
-                ],
+                effect_witness={**w_chk, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
+                usage=snap_chk["usage"],
+                assertions=[{"name": "static_check_passed", "passed": False, "detail": f"af lang check failed rc={chk['exit_code']}"}],
                 gating_refs=gating_refs,
                 redacted_evidence=evidence,
                 fixture=fixture,
                 af_bin=af_bin,
                 real_home=real_home,
-                expected_max_commits=expected_max_commits,
             )
 
-        # Live path (active once INC-02 & PR #1501-#1503 land on main):
-        run_id = (run_res["json"] or {}).get("run_id") or (snap["runs"][0]["run_id"] if snap["runs"] else None)
-        pin_digest = (run_res["json"] or {}).get("pin_digest") or (snap["runs"][0]["pin_digest"] if snap["runs"] else None)
-        start_status = (run_res["json"] or {}).get("status", "error")
-        transitions.append(_transition(
-            "started_waiting_decision",
-            "af lang run wf.afl --grant <GRANT> --json",
-            run_res["exit_code"],
-            start_status,
-            snap,
-            f"status={start_status}",
-        ))
-        w_wait = parse_witness_log(fixture.codex_home)
+        # Prepare known-seed Ed25519-signed afl/unsafe-local-trust@1 up front (decoupled from INC-02).
+        run_cli(af_bin, fixture.root, fixture.env, ["lang", "pkg", "lock", "wf.afl", "--json"])
+        seed = hashlib.sha256(f"ga20-dev-key:{trial_id}".encode()).digest()
+        dev_trust_body = _make_dev_trust_toml(
+            workflow_id,
+            seed,
+            allowed_ops=["@std/control@1.decide@1", "@std/agent@1.run@1"],
+        )
+        unsigned_path = fixture.root / "unsigned-trust.toml"
+        unsigned_path.write_text(dev_trust_body, encoding="utf-8")
+        pre = run_cli(af_bin, fixture.root, fixture.env, ["lang", "trust-preimage", str(unsigned_path)])
+        dev_trust_path: Path | None = None
+        pin_probe_err = "trust-preimage failed"
+        if pre["exit_code"] == 0:
+            sig = ed25519_af_signature(seed, pre["stdout"].encode("utf-8"))
+            pub = ed25519_af_pubkey(seed)
+            signed_inner = (
+                dev_trust_body
+                + f'\n[[root_signatures]]\nsigner = "local-dev"\nsignature = "{sig}"\n'
+                + f'\n[[policy_admin_signatures]]\nsigner = "local-dev"\nsignature = "{sig}"\n'
+            )
+            dev_wrapper = (
+                'schema = "afl/unsafe-local-trust@1"\n'
+                f"trust = {json.dumps(signed_inner)}\n\n"
+                "[anchor]\nminimum_serial = 1\n\n"
+                "[anchor.roots]\nthreshold = 1\n"
+                f'[anchor.roots.keys]\n"local-dev" = "{pub}"\n\n'
+                "[anchor.policy_admins]\nthreshold = 1\n"
+                f'[anchor.policy_admins.keys]\n"local-dev" = "{pub}"\n'
+            )
+            dev_trust_path = fixture.root / "dev-trust.toml"
+            dev_trust_path.write_text(dev_wrapper, encoding="utf-8")
 
-        if wait_for_expiry_s > 0.0:
-            time.sleep(wait_for_expiry_s)
-            res = run_cli(af_bin, fixture.root, fixture.env, ["lang", "resume", run_id or "", "--json"])
-            snap_end = read_store_snapshot(fixture.root, run_id)
-            end_status = (res["json"] or {}).get("status", "error")
-            end_reason = (res["json"] or {}).get("reason") or (res["json"] or {}).get("error") or ""
+            # Path 1: Signed-trust pin + start (--allow-unsafe-local-trust) when host admission allows it.
+            pin_probe = run_cli(
+                af_bin,
+                fixture.root,
+                fixture.env,
+                [
+                    "lang", "pin", "wf.afl",
+                    "--env", "afl.env.toml",
+                    "--trust", str(dev_trust_path),
+                    "--allow-unsafe-local-trust",
+                    "--json",
+                ],
+            )
+            pin_probe_err = str((pin_probe["json"] or {}).get("error") or pin_probe["stdout"] or pin_probe["stderr"])
+            evidence.append({"phase": "pin_probe", "exit_code": pin_probe["exit_code"], "stdout": pin_probe["stdout"][:400]})
+            if pin_probe["exit_code"] == 0 and isinstance(pin_probe["json"], dict) and "pin_digest" in pin_probe["json"]:
+                pin_id = str(pin_probe["json"]["pin_digest"])
+                started = run_cli(
+                    af_bin,
+                    fixture.root,
+                    fixture.env,
+                    ["lang", "start", pin_id, "--inputs", str(inp_path), "--allow-unsafe-local-trust", "--json"],
+                )
+                evidence.append({"phase": "start_unsafe_local", "exit_code": started["exit_code"], "stdout": started["stdout"][:500]})
+                if started["exit_code"] == 0 and isinstance(started["json"], dict):
+                    run_id = started["json"].get("run_id")
+                    start_status = str(started["json"].get("status", "error"))
+                    snap_wait = read_store_snapshot(fixture.root, run_id)
+                    w_wait = parse_witness_log(fixture.codex_home)
+                    transitions.append(_transition(
+                        "started_waiting_decision",
+                        "af lang start <PIN> --inputs inputs.json --allow-unsafe-local-trust --json",
+                        started["exit_code"],
+                        start_status,
+                        snap_wait,
+                        f"status={start_status}, witness={w_wait['per_role_counts']}",
+                    ))
+                    return _complete_waiting_decision(
+                        af_bin,
+                        fixture,
+                        real_home,
+                        trial_id=trial_id,
+                        title=title,
+                        category=category,
+                        workflow_id=workflow_id,
+                        run_id=run_id,
+                        pin_digest=pin_id,
+                        start_status=start_status,
+                        choice=choice,
+                        signer_seed=seed,
+                        allow_unsafe_flag=True,
+                        wait_for_expiry_s=wait_for_expiry_s,
+                        expected_final_status=expected_final_status,
+                        expected_reason_substr=expected_reason_substr,
+                        expected_cleanup_count=expected_cleanup_count,
+                        expected_max_commits=expected_max_commits,
+                        gating_refs=gating_refs,
+                        transitions=transitions,
+                        evidence=evidence,
+                        w_wait=w_wait,
+                    )
+
+        # Path 2: Grant-bound `af lang run` (pass explicit known-seed trust for signable decisions).
+        oneshot_args = ["lang", "run", "wf.afl", *inputs_args, "--grant", grant_id, "--json"]
+        if wait_for_expiry_s == 0.0 and dev_trust_path is not None:
+            oneshot_args = ["lang", "run", "wf.afl", *inputs_args, "--trust", str(dev_trust_path), "--grant", grant_id, "--json"]
+        run_res = run_cli(af_bin, fixture.root, fixture.env, oneshot_args)
+        evidence.append({"phase": "oneshot_run", "exit_code": run_res["exit_code"], "stdout": run_res["stdout"][:600]})
+        snap = read_store_snapshot(fixture.root)
+        err_text = str((run_res["json"] or {}).get("error") or run_res["stdout"] or run_res["stderr"])
+
+        # If `--trust` was passed and hit INC-02 or host policy, also verify plain `--grant` behavior.
+        plain_err = ""
+        if run_res["exit_code"] != 0 and "--trust" in oneshot_args:
+            plain_res = run_cli(
+                af_bin,
+                fixture.root,
+                fixture.env,
+                ["lang", "run", "wf.afl", *inputs_args, "--grant", grant_id, "--json"],
+            )
+            plain_err = str((plain_res["json"] or {}).get("error") or plain_res["stdout"] or plain_res["stderr"])
+            evidence.append({"phase": "oneshot_grant_only_probe", "exit_code": plain_res["exit_code"], "stdout": plain_res["stdout"][:400]})
+
+        if run_res["exit_code"] == 0 and isinstance(run_res["json"], dict) and run_res["json"].get("status") == "waiting_decision":
+            run_id = run_res["json"].get("run_id") or (snap["runs"][0]["run_id"] if snap["runs"] else None)
+            pin_digest = run_res["json"].get("pin_digest") or (snap["runs"][0]["pin_digest"] if snap["runs"] else None)
+            w_wait = parse_witness_log(fixture.codex_home)
             transitions.append(_transition(
-                "resume_after_decision_expiry",
-                "af lang resume <RUN_ID> --json",
-                res["exit_code"],
-                end_status,
-                snap_end,
-                f"reason={end_reason}",
+                "started_waiting_decision",
+                "af lang run wf.afl --grant <GRANT> --json",
+                run_res["exit_code"],
+                "waiting_decision",
+                snap,
+                f"status=waiting_decision, witness={w_wait['per_role_counts']}",
             ))
-            evidence.append({"phase": "expired_resume", "exit_code": res["exit_code"], "stdout": res["stdout"][:600]})
-            cleanup_ran = sum(1 for fk in snap_end["checkpoints"] if "teardown_witness" in fk)
-            w_end = parse_witness_log(fixture.codex_home)
-            passed = (
-                start_status == "waiting_decision"
-                and end_status == expected_final_status
-                and (expected_reason_substr is None or expected_reason_substr in end_reason)
-                and cleanup_ran >= expected_cleanup_count
-            )
-            return _finalize_trial(
+            return _complete_waiting_decision(
+                af_bin,
+                fixture,
+                real_home,
                 trial_id=trial_id,
                 title=title,
                 category=category,
-                verdict="PASS" if passed else "FAIL",
-                outcome_class="cancelled" if passed else "failed",
-                requires_operator=True,
+                workflow_id=workflow_id,
                 run_id=run_id,
                 pin_digest=pin_digest,
-                workflow_id=workflow_id,
-                store_schema=snap_end["store_schema"],
-                state_transitions=transitions,
-                hooks_and_cleanups={"cleanup_expected": expected_cleanup_count, "cleanup_executed": cleanup_ran, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": len(snap_end["obligations"])},
-                effect_witness={**w_end, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
-                usage=snap_end["usage"],
-                assertions=[
-                    {"name": "entered_waiting_decision", "passed": start_status == "waiting_decision", "detail": f"status={start_status}"},
-                    {"name": "expired_decision_cancelled_cleanly", "passed": end_status == expected_final_status and (expected_reason_substr or "") in end_reason, "detail": f"status={end_status}, reason={end_reason}"},
-                    {"name": "teardown_executed_on_expiry", "passed": cleanup_ran >= expected_cleanup_count, "detail": f"cleanup_executed={cleanup_ran}"},
-                ],
-                gating_refs=gating_refs,
-                redacted_evidence=evidence,
-                fixture=fixture,
-                af_bin=af_bin,
-                real_home=real_home,
+                start_status="waiting_decision",
+                choice=choice,
+                signer_seed=seed,
+                allow_unsafe_flag=False,
+                wait_for_expiry_s=wait_for_expiry_s,
+                expected_final_status=expected_final_status,
+                expected_reason_substr=expected_reason_substr,
+                expected_cleanup_count=expected_cleanup_count,
                 expected_max_commits=expected_max_commits,
+                gating_refs=gating_refs,
+                transitions=transitions,
+                evidence=evidence,
+                w_wait=w_wait,
             )
 
-        # Inspect decision; requires signer key if run used external signed trust.
-        insp = run_cli(af_bin, fixture.root, fixture.env, ["lang", "decide", run_id or "", "--step", "allow", "--inspect", "--json"])
-        evidence.append({"phase": "decide_inspect", "exit_code": insp["exit_code"], "stdout": insp["stdout"][:600]})
+        combined_err = f"{err_text} {plain_err} {pin_probe_err}"
+        awaiting_upstream = (
+            "E0406" in combined_err
+            or "unknown pinned owner group" in combined_err
+            or "unsafe local trust requires host admission" in combined_err
+            or "no host AFL trust anchor" in combined_err
+        )
+        transitions.append(_transition(
+            "decide_admission_blocked_upstream",
+            "af lang pin/run wf.afl --grant <GRANT> --json",
+            run_res["exit_code"],
+            "awaiting_upstream_fix" if awaiting_upstream else "failed",
+            snap,
+            f"oneshot={err_text[:140]}; pin_probe={pin_probe_err[:140]}",
+        ))
+        w = parse_witness_log(fixture.codex_home)
         return _finalize_trial(
             trial_id=trial_id,
             title=title,
             category=category,
-            verdict="BLOCKED",
-            outcome_class="awaiting_upstream_fix",
+            verdict="EXPECTED_FAIL_AWAITING_PR1501_1503" if awaiting_upstream else "FAIL",
+            outcome_class="awaiting_upstream_fix" if awaiting_upstream else "failed",
             requires_operator=True,
-            run_id=run_id,
-            pin_digest=pin_digest,
+            run_id=None,
+            pin_digest=None,
             workflow_id=workflow_id,
             store_schema=snap["store_schema"],
             state_transitions=transitions,
-            hooks_and_cleanups={"cleanup_expected": 0, "cleanup_executed": 0, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": len(snap["obligations"])},
-            effect_witness={**w_wait, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
+            hooks_and_cleanups={"cleanup_expected": expected_cleanup_count, "cleanup_executed": 0, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": 0},
+            effect_witness={**w, "blind_retries": 0, "reconciliations_attempted": 0, "reconciliations_settled": 0},
             usage=snap["usage"],
-            assertions=[{"name": "decision_signer_key_required_for_oneshot_trust", "passed": False, "detail": "oneshot ephemeral trust discards signer key; pass signed trust once INC-02 lands"}],
+            assertions=[
+                {"name": "static_check_passed", "passed": True, "detail": "check_rc=0"},
+                {"name": "live_decide_blocked_on_main_by_inc02_and_pr1501", "passed": False, "detail": f"oneshot={err_text[:140]}; pin_probe={pin_probe_err[:140]}"},
+            ],
             gating_refs=gating_refs,
             redacted_evidence=evidence,
             fixture=fixture,
             af_bin=af_bin,
             real_home=real_home,
-            expected_max_commits=expected_max_commits,
         )
     finally:
         fixture.cleanup()
@@ -2584,6 +3217,18 @@ def _run_t09_auto_resume_vs_operator_safe_stop(
         {"name": "completed_and_safe_stop_classes_strictly_disjoint", "passed": disjoint, "detail": "completed != unresolved_safe_stop != refused_authority"},
     ]
     passed = all(a["passed"] for a in assertions)
+    compared = present_auto + present_safe + present_auth
+    agg_per_role: dict[str, int] = {}
+    agg_commits_per_role: dict[str, int] = {}
+    agg_commit_ids: list[str] = []
+    for t in compared:
+        ew = t["effect_witness"]
+        for role, cnt in ew.get("per_role_counts", {}).items():
+            agg_per_role[role] = agg_per_role.get(role, 0) + cnt
+        for role, cnt in ew.get("commits_per_role", {}).items():
+            agg_commits_per_role[role] = agg_commits_per_role.get(role, 0) + cnt
+        agg_commit_ids.extend(ew.get("commit_ids", []))
+
     return _finalize_trial(
         trial_id="T09_auto_resume_vs_operator_safe_stop",
         title="Auto-resume vs operator-required safe stop classification comparison",
@@ -2606,11 +3251,14 @@ def _run_t09_auto_resume_vs_operator_safe_stop(
         }],
         hooks_and_cleanups={"cleanup_expected": 0, "cleanup_executed": 0, "step_hook_expected": 0, "step_hook_executed": 0, "obligation_count": 0},
         effect_witness={
-            "total_invocations": sum(t["effect_witness"]["total_invocations"] for t in present_auto + present_safe + present_auth),
-            "per_role_counts": {},
-            "external_commits": sum(t["effect_witness"]["external_commits"] for t in present_auto + present_safe + present_auth),
-            "duplicate_commits": sum(t["effect_witness"]["duplicate_commits"] for t in present_auto + present_safe + present_auth),
-            "blind_retries": sum(t["effect_witness"]["blind_retries"] for t in present_auto + present_safe + present_auth),
+            "total_invocations": sum(t["effect_witness"]["total_invocations"] for t in compared),
+            "per_role_counts": agg_per_role,
+            "commits_per_role": agg_commits_per_role,
+            "external_commits": sum(t["effect_witness"]["external_commits"] for t in compared),
+            "replied_count": sum(t["effect_witness"]["replied_count"] for t in compared),
+            "duplicate_commits": sum(t["effect_witness"]["duplicate_commits"] for t in compared),
+            "commit_ids": agg_commit_ids,
+            "blind_retries": sum(t["effect_witness"]["blind_retries"] for t in compared),
             "reconciliations_attempted": sum(t["effect_witness"]["reconciliations_attempted"] for t in present_safe),
             "reconciliations_settled": sum(t["effect_witness"]["reconciliations_settled"] for t in present_safe),
         },
@@ -2812,25 +3460,6 @@ def _run_t10b_step_hook_firing_count(af_bin: Path, real_home: Path) -> dict[str,
         fixture.cleanup()
 
 
-ALL_TRIAL_ORDER: tuple[str, ...] = (
-    "T01_stop_before_checkpoint_restart",
-    "T02_stop_after_checkpoint_resume_no_repeat",
-    "T03_stop_waiting_decision_approve",
-    "T04_stop_inflight_effect_before_commit",
-    "T05a_stop_after_commit_lost_reply_drop",
-    "T05b_stop_after_commit_sigkill_af",
-    "T06a_denied_permission_unauthorized_grant",
-    "T06b_denied_decision_choice_deny",
-    "T07a_expired_permission_grant_ttl",
-    "T07b_expired_decision_decide_expired",
-    "T08a_revoked_permission_grant_on_resume",
-    "T08b_trust_and_executable_mismatch_on_resume",
-    "T09_auto_resume_vs_operator_safe_stop",
-    "T10a_cleanup_teardown_count",
-    "T10b_step_hook_firing_count",
-)
-
-
 def run_suite(
     af_bin: Path,
     *,
@@ -3023,10 +3652,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.validate_report is not None:
-        report = json.loads(args.validate_report.read_text(encoding="utf-8"))
+        try:
+            raw_text = args.validate_report.read_text(encoding="utf-8")
+            report = json.loads(raw_text)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"ga20-verify: FAIL: unable to read/parse JSON report: {exc}", file=sys.stderr)
+            return 1
         ok, errors = evaluate_matrix(
             report,
             allow_expected_upstream_gaps=args.allow_expected_upstream_gaps,
+            require_full_suite=True,
         )
         if not ok:
             for err in errors:
@@ -3044,6 +3679,7 @@ def main(argv: list[str] | None = None) -> int:
     ok, errors = evaluate_matrix(
         report,
         allow_expected_upstream_gaps=args.allow_expected_upstream_gaps,
+        require_full_suite=(selected is None),
     )
 
     if args.json_out is not None:
