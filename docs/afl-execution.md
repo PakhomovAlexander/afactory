@@ -1,0 +1,155 @@
+# Protected AFL execution on one host
+
+**Local implementation, pending AF verification and platform qualification.**
+This is a service contract for an isolated worker. It does not provision a host,
+change an existing installation or grant permission to execute a job.
+[Design decision](adr/2026-12-29-attest-admitted-afl-execution.md)
+
+## What the requester sees
+
+A requester can author, check, compile and simulate AFL. The receiving application
+records the intended work before submission and supplies the expected job to
+AFactory. Only the service can run it. If admission is missing, denied, expired
+or withdrawn, stop. Never interpret the program or its IR in Python, generate
+an equivalent workflow, switch providers, request a technical grant or retry
+through another runner. A hold requires a new owner decision and a fresh job.
+
+The client receives either a verified result, a pending state or a refusal.
+There is no signing prompt, key selection, setup dialog or request for elevated
+privileges. The service must already have its identities and provider access.
+The implementation refuses unavailable routes. It cannot prevent a person with
+the source and independent resources from computing the same answer elsewhere.
+
+## AFactory interfaces
+
+The integration supplies the job from its own trusted request. It never takes
+the expected job, expected work, trust root or public key from the author or
+the delivered evidence. A managed launcher can use the following commands with
+closed standard input. The receiving application never executes an agent's
+copy of the verifier.
+
+```sh
+af lang run review.afl --inputs inputs.json --job JOB_ID --json
+af lang start PIN_DIGEST --inputs inputs.json --job JOB_ID --json
+af lang execution verify --job JOB_ID --source review.afl --json
+af lang execution export --job JOB_ID --out review.afproof --json
+af lang execution verify --job JOB_ID --bundle review.afproof --result result.json --json
+af lang execution verify --offline --job JOB_ID --bundle review.afproof --result result.json --json
+```
+
+The first two commands are alternatives. Both require the assigned service identity
+and an already installed, signed, safe Pin. Either `--job` or enrollment selects
+the protected path. An explicit job without a service fails closed. An unenrolled
+host retains existing authoring and ordinary run behavior. An ordinary run has no
+protected execution proof. A protected consumer must always require one.
+
+A successful managed run returns `afl/verified-result@1`. The result bytes are
+canonical JSON of the terminal outputs, excluding the CLI wrapper and any
+trailing newline. The service retains these bytes in the job record. Managed
+status, wait, watch and trace read the verified completion, with no raw trace
+fallback. Before completion they return a blocked or pending state. Resume may
+finish sealing an existing successful checkpoint under unchanged authority.
+It cannot run a step. Existing interactive approvals, grant overrides, SSH
+placement, worker, migration, decision and publication routes are unavailable
+for protected runs. Static compile output remains portable.
+
+The verifier returns `afl/execution-verification@1`. Without files it reads the
+committed proof and result. Supplied files must arrive together. A live check
+also compares those bytes with the committed copies. Optional `--source`
+reopens the AFL and pinned import closure offline. Export copies only the proof
+to a new private file and never overwrites a destination. An authorized service
+delivers the immutable result separately. None of these checks can execute
+AFL, contact a provider, issue a grant or repair evidence.
+
+| Exit | Verifier outcome | Consumer behavior |
+| --- | --- | --- |
+| 0 | Live match for the job and all required work | Use the verified bytes only |
+| 1 | Rejected evidence, changed bytes or missing work | Withhold the result |
+| 2 | Invalid arguments | Reject the request |
+| 3 | Authority unavailable, expired, denied, stale or proof pending | Stop without execution |
+| 4 | Historical match to an independent checkpoint | Audit only |
+
+Only accept exit 0 with `execution_verified=true` and `requirements_met=true`
+from the trusted verifier on the exact bytes being consumed. A genuine run can
+omit required work and return exit 1. No exit authorizes publication. Copying
+a console message, HTML badge or JSON assertion confers no authority.
+
+## Trust and deployment contract
+
+The authority controls the permanent directory `/etc/af/execution`
+(`/private/etc/af/execution` on macOS), its ancestors and the binary. An
+operator-managed supervisor must pin a clean environment, enforce one host
+per job, protect the clock and disks from rollback, deny client logins, and
+isolate every adapter and provider from both service identities. Provisioning
+and access policy live outside this change. A system with shared credentials,
+a shared account or untrusted processes under either UID is ineligible.
+
+- The controller atomically publishes root-controlled `active.json`. Its closed
+  `afl/execution-authority@1` record contains `admitted`, distinct non-root
+  `runner_uid` and `issuer_uid`, a 32-byte public `verification_key` array, the
+  job and policy, and a null `checkpoint_ms`. Withdrawing the file or setting
+  `admitted=false` blocks execution. Replacing the file invalidates claims
+  bound to the prior file identity. Never remove the permanent enrollment
+  directory to express a pause. Independent historical records use
+  `history/JOB_ID.json` with a positive past checkpoint time.
+- The job (`afl/execution-job@1`) includes `job_id`, `entrypoint`, a fresh
+  `challenge`, `runner`, `repository`, `expires_at_ms`, `pin_digest`,
+  `source_digest`, `closure_digest`, `ir_digest`, `inputs_digest`, `policy_digest`
+  and `required_effects`. All commitments including the challenge use
+  `sha256:` plus 64 lowercase hexadecimal digits. The Pin binds environment
+  and trust. Inputs are canonical JSON with at most one final LF. The digest
+  includes every byte. The controller must independently establish the
+  expected source, output expressions and operations.
+- The policy binds the host provider declarations, run ceiling in tokens and
+  microdollars, an independently approved graph (`required_ir_digest`) and
+  the canonical digest of the IR output expressions (`outputs_digest`).
+  Every referenced provider must be present with hard budget enforcement
+  before the first call. This profile requires zero configured retries.
+  Each required effect specifies a unique frame, operation and digest of the
+  canonical bound consumer arguments. Empty means zero expected calls.
+  The runtime checks each request at dispatch. The verifier compares the
+  exact set without depending on parallel completion order. Unknown
+  data-dependent requests cannot be admitted through a wildcard.
+- The runner owns the private `afl/` directory containing the Pin and Store.
+  It consumes the job ID and challenge by exclusive directory creation in
+  `records/`, then persists the claim before staging inputs. Interrupted
+  claims remain spent. The runner checks authorization at dispatch and
+  completion. It records only successful native output and a completion
+  manifest derived from a consistent Store snapshot. Missing checkpoints,
+  unmetered provider calls and partial attempts cannot yield usable evidence.
+- A service manager supplies `issuer.sock` and starts the same trusted binary
+  with the internal `--afl-execution-issuer` switch and a connected Unix socket
+  on standard input. The runner sends a preflight or seal signal and the
+  canonical job digest. The issuer reads the current authority and the
+  runner-owned claim, result and completion manifest from fixed paths.
+  The issuer alone can read `execution.key`, a private 32-byte Ed25519 seed
+  with mode 0400, and write the no-replace receipt in `issued/`. No socket
+  operation accepts a statement, output, path or key to sign.
+- A private service group permits only the required reads between identities.
+  Service directories use 0750 and exchanged records 0640. The socket is
+  restricted to the services. The controller owns its parent. Authorized
+  verification runs inside this boundary or uses a separately provisioned
+  historical checkpoint. Treat exported hashes as sensitive.
+- A DSSE envelope signs a canonical in-toto Statement v1 using Ed25519,
+  payload type `application/vnd.in-toto+json`, predicate type
+  `urn:afactory:afl:execution:v1` and a single `result` SHA-256 subject. The
+  predicate binds job, run, live success, issue time and observed request and
+  response digests. The public key comes from the authority.
+
+## Qualification limits
+
+This path requires explicit wall limits, a single root run and fixed requests.
+Only bounded local, read-only provider calls without tools, workspace, memory
+or delegation are eligible. Unknown or incomplete routes fail closed. Full
+dynamic panel synthesis, broker-side fencing and independently witnessed
+event histories remain outside this scope. Output assurance depends on a
+trusted, independently approved program and output contract. This does not
+prove arbitrary semantic correctness or that a provider independently
+attested its reply.
+
+The test suite uses synthetic inputs, fixed test material, a local socket
+pair, native reducer calls and recording adapters. Before enabling a service,
+qualify the two separate identities, service isolation, controller grant
+lifecycle, supervised socket and recipient checks on the target host. The
+platform must enforce broker access and require verification in each external
+consumer. Until then, keep the protected service disabled.

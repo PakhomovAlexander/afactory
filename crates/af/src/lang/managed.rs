@@ -1,0 +1,448 @@
+//! A protected host runs one exact, independently admitted job at a time.
+//! The control directory and its parents are owned by the administrator.
+//! A requester cannot choose them via argv, HOME, a checkout or environment.
+//! Missing/malformed control state *inside* an enrolled host is a refusal.
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use super::lifecycle::digest;
+use afl_engine::{
+    execution_receipt::{self as receipt, Job, MAX_BUNDLE_BYTES, MAX_RESULT_BYTES},
+    reducer::execution::{ExecutionPolicy, OperationPin},
+    storage::{Allowance, EffectRequest},
+};
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+mod issuer;
+pub(crate) use issuer::issuer_main;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const DENIED: &str = "E_OWNER_DENIED";
+const MISSING: &str = "E_ADMISSION_REQUIRED";
+const INVALID: &str = "E_INVALID_ADMISSION";
+const MISMATCH: &str = "E_SUBJECT_MISMATCH";
+const PENDING: &str = "E_PROOF_PENDING";
+const UNAVAILABLE: &str = "E_EXECUTION_AUTHORITY_UNAVAILABLE";
+
+fn control() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("AF_TEST_EXECUTION_ROOT") {
+        return path.into();
+    }
+    #[cfg(target_os = "macos")]
+    return "/private/etc/af/execution".into();
+    #[cfg(not(target_os = "macos"))]
+    return "/etc/af/execution".into();
+}
+
+/// The enrollment directory is permanent. Pause by withdrawing active.json or
+/// setting admitted=false. Any I/O error other than absence locks the host.
+pub(crate) fn enrolled() -> bool {
+    !matches!(fs::symlink_metadata(control()),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+
+fn clock() -> Result<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| UNAVAILABLE)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| UNAVAILABLE)
+}
+
+fn bounded(file: File, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNAVAILABLE)?;
+    if bytes.len() > limit {
+        return Err("E_SIZE_LIMIT");
+    }
+    Ok(bytes)
+}
+
+fn control_file(path: &Path) -> Result<File> {
+    #[cfg(test)]
+    if std::env::var_os("AF_TEST_EXECUTION_ROOT").is_some() {
+        return open(path).map_err(|_| MISSING);
+    }
+    super::lifecycle::control_file(path).map_err(|_| MISSING)
+}
+
+fn open(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
+        .open(path)
+        .map_err(|_| UNAVAILABLE)?;
+    if !file.metadata().map_err(|_| UNAVAILABLE)?.is_file() {
+        return Err(INVALID);
+    }
+    Ok(file)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    providers: BTreeMap<String, OperationPin>,
+    run_ceiling: Allowance,
+    /// Approved dataflow, independent of the submitted program's identity.
+    required_ir_digest: String,
+    /// Independent expression commitment, including output paths and types.
+    outputs_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authority {
+    schema: String,
+    admitted: bool,
+    runner_uid: u32,
+    issuer_uid: u32,
+    verification_key: [u8; 32],
+    job: Job,
+    policy: Policy,
+    // Only a separately installed historical checkpoint can set this.
+    checkpoint_ms: Option<i64>,
+}
+
+#[derive(Clone)]
+pub(super) struct Access {
+    pub(super) job: Job,
+    pub(super) key: VerifyingKey,
+    pub(super) now_ms: i64,
+    // Replacing the active record invalidates an outstanding claim even if a
+    // later grant happens to restore identical JSON. The authority publishes
+    // immutable files via atomic replacement on a single non-rollback host.
+    generation: (u64, u64, i64, i64),
+    policy: Policy,
+    runner_uid: u32,
+    issuer_uid: u32,
+    root: PathBuf,
+}
+
+fn identifier(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn load(root: PathBuf, history: Option<&str>) -> Result<Access> {
+    let path = match history {
+        Some(id) if identifier(id) => root.join("history").join(format!("{id}.json")),
+        Some(_) => return Err(INVALID),
+        None => root.join("active.json"),
+    };
+    let file = control_file(&path)?;
+    let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
+    let generation = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    let bytes = bounded(file, 8 * 1024 * 1024)?;
+    let authority: Authority = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    if !authority.admitted {
+        return Err(DENIED);
+    }
+    if authority.schema != "afl/execution-authority@1"
+        || (!cfg!(test)
+            && (authority.runner_uid == 0
+                || authority.issuer_uid == 0
+                || authority.issuer_uid == authority.runner_uid))
+        || !af_contracts::is_digest(&authority.policy.outputs_digest)
+        || !af_contracts::is_digest(&authority.policy.required_ir_digest)
+        || authority.job.policy_digest != canonical_digest(&authority.policy)?
+    {
+        return Err(INVALID);
+    }
+    let now = clock()?;
+    let now_ms = match (history, authority.checkpoint_ms) {
+        (None, None) => now,
+        (Some(id), Some(ms)) if ms > 0 && ms <= now && id == authority.job.job_id => ms,
+        _ => return Err(INVALID),
+    };
+    authority.job.validate(now_ms).map_err(|e| e.code())?;
+    let key = VerifyingKey::from_bytes(&authority.verification_key).map_err(|_| INVALID)?;
+    if key.is_weak() {
+        return Err(INVALID);
+    }
+    Ok(Access {
+        job: authority.job,
+        key,
+        generation,
+        policy: authority.policy,
+        runner_uid: authority.runner_uid,
+        issuer_uid: authority.issuer_uid,
+        root,
+        now_ms,
+    })
+}
+
+pub(super) fn canonical_digest(value: &impl Serialize) -> Result<String> {
+    let value = serde_json::to_value(value).map_err(|_| INVALID)?;
+    Ok(digest(
+        &af_contracts::canonical_json::canonicalize(&value).map_err(|_| INVALID)?,
+    ))
+}
+
+pub(super) fn resolve(job_id: &str) -> Result<Access> {
+    let access = load(control(), None)?;
+    if access.job.job_id != job_id {
+        return Err(MISMATCH);
+    }
+    Ok(access)
+}
+
+pub(super) fn historical(job_id: &str) -> Result<Access> {
+    load(control(), Some(job_id))
+}
+
+pub(super) fn active() -> Result<Access> {
+    load(control(), None)
+}
+
+pub(super) fn runner() -> Result<Access> {
+    let access = active()?;
+    access.require_runner()?;
+    Ok(access)
+}
+
+impl Access {
+    /// Never discover protected state via the client's HOME or XDG settings.
+    pub(super) fn state_dir(&self) -> Result<PathBuf> {
+        self.require_runner()?;
+        super::admit_afl_state_dir(&self.root, false).map_err(|_| UNAVAILABLE)
+    }
+
+    fn require_runner(&self) -> Result<()> {
+        if self.runner_uid != nix::unistd::geteuid().as_raw() {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    pub(super) fn recheck(&self) -> Result<()> {
+        let live = load(self.root.clone(), None)?;
+        if live.job != self.job
+            || live.generation != self.generation
+            || live.key != self.key
+            || live.runner_uid != self.runner_uid
+            || live.issuer_uid != self.issuer_uid
+            || live.policy != self.policy
+            || live.now_ms < self.now_ms
+        {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    pub(super) fn matches_policy(
+        &self,
+        execution: &ExecutionPolicy,
+        outputs: &[serde_json::Value],
+    ) -> Result<()> {
+        if !execution.operations.is_empty()
+            || self.job.ir_digest != self.policy.required_ir_digest
+            || execution.providers != self.policy.providers
+            || execution.run_ceiling != self.policy.run_ceiling
+            || self.policy.outputs_digest != canonical_digest(&outputs)?
+        {
+            return Err(MISMATCH);
+        }
+        Ok(())
+    }
+
+    fn directory(&self) -> Result<PathBuf> {
+        let records = self.root.join("records");
+        check_directory(&records, self.runner_uid)?;
+        Ok(records.join(&self.job.job_id))
+    }
+
+    fn issued(&self) -> Result<PathBuf> {
+        let path = self.root.join("issued");
+        check_directory(&path, self.issuer_uid)?;
+        Ok(path)
+    }
+
+    /// A single durable, service-owned occurrence. Do not release on failure.
+    /// This precedes Store admission, so a crash can strand a grant but cannot
+    /// launch a second run, even with a different HOME or Store.
+    pub(super) fn claim(&self, run_id: &str) -> Result<()> {
+        self.require_runner()?;
+        self.recheck()?;
+        self.contact_issuer(issuer::PREFLIGHT)?;
+        self.recheck()?;
+        let dir = self.directory()?;
+        let parent = dir.parent().ok_or(INVALID)?;
+        let nonce = parent.join(format!(
+            ".challenge-{}",
+            self.job.challenge.strip_prefix("sha256:").ok_or(INVALID)?
+        ));
+        for path in [&dir, &nonce] {
+            fs::DirBuilder::new()
+                .mode(0o750)
+                .create(path)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => "E_ADMISSION_USED",
+                    _ => UNAVAILABLE,
+                })?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o750))
+                .map_err(|_| UNAVAILABLE)?;
+        }
+        sync_directory(parent)?;
+        let bytes =
+            serde_json::to_vec(&(&self.job, run_id, self.generation)).map_err(|_| INVALID)?;
+        publish(&dir, "claim", &bytes)?;
+        self.check_run(run_id)
+    }
+
+    pub(super) fn check_run(&self, run_id: &str) -> Result<()> {
+        self.require_runner()?;
+        self.check_claim(run_id)
+    }
+
+    pub(super) fn check_claim(&self, run_id: &str) -> Result<()> {
+        let dir = self.directory()?;
+        check_directory(&dir, self.runner_uid)?;
+        let bytes = record(&dir.join("claim"), self.runner_uid, 8 * 1024 * 1024)?;
+        if bytes
+            != serde_json::to_vec(&(&self.job, run_id, self.generation)).map_err(|_| INVALID)?
+        {
+            return Err("E_STALE_ADMISSION");
+        }
+        self.recheck()
+    }
+
+    pub(super) fn check_effect(&self, effect: &EffectRequest) -> Result<()> {
+        let request = digest(&effect.consumer.args_jcs);
+        if !self.job.required_effects.iter().any(|r| {
+            r.frame == effect.frame.as_str()
+                && r.operation == effect.consumer.op_id
+                && r.request_digest == request
+        }) {
+            return Err("E_UNAUTHORIZED_EFFECT");
+        }
+        self.check_run(&effect.run_id)
+    }
+
+    /// The receipt is the commit marker. Readers never accept a lone result,
+    /// and a client has no endpoint to supply an issuance payload.
+    pub(super) fn read_artifacts(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let dir = self.directory()?;
+        check_directory(&dir, self.runner_uid).map_err(|_| PENDING)?;
+        let proof = record(
+            &self.issued()?.join(&self.job.job_id),
+            self.issuer_uid,
+            MAX_BUNDLE_BYTES,
+        )
+        .map_err(|_| PENDING)?;
+        let result =
+            record(&dir.join("result"), self.runner_uid, MAX_RESULT_BYTES).map_err(|_| PENDING)?;
+        Ok((proof, result))
+    }
+
+    pub(super) fn seal(
+        &self,
+        store: &afl_engine::storage::Store,
+        run_id: &str,
+        result: &[u8],
+    ) -> Result<()> {
+        self.check_run(run_id)?;
+        let effects = store
+            .execution_evidence(run_id)
+            .map_err(|_| "E_INCOMPLETE_EXECUTION")?;
+        let dir = self.directory()?;
+        // An interrupted seal can only finish this exact, committed output.
+        let ready = serde_json::to_vec(&(run_id, digest(result), effects)).map_err(|_| INVALID)?;
+        if result.len() > MAX_RESULT_BYTES || ready.len() > MAX_BUNDLE_BYTES {
+            return Err("E_SIZE_LIMIT");
+        }
+        self.recheck()?;
+        publish(&dir, "result", result)?;
+        self.check_run(run_id)?;
+        publish(&dir, "ready", &ready)?;
+        self.contact_issuer(issuer::SEAL)
+    }
+
+    pub(super) fn verified_result(
+        &self,
+        run_id: Option<&str>,
+    ) -> Result<(String, serde_json::Value)> {
+        let (bundle, result) = self.read_artifacts()?;
+        let verified = receipt::verify(&self.job, &bundle, &result, clock()?, &self.key)
+            .map_err(|e| e.code())?;
+        if run_id.is_some_and(|id| id != verified.run_id()) {
+            return Err(MISMATCH);
+        }
+        if !verified.requirements_met() {
+            return Err("E_REQUIRED_WORK_MISSING");
+        }
+        self.check_claim(verified.run_id())?;
+        Ok((
+            verified.run_id().into(),
+            serde_json::from_slice(&result).map_err(|_| MISMATCH)?,
+        ))
+    }
+}
+
+fn check_directory(path: &Path, owner: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
+    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o027 != 0 {
+        return Err(UNAVAILABLE);
+    }
+    Ok(())
+}
+
+fn record(path: &Path, owner: u32, limit: usize) -> Result<Vec<u8>> {
+    let file = open(path)?;
+    let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
+    if meta.uid() != owner || meta.nlink() != 1 || meta.mode() & 0o037 != 0 {
+        return Err(UNAVAILABLE);
+    }
+    bounded(file, limit)
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| UNAVAILABLE)
+}
+
+fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| UNAVAILABLE)?;
+    file.write_all(bytes).map_err(|_| UNAVAILABLE)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o640))
+        .map_err(|_| UNAVAILABLE)?;
+    file.as_file().sync_all().map_err(|_| UNAVAILABLE)?;
+    let path = dir.join(name);
+    match file.persist_noclobber(&path) {
+        Ok(_) => sync_directory(dir),
+        Err(e)
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists
+                && bounded(open(&path)?, bytes.len())? == bytes =>
+        {
+            Ok(())
+        }
+        Err(_) => Err(UNAVAILABLE),
+    }
+}
+
+pub(crate) fn blocked(code: &str, json: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"code":code,"state":"blocked","publish":false,
+            "execution_verified":false,"retryable":false,"allowed_next":["status"]})
+        );
+    } else {
+        eprintln!(
+            "AFactory execution blocked ({code}). Stop here. Do not run the source or IR through another interpreter."
+        );
+    }
+    3
+}

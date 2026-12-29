@@ -30,6 +30,7 @@ mod execution;
 mod host;
 mod local_git;
 pub(crate) mod oneshot;
+pub(super) mod protected;
 mod provider;
 pub(crate) mod provider_profiles;
 mod publication;
@@ -116,6 +117,9 @@ pub(crate) struct Challenge {
 
 #[derive(Debug, Args)]
 pub(crate) struct Start {
+    /// Require the designated managed job, even if the service is unavailable
+    #[arg(long)]
+    pub(super) job: Option<String>,
     /// Digest of the admitted workflow pin
     pin: String,
     /// Path to the exact workflow inputs JSON file
@@ -244,6 +248,10 @@ pub(super) fn digest(bytes: &[u8]) -> String {
         "sha256:{}",
         af_contracts::hex::encode(&Sha256::digest(bytes))
     )
+}
+
+pub(super) fn control_file(path: &Path) -> Result<fs::File> {
+    host::root_file(path)
 }
 
 fn digest_name(value: &str) -> Result<&str> {
@@ -1036,10 +1044,16 @@ fn advance<'a>(
     response: Option<(&DecisionKey, DecisionResponse)>,
 ) -> Result<Status<'a>> {
     let run = &context.run_id;
+    if let Some(access) = &host.managed {
+        access.check_run(run).map_err(refused)?;
+    }
     if let Some(slot) = slot {
         slot.check().map_err(refused)?;
     }
     if let Some(status) = terminal(store, context)? {
+        if host.managed.is_some() {
+            return Err(refused("E_ADMISSION_USED"));
+        }
         if let Some(slot) = slot
             && slot.run_id() == run
         {
@@ -1070,6 +1084,8 @@ fn advance<'a>(
                 &runtime,
             )
         })
+    } else if host.managed.is_some() {
+        return Err(refused("E_ADMISSION_REQUIRED"));
     } else {
         pin.program.replay_admitted(
             store,

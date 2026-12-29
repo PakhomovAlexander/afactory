@@ -2508,7 +2508,11 @@ impl BoundExecution {
                 &mut operations,
             )?;
         }
-        if source_policy.is_none() && operations.is_empty() && providers.is_empty() {
+        if host.managed.is_none()
+            && source_policy.is_none()
+            && operations.is_empty()
+            && providers.is_empty()
+        {
             return Ok(());
         }
         let max_slew_ppm = pin.environment.max_slew_ppm();
@@ -3198,7 +3202,12 @@ impl Host for Runtime<'_> {
     }
 
     fn revoked(&self) -> reducer::Result<BTreeSet<String>> {
-        if self.publication.is_some() {
+        if let Some(access) = &self.host.managed {
+            access
+                .check_run(&self.root_run_id)
+                .map_err(reducer::Error::Invalid)?;
+        }
+        if self.publication.is_some() || self.host.managed.is_some() {
             return self
                 .host
                 .publication_revocations()
@@ -3284,7 +3293,31 @@ impl Host for Runtime<'_> {
         Ok((connector, declaration))
     }
 
+    fn authorize_dispatch(&self, effect: &EffectRequest) -> reducer::Result<()> {
+        if let Some(access) = &self.host.managed {
+            access
+                .check_effect(effect)
+                .map_err(reducer::Error::Invalid)?;
+        }
+        Ok(())
+    }
+
     fn authorize(&self, run: &RunContext, call: &Call<'_>) -> reducer::Result<()> {
+        if let Some(access) = &self.host.managed {
+            if run.run_id != self.root_run_id
+                || call.provider.is_none()
+                || !call.read_only
+                || !call.tools.is_empty()
+                || call.placement.is_some()
+                || call.workspace_access.is_some()
+                || !call.memory_bindings.is_empty()
+            {
+                return Err(reducer::Error::Invalid("E_PROTECTED_ROUTE_UNAVAILABLE"));
+            }
+            access
+                .check_run(&self.root_run_id)
+                .map_err(reducer::Error::Invalid)?;
+        }
         #[cfg(test)]
         stop_after_reservation(run);
         if let Some(slot) = self.cluster_slot {

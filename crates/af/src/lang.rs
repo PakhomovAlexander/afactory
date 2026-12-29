@@ -10,9 +10,11 @@ use clap::{Args, Subcommand, ValueEnum};
 
 mod compiled;
 mod config;
+mod execution;
 mod github;
 mod guide;
 mod lifecycle;
+pub(crate) mod managed;
 pub(crate) use lifecycle::oneshot::RunArgs;
 pub(crate) use lifecycle::provider_profiles;
 pub(crate) use lifecycle::{admit_afl_state_dir, inference_harness, journal_worker_main};
@@ -78,7 +80,7 @@ pub(crate) enum Command {
     Pin(lifecycle::PinArgs),
     /// Admit and run an exact pinned workflow
     Start(lifecycle::Start),
-    /// One-shot workflow execution: lock, authorize via `af auth`, pin, start, and persist trace
+    /// Run through AFactory. If admission is missing, stop without interpreting the source or IR elsewhere.
     Run(lifecycle::oneshot::RunArgs),
     /// Inspect durable per-step trace, timings, tokens, and outputs for an AFL run
     Trace(lifecycle::oneshot::TraceArgs),
@@ -110,6 +112,11 @@ pub(crate) enum Command {
     RunReport {
         #[command(subcommand)]
         command: run_report::Command,
+    },
+    /// Check or export committed AFL execution evidence without running a workflow
+    Execution {
+        #[command(subcommand)]
+        command: execution::Command,
     },
     /// Run a remote AFL pool worker server holding authoritative launch.lock
     Worker(worker::WorkerArgs),
@@ -209,6 +216,16 @@ enum Optimizer {
 }
 
 pub(crate) fn run(command: &Command) -> i32 {
+    let protected = match command {
+        Command::Run(a) => a.job.is_some(),
+        Command::Start(a) => a.job.is_some(),
+        _ => false,
+    };
+    if (protected || managed::enrolled())
+        && let Some(code) = lifecycle::protected::dispatch(command)
+    {
+        return code;
+    }
     match command {
         Command::TrustDevInit(args) => lifecycle::trust_dev_init(args),
         Command::TrustPreimage { file } => lifecycle::trust_preimage(file),
@@ -262,6 +279,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::OpenPr(args) => run_report::open_pr(args),
         Command::Merge(args) => run_report::merge(args),
         Command::RunReport { command } => run_report::run(command),
+        Command::Execution { command } => execution::run(command),
         Command::Worker(args) => worker::run(args),
     }
 }

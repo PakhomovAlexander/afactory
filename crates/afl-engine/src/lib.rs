@@ -4,6 +4,7 @@ pub mod storage;
 
 pub mod approval;
 pub mod cluster;
+pub mod execution_receipt;
 pub mod migration;
 pub mod pool;
 mod pool_worker;

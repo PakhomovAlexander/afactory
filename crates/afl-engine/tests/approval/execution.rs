@@ -25,7 +25,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
@@ -175,6 +175,7 @@ struct TestHost<'a> {
     clock_offset_ms: Cell<i64>,
     mode: &'a str,
     connector: Option<Connector>,
+    recording_provider: Option<&'a dyn Adapter>,
 }
 
 impl<'a> TestHost<'a> {
@@ -189,6 +190,7 @@ impl<'a> TestHost<'a> {
             clock_offset_ms: Cell::new(0),
             mode,
             connector: None,
+            recording_provider: None,
         }
     }
 
@@ -282,7 +284,10 @@ impl Host for TestHost<'_> {
 
     fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
         if let Some(provider) = call.provider {
-            return Ok((self, &self.pin.providers[provider]));
+            return Ok((
+                self.recording_provider.unwrap_or(self),
+                &self.pin.providers[provider],
+            ));
         }
         let pin = &self.pin.operations[call.operation];
         if call.operation == LOCAL
@@ -298,6 +303,19 @@ impl Host for TestHost<'_> {
         // check is the launch veto after the reservation transaction commits.
         if call.operation == REMOTE && self.mode == "before" && self.checks.get() == 3 {
             self.pause("reserved");
+        }
+        Ok(())
+    }
+
+    fn authorize_dispatch(&self, effect: &EffectRequest) -> Result<()> {
+        if self.mode == "deny-provider-dispatch" {
+            assert_eq!(effect.run_id, "run_reference");
+            assert_eq!(effect.frame.as_str(), "fk1:first");
+            assert_eq!(effect.consumer.op_id, PROVIDER);
+            let args: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+            assert_eq!(args["consumer_frame"], effect.frame.as_str());
+            assert_eq!(args["business_args"]["provider"]["$ident"], "local");
+            return Err(ReduceError::Invalid("provider dispatch denied"));
         }
         Ok(())
     }
@@ -2191,6 +2209,137 @@ fn actual_local_connector_advances_compiled_call_if_confinement_is_available() {
             RunOutcome::Succeeded(json!({"ran": true}))
         );
         assert!(store.checkpoint("run_reference", &frame).unwrap().is_some());
+    }
+}
+
+#[test]
+fn authorize_dispatch_denies_provider_after_claim_without_sending() {
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let mut pin = pin(PROVIDER, 4);
+    let mut provider = pin.operations.remove(PROVIDER).unwrap();
+    provider.kind = DispatchKind::Provider;
+    pin.providers.insert("local".into(), provider);
+    let (program, mut store) = setup(path, PROVIDER_SOURCE, PROVIDER, &pin);
+    let host = TestHost::new(path, &pin, "deny-provider-dispatch");
+    assert!(matches!(
+        execute(&program, &mut store, &host, PROVIDER),
+        Err(ReduceError::Invalid("provider dispatch denied"))
+    ));
+    let effects = store.list_run_effects("run_reference").unwrap();
+    assert_eq!(effects.len(), 1);
+    let first = &effects[0];
+    assert!(store.launch_recorded(&first.request.key).unwrap());
+    assert_eq!(first.state, EffectState::Reserved);
+    assert!(
+        store
+            .checkpoint("run_reference", &first.request.frame)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!path.join("provider_call").exists());
+}
+
+#[test]
+fn execution_evidence_matches_the_metered_reducer_dispatches() {
+    struct RecordingProvider {
+        calls: RefCell<Vec<EffectRequest>>,
+        report_usage: bool,
+    }
+    impl Adapter for RecordingProvider {
+        fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
+            assert_eq!(call.operation, PROVIDER);
+            assert_eq!(call.provider, Some("local"));
+            assert_eq!(call.arguments["context"]["include"], json!(["hello"]));
+            self.calls.borrow_mut().push(effect.clone());
+            Ok(json!({"blockers": 0, "summary": call.frame.as_str()}))
+        }
+
+        fn dispatch_with_usage(
+            &self,
+            call: &Call<'_>,
+            effect: &EffectRequest,
+        ) -> Result<(Value, Option<Allowance>)> {
+            Ok((
+                self.dispatch(call, effect)?,
+                self.report_usage.then_some(call.pin.ceiling),
+            ))
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path();
+    let mut pin = pin(PROVIDER, 4);
+    let mut provider = pin.operations.remove(PROVIDER).unwrap();
+    provider.kind = DispatchKind::Provider;
+    pin.providers.insert("local".into(), provider);
+    let program = pinned(path, Some(PROVIDER_SOURCE));
+    fs::write(path.join("trust.toml"), Fixture::new().trust_document()).unwrap();
+    let (inputs, policy) = bindings(PROVIDER);
+    for report_usage in [true, false] {
+        let adapter = RecordingProvider {
+            calls: RefCell::default(),
+            report_usage,
+        };
+        let mut host = TestHost::new(path, &pin, "provider");
+        host.recording_provider = Some(&adapter);
+        let mut context = run(&host.trust, false);
+        context.run_id = format!("run-exec-{}", "a".repeat(64));
+        let context = program
+            .execution_context(context, &inputs, &policy, &pin)
+            .unwrap();
+        let db = path.join(format!("metered-{report_usage}.sqlite"));
+        let mut store = Store::create(&db).unwrap();
+        approval::admit_local_actor(
+            &mut store,
+            context.clone(),
+            &host.trust,
+            &BTreeSet::new(),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            program
+                .execute(&mut store, &context.run_id, &inputs, &policy, &pin, &host)
+                .unwrap(),
+            RunOutcome::Succeeded(json!({"blockers": 0}))
+        );
+        drop(store);
+        let evidence = Store::open(&db)
+            .unwrap()
+            .execution_evidence(&context.run_id);
+        let calls = adapter.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        if !report_usage {
+            assert!(matches!(
+                evidence,
+                Err(StoreError::Missing("provider usage"))
+            ));
+            continue;
+        }
+        let evidence = evidence.unwrap();
+        assert_eq!(evidence.len(), 2);
+        for ((effect, call), frame) in evidence
+            .iter()
+            .zip(calls.iter())
+            .zip(["fk1:first", "fk1:second"])
+        {
+            assert_eq!(call.frame.as_str(), frame);
+            assert_eq!(effect.frame, frame);
+            assert_eq!(effect.operation, PROVIDER);
+            let request: Value = serde_json::from_slice(&call.consumer.args_jcs).unwrap();
+            assert_eq!(request["consumer_frame"], frame);
+            assert_eq!(request["business_args"]["provider"]["$ident"], "local");
+            assert_eq!(
+                effect.request_digest,
+                approval::encoding::hash(&call.consumer.args_jcs)
+            );
+            let response = format!(r#"{{"blockers":0,"summary":"{frame}"}}"#);
+            assert_eq!(
+                effect.response_digest,
+                approval::encoding::hash(response.as_bytes())
+            );
+        }
     }
 }
 

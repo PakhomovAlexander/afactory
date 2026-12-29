@@ -21,6 +21,8 @@ const DEV_PRINCIPAL: &str = "principal:afl-local-dev";
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Host {
+    #[serde(skip)]
+    pub(super) managed: Option<crate::lang::managed::Access>,
     #[serde(default)]
     pub(super) allow_unsafe_local_trust: bool,
     anchor: Option<TrustAnchor>,

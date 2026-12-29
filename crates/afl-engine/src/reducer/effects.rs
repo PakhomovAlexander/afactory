@@ -1738,6 +1738,7 @@ impl Reducer<'_> {
                 call.local_launch_lock = pool_lease
                     .as_ref()
                     .and_then(|lease| lease.local_launch_lock());
+                exec.host.authorize_dispatch(&effect)?;
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {

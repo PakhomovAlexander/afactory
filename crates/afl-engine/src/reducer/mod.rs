@@ -17,7 +17,8 @@ pub(crate) mod subruns;
 
 pub use effects::reconcile_cutover_effects;
 pub(crate) use effects::{
-    call_checkpoint, check_call_checkpoint, completed_call_value, read_call_checkpoint,
+    call_checkpoint, check_call_checkpoint, completed_call_value, operation_effect_id,
+    read_call_checkpoint,
 };
 pub use monitor::MonitorWait;
 use std::collections::{BTreeMap, BTreeSet};

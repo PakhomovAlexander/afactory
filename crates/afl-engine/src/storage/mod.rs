@@ -5,6 +5,7 @@
 //! decisions before they can reach the atomic reservation transaction.
 
 mod clock;
+mod execution_evidence;
 mod grant;
 mod inspect;
 mod journal;

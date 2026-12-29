@@ -8,6 +8,8 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use super::*;
 
+mod protected_cases;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod kimi_cli_cases;
 

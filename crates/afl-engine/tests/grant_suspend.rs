@@ -381,6 +381,7 @@ struct MockHost {
     adapter: MockAdapter,
     cancel: AtomicBool,
     authorizations: AtomicUsize,
+    deny_dispatch: bool,
     tag_lookups: AtomicUsize,
     changed_tag_declaration: Option<OperationPin>,
     response: RefCell<Option<DecisionResponse>>,
@@ -405,6 +406,7 @@ impl MockHost {
             adapter: MockAdapter::default(),
             cancel: AtomicBool::new(false),
             authorizations: AtomicUsize::new(0),
+            deny_dispatch: false,
             tag_lookups: AtomicUsize::new(0),
             changed_tag_declaration: None,
             response: RefCell::new(None),
@@ -475,6 +477,15 @@ impl Host for MockHost {
             cumulative_diff_digest: digest('e'),
             changed_paths: vec!["src/lib.rs".into()],
         })
+    }
+
+    fn authorize_dispatch(&self, effect: &EffectRequest) -> ReduceResult<()> {
+        if self.deny_dispatch {
+            assert_eq!(effect.consumer.op_id, TAG_OP);
+            assert_eq!(effect.frame.as_str(), "fk1:tag");
+            return Err(ReduceError::Invalid("grant dispatch denied"));
+        }
+        Ok(())
     }
 
     fn authorize(&self, _run: &RunContext, call: &Call<'_>) -> ReduceResult<()> {
@@ -2926,6 +2937,30 @@ fn unanimous_decision_commits_grant_and_checkpoint_with_single_receipt_use() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn authorize_dispatch_denies_an_already_charged_grant() {
+    let dir = tempdir().unwrap();
+    let program = compile(dir.path(), AUTHORITY_WORKFLOW);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let mut host = MockHost::new("grant_authority");
+    host.deny_dispatch = true;
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    assert!(matches!(
+        execute_grant(&program, &mut store, &host, &run),
+        Err(ReduceError::Invalid("grant dispatch denied"))
+    ));
+    let grant = FrameKey::new("fk1:tag_grant").unwrap();
+    assert_eq!(store.grant_usage("run", &grant).unwrap(), Some((1, 1)));
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 0);
+    assert_eq!(host.adapter.reconcile_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
