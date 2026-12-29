@@ -1863,13 +1863,13 @@ class Metrics(unittest.TestCase):
                            '--source-run', 'synthetic-cli-regression', '--source-sha', 'none',
                            '--output', str(output))
 
-            def aggregate():
+            def aggregate(*extra):
                 return cli('aggregate', '--plan', 'plan.json', '--needs', 'needs.json',
-                           '--evidence', str(root / 'artifacts'), '--platforms', 'Linux')
+                           '--evidence', str(root / 'artifacts'), '--platforms', 'Linux', *extra)
 
             combined = []
             for kind, seconds in zip(tc.CLASSES, (5, 0, 7, 11)):
-                artifact = root / 'artifacts' / ('validation-class-Linux-' + kind)
+                artifact = root / 'artifacts' / ('validation-class-Linux-' + kind + '-9')
                 evidence = artifact / 'class-evidence'
                 tc.write(evidence / 'receipt.json', {'schema': tc.RECEIPT,
                          'plan': plan, 'platform': 'Linux', 'class': kind, 'status': 'success'})
@@ -1904,7 +1904,19 @@ class Metrics(unittest.TestCase):
             self.assertEqual(value['class_runner_seconds'], 23)
             self.assertEqual(value['parallel_class_critical_path_seconds'], 11)
 
-            result = aggregate()
+            artifacts = root / 'artifacts'
+            earlier = artifacts / 'validation-class-Linux-functional-9'
+            retried = shutil.copytree(earlier, artifacts / 'validation-class-Linux-functional-10')
+            future = artifacts / 'validation-class-Linux-uix-11'
+            future.mkdir()
+            tc.write(future / 'receipt.json', {'unexpected': True})
+            # A rerun keeps the passing classes and base from attempt 9, and uses
+            # the newer functional artifact even if the previous attempt also uploaded one.
+            base = artifacts / 'validation-base-Linux-9'
+            base.mkdir()
+            steps(base / 'base-metrics.jsonl', [metric('fmt', 2, 'build')])
+            steps(earlier / 'class-metrics.jsonl', [metric('class-functional', 99)])
+            result = aggregate('--run-attempt', '10')
             self.assertEqual(result.returncode, 0, result.stderr)
             value = tc.read(root / 'target/test-classes/validation-metrics.json')['platforms']['Linux']
             self.assertEqual(value['observed_runner_command_seconds'], 23)
@@ -1913,8 +1925,9 @@ class Metrics(unittest.TestCase):
             self.assertEqual(value['classes']['e2e']['command_seconds'], 0)
             self.assertEqual(value['classes']['e2e']['runner_cost_share'], 0)
             self.assertAlmostEqual(value['classes']['functional']['runner_cost_share'], 5 / 23)
+            self.assertEqual(value['base_command_seconds'], 2)
 
-            artifact = root / 'artifacts/validation-class-Linux-functional'
+            artifact = retried
             path = artifact / 'class-metrics.jsonl'
             output = artifact / 'class-evidence/report.json'
             inner = [metric('class-build', 2, 'build')]
@@ -1924,18 +1937,18 @@ class Metrics(unittest.TestCase):
                     result = report(path, output)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('invalid duration', result.stderr)
-                    result = aggregate()
+                    result = aggregate('--run-attempt', '10')
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('invalid duration', result.stderr)
             for records in (inner, inner + [metric('class-functional', 5)] * 2,
                             inner + [dict(metric('class-functional', 5), exit_code=1)]):
                 steps(path, records)
-                result = aggregate()
+                result = aggregate('--run-attempt', '10')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('missing/failed outer class metric', result.stderr)
             steps(path, inner + [metric('class-functional', 5)])
             (artifact / 'class-evidence/receipt.json').unlink()
-            result = aggregate()
+            result = aggregate('--run-attempt', '10')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('missing class receipts', result.stderr)
 

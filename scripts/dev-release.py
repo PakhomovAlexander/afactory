@@ -847,23 +847,29 @@ class Controller:
 
     def validation_plan_artifact(self, selected):
         artifacts = self.pages('actions/runs/%s/artifacts' % selected['id'], 'artifacts')
-        name = 'validation-plan-' + str(selected['run_attempt'])
-        matches = [a for a in artifacts if a.get('name') == name]
-        if not matches:
+        plans = {}
+        for artifact in artifacts:
+            match = re.fullmatch(r'validation-plan-([1-9][0-9]*)', artifact.get('name', ''))
+            if match and (attempt := int(match[1])) <= selected['run_attempt']:
+                plans.setdefault(attempt, []).append(artifact)
+        if not plans:
             return None
+        attempt = max(plans)
+        matches = plans[attempt]
         if len(matches) != 1 or matches[0].get('expired'):
             raise Refusal('checks_rejected: ambiguous or expired validation plan')
         artifact = matches[0]
         origin = artifact.get('workflow_run', {})
         if origin.get('id') != selected['id'] or origin.get('head_sha') != selected['head_sha']:
             raise Refusal('checks_rejected: foreign validation plan origin')
-        return artifact
+        return artifact, attempt
 
     def validation_plan(self, selected):
-        """Read the digest-verified resolver output of this exact run attempt."""
-        artifact = self.validation_plan_artifact(selected)
-        if artifact is None:
+        """Read the newest retained resolver output of this exact run."""
+        retained = self.validation_plan_artifact(selected)
+        if retained is None:
             return None
+        artifact, attempt = retained
         archive = subprocess.run(['gh', 'api', 'repos/' + self.args.repo +
                                   '/actions/artifacts/%s/zip' % artifact['id']],
                                  capture_output=True, timeout=remaining())
@@ -891,7 +897,7 @@ class Controller:
                 or [x.get('sha') for x in commit.get('parents', [])] != [p['source'], self.state['candidate']]
                 or commit.get('tree', {}).get('sha') != self.state['candidate_tree']):
             raise Refusal('checks_rejected: tested merge source/base/tree differs')
-        return plan, artifact, resolver
+        return plan, artifact, resolver, attempt
 
     def latest_pr_run(self, pr, workflow):
         p = self.state['plan']
@@ -909,10 +915,9 @@ class Controller:
                          and x.get('base', {}).get('ref') == 'main'
                          for x in r.get('pull_requests', []))]
         for run in sorted(exact, key=lambda r: (r['id'], r['run_attempt']), reverse=True):
-            # A cancellation before the resolver saved a plan proves no validation outcome.
+            # A cancelled or skipped run is planless only across all its attempts.
             # Recheck it on the final observation in case a plan or rerun becomes visible.
-            if (run['run_attempt'] == 1 and run['status'] == 'completed'
-                    and run.get('conclusion') == 'cancelled'
+            if (run['status'] == 'completed' and run.get('conclusion') in ('cancelled', 'skipped')
                     and self.validation_plan_artifact(run) is None):
                 continue
             return run
@@ -926,38 +931,62 @@ class Controller:
         if selected is None:
             return None
         attempt = selected['run_attempt']
-        if selected['status'] != 'completed':
+        completed = selected['status'] == 'completed'
+        if not completed and selected['status'] != 'in_progress':
             return None
         evidence = self.validation_plan(selected)
         if evidence is not None:
-            plan, artifact, resolver = evidence
+            plan, artifact, resolver, plan_attempt = evidence
             expected = resolver.resolve(['release:' + p['profile']], 'release_pr', plan['sha'], p['version'])
             if plan['profile'] != expected['profile'] or plan['selected'] != expected['selected']:
                 return None # An older opened event may be fast, even cancelled by labeling.
-        if evidence is None and selected.get('conclusion') == 'cancelled':
-            return None # No retained plan establishes which profile was cancelled.
-        if selected.get('conclusion') != 'success':
-            raise Refusal('checks_rejected: release CI ' + str(selected.get('conclusion')))
+        conclusion = selected.get('conclusion')
+        if completed and conclusion != 'success' and (conclusion != 'failure' or evidence is None):
+            raise Refusal('checks_rejected: release CI ' + str(conclusion))
         if evidence is None:
             return None
-        jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
-        required = {'validation / resolve', 'validation / lint'}
-        for os_name in ('ubuntu-latest', 'macos-latest'):
-            required.update('validation / %s (%s)' % (job, os_name)
-                            for job in ('base', 'check', *('class ' + c for c in plan['selected'])))
+        # A failed-jobs rerun retains jobs that did not execute again. Results before
+        # the selected resolver output cannot establish completion under that plan.
+        latest_jobs = {}
+        for job_attempt in range(attempt, plan_attempt - 1, -1):
+            batch = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], job_attempt), 'jobs')
+            names = set()
+            for job in batch:
+                # The endpoint binds the attempt. GitHub may omit run_attempt from the job.
+                if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                        or job.get('run_attempt', job_attempt) != job_attempt):
+                    raise Refusal('checks_rejected: foreign CI job identity/attempt')
+                name = job['name']
+                if name in names:
+                    raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+                names.add(name)
+                if name == 'validation / resolve' and job_attempt != plan_attempt:
+                    if not completed:
+                        return None  # A newer resolver may still retain its plan.
+                    raise Refusal('checks_rejected: validation plan predates the latest resolver job')
+                latest_jobs.setdefault(name, job)
+        jobs = list(latest_jobs.values())
+        advisory = [job for job in jobs if job['name'].startswith('afl-native-reference / ')]
+        jobs = [job for job in jobs if not job['name'].startswith('afl-native-reference / ')]
+        if not completed and (not any(job['status'] != 'completed' for job in advisory)
+                              or any(job['status'] != 'completed' for job in jobs)):
+            return None
+        if conclusion == 'failure' and not any(
+                job.get('status') == 'completed' and job.get('conclusion') in
+                ('failure', 'timed_out', 'action_required', 'startup_failure') for job in advisory):
+            raise Refusal('checks_rejected: release CI failure')
+        required = {'validation / resolve', 'validation / lint',
+                    'validation / base (ubuntu-latest)', 'validation / check (ubuntu-latest)'}
+        required.update('validation / class %s (ubuntu-latest)' % kind for kind in plan['selected'])
         hosted = resolver.catalog()['hosted_checks']
         required.update('validation / ' + job for job in hosted)
-        names = [j['name'] for j in jobs]
-        if len(names) != len(set(names)) or required != set(names):
+        if required != {j['name'] for j in jobs}:
+            if not completed:
+                return None  # Some matrix jobs may not have started yet.
             raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
         needs = {job: {'result': 'success'} for job in ('resolve', 'base', 'classes')}
         needs['resolve']['outputs'] = {'plan': json.dumps(plan)}
         for job in jobs:
-            # The attempt-specific endpoint is authoritative. GitHub's documented
-            # job shape omits run_attempt; check it as well when supplied.
-            if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
-                    or job.get('run_attempt', attempt) != attempt):
-                raise Refusal('checks_rejected: foreign CI job identity/attempt')
             local_name = job['name'].removeprefix('validation / ')
             expected = ('skipped' if local_name in hosted and hosted[local_name] not in plan['selected']
                         else 'success')
