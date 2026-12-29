@@ -95,7 +95,7 @@ workflow teardown {
 }
 "#,
     );
-    assert!(matches!(result, Err(Error::Compile(message)) if message.contains("E0301")));
+    assert!(matches!(result, Err(Error::Unavailable(op)) if op == "cleanup"));
 }
 
 #[test]
