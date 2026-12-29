@@ -234,12 +234,61 @@ type Result<T> = std::result::Result<T, Failure>;
 pub(super) struct Failure {
     exit: i32,
     pub(super) message: String,
+    /// The host could not read or write a file. Nothing it holds was refused.
+    unavailable: bool,
+}
+
+impl Failure {
+    fn for_run(mut self, run_id: &str) -> Self {
+        if self.exit == 3 {
+            self.message = format!("AFL run {run_id}: {}", self.message);
+        }
+        self
+    }
 }
 
 fn refused(error: impl ToString) -> Failure {
     Failure {
         exit: 3,
         message: error.to_string(),
+        unavailable: false,
+    }
+}
+
+pub(super) fn io_unavailable(error: &io::Error) -> bool {
+    error.kind() != io::ErrorKind::InvalidData
+        && error.raw_os_error() != Some(nix::errno::Errno::ELOOP as i32)
+}
+
+/// Refuse what a file is or holds, and report every other error as an unavailable host.
+fn io_failure(error: io::Error) -> Failure {
+    Failure {
+        unavailable: io_unavailable(&error),
+        ..refused(error)
+    }
+}
+
+/// The classification of `io_failure` with a message that names what was read.
+fn host_failure(error: io::Error, message: impl Into<String>) -> Failure {
+    Failure {
+        message: message.into(),
+        ..io_failure(error)
+    }
+}
+
+fn load_failure(error: package::LoadError) -> Failure {
+    Failure {
+        exit: super::load_exit(&error),
+        message: error.to_string(),
+        unavailable: error.io_error().is_some_and(io_unavailable),
+    }
+}
+
+fn failure(error: Failure) -> reducer::Error {
+    if error.unavailable {
+        reducer::Error::HostUnavailable(error.message)
+    } else {
+        reducer::Error::Reference(error.message)
     }
 }
 
@@ -247,6 +296,7 @@ fn invalid(error: impl ToString) -> Failure {
     Failure {
         exit: 1,
         message: error.to_string(),
+        unavailable: false,
     }
 }
 
@@ -268,6 +318,13 @@ fn emit(machine: bool, document: &impl Serialize, human: &str) -> Result<()> {
 }
 
 fn now() -> Result<i64> {
+    fn unavailable(error: impl ToString) -> Failure {
+        Failure {
+            unavailable: true,
+            ..refused(error)
+        }
+    }
+
     #[cfg(test)]
     if let Ok(now) = std::env::var("AF_TEST_AFL_UTC_MS") {
         return now.parse().map_err(refused);
@@ -277,16 +334,19 @@ fn now() -> Result<i64> {
         return fixed.parse().map_err(refused);
     }
     #[cfg(test)]
-    if let Some(clock) = execution::fixture_clock().map_err(refused)? {
+    if let Some(clock) = execution::fixture_clock().map_err(|error| match error {
+        reducer::Error::HostUnavailable(_) => unavailable(error),
+        _ => refused(error),
+    })? {
         // Keep CLI admission on the same timeline as the reducer's clock bounds.
         return Ok(clock.utc_lower_ms.midpoint(clock.utc_upper_ms));
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(refused)?
+        .map_err(unavailable)?
         .as_millis()
         .try_into()
-        .map_err(refused)
+        .map_err(unavailable)
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
@@ -315,7 +375,7 @@ fn text(reader: impl Read) -> Result<String> {
     reader
         .take(DOCUMENT_LIMIT + 1)
         .read_to_string(&mut value)
-        .map_err(refused)?;
+        .map_err(io_failure)?;
     if value.len() as u64 > DOCUMENT_LIMIT {
         return Err(refused("AFL document exceeds the input size limit"));
     }
@@ -328,8 +388,8 @@ fn open_regular(path: &Path) -> Result<fs::File> {
         .read(true)
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(path)
-        .map_err(refused)?;
-    if !file.metadata().map_err(refused)?.is_file() {
+        .map_err(io_failure)?;
+    if !file.metadata().map_err(io_failure)?.is_file() {
         return Err(refused("expected a regular AFL file"));
     }
     Ok(file)
@@ -386,29 +446,34 @@ pub(crate) fn admit_afl_state_dir(
     state_root: &Path,
     create: bool,
 ) -> std::result::Result<PathBuf, String> {
-    let path = state_root.join("afl");
-    if create {
-        fs::create_dir_all(state_root).map_err(|error| error.to_string())?;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-    check_afl_state_dir_metadata(&path, &metadata, nix::unistd::geteuid().as_raw())
-        .map_err(|_| "AFL state must be a private user-owned directory".to_string())?;
-    Ok(path)
+    State::open(state_root.join("afl"), create)
+        .map(|state| state.0)
+        .map_err(|error| error.message)
 }
 
 struct State(PathBuf);
 
 impl State {
     fn locate(create: bool) -> Result<Self> {
-        let root = crate::xdg_state_root().map_err(refused)?;
-        let path = admit_afl_state_dir(&root, create).map_err(refused)?;
+        let path = crate::xdg_state_root().map_err(refused)?.join("afl");
+        Self::open(path, create)
+    }
+
+    fn open(path: PathBuf, create: bool) -> Result<Self> {
+        if create {
+            let parent = path.parent().expect("AFL state has a parent");
+            fs::create_dir_all(parent).map_err(io_failure)?;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io_failure(error)),
+            }
+        }
+        let metadata = fs::symlink_metadata(&path).map_err(io_failure)?;
+        check_afl_state_dir_metadata(&path, &metadata, nix::unistd::geteuid().as_raw())
+            .map_err(|_| refused("AFL state must be a private user-owned directory"))?;
         Ok(Self(path))
     }
 
@@ -440,14 +505,12 @@ impl State {
         let path = self.object(kind, id)?;
         match host::write_new(&path, bytes) {
             Ok(()) => Ok(()),
-            Err(_)
-                if self
-                    .verified_object(kind, id)
-                    .is_ok_and(|saved| saved == bytes) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
+            Err(error) => match self.verified_object(kind, id) {
+                Ok(saved) if saved == bytes => Ok(()),
+                Ok(_) => Err(refused(format!("{kind} bytes do not match"))),
+                Err(check) if !check.unavailable => Err(check),
+                Err(_) => Err(error),
+            },
         }
     }
 
@@ -456,7 +519,7 @@ impl State {
         open_regular(&self.object(kind, id)?)?
             .take(DOCUMENT_LIMIT + 1)
             .read_to_end(&mut bytes)
-            .map_err(refused)?;
+            .map_err(io_failure)?;
         if bytes.len() as u64 > DOCUMENT_LIMIT {
             return Err(refused("AFL document exceeds the input size limit"));
         }
@@ -497,10 +560,7 @@ impl LoadedPin {
             return Err(invalid("expected an .afl source file"));
         }
         let lock = expected_closure.map_or(LockMode::Require, LockMode::Pinned);
-        let loaded = package::load(&source, lock).map_err(|error| Failure {
-            exit: super::load_exit(&error),
-            message: error.to_string(),
-        })?;
+        let loaded = package::load(&source, lock).map_err(load_failure)?;
         let env_bytes = read_text(&env)?;
         let trust_bytes = read_text(&trust)?;
         let policy_bytes = policy.as_deref().map(read_text).transpose()?;
@@ -633,7 +693,7 @@ impl LoadedPin {
             Some(&pin.closure_digest),
             verify_trust,
         )
-        .map_err(|error| refused(error.message))?;
+        .map_err(|error| Failure { exit: 3, ..error })?;
         if loaded.pin != pin {
             return Err(refused(
                 "source, closure, environment, trust or policy differs from the pin",
@@ -900,7 +960,8 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
         host,
         slot.as_ref(),
         None,
-    )?
+    )
+    .map_err(|error| error.for_run(&context.run_id))?
     .execution_result(args.json, state, &store, export)
 }
 
@@ -1004,6 +1065,7 @@ impl<'a> Status<'a> {
             return Err(Failure {
                 exit: 1,
                 message: String::new(),
+                unavailable: false,
             });
         }
         Ok(())
@@ -1205,24 +1267,7 @@ fn advance<'a>(
                 .ok_or_else(|| refused(reducer::Error::DecisionRequired(path)))?;
             return decisions::status(store, &key, context, host);
         }
-        Err(
-            error @ (reducer::Error::Store(_)
-            | reducer::Error::Json(_)
-            | reducer::Error::Approval(_)
-            | reducer::Error::UnknownOutcome(_)
-            | reducer::Error::UncertainDispatch { .. }
-            | reducer::Error::Deadline
-            | reducer::Error::SubrunCapacity
-            | reducer::Error::Subrun(
-                afl_engine::subrun::Error::Store(_)
-                | afl_engine::subrun::Error::Json(_)
-                | afl_engine::subrun::Error::UnresolvedLaunch { .. },
-            )
-            | reducer::Error::PinMismatch),
-        ) => return Err(refused(error)),
-        Err(error) => TerminalOutcome::Failed {
-            reason: error.to_string(),
-        },
+        Err(error) => terminal_reducer_error(error)?,
     };
     let mut document = serde_json::to_value(&outcome).map_err(invalid)?;
     document["schema"] = json!(TERMINAL_SCHEMA);
@@ -1241,6 +1286,15 @@ fn advance<'a>(
         slot.complete()?;
     }
     Ok(Status::terminal(context, outcome))
+}
+
+fn terminal_reducer_error(error: reducer::Error) -> Result<TerminalOutcome> {
+    if error.stops_teardown() {
+        return Err(refused(error));
+    }
+    Ok(TerminalOutcome::Failed {
+        reason: error.to_string(),
+    })
 }
 
 fn load_run_pin(
@@ -1393,10 +1447,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
             let status_doc = match adv {
                 Ok(doc) => {
                     if let Some(grant) = &bound_grant {
-                        let is_terminal = matches!(
-                            doc.status,
-                            "succeeded" | "failed" | "cancelled" | "escalated"
-                        );
+                        let is_terminal = terminal(&store, &context)?.is_some();
                         oneshot::reconcile_bound_grant_for_run(
                             &state.store_path(),
                             grant,
@@ -1407,22 +1458,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
                     doc
                 }
                 Err(err) => {
-                    if let Some(grant) = &bound_grant {
-                        let is_terminal = store
-                            .inspect_run(&context.run_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                            .is_some();
-                        if is_terminal {
-                            oneshot::reconcile_bound_grant_for_run(
-                                &state.store_path(),
-                                grant,
-                                &context.run_id,
-                                true,
-                            )?;
-                        }
-                    }
+                    oneshot::settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
                     return Err(err);
                 }
             };
@@ -1457,12 +1493,9 @@ pub(super) fn resume(args: &Resume) -> i32 {
                 None,
             );
             match adv {
-                Ok(doc) => {
+                Ok(_) => {
                     if let Some(grant) = &bound_grant {
-                        let is_terminal = matches!(
-                            doc.status,
-                            "succeeded" | "failed" | "cancelled" | "escalated"
-                        );
+                        let is_terminal = terminal(&store, &parent)?.is_some();
                         oneshot::reconcile_bound_grant_for_run(
                             &state.store_path(),
                             grant,
@@ -1472,22 +1505,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
                     }
                 }
                 Err(err) => {
-                    if let Some(grant) = &bound_grant {
-                        let is_terminal = store
-                            .inspect_run(&parent.run_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                            .is_some();
-                        if is_terminal {
-                            oneshot::reconcile_bound_grant_for_run(
-                                &state.store_path(),
-                                grant,
-                                &parent.run_id,
-                                true,
-                            )?;
-                        }
-                    }
+                    oneshot::settle_ended_grant(&store, &state, &parent, bound_grant.as_ref());
                     return Err(err);
                 }
             }
@@ -2591,5 +2609,125 @@ pub(super) fn doctor(args: &DoctorArgs) -> i32 {
         Ok((false, _)) => 0,
         Ok((true, _)) => 1,
         Err(error) => finish("doctor", "host", args.json, Err(error)),
+    }
+}
+
+#[cfg(test)]
+mod start_error_tests {
+    use super::{
+        LoadedPin, LockMode, State, TerminalOutcome, digest, fs, invalid, package, refused,
+        terminal_reducer_error,
+    };
+    use afl_engine::reducer::Error;
+
+    #[test]
+    fn state_io_failures_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("state");
+        fs::write(&parent, b"not a directory").unwrap();
+        let path = parent.join("afl");
+        for create in [false, true] {
+            assert!(matches!(
+                State::open(path.clone(), create),
+                Err(error) if error.unavailable
+            ));
+        }
+
+        let bytes = b"pin";
+        let id = digest(bytes);
+        assert!(
+            State(path.clone())
+                .put("pin", &id, bytes)
+                .unwrap_err()
+                .unavailable
+        );
+        fs::remove_file(&parent).unwrap();
+        let state = State::open(path, true).unwrap();
+        state.put("pin", &id, bytes).unwrap();
+        state.put("pin", &id, bytes).unwrap();
+    }
+
+    #[test]
+    fn pin_reopen_distinguishes_package_io_from_bad_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("fixture.afl");
+        let artifact = dir.path().join("packages/fixture/1/payload");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(
+            &source,
+            "afl 1\nimport \"@ext/fixture@1\" as ext\nworkflow fixture { outputs { done: true } }\n",
+        )
+        .unwrap();
+        fs::write(
+            artifact.with_file_name("afl-package.toml"),
+            format!(
+                "schema = 'afl-package/1'\npackage = '@ext/fixture@1'\n[[artifacts]]\npath = 'payload'\ndigest = '{}'\n",
+                digest(b"payload")
+            ),
+        )
+        .unwrap();
+        fs::write(&artifact, b"payload").unwrap();
+        let loaded = package::load(&source, LockMode::Generate).unwrap();
+        let expected = loaded.closure_digest();
+        let lock = dir.path().join("afl.lock");
+        let fail = || {
+            let unused = dir.path().join("unused");
+            let Err(error) = LoadedPin::load(
+                source.clone(),
+                unused.clone(),
+                unused,
+                None,
+                Some(expected),
+                |_| panic!("trust verification preceded package verification"),
+            ) else {
+                panic!("expected the package load to fail");
+            };
+            error
+        };
+
+        let missing_lock = fail();
+        assert!(
+            missing_lock.unavailable && missing_lock.message.starts_with("cannot read afl.lock:")
+        );
+        fs::write(&lock, loaded.lock_bytes()).unwrap();
+        fs::remove_file(&artifact).unwrap();
+        let missing_artifact = fail();
+        assert!(
+            missing_artifact.unavailable
+                && missing_artifact
+                    .message
+                    .starts_with("cannot read artifact ")
+        );
+        fs::write(&artifact, b"different").unwrap();
+        let mismatch = fail();
+        assert!(!mismatch.unavailable && mismatch.message.starts_with("artifact digest mismatch"));
+    }
+
+    #[test]
+    fn a_refusal_after_start_admission_names_the_recorded_run() {
+        let refusal = refused("AFL decision expired").for_run("run-fixture");
+        assert_eq!(refusal.exit, 3);
+        assert_eq!(refusal.message, "AFL run run-fixture: AFL decision expired");
+
+        let failure = invalid("invalid output").for_run("run-fixture");
+        assert_eq!(failure.exit, 1);
+        assert_eq!(failure.message, "invalid output");
+    }
+
+    #[test]
+    fn invalid_checkpoints_are_refused_and_unsettled_obligations_are_terminal() {
+        for detail in ["checkpoint schema", "checkpoint object encoding"] {
+            let error = Error::Invalid(detail);
+            let message = error.to_string();
+            let Err(failure) = terminal_reducer_error(error) else {
+                panic!("expected a refusal for {detail}");
+            };
+            assert_eq!(failure.exit, 3);
+            assert_eq!(failure.message, message);
+        }
+        assert!(matches!(
+            terminal_reducer_error(Error::ObligationUnsettled("finish".into())),
+            Ok(TerminalOutcome::Failed { reason }) if reason.contains("finish")
+        ));
     }
 }

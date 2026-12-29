@@ -300,6 +300,8 @@ fn transport_fixture_process() {
         workspace_access: None,
     };
     assert!(runtime.authorize(&run, &call).is_ok());
+    // Memory is captured within the same limit that this adapter applies to the call.
+    assert_eq!(runtime.memory_snapshot_limit(&call), 2048);
     let (adapter, live) = runtime.adapter(&call).unwrap();
     assert_eq!(live, pin);
     assert!(adapter.uses_token_only_budget());
@@ -713,7 +715,9 @@ protected_paths = []
         "inputs.json",
         &json!({"requirements": oversized_ref}).to_string(),
     );
-    let (_, failed) = signed_start(&f, &pin, 3);
+    let (_, failed) = signed_start(&f, &pin, 1);
+    // Refused before the provider process started, so the run ends.
+    assert_eq!(failed["status"], "failed", "{failed}");
     assert!(
         failed["error"]
             .as_str()

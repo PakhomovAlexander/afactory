@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, atomic::AtomicBool},
@@ -37,7 +37,8 @@ use sha2::{Digest, Sha256};
 
 use super::local_git::binding_error;
 use super::{
-    LoadedPin, Result, State, digest, host, local_git, open_regular, provider, publication, refused,
+    LoadedPin, Result, State, digest, host, io_failure, local_git, open_regular, provider,
+    publication, refused,
 };
 
 const BENCH_RUN_SUITE: &str = "@af/bench@1.run_suite@1";
@@ -254,7 +255,7 @@ impl CallbackGateway {
         #[cfg(not(test))]
         host::check_root_directories(&self.database)?;
         let file = open_regular(&self.database)?;
-        let metadata = file.metadata().map_err(refused)?;
+        let metadata = file.metadata().map_err(io_failure)?;
         if !cfg!(test) && (metadata.uid() != 0 || metadata.mode() & 0o022 != 0) {
             return Err(refused(
                 "AFL callback gateway requires a host-controlled database",
@@ -484,7 +485,8 @@ impl Adapter for RegisteredConnector<'_> {
         let Some(payload) = payload else {
             return Ok(SuspendResumeOutcome::Pending);
         };
-        let value = serde_json::from_slice(&payload)?;
+        let value =
+            serde_json::from_slice(&payload).map_err(|_| af_connector::Error::InvalidResult)?;
         self.connector.validate_result(call.operation, &value)?;
         Ok(SuspendResumeOutcome::Completed(value))
     }
@@ -544,7 +546,7 @@ impl ConnectorConfiguration {
             .get("recipient")
     }
 
-    fn verify_executable(&self) -> Result<()> {
+    pub(super) fn verify_executable(&self) -> Result<()> {
         verify_executable_file(&self.executable, &self.executable_digest)
     }
 
@@ -592,7 +594,7 @@ pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -
     #[cfg(not(test))]
     host::check_root_directories(executable)?;
     let mut file = open_regular(executable)?;
-    let metadata = file.metadata().map_err(refused)?;
+    let metadata = file.metadata().map_err(io_failure)?;
     if !cfg!(test) && metadata.uid() != 0 {
         return Err(refused(format!(
             "AFL connector requires a host-controlled executable: '{}' is owned by uid {}, expected uid 0",
@@ -617,7 +619,7 @@ pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
-        let len = file.read(&mut buffer).map_err(refused)?;
+        let len = file.read(&mut buffer).map_err(io_failure)?;
         if len == 0 {
             break;
         }
@@ -677,7 +679,7 @@ fn validate_bench_signing_key(
     if !path.is_absolute() {
         return Err(invalid());
     }
-    let canonical = fs::canonicalize(path).map_err(|_| invalid())?;
+    let canonical = host::canonicalize(path).map_err(io_failure)?;
     if canonical != path {
         return Err(invalid());
     }
@@ -694,16 +696,14 @@ fn validate_bench_signing_key(
         }
     }
     let file = open_regular(&canonical)?;
-    let metadata = file.metadata().map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(io_failure)?;
     if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
         return Err(refused(
             "benchmark harness signing key must be owner-only (0600 or 0400)",
         ));
     }
     let mut raw = Vec::new();
-    file.take(129)
-        .read_to_end(&mut raw)
-        .map_err(|_| invalid())?;
+    file.take(129).read_to_end(&mut raw).map_err(io_failure)?;
     let seed: [u8; 32] = if raw.len() == 32 {
         raw.try_into().map_err(|_| invalid())?
     } else {
@@ -852,6 +852,31 @@ fn compute_trusted_report_digest(
     let canonical = afl_ir::binding::canonical(&preimage)
         .map_err(|_| reducer::Error::Invalid("invalid benchmark measurement report"))?;
     Ok(digest(canonical.as_bytes()))
+}
+
+fn binding_io_error(error: io::Error) -> reducer::Error {
+    binding_error(io_failure(error))
+}
+
+fn benchmark_file_error(
+    error: super::Failure,
+    detail: &'static str,
+    program_started: bool,
+) -> reducer::Error {
+    if !program_started && error.unavailable {
+        binding_error(error)
+    } else {
+        reducer::Error::Invalid(detail)
+    }
+}
+
+fn benchmark_mount_error(error: af_connector::Error) -> reducer::Error {
+    match error {
+        error @ af_connector::Error::MountUnavailable => {
+            reducer::Error::HostUnavailable(error.to_string())
+        }
+        error => reducer::Error::Connector(error),
+    }
 }
 
 /// Host declaration for `@af/bench@1.run_suite@1` and `@af/bench@1.run_patch@1`.
@@ -1053,6 +1078,17 @@ struct BenchHarnessAdapter<'a> {
     toolchain_directories: Vec<PathBuf>,
 }
 
+fn benchmark_directory(path: &Path, detail: &'static str) -> reducer::Result<PathBuf> {
+    let file_error = |error| benchmark_file_error(io_failure(error), detail, false);
+    if !path.is_absolute()
+        || host::canonicalize(path).map_err(file_error)? != path
+        || !fs::metadata(path).map_err(file_error)?.is_dir()
+    {
+        return Err(reducer::Error::Invalid(detail));
+    }
+    Ok(path.to_path_buf())
+}
+
 impl BenchHarnessAdapter<'_> {
     fn resolve_repo(&self, call: &Call<'_>) -> reducer::Result<PathBuf> {
         let repo_ref = call
@@ -1066,36 +1102,26 @@ impl BenchHarnessAdapter<'_> {
                 .ok_or(reducer::Error::Invalid(
                     "missing admitted benchmark repository mount",
                 ))?;
-        let canonical = fs::canonicalize(configured_root)
-            .map_err(|_| reducer::Error::Invalid("missing admitted benchmark repository mount"))?;
-        if !configured_root.is_absolute() || canonical != *configured_root || !canonical.is_dir() {
-            return Err(reducer::Error::Invalid(
-                "invalid admitted benchmark repository mount",
-            ));
-        }
-        Ok(canonical)
+        benchmark_directory(
+            configured_root,
+            "invalid admitted benchmark repository mount",
+        )
     }
 
     fn resolve_toolchain_mounts(&self, call_dir: &Path) -> reducer::Result<Vec<ReadOnlyMount>> {
         let mut mounts = Vec::with_capacity(self.toolchain_directories.len());
         for (index, dir) in self.toolchain_directories.iter().enumerate() {
-            let canonical = fs::canonicalize(dir).map_err(|_| {
-                reducer::Error::Invalid("missing admitted benchmark toolchain directory")
-            })?;
-            if !dir.is_absolute() || canonical != *dir || !canonical.is_dir() {
-                return Err(reducer::Error::Invalid(
-                    "invalid admitted benchmark toolchain directory",
-                ));
-            }
+            let canonical =
+                benchmark_directory(dir, "invalid admitted benchmark toolchain directory")?;
             if paths_overlap(&canonical, call_dir) {
                 return Err(reducer::Error::Invalid(
                     "benchmark toolchain overlaps private invocation files",
                 ));
             }
-            mounts.push(ReadOnlyMount::directory(
-                format!("toolchain_{index}"),
-                canonical,
-            )?);
+            mounts.push(
+                ReadOnlyMount::directory(format!("toolchain_{index}"), canonical)
+                    .map_err(benchmark_mount_error)?,
+            );
         }
         Ok(mounts)
     }
@@ -1129,33 +1155,39 @@ impl BenchHarnessAdapter<'_> {
                 .join(format!("local-diff-{run_hash}-{digest_hex}")),
         ];
         if let Some(dir) = &self.artifact_directory {
-            let canonical_dir = fs::canonicalize(dir)
-                .map_err(|_| reducer::Error::Invalid("invalid benchmark artifact directory"))?;
-            if !dir.is_absolute() || canonical_dir != *dir || !canonical_dir.is_dir() {
-                return Err(reducer::Error::Invalid(
-                    "invalid benchmark artifact directory",
-                ));
-            }
+            let canonical_dir = benchmark_directory(dir, "invalid benchmark artifact directory")?;
             candidates.push(canonical_dir.join(digest_hex));
         }
+        let missing = || reducer::Error::HostUnavailable("missing benchmark patch artifact".into());
+        let noncanonical = || reducer::Error::Invalid("non-canonical benchmark patch artifact");
+        let unreadable =
+            |error| benchmark_file_error(error, "unreadable benchmark patch artifact", false);
         let patch_path = candidates
             .into_iter()
-            .find(|path| fs::symlink_metadata(path).is_ok())
-            .ok_or(reducer::Error::Invalid("missing benchmark patch artifact"))?;
-        let canonical_patch = fs::canonicalize(&patch_path)
-            .map_err(|_| reducer::Error::Invalid("missing benchmark patch artifact"))?;
+            .find_map(|path| match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Some(Err(noncanonical())),
+                Ok(_) => Some(Ok(path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => Some(Err(unreadable(io_failure(error)))),
+            })
+            .transpose()?
+            .ok_or_else(missing)?;
+        let canonical_patch = fs::canonicalize(&patch_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                unreadable(io_failure(error))
+            }
+        })?;
         if canonical_patch != patch_path {
-            return Err(reducer::Error::Invalid(
-                "non-canonical benchmark patch artifact",
-            ));
+            return Err(noncanonical());
         }
-        let source_file = open_regular(&canonical_patch)
-            .map_err(|_| reducer::Error::Invalid("missing benchmark patch artifact"))?;
+        let source_file = open_regular(&canonical_patch).map_err(unreadable)?;
         let mut bytes = Vec::new();
         source_file
             .take(reference.size.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|_| reducer::Error::Invalid("unreadable benchmark patch artifact"))?;
+            .map_err(|error| unreadable(io_failure(error)))?;
         if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
             return Err(reducer::Error::Invalid(
                 "benchmark patch artifact digest mismatch",
@@ -1165,8 +1197,7 @@ impl BenchHarnessAdapter<'_> {
         // and derive both the SCM_RIGHTS FD (freshly opened at offset 0) and the mounted
         // patch path from this exact snapshot.
         let patch_inputs = call_dir.join(BENCH_PATCH_INPUTS);
-        fs::create_dir(&patch_inputs)
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark patch input dir"))?;
+        fs::create_dir(&patch_inputs).map_err(binding_io_error)?;
         let snapshot_path = patch_inputs.join(BENCH_INCREMENTAL_PATCH);
         {
             let mut snapshot_writer = fs::OpenOptions::new()
@@ -1174,18 +1205,17 @@ impl BenchHarnessAdapter<'_> {
                 .create_new(true)
                 .mode(0o600)
                 .open(&snapshot_path)
-                .map_err(|_| reducer::Error::Invalid("failed to create patch snapshot"))?;
+                .map_err(binding_io_error)?;
             snapshot_writer
                 .write_all(&bytes)
                 .and_then(|()| snapshot_writer.sync_all())
-                .map_err(|_| reducer::Error::Invalid("failed to write patch snapshot"))?;
+                .map_err(binding_io_error)?;
         }
         fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o400))
-            .map_err(|_| reducer::Error::Invalid("failed to lock patch snapshot"))?;
-        let canonical_snapshot = fs::canonicalize(&snapshot_path)
-            .map_err(|_| reducer::Error::Invalid("missing patch snapshot"))?;
+            .map_err(binding_io_error)?;
+        let canonical_snapshot = fs::canonicalize(&snapshot_path).map_err(binding_io_error)?;
         let snapshot_file = open_regular(&canonical_snapshot)
-            .map_err(|_| reducer::Error::Invalid("unreadable patch snapshot"))?;
+            .map_err(|error| benchmark_file_error(error, "unreadable patch snapshot", false))?;
         let mount_ref = if patch_ref.len() <= 128 {
             Some(patch_ref.to_owned())
         } else {
@@ -1197,8 +1227,10 @@ impl BenchHarnessAdapter<'_> {
             reference.size,
             mount_ref,
             snapshot_file,
-        )?;
-        let ro_mount = ReadOnlyMount::file("patch", canonical_snapshot)?;
+        )
+        .map_err(benchmark_mount_error)?;
+        let ro_mount =
+            ReadOnlyMount::file("patch", canonical_snapshot).map_err(benchmark_mount_error)?;
         Ok((unix_mount, ro_mount, bytes))
     }
 
@@ -1214,24 +1246,39 @@ impl BenchHarnessAdapter<'_> {
             .join(format!("benchmark-diff-v1-{}", &key["sha256:".len()..]))
     }
 
-    fn prior_diff(path: &Path) -> reducer::Result<Option<Vec<u8>>> {
+    fn prior_diff(path: &Path, program_started: bool) -> reducer::Result<Option<Vec<u8>>> {
         match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(reducer::Error::Invalid("unreadable benchmark predecessor")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(benchmark_file_error(
+                    io_failure(error),
+                    "unreadable benchmark predecessor",
+                    program_started,
+                ));
+            }
             Ok(_) => {}
         }
         let mut bytes = Vec::new();
         open_regular(path)
-            .map_err(|_| reducer::Error::Invalid("invalid benchmark predecessor"))?
+            .map_err(|error| {
+                benchmark_file_error(error, "invalid benchmark predecessor", program_started)
+            })?
             .take(af_connector::MAX_DIFF as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| reducer::Error::Invalid("unreadable benchmark predecessor"))?;
+            .map_err(|error| {
+                benchmark_file_error(
+                    io_failure(error),
+                    "unreadable benchmark predecessor",
+                    program_started,
+                )
+            })?;
         if bytes.len() > af_connector::MAX_DIFF {
             return Err(reducer::Error::Invalid("oversized benchmark predecessor"));
         }
         Ok(Some(bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_trial(
         &self,
         call: &Call<'_>,
@@ -1240,17 +1287,20 @@ impl BenchHarnessAdapter<'_> {
         scratch: &Path,
         patch: &[u8],
         deadline: Instant,
+        started: &mut bool,
     ) -> reducer::Result<(BenchmarkTree, Vec<u8>)> {
         let origin = benchmark_commit(&call.arguments["origin_base_sha"])?;
         let base = benchmark_commit(&call.arguments["base_ref"])?;
         let prior_diff = if base == origin {
             None
         } else {
-            Self::prior_diff(&self.lineage_path(call, effect, base))?
+            Self::prior_diff(&self.lineage_path(call, effect, base), false)?
         };
         let pack_base = if prior_diff.is_some() { origin } else { base };
-        local_git::verify_program(&self.git)
-            .map_err(|_| reducer::Error::Invalid("invalid benchmark Git executable"))?;
+        local_git::verify_program(&self.git).map_err(|error| {
+            benchmark_file_error(error, "invalid benchmark Git executable", false)
+        })?;
+        *started = true;
         let capture_pack = |base| {
             af_source_git::Repo::open(repo, Path::new("/dev/null"))
                 .capture_commit_snapshot_pack(
@@ -1436,10 +1486,13 @@ impl BenchHarnessAdapter<'_> {
         }
         Ok(())
     }
-}
 
-impl Adapter for BenchHarnessAdapter<'_> {
-    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+    fn dispatch_bench(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         if call.pin.kind != DispatchKind::Local
             || call.provider.is_some()
             || !is_bench_harness_op(call.operation)
@@ -1476,21 +1529,20 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let call_dir = tempfile::Builder::new()
             .prefix("af-bench-call-")
             .tempdir()
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark call dir"))?;
+            .map_err(binding_io_error)?;
         fs::set_permissions(call_dir.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|_| reducer::Error::Invalid("failed to secure benchmark call dir"))?;
-        let canonical_call_dir = fs::canonicalize(call_dir.path())
-            .map_err(|_| reducer::Error::Invalid("failed to canonicalize benchmark call dir"))?;
+            .map_err(binding_io_error)?;
+        let canonical_call_dir = fs::canonicalize(call_dir.path()).map_err(binding_io_error)?;
         let work_dir = canonical_call_dir.join("work");
         let artifact_out_dir = canonical_call_dir.join("artifact_out");
         fs::create_dir(&work_dir)
             .and_then(|()| fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700)))
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark work dir"))?;
+            .map_err(binding_io_error)?;
         fs::create_dir(&artifact_out_dir)
             .and_then(|()| {
                 fs::set_permissions(&artifact_out_dir, fs::Permissions::from_mode(0o700))
             })
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark artifact_out dir"))?;
+            .map_err(binding_io_error)?;
 
         // Enforce strict non-overlap between per-invocation writable dirs and the trusted
         // harness boundary (evaluator executable, candidate executable, & host-only signing key).
@@ -1515,6 +1567,15 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let toolchain_mounts = self.resolve_toolchain_mounts(&canonical_call_dir)?;
         let deadline = Instant::now() + call.timeout;
 
+        // Both operations store their results there after the run.
+        let directory = self
+            .artifact_directory
+            .as_ref()
+            .ok_or(reducer::Error::Invalid(
+                "missing benchmark artifact directory",
+            ))?;
+        benchmark_directory(directory, "invalid benchmark artifact directory")?;
+
         let mut patch_unix_mount = None;
         let mut patch_ro_mount = None;
         let mut trial = None;
@@ -1523,8 +1584,11 @@ impl Adapter for BenchHarnessAdapter<'_> {
             let branch = call.arguments["branch"]
                 .as_str()
                 .ok_or(reducer::Error::Invalid("missing benchmark branch"))?;
-            local_git::verify_program(&self.git)
-                .map_err(|_| reducer::Error::Invalid("invalid benchmark Git executable"))?;
+            local_git::verify_program(&self.git).map_err(|error| {
+                benchmark_file_error(error, "invalid benchmark Git executable", false)
+            })?;
+            // A failed or interrupted Git process does not prove a refusal.
+            *started = true;
             let (commit, tree, pack) = af_source_git::Repo::open(&repo, Path::new("/dev/null"))
                 .capture_branch_snapshot_pack(
                     &self.git,
@@ -1568,6 +1632,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
                 &canonical_call_dir,
                 &bytes,
                 deadline,
+                started,
             )?);
         }
         let repo_mount = ReadOnlyMount::directory(
@@ -1621,6 +1686,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
                 cand_args.push("--patch");
                 cand_args.push(patch_path);
             }
+            *started = true;
             let cand_output = ConfinedInvocation {
                 program: candidate_exe,
                 ro_mounts: &cand_ro_mounts,
@@ -1722,8 +1788,12 @@ impl Adapter for BenchHarnessAdapter<'_> {
                     .mode(0o400)
                     .open(&path)
                     .and_then(|mut file| file.write_all(diff))
-                    .map_err(|_| {
-                        reducer::Error::Invalid("failed to stage cumulative benchmark diff")
+                    .map_err(|error| {
+                        benchmark_file_error(
+                            io_failure(error),
+                            "failed to stage cumulative benchmark diff",
+                            self.candidate_executable.is_some(),
+                        )
                     })?;
                 // Both evaluator input files share the patch mount's existing slot.
                 // The candidate's separate file mount still exposes only the incremental patch.
@@ -1758,8 +1828,12 @@ impl Adapter for BenchHarnessAdapter<'_> {
                         .mode(0o400)
                         .open(patch_inputs.join("tree.json"))
                         .and_then(|mut file| file.write_all(&descriptor.bytes))
-                        .map_err(|_| {
-                            reducer::Error::Invalid("failed to stage benchmark tree descriptor")
+                        .map_err(|error| {
+                            benchmark_file_error(
+                                io_failure(error),
+                                "failed to stage benchmark tree descriptor",
+                                self.candidate_executable.is_some(),
+                            )
                         })?;
                     let path = mount.guest_path().join("tree.json");
                     let path = path.to_str().ok_or(reducer::Error::Invalid(
@@ -1784,6 +1858,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let remaining_timeout = deadline
             .checked_duration_since(Instant::now())
             .ok_or(reducer::Error::Connector(af_connector::Error::TimedOut))?;
+        *started = true;
         let mut output = self.connector.invoke_with_mounts(
             Invocation {
                 operation: call.operation,
@@ -1965,7 +2040,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
             if tree.base_sha != tree.commit_sha {
                 let path = self.lineage_path(call, effect, &tree.commit_sha);
                 if host::write_new(&path, &diff).is_err()
-                    && Self::prior_diff(&path)?.as_deref() != Some(diff.as_slice())
+                    && Self::prior_diff(&path, true)?.as_deref() != Some(diff.as_slice())
                 {
                     return Err(reducer::Error::Invalid(
                         "conflicting benchmark candidate lineage",
@@ -1978,6 +2053,20 @@ impl Adapter for BenchHarnessAdapter<'_> {
         self.commit_output_artifacts(verified)?;
         drop(call_dir);
         Ok(output)
+    }
+}
+
+impl Adapter for BenchHarnessAdapter<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        let mut started = false;
+        self.dispatch_bench(call, effect, &mut started)
+            .map_err(|error| {
+                if started {
+                    error
+                } else {
+                    reducer::Error::NotDispatched(Box::new(error))
+                }
+            })
     }
 }
 
@@ -3298,10 +3387,7 @@ impl Host for Runtime<'_> {
 
     fn revoked(&self) -> reducer::Result<BTreeSet<String>> {
         if self.publication.is_some() {
-            return self
-                .host
-                .publication_revocations()
-                .map_err(|error| reducer::Error::Reference(error.message));
+            return self.host.publication_revocations().map_err(binding_error);
         }
         Ok(self.host.revoked_principals.clone())
     }
@@ -3319,7 +3405,13 @@ impl Host for Runtime<'_> {
             self.max_slew_ppm,
             self.allow_unsafe_local_trust,
         )
-        .map_err(|error| reducer::Error::Compile(error.message))?;
+        .map_err(|error| {
+            if error.unavailable {
+                reducer::Error::HostUnavailable(error.message)
+            } else {
+                reducer::Error::Compile(error.message)
+            }
+        })?;
         Ok(PinnedSubrun {
             program: pin.program,
             policy: pin.policy,
@@ -3428,17 +3520,8 @@ impl Host for Runtime<'_> {
                 )));
             }
             if run.run_id != self.root_run_id {
-                let store = self
-                    .state
-                    .store(false)
-                    .map_err(|err| reducer::Error::Reference(err.message))?;
-                let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)
-                    .map_err(|err| {
-                        reducer::Error::Reference(format!(
-                            "failed to validate subrun lineage for `{}`: {err}",
-                            run.run_id
-                        ))
-                    })?;
+                let store = afl_engine::storage::Store::open(self.state.store_path())?;
+                let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)?;
                 if admitted_root != self.root_run_id {
                     return Err(reducer::Error::Reference(format!(
                         "subrun `{}` belongs to root `{admitted_root}`, not `{}`",
@@ -3476,7 +3559,8 @@ impl Host for Runtime<'_> {
                 Some(&run.repository),
                 required_mode,
             )
-            .map_err(reducer::Error::Reference)?;
+            // The owner can grant access again, so this is no verdict on the call.
+            .map_err(reducer::Error::HostUnavailable)?;
         }
         if let Some(id) = call.provider {
             if let Some((adapter, _)) = self.subscriptions.get(id) {
@@ -3492,6 +3576,16 @@ impl Host for Runtime<'_> {
                 .providers
                 .get(id)
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
+            if let Some(placement) = call.placement.filter(|_| adapter.local_only())
+                && self
+                    .pool_env
+                    .resolve_pool(placement)?
+                    .pool
+                    .effective_dispatch_mode()
+                    == afl_engine::pool::PoolDispatchMode::Remote
+            {
+                return Err(reducer::Error::Invalid(provider::LOCAL_ONLY));
+            }
             return adapter.authorize(self.trust, run, call);
         }
         if call.pin.kind == DispatchKind::RemoteMutation {
@@ -3583,8 +3677,18 @@ impl Host for Runtime<'_> {
     }
 
     fn memory_snapshot_limit(&self, call: &Call<'_>) -> usize {
-        call.provider
-            .and_then(|id| self.providers.get(id))
+        let Some(id) = call.provider else {
+            return 1024 * 1024;
+        };
+        // `authorize` refuses a call whose limit cannot be computed.
+        if let Some((adapter, _)) = self.subscriptions.get(id) {
+            return adapter.call_request_limit(call).unwrap_or(0);
+        }
+        if let Some((adapter, _)) = self.antigravity.get(id) {
+            return adapter.call_request_limit(call).unwrap_or(0);
+        }
+        self.providers
+            .get(id)
             .map_or(1024 * 1024, |(adapter, _)| adapter.max_request_bytes())
     }
 
@@ -3651,7 +3755,7 @@ impl Host for Runtime<'_> {
         match bytes.as_slice() {
             b"true" | b"true\n" => Ok(true),
             b"false" | b"false\n" => Ok(false),
-            _ => Err(unavailable()),
+            _ => Err(reducer::Error::Invalid("settlement source content")),
         }
     }
 
@@ -3748,8 +3852,13 @@ pub(super) fn fixture_clock() -> reducer::Result<Option<ClockEvidence>> {
     let Some(path) = std::env::var_os("AF_TEST_AFL_CLOCK_FILE") else {
         return Ok(None);
     };
-    let bytes = fs::read(path).map_err(|_| reducer::Error::Deadline)?;
+    let bytes = fs::read(path).map_err(clock_unavailable)?;
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+/// A clock that cannot be read says nothing about a deadline, so the run stays resumable.
+fn clock_unavailable<E>(_: E) -> reducer::Error {
+    reducer::Error::HostUnavailable("clock".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -3761,12 +3870,12 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
         .and_then(|seconds| seconds.checked_mul(1_000))
         .and_then(|ms| ms.checked_add(u64::try_from(boot.tv_nsec).ok()? / 1_000_000))
         .ok_or(reducer::Error::Deadline)?;
-    let observed_utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let observed_utc_ms = super::now().map_err(clock_unavailable)?;
     let utc_upper_ms = observed_utc_ms
         .checked_add(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
-    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map_err(|_| reducer::Error::Deadline)?;
+    let boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(clock_unavailable)?;
     let utc_lower_ms = observed_utc_ms
         .checked_sub(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
@@ -3788,7 +3897,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
     let boot_id = macos_boot_id()?;
     // Darwin's CLOCK_MONOTONIC_RAW includes sleep and is unaffected by frequency adjustments.
     let boot = clock_gettime(ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW))
-        .map_err(|_| reducer::Error::Deadline)?;
+        .map_err(clock_unavailable)?;
     let boot_ms = u64::try_from(boot.tv_sec())
         .ok()
         .and_then(|seconds| seconds.checked_mul(1_000))
@@ -3800,7 +3909,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
             ms.checked_add(nanos / 1_000_000)
         })
         .ok_or(reducer::Error::Deadline)?;
-    let observed_utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let observed_utc_ms = super::now().map_err(clock_unavailable)?;
     let utc_upper_ms = observed_utc_ms
         .checked_add(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
@@ -3836,9 +3945,9 @@ fn macos_boot_id() -> reducer::Result<String> {
         128,
     )
     .into_result()
-    .map_err(|_| reducer::Error::Deadline)?;
+    .map_err(clock_unavailable)?;
     if !output.status.success() || output.truncation.is_truncated() || output.stderr_held {
-        return Err(reducer::Error::Deadline);
+        return Err(clock_unavailable("boot session"));
     }
     parse_macos_boot_id(&output.stdout)
 }
@@ -3873,6 +3982,196 @@ mod tests {
     use super::*;
     use afl_engine::publication::{MERGE, OPEN};
     use serde_json::json;
+
+    #[test]
+    fn benchmark_mount_errors_preserve_resumability() {
+        assert!(matches!(
+            benchmark_mount_error(af_connector::Error::MountUnavailable),
+            reducer::Error::HostUnavailable(_)
+        ));
+        assert!(matches!(
+            benchmark_mount_error(af_connector::Error::InvalidDeclaration),
+            reducer::Error::Connector(af_connector::Error::InvalidDeclaration)
+        ));
+    }
+
+    #[test]
+    fn benchmark_directory_distinguishes_missing_paths_from_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        let detail = "invalid benchmark directory";
+        assert!(matches!(
+            benchmark_directory(&missing, detail),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            benchmark_directory(&link, detail),
+            Err(reducer::Error::Invalid("invalid benchmark directory"))
+        ));
+    }
+
+    fn with_bench_patch_dispatch(
+        check: impl FnOnce(&Path, &Path, &dyn Fn() -> reducer::Result<Value>),
+    ) {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let schema = json!({"type": "object"});
+        let schema_digest = af_connector::schema_digest(&schema).unwrap();
+        let protocol = Protocol::rc1(schema_digest.clone(), schema_digest.clone()).unwrap();
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let operation = Operation::new(
+            ToolDescriptor {
+                name: BENCH_RUN_PATCH.into(),
+                args_schema_digest: schema_digest,
+                args_schema: schema.as_object().unwrap().clone(),
+                effect_class: EffectClass::ReadOnly,
+                max_result_bytes: 4096,
+            },
+            &schema,
+        )
+        .unwrap();
+        let pin = OperationPin {
+            adapter_digest: digest(b"benchmark adapter"),
+            authority_instance_id: "bench-harness:local".into(),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        };
+        let adapter = BenchHarnessAdapter {
+            connector: Connector::new(executable.clone(), protocol, [operation]).unwrap(),
+            executable,
+            candidate_executable: None,
+            signing_key: None,
+            anchor: BenchHarnessAnchor {
+                verifying_key: [0; 32],
+                adapter_digest: pin.adapter_digest.clone(),
+                harness_integrity_digest: digest(b"evaluator"),
+                metric_directions: BTreeMap::from([(
+                    "latency".into(),
+                    MetricDirection::LowerIsBetter,
+                )]),
+            },
+            trust: None,
+            state_dir: state_dir.clone(),
+            git: PathBuf::from("/usr/bin/git"),
+            repository_roots: BTreeMap::from([("local/example".into(), root.clone())]),
+            artifact_directory: Some(root),
+            toolchain_directories: Vec::new(),
+        };
+        let frame = FrameKey::new("fk1:trial").unwrap();
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: "trial".into(),
+            },
+            run_id: "fixture".into(),
+            frame: frame.clone(),
+            idempotency_key: "trial".into(),
+            consumer: ConsumerBinding {
+                op_id: BENCH_RUN_PATCH.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let patch_digest = digest(b"patch");
+        let arguments = json!({
+            "repo_ref": "local/example",
+            "metric": "latency",
+            "patch_ref": format!("artifact:{patch_digest}@text/x-patch:5"),
+        });
+        let call = Call {
+            workspace_access: None,
+            frame: &frame,
+            operation: BENCH_RUN_PATCH,
+            arguments: &arguments,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: true,
+            result_type: &Value::Null,
+            cancellation: &AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let run_digest = digest(effect.run_id.as_bytes());
+        let artifact = state_dir.join(format!(
+            "local-patch-{}-{}",
+            &run_digest[7..],
+            &patch_digest[7..]
+        ));
+        let dispatch = || adapter.dispatch(&call, &effect);
+        check(&state_dir, &artifact, &dispatch);
+    }
+
+    #[test]
+    fn missing_bench_patch_is_resumable() {
+        with_bench_patch_dispatch(|_, artifact, dispatch| {
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+            std::os::unix::fs::symlink(artifact.with_extension("missing"), artifact).unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("non-canonical benchmark patch artifact"))
+            ));
+        });
+    }
+
+    #[test]
+    fn bench_patch_dispatch_distinguishes_mismatch_from_unavailable_storage() {
+        with_bench_patch_dispatch(|state_dir, artifact, dispatch| {
+            fs::write(artifact, b"Patch").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("benchmark patch artifact digest mismatch"))
+            ));
+            fs::remove_file(artifact).unwrap();
+            fs::remove_dir(state_dir).unwrap();
+            fs::write(state_dir, b"not a directory").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn benchmark_host_file_errors_are_resumable_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("file");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let path = blocked.join("snapshot");
+        assert!(matches!(
+            BenchHarnessAdapter::prior_diff(&path, false),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            BenchHarnessAdapter::prior_diff(&path, true),
+            Err(reducer::Error::Invalid("unreadable benchmark predecessor"))
+        ));
+        assert!(
+            validate_bench_signing_key(&path, &[0; 32])
+                .unwrap_err()
+                .unavailable
+        );
+    }
 
     #[test]
     fn clock_rejects_invalid_calibration() {
@@ -5785,6 +6084,7 @@ tokens = 0
                 dir.path(),
                 distinct_patch,
                 deadline,
+                &mut false,
             )
             .unwrap();
         assert!(retained_origin.len() < 4096);
@@ -5947,6 +6247,7 @@ tokens = 0
                 scratch.path(),
                 b"",
                 Instant::now() + Duration::from_secs(30),
+                &mut false,
             )
             .unwrap();
         let subject = afl_engine::publication::Subject {
@@ -6060,12 +6361,13 @@ tokens = 0
             "tampered patch artifact must fail closed"
         );
 
-        // 3. Missing patch artifact fails closed before launching the harness.
+        // 3. Missing patch artifact can be retried before launching the harness.
         fs::remove_file(&patch_file).unwrap();
-        assert!(
-            real_adapter.dispatch(&patch_call, &effect_req).is_err(),
-            "missing patch artifact must fail closed"
-        );
+        assert!(matches!(
+            real_adapter.dispatch(&patch_call, &effect_req),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
 
         // 4. Staged output artifact verification rejects missing/mismatched/oversized files.
         let staging = tempfile::tempdir().unwrap();
@@ -7465,13 +7767,6 @@ int main(int argc, char **argv) {
 
     #[test]
     fn clock_contract_binding_and_runtime_enforcement() {
-        use afl_engine::{
-            approval::{KeyQuorum, Proof, TrustAnchor},
-            reducer::clock::{RetentionCheckInput, check_retention_safety},
-        };
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use ed25519_dalek::{Signer, SigningKey};
-
         let watch_op = "@af/github@2.fetch_issue@2";
         let contract = ClockContract {
             max_clock_rate_error_ppm: 50_000,
@@ -7566,6 +7861,21 @@ int main(int argc, char **argv) {
                 .is_err()
         );
 
+        with_fixture_runtime(watch_op, Some(contract), None, |runtime| {
+            assert_runtime_clock_contract(&runtime, watch_op, contract);
+        });
+    }
+
+    fn with_fixture_runtime(
+        watch_op: &str,
+        contract: Option<ClockContract>,
+        publication: Option<&publication::Configuration>,
+        check: impl FnOnce(Runtime<'_>),
+    ) {
+        use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
         // Runtime::clock_contract surfaces the pinned contract and enforces retention safety.
         let key = SigningKey::from_bytes(&[7; 32]);
         let pubkey = format!(
@@ -7621,10 +7931,14 @@ protected_paths = []
             },
         };
         let trust = VerifiedTrust::verify(&doc, &anchor, 1_796_000_000_000).unwrap();
-        let host = host::Host::default();
+        let mut host = host::Host::default();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("settled");
-        let sources = BTreeMap::from([("issue_settled".into(), path.clone())]);
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("settled");
+        if publication.is_some() {
+            host.publication_revocation_file = Some(root.join("host/admission.toml"));
+        }
+        let sources = BTreeMap::from([("issue_settled".into(), path)]);
         let state = State(dir.path().into());
         let runtime = Runtime {
             state: &state,
@@ -7658,25 +7972,130 @@ protected_paths = []
             subscriptions: BTreeMap::new(),
             antigravity: BTreeMap::new(),
             claude_subscriptions: BTreeMap::new(),
-            publication: None,
+            publication: publication.map(|config| publication::GitHubPublication {
+                config,
+                repository: "org/app",
+                local_git: None,
+                state: &state,
+                host: &host,
+            }),
             bench_harness: None,
-            clock_contracts: BTreeMap::from([(watch_op, contract)]),
+            clock_contracts: contract
+                .into_iter()
+                .map(|contract| (watch_op, contract))
+                .collect(),
             settlement_sources: &sources,
             response: None,
         };
+        check(runtime);
+    }
+
+    #[test]
+    fn subrun_pin_reopen_preserves_clock_unavailability() {
+        const PROBE: &str = "AF_TEST_AFL_SUBRUN_CLOCK_PROBE";
+        let Some(clock) = std::env::var_os(PROBE) else {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = dir.path().join("clock");
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::subrun_pin_reopen_preserves_clock_unavailability");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(PROBE, &clock)
+                .env("AF_TEST_AFL_CLOCK_FILE", &clock)
+                .env_remove("AF_TEST_AFL_UTC_MS")
+                .env_remove("AF_TEST_AFL_NOW_MS")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        with_fixture_runtime("@af/github@2.fetch_issue@2", None, None, |runtime| {
+            let root = &runtime.state.0;
+            let source = root.join("child.afl");
+            let env = root.join("env.toml");
+            let trust = root.join("trust.toml");
+            fs::write(
+                &source,
+                "afl 1\nworkflow fixture { outputs { done: true } }\n",
+            )
+            .unwrap();
+            let loaded =
+                afl_ir::package::load(&source, afl_ir::package::LockMode::Generate).unwrap();
+            fs::write(root.join("afl.lock"), loaded.lock_bytes()).unwrap();
+            let env_bytes = b"schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n";
+            fs::write(&env, env_bytes).unwrap();
+            fs::write(&trust, b"").unwrap();
+            let pin = super::super::Pin {
+                schema: "afl/pin@1".into(),
+                source,
+                env,
+                trust,
+                policy: None,
+                source_digest: loaded.source_digest(),
+                ir_digest: digest(b"fixture IR"),
+                closure_digest: loaded.closure_digest().into(),
+                environment_digest: digest(env_bytes),
+                trust_digest: runtime.trust.digest().into(),
+                trust_document_digest: digest(b""),
+                policy_digest: None,
+            };
+            let bytes = serde_json::to_vec(&pin).unwrap();
+            let id = digest(&bytes);
+            runtime.state.put("pin", &id, &bytes).unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::HostUnavailable(message)) if message.contains("clock")
+            ));
+            fs::write(clock, b"invalid clock evidence").unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::Compile(_))
+            ));
+        });
+    }
+
+    fn assert_runtime_clock_contract(
+        runtime: &Runtime<'_>,
+        watch_op: &str,
+        contract: ClockContract,
+    ) {
+        use afl_engine::reducer::clock::{RetentionCheckInput, check_retention_safety};
+
+        let path = &runtime.settlement_sources["issue_settled"];
+        let bad_pin = b"invalid child pin locator";
+        let child = digest(bad_pin);
+        assert!(matches!(
+            runtime.subrun(&child),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        runtime.state.put("pin", &child, bad_pin).unwrap();
+        assert!(matches!(
+            runtime.subrun(&child),
+            Err(reducer::Error::Compile(_))
+        ));
+
         assert!(matches!(
             runtime.settled_observation("issue_settled"),
             Err(reducer::Error::SettlementUnavailable(_))
         ));
         for (content, expected) in [("false\n", false), ("true", true)] {
-            fs::write(&path, content).unwrap();
+            fs::write(path, content).unwrap();
             assert_eq!(
                 runtime.settled_observation("issue_settled").unwrap(),
                 expected
             );
         }
-        fs::write(&path, "false\ntrailing").unwrap();
-        assert!(runtime.settled_observation("issue_settled").is_err());
+        fs::write(path, "false\ntrailing").unwrap();
+        assert!(matches!(
+            runtime.settled_observation("issue_settled"),
+            Err(reducer::Error::Invalid("settlement source content"))
+        ));
         assert_eq!(runtime.clock_contract(watch_op), Some(contract));
         assert_eq!(runtime.clock_contract("@std/notify@1.send@1"), None);
         let enforced = check_retention_safety(&RetentionCheckInput {
@@ -7690,6 +8109,44 @@ protected_paths = []
             contract: runtime.clock_contract(watch_op).unwrap(),
         });
         assert!(matches!(enforced, Err(reducer::Error::Deadline)));
+    }
+
+    #[test]
+    fn publication_revocation_refresh_distinguishes_admission_file_errors() {
+        let config = serde_json::from_value(json!({
+            "branches": ["main"],
+            "gh": "/usr/bin/gh",
+            "git": "/usr/bin/git",
+            "publisher_login": "publisher",
+            "publisher_key": "fixture"
+        }))
+        .unwrap();
+
+        with_fixture_runtime(
+            "@af/github@2.fetch_issue@2",
+            None,
+            Some(&config),
+            |runtime| {
+                let path = runtime.host.publication_revocation_file.as_ref().unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::HostUnavailable(_))
+                ));
+                let parent = path.parent().unwrap();
+                fs::write(parent, b"not a directory").unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::HostUnavailable(_))
+                ));
+                fs::remove_file(parent).unwrap();
+                fs::create_dir(parent).unwrap();
+                fs::write(path, b"[invalid").unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::Reference(_))
+                ));
+            },
+        );
     }
 
     #[test]

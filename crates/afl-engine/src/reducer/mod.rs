@@ -36,6 +36,12 @@ use expression::{array, boolean};
 pub use replay::SourceExecution;
 pub(crate) use replay::VERIFY_GOAL;
 
+pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
+    opcode == "decide" || opcode == "grant" && operands["authority"]["kind"] == "all_of"
+}
+
+pub(crate) const RECORDED_SHAPE: &str = "recorded effect shape";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid {0} in AFL execution")]
@@ -44,6 +50,8 @@ pub enum Error {
     Reference(String),
     #[error("required AFL adapter unavailable for {0}")]
     AdapterUnavailable(String),
+    #[error("AFL host state is unavailable: {0}")]
+    HostUnavailable(String),
     #[error("AFL signed decision required at {0}")]
     DecisionRequired(String),
     #[error("AFL run awaits a signed decision")]
@@ -66,8 +74,13 @@ pub enum Error {
     WatchReadFailed(String),
     #[error("AFL call outcome is unresolved at {0}")]
     UnknownOutcome(String),
+    /// The adapter verified that dispatch started no external work.
+    #[error("AFL adapter refused before dispatch: {0}")]
+    NotDispatched(#[source] Box<Error>),
     #[error("AFL dispatch at {frame} has no confirmed outcome: {source}")]
     UncertainDispatch { frame: String, source: Box<Error> },
+    #[error("{message}")]
+    TeardownFailure { frame: FrameKey, message: String },
     #[error("AFL subrun capacity is temporarily unavailable")]
     SubrunCapacity,
     #[error("{source}")]
@@ -92,6 +105,104 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// Classifies a failure at an adapter call that can have an unresolved outcome.
+    /// Pass `fresh_dispatch` only when this attempt invoked dispatch.
+    pub fn into_dispatch_error(self, frame: &FrameKey, fresh_dispatch: bool) -> Self {
+        match self {
+            Self::NotDispatched(source) if fresh_dispatch && !source.stops_teardown() => *source,
+            source => Self::UncertainDispatch {
+                frame: frame.as_str().into(),
+                source: Box::new(source),
+            },
+        }
+    }
+
+    /// Returns whether this error prevents teardown from proceeding.
+    pub fn stops_teardown(&self) -> bool {
+        if let Self::ObservedProviderUsage { source, .. } = self {
+            return source.stops_teardown();
+        }
+        if matches!(
+            self,
+            Self::Pool(crate::pool::PoolError::WorkerFingerprintMismatch { .. })
+                | Self::Store(
+                    storage::Error::Invalid(
+                        "memory contract"
+                            | "memory name"
+                            | "memory run scope"
+                            | "memory entity scope"
+                            | "memory scope key"
+                            | "memory version overflow"
+                            | "memory cas_put run_id"
+                            | "memory cas_put idempotency key"
+                            | "memory kv_put run_id"
+                            | "memory kv_put idempotency key"
+                            | "memory event_log run_id"
+                            | "memory event_log idempotency key"
+                            | "barrier epoch run_id"
+                            | "barrier epoch overflow"
+                            | "join_barrier_epoch"
+                            | "local_seq",
+                    ) | storage::Error::Conflict(
+                        "memory cas_put idempotency key"
+                            | "memory kv_put idempotency key"
+                            | "memory event_log idempotency key"
+                            | "memory contract mismatch",
+                    ) | storage::Error::BudgetExceeded,
+                )
+        ) {
+            return false;
+        }
+        matches!(
+            self,
+            Self::Waiting(_)
+                | Self::WaitingMonitor(_)
+                | Self::Suspended(_)
+                | Self::DecisionRequired(_)
+                | Self::NotDispatched(_)
+                | Self::HostUnavailable(_)
+                | Self::Store(_)
+                | Self::Json(_)
+                | Self::Invalid(
+                    "checkpoint schema" | RECORDED_SHAPE | "checkpoint object encoding"
+                )
+                | Self::Approval(_)
+                | Self::UnknownOutcome(_)
+                | Self::UncertainDispatch { .. }
+                | Self::Deadline
+                | Self::SubrunCapacity
+                | Self::Subrun(
+                    crate::subrun::Error::Store(_)
+                        | crate::subrun::Error::Json(_)
+                        | crate::subrun::Error::UnresolvedLaunch { .. },
+                )
+                | Self::Pool(_)
+                | Self::PinMismatch
+                | Self::SettlementUnavailable(_)
+        )
+    }
+}
+
+fn terminal_kind(terminal: &Result<Control>) -> &'static str {
+    match terminal {
+        Ok(Control::Cancelled(_)) => "cancel",
+        Ok(Control::Escalated(_)) => "escalate",
+        Err(_) => "error",
+        Ok(_) => "succeeded",
+    }
+}
+
+fn record_teardown_failure(first: &mut Option<Error>, result: Result<()>) -> Result<()> {
+    if let Err(error) = result {
+        if error.stops_teardown() {
+            return Err(error);
+        }
+        first.get_or_insert(error);
+    }
+    Ok(())
+}
 
 /// Compiler-produced IR and the verified package closure digest used to build it.
 pub struct Program {
@@ -119,6 +230,10 @@ impl Program {
                     .join("\n"),
             )
         })?;
+        // A branch or match used as an expression is a pure block, which the parser keeps free
+        // of cleanups, so every cleanup is a top-level opcode.
+        check_cleanup_placement(&compilation.ir)
+            .map_err(|_| Error::Unavailable("cleanup".to_owned()))?;
         Ok(Self {
             ir: compilation.ir,
             closure_digest: source.closure_digest().into(),
@@ -337,6 +452,16 @@ impl Program {
             .entry("run".into())
             .or_insert_with(|| json!({"id": run_id}));
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
+        let teardown_frame = FrameKey::new(TEARDOWN_FAILURE_FRAME)?;
+        let saved_failure = store
+            .checkpoint(run_id, &teardown_frame)?
+            .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
+            .transpose()?;
+        let body_failure_key = FrameKey::new(BODY_FAILURE_FRAME)?;
+        let saved_body_failure = store
+            .checkpoint(run_id, &body_failure_key)?
+            .map(|bytes| serde_json::from_slice::<(FrameKey, String)>(&bytes))
+            .transpose()?;
         let mut journal = Some(Journal {
             store,
             run_id,
@@ -349,101 +474,169 @@ impl Program {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
+            body_failure: None,
+            saved_body_failure: saved_body_failure.as_ref(),
         });
-        let result = Reducer::default().block(&ops, "", &mut state, &mut journal);
+        let reducer = Reducer::default();
+        let mut first_failure = None;
+        let mut failures = Vec::new();
+        let terminal = reducer.block(&ops, "", &mut state, &mut journal);
+        let mut body_failure = None;
+        let result = match terminal {
+            Err(error) if error.stops_teardown() => Err(error),
+            terminal => (|| {
+                if saved_body_failure.is_none()
+                    && let Err(error) = &terminal
+                {
+                    body_failure = journal
+                        .as_mut()
+                        .expect("run journal")
+                        .body_failure
+                        .take()
+                        .filter(|(_, message)| *message == error.to_string());
+                }
+                let terminal_kind = terminal_kind(&terminal);
+                let drain_frame = FrameKey::new("fk1:$drain")?;
+                let mut handled_failures = BTreeSet::new();
+                let skip_failed = |frame: &FrameKey,
+                                   entry: &mut Journal<'_, '_>,
+                                   handled: &mut BTreeSet<FrameKey>|
+                 -> Result<bool> {
+                    if handled.contains(frame) {
+                        return Ok(true);
+                    }
+                    let Some((saved_frame, _, registrations)) = &saved_failure else {
+                        return Ok(false);
+                    };
+                    let registrations = if saved_frame == frame {
+                        registrations.clone()
+                    } else if let Some(bytes) = entry
+                        .store
+                        .checkpoint(run_id, &teardown_failure_key(frame)?)?
+                    {
+                        serde_json::from_slice(&bytes)?
+                    } else {
+                        return Ok(false);
+                    };
+                    if let Some(bytes) = registrations {
+                        entry.restore_registrations(&bytes)?;
+                    }
+                    handled.insert(frame.clone());
+                    Ok(true)
+                };
+                journal.as_mut().expect("run journal").in_teardown = true;
+                let mut drain_hooks =
+                    std::mem::take(&mut journal.as_mut().expect("run journal").drain_hooks)
+                        .into_iter();
+                loop {
+                    let entry = journal.as_mut().expect("run journal");
+                    let (frame, start, result) = if let Some(hook) = drain_hooks.next() {
+                        check_teardown_registration(&ops, &hook.path, "hook")?;
+                        let frame = hook.captured.frame(&hook.path)?;
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
+                            continue;
+                        }
+                        let start = entry.registration_counts();
+                        entry.drain_hooks.push(hook);
+                        let result = reducer.fire_hooks(
+                            &ops,
+                            "on_drain",
+                            &self.ir.workflow_id,
+                            &drain_frame,
+                            &state,
+                            &mut journal,
+                        );
+                        // A hook body registers no hooks (see `block`), so only this hook is left.
+                        journal.as_mut().expect("run journal").drain_hooks.clear();
+                        (frame, start, result)
+                    } else if !entry.drain_hooks.is_empty() {
+                        drain_hooks = std::mem::take(&mut entry.drain_hooks).into_iter();
+                        continue;
+                    } else if let Some(obligation) = entry.obligations.pop() {
+                        if obligation.on_mode != "always" && obligation.on_mode != terminal_kind {
+                            continue;
+                        }
+                        check_teardown_registration(&ops, &obligation.path, "obligation")?;
+                        let frame = obligation.frame.clone();
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
+                            continue;
+                        }
+                        let start = entry.registration_counts();
+                        let result =
+                            reducer.settle_obligation(&ops, obligation, &mut state, &mut journal);
+                        (frame, start, result)
+                    } else if let Some(Cleanup { path, mut captured }) = entry.cleanups.pop() {
+                        let frame = captured.frame(&path)?;
+                        if skip_failed(&frame, entry, &mut handled_failures)? {
+                            continue;
+                        }
+                        let start = entry.registration_counts();
+                        captured.inherit_settlement(&state);
+                        let result = reducer.cleanup(&ops, &path, &mut captured, &mut journal);
+                        (frame, start, result)
+                    } else {
+                        break;
+                    };
+                    if let Err(error) = result {
+                        if error.stops_teardown() {
+                            return Err(error);
+                        }
+                        let entry = journal.as_mut().expect("run journal");
+                        failures.push((
+                            frame.clone(),
+                            error.to_string(),
+                            entry.checkpoint_registrations(start)?,
+                        ));
+                        handled_failures.insert(frame);
+                        first_failure.get_or_insert(error);
+                    }
+                }
+                let control = terminal?;
+                if matches!(control, Control::Next) {
+                    if let Some((frame, message, _)) = &saved_failure {
+                        return Err(Error::TeardownFailure {
+                            frame: frame.clone(),
+                            message: message.clone(),
+                        });
+                    }
+                    if let Some(error) = first_failure {
+                        return Err(error);
+                    }
+                }
+                Ok(control)
+            })(),
+        };
+        if let Err(error) = &result
+            && error.stops_teardown()
+        {
+            // Only an interrupted teardown needs to remember the failures.
+            let entry = journal.as_mut().expect("run journal");
+            let store = &mut *entry.store;
+            if let Some(failure) = body_failure {
+                let bytes = serde_json::to_vec(&failure)?;
+                store.record_checkpoint(run_id, &body_failure_key, &bytes)?;
+            }
+            for (index, (frame, message, registrations)) in failures.iter().enumerate() {
+                let (key, bytes) = if index == 0 && saved_failure.is_none() {
+                    (
+                        teardown_frame.clone(),
+                        serde_json::to_vec(&(frame, message, registrations))?,
+                    )
+                } else {
+                    (
+                        teardown_failure_key(frame)?,
+                        serde_json::to_vec(registrations)?,
+                    )
+                };
+                store.record_checkpoint(run_id, &key, &bytes)?;
+            }
+        }
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
             Err(Error::WaitingMonitor(wait)) => return Ok(Outcome::WaitingMonitor(wait)),
             Err(Error::Suspended(key)) => return Ok(Outcome::Suspended(*key)),
-            Err(
-                error @ (Error::DecisionRequired(_)
-                | Error::Store(_)
-                | Error::Json(_)
-                | Error::Invalid("checkpoint schema")
-                | Error::Approval(_)
-                | Error::UnknownOutcome(_)
-                | Error::UncertainDispatch { .. }
-                | Error::Deadline
-                | Error::SubrunCapacity
-                | Error::Subrun(
-                    crate::subrun::Error::Store(_)
-                    | crate::subrun::Error::Json(_)
-                    | crate::subrun::Error::UnresolvedLaunch { .. },
-                )
-                | Error::Pool(_)
-                | Error::PinMismatch
-                | Error::ObligationUnsettled(_)),
-            ) => return Err(error),
-            terminal => {
-                let terminal_kind = match &terminal {
-                    Ok(Control::Cancelled(_)) => "cancel",
-                    Ok(Control::Escalated(_)) => "escalate",
-                    Err(_) => "error",
-                    Ok(_) => "succeeded",
-                };
-                let drain_frame = FrameKey::new("fk1:$drain")?;
-                Reducer::default().fire_hooks(
-                    &ops,
-                    "on_drain",
-                    &self.ir.workflow_id,
-                    &drain_frame,
-                    &state,
-                    &mut journal,
-                )?;
-                let obligations =
-                    std::mem::take(&mut journal.as_mut().expect("run journal").obligations);
-                for obligation in obligations.into_iter().rev() {
-                    let Obligation {
-                        path,
-                        name,
-                        on_mode,
-                        frame,
-                        mut captured,
-                    } = obligation;
-                    if on_mode != "always" && on_mode != terminal_kind {
-                        continue;
-                    }
-                    let already_settled = journal
-                        .as_ref()
-                        .expect("run journal")
-                        .store
-                        .obligation_settled(run_id, &frame)?
-                        .ok_or(crate::storage::Error::Missing("obligation"))?;
-                    if already_settled {
-                        state.settled_obligations.insert(frame);
-                        continue;
-                    }
-                    captured.settled.extend(state.settled.iter().cloned());
-                    captured
-                        .settled_obligations
-                        .extend(state.settled_obligations.iter().cloned());
-                    match Reducer::default().block(&ops, &path, &mut captured, &mut journal) {
-                        Ok(Control::Next) => {
-                            journal
-                                .as_mut()
-                                .expect("run journal")
-                                .store
-                                .mark_obligation_settled(run_id, &frame)?;
-                            state.settled_obligations.insert(frame);
-                        }
-                        Ok(_) | Err(_) => return Err(Error::ObligationUnsettled(name)),
-                    }
-                }
-                let cleanups = std::mem::take(&mut journal.as_mut().expect("run journal").cleanups);
-                for (path, mut captured) in cleanups.into_iter().rev() {
-                    captured.settled.extend(state.settled.iter().cloned());
-                    captured
-                        .settled_obligations
-                        .extend(state.settled_obligations.iter().cloned());
-                    if !matches!(
-                        Reducer::default().block(&ops, &path, &mut captured, &mut journal)?,
-                        Control::Next
-                    ) {
-                        return Err(Error::Invalid("workflow cleanup exit"));
-                    }
-                }
-                terminal?
-            }
+            result => result?,
         };
         if let Some(entry) = journal.as_mut()
             && let Some(exec) = entry.execution.as_ref()
@@ -693,6 +886,12 @@ impl State {
         Ok(())
     }
 
+    fn inherit_settlement(&mut self, state: &Self) {
+        self.settled.extend(state.settled.iter().cloned());
+        self.settled_obligations
+            .extend(state.settled_obligations.iter().cloned());
+    }
+
     fn frame(&self, path: &str) -> Result<FrameKey> {
         let mut full = match &self.decision_hook {
             Some((hook, trigger))
@@ -757,24 +956,63 @@ struct Checkpoint {
     drain_hooks: Vec<DrainHook>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     exit_bench_roots: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleanups: Vec<Cleanup>,
 }
 
 const CHECKPOINT_SCHEMA: &str = "afl/structural-checkpoint@7";
+const CHECKPOINT_SCHEMA_WITH_CLEANUPS: &str = "afl/structural-checkpoint@8";
+/// Frame that records a failure when teardown must be resumed.
+pub const TEARDOWN_FAILURE_FRAME: &str = "fk1:$teardown";
+
+/// Frame that records a main-body failure when teardown must be resumed.
+pub const BODY_FAILURE_FRAME: &str = "fk1:$teardown/$body";
+
+/// Identifies the first teardown failure checkpoint and frame-qualified follow-ups.
+pub fn is_teardown_failure_frame(frame: &FrameKey) -> bool {
+    frame.as_str() != BODY_FAILURE_FRAME
+        && frame
+            .as_str()
+            .strip_prefix(TEARDOWN_FAILURE_FRAME)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+}
+
+fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
+    let path = frame
+        .as_str()
+        .strip_prefix("fk1:")
+        .ok_or(Error::Invalid("FrameKey@1"))?;
+    Ok(FrameKey::new(format!("{TEARDOWN_FAILURE_FRAME}/{path}"))?)
+}
 
 impl Checkpoint {
     fn decode(bytes: &[u8]) -> Result<Self> {
         let checkpoint: Self = serde_json::from_slice(bytes)?;
-        if checkpoint.schema != CHECKPOINT_SCHEMA {
-            return Err(Error::Invalid("checkpoint schema"));
-        }
 
         // Derived Serde readers also accept positional structs. Check the original
         // record shapes separately so typed decoding still catches duplicate fields
         // and the shape check leaves opaque business values alone.
         let wire: Value = serde_json::from_slice(bytes)?;
+        match checkpoint.schema.as_str() {
+            CHECKPOINT_SCHEMA if wire.get("cleanups").is_none() => {}
+            CHECKPOINT_SCHEMA_WITH_CLEANUPS if !checkpoint.cleanups.is_empty() => {}
+            _ => return Err(Error::Invalid("checkpoint schema")),
+        }
+        if checkpoint.obligations.iter().any(|obligation| {
+            !matches!(
+                obligation.on_mode.as_str(),
+                "always" | "cancel" | "escalate" | "error"
+            )
+        }) {
+            return Err(Error::Invalid("checkpoint schema"));
+        }
         let outbox = &wire["deferred_writes"];
         let writes = [&outbox["kv_puts"], &outbox["event_appends"]];
-        let drains = [&wire["obligations"], &wire["drain_hooks"]];
+        let registrations = [
+            &wire["obligations"],
+            &wire["drain_hooks"],
+            &wire["cleanups"],
+        ];
         if !wire.is_object()
             || !wire["control"].is_object()
             || wire
@@ -788,7 +1026,7 @@ impl Checkpoint {
                 .flat_map(Value::as_array)
                 .flatten()
                 .any(|write| !write.is_object())
-            || drains
+            || registrations
                 .into_iter()
                 .flat_map(Value::as_array)
                 .flatten()
@@ -800,8 +1038,23 @@ impl Checkpoint {
     }
 }
 
-pub(crate) fn check_structural_checkpoint(bytes: &[u8]) -> Result<()> {
-    Checkpoint::decode(bytes).map(drop)
+pub(crate) fn check_structural_checkpoint(
+    bytes: &[u8],
+) -> Result<impl Iterator<Item = (String, &'static str, Option<FrameKey>)>> {
+    let checkpoint = Checkpoint::decode(bytes)?;
+    let cleanups = checkpoint
+        .cleanups
+        .into_iter()
+        .map(|cleanup| (cleanup.path, "cleanup", None));
+    let obligations = checkpoint
+        .obligations
+        .into_iter()
+        .map(|obligation| (obligation.path, "obligation", Some(obligation.frame)));
+    let drain_hooks = checkpoint
+        .drain_hooks
+        .into_iter()
+        .map(|hook| (hook.path, "hook", None));
+    Ok(cleanups.chain(obligations).chain(drain_hooks))
 }
 
 fn deserialize_outbox<'de, D: serde::Deserializer<'de>>(
@@ -1429,12 +1682,19 @@ struct DrainHook {
     captured: State,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cleanup {
+    path: String,
+    captured: State,
+}
+
 struct Journal<'a, 'host> {
     store: &'a mut Store,
     run_id: &'a str,
     admission: Option<&'a approval::Admission<'a>>,
     execution: Option<&'host execution::Execution<'host>>,
-    cleanups: Vec<(String, State)>,
+    cleanups: Vec<Cleanup>,
     obligations: Vec<Obligation>,
     decision_hooks: Vec<(String, State)>,
     event_hooks: Vec<(String, String, State)>,
@@ -1442,6 +1702,100 @@ struct Journal<'a, 'host> {
     drain_hooks: Vec<DrainHook>,
     barriers: Vec<BarrierScope>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
+    in_teardown: bool,
+    body_failure: Option<(FrameKey, String)>,
+    saved_body_failure: Option<&'a (FrameKey, String)>,
+}
+
+impl Journal<'_, '_> {
+    fn replay_body_failure(&self, frame: &FrameKey) -> Result<()> {
+        if !self.in_teardown
+            && let Some((saved_frame, message)) = self.saved_body_failure
+            && saved_frame == frame
+        {
+            return Err(Error::TeardownFailure {
+                frame: frame.clone(),
+                message: message.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_body_failure<T>(&mut self, frame: FrameKey, result: &Result<T>) {
+        if !self.in_teardown
+            && self.body_failure.is_none()
+            && let Err(error) = result
+            && !error.stops_teardown()
+        {
+            self.body_failure = Some((frame, error.to_string()));
+        }
+    }
+
+    fn registration_counts(&self) -> (usize, usize, usize) {
+        (
+            self.obligations.len(),
+            self.drain_hooks.len(),
+            self.cleanups.len(),
+        )
+    }
+
+    fn outbox_counts(&self) -> Option<(usize, usize)> {
+        let outbox = &self.barriers.last()?.outbox;
+        Some((outbox.kv_puts.len(), outbox.event_appends.len()))
+    }
+
+    /// The memory writes deferred to the enclosing barrier since `start`.
+    fn deferred_writes(
+        &self,
+        start: Option<(usize, usize)>,
+    ) -> Option<crate::storage::BarrierOutbox> {
+        let ((kv_puts, event_appends), barrier) = (start?, self.barriers.last()?);
+        let kv_puts = barrier.outbox.kv_puts[kv_puts..].to_vec();
+        let event_appends = barrier.outbox.event_appends[event_appends..].to_vec();
+        (!kv_puts.is_empty() || !event_appends.is_empty()).then_some(
+            crate::storage::BarrierOutbox {
+                kv_puts,
+                event_appends,
+            },
+        )
+    }
+
+    /// The registrations made since `start`, as a checkpoint without a result.
+    fn registrations(
+        &self,
+        (obligations, drain_hooks, cleanups): (usize, usize, usize),
+    ) -> Checkpoint {
+        let cleanups = &self.cleanups[cleanups..];
+        Checkpoint {
+            schema: if cleanups.is_empty() {
+                CHECKPOINT_SCHEMA
+            } else {
+                CHECKPOINT_SCHEMA_WITH_CLEANUPS
+            }
+            .into(),
+            control: Control::Next,
+            deferred_writes: None,
+            obligations: self.obligations[obligations..].to_vec(),
+            drain_hooks: self.drain_hooks[drain_hooks..].to_vec(),
+            exit_bench_roots: BTreeMap::new(),
+            cleanups: cleanups.to_vec(),
+        }
+    }
+
+    fn checkpoint_registrations(&self, start: (usize, usize, usize)) -> Result<Option<Vec<u8>>> {
+        if self.registration_counts() == start {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::to_vec(&self.registrations(start))?))
+    }
+
+    fn restore_registrations(&mut self, bytes: &[u8]) -> Result<()> {
+        let checkpoint = Checkpoint::decode(bytes)?;
+        self.obligations.extend(checkpoint.obligations);
+        self.drain_hooks.extend(checkpoint.drain_hooks);
+        self.cleanups.extend(checkpoint.cleanups);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1461,12 +1815,100 @@ impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
     }
 }
 
+pub(crate) fn check_cleanup_placement(ir: &afl_ir::Ir) -> Result<()> {
+    for cleanup in ir.opcodes.iter().filter(|op| op.op == "cleanup") {
+        check_cleanup_ancestry(&cleanup.path, ir.opcodes.iter().map(Step::from))
+            .map_err(|_| Error::Unavailable(format!("cleanup at {}", cleanup.path)))?;
+    }
+    Ok(())
+}
+
+fn check_cleanup_ancestry<'a>(path: &str, mut ops: impl Iterator<Item = Step<'a>>) -> Result<()> {
+    if ops.any(|op| {
+        !matches!(op.opcode, "branch" | "match" | "parallel")
+            && path
+                .strip_prefix(op.path)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }) {
+        return Err(Error::Unavailable("cleanup".into()));
+    }
+    Ok(())
+}
+
+fn check_teardown_registration(ops: &[Step<'_>], path: &str, expected_op: &str) -> Result<()> {
+    if !ops
+        .iter()
+        .any(|op| op.path == path && op.opcode == expected_op)
+    {
+        return Err(Error::Reference(path.into()));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Reducer<'a> {
     replay: Option<replay::BindingReplay<'a>>,
 }
 
 impl Reducer<'_> {
+    fn settle_obligation(
+        &self,
+        ops: &[Step<'_>],
+        obligation: Obligation,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        let Obligation {
+            path,
+            name,
+            frame,
+            mut captured,
+            ..
+        } = obligation;
+        let entry = journal.as_mut().expect("run journal");
+        let settled = entry
+            .store
+            .obligation_settled(entry.run_id, &frame)?
+            .ok_or(storage::Error::Missing("obligation"))?;
+        if let Some(bytes) = entry.store.checkpoint(entry.run_id, &frame)? {
+            entry.restore_registrations(&bytes)?;
+        } else if !settled {
+            let registrations = entry.registration_counts();
+            captured.inherit_settlement(state);
+            match self.block(ops, &path, &mut captured, journal) {
+                Ok(Control::Next) => {}
+                Err(error) if error.stops_teardown() => return Err(error),
+                _ => return Err(Error::ObligationUnsettled(name)),
+            }
+            let entry = journal.as_mut().expect("run journal");
+            if let Some(bytes) = entry.checkpoint_registrations(registrations)? {
+                entry
+                    .store
+                    .record_checkpoint(entry.run_id, &frame, &bytes)?;
+            }
+        }
+        if !settled {
+            let entry = journal.as_mut().expect("run journal");
+            entry.store.mark_obligation_settled(entry.run_id, &frame)?;
+        }
+        state.settled_obligations.insert(frame);
+        Ok(())
+    }
+
+    fn cleanup(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        captured: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        check_teardown_registration(ops, path, "cleanup")?;
+        match self.block(ops, path, captured, journal)? {
+            Control::Next => Ok(()),
+            _ => Err(Error::Invalid("workflow cleanup exit")),
+        }
+    }
+
     fn block(
         &self,
         ops: &[Step<'_>],
@@ -1519,13 +1961,18 @@ impl Reducer<'_> {
                 if state.hook_trigger.is_some() || state.decision_hook.is_some() {
                     continue;
                 }
-                if let Some(replay) = &self.replay
-                    && event == "on_decision_requested"
-                {
-                    replay
-                        .hooks
-                        .borrow_mut()
-                        .push((step.path.into(), state.clone()));
+                if let Some(replay) = &self.replay {
+                    match event {
+                        "on_decision_requested" => replay
+                            .hooks
+                            .borrow_mut()
+                            .push((step.path.into(), state.clone())),
+                        "on_drain" => replay.drain_hooks.borrow_mut().push(DrainHook {
+                            path: step.path.into(),
+                            captured: state.clone(),
+                        }),
+                        _ => {}
+                    }
                 }
                 if let Some(journal) = journal.as_mut() {
                     if event == "on_decision_requested" {
@@ -1573,24 +2020,42 @@ impl Reducer<'_> {
                         frame,
                         captured,
                     });
+                } else if let Some(replay) = &self.replay {
+                    let frame = state.frame(step.path)?;
+                    let captured = state.clone();
+                    state
+                        .obligation_frames
+                        .insert(name.to_owned(), frame.clone());
+                    replay.obligations.borrow_mut().push(Obligation {
+                        path: step.path.into(),
+                        name: name.into(),
+                        on_mode: on_mode.into(),
+                        frame,
+                        captured,
+                    });
                 }
                 continue;
             }
-            if prefix.is_empty() && step.opcode == "cleanup" {
+            if step.opcode == "cleanup" {
+                // Binding replay can evaluate IR supplied outside Program compilation.
+                if self.replay.is_some() {
+                    check_cleanup_ancestry(step.path, ops.iter().copied())?;
+                }
+                if step.operands["on"] != "always" {
+                    return Err(Error::Invalid("workflow cleanup mode"));
+                }
+                let cleanup = Cleanup {
+                    path: step.path.into(),
+                    captured: state.clone(),
+                };
                 if let Some(replay) = &self.replay {
-                    replay
-                        .cleanups
-                        .borrow_mut()
-                        .push((step.path.into(), state.clone()));
-                    continue;
+                    replay.cleanups.borrow_mut().push(cleanup);
+                } else if let Some(journal) = journal.as_mut() {
+                    journal.cleanups.push(cleanup);
+                } else {
+                    return Err(Error::Unavailable(step.opcode.into()));
                 }
-                if let Some(journal) = journal.as_mut().filter(|entry| entry.execution.is_some()) {
-                    if step.operands["on"] != "always" {
-                        return Err(Error::Invalid("workflow cleanup mode"));
-                    }
-                    journal.cleanups.push((step.path.to_owned(), state.clone()));
-                    continue;
-                }
+                continue;
             }
             state.exit_bench_roots.clear();
             match self.frame(ops, *step, state, journal)? {
@@ -1719,6 +2184,7 @@ impl Reducer<'_> {
             }
             journal.obligations.extend(checkpoint.obligations);
             journal.drain_hooks.extend(checkpoint.drain_hooks);
+            journal.cleanups.extend(checkpoint.cleanups);
             state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);
         }
@@ -1728,57 +2194,110 @@ impl Reducer<'_> {
         {
             exec.with_admission(entry.store, |_, _, _| Ok(()))?;
         }
-        let barrier_snapshot = journal
-            .as_ref()
-            .and_then(|j| j.barriers.last())
-            .map(|b| (b.outbox.kv_puts.len(), b.outbox.event_appends.len()));
+        let barrier_snapshot = journal.as_ref().and_then(|j| j.barriers.last()).map(|b| {
+            (
+                b.outbox.kv_puts.len(),
+                b.outbox.event_appends.len(),
+                b.next_seq,
+            )
+        });
         let obligation_start = journal.as_ref().map_or(0, |entry| entry.obligations.len());
         let drain_hook_start = journal.as_ref().map_or(0, |entry| entry.drain_hooks.len());
+        let cleanup_start = journal.as_ref().map_or(0, |entry| entry.cleanups.len());
+        // The checkpoint of another process restores its own registrations and writes.
+        let undo_attempt = |entry: &mut Journal<'_, '_>| {
+            entry.obligations.truncate(obligation_start);
+            entry.drain_hooks.truncate(drain_hook_start);
+            entry.cleanups.truncate(cleanup_start);
+            if let (Some((kv_before, ev_before, seq_before)), Some(barrier)) =
+                (barrier_snapshot, entry.barriers.last_mut())
+            {
+                barrier.outbox.kv_puts.truncate(kv_before);
+                barrier.outbox.event_appends.truncate(ev_before);
+                barrier.next_seq = seq_before;
+            }
+        };
         let mut child = state.clone();
         child.path = step.path.into();
         child.exit_bench_roots.clear();
-        let control = self.step(ops, step, &mut child, journal)?;
-        state.exit_bench_roots = child.exit_bench_roots;
-        if let Some(journal) = journal {
-            let deferred_writes = if let (Some((kv_before, ev_before)), Some(barrier)) =
-                (barrier_snapshot, journal.barriers.last())
-            {
-                let kv_puts = barrier.outbox.kv_puts[kv_before..].to_vec();
-                let event_appends = barrier.outbox.event_appends[ev_before..].to_vec();
-                if kv_puts.is_empty() && event_appends.is_empty() {
-                    None
-                } else {
-                    Some(crate::storage::BarrierOutbox {
-                        kv_puts,
-                        event_appends,
-                    })
+        let (control, expiry) = match self.step(ops, step, &mut child, journal) {
+            Err(Error::Approval(approval::Error::PendingExpiry(decision, now_ms))) => (
+                Ok(Control::Cancelled("decide_expired".into())),
+                Some((*decision, now_ms)),
+            ),
+            Err(
+                error @ (Error::Waiting(_)
+                | Error::DecisionRequired(_)
+                | Error::Store(storage::Error::StaleDecision)
+                | Error::Approval(
+                    approval::Error::Expired
+                    | approval::Error::Store(
+                        storage::Error::StaleDecision
+                        | storage::Error::Conflict("decision checkpoint"),
+                    ),
+                )),
+            ) => {
+                if let Some(entry) = journal.as_mut()
+                    && entry.store.checkpoint(entry.run_id, &key)?.is_some()
+                {
+                    undo_attempt(entry);
+                    return self.frame(ops, step, state, journal);
                 }
-            } else {
-                None
-            };
+                (Err(error), None)
+            }
+            result => (result, None),
+        };
+        let control = control?;
+        if let Some(entry) = journal {
+            let deferred_writes =
+                entry.deferred_writes(barrier_snapshot.map(|(kv, events, _)| (kv, events)));
+            let cleanups = entry.cleanups[cleanup_start..].to_vec();
             let checkpoint = Checkpoint {
-                schema: CHECKPOINT_SCHEMA.into(),
+                schema: if cleanups.is_empty() {
+                    CHECKPOINT_SCHEMA
+                } else {
+                    CHECKPOINT_SCHEMA_WITH_CLEANUPS
+                }
+                .into(),
                 control,
                 deferred_writes,
-                obligations: journal.obligations[obligation_start..].to_vec(),
-                drain_hooks: journal.drain_hooks[drain_hook_start..].to_vec(),
-                exit_bench_roots: state.exit_bench_roots.clone(),
+                obligations: entry.obligations[obligation_start..].to_vec(),
+                drain_hooks: entry.drain_hooks[drain_hook_start..].to_vec(),
+                exit_bench_roots: child.exit_bench_roots,
+                cleanups,
             };
             let bytes = serde_json::to_vec(&checkpoint)?;
-            if let Some(outbox) = journal.pending_barrier_commit.take() {
-                journal.store.commit_memory_barrier_with_checkpoint(
+            if let Some((decision, now_ms)) = expiry {
+                if !entry
+                    .store
+                    .expire_decision_with_checkpoint(&decision, now_ms, &key, &bytes)?
+                {
+                    // Replay the checkpoint or the vote that won the transaction.
+                    undo_attempt(entry);
+                    return self.frame(ops, step, state, journal);
+                }
+            } else if let Some(outbox) = entry.pending_barrier_commit.take() {
+                entry.store.commit_memory_barrier_with_checkpoint(
                     &outbox,
-                    journal.run_id,
+                    entry.run_id,
                     &key,
                     &bytes,
                 )?;
-            } else {
-                journal
-                    .store
-                    .record_checkpoint(journal.run_id, &key, &bytes)?;
+            } else if let Err(error) = entry.store.record_checkpoint(entry.run_id, &key, &bytes) {
+                if matches!(error, storage::Error::Conflict("checkpoint"))
+                    && let Some(saved) = entry.store.checkpoint(entry.run_id, &key)?
+                    && let Ok(Some(reason)) = checkpoint_cancellation(&saved)
+                    && reason == "decide_expired"
+                {
+                    undo_attempt(entry);
+                    return self.frame(ops, step, state, journal);
+                }
+                return Err(error.into());
             }
+            state.exit_bench_roots = checkpoint.exit_bench_roots;
             return Ok(checkpoint.control);
         }
+        state.exit_bench_roots = child.exit_bench_roots;
         Ok(control)
     }
 
@@ -1799,7 +2318,6 @@ impl Reducer<'_> {
             "policy" | "limits" => Control::Next,
             "memory" => self.memory_decl(args, state, journal)?,
             "monitor" => self.monitor(ops, step, state, journal)?,
-            "grant" => self.grant_step(ops, step, state, journal)?,
             "let" => Control::Bind(expression()?),
             "context"
                 if self.replay.is_some()
@@ -1930,13 +2448,25 @@ impl Reducer<'_> {
                     .as_str()
                     .is_some_and(|op| op.starts_with("@std/memory@1.")) =>
             {
-                return self.memory_op(step, state, journal);
+                let Some(entry) = journal.as_ref() else {
+                    return self.memory_op(step, state, journal);
+                };
+                let frame = state.frame(step.path)?;
+                entry.replay_body_failure(&frame)?;
+                let result = self.memory_op(step, state, journal);
+                if let Some(entry) = journal.as_mut() {
+                    entry.record_body_failure(frame, &result);
+                }
+                return result;
             }
-            "call" => return self.effect(ops, step, state, journal),
-            "decide" if args["consumer_binding"].is_null() => {
-                self.structural_decision(ops, step, state, journal)?
-            }
-            "decide" => return self.decision(ops, step, state, journal),
+            "grant" | "call" | "decide" => match opcode {
+                "grant" => self.grant_step(ops, step, state, journal),
+                "call" => self.effect(ops, step, state, journal),
+                _ if args["consumer_binding"].is_null() => {
+                    self.structural_decision(ops, step, state, journal)
+                }
+                _ => self.decision(ops, step, state, journal),
+            }?,
             _ => return Err(Error::Unavailable(opcode.into())),
         })
     }
@@ -2281,6 +2811,10 @@ fn string(value: &Value) -> Result<&str> {
     value.as_str().ok_or(Error::Invalid("text value"))
 }
 
+fn recorded_text(value: &Value) -> Result<&str> {
+    value.as_str().ok_or(Error::Invalid(RECORDED_SHAPE))
+}
+
 fn failure_exit(action: &str, reason: &str) -> Result<Control> {
     match action {
         "cancel" => Ok(Control::Cancelled(reason.into())),
@@ -2410,6 +2944,309 @@ mod checkpoint_tests {
     use super::*;
 
     #[test]
+    fn unavailable_host_state_stops_teardown() {
+        let mut first_failure = None;
+        let error = Error::HostUnavailable("revocations".into());
+        assert!(matches!(
+            record_teardown_failure(&mut first_failure, Err(error)),
+            Err(Error::HostUnavailable(state)) if state == "revocations"
+        ));
+        assert!(first_failure.is_none());
+    }
+
+    #[test]
+    fn observed_provider_usage_preserves_teardown_classification() {
+        for (source, stops_teardown) in [
+            (Error::Deadline, true),
+            (Error::Invalid("provider output"), false),
+        ] {
+            let error = Error::ObservedProviderUsage {
+                source: Box::new(source),
+                usage: storage::Allowance {
+                    cost_microusd: 1,
+                    tokens: 1,
+                },
+            };
+            assert_eq!(error.stops_teardown(), stops_teardown);
+        }
+    }
+
+    #[test]
+    fn worker_fingerprint_mismatch_allows_teardown() {
+        use crate::pool::PoolError;
+
+        let mismatch = Error::Pool(PoolError::WorkerFingerprintMismatch {
+            pool: "fixture".into(),
+            expected: "expected-worker".into(),
+            actual: "different-worker".into(),
+        });
+        assert!(!mismatch.stops_teardown());
+        let observed = Error::ObservedProviderUsage {
+            source: Box::new(mismatch),
+            usage: storage::Allowance {
+                cost_microusd: 1,
+                tokens: 1,
+            },
+        };
+        assert!(!observed.stops_teardown());
+        assert!(
+            Error::Pool(PoolError::WorkerNotReady {
+                pool: "fixture".into(),
+                reason: "offline".into(),
+            })
+            .stops_teardown()
+        );
+    }
+
+    fn teardown_op(path: &str, opcode: &str, operands: Value) -> afl_ir::Opcode {
+        serde_json::from_value(json!({
+            "path": path, "op": opcode, "operands": operands,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cleanup_compilation_refuses_unsupported_ancestors() {
+        let cleanup = teardown_op("outer/arm/cleanup", "cleanup", json!({"on": "always"}));
+        for enclosing in [
+            "revise",
+            "for",
+            "for_each",
+            "subflow",
+            "monitor",
+            "obligation",
+            "hook",
+            "cleanup",
+        ] {
+            let outer = teardown_op("outer", enclosing, Value::Null);
+            let branch = teardown_op("outer/arm", "branch", Value::Null);
+            let ops = [&outer, &branch, &cleanup].map(Step::from);
+            let result = check_cleanup_ancestry(&cleanup.path, ops.into_iter());
+            assert!(
+                matches!(result, Err(Error::Unavailable(op)) if op == "cleanup"),
+                "{enclosing}"
+            );
+        }
+    }
+
+    fn teardown_program(opcodes: Vec<afl_ir::Opcode>) -> Program {
+        let mut ir = afl_ir::compile(
+            "teardown.afl",
+            "afl 1\nworkflow teardown { outputs { done: true } }\n",
+        )
+        .unwrap()
+        .ir;
+        ir.opcodes = opcodes;
+        Program {
+            ir,
+            closure_digest: String::new(),
+        }
+    }
+
+    #[test]
+    fn match_and_parallel_cleanups_run_from_live_and_restored_registrations() {
+        let dispatch = |body: &str| {
+            json!({
+                "subject": {"expression": {"literal": true}},
+                "arms": [{"body": body, "guard": {"literal": true}}],
+            })
+        };
+        let always = json!({"on": "always"});
+        let witness = json!({"expression": {"literal": true}});
+        let program = teardown_program(vec![
+            teardown_op("matched", "match", dispatch("matched/body")),
+            teardown_op("matched/body/cleanup", "cleanup", always.clone()),
+            teardown_op("matched/body/cleanup/witness", "let", witness.clone()),
+            teardown_op("matched/body/end", "emit", witness.clone()),
+            teardown_op(
+                "joined",
+                "parallel",
+                json!({"arms": [{"path": "joined/arm"}]}),
+            ),
+            teardown_op("joined/arm", "branch", dispatch("joined/arm/body")),
+            teardown_op("joined/arm/body/cleanup", "cleanup", always),
+            teardown_op("joined/arm/body/cleanup/witness", "let", witness.clone()),
+            teardown_op("joined/arm/body/end", "emit", witness),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let mut first = Store::create(&path).unwrap();
+        let empty = json!({});
+        let expected = Outcome::Succeeded(json!({}));
+        assert_eq!(
+            program.start(&mut first, "seed", &empty, &empty).unwrap(),
+            expected
+        );
+        let header = first.run("seed").unwrap().unwrap();
+        first.record_run("resumed", &header).unwrap();
+        for frame in ["fk1:matched", "fk1:joined"] {
+            let frame = FrameKey::new(frame).unwrap();
+            let bytes = first.checkpoint("seed", &frame).unwrap().unwrap();
+            first.record_checkpoint("resumed", &frame, &bytes).unwrap();
+        }
+        let mut second = Store::open(&path).unwrap();
+        assert_eq!(program.resume(&mut second, "resumed").unwrap(), expected);
+        for (store, run_id) in [(&first, "seed"), (&second, "resumed")] {
+            for path in [
+                "fk1:matched/body/cleanup/witness",
+                "fk1:joined/arm/body/cleanup/witness",
+            ] {
+                let frame = FrameKey::new(path).unwrap();
+                assert!(
+                    store.checkpoint(run_id, &frame).unwrap().is_some(),
+                    "{run_id}: {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trapping_drain_hook_runs_remaining_teardown_and_preserves_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        for cancel in [false, true] {
+            let mut ops = vec![
+                teardown_op("first", "hook", json!({"event": "on_drain"})),
+                teardown_op(
+                    "first/trap",
+                    "let",
+                    json!({"expression": {"ref": "missing"}}),
+                ),
+                teardown_op("second", "hook", json!({"event": "on_drain"})),
+                teardown_op(
+                    "second/witness",
+                    "let",
+                    json!({"expression": {"literal": true}}),
+                ),
+                teardown_op(
+                    "finish",
+                    "obligation",
+                    json!({"name": "finish", "on": "always"}),
+                ),
+                teardown_op(
+                    "finish/witness",
+                    "let",
+                    json!({"expression": {"literal": true}}),
+                ),
+                teardown_op("cleanup", "cleanup", json!({"on": "always"})),
+                teardown_op(
+                    "cleanup/witness",
+                    "let",
+                    json!({"expression": {"literal": true}}),
+                ),
+            ];
+            if cancel {
+                ops.push(teardown_op(
+                    "stop",
+                    "abort",
+                    json!({"expression": {"literal": "requested"}}),
+                ));
+            }
+            let program = teardown_program(ops);
+            let run_id = if cancel { "cancelled" } else { "failed" };
+            let outcome = program.start(&mut store, run_id, &empty, &empty);
+            if cancel {
+                assert_eq!(outcome.unwrap(), Outcome::Cancelled("requested".into()));
+            } else {
+                assert!(matches!(outcome, Err(Error::Reference(name)) if name == "missing"));
+            }
+            for path in ["fk1:$drain/$hook/second/witness", "fk1:cleanup/witness"] {
+                assert!(
+                    store
+                        .checkpoint(run_id, &FrameKey::new(path).unwrap())
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            assert_eq!(
+                store
+                    .obligation_settled(run_id, &FrameKey::new("fk1:finish").unwrap())
+                    .unwrap(),
+                Some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn a_memory_idempotency_conflict_does_not_stop_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        for (run_id, cancel) in [("success", false), ("cancelled", true)] {
+            let always = json!({"on": "always"});
+            let mut ops = vec![
+                teardown_op("remaining", "cleanup", always.clone()),
+                teardown_op(
+                    "remaining/witness",
+                    "let",
+                    json!({"expression": {"literal": true}}),
+                ),
+                teardown_op("conflict", "cleanup", always),
+            ];
+            for path in ["conflict/first", "conflict/second"] {
+                let arm = format!("{path}/arm");
+                ops.push(teardown_op(
+                    path,
+                    "parallel",
+                    json!({"arms": [{"path": arm}]}),
+                ));
+                ops.push(teardown_op(&arm, "let", Value::Null));
+            }
+            if cancel {
+                ops.push(teardown_op(
+                    "stop",
+                    "abort",
+                    json!({"expression": {"literal": "requested"}}),
+                ));
+            }
+            let program = teardown_program(ops);
+            store
+                .record_run(run_id, &program.header(&empty, &empty).unwrap())
+                .unwrap();
+
+            // Replay the completed arms so each barrier commits its deferred write.
+            for (step, value) in [("first", b'1'), ("second", b'2')] {
+                let frame = FrameKey::new(format!("fk1:conflict/{step}/arm")).unwrap();
+                let outbox: BarrierOutbox = serde_json::from_value(json!({
+                    "kv_puts": [[run_id, "shared", format!("sha256:{}", "0".repeat(64)),
+                        "kv", frame, 0, b"\"key\"", [value]]],
+                    "event_appends": [],
+                }))
+                .unwrap();
+                let bytes = serde_json::to_vec(&json!({
+                    "schema": CHECKPOINT_SCHEMA,
+                    "control": {"transition": "bind", "value": true},
+                    "deferred_writes": outbox,
+                }))
+                .unwrap();
+                store.record_checkpoint(run_id, &frame, &bytes).unwrap();
+            }
+
+            let result = program.resume(&mut store, run_id);
+            let witness = FrameKey::new("fk1:remaining/witness").unwrap();
+            assert!(store.checkpoint(run_id, &witness).unwrap().is_some());
+            for (step, committed) in [("first", true), ("second", false)] {
+                let frame = FrameKey::new(format!("fk1:conflict/{step}")).unwrap();
+                assert_eq!(
+                    store.checkpoint(run_id, &frame).unwrap().is_some(),
+                    committed
+                );
+            }
+            if cancel {
+                assert_eq!(result.unwrap(), Outcome::Cancelled("requested".into()));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Store(storage::Error::Conflict(
+                        "memory kv_put idempotency key"
+                    )))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn structural_checkpoint_decoder_rejects_positional_records() {
         for (case, bytes) in [
             (
@@ -2485,8 +3322,75 @@ mod checkpoint_tests {
                 Err(Error::Invalid("checkpoint schema"))
             ));
         }
+        for (mode, valid) in [
+            ("always", true),
+            ("cancel", true),
+            ("escalate", true),
+            ("error", true),
+            ("never", false),
+        ] {
+            let bytes = serde_json::to_vec(&json!({
+                "schema": CHECKPOINT_SCHEMA,
+                "control": {"transition": "next"},
+                "obligations": [{"path": "settle", "name": "settle", "on_mode": mode,
+                                 "frame": "fk1:settle", "captured": State::default()}],
+            }))
+            .unwrap();
+            let result = Checkpoint::decode(&bytes);
+            assert_eq!(result.is_ok(), valid, "{mode}");
+            assert!(valid || matches!(result, Err(Error::Invalid("checkpoint schema"))));
+        }
+
         let bad_roots = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"exit_bench_roots":[]}"#;
         assert!(Checkpoint::decode(bad_roots).is_err());
+    }
+
+    #[test]
+    fn structural_checkpoint_versions_track_nested_cleanups() {
+        let v7 = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"}}"#;
+        let checkpoint = Checkpoint::decode(v7).unwrap();
+        assert!(checkpoint.cleanups.is_empty());
+        assert_eq!(
+            serde_json::to_vec(&checkpoint).unwrap().as_slice(),
+            v7.as_slice()
+        );
+
+        for bytes in [
+            br#"{"schema":"afl/structural-checkpoint@8","control":{"transition":"next"}}"#.as_slice(),
+            br#"{"schema":"afl/structural-checkpoint@8","control":{"transition":"next"},"cleanups":[]}"#,
+            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"next"},"cleanups":[]}"#,
+        ] {
+            assert!(matches!(
+                Checkpoint::decode(bytes),
+                Err(Error::Invalid("checkpoint schema"))
+            ));
+        }
+
+        let mut wire = json!({
+            "schema": CHECKPOINT_SCHEMA_WITH_CLEANUPS,
+            "control": {"transition": "next"},
+            "cleanups": [{"path": "branch/arm/cleanup", "captured": State::default()}],
+        });
+        let decode = |wire: &Value| Checkpoint::decode(&serde_json::to_vec(wire).unwrap());
+        let checkpoint = decode(&wire).unwrap();
+        assert_eq!(checkpoint.cleanups[0].path, "branch/arm/cleanup");
+
+        wire["schema"] = json!(CHECKPOINT_SCHEMA);
+        assert!(matches!(
+            decode(&wire),
+            Err(Error::Invalid("checkpoint schema"))
+        ));
+        wire["schema"] = json!(CHECKPOINT_SCHEMA_WITH_CLEANUPS);
+        wire["cleanups"][0]["captured"] = json!([{}, [], {}, [], "", [], null, null, {}, {}, {}]);
+        assert!(matches!(
+            decode(&wire),
+            Err(Error::Invalid("checkpoint object encoding"))
+        ));
+        wire["cleanups"][0] = json!(["branch/arm/cleanup", State::default()]);
+        assert!(matches!(
+            decode(&wire),
+            Err(Error::Invalid("checkpoint object encoding"))
+        ));
     }
 }
 
@@ -2754,6 +3658,7 @@ workflow for_bench {
             obligations: Vec::new(),
             drain_hooks: Vec::new(),
             exit_bench_roots: BTreeMap::from([(String::new(), "fk1:suite".into())]),
+            cleanups: Vec::new(),
         };
         store
             .record_checkpoint(
@@ -2824,6 +3729,8 @@ workflow for_bench {
             store: &store,
             effects: &[],
             target: &target,
+            obligations: RefCell::new(Vec::new()),
+            drain_hooks: RefCell::new(Vec::new()),
             cleanups: RefCell::new(Vec::new()),
             hooks: RefCell::new(Vec::new()),
         };
@@ -2991,6 +3898,9 @@ workflow fold_roots {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
+            body_failure: None,
+            saved_body_failure: None,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
@@ -3016,6 +3926,9 @@ workflow fold_roots {
             drain_hooks: Vec::new(),
             barriers: Vec::new(),
             pending_barrier_commit: None,
+            in_teardown: false,
+            body_failure: None,
+            saved_body_failure: None,
         });
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)

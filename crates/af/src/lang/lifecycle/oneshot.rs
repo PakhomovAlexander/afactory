@@ -14,7 +14,7 @@ use std::{
 };
 
 use afl_engine::{
-    approval::{self, KeyQuorum, Proof, VerifiedTrust},
+    approval::{self, KeyQuorum, Proof, RunContext, VerifiedTrust},
     storage::Store,
 };
 use afl_ir::package::{self, LockMode};
@@ -32,7 +32,7 @@ use crate::auth::{
 
 use super::{
     Inputs, LoadedPin, Result, State, TERMINAL_FRAME, advance, cluster_slot, digest, emit,
-    execution, finish, host, invalid, now, observed_outcome, provider, refused,
+    execution, finish, host, invalid, now, observed_outcome, provider, refused, terminal,
 };
 
 #[derive(Debug, Args)]
@@ -360,12 +360,7 @@ fn ensure_lock_for_run(
     allow_unsafe_local: bool,
     has_bound_grant: bool,
 ) -> Result<()> {
-    let require_lock = || {
-        package::load(workflow, LockMode::Require).map_err(|err| super::Failure {
-            exit: super::super::load_exit(&err),
-            message: err.to_string(),
-        })
-    };
+    let require_lock = || package::load(workflow, LockMode::Require).map_err(super::load_failure);
 
     // Strict signed runs (and unauthorized runs) must never create or rewrite `afl.lock`.
     if !allow_unsafe_local || !has_bound_grant {
@@ -379,10 +374,7 @@ fn ensure_lock_for_run(
         return Ok(());
     }
 
-    let generated = package::load(workflow, LockMode::Generate).map_err(|err| super::Failure {
-        exit: super::super::load_exit(&err),
-        message: err.to_string(),
-    })?;
+    let generated = package::load(workflow, LockMode::Generate).map_err(super::load_failure)?;
     let expected = generated.lock_bytes();
     super::super::scaffold::write_lock(workflow, &expected)
         .map_err(|err| refused(format!("cannot write afl.lock: {err}")))?;
@@ -512,10 +504,7 @@ fn inspect_workflow_requirements(
     env_path: &Path,
     lock_mode: LockMode<'_>,
 ) -> Result<(String, Vec<String>, Vec<String>, bool)> {
-    let loaded = package::load(workflow, lock_mode).map_err(|err| super::Failure {
-        exit: super::super::load_exit(&err),
-        message: err.to_string(),
-    })?;
+    let loaded = package::load(workflow, lock_mode).map_err(super::load_failure)?;
     let env_bytes = fs::read_to_string(env_path).map_err(refused)?;
     let environment = super::super::config::parse_environment(&env_bytes).map_err(refused)?;
     let empty_owners = BTreeMap::new();
@@ -765,6 +754,19 @@ pub(super) fn reconcile_bound_grant_for_run(
     }
 }
 
+pub(super) fn settle_ended_grant(
+    store: &Store,
+    state: &State,
+    context: &RunContext,
+    grant: Option<&BoundUserGrant>,
+) {
+    if let Some(grant) = grant
+        && matches!(terminal(store, context), Ok(Some(_)))
+    {
+        let _ = reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, true);
+    }
+}
+
 fn collect_step_traces(store: &Store, run_id: &str) -> Vec<TraceStep> {
     let Ok(Some(snapshot)) = store.inspect_run(run_id) else {
         return Vec::new();
@@ -989,22 +991,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     let slot = match cluster_slot::Slot::open(&state, &mut store, &context, &host) {
         Ok(slot) => slot,
         Err(error) => {
-            if let Some(grant) = &bound_grant {
-                let is_terminal = store
-                    .inspect_run(&context.run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                    .is_some();
-                if is_terminal {
-                    let _ = reconcile_bound_grant_for_run(
-                        &state.store_path(),
-                        grant,
-                        &context.run_id,
-                        true,
-                    );
-                }
-            }
+            settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
             return Err(refused(format!(
                 "AFL run {}: {}",
                 context.run_id, error.message
@@ -1026,92 +1013,80 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     let status_doc = match advance_res {
         Ok(doc) => doc,
         Err(err) => {
-            if let Some(grant) = &bound_grant {
-                let is_terminal = store
-                    .inspect_run(&context.run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                    .is_some();
-                if is_terminal {
-                    reconcile_bound_grant_for_run(
-                        &state.store_path(),
-                        grant,
-                        &context.run_id,
-                        true,
-                    )?;
-                }
+            settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
+            return Err(err.for_run(&context.run_id));
+        }
+    };
+
+    // The run is recorded, so every error below has to name it.
+    let report = || -> Result<TraceRecord> {
+        let finished_at_ms = now()?;
+        let usage = if let Some(grant) = &bound_grant {
+            let is_terminal = terminal(&store, &context)?.is_some();
+            reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, is_terminal)?
+                .expect("reconcile returns queried usage on Ok")
+                .trace
+        } else {
+            query_run_usage(&state.store_path(), &context.run_id)?.trace
+        };
+
+        // Persist durable per-run trace directory under `~/.local/state/af/afl/runs/<run_id>/`.
+        let run_dir = state.0.join("runs").join(&context.run_id);
+        fs::create_dir_all(&run_dir).map_err(refused)?;
+        let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+        fs::write(run_dir.join("inputs.json"), inputs.bytes.as_bytes()).map_err(refused)?;
+
+        let steps = collect_step_traces(&store, &context.run_id);
+        let trace_record = TraceRecord {
+            schema: "afl/trace@1".into(),
+            af_version: env!("CARGO_PKG_VERSION").into(),
+            run_id: context.run_id.clone(),
+            workflow_id: context.workflow.clone(),
+            pin_digest: pin_id.clone(),
+            grant_id: bound_grant.as_ref().map(|g| g.grant_id.clone()),
+            status: status_doc.status.into(),
+            started_at_ms,
+            finished_at_ms,
+            duration_ms: finished_at_ms.saturating_sub(started_at_ms),
+            usage,
+            outputs: status_doc.outputs.clone(),
+            reason: status_doc.reason.clone(),
+            steps,
+        };
+        let trace_path = run_dir.join("trace.json");
+        let trace_bytes = serde_json::to_string_pretty(&trace_record).map_err(invalid)?;
+        fs::write(&trace_path, &trace_bytes).map_err(refused)?;
+
+        if let Some(out_path) = &args.out {
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(refused)?;
             }
-            return Err(err);
+            fs::write(out_path, &trace_bytes).map_err(refused)?;
         }
-    };
 
-    let finished_at_ms = now()?;
-    let is_terminal = matches!(
-        status_doc.status,
-        "succeeded" | "failed" | "cancelled" | "escalated"
-    );
-    let usage = if let Some(grant) = &bound_grant {
-        reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, is_terminal)?
-            .expect("reconcile returns queried usage on Ok")
-            .trace
-    } else {
-        query_run_usage(&state.store_path(), &context.run_id)?.trace
-    };
-
-    // Persist durable per-run trace directory under `~/.local/state/af/afl/runs/<run_id>/`.
-    let run_dir = state.0.join("runs").join(&context.run_id);
-    fs::create_dir_all(&run_dir).map_err(refused)?;
-    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
-    fs::write(run_dir.join("inputs.json"), inputs.bytes.as_bytes()).map_err(refused)?;
-
-    let steps = collect_step_traces(&store, &context.run_id);
-    let trace_record = TraceRecord {
-        schema: "afl/trace@1".into(),
-        af_version: env!("CARGO_PKG_VERSION").into(),
-        run_id: context.run_id.clone(),
-        workflow_id: context.workflow.clone(),
-        pin_digest: pin_id.clone(),
-        grant_id: bound_grant.as_ref().map(|g| g.grant_id.clone()),
-        status: status_doc.status.into(),
-        started_at_ms,
-        finished_at_ms,
-        duration_ms: finished_at_ms.saturating_sub(started_at_ms),
-        usage,
-        outputs: status_doc.outputs.clone(),
-        reason: status_doc.reason.clone(),
-        steps,
-    };
-    let trace_path = run_dir.join("trace.json");
-    let trace_bytes = serde_json::to_string_pretty(&trace_record).map_err(invalid)?;
-    fs::write(&trace_path, &trace_bytes).map_err(refused)?;
-
-    if let Some(out_path) = &args.out {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(refused)?;
+        if let Some(export) = export {
+            export.send(&state.store_path(), &store, &context.run_id);
         }
-        fs::write(out_path, &trace_bytes).map_err(refused)?;
-    }
 
-    if let Some(export) = export {
-        export.send(&state.store_path(), &store, &context.run_id);
-    }
-
-    let summary_human = format!(
-        "Run {} [{}] ({} ms, {})\n  trace: {}\n{}",
-        context.run_id,
-        trace_record.status,
-        trace_record.duration_ms,
-        format_usage_summary(&trace_record.usage),
-        trace_path.display(),
-        serde_json::to_string_pretty(&trace_record.outputs).unwrap_or_default(),
-    );
-    emit(args.json, &trace_record, &summary_human)?;
+        let summary_human = format!(
+            "Run {} [{}] ({} ms, {})\n  trace: {}\n{}",
+            context.run_id,
+            trace_record.status,
+            trace_record.duration_ms,
+            format_usage_summary(&trace_record.usage),
+            trace_path.display(),
+            serde_json::to_string_pretty(&trace_record.outputs).unwrap_or_default(),
+        );
+        emit(args.json, &trace_record, &summary_human)?;
+        Ok(trace_record)
+    };
+    let trace_record = report().map_err(|error| error.for_run(&context.run_id))?;
     let exit_code = oneshot_exit_code(&trace_record.status);
     if exit_code != 0 {
         return Err(super::Failure {
             exit: exit_code,
             message: String::new(),
+            unavailable: false,
         });
     }
     Ok(())

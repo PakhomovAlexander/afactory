@@ -1378,6 +1378,11 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
             ("afl-package", vec![1, 2]),
             // afl-sim-suite-v1.json was retired per ADR-0145 Clause 2 (v2 only).
             ("afl-sim-test-report", vec![1, 2]),
+            // afl_engine's reducer writes and reads both: v8 for a completed block that
+            // registered cleanups, v7 for every other record.
+            // run_teardown::a_second_store_handle_restores_the_completed_branch_cleanup
+            // exercises the v8 schema and its reader.
+            ("afl-structural-checkpoint", vec![7, 8]),
             // Provider-event containment and replay are covered by both wire generations below.
             ("cluster-direct-bundle", vec![4, 5]),
             ("performance-executor-request", vec![1, 2, 3]),

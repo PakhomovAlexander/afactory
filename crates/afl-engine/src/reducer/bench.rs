@@ -627,13 +627,14 @@ fn load_recorded_receipts(
 
         match op_id {
             RUN_SUITE => {
-                let repo_ref = super::string(&business_args["repo_ref"])?.to_owned();
+                let repo_ref = super::recorded_text(&business_args["repo_ref"])?.to_owned();
                 let metric = bound_identifier(&business_args["metric"])?.to_owned();
                 let metric_direction = anchor.metric_direction(&metric)?;
-                let resolved_commit = super::string(&value["resolved_commit"])?.to_owned();
-                let worker_fingerprint = super::string(&value["worker_fingerprint"])?.to_owned();
+                let resolved_commit = super::recorded_text(&value["resolved_commit"])?.to_owned();
+                let worker_fingerprint =
+                    super::recorded_text(&value["worker_fingerprint"])?.to_owned();
                 let harness_integrity_digest =
-                    super::string(&value["harness_integrity_digest"])?.to_owned();
+                    super::recorded_text(&value["harness_integrity_digest"])?.to_owned();
                 if anchor.adapter_digest != pin.adapter_digest
                     || harness_integrity_digest != anchor.harness_integrity_digest
                 {
@@ -641,15 +642,15 @@ fn load_recorded_receipts(
                         "recorded run_suite harness_integrity_digest mismatch",
                     ));
                 }
-                if super::string(&value["verified_repo"])? != repo_ref
-                    || super::string(&value["verified_metric"])? != metric
+                if super::recorded_text(&value["verified_repo"])? != repo_ref
+                    || super::recorded_text(&value["verified_metric"])? != metric
                 {
                     return Err(Error::Invalid("recorded run_suite config mismatch"));
                 }
                 let score = value["score"]
                     .as_i64()
-                    .ok_or(Error::Invalid("recorded run_suite score"))?;
-                let report_digest = super::string(&value["report_digest"])?.to_owned();
+                    .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
+                let report_digest = super::recorded_text(&value["report_digest"])?.to_owned();
                 let frame = request.frame.as_str().to_owned();
                 suites.push(RecordedMeasurement {
                     root_suite_frame: Some(frame.clone()),
@@ -668,21 +669,23 @@ fn load_recorded_receipts(
                 });
             }
             RUN_PATCH => {
-                let repo_ref = super::string(&business_args["repo_ref"])?.to_owned();
+                let repo_ref = super::recorded_text(&business_args["repo_ref"])?.to_owned();
                 let metric = bound_identifier(&business_args["metric"])?.to_owned();
                 let metric_direction = anchor.metric_direction(&metric)?;
-                let origin_base_sha = super::string(&business_args["origin_base_sha"])?.to_owned();
-                let base_ref = super::string(&business_args["base_ref"])?.to_owned();
+                let origin_base_sha =
+                    super::recorded_text(&business_args["origin_base_sha"])?.to_owned();
+                let base_ref = super::recorded_text(&business_args["base_ref"])?.to_owned();
                 let expected_worker_fingerprint =
-                    super::string(&business_args["expected_worker_fingerprint"])?.to_owned();
+                    super::recorded_text(&business_args["expected_worker_fingerprint"])?.to_owned();
                 let root_suite_frame = business_args
                     .get("_root_suite_frame")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let patch_sha = super::string(&value["patch_sha"])?.to_owned();
-                let worker_fingerprint = super::string(&value["worker_fingerprint"])?.to_owned();
+                let patch_sha = super::recorded_text(&value["patch_sha"])?.to_owned();
+                let worker_fingerprint =
+                    super::recorded_text(&value["worker_fingerprint"])?.to_owned();
                 let harness_integrity_digest =
-                    super::string(&value["harness_integrity_digest"])?.to_owned();
+                    super::recorded_text(&value["harness_integrity_digest"])?.to_owned();
                 if anchor.adapter_digest != pin.adapter_digest
                     || harness_integrity_digest != anchor.harness_integrity_digest
                 {
@@ -692,8 +695,8 @@ fn load_recorded_receipts(
                 }
                 let score = value["score"]
                     .as_i64()
-                    .ok_or(Error::Invalid("recorded run_patch score"))?;
-                let report_digest = super::string(&value["report_digest"])?.to_owned();
+                    .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
+                let report_digest = super::recorded_text(&value["report_digest"])?.to_owned();
                 patches.push(RecordedMeasurement {
                     frame: request.frame.as_str().to_owned(),
                     root_suite_frame,
@@ -714,7 +717,7 @@ fn load_recorded_receipts(
                 let baseline_report = bound_digest(&business_args["baseline_report"])?.to_owned();
                 let candidate_report = bound_digest(&business_args["candidate_report"])?.to_owned();
                 let worker_fingerprint =
-                    super::string(&business_args["actual_worker_fingerprint"])?.to_owned();
+                    super::recorded_text(&business_args["actual_worker_fingerprint"])?.to_owned();
                 let harness_integrity_digest =
                     bound_digest(&business_args["harness_integrity_digest"])?.to_owned();
                 let root_suite_frame = business_args
@@ -723,11 +726,11 @@ fn load_recorded_receipts(
                     .map(str::to_owned);
                 let is_improvement = value["is_improvement"]
                     .as_bool()
-                    .ok_or(Error::Invalid("recorded evaluate_delta is_improvement"))?;
+                    .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
                 let measured_score = value["measured_score"]
                     .as_i64()
-                    .ok_or(Error::Invalid("recorded evaluate_delta measured_score"))?;
-                let report_digest = super::string(&value["report_digest"])?.to_owned();
+                    .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
+                let report_digest = super::recorded_text(&value["report_digest"])?.to_owned();
                 deltas.push(RecordedDelta {
                     frame: request.frame.as_str().to_owned(),
                     root_suite_frame,
@@ -752,7 +755,7 @@ fn bound_identifier(value: &Value) -> Result<&str> {
         .get("$ident")
         .and_then(Value::as_str)
         .or_else(|| value.as_str())
-        .ok_or(Error::Invalid("bound benchmark identifier"))
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))
 }
 
 fn bound_digest(value: &Value) -> Result<&str> {
@@ -760,7 +763,7 @@ fn bound_digest(value: &Value) -> Result<&str> {
         .get("$digest")
         .and_then(Value::as_str)
         .or_else(|| value.as_str())
-        .ok_or(Error::Invalid("bound benchmark digest"))
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))
 }
 
 fn frame_epoch_order(frame: &str) -> Vec<u64> {

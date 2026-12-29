@@ -1635,6 +1635,17 @@ workflow unavailable {
         ),
         migrated,
     );
+    // A different cutover is refused before the clock of the source run is recorded.
+    let clock = store.run_utc_upper(source_run_id, 0).unwrap();
+    let other = f.json(&incompatible, 3, None);
+    assert!(
+        other["error"]
+            .as_str()
+            .unwrap()
+            .contains("differs from the recorded migration"),
+        "{other}"
+    );
+    assert_eq!(store.run_utc_upper(source_run_id, 0).unwrap(), clock);
 
     let rejected = f.json(&["compile", "pipeline.afl", "--opt=default"], 1, None);
     assert_eq!(rejected["diagnostics"][0]["code"], "E0901");
@@ -1990,6 +2001,7 @@ workflow unavailable {
             }
         }
     });
+    let host_document = host_json.clone();
     let host: host::Host = serde_json::from_value(host_json).unwrap();
     let state_dir = f.dir.path().join("state-mem");
     fs::create_dir(&state_dir).unwrap();
@@ -2167,6 +2179,92 @@ workflow unavailable {
         .unwrap();
     let digest_v2 = af_connector::schema_digest(&args_v2).unwrap();
     assert_ne!(digest_v1, digest_v2);
+
+    // A prompt that does not fit the message to the provider is refused before any dispatch.
+    let mut large_args = base_args.clone();
+    large_args["context"]["include"] = json!(["x".repeat(2 * 1024 * 1024)]);
+    let local_call = Call {
+        arguments: &large_args,
+        memory_bindings: vec![],
+        memory_snapshots: vec![],
+        ..call_v2
+    };
+    assert_refused_before_dispatch(adapter, &local_call);
+    let remote_call = Call {
+        pool_target: Some(unreachable_pool_target()),
+        ..local_call
+    };
+    assert_refused_before_dispatch(adapter, &remote_call);
+
+    // A Store that cannot be opened while a grant is checked for a subrun leaves it resumable.
+    let mut granted: host::Host = serde_json::from_value(host_document).unwrap();
+    granted.bound_grant = Some(crate::auth::BoundUserGrant {
+        grant_id: "grant-fixture".into(),
+        run_id: run.run_id.clone(),
+        reserved_tokens: bound.policy().run_ceiling.tokens,
+        reserved_cost_microusd: Some(bound.policy().run_ceiling.cost_microusd),
+        strict_token_ceiling: false,
+        mode: crate::auth::GrantMode::All,
+        providers: vec!["*".into()],
+        repositories: vec![],
+        expires_at_ms: None,
+    });
+    let granted_runtime = bound
+        .runtime(&state, &granted, &pin, &run, None)
+        .unwrap_or_else(|error| panic!("{}", error.message));
+    let child = RunContext {
+        run_id: "run-child".into(),
+        ..run.clone()
+    };
+    drop(store);
+    fs::remove_file(state.store_path()).unwrap();
+    fs::create_dir(state.store_path()).unwrap();
+    let error = granted_runtime.authorize(&child, &remote_call).unwrap_err();
+    assert!(error.stops_teardown(), "{error}");
+}
+
+fn unreachable_pool_target() -> afl_engine::pool::PoolTarget {
+    afl_engine::pool::PoolTarget {
+        pool_id: "remote".into(),
+        dispatch_mode: afl_engine::pool::PoolDispatchMode::Remote,
+        endpoint: Some("http://127.0.0.1:9".into()),
+        worker_fingerprint: "fixture".into(),
+        worker_verifying_key: Some("fixture".into()),
+        lease_id: Some("fixture".into()),
+        os: afl_engine::pool::Os::Linux,
+        free_disk_bytes: 0,
+        floor_bytes: 0,
+        readiness_timeout_ms: 1,
+    }
+}
+
+fn assert_refused_before_dispatch(
+    adapter: &provider::ProviderAdapter<'_>,
+    call: &afl_engine::reducer::execution::Call<'_>,
+) {
+    use afl_engine::{
+        reducer::execution::Adapter,
+        storage::{ConsumerBinding, EffectKey, EffectRequest},
+    };
+    let effect = EffectRequest {
+        key: EffectKey {
+            authority_instance_id: call.pin.authority_instance_id.clone(),
+            effect_id: "refused".into(),
+        },
+        run_id: "run-refused".into(),
+        frame: call.frame.clone(),
+        idempotency_key: "refused".into(),
+        consumer: ConsumerBinding {
+            op_id: call.operation.into(),
+            args_jcs: vec![],
+        },
+    };
+    let error = adapter.dispatch_with_usage(call, &effect).unwrap_err();
+    assert!(
+        matches!(&error, reducer::Error::NotDispatched(source)
+            if matches!(**source, reducer::Error::Connector(af_connector::Error::InvalidArguments))),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -3269,7 +3367,8 @@ dispatch_mode = "local"
         assert!(Path::new(&format!("/proc/{descendant}")).exists());
         let mut blocked = start(&replacement, &replacement_pin);
         let refusal = output_of(&mut blocked.0);
-        assert_eq!(blocked.0.wait().unwrap().code(), Some(1), "{refusal}");
+        // A busy pool refuses the start: the recorded run stays resumable.
+        assert_eq!(blocked.0.wait().unwrap().code(), Some(3), "{refusal}");
         assert!(refusal.contains("is already held"), "{refusal}");
         assert!(Path::new(&format!("/proc/{descendant}")).exists());
 
@@ -4361,17 +4460,18 @@ workflow unavailable {{
             let pin = f.pin(&workflow, true);
             if alias == "sol" {
                 // A file at the expected name grants no access without operator registration.
-                assert_mount_refused(&f, &pin);
+                // The run's own copy is missing, so the run stays resumable.
+                assert_mount_refused(&f, &pin, true);
                 host["execution"]["providers"][provider]["codex_artifact_directory"] =
                     json!(f.dir.path().join("patches"));
                 f.write("host.toml", &toml::to_string(&host).unwrap());
                 let path = f.dir.path().join("patches").join(&reference.digest[7..]);
                 fs::remove_file(&path).unwrap();
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, true);
                 let mut changed = patch.clone();
                 changed[0] ^= 1;
                 fs::write(&path, changed).unwrap();
-                assert_mount_refused(&f, &pin);
+                assert_mount_refused(&f, &pin, false);
                 fs::write(path, &patch).unwrap();
             }
             let Some(listener) = listener else {
@@ -4436,19 +4536,118 @@ workflow unavailable {{
         }
     }
 
-    fn assert_mount_refused(f: &Fixture, pin: &str) {
-        let (run, started) = local_git_cases::signed_start(f, pin, 3);
+    /// A refused mount fails the run. One the host could not read leaves it resumable.
+    fn assert_mount_refused(f: &Fixture, pin: &str, unavailable: bool) {
+        let (run, started) = local_git_cases::signed_start(f, pin, if unavailable { 3 } else { 1 });
         let started = started.unwrap();
+        let message = started[if unavailable { "error" } else { "reason" }]
+            .as_str()
+            .unwrap_or_else(|| panic!("{started}"));
         assert!(
-            started["error"]
-                .as_str()
-                .unwrap()
-                .contains(&af_connector::Error::MountUnavailable.to_string()),
+            message.contains(&af_connector::Error::MountUnavailable.to_string()),
             "{started}"
         );
         let status = f.json(&["status", &run], 0, None);
-        let _ = f.json(&["resume", &run], 3, None);
+        assert_eq!(status["status"] == "failed", !unavailable, "{status}");
+        let _ = f.json(&["resume", &run], if unavailable { 3 } else { 1 }, None);
         assert_eq!(f.json(&["status", &run], 0, None), status);
+    }
+
+    #[test]
+    fn an_oversized_https_prompt_fails_the_run_before_dispatch() {
+        // This prompt fits the transport limit, but not the pinned token ceiling of one call.
+        let long = |source: String| source.replace("fixture prompt", &"long ".repeat(400));
+        for (backend, source, limit) in [
+            ("codex-personal", model_workflow(PROVIDER_WORKFLOW), 64),
+            (
+                "codex-personal",
+                long(model_workflow(PROVIDER_WORKFLOW)),
+                4096,
+            ),
+            ("pi-personal", pi_workflow(), 64),
+            ("pi-personal", long(pi_workflow()), 4096),
+        ] {
+            let f = Fixture::new();
+            let listener = configure(&f, backend);
+            let mut host: Value =
+                toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            for provider in host["execution"]["providers"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                provider["max_request_bytes"] = json!(limit);
+            }
+            f.write("host.toml", &toml::to_string(&host).unwrap());
+            f.write("inputs.json", "{}");
+            let pin = f.pin(&source, true);
+            let (run, started) = local_git_cases::signed_start(&f, &pin, 1);
+            let started = started.unwrap();
+            assert!(
+                started["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("InvalidArguments")),
+                "{backend}: {started}"
+            );
+            let status = f.json(&["status", &run], 0, None);
+            assert_eq!(status["status"], "failed", "{backend}: {status}");
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            );
+            if limit == 4096 {
+                assert_remote_prompt_refused(&f, &pin);
+            }
+        }
+    }
+
+    /// The same prompt for a remote worker is refused before anything is sent to it.
+    fn assert_remote_prompt_refused(f: &Fixture, pin_id: &str) {
+        let host: host::Host =
+            toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+        let state = State(f.dir.path().join("state/afl"));
+        let pin = LoadedPin::reopen(&state, pin_id, &host, true).ok().unwrap();
+        let inputs = Inputs::parse("{}".into()).ok().unwrap();
+        let mut run = pin.context(pin_id, &inputs, &host, None).ok().unwrap();
+        execution::BoundExecution::bind(&state, &mut run, &pin, &host)
+            .ok()
+            .unwrap();
+        let bound = execution::BoundExecution::open(&state, &run)
+            .ok()
+            .unwrap()
+            .unwrap();
+        let runtime = bound.runtime(&state, &host, &pin, &run, None).ok().unwrap();
+        let (id, provider_pin) = bound.policy().providers.iter().next().unwrap();
+        let frame = afl_engine::storage::FrameKey::new("fk1:/response").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_refused_before_dispatch(
+            runtime.provider_adapter(id).unwrap(),
+            &afl_engine::reducer::execution::Call {
+                frame: &frame,
+                operation: PROVIDER,
+                arguments: &json!({
+                    "provider": id,
+                    "context": {
+                        "include": ["long ".repeat(400)],
+                        "mounts": {},
+                        "max_tokens": MODEL_CONTEXT_TOKENS
+                    }
+                }),
+                provider: Some(id),
+                pin: provider_pin,
+                timeout: Duration::from_secs(5),
+                tools: &[],
+                memory_bindings: vec![],
+                memory_snapshots: vec![],
+                read_only: true,
+                result_type: &json!({"kind": "schema", "value": ["@std/agent@1/ReviewReport"]}),
+                placement: None,
+                pool_target: Some(unreachable_pool_target()),
+                local_launch_lock: None,
+                workspace_access: None,
+                cancellation: &cancel,
+            },
+        );
     }
 
     fn bind_frozen_route(
@@ -5757,7 +5956,7 @@ workflow unavailable {
         let declaration = &mut host["execution"]["connectors"][READ];
         let operation = &mut declaration["operation"];
         operation["args_schema"]["properties"]["issue_number"] =
-            toml::Value::try_from(json!({"enum":[1, 2, 4, 5]})).unwrap();
+            toml::Value::try_from(json!({"enum":[1, 2, 3, 4, 5]})).unwrap();
         let schema = serde_json::to_value(&operation["args_schema"]).unwrap();
         operation["args_schema_digest"] = af_connector::schema_digest(&schema).unwrap().into();
         declaration["ceiling"] =
@@ -5784,7 +5983,7 @@ workflow unavailable {
         set_clock("original-boot", 1_000_000, utc);
         let pin = f.pin(&source, true);
 
-        for number in [1, 2, 4, 5] {
+        for number in [1, 2, 3, 4, 5] {
             set_clock("original-boot", 1_000_000, utc);
             if number == 1 && !can_launch {
                 continue;
@@ -5856,10 +6055,13 @@ workflow unavailable {
                 }
 
                 let buffer_callback = |timestamp: i64| {
-                    let body = serde_json::to_vec(&json!({
+                    let mut body = serde_json::to_vec(&json!({
                         "author": APPROVER, "editors": [APPROVER], "title": "Gateway callback",
                         "requirements_ref": "artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200"
                     })).unwrap();
+                    if number == 3 {
+                        body.truncate(10);
+                    }
                     // Reproduce the daemon's committed callback at the SQLite boundary.
                     // Authenticated HTTP delivery to that boundary is exercised in af-gateway.
                     assert_eq!(
@@ -5892,6 +6094,13 @@ workflow unavailable {
                     let timestamp = utc + 2_000;
                     set_clock("callback-boot", 1, timestamp);
                     buffer_callback(timestamp);
+                    if number == 3 {
+                        // A body that is not JSON fails the call, and teardown still runs.
+                        let failed = f.json(&resume, 1, None);
+                        assert!(settled(), "{failed}");
+                        assert_eq!(f.json(&resume, 1, None)["status"], failed["status"]);
+                        continue;
+                    }
                     let done = f.json(&resume, 0, None);
                     assert_eq!(done["outputs"]["title"], "Gateway callback");
                     done
@@ -6380,7 +6589,11 @@ workflow unavailable {
         let run = preimage["run"]["run_id"].as_str().unwrap();
         let proof = sign(&f.starter, canonical.as_bytes());
         let start = Fixture::signed_args(&pin, &challenge, &proof);
-        for (args, subject) in [(&start[..], pin.as_str()), (&["resume", run][..], run)] {
+        // A start that recorded its run names it, so the operator can resume or cancel it.
+        for (args, subject) in [
+            (&start[..], format!("{pin}: AFL run {run}")),
+            (&["resume", run][..], run.into()),
+        ] {
             let failed = f.json(args, 3, None);
             assert_eq!(
                 failed["error"],
@@ -7013,11 +7226,14 @@ workflow gated {
                 if mode != "too-large" {
                     assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
                 }
-                let failed = f.json(&start, 3, None);
-                let error = failed["error"].as_str().unwrap();
                 if mode == "too-large" {
-                    assert!(error.contains("pinned run reservation"), "{failed}");
+                    let failed = f.json(&start, 1, None);
+                    assert_eq!(failed["status"], "failed", "{failed}");
+                    let reason = failed["reason"].as_str().unwrap();
+                    assert!(reason.contains("InvalidArguments"), "{failed}");
                 } else {
+                    let failed = f.json(&start, 3, None);
+                    let error = failed["error"].as_str().unwrap();
                     assert!(error.contains("no confirmed outcome"), "{failed}");
                 }
                 assert!(
@@ -8262,6 +8478,11 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
             checkpointed,
             "cancelled",
         );
+        // Teardown has not finished, so the grant of this run must stay reserved for a resume.
+        let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let context = approval::recorded_run(&store, run).unwrap();
+        assert!(matches!(terminal(&store, &context), Ok(None)));
+        drop(store);
         let watch = stage_7d_command(&f, &["lang", "watch", run])
             .spawn()
             .unwrap();
@@ -8391,6 +8612,42 @@ fn lifecycle_preserves_success_when_otlp_diagnostic_stderr_is_closed() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert_eq!(stage_7d_result(&output.stdout)["status"], "succeeded");
+}
+
+#[test]
+fn oneshot_error_after_the_run_names_the_recorded_run() {
+    let f = Fixture::new();
+    f.pin(SIMPLE, false);
+    let args = [
+        "lang",
+        "run",
+        "pipeline.afl",
+        "--env",
+        "env.toml",
+        "--trust",
+        "trust.toml",
+        "--policy",
+        "policy.toml",
+        "--input",
+        "count=2",
+        "--json",
+        "--out",
+        ".",
+    ];
+    let output = stage_7d_command(&f, &args).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+    let error: Value = stdout
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    let message = error["error"].as_str().unwrap();
+    let run_id = message
+        .split_once("AFL run ")
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .unwrap_or_else(|| panic!("{message}"))
+        .0;
+    assert_eq!(f.json(&["status", run_id], 0, None)["status"], "succeeded");
 }
 
 #[test]

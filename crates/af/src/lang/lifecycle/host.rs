@@ -1,18 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust};
+use afl_engine::approval::{self, KeyQuorum, Proof, TrustAnchor, VerifiedTrust};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Result, TrustDevInit, emit, refused, text};
+use super::{Result, TrustDevInit, emit, host_failure, io_failure, refused, text};
 
 const HOST_ADMISSION: &str = "/etc/af/host-admission.toml";
 const DEV_SCHEMA: &str = "afl/unsafe-local-trust@1";
@@ -34,6 +34,9 @@ pub(super) struct Host {
     pub(super) cluster: Option<super::cluster_slot::Configuration>,
     #[serde(default, rename = "simulation_repositories")]
     _simulation_repositories: Vec<afl_ir::trust::RepositoryCapture>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(super) publication_revocation_file: Option<std::path::PathBuf>,
     #[serde(skip)]
     pub(super) admission_loaded: bool,
     #[serde(skip)]
@@ -56,7 +59,7 @@ struct DevTrust {
 
 impl Host {
     pub(super) fn load() -> Result<Self> {
-        let (mut host, admission_loaded) = match Self::read()? {
+        let (mut host, admission_loaded) = match Self::read(None)? {
             Some(host) => (host, true),
             None => (Self::default(), false),
         };
@@ -214,34 +217,52 @@ impl Host {
     }
 
     pub(super) fn publication_revocations(&self) -> Result<BTreeSet<String>> {
-        let mut current = Self::read()?
-            .ok_or_else(|| refused("publication host admission is unavailable"))?
+        #[cfg(test)]
+        let path = self.publication_revocation_file.as_deref();
+        #[cfg(not(test))]
+        let path = None;
+        let mut current = Self::read(path)?
+            .ok_or_else(|| {
+                io_failure(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "publication host admission is unavailable",
+                ))
+            })?
             .revoked_principals;
         current.extend(self.revoked_principals.iter().cloned());
         Ok(current)
     }
 
-    fn read() -> Result<Option<Self>> {
+    fn read(path: Option<&Path>) -> Result<Option<Self>> {
         #[cfg(test)]
-        if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
+        if path.is_none()
+            && let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE")
+        {
             let path = std::path::PathBuf::from(path);
             let file = match File::open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(refused(error)),
+                Err(error) => return Err(io_failure(error)),
             };
             let raw = text(file)?;
             return parse_host_admission(&path, &raw).map(Some);
         }
-        let path = match fs::canonicalize(HOST_ADMISSION) {
+        let canonical = match canonicalize(path.unwrap_or(Path::new(HOST_ADMISSION))) {
             Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(None);
             }
-            Err(error) => return Err(refused(error)),
+            Err(error) => return Err(io_failure(error)),
         };
-        let raw = text(root_file(&path)?)?;
-        parse_host_admission(&path, &raw).map(Some)
+        #[cfg(test)]
+        let file = match path {
+            Some(_) => super::open_regular(&canonical)?,
+            None => root_file(&canonical)?,
+        };
+        #[cfg(not(test))]
+        let file = root_file(&canonical)?;
+        let raw = text(file)?;
+        parse_host_admission(&canonical, &raw).map(Some)
     }
 
     pub(super) fn actor(&self, unsafe_local: bool) -> Result<String> {
@@ -269,7 +290,8 @@ impl Host {
             }
             let dev: DevTrust = value.try_into().map_err(refused)?;
             return Ok((
-                VerifiedTrust::verify(&dev.trust, &dev.anchor, now).map_err(refused)?,
+                VerifiedTrust::verify(&dev.trust, &dev.anchor, now)
+                    .map_err(trust_verification_failure)?,
                 true,
             ));
         }
@@ -278,7 +300,7 @@ impl Host {
             .as_ref()
             .ok_or_else(|| refused("no host AFL trust anchor is configured"))?;
         Ok((
-            VerifiedTrust::verify(bytes, anchor, now).map_err(refused)?,
+            VerifiedTrust::verify(bytes, anchor, now).map_err(trust_verification_failure)?,
             false,
         ))
     }
@@ -329,6 +351,16 @@ fn parse_host_admission(path: &Path, raw: &str) -> Result<Host> {
         .map_err(|error| refused(safe_toml_parse_error("host admission", path, raw, &error)))
 }
 
+fn trust_verification_failure(error: approval::Error) -> super::Failure {
+    if matches!(error, approval::Error::Expired) {
+        super::Failure {
+            unavailable: true,
+            ..refused(error)
+        }
+    } else {
+        refused(error)
+    }
+}
 pub(super) fn root_file(path: &Path) -> Result<File> {
     if !path.is_absolute() {
         return Err(refused(format!(
@@ -341,10 +373,24 @@ pub(super) fn root_file(path: &Path) -> Result<File> {
         .read(true)
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(path)
-        .map_err(|error| refused(format!("opening '{}': {error}", path.display())))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| refused(format!("stat '{}': {error}", path.display())))?;
+        .map_err(|error| {
+            let failure = super::Failure {
+                message: format!("opening '{}': {error}", path.display()),
+                ..io_failure(error)
+            };
+            // Some special files, such as sockets, fail before descriptor metadata is available.
+            if failure.unavailable
+                && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_file())
+            {
+                refused(failure.message)
+            } else {
+                failure
+            }
+        })?;
+    let metadata = file.metadata().map_err(|error| super::Failure {
+        message: format!("stat '{}': {error}", path.display()),
+        ..io_failure(error)
+    })?;
     if !metadata.is_file() {
         return Err(refused(format!(
             "host admission requires a root-controlled regular file; '{}' is not a regular file",
@@ -368,6 +414,21 @@ pub(super) fn root_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound
+            && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink())
+        {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("'{}' is a symbolic link", path.display()),
+            )
+        } else {
+            error
+        }
+    })
+}
+
 pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
     if !path.is_absolute() {
         return Err(refused(format!(
@@ -375,11 +436,12 @@ pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
             path.display()
         )));
     }
-    let canonical = fs::canonicalize(path).map_err(|error| {
-        refused(format!(
+    let canonical = canonicalize(path).map_err(|error| super::Failure {
+        message: format!(
             "{label} '{}' cannot be canonicalized: {error}",
             path.display()
-        ))
+        ),
+        ..io_failure(error)
     })?;
     if canonical != path {
         return Err(refused(format!(
@@ -393,12 +455,13 @@ pub(super) fn require_canonical(path: &Path, label: &str) -> Result<()> {
 
 pub(super) fn check_root_directories(path: &Path) -> Result<()> {
     for directory in path.ancestors().skip(1) {
-        let metadata = fs::symlink_metadata(directory).map_err(|error| {
-            refused(format!(
+        let metadata = fs::symlink_metadata(directory).map_err(|error| super::Failure {
+            message: format!(
                 "AFL cannot inspect ancestor directory '{}' for '{}': {error}",
                 directory.display(),
                 path.display()
-            ))
+            ),
+            ..io_failure(error)
         })?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(refused(format!(
@@ -429,10 +492,8 @@ pub(super) fn require_private_user_dir(path: &Path, label: &str) -> Result<()> {
     #[cfg(not(test))]
     check_root_directories(path)?;
     let metadata = fs::symlink_metadata(path).map_err(|error| {
-        refused(format!(
-            "{label} '{}' cannot be inspected: {error}",
-            path.display()
-        ))
+        let message = format!("{label} '{}' cannot be inspected: {error}", path.display());
+        host_failure(error, message)
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(refused(format!(
@@ -536,19 +597,60 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(refused)?;
-    file.write_all(bytes).map_err(refused)?;
-    file.as_file().sync_all().map_err(refused)?;
-    file.persist_noclobber(path).map_err(refused)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io_failure)?;
+    file.write_all(bytes).map_err(io_failure)?;
+    file.as_file().sync_all().map_err(io_failure)?;
+    file.persist_noclobber(path)
+        .map_err(|error| super::Failure {
+            message: error.to_string(),
+            ..io_failure(error.error)
+        })?;
     File::open(parent)
         .and_then(|directory| directory.sync_all())
-        .map_err(refused)
+        .map_err(io_failure)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    #[test]
+    fn only_expired_trust_is_unavailable() {
+        let expired = trust_verification_failure(approval::Error::Expired);
+        assert!(expired.unavailable);
+        assert_eq!(expired.exit, 3);
+        assert_eq!(expired.message, refused(approval::Error::Expired).message);
+
+        assert!(!trust_verification_failure(approval::Error::Binding).unavailable);
+    }
+
+    #[test]
+    fn host_file_io_failures_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Path::new("/").join(dir.path().file_name().unwrap());
+        assert!(root_file(&missing).unwrap_err().unavailable);
+
+        let path = dir.path().join("missing/file");
+        assert!(write_new(&path, b"bytes").unwrap_err().unavailable);
+
+        let path = dir.path().join("existing");
+        write_new(&path, b"original").unwrap();
+        assert!(write_new(&path, b"replacement").unwrap_err().unavailable);
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_dangling_host_admission_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        assert!(Host::read(Some(&path)).unwrap().is_none());
+
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path).unwrap();
+        let Err(error) = Host::read(Some(&path)) else {
+            panic!("a dangling host admission symlink was taken for a missing file");
+        };
+        assert!(!error.unavailable, "{}", error.message);
+    }
 
     fn sample_env_provider(backend: &str) -> crate::lang::config::Provider {
         crate::lang::config::Provider {

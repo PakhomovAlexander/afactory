@@ -10,6 +10,7 @@ use super::{Error, FrameKey, Result, Store};
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(try_from = "String")]
 pub struct MemoryScopeKey(String);
 
 impl MemoryScopeKey {
@@ -55,6 +56,14 @@ impl MemoryScopeKey {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for MemoryScopeKey {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(value)
     }
 }
 

@@ -52,6 +52,10 @@ pub enum Error {
     Challenge,
     #[error("AFL decision expired")]
     Expired,
+    #[error("AFL decision expired")]
+    PendingExpired,
+    #[error("AFL decision expired")]
+    PendingExpiry(Box<DecisionKey>, i64),
     #[error("AFL decision binding differs from the prepared or current consumer")]
     Binding,
     #[error("AFL secure nonce generation failed")]
@@ -64,6 +68,15 @@ pub enum Error {
     Toml(#[from] toml::de::Error),
     #[error(transparent)]
     Canonical(#[from] af_contracts::canonical_json::CanonicalError),
+}
+
+impl Error {
+    pub(crate) fn at_decision(self, key: &DecisionKey, now_ms: i64) -> Self {
+        match self {
+            Self::PendingExpired => Self::PendingExpiry(Box::new(key.clone()), now_ms),
+            error => error,
+        }
+    }
 }
 
 /// Current host authority for one API call. The revocation set is an additive
@@ -293,6 +306,11 @@ impl PreparedDecision {
         &self.choices
     }
 
+    /// Check this decision's lifetime while `status` is still pending.
+    pub fn check_pending_expiry(&self, status: &DecisionStatus, now_ms: i64) -> Result<()> {
+        check_pending_expiry(status, self.issued_at_ms.0, self.expires_at_ms(), now_ms)
+    }
+
     pub fn expires_at_ms(&self) -> i64 {
         self.preimage.expires_at_ms.0
     }
@@ -417,6 +435,18 @@ impl PreparedDecision {
         self.verify_inner(choice, receipt, run, admission, true)
     }
 
+    /// A clock before the issue time is wrong, so it must not expire a pending decision.
+    pub(crate) fn check_live_expiry(
+        &self,
+        status: &DecisionStatus,
+        sample: &crate::publication::LiveAdmission<'_>,
+    ) -> Result<()> {
+        if *status == DecisionStatus::Pending {
+            self.check_observed_issuance(sample.observed_utc_ms)?;
+        }
+        self.check_pending_expiry(status, sample.now_ms)
+    }
+
     pub(crate) fn check_observed_issuance(&self, observed_utc_ms: i64) -> Result<()> {
         if observed_utc_ms < self.issued_at_ms.0 {
             return Err(Error::Expired);
@@ -424,7 +454,7 @@ impl PreparedDecision {
         Ok(())
     }
 
-    fn verify_inner(
+    pub(crate) fn verify_inner(
         &self,
         choice: &str,
         receipt: &SignedDecision,
@@ -480,6 +510,14 @@ impl PreparedDecision {
                 other => other,
             })?;
         Ok(self.preimage.authorized_choices.contains(choice))
+    }
+
+    pub(crate) fn check_live_quorum(
+        &self,
+        run: &RunContext,
+        admission: &Admission<'_>,
+    ) -> Result<()> {
+        self.check_quorum(admission.trust, &self.eligible(run, admission)?)
     }
 
     fn eligible(&self, run: &RunContext, admission: &Admission<'_>) -> Result<BTreeSet<String>> {
@@ -706,6 +744,15 @@ pub fn prepare(
     prepare_inner(store, spec, admission, admission.now_ms, None, true)
 }
 
+/// As [`prepare`], but it records nothing.
+pub(crate) fn validate(
+    store: &mut Store,
+    spec: &DecisionSpec,
+    admission: &Admission<'_>,
+) -> Result<PreparedDecision> {
+    prepare_inner(store, spec, admission, admission.now_ms, None, false)
+}
+
 pub(crate) fn prepare_relative(
     store: &mut Store,
     mut spec: DecisionSpec,
@@ -808,7 +855,7 @@ fn prepare_inner(
                 return Ok(None);
             };
             let (current, status) = inspect(store, &key)?;
-            proposed.preimage.nonce = key.nonce;
+            proposed.preimage.nonce = key.nonce.clone();
             proposed.issued_at_ms = current.issued_at_ms;
             if let Some(ttl_ms) = ttl_ms {
                 proposed.preimage.expires_at_ms = Int(current
@@ -822,14 +869,19 @@ fn prepare_inner(
             }
             if ttl_ms.is_some() {
                 current.check_consumer(&spec.consumer, &run, admission.trust)?;
-                if status != DecisionStatus::Denied {
-                    current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
+                if status == DecisionStatus::Pending {
+                    current.check_observed_issuance(issued_at_ms)?;
                 }
-                if status == DecisionStatus::Pending
-                    && (issued_at_ms < current.issued_at_ms.0
-                        || admission.now_ms >= current.preimage.expires_at_ms.0)
-                {
-                    return Err(Error::Expired);
+                current
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(&key, admission.now_ms))?;
+                // A structural denial is settled as cancelled, whatever the quorum is now.
+                let structural = matches!(
+                    current.preimage.consumer_binding.op_id.as_str(),
+                    STRUCTURAL_DECISION_OP | afl_ir::ISSUE_GRANT_OP
+                );
+                if status != DecisionStatus::Denied || !structural {
+                    current.check_live_quorum(&run, admission)?;
                 }
             }
             Ok(Some(current))
@@ -837,11 +889,14 @@ fn prepare_inner(
     if let Some(current) = recover(store, prepared.clone())? {
         return Ok(current);
     }
+    if store.checkpoint(&spec.run_id, &spec.frame)?.is_some() {
+        return Err(crate::storage::Error::Conflict("decision checkpoint").into());
+    }
     if spec.expires_at_ms <= admission.now_ms {
         return Err(Error::Expired);
     }
     prepared.check_consumer(&spec.consumer, &run, admission.trust)?;
-    prepared.check_quorum(admission.trust, &prepared.eligible(&run, admission)?)?;
+    prepared.check_live_quorum(&run, admission)?;
     if !record {
         return Ok(prepared);
     }
@@ -855,13 +910,37 @@ fn prepare_inner(
     match store.record_pending_decision(&pending, &canonical(&prepared)?) {
         Ok(()) => Ok(prepared),
         Err(crate::storage::Error::Conflict("current decision")) => {
-            recover(store, prepared)?.ok_or(Error::Binding)
+            if let Some(current) = recover(store, prepared)? {
+                Ok(current)
+            } else if store.checkpoint(&spec.run_id, &spec.frame)?.is_some() {
+                Err(crate::storage::Error::Conflict("decision checkpoint").into())
+            } else {
+                Err(Error::Binding)
+            }
         }
         Err(err) => Err(err.into()),
     }
 }
 
 pub const STRUCTURAL_DECISION_OP: &str = "@std/control@1.decide@1";
+
+/// Check the pending decision's recorded lifetime during workflow advancement.
+pub fn check_pending_expiry(
+    status: &DecisionStatus,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    now_ms: i64,
+) -> Result<()> {
+    if *status == DecisionStatus::Pending {
+        if now_ms < issued_at_ms {
+            return Err(Error::Expired);
+        }
+        if now_ms >= expires_at_ms {
+            return Err(Error::PendingExpired);
+        }
+    }
+    Ok(())
+}
 
 pub fn waiting_decision(store: &Store, run: &str) -> Result<Option<DecisionKey>> {
     Ok(store.waiting_decision(run)?)
@@ -1054,6 +1133,8 @@ fn consume_inner(
     let (prepared, status) = inspect(store, request.key)?;
     let run = requester::read_root_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
+    requester::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
+    prepared.check_pending_expiry(&status, admission.now_ms)?;
     record_verified(
         store,
         &prepared,

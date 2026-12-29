@@ -577,7 +577,9 @@ fn directory(path: &Path) -> Result<std::path::PathBuf, Error> {
     if !path.is_absolute() {
         return Err(Error::InvalidDeclaration);
     }
-    let path = path.canonicalize().map_err(|_| Error::InvalidDeclaration)?;
+    let path = path
+        .canonicalize()
+        .map_err(|_| Error::ConfinementUnavailable)?;
     if !path.is_dir() {
         return Err(Error::InvalidDeclaration);
     }

@@ -504,20 +504,24 @@ fn signed_local_git_refuses_missing_mapping_and_mismatched_patch() {
         b"wrong",
     )
     .unwrap();
-    let (run, failed) = signed_start(&f, &pin, 3);
+    // Nothing was started, so the refusal is final instead of an unknown outcome.
+    let (run, failed) = signed_start(&f, &pin, 1);
     let failed = failed.unwrap();
+    assert_eq!(failed["status"], "failed");
     assert!(
-        failed["error"]
+        failed["reason"]
             .as_str()
             .unwrap()
             .contains("patch bytes differ")
     );
-    assert_eq!(counts(&f, &run), (2, 0, 0, 1));
-    let unknown = f.json(&["resume", &run], 3, None);
-    assert!(unknown["error"].as_str().unwrap().contains("unresolved"));
-    assert_eq!(counts(&f, &run), (2, 0, 0, 1));
+    // The cleanup released the worktree.
+    assert_eq!(counts(&f, &run), (3, 0, 0, 2));
+    let resumed = f.json(&["resume", &run], 1, None);
+    assert_eq!(resumed["status"], "failed");
+    assert_eq!(resumed["reason"], failed["reason"]);
+    assert_eq!(counts(&f, &run), (3, 0, 0, 2));
     repo.assert_intact(&f);
-    eprintln!("AFL_LOCAL_GIT mismatched_patch start_exit=3 resume_exit=3 {failed} {unknown}");
+    eprintln!("AFL_LOCAL_GIT mismatched_patch start_exit=1 resume_exit=1 {failed} {resumed}");
 }
 
 #[test]
@@ -2133,6 +2137,17 @@ fn decide_publication(
     f.json(&args, 3, Some(&receipt(APPROVER, &f.approver)));
     assert!(!gh_state.join("pushes").exists());
     let signed = receipt("principal:maintainer", &SigningKey::from_bytes(&[10; 32]));
+    if choice == "open_pr" {
+        // Another `gh` login must leave the run and its decision pending.
+        fs::write(gh_state.join("login"), "other").unwrap();
+        for (args, vote) in [(&["resume", run][..], None), (&args[..], Some(&signed))] {
+            let output = f.run(args, vote);
+            assert_eq!(output.status.code(), Some(3), "{args:?}: {output:?}");
+            let status = f.json(&["status", run], 0, None);
+            assert_eq!(status["pending_decisions"][0]["step_path"], step);
+        }
+        fs::remove_file(gh_state.join("login")).unwrap();
+    }
     if f.dir
         .path()
         .join("state/afl/stop-after-publication-result")

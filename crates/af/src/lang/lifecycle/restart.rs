@@ -8,7 +8,10 @@ use afl_engine::{
         begin_cutover, begin_inferred_cutover, commit_cutover, enter_reconciling,
         infer_restart_step, recover_migration, verify_committed_migration, verify_migration,
     },
-    reducer::{SourceExecution, execution::AdmittedExecution, reconcile_cutover_effects},
+    reducer::{
+        SourceExecution, execution::AdmittedExecution, is_teardown_failure_frame,
+        reconcile_cutover_effects,
+    },
     storage::{CutoverState, Error as StoreError, MigrationRecord, RunFenceStatus, Store},
 };
 use clap::Args;
@@ -99,37 +102,38 @@ fn random_id(prefix: &str) -> Result<String> {
 }
 
 fn execute(args: &Restart) -> Result<()> {
+    execute_in(args, State::locate(false)?)
+}
+
+fn execute_in(args: &Restart, state: State) -> Result<()> {
     let (source_run_id, explicit_step) = match args.run_id.as_deref() {
         Some(run_id) => (run_id, Some(args.from.as_str())),
         None => (args.from.as_str(), args.step.as_deref()),
     };
 
-    let state = State::locate(false)?;
     let mut store = match &args.store {
         Some(path) => Store::open(path).map_err(refused)?,
         None => state.store(false)?,
     };
-    let host = host::Host::load()?;
     if store.run(source_run_id).map_err(refused)?.is_none() {
         return Err(refused("run was not found"));
     }
-    let (old_context, old_pin) = load_run_pin(
-        &state,
-        &mut store,
-        source_run_id,
-        &host,
-        args.allow_unsafe_local_trust,
-        !args.dry_run,
-    )?;
-    let inputs = run_inputs(&state, &old_context)?;
+    if store
+        .list_checkpoints(source_run_id)
+        .map_err(refused)?
+        .iter()
+        .any(|(frame, _)| is_teardown_failure_frame(frame))
+    {
+        return Err(refused(MigrationError::InvalidCheckpointLineage(
+            "source has a recorded teardown failure".into(),
+        )));
+    }
+    let host = host::Host::load()?;
     let (new_pin_digest, new_pin) =
         load_target_pin(&state, &args.pin, &host, args.allow_unsafe_local_trust)?;
 
-    new_pin
-        .program
-        .validate_bindings(&inputs.values, &new_pin.policy, &new_pin.env)
-        .map_err(refused)?;
-
+    // Refuse a different cutover before the clock of the source run is recorded.
+    let source = approval::recorded_run(&store, source_run_id).map_err(refused)?;
     let recorded = if args.dry_run {
         None
     } else {
@@ -145,7 +149,7 @@ fn execute(args: &Restart) -> Result<()> {
         }
     };
     if let Some(record) = &recorded
-        && (record.old_pin_digest != old_context.pin_digest
+        && (record.old_pin_digest != source.pin_digest
             || record.new_pin_digest != new_pin_digest
             || explicit_step.is_some_and(|step| step != record.from_step))
     {
@@ -153,6 +157,20 @@ fn execute(args: &Restart) -> Result<()> {
             "requested pin or step differs from the recorded migration",
         ));
     }
+
+    let (old_context, old_pin) = load_run_pin(
+        &state,
+        &mut store,
+        source_run_id,
+        &host,
+        args.allow_unsafe_local_trust,
+        !args.dry_run,
+    )?;
+    let inputs = run_inputs(&state, &old_context)?;
+    new_pin
+        .program
+        .validate_bindings(&inputs.values, &new_pin.policy, &new_pin.env)
+        .map_err(refused)?;
 
     let source_execution = BoundExecution::open(&state, &old_context)?;
     let old_pin_bytes = state.get("pin", &old_context.pin_digest)?;
@@ -492,5 +510,112 @@ fn emit_commit(args: &Restart, result: CutoverCommitResult) -> Result<()> {
 fn stop_after(state: &State, marker: &str) {
     if std::fs::remove_file(state.0.join(marker)).is_ok() {
         std::process::exit(99);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use afl_engine::{
+        reducer::{BODY_FAILURE_FRAME, TEARDOWN_FAILURE_FRAME},
+        storage::{FrameKey, RunHeader},
+    };
+
+    #[test]
+    fn restart_refuses_recorded_teardown_failure_without_mutating_the_store() {
+        assert_teardown_restart_refused(
+            TEARDOWN_FAILURE_FRAME,
+            br#"["fk1:cleanup","cleanup trapped",null]"#,
+        );
+    }
+
+    #[test]
+    fn restart_refuses_scoped_teardown_failure_without_mutating_the_store() {
+        assert_teardown_restart_refused("fk1:$teardown/scope/cleanup", b"null");
+    }
+
+    #[test]
+    fn restart_ignores_recorded_main_body_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = State(dir.path().into()).store_path();
+        let run = "run-fixture";
+        let mut store = Store::create(&path).unwrap();
+        let header = RunHeader {
+            pin_digest: digest(b"source pin"),
+            bytes: Vec::new(),
+        };
+        store.record_run(run, &header).unwrap();
+        drop(store);
+
+        let attempts = [false, true].map(|dry_run| Restart {
+            run_id: None,
+            pin: digest(b"target pin"),
+            from: run.into(),
+            step: None,
+            store: None,
+            dry_run,
+            allow_unsafe_local_trust: false,
+            json: true,
+        });
+        let execute = |args: &Restart| execute_in(args, State(dir.path().into())).unwrap_err();
+        let baseline = attempts.each_ref().map(execute);
+
+        let frame = FrameKey::new(BODY_FAILURE_FRAME).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        store
+            .record_checkpoint(run, &frame, br#"["fk1:body","body failed"]"#)
+            .unwrap();
+        drop(store);
+
+        for (args, expected) in attempts.iter().zip(baseline) {
+            let actual = execute(args);
+            assert_eq!(actual.exit, expected.exit);
+            assert_eq!(actual.message, expected.message);
+        }
+    }
+
+    fn assert_teardown_restart_refused(frame: &str, bytes: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let path = state.store_path();
+        let run = "run-fixture";
+        let mut store = Store::create(&path).unwrap();
+        let header = RunHeader {
+            pin_digest: digest(b"source pin"),
+            bytes: Vec::new(),
+        };
+        store.record_run(run, &header).unwrap();
+        let frame = FrameKey::new(frame).unwrap();
+        store.record_checkpoint(run, &frame, bytes).unwrap();
+        drop(store);
+        let before = std::fs::read(&path).unwrap();
+        for dry_run in [false, true] {
+            let args = Restart {
+                run_id: None,
+                pin: digest(b"target pin"),
+                from: run.into(),
+                step: None,
+                store: None,
+                dry_run,
+                allow_unsafe_local_trust: false,
+                json: true,
+            };
+            let error = execute_in(&args, State(dir.path().into())).unwrap_err();
+            assert_eq!(error.exit, 3);
+            assert_eq!(
+                error.message,
+                MigrationError::InvalidCheckpointLineage(
+                    "source has a recorded teardown failure".into(),
+                )
+                .to_string()
+            );
+            // Closing the Store flushes any changes, including migration records.
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let store = Store::open(&path).unwrap();
+            assert!(matches!(
+                store.run_fence_status(run).unwrap(),
+                RunFenceStatus::Unfenced
+            ));
+        }
     }
 }

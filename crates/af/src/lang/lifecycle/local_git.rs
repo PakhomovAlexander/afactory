@@ -20,7 +20,7 @@ use afl_ir::value::ArtifactRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Result, State, digest, digest_name, host, open_regular, refused};
+use super::{Result, State, digest, digest_name, host, io_failure, open_regular, refused};
 
 pub(super) const SNAPSHOT: &str = "@af/git@1.snapshot_repo@1";
 pub(super) const CHECKOUT: &str = "@af/git@1.checkout_worktree@1";
@@ -120,6 +120,8 @@ impl Configuration {
     }
 
     fn overlay(&self, scratch: &Path, base: String, pack: String) -> reducer::Result<Overlay> {
+        let scratch =
+            host::canonicalize(scratch).map_err(|error| binding_error(io_failure(error)))?;
         Ok(Overlay::new(
             OverlayScope {
                 base_tree_ref: pack,
@@ -127,7 +129,7 @@ impl Configuration {
                 changed_paths: self.changed_paths.clone(),
             },
             self.git.clone(),
-            scratch.to_owned(),
+            scratch,
             BTreeMap::new(),
             [],
         )?)
@@ -253,15 +255,20 @@ impl LocalGit<'_> {
         let path = self
             .state
             .object(&self.artifacts().kind("origin"), parsed.digest)?;
-        if !path.exists() {
-            host::write_new(&path, &record)?;
+        if record_exists(&path)? {
+            if read(&path, MAX_TREE)? != record {
+                return Err(refused("conflicting RepoTree origin attestation"));
+            }
+            Ok(())
+        } else {
+            host::write_new(&path, &record)
         }
-        Ok(())
     }
 
     /// Resolve the Store-attested originating run ID for `tree_ref`, distinguishing valid
-    /// attestation, genuine absence, and present-but-invalid attestation/delegation evidence.
-    fn lookup_attested_origin(&self, tree_ref: &str, digest_id: &str) -> OriginLookup {
+    /// attestation, genuine absence, present-but-invalid attestation/delegation evidence,
+    /// and resumable local I/O failures.
+    fn lookup_attested_origin(&self, tree_ref: &str, digest_id: &str) -> Result<OriginLookup> {
         let expected_issuer = format!("local-git:{}", self.repository);
         let validate =
             |bytes: &[u8], expected_run_hash: &str| -> Option<(String, String, String)> {
@@ -291,93 +298,79 @@ impl LocalGit<'_> {
         // 1. Check current run's own origin attestation first.
         let own_hash = digest(self.run.as_bytes());
         let own_hash_hex = own_hash.trim_start_matches("sha256:");
-        let Ok(own_path) = self
+        let own_path = self
             .state
-            .object(&self.artifacts().kind("origin"), digest_id)
-        else {
-            return OriginLookup::Invalid;
-        };
-        match fs::symlink_metadata(&own_path) {
-            Ok(_) => {
-                if parse(tree_ref, TREE, MAX_TREE).is_err() {
-                    return OriginLookup::Invalid;
-                }
-                return match read(&own_path, MAX_TREE)
-                    .ok()
-                    .and_then(|bytes| validate(&bytes, own_hash_hex))
-                {
+            .object(&self.artifacts().kind("origin"), digest_id)?;
+        if record_exists(&own_path)? {
+            if parse(tree_ref, TREE, MAX_TREE).is_err() {
+                return Ok(OriginLookup::Invalid);
+            }
+            return Ok(match read_bounded(&own_path, MAX_TREE)? {
+                Some(bytes) => match validate(&bytes, own_hash_hex) {
                     Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
                         run_id,
                         repo_slug,
                         origin_issuer,
                     },
                     None => OriginLookup::Invalid,
-                };
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return OriginLookup::Invalid,
+                },
+                None => OriginLookup::Invalid,
+            });
         }
         // 2. Check explicit run-scoped parent delegation record (NEVER scan unrelated runs).
-        let Ok(delegation_path) = self
+        let delegation_path = self
             .state
-            .object(&self.artifacts().kind("delegation"), digest_id)
-        else {
-            return OriginLookup::Invalid;
-        };
-        match fs::symlink_metadata(&delegation_path) {
-            Ok(_) => {
-                if parse(tree_ref, TREE, MAX_TREE).is_err() {
-                    return OriginLookup::Invalid;
-                }
-                let Ok(del_bytes) = read(&delegation_path, MAX_TREE) else {
-                    return OriginLookup::Invalid;
-                };
-                let Ok(del) = serde_json::from_slice::<Value>(&del_bytes) else {
-                    return OriginLookup::Invalid;
-                };
-                if del.get("schema").and_then(Value::as_str) != Some("afl/repo-origin-delegation@1")
-                    || del.get("child_run_id").and_then(Value::as_str) != Some(self.run)
-                    || del.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
-                    || del.get("repo_slug").and_then(Value::as_str) != Some(self.repository)
-                    || del.get("origin_issuer").and_then(Value::as_str)
-                        != Some(expected_issuer.as_str())
-                {
-                    return OriginLookup::Invalid;
-                }
-                let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str) else {
-                    return OriginLookup::Invalid;
-                };
-                let origin_run_id = del
-                    .get("origin_run_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(parent_run_id);
-                let origin_artifacts = LocalArtifacts {
-                    state: self.state,
-                    run: origin_run_id,
-                };
-                let origin_hash = digest(origin_run_id.as_bytes());
-                let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
-                let Ok(origin_path) = self
-                    .state
-                    .object(&origin_artifacts.kind("origin"), digest_id)
-                else {
-                    return OriginLookup::Invalid;
-                };
-                match read(&origin_path, MAX_TREE)
-                    .ok()
-                    .and_then(|bytes| validate(&bytes, origin_hash_hex))
-                {
-                    Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
-                        run_id,
-                        repo_slug,
-                        origin_issuer,
-                    },
-                    None => OriginLookup::Invalid,
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => OriginLookup::Absent,
-            Err(_) => OriginLookup::Invalid,
+            .object(&self.artifacts().kind("delegation"), digest_id)?;
+        if !record_exists(&delegation_path)? {
+            return Ok(OriginLookup::Absent);
         }
+        if parse(tree_ref, TREE, MAX_TREE).is_err() {
+            return Ok(OriginLookup::Invalid);
+        }
+        let Some(del_bytes) = read_bounded(&delegation_path, MAX_TREE)? else {
+            return Ok(OriginLookup::Invalid);
+        };
+        let Ok(del) = serde_json::from_slice::<Value>(&del_bytes) else {
+            return Ok(OriginLookup::Invalid);
+        };
+        if del.get("schema").and_then(Value::as_str) != Some("afl/repo-origin-delegation@1")
+            || del.get("child_run_id").and_then(Value::as_str) != Some(self.run)
+            || del.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
+            || del.get("repo_slug").and_then(Value::as_str) != Some(self.repository)
+            || del.get("origin_issuer").and_then(Value::as_str) != Some(expected_issuer.as_str())
+        {
+            return Ok(OriginLookup::Invalid);
+        }
+        let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str) else {
+            return Ok(OriginLookup::Invalid);
+        };
+        let origin_run_id = del
+            .get("origin_run_id")
+            .and_then(Value::as_str)
+            .unwrap_or(parent_run_id);
+        let origin_artifacts = LocalArtifacts {
+            state: self.state,
+            run: origin_run_id,
+        };
+        let origin_hash = digest(origin_run_id.as_bytes());
+        let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
+        let origin_path = self
+            .state
+            .object(&origin_artifacts.kind("origin"), digest_id)?;
+        if !record_exists(&origin_path)? {
+            return Ok(OriginLookup::Invalid);
+        }
+        Ok(match read_bounded(&origin_path, MAX_TREE)? {
+            Some(bytes) => match validate(&bytes, origin_hash_hex) {
+                Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
+                    run_id,
+                    repo_slug,
+                    origin_issuer,
+                },
+                None => OriginLookup::Invalid,
+            },
+            None => OriginLookup::Invalid,
+        })
     }
 
     /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
@@ -385,7 +378,10 @@ impl LocalGit<'_> {
     /// attestation for the exact `tree_ref` and admitted `self.repository`.
     fn resolve_attested_origin(&self, tree_ref: &str) -> reducer::Result<(String, String, String)> {
         let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
-        match self.lookup_attested_origin(tree_ref, parsed.digest) {
+        match self
+            .lookup_attested_origin(tree_ref, parsed.digest)
+            .map_err(binding_error)?
+        {
             OriginLookup::Attested {
                 run_id,
                 repo_slug,
@@ -425,7 +421,7 @@ impl LocalGit<'_> {
             .state
             .object(&child_artifacts.kind("delegation"), parsed.digest)
             .map_err(binding_error)?;
-        if !path.exists() {
+        if !record_exists(&path).map_err(binding_error)? {
             host::write_new(&path, &delegation).map_err(binding_error)?;
         } else if read(&path, MAX_TREE).map_err(binding_error)? != delegation {
             return Err(reducer::Error::Invalid(
@@ -539,27 +535,27 @@ impl LocalGit<'_> {
         &self,
         _name: &str,
         reference: &ArtifactRef<'_>,
-    ) -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
-        let unavailable = |_| af_connector::Error::MountUnavailable;
+        fallback: bool,
+    ) -> reducer::Result<Option<Vec<u8>>> {
         let try_read = |artifacts: LocalArtifacts<'_>,
                         kind: &str,
                         max_bytes: usize|
-         -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
+         -> reducer::Result<Option<Vec<u8>>> {
             let path = self
                 .state
                 .object(&artifacts.kind(kind), reference.digest)
-                .map_err(unavailable)?;
+                .map_err(mount_error)?;
             match fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(_) => Err(af_connector::Error::MountUnavailable),
+                Err(error) => Err(mount_error(io_failure(error))),
                 Ok(_) => {
                     let limit = usize::try_from(reference.size)
                         .ok()
                         .filter(|&limit| limit <= max_bytes)
                         .ok_or(af_connector::Error::MountUnavailable)?;
-                    let bytes = read(&path, limit).map_err(unavailable)?;
+                    let bytes = read(&path, limit).map_err(mount_error)?;
                     if bytes.len() != limit || digest(&bytes) != reference.digest {
-                        return Err(af_connector::Error::MountUnavailable);
+                        return Err(af_connector::Error::MountUnavailable.into());
                     }
                     Ok(Some(bytes))
                 }
@@ -568,7 +564,10 @@ impl LocalGit<'_> {
         match reference.media_type {
             TREE => {
                 let tree_ref = reference.to_string();
-                match self.lookup_attested_origin(&tree_ref, reference.digest) {
+                match self
+                    .lookup_attested_origin(&tree_ref, reference.digest)
+                    .map_err(mount_error)?
+                {
                     OriginLookup::Attested { run_id, .. } => {
                         let owner = LocalArtifacts {
                             state: self.state,
@@ -576,10 +575,12 @@ impl LocalGit<'_> {
                         };
                         match try_read(owner, "tree", MAX_TREE)? {
                             Some(bytes) => Ok(Some(bytes)),
-                            None => Err(af_connector::Error::MountUnavailable),
+                            None => Err(mount_error(io_failure(io::Error::from(
+                                io::ErrorKind::NotFound,
+                            )))),
                         }
                     }
-                    OriginLookup::Invalid => Err(af_connector::Error::MountUnavailable),
+                    OriginLookup::Invalid => Err(af_connector::Error::MountUnavailable.into()),
                     OriginLookup::Absent => {
                         // A same-run tree blob without a valid origin attestation (such as a
                         // benchmark snapshot or a tree whose origin record was removed) must
@@ -587,10 +588,17 @@ impl LocalGit<'_> {
                         let own_tree = self
                             .state
                             .object(&self.artifacts().kind("tree"), reference.digest)
-                            .map_err(unavailable)?;
+                            .map_err(mount_error)?;
                         match fs::symlink_metadata(&own_tree) {
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                            Ok(_) | Err(_) => Err(af_connector::Error::MountUnavailable),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                if fallback {
+                                    Ok(None)
+                                } else {
+                                    Err(mount_error(io_failure(error)))
+                                }
+                            }
+                            Ok(_) => Err(af_connector::Error::MountUnavailable.into()),
+                            Err(error) => Err(mount_error(io_failure(error))),
                         }
                     }
                 }
@@ -601,7 +609,13 @@ impl LocalGit<'_> {
                         return Ok(Some(bytes));
                     }
                 }
-                Ok(None)
+                if fallback {
+                    Ok(None)
+                } else {
+                    Err(mount_error(io_failure(io::Error::from(
+                        io::ErrorKind::NotFound,
+                    ))))
+                }
             }
             _ => Ok(None),
         }
@@ -611,16 +625,28 @@ impl LocalGit<'_> {
         &self,
         reference: &str,
     ) -> reducer::Result<(OverlayTree, Vec<u8>, Vec<u8>, Overlay)> {
-        let owner_run = if self
-            .artifacts()
-            .read_reference("tree", TREE, reference)
-            .is_ok()
-        {
+        let parsed = parse(reference, TREE, MAX_TREE).map_err(binding_error)?;
+        let own_tree = self
+            .state
+            .object(&self.artifacts().kind("tree"), parsed.digest)
+            .map_err(binding_error)?;
+        let owner_run = if record_exists(&own_tree).map_err(binding_error)? {
             self.run.to_owned()
-        } else if let Ok((attested_run, _, _)) = self.resolve_attested_origin(reference) {
-            attested_run
         } else {
-            self.run.to_owned()
+            match self.resolve_attested_origin(reference) {
+                Ok((attested_run, _, _)) => attested_run,
+                Err(error @ reducer::Error::Invalid(_)) => {
+                    let delegation = self
+                        .state
+                        .object(&self.artifacts().kind("delegation"), parsed.digest)
+                        .map_err(binding_error)?;
+                    if record_exists(&delegation).map_err(binding_error)? {
+                        return Err(error);
+                    }
+                    self.run.to_owned()
+                }
+                Err(error) => return Err(error),
+            }
         };
         let artifacts = LocalArtifacts {
             state: self.state,
@@ -649,7 +675,7 @@ impl LocalGit<'_> {
         let kind = match fs::symlink_metadata(full) {
             Ok(_) => "pack",
             Err(error) if error.kind() == io::ErrorKind::NotFound => BENCHMARK_PACK,
-            Err(error) => return Err(binding_error(refused(error))),
+            Err(error) => return Err(binding_error(io_failure(error))),
         };
         let pack = artifacts
             .get(kind, &tree.base_tree_ref, MAX_PACK)
@@ -672,16 +698,16 @@ impl LocalGit<'_> {
         let local = self
             .state
             .object(&self.artifacts().kind("patch"), reference.digest)?;
-        match fs::symlink_metadata(local) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(refused(error)),
+        let missing = match fs::symlink_metadata(local) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => error,
+            Err(error) => return Err(io_failure(error)),
             Ok(_) => return self.artifacts().read_reference("patch", PATCH, value),
-        }
+        };
         let directory = self
             .config
             .patch_directory
             .as_ref()
-            .ok_or_else(|| refused("no AFL local patch directory is configured"))?;
+            .ok_or_else(|| io_failure(missing))?;
         check_patch_directory(directory, !cfg!(test))?;
         let bytes = read(&directory.join(digest_name(reference.digest)?), MAX_DIFF)?;
         if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
@@ -701,6 +727,17 @@ impl LocalGit<'_> {
     }
 
     pub(super) fn implementer_source(
+        &self,
+        binding: SourceBinding<'_>,
+        limit: usize,
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> reducer::Result<Value> {
+        self.implementer_source_inner(binding, limit, deadline, call)
+            .map_err(super::provider::context::not_dispatched)
+    }
+
+    fn implementer_source_inner(
         &self,
         binding: SourceBinding<'_>,
         limit: usize,
@@ -854,8 +891,11 @@ impl LocalGit<'_> {
             ));
         }
         verify_program(&self.config.git).map_err(binding_error)?;
-        fs::create_dir_all(target_dir).map_err(|_| {
-            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir")
+        fs::create_dir_all(target_dir).map_err(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory => reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: repo mount path is occupied by another entry",
+            ),
+            _ => host_io_error("E_FILESYSTEM_MOUNT_ERROR: cannot create repo mount dir"),
         })?;
         let run_git_env = |args: &[&str],
                            stdin_bytes: Option<&[u8]>,
@@ -880,10 +920,21 @@ impl LocalGit<'_> {
                 Some(cancellation),
                 MAX_PACK,
             );
-            if !out.status.is_ok_and(|s| s.success()) || out.truncation.is_truncated() {
-                return Err(reducer::Error::Invalid(
-                    "E_FILESYSTEM_MOUNT_ERROR: sanitized git materialization command failed",
-                ));
+            let message = "E_FILESYSTEM_MOUNT_ERROR: sanitized git materialization command failed";
+            let status = out.status.map_err(|_| host_io_error(message))?;
+            if out.truncation.is_truncated() {
+                return Err(reducer::Error::Invalid(message));
+            }
+            if !status.success() {
+                // `git apply` exits with 1 if the patch does not fit. Any other failure, such as
+                // a full disk, says nothing about the sealed input, whose digest is checked.
+                return Err(
+                    if args.first() == Some(&"apply") && status.code() == Some(1) {
+                        reducer::Error::Invalid(message)
+                    } else {
+                        host_io_error(message)
+                    },
+                );
             }
             Ok(out.stdout)
         };
@@ -904,7 +955,7 @@ impl LocalGit<'_> {
                 shallow_text.push('\n');
             }
             fs::write(target_dir.join(".git/shallow"), shallow_text).map_err(|_| {
-                reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: failed to write .git/shallow")
+                host_io_error("E_FILESYSTEM_MOUNT_ERROR: failed to write .git/shallow")
             })?;
         }
         // Verify declared history bound and exact permitted Git object closure before exposing.
@@ -1178,19 +1229,36 @@ impl LocalGit<'_> {
         }
         // Delete any hooks and synthesize minimal .git/config exclusively from trusted constants.
         let hooks_dir = target_dir.join(".git/hooks");
-        if hooks_dir.is_dir() {
-            let _ = fs::remove_dir_all(&hooks_dir);
+        match fs::metadata(&hooks_dir) {
+            Ok(metadata) if metadata.is_dir() => {
+                fs::remove_dir_all(&hooks_dir).map_err(|error| binding_error(io_failure(error)))?;
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(binding_error(io_failure(error)));
+            }
+            _ => {}
         }
         let minimal_config = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tpager = cat\n[protocol \"file\"]\n\tallow = never\n[submodule]\n\trecurse = false\n";
         fs::write(target_dir.join(".git/config"), minimal_config).map_err(|_| {
-            reducer::Error::Invalid("E_FILESYSTEM_MOUNT_ERROR: failed to synthesize .git/config")
+            host_io_error("E_FILESYSTEM_MOUNT_ERROR: failed to synthesize .git/config")
         })?;
         Ok(())
     }
 
-    fn snapshot_repo(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
+    fn snapshot_repo(
+        &self,
+        call: &Call<'_>,
+        deadline: Instant,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         let repository = &self.config.repository;
-        canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
+        canonical(repository).map_err(|error| {
+            if error.unavailable {
+                host_io_error("local repository path")
+            } else {
+                reducer::Error::Invalid("local repository path")
+            }
+        })?;
         let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
         let branch = call.arguments.get("branch").and_then(Value::as_str);
         let req_commit = call.arguments.get("commit_sha").and_then(Value::as_str);
@@ -1223,6 +1291,7 @@ impl LocalGit<'_> {
         }
         let repo_slug = Some(self.repository.to_owned());
         let origin_issuer = Some(format!("local-git:{}", self.repository));
+        *started = true;
         let (commit_sha, git_tree_sha, shallow_roots, pack) = source
             .capture_repo_snapshot(
                 &self.config.git,
@@ -1269,14 +1338,28 @@ impl LocalGit<'_> {
         }))
     }
 
-    fn checkout(&self, call: &Call<'_>, deadline: Instant) -> reducer::Result<Value> {
+    fn checkout(
+        &self,
+        call: &Call<'_>,
+        deadline: Instant,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         let repository = &self.config.repository;
-        canonical(repository).map_err(|_| reducer::Error::Invalid("local repository path"))?;
+        canonical(repository).map_err(binding_error)?;
         let source = af_source_git::Repo::open(repository, Path::new("/dev/null"));
+        let branch = field(call, "branch")?;
+        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
+            && req_repo != self.repository
+        {
+            return Err(reducer::Error::Invalid(
+                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
+            ));
+        }
+        *started = true;
         let (base, git_tree_sha, pack) = source
             .capture_branch_pack(
                 &self.config.git,
-                field(call, "branch")?,
+                branch,
                 MAX_PACK,
                 deadline,
                 call.cancellation,
@@ -1290,13 +1373,6 @@ impl LocalGit<'_> {
             return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
         }
         let pack_id = self.artifacts().put("pack", &pack).map_err(binding_error)?;
-        if let Some(req_repo) = call.arguments.get("repo").and_then(Value::as_str)
-            && req_repo != self.repository
-        {
-            return Err(reducer::Error::Invalid(
-                "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository",
-            ));
-        }
         let repo_slug = Some(self.repository.to_owned());
         let origin_issuer = Some(format!("local-git:{}", self.repository));
         let tree = OverlayTree {
@@ -1335,7 +1411,7 @@ impl LocalGit<'_> {
         )
     }
 
-    fn execute(&self, call: &Call<'_>) -> reducer::Result<Value> {
+    fn execute(&self, call: &Call<'_>, started: &mut bool) -> reducer::Result<Value> {
         self.authorize(call)?;
         let deadline = Instant::now()
             .checked_add(call.timeout)
@@ -1344,11 +1420,11 @@ impl LocalGit<'_> {
         match call.operation {
             SNAPSHOT => {
                 verify_program(&self.config.git).map_err(binding_error)?;
-                self.snapshot_repo(call, deadline)
+                self.snapshot_repo(call, deadline, started)
             }
             CHECKOUT => {
                 verify_program(&self.config.git).map_err(binding_error)?;
-                self.checkout(call, deadline)
+                self.checkout(call, deadline, started)
             }
             SEAL => {
                 let patch = self
@@ -1362,6 +1438,7 @@ impl LocalGit<'_> {
                     ));
                 }
                 verify_program(&self.config.git).map_err(binding_error)?;
+                *started = true;
                 let (mut tree, diff) = overlay.snapshot(
                     pack,
                     Some((&parent, &diff)),
@@ -1383,11 +1460,12 @@ impl LocalGit<'_> {
                     "diff_ref": diff_ref, "diff_digest": tree.diff_ref,
                     "changed_paths": publication_paths(&tree)}))
             }
-            CHECK => self.check(
+            CHECK => self.run_check(
                 field(call, "tree_ref")?,
                 field(call, "profile")?,
                 deadline,
                 call,
+                started,
             ),
             RELEASE => {
                 let bytes = self
@@ -1416,6 +1494,17 @@ impl LocalGit<'_> {
         deadline: Instant,
         call: &Call<'_>,
     ) -> reducer::Result<Value> {
+        self.run_check(tree_ref, profile_name, deadline, call, &mut false)
+    }
+
+    fn run_check(
+        &self,
+        tree_ref: &str,
+        profile_name: &str,
+        deadline: Instant,
+        call: &Call<'_>,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         let (tree, diff, pack, overlay) = self.load_tree(tree_ref)?;
         let profile = self
             .config
@@ -1431,6 +1520,7 @@ impl LocalGit<'_> {
             #[cfg(not(test))]
             host::check_root_directories(&vendor.join("artifact")).map_err(binding_error)?;
         }
+        *started = true;
         let check =
             overlay.check_snapshot(pack, &tree, &diff, profile, deadline, call.cancellation)?;
         if !check.complete {
@@ -1471,7 +1561,9 @@ impl LocalGit<'_> {
             return Err(reducer::Error::Invalid("publication snapshot binding"));
         }
         verify_program(&self.config.git).map_err(binding_error)?;
-        Ok(overlay.snapshot_repository(pack, &tree, &diff, deadline, call.cancellation)?)
+        overlay
+            .snapshot_repository(pack, &tree, &diff, deadline, call.cancellation)
+            .map_err(publication_snapshot_error)
     }
 
     fn receipt(&self, effect: &EffectRequest) -> Result<PathBuf> {
@@ -1494,6 +1586,18 @@ enum OriginLookup {
     },
     Absent,
     Invalid,
+}
+
+fn publication_snapshot_error(error: af_connector::Error) -> reducer::Error {
+    match error {
+        af_connector::Error::TimedOut => reducer::Error::Deadline,
+        af_connector::Error::Cancelled
+        | af_connector::Error::AgentFailed
+        | af_connector::Error::ConfinementUnavailable => {
+            reducer::Error::HostUnavailable(error.to_string())
+        }
+        error => reducer::Error::Connector(error),
+    }
 }
 
 pub(super) struct LocalArtifacts<'a> {
@@ -1530,8 +1634,12 @@ impl LocalArtifacts<'_> {
         let path = self.state.object(&self.kind(kind), &id)?;
         match host::write_new(&path, bytes) {
             Ok(()) => Ok(id),
-            Err(_) if read(&path, bytes.len()).is_ok_and(|saved| saved == bytes) => Ok(id),
-            Err(error) => Err(error),
+            Err(error) => match read(&path, bytes.len()) {
+                Ok(saved) if saved == bytes => Ok(id),
+                Ok(_) => Err(refused("AFL local artifact digest mismatch")),
+                Err(check) if !check.unavailable => Err(check),
+                Err(_) => Err(error),
+            },
         }
     }
 
@@ -1680,9 +1788,22 @@ pub(super) fn snapshot_descriptor(tree: &OverlayTree) -> Result<SnapshotDescript
 
 impl Adapter for LocalGit<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
-        let value = self.execute(call)?;
-        let receipt = self.receipt(effect).map_err(binding_error)?;
-        host::write_new(&receipt, &serde_json::to_vec(&value)?).map_err(binding_error)?;
+        let mut started = false;
+        let (value, receipt, bytes) = self
+            .execute(call, &mut started)
+            .and_then(|value| {
+                let receipt = self.receipt(effect).map_err(binding_error)?;
+                let bytes = serde_json::to_vec(&value)?;
+                Ok((value, receipt, bytes))
+            })
+            .map_err(|error| {
+                if started {
+                    error
+                } else {
+                    reducer::Error::NotDispatched(Box::new(error))
+                }
+            })?;
+        host::write_new(&receipt, &bytes).map_err(binding_error)?;
         #[cfg(test)]
         if [
             (SEAL, "stop-after-local-seal"),
@@ -1701,9 +1822,7 @@ impl Adapter for LocalGit<'_> {
         let path = self.receipt(effect).map_err(binding_error)?;
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Observation::Unknown),
-            Err(_) => Err(reducer::Error::Invalid(
-                "AFL local effect receipt is unavailable",
-            )),
+            Err(error) => Err(binding_error(io_failure(error))),
             Ok(_) => {
                 let bytes = read(&path, MAX_RECEIPT).map_err(binding_error)?;
                 Ok(Observation::Completed(serde_json::from_slice(&bytes)?))
@@ -1713,7 +1832,19 @@ impl Adapter for LocalGit<'_> {
 }
 
 pub(super) fn binding_error(error: super::Failure) -> reducer::Error {
-    reducer::Error::Reference(error.message)
+    super::failure(error)
+}
+
+pub(super) fn mount_error(error: super::Failure) -> reducer::Error {
+    if error.unavailable {
+        reducer::Error::HostUnavailable(format!("MountUnavailable: {error:?}"))
+    } else {
+        af_connector::Error::MountUnavailable.into()
+    }
+}
+
+fn host_io_error(message: &'static str) -> reducer::Error {
+    binding_error(io_failure(io::Error::other(message)))
 }
 
 pub(super) fn publication_paths(tree: &OverlayTree) -> Vec<String> {
@@ -1739,16 +1870,33 @@ fn parse<'a>(value: &'a str, media: &str, limit: usize) -> Result<ArtifactRef<'a
         .ok_or_else(|| refused("invalid AFL local artifact reference"))
 }
 
+fn record_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_failure(error)),
+    }
+}
+
+fn read_optional_record(path: &Path) -> Result<Option<Vec<u8>>> {
+    if record_exists(path)? {
+        read_bounded(path, MAX_TREE)
+    } else {
+        Ok(None)
+    }
+}
+
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_bounded(path, limit)?.ok_or_else(|| refused("AFL local artifact exceeds its size limit"))
+}
+
+fn read_bounded(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     open_regular(path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(refused)?;
-    if bytes.len() > limit {
-        return Err(refused("AFL local artifact exceeds its size limit"));
-    }
-    Ok(bytes)
+        .map_err(io_failure)?;
+    Ok((bytes.len() <= limit).then_some(bytes))
 }
 
 fn canonical(path: &Path) -> Result<()> {
@@ -2463,7 +2611,7 @@ fn verify_program_with_ownership(program: &Path, enforce_root_ownership: bool) -
     if enforce_root_ownership {
         host::check_root_directories(program)?;
     }
-    let metadata = open_regular(program)?.metadata().map_err(refused)?;
+    let metadata = open_regular(program)?.metadata().map_err(io_failure)?;
     if enforce_root_ownership && metadata.uid() != 0 {
         return Err(refused(format!(
             "AFL local executable must be host-controlled: '{}' is owned by uid {}, expected uid 0",
@@ -2656,7 +2804,10 @@ mod symlink_graph_tests {
             repository: repo,
             config: Configuration::read_only_git(),
         };
-        assert!(unrelated_git.resolve_attested_origin(&tree_ref).is_err());
+        assert!(matches!(
+            unrelated_git.resolve_attested_origin(&tree_ref),
+            Err(reducer::Error::Invalid(_))
+        ));
         assert!(
             delegate_repo_trees_to_child(&state, unrelated_run, "run-bad", repo, &inputs).is_err()
         );
@@ -3083,7 +3234,7 @@ mod symlink_graph_tests {
 
         // 1. Custom mount names resolve PATCH from diff and patch namespaces.
         assert_eq!(
-            lg.mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap())
+            lg.mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap(), true)
                 .unwrap()
                 .as_deref(),
             Some(diff_bytes.as_slice())
@@ -3091,7 +3242,8 @@ mod symlink_graph_tests {
         assert_eq!(
             lg.mount(
                 "incremental_patch",
-                &ArtifactRef::parse(&patch_ref).unwrap()
+                &ArtifactRef::parse(&patch_ref).unwrap(),
+                true
             )
             .unwrap()
             .as_deref(),
@@ -3108,9 +3260,12 @@ mod symlink_graph_tests {
         assert!(matches!(
             lg.mount(
                 "review_snapshot",
-                &ArtifactRef::parse(&unattested_tree_ref).unwrap()
+                &ArtifactRef::parse(&unattested_tree_ref).unwrap(),
+                true
             ),
-            Err(af_connector::Error::MountUnavailable)
+            Err(reducer::Error::Connector(
+                af_connector::Error::MountUnavailable
+            ))
         ));
 
         // 3. Attested same-run RepoTree mounts cleanly under any custom mount name.
@@ -3131,9 +3286,13 @@ mod symlink_graph_tests {
         let tree_bytes = encode_tree(&tree).unwrap();
         lg.record_origin_attestation(&tree_ref, &tree).unwrap();
         assert_eq!(
-            lg.mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap())
-                .unwrap()
-                .as_deref(),
+            lg.mount(
+                "review_snapshot",
+                &ArtifactRef::parse(&tree_ref).unwrap(),
+                true
+            )
+            .unwrap()
+            .as_deref(),
             Some(tree_bytes.as_slice())
         );
 
@@ -3149,7 +3308,8 @@ mod symlink_graph_tests {
             child
                 .mount(
                     "delegated_snapshot",
-                    &ArtifactRef::parse(&tree_ref).unwrap()
+                    &ArtifactRef::parse(&tree_ref).unwrap(),
+                    true
                 )
                 .unwrap()
                 .as_deref(),
@@ -3164,8 +3324,14 @@ mod symlink_graph_tests {
             config: Configuration::read_only_git(),
         };
         assert!(matches!(
-            wrong_repo.mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap()),
-            Err(af_connector::Error::MountUnavailable)
+            wrong_repo.mount(
+                "review_snapshot",
+                &ArtifactRef::parse(&tree_ref).unwrap(),
+                true
+            ),
+            Err(reducer::Error::Connector(
+                af_connector::Error::MountUnavailable
+            ))
         ));
         let wrong_child_repo = LocalGit {
             state: &state,
@@ -3176,22 +3342,33 @@ mod symlink_graph_tests {
         assert!(matches!(
             wrong_child_repo.mount(
                 "delegated_snapshot",
-                &ArtifactRef::parse(&tree_ref).unwrap()
+                &ArtifactRef::parse(&tree_ref).unwrap(),
+                true
             ),
-            Err(af_connector::Error::MountUnavailable)
+            Err(reducer::Error::Connector(
+                af_connector::Error::MountUnavailable
+            ))
         ));
 
         // 6. Missing PATCH or absent/undelegated TREE returns clean Ok(None) lookup miss.
         let missing_patch = format!("artifact:{}@{PATCH}:5", digest(b"other"));
         assert_eq!(
-            lg.mount("static_patch", &ArtifactRef::parse(&missing_patch).unwrap())
-                .unwrap(),
+            lg.mount(
+                "static_patch",
+                &ArtifactRef::parse(&missing_patch).unwrap(),
+                true
+            )
+            .unwrap(),
             None
         );
         let missing_tree = format!("artifact:{}@{TREE}:12", digest(b"never-stored"));
         assert_eq!(
-            lg.mount("absent_tree", &ArtifactRef::parse(&missing_tree).unwrap())
-                .unwrap(),
+            lg.mount(
+                "absent_tree",
+                &ArtifactRef::parse(&missing_tree).unwrap(),
+                true
+            )
+            .unwrap(),
             None
         );
 
@@ -3203,13 +3380,17 @@ mod symlink_graph_tests {
         };
         assert_eq!(
             other
-                .mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap())
+                .mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap(), true)
                 .unwrap(),
             None
         );
         assert_eq!(
             other
-                .mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap())
+                .mount(
+                    "review_snapshot",
+                    &ArtifactRef::parse(&tree_ref).unwrap(),
+                    true
+                )
                 .unwrap(),
             None
         );
@@ -3222,8 +3403,12 @@ mod symlink_graph_tests {
             digest(b"large-doc")
         );
         assert_eq!(
-            lg.mount("large_notes", &ArtifactRef::parse(&oversized_text).unwrap())
-                .unwrap(),
+            lg.mount(
+                "large_notes",
+                &ArtifactRef::parse(&oversized_text).unwrap(),
+                true
+            )
+            .unwrap(),
             None
         );
         let oversized_markdown = format!(
@@ -3233,7 +3418,8 @@ mod symlink_graph_tests {
         assert_eq!(
             lg.mount(
                 "large_spec",
-                &ArtifactRef::parse(&oversized_markdown).unwrap()
+                &ArtifactRef::parse(&oversized_markdown).unwrap(),
+                true
             )
             .unwrap(),
             None
@@ -3249,12 +3435,16 @@ mod symlink_graph_tests {
         fs::set_permissions(&origin_path, origin_perms).unwrap();
         fs::write(&origin_path, b"not-json").unwrap();
         assert!(matches!(
-            lg.mount("review_snapshot", &tree_parsed),
-            Err(af_connector::Error::MountUnavailable)
+            lg.mount("review_snapshot", &tree_parsed, true),
+            Err(reducer::Error::Connector(
+                af_connector::Error::MountUnavailable
+            ))
         ));
         assert!(matches!(
-            child.mount("delegated_snapshot", &tree_parsed),
-            Err(af_connector::Error::MountUnavailable)
+            child.mount("delegated_snapshot", &tree_parsed, true),
+            Err(reducer::Error::Connector(
+                af_connector::Error::MountUnavailable
+            ))
         ));
 
         // 9. Tampered PATCH blob fails closed even under custom mount name.
@@ -3267,8 +3457,10 @@ mod symlink_graph_tests {
         fs::set_permissions(&stored_path, perms).unwrap();
         fs::write(&stored_path, vec![b'X'; diff_bytes.len()]).unwrap();
         assert!(matches!(
-            lg.mount("design_patch", &diff_parsed),
-            Err(af_connector::Error::MountUnavailable)
+            lg.mount("design_patch", &diff_parsed, true),
+            Err(reducer::Error::Connector(
+                af_connector::Error::MountUnavailable
+            ))
         ));
     }
 
@@ -3372,5 +3564,695 @@ mod symlink_graph_tests {
                 && git_hint.contains("root-owned"),
             "{git_detail} / {git_hint}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_snapshot_errors_preserve_resumability() {
+        use af_connector::Error;
+
+        let error = publication_snapshot_error(Error::TimedOut);
+        assert!(matches!(error, reducer::Error::Deadline));
+        assert!(error.stops_teardown());
+
+        for error in [
+            Error::Cancelled,
+            Error::AgentFailed,
+            Error::ConfinementUnavailable,
+        ] {
+            let message = error.to_string();
+            let error = publication_snapshot_error(error);
+            assert!(matches!(
+                &error,
+                reducer::Error::HostUnavailable(detail) if detail == &message
+            ));
+            assert!(error.stops_teardown());
+        }
+
+        let error = publication_snapshot_error(Error::InvalidResult);
+        assert!(matches!(
+            error,
+            reducer::Error::Connector(Error::InvalidResult)
+        ));
+        assert!(!error.stops_teardown());
+    }
+
+    fn delegation_resumes_with_restored_record(kind: &str, delegated: bool, missing: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().to_path_buf());
+        let tree_digest = digest(b"fixture tree");
+        let tree_ref = format!("artifact:{tree_digest}@{TREE}:12");
+        let origin = LocalGit {
+            state: &state,
+            run: "origin",
+            repository: "owner/repo",
+            config: Configuration::read_only_git(),
+        };
+        let record = serde_json::to_vec(&json!({
+            "schema": "afl/repo-origin-attestation@1",
+            "run_id": origin.run,
+            "tree_ref": tree_ref,
+            "repo_slug": origin.repository,
+            "origin_issuer": format!("local-git:{}", origin.repository),
+        }))
+        .unwrap();
+        let origin_path = state
+            .object(&origin.artifacts().kind("origin"), &tree_digest)
+            .unwrap();
+        host::write_new(&origin_path, &record).unwrap();
+
+        let parent = if delegated {
+            origin
+                .delegate_origin_to_child(&tree_ref, "parent")
+                .unwrap();
+            LocalGit {
+                run: "parent",
+                ..origin
+            }
+        } else {
+            origin
+        };
+        let path = if kind == "delegation" {
+            state
+                .object(&parent.artifacts().kind(kind), &tree_digest)
+                .unwrap()
+        } else {
+            origin_path
+        };
+        let backup = path.with_extension("backup");
+        fs::rename(&path, &backup).unwrap();
+        if !missing {
+            // Opening a socket fails with ENXIO for every user, root included. Bind it through
+            // the directory descriptor, because socket addresses are short.
+            use std::os::fd::AsRawFd as _;
+            let directory = fs::File::open(dir.path()).unwrap();
+            let address = format!("/proc/self/fd/{}/socket", directory.as_raw_fd());
+            std::os::unix::net::UnixListener::bind(address).unwrap();
+            fs::rename(dir.path().join("socket"), &path).unwrap();
+        }
+        assert!(open_regular(&path).unwrap_err().unavailable);
+
+        let delegate = || parent.delegate_origin_to_child(&tree_ref, "child");
+        assert!(matches!(
+            delegate(),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        if !missing {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::rename(&backup, &path).unwrap();
+        delegate().unwrap();
+        let child = LocalGit {
+            run: "child",
+            ..parent
+        };
+        assert_eq!(
+            child.resolve_attested_origin(&tree_ref).unwrap().0,
+            origin.run
+        );
+    }
+
+    #[test]
+    fn unreadable_parent_origin_is_resumable() {
+        delegation_resumes_with_restored_record("origin", false, false);
+    }
+
+    #[test]
+    fn unreadable_parent_delegation_is_resumable() {
+        delegation_resumes_with_restored_record("delegation", true, false);
+    }
+
+    #[test]
+    fn missing_delegated_origin_is_resumable() {
+        delegation_resumes_with_restored_record("origin", true, true);
+    }
+
+    #[test]
+    fn corrupt_delegation_refuses_local_tree_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "owner/repo",
+            state: &state,
+            run: "child",
+        };
+        let tree_digest = digest(b"tree");
+        let tree_ref = format!("artifact:{tree_digest}@{TREE}:4");
+        let path = state
+            .object(&git.artifacts().kind("delegation"), &tree_digest)
+            .unwrap();
+        fs::write(path, b"not JSON").unwrap();
+
+        assert!(matches!(
+            git.load_tree(&tree_ref),
+            Err(reducer::Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn repo_mount_refuses_path_occupied_by_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "owner/repo",
+            state: &state,
+            run: "fixture",
+        };
+        let sha = "a".repeat(40);
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: git.artifacts().put("pack", b"pack").unwrap(),
+            base_sha: sha.clone(),
+            commit_sha: sha.clone(),
+            git_tree_sha: sha,
+            diff_ref: digest(&[]),
+            changed_paths: Vec::new(),
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: Some(git.repository.into()),
+            origin_issuer: Some(format!("local-git:{}", git.repository)),
+        };
+        let (tree_ref, _) = git.artifacts().save_tree(&tree, &[]).unwrap();
+        git.record_origin_attestation(&tree_ref, &tree).unwrap();
+
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        for target in [blocked.join("repo"), blocked] {
+            assert!(matches!(
+                git.materialize_repo_tree(
+                    &tree_ref,
+                    &target,
+                    Instant::now() + std::time::Duration::from_secs(30),
+                    &std::sync::atomic::AtomicBool::new(false),
+                ),
+                Err(reducer::Error::Invalid(
+                    "E_FILESYSTEM_MOUNT_ERROR: repo mount path is occupied by another entry"
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_failed_git_process_is_no_verdict_on_a_repo_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "owner/repo",
+            state: &state,
+            run: "fixture",
+        };
+        let sha = "a".repeat(40);
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: git.artifacts().put("pack", b"pack").unwrap(),
+            base_sha: sha.clone(),
+            commit_sha: sha.clone(),
+            git_tree_sha: sha,
+            diff_ref: digest(&[]),
+            changed_paths: Vec::new(),
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: Some(git.repository.into()),
+            origin_issuer: Some(format!("local-git:{}", git.repository)),
+        };
+        let (tree_ref, _) = git.artifacts().save_tree(&tree, &[]).unwrap();
+        git.record_origin_attestation(&tree_ref, &tree).unwrap();
+
+        // `git init` fails with status 128, as it does on a full disk.
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(".git"), b"no repository").unwrap();
+        assert!(matches!(
+            git.materialize_repo_tree(
+                &tree_ref,
+                &target,
+                Instant::now() + std::time::Duration::from_secs(30),
+                &std::sync::atomic::AtomicBool::new(false),
+            ),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn local_tree_mount_distinguishes_missing_and_changed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let reference = ArtifactRef {
+            digest: &digest(b"tree"),
+            media_type: TREE,
+            size: 4,
+        };
+        let mount = || git.mount("candidate_tree", &reference, false);
+        assert!(matches!(
+            mount(),
+            Err(reducer::Error::HostUnavailable(message)) if message.contains("MountUnavailable")
+        ));
+        let path = state
+            .object(&git.artifacts().kind("tree"), reference.digest)
+            .unwrap();
+        for bytes in [b"Tree".as_slice(), b"tre".as_slice()] {
+            fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                mount(),
+                Err(reducer::Error::Connector(
+                    af_connector::Error::MountUnavailable
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_local_patches_are_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = State(root.clone());
+        let reference = ArtifactRef {
+            digest: &digest(b"patch"),
+            media_type: PATCH,
+            size: 5,
+        };
+        for patch_directory in [None, Some(root.clone())] {
+            let config = Configuration {
+                repository: root.join("repo"),
+                git: root.join("git"),
+                branches: BTreeSet::new(),
+                changed_paths: BTreeSet::new(),
+                patch_directory,
+                profiles: BTreeMap::new(),
+            };
+            let git = LocalGit {
+                config: &config,
+                repository: "local/example",
+                state: &state,
+                run: "fixture",
+            };
+            assert!(matches!(
+                git.patch(&reference.to_string()).map_err(binding_error),
+                Err(reducer::Error::HostUnavailable(_))
+            ));
+            for invalid in [
+                ArtifactRef {
+                    media_type: "application/octet-stream",
+                    ..reference
+                },
+                ArtifactRef {
+                    size: MAX_DIFF as u64 + 1,
+                    ..reference
+                },
+            ] {
+                assert!(matches!(
+                    git.patch(&invalid.to_string()).map_err(binding_error),
+                    Err(reducer::Error::Reference(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn local_git_path_errors_are_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let state = State(blocked.clone());
+        let config = Configuration {
+            repository: blocked.join("repo"),
+            git: blocked.join("git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let reference = ArtifactRef {
+            digest: &digest(b"patch"),
+            media_type: PATCH,
+            size: 5,
+        };
+        assert!(matches!(
+            git.patch(&reference.to_string()).map_err(binding_error),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        let pin = config.declaration("local/example", CHECKOUT).unwrap();
+        let call = Call {
+            workspace_access: None,
+            frame: &afl_engine::storage::FrameKey::new("fk1:checkout").unwrap(),
+            operation: CHECKOUT,
+            arguments: &json!({"branch": "main"}),
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        assert!(matches!(
+            git.checkout(&call, Instant::now() + call.timeout, &mut false),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    fn dispatch_capture_error(
+        root: &Path,
+        repository: &Path,
+        operation: &str,
+        repo: &str,
+    ) -> reducer::Error {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let state = State(root.to_path_buf());
+        let config = Configuration {
+            repository: repository.to_path_buf(),
+            git: Configuration::read_only_git().git().canonicalize().unwrap(),
+            branches: BTreeSet::from(["main".into()]),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let pin = config.declaration(git.repository, operation).unwrap();
+        let arguments = json!({"branch": "main", "repo": repo});
+        let id = digest(operation.as_bytes());
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: id.clone(),
+            },
+            run_id: git.run.into(),
+            frame: FrameKey::new("fk1:capture").unwrap(),
+            idempotency_key: id,
+            consumer: ConsumerBinding {
+                op_id: operation.into(),
+                args_jcs: serde_json::to_vec(&arguments).unwrap(),
+            },
+        };
+        let call = Call {
+            workspace_access: None,
+            frame: &effect.frame,
+            operation,
+            arguments: &arguments,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        git.dispatch(&call, &effect).unwrap_err()
+    }
+
+    #[test]
+    fn snapshot_refuses_symlink_before_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("repo-link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(matches!(
+            dispatch_capture_error(&root, &link, SNAPSHOT, "local/example"),
+            reducer::Error::NotDispatched(source)
+                if matches!(*source, reducer::Error::Invalid("local repository path"))
+                    && !source.stops_teardown()
+        ));
+    }
+
+    #[test]
+    fn missing_snapshot_repository_is_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing");
+        assert!(matches!(
+            dispatch_capture_error(&root, &missing, SNAPSHOT, "local/example"),
+            reducer::Error::NotDispatched(source)
+                if matches!(*source, reducer::Error::HostUnavailable(_)) && source.stops_teardown()
+        ));
+    }
+
+    #[test]
+    fn checkout_refuses_mismatched_repo_before_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(matches!(
+            dispatch_capture_error(&root, &root, CHECKOUT, "other/repo"),
+            reducer::Error::NotDispatched(source)
+                if !source.stops_teardown()
+                    && matches!(
+                        *source,
+                        reducer::Error::Invalid(
+                            "E_INVALID_INPUT: snapshot_repo repo does not match admitted local repository"
+                        )
+                    )
+        ));
+    }
+
+    #[test]
+    fn local_git_dispatch_distinguishes_corrupt_and_unavailable_patches() {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().join("state"));
+        fs::create_dir(&state.0).unwrap();
+        let config = Configuration {
+            repository: dir.path().join("repo"),
+            git: dir.path().join("git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let patch_digest = digest(b"patch");
+        let patch_path = state
+            .object(&git.artifacts().kind("patch"), &patch_digest)
+            .unwrap();
+        fs::write(&patch_path, b"Patch").unwrap();
+        let frame = FrameKey::new("fk1:seal").unwrap();
+        let pin = config.declaration("local/example", SEAL).unwrap();
+        let call = Call {
+            workspace_access: None,
+            frame: &frame,
+            operation: SEAL,
+            arguments: &json!({"patch_ref": format!("artifact:{patch_digest}@text/x-patch:5")}),
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: "seal".into(),
+            },
+            run_id: git.run.into(),
+            frame: frame.clone(),
+            idempotency_key: "seal".into(),
+            consumer: ConsumerBinding {
+                op_id: SEAL.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        assert!(matches!(
+            git.dispatch(&call, &effect),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(&*error, reducer::Error::Reference(message) if message == "AFL local artifact digest mismatch")
+        ));
+
+        fs::remove_file(patch_path).unwrap();
+        fs::remove_dir(&state.0).unwrap();
+        fs::write(&state.0, b"not a directory").unwrap();
+        assert!(matches!(
+            git.dispatch(&call, &effect),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_local_receipt_metadata_is_resumable() {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().join("state"));
+        fs::write(&state.0, b"not a directory").unwrap();
+        let config = Configuration {
+            repository: dir.path().join("repo"),
+            git: dir.path().join("git"),
+            branches: BTreeSet::new(),
+            changed_paths: BTreeSet::new(),
+            patch_directory: None,
+            profiles: BTreeMap::new(),
+        };
+        let git = LocalGit {
+            config: &config,
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let pin = config.declaration("local/example", SEAL).unwrap();
+        let id = digest(b"seal");
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: id.clone(),
+            },
+            run_id: git.run.into(),
+            frame: FrameKey::new("fk1:seal").unwrap(),
+            idempotency_key: id,
+            consumer: ConsumerBinding {
+                op_id: SEAL.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let call = Call {
+            workspace_access: None,
+            frame: &effect.frame,
+            operation: SEAL,
+            arguments: &Value::Null,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let error = fs::symlink_metadata(git.receipt(&effect).unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+        assert!(matches!(
+            git.reconcile(&call, &effect),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn implementer_source_wraps_pre_dispatch_failures_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let git = LocalGit {
+            config: Configuration::read_only_git(),
+            repository: "local/example",
+            state: &state,
+            run: "fixture",
+        };
+        let pin = git.config.declaration(git.repository, CHECK).unwrap();
+        let call = Call {
+            workspace_access: None,
+            frame: &afl_engine::storage::FrameKey::new("fk1:implementer-source").unwrap(),
+            operation: CHECK,
+            arguments: &Value::Null,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: false,
+            result_type: &Value::Null,
+            cancellation: &std::sync::atomic::AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let tree_ref = format!("artifact:{}@{TREE}:4", digest(b"tree"));
+        let source = |tree: &str| {
+            git.implementer_source(
+                SourceBinding {
+                    tree,
+                    base: "",
+                    prior: "",
+                    diff: "",
+                },
+                0,
+                Instant::now(),
+                &call,
+            )
+        };
+        assert!(matches!(
+            source(&tree_ref),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            source("invalid"),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::Reference(_))
+        ));
+    }
+
+    #[test]
+    fn missing_local_artifacts_are_resumable_and_corrupt_artifacts_are_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State(dir.path().into());
+        let artifacts = LocalArtifacts {
+            state: &state,
+            run: "fixture",
+        };
+        let bytes = b"snapshot";
+        let id = digest(bytes);
+        for kind in ["tree", "diff", "pack"] {
+            let get = || artifacts.get(kind, &id, bytes.len()).map_err(binding_error);
+            assert!(matches!(get(), Err(reducer::Error::HostUnavailable(_))));
+            fs::write(
+                state.object(&artifacts.kind(kind), &id).unwrap(),
+                b"changed",
+            )
+            .unwrap();
+            assert!(matches!(get(), Err(reducer::Error::Reference(_))));
+            assert!(matches!(
+                artifacts.put(kind, bytes).map_err(binding_error),
+                Err(reducer::Error::Reference(_))
+            ));
+        }
     }
 }

@@ -55,17 +55,10 @@ impl<'a> RunScope<'a> {
     ) -> Result<Self> {
         let now = match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
             Ok(now) => now,
-            Err(error @ (Error::Deadline | Error::Approval(_))) => {
-                local::cancel_root(
-                    store,
-                    &exec.run.run_id,
-                    "parent deadline or cancellation",
-                    exec.settlement_time()?,
-                    Some(&mut coordinator.borrow_mut()),
-                )?;
+            Err(error) => {
+                exec.settle_root_error(store, coordinator, &error)?;
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
         let mut authority = BTreeSet::new();
         for operation in exec.pin.operations.keys() {
@@ -353,25 +346,27 @@ impl Reducer<'_> {
                     .program
                     .reduce(store, id, child_state, None, Some(&child_exec));
                 // Pending effects must remain reachable through the child handoff.
-                if let Err(
-                    error @ (Error::Store(_)
-                    | Error::Json(_)
-                    | Error::Approval(_)
-                    | Error::PinMismatch
-                    | Error::SubrunCapacity
-                    | Error::Subrun(_)
-                    | Error::UnknownOutcome(_)
-                    | Error::UncertainDispatch { .. }),
-                ) = reduced
-                {
-                    return Err(error);
-                }
+                let reduced = match reduced {
+                    Err(error)
+                        if matches!(error, Error::Subrun(_))
+                            || error.stops_teardown() && !matches!(error, Error::Deadline) =>
+                    {
+                        return Err(error);
+                    }
+                    other => other,
+                };
                 // Recheck cancellation and requester authority before recording the
                 // child's result. The last reducer frame may have started while live.
+                let cancelled = || {
+                    exec.host
+                        .cancellation()
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                };
                 let (settled_at_ms, live) =
                     match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
                         Ok(at) => (at, true),
-                        Err(Error::Deadline) => (exec.settlement_time()?, false),
+                        Err(Error::Deadline) if cancelled() => (exec.settlement_time()?, false),
+                        Err(Error::Deadline) => (exec.record_clock(store)?.0.utc_upper_ms, false),
                         Err(error) => return Err(error),
                     };
                 let deadline = scope
@@ -380,11 +375,8 @@ impl Reducer<'_> {
                     .local_active_deadline(id)
                     .unwrap_or(i64::MAX)
                     .min(record.propagated_deadline_ms);
-                let reduced = if !live || settled_at_ms >= deadline {
-                    Err(Error::Deadline)
-                } else {
-                    reduced
-                };
+                let expired_or_cancelled = settled_at_ms >= deadline || cancelled();
+                let reduced = child_completion(reduced, live, expired_or_cancelled)?;
                 let (terminal, status, outputs, summary) = match reduced {
                     Ok(Outcome::Succeeded(outputs)) => {
                         let summary = serde_json::to_string(&outputs)?;
@@ -449,6 +441,20 @@ impl Reducer<'_> {
     }
 }
 
+fn child_completion(
+    reduced: Result<super::Outcome>,
+    live: bool,
+    expired_or_cancelled: bool,
+) -> Result<Result<super::Outcome>> {
+    if expired_or_cancelled {
+        Ok(Err(Error::Deadline))
+    } else if !live || matches!(reduced, Err(Error::Deadline)) {
+        Err(Error::Deadline)
+    } else {
+        Ok(reduced)
+    }
+}
+
 fn finish(
     store: &mut Store,
     exec: &Execution<'_>,
@@ -474,4 +480,25 @@ fn finish(
             other => other.into(),
         })?;
     effects::bind_result(step, serde_json::to_value(completion.outcome)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_deadline_error_stays_resumable_after_a_live_check() {
+        assert!(matches!(
+            child_completion(Err(Error::Deadline), true, false),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            child_completion(Err(Error::Deadline), false, false),
+            Err(Error::Deadline)
+        ));
+        assert!(matches!(
+            child_completion(Err(Error::Deadline), true, true),
+            Ok(Err(Error::Deadline))
+        ));
+    }
 }

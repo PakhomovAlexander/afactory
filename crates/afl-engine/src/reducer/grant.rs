@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{
-    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, Reducer, Result, State, Step, array,
+    Checkpoint, Control, Error, Journal, Reducer, Result, State, Step, array,
     effects::bindable,
     execution::{
         Adapter, Call, Observation, SuspendInitiateOutcome, SuspendResumeOutcome, recorded_response,
@@ -117,6 +117,10 @@ impl Reducer<'_> {
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
+        let start = journal
+            .as_ref()
+            .map_or((0, 0, 0), Journal::registration_counts);
+        let writes_start = journal.as_ref().and_then(Journal::outbox_counts);
         let args = step.operands;
         let grant_name = string(&args["name"])?;
         let scope_val = self.values(&args["scope"], state)?;
@@ -274,6 +278,16 @@ impl Reducer<'_> {
             }
             _ => return Err(Error::Invalid("grant authority kind")),
         };
+        // The atomic checkpoint must equal the one `frame` writes for this step.
+        let registrations = {
+            let entry = journal
+                .as_ref()
+                .ok_or(Error::Invalid("grant execution journal"))?;
+            Checkpoint {
+                deferred_writes: entry.deferred_writes(writes_start),
+                ..entry.registrations(start)
+            }
+        };
         let Some(Journal {
             store,
             execution: Some(exec),
@@ -282,28 +296,67 @@ impl Reducer<'_> {
         else {
             return Err(Error::Invalid("grant execution journal"));
         };
+        let inspect = |store: &crate::storage::Store,
+                       key: &DecisionKey,
+                       consumer: &Consumer,
+                       admission: &approval::Admission<'_>| {
+            if store
+                .current_decision_key(&key.run_id, &key.frame, &key.step_id)?
+                .as_ref()
+                != Some(key)
+            {
+                // Another process settled this grant, for example by its expiry. Replay that.
+                return Err(if store.checkpoint(&key.run_id, &frame)?.is_some() {
+                    crate::storage::Error::StaleDecision.into()
+                } else {
+                    Error::Invalid("grant receipt is not the current decision")
+                });
+            }
+            let (prepared, status) = approval::inspect(store, key)?;
+            prepared.check_consumer(consumer, &exec.run, admission.trust)?;
+            Ok((prepared, status))
+        };
+        // Ask the host first: its answer must be checked against a later admission.
+        let response = match key.as_ref().zip(consumer.as_ref()) {
+            Some((key, consumer)) => exec.with_admission(store, |store, admission, _| {
+                let (prepared, status) = inspect(store, key, consumer, admission)?;
+                prepared
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(key, admission.now_ms))?;
+                if status != crate::storage::DecisionStatus::Pending {
+                    return Ok(None);
+                }
+                match recorded_response(store, key)? {
+                    Some(response) => Ok(Some(response)),
+                    None => exec.host.decision(&prepared),
+                }
+            })?,
+            None => None,
+        };
         exec.with_admission(store, |store, admission, _| {
             let endorsement = if let Some((key, consumer)) = key.as_ref().zip(consumer.as_ref()) {
-                if store
-                    .current_decision_key(&key.run_id, &key.frame, &key.step_id)?
-                    .as_ref()
-                    != Some(key)
-                {
-                    return Err(Error::Invalid("grant receipt is not the current decision"));
-                }
-                let (prepared, status) = approval::inspect(store, key)?;
-                prepared.check_consumer(consumer, &exec.run, admission.trust)?;
+                let (prepared, status) = inspect(store, key, consumer, admission)?;
+                prepared
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(key, admission.now_ms))?;
                 match status {
                     crate::storage::DecisionStatus::Denied => {
                         return Ok(Control::Cancelled(approval::DECLINED.into()));
                     }
                     crate::storage::DecisionStatus::Pending => {}
+                    // Another process issued this grant while the host was answering.
+                    crate::storage::DecisionStatus::Consumed { effect, .. }
+                        if effect.effect_id == issue_id(&exec.run.run_id, &frame)?
+                            && store.grant(&exec.run.run_id, &frame)?.is_some() =>
+                    {
+                        let bytes = store
+                            .checkpoint(&exec.run.run_id, &frame)?
+                            .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
+                        return Ok(Checkpoint::decode(&bytes)?.control);
+                    }
                     _ => return Err(Error::Invalid("grant decision already settled")),
                 }
-                let Some(response) = (match recorded_response(store, key)? {
-                    Some(response) => Some(response),
-                    None => exec.host.decision(&prepared)?,
-                }) else {
+                let Some(response) = response else {
                     return Err(Error::Waiting(key.clone()));
                 };
                 if bound_choice
@@ -317,11 +370,7 @@ impl Reducer<'_> {
                     return Ok(Control::Cancelled(approval::DECLINED.into()));
                 }
                 let receipt = prepared.verified_receipt(&response.receipt, &exec.run)?;
-                let effect_id = hash(&canonical(&json!([
-                    afl_ir::ISSUE_GRANT_OP,
-                    &exec.run.run_id,
-                    frame.as_str()
-                ]))?);
+                let effect_id = issue_id(&exec.run.run_id, &frame)?;
                 let effect = EffectRequest {
                     key: EffectKey {
                         authority_instance_id: "afl-core".into(),
@@ -351,7 +400,6 @@ impl Reducer<'_> {
                 expires_at_ms,
             };
             let checkpoint = Checkpoint {
-                schema: CHECKPOINT_SCHEMA.into(),
                 control: Control::Bind(json!({
                     "$grant_frame": frame.as_str(),
                     "name": grant_name,
@@ -360,10 +408,8 @@ impl Reducer<'_> {
                     "max_sends": max_sends,
                     "expires_at_ms": expires_at_ms,
                 })),
-                deferred_writes: None,
-                obligations: Vec::new(),
-                drain_hooks: Vec::new(),
-                exit_bench_roots: BTreeMap::new(),
+                // The hooks of the decision request may have registered teardown work.
+                ..registrations
             };
             store.issue_grant(
                 &record,
@@ -414,7 +460,7 @@ impl Reducer<'_> {
             .ok_or(Error::Invalid("grant execution journal"))?
             .store
             .grant(&run_id, &grant_frame)?
-            .ok_or(Error::Invalid("missing persisted grant record"))?;
+            .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
 
         let targets: Vec<String> = serde_json::from_slice(&record.targets_json)?;
         if !targets.iter().any(|t| t == operation) {
@@ -422,7 +468,9 @@ impl Reducer<'_> {
         }
 
         let scope: Value = serde_json::from_slice(&record.scope_jcs)?;
-        let scope_obj = scope.as_object().ok_or(Error::Invalid("grant scope"))?;
+        let scope_obj = scope
+            .as_object()
+            .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
         let args_obj = arguments
             .as_object()
             .ok_or(Error::Invalid("call arguments"))?;
@@ -613,7 +661,7 @@ impl Reducer<'_> {
             let bytes = record
                 .result
                 .as_deref()
-                .ok_or(Error::Invalid("completed suspend_wait result"))?;
+                .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
             let value: Value = serde_json::from_slice(bytes)?;
             let store = &mut journal
                 .as_mut()
@@ -697,10 +745,7 @@ impl Reducer<'_> {
                     Ok(SuspendInitiateOutcome::Suspended) => {}
                     Err(source) => {
                         entry.store.note_unknown(&effect.key)?;
-                        return Err(Error::UncertainDispatch {
-                            frame: call.frame.as_str().into(),
-                            source: Box::new(source),
-                        });
+                        return Err(source.into_dispatch_error(call.frame, true));
                     }
                 }
             } else if identity.reconcile_timeout_ms > 0 {
@@ -869,6 +914,15 @@ fn reconcile_suspend_wait(
                 source: Box::new(source),
             })
     })
+}
+
+/// The identity of the effect that records the use of a grant's approval.
+fn issue_id(run_id: &str, frame: &FrameKey) -> Result<String> {
+    Ok(hash(&canonical(&json!([
+        afl_ir::ISSUE_GRANT_OP,
+        run_id,
+        frame.as_str()
+    ]))?))
 }
 
 #[cfg(test)]

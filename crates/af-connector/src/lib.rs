@@ -112,6 +112,11 @@ impl Connector {
         self.subprocess.validate_arguments(operation, value)
     }
 
+    /// Check before a launch that the arguments fit the one message that carries a call.
+    pub fn check_call_size(&self, operation: &str, arguments: &Value) -> Result<(), Error> {
+        self.subprocess.check_call_size(operation, arguments)
+    }
+
     pub fn validate_result(&self, operation: &str, value: &Value) -> Result<(), Error> {
         self.subprocess.validate_result(operation, value)
     }

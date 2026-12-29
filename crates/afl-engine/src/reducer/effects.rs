@@ -7,15 +7,15 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, Reducer, Result, SourceExecution,
-    State, Step, array,
+    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, RECORDED_SHAPE, Reducer, Result,
+    SourceExecution, State, Step, array,
     execution::{
         AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, ExecutionPolicy,
         Host, Observation, PublicationCall, WatchObservation, builtin_bench, builtin_review,
         capture_memory_snapshots, memory_snapshot_digest, recorded_response,
     },
     monitor::{MonitorWait, poll_is_due, retry_poll_at},
-    string,
+    recorded_text, string,
 };
 use crate::{
     approval::{
@@ -25,8 +25,8 @@ use crate::{
     migration::verify::resolve_frame,
     publication::{self, PublicationTiming},
     storage::{
-        AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey,
-        MemoryScopeKey, MigrationRecord, MonitorEpochState, Reservation, Store,
+        AttemptBudget, ConsumerBinding, DecisionStatus, EffectKey, EffectRequest, EffectState,
+        FrameKey, MemoryScopeKey, MigrationRecord, MonitorEpochState, Reservation, Store,
     },
 };
 
@@ -317,7 +317,12 @@ impl Reducer<'_> {
             obj.insert("_root_suite_frame".into(), Value::String(root));
         }
         if publication::owns_effect(&run.pin_digest, effect) {
-            return check_publication_arguments(step, &frame, &arguments, effect);
+            if frame != effect.frame {
+                return Err(Error::Invalid(
+                    "publication arguments differ from pinned source call",
+                ));
+            }
+            return check_publication_arguments(step, &arguments, &effect.consumer);
         }
         bind_invocation_filesystem_trust(step, state, &mut arguments)?;
         verify_filesystem_bindings(&arguments, state)?;
@@ -800,27 +805,23 @@ fn verify_filesystem_bindings(arguments: &Value, state: &State) -> Result<()> {
 
 fn check_publication_arguments(
     step: Step<'_>,
-    frame: &FrameKey,
     arguments: &Value,
-    effect: &EffectRequest,
+    consumer: &ConsumerBinding,
 ) -> Result<()> {
     let invalid = Error::Invalid("publication arguments differ from pinned source call");
-    let stored: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+    let stored: Value = serde_json::from_slice(&consumer.args_jcs)?;
     let fields = step.operands["args"]
         .as_object()
         .ok_or(Error::Invalid("compiled publication argument types"))?;
-    if frame != &effect.frame || step.operands["operation"] != effect.consumer.op_id {
+    if step.operands["operation"] != consumer.op_id {
         return Err(invalid);
     }
     let original = stored["business_args"]
         .as_object()
-        .ok_or(Error::Invalid("recorded publication arguments"))?;
+        .ok_or(Error::Invalid(RECORDED_SHAPE))?;
     for (name, field) in fields {
         let value = &arguments[name];
-        if name == "review_summary"
-            && effect.consumer.op_id == publication::MERGE
-            && value.is_null()
-        {
+        if name == "review_summary" && consumer.op_id == publication::MERGE && value.is_null() {
             continue;
         }
         let ty = field.get("ty").unwrap_or(&field["type"]);
@@ -837,7 +838,7 @@ fn check_publication_arguments(
     if original.keys().any(|name| {
         !(fields.contains_key(name)
             || matches!(name.as_str(), "protected_paths" | "sponsors")
-            || name == "pr_body_digest" && effect.consumer.op_id == publication::MERGE)
+            || name == "pr_body_digest" && consumer.op_id == publication::MERGE)
     }) {
         return Err(invalid);
     }
@@ -923,6 +924,7 @@ pub(crate) fn read_call_checkpoint(bytes: &[u8]) -> Result<Value> {
     if checkpoint.deferred_writes.is_none()
         && checkpoint.drain_hooks.is_empty()
         && checkpoint.obligations.is_empty()
+        && checkpoint.cleanups.is_empty()
         && let Control::Bind(value) = checkpoint.control
     {
         return Ok(value);
@@ -938,6 +940,7 @@ fn effect_checkpoint(step: Step<'_>, value: Value) -> Result<Vec<u8>> {
         drain_hooks: Vec::new(),
         obligations: Vec::new(),
         exit_bench_roots: std::collections::BTreeMap::new(),
+        cleanups: Vec::new(),
     })?)
 }
 
@@ -961,14 +964,15 @@ fn recorded_arguments(value: &Value) -> Result<Value> {
             {
                 return match tag.as_str() {
                     "$i64" | "$dur_ms" | "$ts_ms" => {
-                        Ok(json!(string(value)?.parse::<i64>().map_err(|_| {
-                            Error::Invalid("recorded integer argument")
-                        })?))
+                        let number = recorded_text(value)?
+                            .parse::<i64>()
+                            .map_err(|_| Error::Invalid(RECORDED_SHAPE))?;
+                        Ok(json!(number))
                     }
                     "$ident" | "$principal" | "$digest" | "$uri" | "$artifact_ref" => {
-                        Ok(json!(string(value)?))
+                        Ok(json!(recorded_text(value)?))
                     }
-                    _ => Err(Error::Invalid("recorded argument type")),
+                    _ => Err(Error::Invalid(RECORDED_SHAPE)),
                 };
             }
             Ok(Value::Object(
@@ -1251,8 +1255,15 @@ impl Reducer<'_> {
                 memory_snapshots: Vec::new(),
             },
         };
-        match exec.with_admission(store, |_, admission, _| {
-            Ok(approval::check_spec_quorum(&spec, &exec.run, admission)?)
+        match exec.with_admission(store, |store, admission, _| {
+            // Recovery validates the recorded binding and expiry before checking quorum.
+            if store
+                .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+                .is_none()
+            {
+                approval::check_spec_quorum(&spec, &exec.run, admission)?;
+            }
+            Ok(())
         }) {
             Ok(()) => {}
             Err(Error::Approval(approval::Error::Unsatisfiable)) => {
@@ -1351,25 +1362,55 @@ impl Reducer<'_> {
             return Err(Error::Invalid("decision execution journal"));
         };
         let key = prepared.key()?;
-        let Some(response) = (match recorded_response(store, &key)? {
+        let response = match recorded_response(store, &key)? {
             Some(response) => Some(response),
             None => exec.host.decision(&prepared)?,
-        }) else {
-            return Err(Error::Waiting(key));
         };
         exec.with_admission(store, |store, admission, _| {
-            let approved =
-                prepared.verify(&response.choice, &response.receipt, &exec.run, admission)?;
-            if !approved {
+            let (_, status) = approval::inspect(store, &key)?;
+            if status == DecisionStatus::Revoked {
+                return Err(Error::Waiting(key));
+            }
+            prepared
+                .check_pending_expiry(&status, admission.now_ms)
+                .map_err(|error| error.at_decision(&key, admission.now_ms))?;
+            let settled = matches!(
+                status,
+                DecisionStatus::Consumed { .. } | DecisionStatus::Denied
+            );
+            // Preparation skips the quorum check for a recorded denial.
+            if status == DecisionStatus::Denied {
+                match prepared.check_live_quorum(&exec.run, admission) {
+                    Err(approval::Error::Unsatisfiable) => {
+                        return Ok(super::decision::unsatisfiable());
+                    }
+                    result => result?,
+                }
+            }
+            let response = if settled {
+                recorded_response(store, &key)?
+            } else {
+                response
+            };
+            let Some(response) = response else {
+                return Err(Error::Waiting(key));
+            };
+            let approved = prepared.verify_inner(
+                &response.choice,
+                &response.receipt,
+                &exec.run,
+                admission,
+                !matches!(status, DecisionStatus::Consumed { .. }),
+            )?;
+            if !approved && !settled {
                 let signed = canonical(&response.receipt)?;
                 store.deny_decision(&key, admission.now_ms, &signed)?;
             }
-            Ok(())
-        })?;
-        Ok(Control::Bind(json!({
-            "choice": response.choice,
-            "$nonce": key.nonce,
-        })))
+            Ok(Control::Bind(json!({
+                "choice": response.choice,
+                "$nonce": key.nonce,
+            })))
+        })
     }
 
     pub(super) fn effect(
@@ -1380,17 +1421,43 @@ impl Reducer<'_> {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
-        if operation == crate::subrun::SUBRUN_OP_ID {
-            return self.spawn_subrun(step, state, journal);
-        }
-        if journal.as_ref().is_none_or(|j| j.execution.is_none()) {
-            return Err(Error::AdapterUnavailable(operation.into()));
-        }
         let mut nested = state.clone();
-        if let Some(exit) = self.call_state(ops, step, &mut nested, journal)? {
+        if operation != crate::subrun::SUBRUN_OP_ID
+            && journal.as_ref().is_some_and(|j| j.execution.is_some())
+            && let Some(exit) = self.call_state(ops, step, &mut nested, journal)?
+        {
             return Ok(exit);
         }
 
+        let frame = state.frame(step.path)?;
+        if let Some(entry) = journal.as_ref() {
+            entry.replay_body_failure(&frame)?;
+        }
+        let registrations = journal.as_ref().map(Journal::registration_counts);
+        let result = if operation == crate::subrun::SUBRUN_OP_ID {
+            self.spawn_subrun(step, state, journal)
+        } else {
+            self.execute_call(ops, step, state, nested, frame.clone(), journal)
+        };
+        // Let hooks restore their teardown work when the failed call is replayed.
+        if let Some(entry) = journal
+            && registrations == Some(entry.registration_counts())
+        {
+            entry.record_body_failure(frame, &result);
+        }
+        result
+    }
+
+    fn execute_call(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        nested: State,
+        frame: FrameKey,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let operation = string(&step.operands["operation"])?;
         let Some(Journal {
             store,
             execution: Some(exec),
@@ -1400,7 +1467,6 @@ impl Reducer<'_> {
         else {
             return Err(Error::AdapterUnavailable(operation.into()));
         };
-        let frame = state.frame(step.path)?;
         let mut arguments = self.values(&step.operands["args"], &nested)?;
         bind_invocation_filesystem_trust(step, &nested, &mut arguments)?;
         if (operation == super::bench::RUN_PATCH || operation == super::bench::EVALUATE_DELTA)
@@ -1455,6 +1521,7 @@ impl Reducer<'_> {
             .transpose()?;
         let has_grant = !step.operands["grant"].is_null();
         let endorsed = &step.operands["endorse_with"];
+        let mut missing_endorsement = None;
         let endorsement = if endorsed.is_null() {
             if call.pin.kind == DispatchKind::RemoteMutation && !has_grant {
                 return Err(Error::Invalid("remote mutation requires signed approval"));
@@ -1463,26 +1530,65 @@ impl Reducer<'_> {
         } else {
             let path = string(&endorsed["ref"])?;
             let value = self.eval(endorsed, &nested)?;
-            let key = DecisionKey {
-                run_id: exec.run.run_id.clone(),
-                frame: state.frame(path)?,
-                step_id: path
-                    .rsplit('/')
-                    .next()
-                    .ok_or(Error::Invalid("decision step"))?
-                    .into(),
-                nonce: string(&value["$nonce"])?.into(),
-            };
+            let key = super::decision::bound_key(&exec.run.run_id, path, state, &value)?;
             let (prepared, _) = approval::inspect(store, &key)?;
             let response = match recorded_response(store, &key)? {
                 Some(response) => Some(response),
-                None => exec.host.decision(&prepared)?,
+                None => {
+                    let response = exec.host.decision(&prepared);
+                    if store.checkpoint(&exec.run.run_id, &frame)?.is_some() {
+                        // The frame will replay the committed transition and registrations.
+                        return Err(Error::DecisionRequired(path.into()));
+                    }
+                    response?
+                }
+            };
+            if let Some(response) = response {
+                if value["choice"] != response.choice {
+                    return Err(Error::Invalid("decision choice changed"));
+                }
+                Some((key, response))
+            } else if let (Some(sink), Some(deadline)) = (publication, publication_deadline) {
+                let (pending, status) = store.decision(&key)?.ok_or(approval::Error::Binding)?;
+                if status == DecisionStatus::Pending {
+                    let choice = match operation {
+                        publication::OPEN => "open_pr",
+                        publication::MERGE => "merge",
+                        _ => return Err(approval::Error::Binding.into()),
+                    };
+                    if value["choice"] != choice {
+                        return Err(approval::Error::Binding.into());
+                    }
+                    prepared
+                        .signing_bytes(choice)
+                        .map_err(|_| approval::Error::Binding)?;
+                    check_publication_arguments(step, &arguments, &pending.consumer)
+                        .map_err(|_| approval::Error::Binding)?;
+                    let gate = publication_gate(ops, state, &call)?;
+                    let live = timing.sample().map_err(publication_error)?;
+                    sink.check_pending_consumer(&publication::PendingConsumer {
+                        store,
+                        call: PublicationCall {
+                            call: &call,
+                            gate: gate.as_ref(),
+                            timing: &timing,
+                            deadline,
+                        },
+                        prepared: &prepared,
+                        admission: live,
+                    })?;
+                    // The host may have answered slowly, and another process may have voted.
+                    let live = timing.sample().map_err(publication_error)?;
+                    let (_, status) = approval::inspect(store, &key)?;
+                    prepared
+                        .check_live_expiry(&status, &live)
+                        .map_err(|error| error.at_decision(&key, live.now_ms))?;
+                }
+                return Err(Error::DecisionRequired(path.into()));
+            } else {
+                missing_endorsement = Some((key, path, value));
+                None
             }
-            .ok_or_else(|| Error::DecisionRequired(path.into()))?;
-            if value["choice"] != response.choice {
-                return Err(Error::Invalid("decision choice changed"));
-            }
-            Some((key, response))
         };
         let is_suspend_wait = step.operands["timing"]["execution_mode"] == "suspend_wait";
         if is_suspend_wait && call.placement.is_some() {
@@ -1500,34 +1606,41 @@ impl Reducer<'_> {
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
             let gate = publication_gate(ops, state, &call)?;
             let live = timing.sample().map_err(publication_error)?;
-            let value = sink.publish(
-                store,
-                &PublicationCall {
-                    call: &call,
-                    gate: gate.as_ref(),
-                    timing: &timing,
-                    deadline,
-                },
-                publication::Approval {
-                    key,
-                    choice: &response.choice,
-                    signed: &response.receipt,
-                },
-                &live.admission(),
-            )?;
+            let value = sink
+                .publish(
+                    store,
+                    &PublicationCall {
+                        call: &call,
+                        gate: gate.as_ref(),
+                        timing: &timing,
+                        deadline,
+                    },
+                    publication::Approval {
+                        key,
+                        choice: &response.choice,
+                        signed: &response.receipt,
+                    },
+                    &live.admission(),
+                )
+                .map_err(|error| match error {
+                    Error::Approval(error) => error
+                        .at_decision(key, timing.last_now_ms().unwrap_or(live.now_ms))
+                        .into(),
+                    error => error,
+                })?;
             return result(step, &call, value);
         }
-        let adapter = if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
-            None
-        } else {
-            let (adapter, declaration) = exec.host.adapter(&call)?;
+        if missing_endorsement.is_none()
+            && builtin_review(operation).is_none()
+            && builtin_bench(operation).is_none()
+        {
+            let (_, declaration) = exec.host.adapter(&call)?;
             if declaration != call.pin {
                 return Err(Error::Invalid(
                     "live adapter differs from pinned declaration",
                 ));
             }
-            Some(adapter)
-        };
+        }
         let key = operation_key(exec, &frame, operation, call.pin)?;
         let effect_id = key.effect_id.clone();
         let existing_effect = store.effect(&key)?;
@@ -1557,7 +1670,29 @@ impl Reducer<'_> {
         }
         let consumer = consumer(&call, &step.operands["args"], || {
             subject.map_or_else(|| exec.host.git_subject(&call), Ok)
-        })?;
+        });
+        if let Some((key, path, value)) = missing_endorsement {
+            let now_ms = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
+            let (prepared, status) = approval::inspect(store, &key)?;
+            if status == DecisionStatus::Pending {
+                let consumer = consumer.map_err(|error| match error {
+                    Error::Invalid("live Git subject differs from compiled arguments") => {
+                        approval::Error::Binding.into()
+                    }
+                    error => error,
+                })?;
+                prepared.check_consumer(&consumer, &exec.run, exec.host.trust())?;
+                let choice = value["choice"].as_str().ok_or(approval::Error::Binding)?;
+                prepared
+                    .signing_bytes(choice)
+                    .map_err(|_| approval::Error::Binding)?;
+                prepared
+                    .check_pending_expiry(&status, now_ms)
+                    .map_err(|error| error.at_decision(&key, now_ms))?;
+            }
+            return Err(Error::DecisionRequired(path.into()));
+        }
+        let consumer = consumer?;
         let effect = EffectRequest {
             key,
             run_id: exec.run.run_id.clone(),
@@ -1569,7 +1704,6 @@ impl Reducer<'_> {
             attempt: call.pin.ceiling,
             run: exec.run_ceiling,
         };
-        let _ = adapter;
         if has_grant
             && let Some(exit) =
                 self.enforce_grant_for_call(ops, step, &nested, &arguments, &effect, journal)?
@@ -1606,7 +1740,7 @@ impl Reducer<'_> {
             )
             .map_err(|err| match err {
                 approval::Error::Store(err) => Error::Store(err),
-                err => err.into(),
+                err => err.at_decision(key, admission.now_ms).into(),
             })? {
                 approval::Outcome::Approved(reservation) => Ok(reservation),
                 approval::Outcome::Denied => Err(Error::Invalid("decision denied effect")),
@@ -1634,6 +1768,7 @@ impl Reducer<'_> {
         let Some(Journal {
             store,
             execution: Some(exec),
+            in_teardown,
             ..
         }) = journal
         else {
@@ -1749,10 +1884,7 @@ impl Reducer<'_> {
                         } else {
                             store.note_unknown(&effect.key)?;
                         }
-                        return Err(Error::UncertainDispatch {
-                            frame: frame.as_str().into(),
-                            source: Box::new(source),
-                        });
+                        return Err(source.into_dispatch_error(&frame, true));
                     }
                 }
             }
@@ -1780,8 +1912,26 @@ impl Reducer<'_> {
                     Err(source) => {
                         if let Some(usage) = observed_failure_usage(&source) {
                             store.record_provider_failure(&effect.key, usage)?;
+                        } else {
+                            store.note_unknown(&effect.key)?;
                         }
-                        return Err(source);
+                        // An adapter error cannot settle a pending decision.
+                        if source.stops_teardown()
+                            && !matches!(
+                                source,
+                                Error::NotDispatched(_)
+                                    | Error::Approval(
+                                        approval::Error::PendingExpired
+                                            | approval::Error::PendingExpiry(..)
+                                    )
+                            )
+                        {
+                            return Err(source);
+                        }
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(source),
+                        });
                     }
                 }
             }
@@ -1823,13 +1973,14 @@ impl Reducer<'_> {
             }
             _ => Ok(()),
         };
+        let in_teardown = *in_teardown;
         let outcome = validation.and_then(|()| {
             let bytes = canonical(&value)?;
             Ok((bytes, result(step, &call, value)?))
         });
-        drop(pool_lease);
         match outcome {
             Ok((bytes, transition)) => {
+                drop(pool_lease);
                 store.complete_operation(&effect, bytes, usage)?;
                 Ok(transition)
             }
@@ -1838,6 +1989,20 @@ impl Reducer<'_> {
                     store.record_provider_failure(&effect.key, usage)?;
                 } else {
                     store.note_unknown(&effect.key)?;
+                }
+                if adapter.is_some() {
+                    let recorded = store.effect(&effect.key)?;
+                    if let Some((_, EffectState::Completed(bytes))) = recorded {
+                        return result(step, &call, serde_json::from_slice(&bytes)?);
+                    }
+                    if !launch
+                        || in_teardown && matches!(recorded, Some((_, EffectState::Ambiguous)))
+                    {
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(err),
+                        });
+                    }
                 }
                 Err(err)
             }
@@ -2030,9 +2195,9 @@ fn recorded_memory_snapshots(
     let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
     let raw = bound
         .get("memory_snapshots")
-        .ok_or(Error::Invalid("missing reserved memory snapshots"))?;
-    let snapshots: Vec<AgentMemorySnapshot> = serde_json::from_value(raw.clone())
-        .map_err(|_| Error::Invalid("reserved memory snapshots"))?;
+        .ok_or(Error::Invalid(RECORDED_SHAPE))?;
+    let snapshots: Vec<AgentMemorySnapshot> =
+        serde_json::from_value(raw.clone()).map_err(|_| Error::Invalid(RECORDED_SHAPE))?;
     if snapshots.len() != bindings.len() {
         return Err(Error::Invalid("reserved memory snapshot count mismatch"));
     }
@@ -2065,10 +2230,10 @@ fn recorded_git_subject(effect: &EffectRequest) -> Result<approval::GitSubject> 
     let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
     let git = &bound["git"];
     Ok(approval::GitSubject {
-        repository: string(&git["repository"])?.into(),
-        base: string(&git["base"])?.into(),
-        head: string(&git["head"])?.into(),
-        cumulative_diff_digest: string(&git["cumulative_diff_digest"]["$digest"])?.into(),
+        repository: recorded_text(&git["repository"])?.into(),
+        base: recorded_text(&git["base"])?.into(),
+        head: recorded_text(&git["head"])?.into(),
+        cumulative_diff_digest: recorded_text(&git["cumulative_diff_digest"]["$digest"])?.into(),
         changed_paths: serde_json::from_value(git["changed_paths"].clone())?,
     })
 }
@@ -2356,6 +2521,8 @@ fn publication_error(error: publication::Error) -> Error {
     match error {
         publication::Error::Deadline => Error::Deadline,
         publication::Error::Approval(error) => Error::Approval(error),
+        publication::Error::Store(error) => Error::Store(error),
+        publication::Error::Host(error) => *error,
         error => Error::Reference(error.to_string()),
     }
 }
@@ -2365,8 +2532,30 @@ pub(super) fn dispatch_watch_call(
     reducer: &Reducer,
     watch: &Value,
     state: &State,
-    monitor_frame: &FrameKey,
-    epoch: &MonitorEpochState,
+    poll_frame: FrameKey,
+    (monitor_frame, epoch): (&FrameKey, &MonitorEpochState),
+    journal: &mut Journal<'_, '_>,
+    check_retention: impl Fn(i64, u64) -> Result<()>,
+) -> Result<(Value, i64)> {
+    let result = dispatch_watch_attempts(
+        reducer,
+        watch,
+        state,
+        poll_frame.clone(),
+        (monitor_frame, epoch),
+        journal,
+        check_retention,
+    );
+    journal.record_body_failure(poll_frame, &result);
+    result
+}
+
+fn dispatch_watch_attempts(
+    reducer: &Reducer,
+    watch: &Value,
+    state: &State,
+    poll_frame: FrameKey,
+    (monitor_frame, epoch): (&FrameKey, &MonitorEpochState),
     journal: &mut Journal<'_, '_>,
     check_retention: impl Fn(i64, u64) -> Result<()>,
 ) -> Result<(Value, i64)> {
@@ -2399,11 +2588,6 @@ pub(super) fn dispatch_watch_call(
         .ok_or(Error::Invalid("watch timeout"))?;
     let retries = timing["retries"].as_u64().unwrap_or(0);
     let backoff_ms = timing["retry_backoff_ms"].as_u64().unwrap_or(0);
-    let poll_frame = FrameKey::new(format!(
-        "{}#poll@{}",
-        monitor_frame.as_str(),
-        epoch.poll_count
-    ))?;
 
     let arguments = reducer.values(&watch["arguments"], state)?;
     let mut call = Call {
@@ -2531,10 +2715,7 @@ pub(super) fn dispatch_watch_call(
                 },
                 Err(source) => {
                     store.note_unknown(&effect.key)?;
-                    return Err(Error::UncertainDispatch {
-                        frame: poll_frame.as_str().into(),
-                        source: Box::new(source),
-                    });
+                    return Err(source.into_dispatch_error(&poll_frame, dispatch));
                 }
             };
             if usage.is_some_and(|amount| {
@@ -2725,6 +2906,63 @@ mod tests {
         binding["repository"] = json!("local/other");
         request.consumer.args_jcs = canonical(&binding).unwrap();
         assert!(completed_call_value(&opcode, &run, &policy, &request, b"true").is_err());
+    }
+
+    #[test]
+    fn a_recorded_effect_with_an_unsupported_shape_keeps_the_run_resumable() {
+        let request = |bound: Value| EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "agent".into(),
+                effect_id: hash(b"effect"),
+            },
+            run_id: "source".into(),
+            frame: FrameKey::new("fk1:ask").unwrap(),
+            idempotency_key: hash(b"effect"),
+            consumer: crate::storage::ConsumerBinding {
+                op_id: "@std/agent@1.run@1".into(),
+                args_jcs: canonical(&bound).unwrap(),
+            },
+        };
+        for bound in [
+            json!({}),
+            json!({"memory_snapshots": {}}),
+            json!({"memory_snapshots": [{"name": "notes"}]}),
+        ] {
+            let error = recorded_memory_snapshots(&request(bound), &[]).unwrap_err();
+            assert!(error.stops_teardown(), "{error:?}");
+        }
+        let git = json!({
+            "repository": "local/example", "base": "a", "head": "b",
+            "cumulative_diff_digest": {"$digest": "c"}, "changed_paths": [],
+        });
+        recorded_git_subject(&request(json!({"git": git}))).unwrap();
+        for field in ["repository", "cumulative_diff_digest", "changed_paths"] {
+            let mut git = git.clone();
+            git[field] = json!(1);
+            let error = recorded_git_subject(&request(json!({"git": git}))).unwrap_err();
+            assert!(error.stops_teardown(), "{field}: {error:?}");
+        }
+        for argument in [
+            json!({"$i64": 1}),
+            json!({"$i64": "x"}),
+            json!({"$new": "x"}),
+        ] {
+            let error = recorded_arguments(&argument).unwrap_err();
+            assert!(error.stops_teardown(), "{argument}: {error:?}");
+        }
+
+        // A readable record that does not match the call still fails it.
+        let binding = AgentMemoryBinding {
+            name: "notes".into(),
+            scope_key: MemoryScopeKey::for_run("source").unwrap().as_str().into(),
+            kind: "key_value".into(),
+            min_trust: "Untrusted".into(),
+            read_only: true,
+        };
+        let empty = request(json!({"memory_snapshots": []}));
+        assert!(recorded_memory_snapshots(&empty, &[]).unwrap().is_empty());
+        let error = recorded_memory_snapshots(&empty, &[binding]).unwrap_err();
+        assert!(!error.stops_teardown(), "{error:?}");
     }
 
     #[test]

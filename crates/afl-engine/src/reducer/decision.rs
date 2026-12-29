@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Control, Error, Journal, Reducer, Result, State, Step, array, execution, string};
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
-use crate::storage::Store;
+use crate::storage::{DecisionKey, DecisionStatus, FrameKey, Store};
 
 impl Reducer<'_> {
     pub(super) fn structural_decision(
@@ -101,7 +101,13 @@ impl Reducer<'_> {
         } = journal.as_mut().expect("decision journal");
         if let Some(exec) = execution {
             return exec.with_admission(store, |store, admission, _| {
-                settle(store, prepared, admission, Some(exec.host))
+                if approval::inspect(store, &prepared.key()?)?.1 == DecisionStatus::Pending {
+                    let response = exec.host.decision(&prepared)?;
+                    return exec.with_admission(store, |store, admission, _| {
+                        settle(store, prepared, admission, response)
+                    });
+                }
+                settle(store, prepared, admission, None)
             });
         }
         let admission = admission.ok_or_else(|| Error::DecisionRequired(path.into()))?;
@@ -141,19 +147,52 @@ impl Reducer<'_> {
         };
 
         let entry = journal.as_mut().expect("decision journal");
-        if !entry.decision_hooks.is_empty() {
+        let prepared = if entry.decision_hooks.is_empty() {
+            prepare(entry, true)
+        } else {
             // Validate the exact subject and quorum before running hooks. Delay
             // writing the pending record so status cannot expose a partial request.
-            match prepare(entry, false) {
-                Ok(_) => {}
-                Err(Error::Approval(approval::Error::Unsatisfiable)) => return Ok(None),
+            let stopped = match prepare(entry, false) {
+                Ok(_) => None,
+                Err(
+                    error @ Error::Approval(
+                        approval::Error::PendingExpiry(..) | approval::Error::Unsatisfiable,
+                    ),
+                ) => Some(error),
                 Err(error) => return Err(error),
-            }
+            };
             for (path, captured) in entry.decision_hooks.clone() {
+                let hook_frame = captured.frame(&path)?;
+                let hook_path = hook_frame
+                    .as_str()
+                    .strip_prefix("fk1:")
+                    .expect("validated frame key");
+                let key = FrameKey::new(format!("{}/$hook/{hook_path}", spec.frame.as_str()))?;
+                let entry = journal.as_mut().expect("decision journal");
+                let saved = entry.store.checkpoint(entry.run_id, &key)?;
+                if stopped.is_some() {
+                    if let Some(bytes) = saved {
+                        entry.restore_registrations(&bytes)?;
+                    }
+                    continue;
+                }
+                let start = entry.registration_counts();
                 self.decision_hook(ops, &path, captured, &spec.frame, &spec.step_id, journal)?;
+                let entry = journal.as_mut().expect("decision journal");
+                if saved.is_none()
+                    && let Some(bytes) = entry.checkpoint_registrations(start)?
+                {
+                    entry.store.record_checkpoint(entry.run_id, &key, &bytes)?;
+                }
             }
-        }
-        match prepare(journal.as_mut().expect("decision journal"), true) {
+            if let Some(error) = stopped {
+                Err(error)
+            } else {
+                // The hooks have already registered their teardown work.
+                prepare(journal.as_mut().expect("decision journal"), true)
+            }
+        };
+        match prepared {
             Ok(prepared) => Ok(Some(prepared)),
             Err(Error::Approval(approval::Error::Unsatisfiable)) => Ok(None),
             Err(error) => Err(error),
@@ -195,30 +234,50 @@ pub(super) fn unsatisfiable() -> Control {
     Control::Escalated("decide_unsatisfiable_escalated".into())
 }
 
+pub(super) fn bound_key(
+    run_id: &str,
+    path: &str,
+    state: &State,
+    value: &Value,
+) -> Result<DecisionKey> {
+    Ok(DecisionKey {
+        run_id: run_id.into(),
+        frame: state.frame(path)?,
+        step_id: path
+            .rsplit('/')
+            .next()
+            .ok_or(Error::Invalid("decision step"))?
+            .into(),
+        nonce: string(&value["$nonce"])?.into(),
+    })
+}
+
 fn settle(
     store: &mut Store,
     prepared: approval::PreparedDecision,
     admission: &approval::Admission<'_>,
-    host: Option<&dyn execution::Host>,
+    response: Option<execution::DecisionResponse>,
 ) -> Result<Control> {
     let key = prepared.key()?;
-    if let Some(host) = host
-        && approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Pending
-        && let Some(response) = host.decision(&prepared)?
-    {
-        let outcome = approval::apply_structural_decision(
-            store,
-            &key,
-            &response.choice,
-            &response.receipt,
-            admission,
-        )?;
-        if outcome == approval::Outcome::Denied {
-            return Ok(Control::Cancelled(approval::DECLINED.into()));
+    match approval::inspect(store, &key)?.1 {
+        DecisionStatus::Denied => return Ok(Control::Cancelled(approval::DECLINED.into())),
+        DecisionStatus::Pending => {
+            prepared
+                .check_pending_expiry(&DecisionStatus::Pending, admission.now_ms)
+                .map_err(|error| error.at_decision(&key, admission.now_ms))?;
+            if let Some(response) = response
+                && approval::apply_structural_decision(
+                    store,
+                    &key,
+                    &response.choice,
+                    &response.receipt,
+                    admission,
+                )? == approval::Outcome::Denied
+            {
+                return Ok(Control::Cancelled(approval::DECLINED.into()));
+            }
         }
-    }
-    if approval::inspect(store, &key)?.1 == crate::storage::DecisionStatus::Denied {
-        return Ok(Control::Cancelled(approval::DECLINED.into()));
+        DecisionStatus::Consumed { .. } | DecisionStatus::Revoked => {}
     }
     if let Some(choice) = approval::structural_choice(store, &key, admission)? {
         return Ok(Control::Bind(json!({"choice": choice})));

@@ -2,6 +2,7 @@
 //! quiet-poll durability, external `until:` termination, and NTP slew + `err_remote` bounds.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::PermissionsExt as _,
@@ -23,10 +24,11 @@ use afl_engine::{
         },
         execution::{
             Adapter, Allowance, Call, ClockEvidence, DecisionResponse, DispatchKind,
-            ExecutionPolicy, Host, Observation, OperationPin,
+            ExecutionPolicy, Host, Observation, OperationPin, PublicationAdapter, PublicationCall,
+            SuspendInitiateOutcome,
         },
     },
-    storage::{EffectRequest, FrameKey, MonitorPhase, Store},
+    storage::{EffectRequest, EffectState, FrameKey, MonitorPhase, Store, SuspendWaitRecord},
 };
 use afl_ir::package::{self, LockMode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -309,6 +311,16 @@ impl Adapter for ScriptedAdapter {
             result => result.map(Observation::Completed),
         }
     }
+
+    fn initiate_suspend_wait(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        _wait: &SuspendWaitRecord,
+    ) -> Result<SuspendInitiateOutcome> {
+        self.dispatch(call, effect)
+            .map(|_| SuspendInitiateOutcome::Suspended)
+    }
 }
 
 struct MonitorHost<'a> {
@@ -325,6 +337,11 @@ struct MonitorHost<'a> {
     settled_targets: Mutex<BTreeSet<String>>,
     settlement_unavailable: bool,
     decision_response: Mutex<Option<DecisionResponse>>,
+    decision_advance_ms: u64,
+    revoked_principals: BTreeSet<String>,
+    decision_hook: Option<&'a dyn Fn()>,
+    publication_requested: Option<Cell<bool>>,
+    fail_authorize_at: Cell<Option<&'static str>>,
 }
 
 impl<'a> MonitorHost<'a> {
@@ -348,6 +365,11 @@ impl<'a> MonitorHost<'a> {
             settled_targets: Mutex::new(BTreeSet::new()),
             settlement_unavailable: false,
             decision_response: Mutex::new(None),
+            decision_advance_ms: 0,
+            revoked_principals: BTreeSet::new(),
+            decision_hook: None,
+            publication_requested: None,
+            fail_authorize_at: Cell::new(None),
         }
     }
 
@@ -398,7 +420,10 @@ impl Host for MonitorHost<'_> {
     }
 
     fn revoked(&self) -> Result<BTreeSet<String>> {
-        Ok(BTreeSet::new())
+        if self.publication_requested.as_ref().is_some_and(Cell::get) {
+            return Err(ReduceError::HostUnavailable("revocations".into()));
+        }
+        Ok(self.revoked_principals.clone())
     }
 
     fn cancellation(&self) -> &AtomicBool {
@@ -419,12 +444,29 @@ impl Host for MonitorHost<'_> {
         Ok((adapter, pin))
     }
 
-    fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
+    fn authorize(&self, _run: &RunContext, call: &Call<'_>) -> Result<()> {
+        if self.fail_authorize_at.get() == Some(call.frame.as_str()) {
+            self.fail_authorize_at.set(None);
+            return Err(ReduceError::Invalid("one-time authorization failure"));
+        }
         Ok(())
     }
 
+    fn publication(&self, _: &Call<'_>) -> Option<&dyn PublicationAdapter> {
+        let requested = self.publication_requested.as_ref()?;
+        requested.set(true);
+        Some(self)
+    }
+
     fn decision(&self, _prepared: &approval::PreparedDecision) -> Result<Option<DecisionResponse>> {
-        Ok(self.decision_response.lock().unwrap().take())
+        if let Some(hook) = self.decision_hook {
+            hook();
+        }
+        let response = self.decision_response.lock().unwrap().take();
+        if self.decision_advance_ms != 0 {
+            self.advance_ms(self.decision_advance_ms);
+        }
+        Ok(response)
     }
 
     fn clock_contract(&self, operation: &str) -> Option<ClockContract> {
@@ -440,6 +482,37 @@ impl Host for MonitorHost<'_> {
             return Err(ReduceError::SettlementUnavailable(name.into()));
         }
         Ok(self.settled_targets.lock().unwrap().contains(name))
+    }
+}
+
+impl PublicationAdapter for MonitorHost<'_> {
+    fn prepare(
+        &self,
+        _: &mut Store,
+        _: &PublicationCall<'_>,
+        _: approval::DecisionSpec,
+        _: &approval::Admission<'_>,
+        _: i64,
+        _: bool,
+    ) -> Result<approval::PreparedDecision> {
+        panic!("unavailable revocations must stop publication preflight")
+    }
+
+    fn check_pending_consumer(
+        &self,
+        _: &afl_engine::publication::PendingConsumer<'_>,
+    ) -> Result<()> {
+        panic!("unavailable revocations must stop the pending consumer check")
+    }
+
+    fn publish(
+        &self,
+        _: &mut Store,
+        _: &PublicationCall<'_>,
+        _: afl_engine::publication::Approval<'_>,
+        _: &approval::Admission<'_>,
+    ) -> Result<Value> {
+        panic!("unavailable revocations must stop publication dispatch")
     }
 }
 
@@ -482,6 +555,46 @@ workflow watch_pr {
   outputs { done: true }
 }
 "#;
+
+#[test]
+fn publication_sample_preserves_unavailable_revocations() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(dir.path(), ON_DIFF_SOURCE);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let mut store = Store::create(dir.path().join("store")).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-publication-revocations",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let mut host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("v0")), Ok(issue_payload("ready"))],
+        vec![],
+    );
+    host.publication_requested = Some(Cell::new(false));
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
+        Ok(Outcome::WaitingMonitor(_))
+    ));
+    host.advance_ms(10_000);
+    assert!(matches!(
+        program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
+        Err(ReduceError::HostUnavailable(source)) if source == "revocations"
+    ));
+}
 
 #[test]
 fn quiet_poll_durability_and_schedule_anchor_survive_crash_and_restart() {
@@ -587,6 +700,88 @@ fn quiet_poll_durability_and_schedule_anchor_survive_crash_and_restart() {
         vec![
             "fk1:issue_watch@0/on_event/notify_one",
             "fk1:issue_watch@0/on_event/notify_two",
+        ]
+    );
+}
+
+#[test]
+fn completed_monitor_epochs_restore_teardown_registrations_after_reopen() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = ON_DIFF_SOURCE.replace(
+        "    on_event(ev) {",
+        r#"    on_event(ev) {
+      obligation archive_event(on: always) {
+        let recorded_title = ev.title
+      }
+      hook final_notice on_drain() for watch_pr {
+        step deliver = call notify.send@1(recipient: policy.maintainers, message: ev.title, timeout: 30s)
+      }"#,
+    )
+    .replace("max_active_wall: 10m", "max_active_wall: 15m");
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-epoch-registrations",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![
+            Ok(issue_payload("v0")),
+            Ok(issue_payload("queued")),
+            Ok(issue_payload("ready")),
+        ],
+        (0..6).map(|_| Ok(json!({}))).collect(),
+    );
+    let execute =
+        |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
+    assert!(
+        matches!(execute(&mut store).unwrap(), Outcome::WaitingMonitor(w) if w.diff_epoch == 0)
+    );
+    host.advance_ms(10_000);
+    assert!(
+        matches!(execute(&mut store).unwrap(), Outcome::WaitingMonitor(w) if w.diff_epoch == 1)
+    );
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    host.advance_ms(10_000);
+    assert_eq!(
+        execute(&mut store).unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    for index in [0, 1] {
+        let frame =
+            FrameKey::new(format!("fk1:issue_watch@{index}/on_event/archive_event")).unwrap();
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &frame).unwrap(),
+            Some(true)
+        );
+    }
+    assert_eq!(
+        host.notify.call_frames(),
+        [
+            "fk1:issue_watch@0/on_event/notify_one",
+            "fk1:issue_watch@0/on_event/notify_two",
+            "fk1:issue_watch@1/on_event/notify_one",
+            "fk1:issue_watch@1/on_event/notify_two",
+            "fk1:$drain/$hook/issue_watch@0/on_event/final_notice/deliver",
+            "fk1:$drain/$hook/issue_watch@1/on_event/final_notice/deliver",
         ]
     );
 }
@@ -1654,6 +1849,135 @@ workflow watch_pr {
 
 #[test]
 fn approval_freshness_rejects_expiry_between_raw_utc_and_conservative_utc_hi() {
+    check_approval_expiry(false, ApprovalResume::OnResume);
+}
+
+#[test]
+fn decision_expiring_between_clock_samples_finishes_teardown() {
+    check_approval_expiry(false, ApprovalResume::DuringResponse);
+}
+
+#[test]
+fn structural_decision_expiring_during_host_response_is_cancelled() {
+    check_approval_expiry(true, ApprovalResume::DuringResponse);
+}
+
+#[test]
+fn revoked_approver_does_not_mask_decision_expiry() {
+    for structural in [true, false] {
+        check_approval_expiry(
+            structural,
+            ApprovalResume::Revoked {
+                advance_ms: 100_000,
+                expected: Outcome::Cancelled("decide_expired".into()),
+            },
+        );
+    }
+}
+
+#[test]
+fn revoked_approver_escalates_before_decision_expiry() {
+    for structural in [true, false] {
+        check_approval_expiry(
+            structural,
+            ApprovalResume::Revoked {
+                advance_ms: 1,
+                expected: Outcome::Escalated("decide_unsatisfiable_escalated".into()),
+            },
+        );
+    }
+}
+
+#[test]
+fn endorsement_consumed_while_the_host_is_asked_is_reconciled() {
+    check_approval_expiry(false, ApprovalResume::ConcurrentEndorsement);
+}
+
+#[test]
+fn structural_response_replays_consumption_committed_during_the_callback() {
+    check_approval_expiry(true, ApprovalResume::ConcurrentEndorsement);
+}
+
+#[test]
+fn decision_response_replays_expiry_committed_during_the_callback() {
+    check_approval_expiry(
+        false,
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: false,
+            changed_choice: false,
+        },
+    );
+}
+
+#[test]
+fn verified_decision_replays_only_a_competing_expiry_checkpoint() {
+    for reason in ["decide_expired", "other_cancellation"] {
+        check_approval_expiry(false, ApprovalResume::ConcurrentCheckpoint(reason));
+    }
+}
+
+#[test]
+fn call_replays_expiry_committed_during_the_endorsement_callback() {
+    check_approval_expiry(
+        false,
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: false,
+        },
+    );
+}
+
+#[test]
+fn call_replays_expiry_before_checking_a_different_endorsement_choice() {
+    check_approval_expiry(
+        false,
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: true,
+        },
+    );
+}
+
+#[test]
+fn an_uncheckpointed_effect_denial_requires_a_fresh_receipt() {
+    check_approval_expiry(false, ApprovalResume::UncheckpointedDenial);
+}
+
+#[test]
+fn decision_expiry_restores_completed_request_hook_registrations() {
+    check_approval_expiry(false, ApprovalResume::HookRegistrations);
+}
+
+#[test]
+fn revoked_approver_does_not_mask_decision_binding_error() {
+    check_approval_expiry(false, ApprovalResume::MismatchedSpec);
+}
+
+#[test]
+fn expired_approval_refuses_a_changed_consumer() {
+    check_approval_expiry(false, ApprovalResume::MismatchedConsumer);
+}
+
+enum ApprovalResume {
+    OnResume,
+    DuringResponse,
+    Revoked {
+        advance_ms: u64,
+        expected: Outcome,
+    },
+    MismatchedSpec,
+    MismatchedConsumer,
+    ConcurrentEndorsement,
+    ConcurrentExpiry {
+        at_consumer: bool,
+        changed_choice: bool,
+    },
+    ConcurrentCheckpoint(&'static str),
+    UncheckpointedDenial,
+    HookRegistrations,
+}
+
+fn check_approval_expiry(structural: bool, resume: ApprovalResume) {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
     let bob = SigningKey::from_bytes(&[33; 32]);
@@ -1682,9 +2006,19 @@ allowed_ops = ["tag"]
 allowed_effect_classes = ["reconcilable_mutation"]
 protected_paths = []
 
+[packages."@std/notify@1"]
+allowed_ops = ["send"]
+allowed_effect_classes = ["idempotent_notify"]
+protected_paths = []
+
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+protected_paths = []
+
 [workflows.gated_tag]
 repositories = ["{REPO}"]
-allowed_ops = ["@af/git@1.tag@1"]
+allowed_ops = ["@af/git@1.tag@1", "{NOTIFY_OP}", "@std/control@1.decide@1"]
 allow_self_approval = false
 quorum_group = "maintainers"
 minimum_quorum = 1
@@ -1707,6 +2041,7 @@ policy_admin_signatures = [{{ signer = "admin", signature = "{}" }}]
 
     let source = r#"afl 1
 import "@af/git@1" as git
+import "@std/notify@1" as notify
 
 workflow gated_tag {
   inputs {
@@ -1716,6 +2051,17 @@ workflow gated_tag {
   limits {
     max_active_wall: 10m
     max_wall: 20m
+  }
+  hook drained on_drain() for gated_tag {
+    let drain_witness = true
+  }
+  obligation finish(on: always) {
+    step finish_notice = call notify.send@1(
+      recipient: policy.maintainers, message: "obligation", timeout: 30s
+    )
+  }
+  cleanup(on: always) {
+    let cleanup_witness = true
   }
   step gate = decide(
     choice: ["approve", "reject"],
@@ -1734,7 +2080,28 @@ workflow gated_tag {
   outputs { done: true }
 }
 "#;
-    let program = compile_program(dir.path(), source);
+    let source = if structural {
+        let (before_tag, _) = source.split_once("  step tag =").unwrap();
+        format!("{before_tag}  outputs {{ done: true }}\n}}\n")
+    } else {
+        source.to_owned()
+    };
+    let hook_registrations = matches!(resume, ApprovalResume::HookRegistrations);
+    let source = if hook_registrations {
+        source.replace(
+            "  step gate = decide(",
+            r#"  hook requested on_decision_requested(target: gate) for gated_tag {
+    step request_notice = call notify.send@1(recipient: policy.maintainers, message: "requested", timeout: 30s)
+    obligation after_request(on: always) {
+      let witness = true
+    }
+  }
+  step gate = decide("#,
+        )
+    } else {
+        source
+    };
+    let program = compile_program(dir.path(), &source);
     let mut pin = default_pin(100_500);
     pin.operations.insert(
         "@af/git@1.tag@1".into(),
@@ -1749,56 +2116,1123 @@ workflow gated_tag {
         },
     );
     let inputs = json!({"repo": REPO, "target_sha": "a".repeat(40)});
-    let policy = json!({"allowed_repos": [REPO]});
-    let mut store = Store::create(dir.path().join("store-approval.sqlite")).unwrap();
+    let policy = json!({"allowed_repos": [REPO], "maintainers": [ALICE, bob_principal]});
+    let store_path = dir.path().join("store-approval.sqlite");
+    let mut store = Store::create(&store_path).unwrap();
+    let path_to = |name: &str| {
+        program
+            .ir()
+            .opcodes
+            .iter()
+            .find(|op| op.path.rsplit('/').next() == Some(name))
+            .unwrap()
+            .path
+            .as_str()
+    };
+    let obligation_frame = FrameKey::new("fk1:finish").unwrap();
+    let cleanup_frame = FrameKey::new(format!("fk1:{}", path_to("cleanup_witness"))).unwrap();
+    let cases: &[(&str, bool, bool)] = match &resume {
+        ApprovalResume::DuringResponse if structural => &[
+            ("run-expiry-between-samples", false, true),
+            ("run-expiry-during-empty-decision", false, false),
+        ],
+        ApprovalResume::DuringResponse => &[
+            ("run-expiry-between-samples", false, true),
+            ("run-expiry-during-empty-decision", false, false),
+            ("run-expiry-during-empty-endorsement", true, false),
+        ],
+        ApprovalResume::OnResume => &[
+            ("run-approval-slew", false, true),
+            ("run-expired-consumer-no-response", true, false),
+            ("run-expired-consumer-with-response", true, true),
+        ],
+        ApprovalResume::Revoked { .. } => &[("run-revoked-approver", false, false)],
+        ApprovalResume::MismatchedSpec => &[("run-mismatched-spec", false, false)],
+        ApprovalResume::MismatchedConsumer => &[
+            ("run-mismatched-consumer-no-response", false, false),
+            ("run-mismatched-consumer-with-response", false, true),
+        ],
+        ApprovalResume::ConcurrentEndorsement if structural => {
+            &[("run-concurrent-structural", false, true)]
+        }
+        ApprovalResume::ConcurrentEndorsement => &[("run-concurrent-endorsement", true, false)],
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: false, ..
+        } => &[("run-race-decision-expiry", false, true)],
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: true,
+        } => &[("run-race-call-expiry-different-choice", true, true)],
+        ApprovalResume::ConcurrentExpiry {
+            at_consumer: true,
+            changed_choice: false,
+        } => &[
+            ("run-race-call-expiry-without-response", true, false),
+            ("run-race-call-expiry-with-response", true, true),
+        ],
+        ApprovalResume::ConcurrentCheckpoint(_) => &[("run-race-checkpoint", false, true)],
+        ApprovalResume::UncheckpointedDenial => &[("run-expired-denial", false, false)],
+        ApprovalResume::HookRegistrations => &[("run-expired-hook", false, false)],
+    };
+    for &(run_id, checkpoint_choice, supply_response) in cases {
+        let run = admit_run(
+            &mut store,
+            &fixture,
+            &trust,
+            &program,
+            "gated_tag",
+            run_id,
+            &inputs,
+            &policy,
+            &pin,
+        );
+        let execute = |store: &mut Store, host: &MonitorHost<'_>| {
+            program.execute(store, &run.run_id, &inputs, &policy, &pin, host)
+        };
+        let mismatched_consumer = matches!(resume, ApprovalResume::MismatchedConsumer);
+        let key = if mismatched_consumer || matches!(resume, ApprovalResume::MismatchedSpec) {
+            let prepared = approval::prepare(
+                &mut store,
+                &approval::DecisionSpec {
+                    run_id: run.run_id.clone(),
+                    frame: FrameKey::new(format!("fk1:{}", path_to("gate"))).unwrap(),
+                    step_id: "gate".into(),
+                    expires_at_ms: NOW_MS + 105_000,
+                    choices: BTreeSet::from(["approve".into(), "reject".into()]),
+                    authorized_choices: BTreeSet::from(["approve".into()]),
+                    quorum: approval::Quorum {
+                        group: "maintainers".into(),
+                        k: 1,
+                    },
+                    require_groups: BTreeSet::new(),
+                    all_of_groups: BTreeSet::new(),
+                    exclude_principals: BTreeSet::new(),
+                    prompt_digest: digest_of('1'),
+                    consumer: approval::Consumer {
+                        frame: FrameKey::new(format!("fk1:{}", path_to("tag"))).unwrap(),
+                        op_id: "@af/git@1.tag@1".into(),
+                        args: if mismatched_consumer {
+                            BTreeMap::from([
+                                ("repo".into(), approval::Bindable::Text(REPO.into())),
+                                ("sha".into(), approval::Bindable::Text("b".repeat(40))),
+                            ])
+                        } else {
+                            BTreeMap::new()
+                        },
+                        git: None,
+                        memory_snapshots: Vec::new(),
+                    },
+                },
+                &approval::Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW_MS,
+                },
+            )
+            .unwrap();
+            if !mismatched_consumer {
+                let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+                host.revoked_principals.insert(bob_principal.into());
+                host.advance_ms(100_000);
+                assert!(matches!(
+                    execute(&mut store, &host),
+                    Err(ReduceError::Approval(approval::Error::Binding))
+                ));
+                continue;
+            }
+            // Restore the approved choice so replay reaches the consumer.
+            let key = prepared.key().unwrap();
+            let checkpoint = json!({
+                "schema": "afl/structural-checkpoint@7",
+                "control": {
+                    "transition": "bind",
+                    "value": {"choice": "approve", "$nonce": key.nonce}
+                }
+            });
+            store
+                .record_checkpoint(
+                    run_id,
+                    &key.frame,
+                    &serde_json::to_vec(&checkpoint).unwrap(),
+                )
+                .unwrap();
+            key
+        } else {
+            let notifications = if hook_registrations {
+                vec![Ok(json!({}))]
+            } else {
+                vec![]
+            };
+            let host = MonitorHost::new(&trust, &pin, vec![], notifications);
+            let Outcome::Waiting(key) = execute(&mut store, &host).unwrap() else {
+                panic!("expected a waiting decision");
+            };
+            if hook_registrations {
+                let notice = format!("{}/$hook/{}", key.frame.as_str(), path_to("request_notice"));
+                assert_eq!(host.notify.call_frames(), [notice]);
+            }
+            key
+        };
+        if hook_registrations {
+            let obligation = FrameKey::new(format!(
+                "{}/$hook/{}",
+                key.frame.as_str(),
+                path_to("after_request")
+            ))
+            .unwrap();
+            assert_eq!(
+                store.obligation_settled(run_id, &obligation).unwrap(),
+                Some(false)
+            );
+            let mut resumed = Store::open(&store_path).unwrap();
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+            host.advance_ms(100_000);
+            assert_eq!(
+                execute(&mut resumed, &host).unwrap(),
+                Outcome::Cancelled("decide_expired".into())
+            );
+            assert_eq!(
+                host.notify.call_frames(),
+                [format!("fk1:{}", path_to("finish_notice"))]
+            );
+            assert_eq!(
+                resumed.obligation_settled(run_id, &obligation).unwrap(),
+                Some(true)
+            );
+            continue;
+        }
+        if let ApprovalResume::Revoked {
+            advance_ms,
+            expected,
+        } = &resume
+        {
+            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+            host.revoked_principals.insert(bob_principal.into());
+            host.advance_ms(*advance_ms);
+            assert_eq!(&execute(&mut store, &host).unwrap(), expected);
+            assert_eq!(
+                host.notify.call_frames(),
+                [format!("fk1:{}", path_to("finish_notice"))]
+            );
+            continue;
+        }
+        let (prepared, _) = approval::inspect(&store, &key).unwrap();
+        let respond = |choice: &str| {
+            let signing_bytes = prepared.signing_bytes(choice).unwrap();
+            DecisionResponse {
+                choice: choice.into(),
+                receipt: approval::SignedDecision {
+                    schema: "afl/signed-decision@3".into(),
+                    signatures: vec![sign_proof(bob_principal, &bob, &signing_bytes)],
+                    canonical_preimage_jcs: String::from_utf8(signing_bytes).unwrap(),
+                },
+            }
+        };
+        if matches!(resume, ApprovalResume::UncheckpointedDenial) {
+            let denial = respond("reject");
+            let signed =
+                af_contracts::canonical_json::canonicalize(&json!(denial.receipt)).unwrap();
+            // The process stopped after `Store::deny_decision`, before the frame was written.
+            let db = rusqlite::Connection::open(&store_path).unwrap();
+            let denied = db
+                .execute(
+                    "UPDATE decisions SET revoked = 2, denial_receipt = ?1 WHERE nonce = ?2",
+                    rusqlite::params![signed, key.nonce],
+                )
+                .unwrap();
+            assert_eq!(denied, 1);
+            assert_eq!(
+                approval::inspect(&store, &key).unwrap().1,
+                afl_engine::storage::DecisionStatus::Denied
+            );
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            host.advance_ms(100_000);
+            assert!(matches!(
+                execute(&mut store, &host),
+                Err(ReduceError::Approval(approval::Error::Expired))
+            ));
+            assert!(store.checkpoint(run_id, &key.frame).unwrap().is_none());
+            continue;
+        }
+        let response = || respond("approve");
+        if let ApprovalResume::ConcurrentCheckpoint(reason) = resume {
+            let commit = || {
+                // Install just the competing checkpoint so the pending response can
+                // still verify and this attempt reaches the conflicting write.
+                let checkpoint = json!({
+                    "schema": "afl/structural-checkpoint@7",
+                    "control": {"transition": "cancelled", "value": reason},
+                });
+                let bytes = serde_json::to_vec(&checkpoint).unwrap();
+                Store::open(&store_path)
+                    .unwrap()
+                    .record_checkpoint(run_id, &key.frame, &bytes)
+                    .unwrap();
+            };
+            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+            host.decision_hook = Some(&commit);
+            *host.decision_response.lock().unwrap() = Some(response());
+            let result = execute(&mut store, &host);
+            if reason == "decide_expired" {
+                assert_eq!(result.unwrap(), Outcome::Cancelled(reason.into()));
+                assert_eq!(
+                    store.obligation_settled(run_id, &obligation_frame).unwrap(),
+                    Some(true)
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ReduceError::Store(afl_engine::storage::Error::Conflict(
+                        "checkpoint"
+                    )))
+                ));
+            }
+            continue;
+        }
+        if checkpoint_choice {
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            *host.decision_response.lock().unwrap() = Some(response());
+            assert!(matches!(
+                execute(&mut store, &host),
+                Err(ReduceError::DecisionRequired(path)) if path == "gate"
+            ));
+        }
+        if let ApprovalResume::ConcurrentExpiry {
+            at_consumer,
+            changed_choice,
+        } = resume
+        {
+            if changed_choice {
+                let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+                *host.decision_response.lock().unwrap() = Some(respond("reject"));
+                assert!(matches!(
+                    execute(&mut store, &host),
+                    Err(ReduceError::Invalid("decision choice changed"))
+                ));
+            }
+            let expected = Outcome::Cancelled("decide_expired".into());
+            let expire = || {
+                let mut concurrent = Store::open(&store_path).unwrap();
+                let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+                host.advance_ms(100_000);
+                assert_eq!(execute(&mut concurrent, &host).unwrap(), expected);
+            };
+            let mut host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            host.decision_hook = Some(&expire);
+            host.decision_advance_ms = 100_000;
+            *host.decision_response.lock().unwrap() = supply_response.then(|| {
+                let mut vote = if changed_choice {
+                    respond("reject")
+                } else {
+                    response()
+                };
+                if !at_consumer {
+                    // A settled decision must ignore the late answer before checking its binding.
+                    vote.receipt.canonical_preimage_jcs.clear();
+                }
+                vote
+            });
+            assert_eq!(execute(&mut store, &host).unwrap(), expected);
+            assert!(host.notify.call_frames().is_empty());
+            assert_eq!(
+                approval::inspect(&store, &key).unwrap().1,
+                afl_engine::storage::DecisionStatus::Revoked
+            );
+            assert!(approval::inspect_receipt(&store, &key).unwrap().is_none());
+            continue;
+        }
+        if matches!(resume, ApprovalResume::ConcurrentEndorsement) {
+            if structural {
+                let consume = || {
+                    let mut concurrent_store = Store::open(&store_path).unwrap();
+                    let vote = response();
+                    let outcome = approval::apply_structural_decision(
+                        &mut concurrent_store,
+                        &key,
+                        &vote.choice,
+                        &vote.receipt,
+                        &approval::Admission {
+                            trust: &trust,
+                            revoked: &BTreeSet::new(),
+                            now_ms: prepared.expires_at_ms() - 1,
+                        },
+                    )
+                    .unwrap();
+                    assert!(matches!(outcome, approval::Outcome::Approved(_)));
+                };
+                let mut host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+                host.decision_hook = Some(&consume);
+                host.decision_advance_ms = 100_000;
+                *host.decision_response.lock().unwrap() = Some(response());
+                assert_eq!(
+                    execute(&mut store, &host).unwrap(),
+                    Outcome::Succeeded(json!({"done": true}))
+                );
+                continue;
+            }
+            let tag_frame = format!("fk1:{}", path_to("tag"));
+            let consume = || {
+                let mut concurrent_store = Store::open(&store_path).unwrap();
+                let host = MonitorHost::new(
+                    &trust,
+                    &pin,
+                    vec![],
+                    vec![Err(ReduceError::Invalid("tag dispatch interrupted"))],
+                );
+                *host.decision_response.lock().unwrap() = Some(response());
+                let sent = execute(&mut concurrent_store, &host);
+                assert!(
+                    matches!(
+                        &sent,
+                        Err(ReduceError::UncertainDispatch { frame, .. }) if *frame == tag_frame
+                    ),
+                    "{sent:?}"
+                );
+            };
+            let mut host = MonitorHost::new(
+                &trust,
+                &pin,
+                vec![],
+                vec![Err(ReduceError::Invalid("tag reconciliation interrupted"))],
+            );
+            host.decision_hook = Some(&consume);
+            host.decision_advance_ms = 100_000;
+            let asked = execute(&mut store, &host);
+            assert!(
+                matches!(&asked, Err(ReduceError::DecisionRequired(path)) if path == path_to("gate")),
+                "{asked:?}"
+            );
+            assert!(host.notify.call_frames().is_empty());
+            host.decision_hook = None;
+            assert!(matches!(
+                execute(&mut store, &host),
+                Err(ReduceError::UncertainDispatch { frame, .. }) if frame == tag_frame
+            ));
+            assert_eq!(
+                host.notify.call_frames(),
+                [format!("reconcile:{tag_frame}")]
+            );
+            continue;
+        }
+        let mut host = MonitorHost::new(
+            &trust,
+            &pin,
+            vec![],
+            vec![Err(ReduceError::Invalid("obligation interrupted"))],
+        );
+        // Conservative UTC has expired the decision while raw UTC is still inside its TTL.
+        if matches!(resume, ApprovalResume::DuringResponse) {
+            // Cross the deadline after preparation and before verification.
+            host.decision_advance_ms = 100_000;
+        } else {
+            host.advance_ms(100_000);
+        }
+        *host.decision_response.lock().unwrap() = supply_response.then(response);
+        let result = execute(&mut store, &host);
+        if mismatched_consumer {
+            assert!(
+                matches!(
+                    &result,
+                    Err(ReduceError::Approval(approval::Error::Binding))
+                ),
+                "{result:?}"
+            );
+            assert!(host.notify.call_frames().is_empty());
+            assert!(store.list_run_effects(run_id).unwrap().is_empty());
+            continue;
+        }
+        assert!(matches!(
+            result,
+            Err(ReduceError::UncertainDispatch { frame, .. }) if frame == format!("fk1:{}", path_to("finish_notice"))
+        ));
+        assert!(store.checkpoint(run_id, &cleanup_frame).unwrap().is_none());
+        assert_eq!(
+            store.obligation_settled(run_id, &obligation_frame).unwrap(),
+            Some(false)
+        );
+        let mut resumed = Store::open(&store_path).unwrap();
+        let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+        host.advance_ms(100_000);
+        assert_eq!(
+            execute(&mut resumed, &host).unwrap(),
+            Outcome::Cancelled("decide_expired".into())
+        );
+        assert_eq!(
+            host.notify.call_frames(),
+            [format!("reconcile:fk1:{}", path_to("finish_notice"))]
+        );
+        assert_eq!(
+            resumed
+                .obligation_settled(run_id, &obligation_frame)
+                .unwrap(),
+            Some(true)
+        );
+        assert!(
+            resumed
+                .checkpoint(run_id, &cleanup_frame)
+                .unwrap()
+                .is_some()
+        );
+        let drain_frame =
+            FrameKey::new(format!("fk1:$drain/$hook/{}", path_to("drain_witness"))).unwrap();
+        assert!(resumed.checkpoint(run_id, &drain_frame).unwrap().is_some());
+        assert!(approval::inspect_receipt(&resumed, &key).unwrap().is_none());
+        assert_eq!(
+            approval::inspect(&resumed, &key).unwrap().1,
+            afl_engine::storage::DecisionStatus::Revoked
+        );
+    }
+}
+
+#[test]
+fn only_a_verified_refusal_of_a_call_ends_the_run() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow refusal {
+  limits { max_active_wall: 10m, max_wall: 20m }
+  obligation finish(on: always) {
+    let witness = true
+  }
+  step notice = call notify.send@1(recipient: policy.maintainers, message: "body", timeout: 30s)
+  outputs { done: true }
+}
+"#;
+    let program = compile_program(dir.path(), source);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let obligation = FrameKey::new("fk1:finish").unwrap();
+    let refused = |source| ReduceError::NotDispatched(Box::new(source));
+    let mismatch = ReduceError::Invalid("stored patch does not match");
+    let unavailable = ReduceError::HostUnavailable("stored patch".into());
+    for (run_id, error, ends) in [
+        ("run-refused", refused(mismatch), true),
+        ("run-unavailable", refused(unavailable), false),
+        ("run-unknown", ReduceError::Invalid("lost"), false),
+    ] {
+        let mut store = Store::create(dir.path().join(format!("{run_id}.sqlite"))).unwrap();
+        let run = admit_run(
+            &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
+        );
+        // The second answer would confirm the call when a resume reconciles it.
+        let host = MonitorHost::new(&trust, &pin, vec![], vec![Err(error), Ok(json!({}))]);
+        let result = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+        assert_eq!(
+            store.obligation_settled(run_id, &obligation).unwrap(),
+            Some(ends)
+        );
+        if ends {
+            assert!(
+                matches!(
+                    result,
+                    Err(ReduceError::Invalid("stored patch does not match"))
+                ),
+                "{result:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(&result, Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:notice"),
+            "{result:?}"
+        );
+        assert_eq!(
+            program
+                .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+                .unwrap(),
+            Outcome::Succeeded(json!({"done": true}))
+        );
+        assert_eq!(
+            store.obligation_settled(run_id, &obligation).unwrap(),
+            Some(true)
+        );
+    }
+}
+
+const INTERRUPTED_TEARDOWN_SOURCE: &str = r#"afl 1
+import "@af/github@2" as github
+import "@std/notify@1" as notify
+
+workflow refusal {
+  limits { max_active_wall: 10m, max_wall: 20m }
+  obligation finish(on: error) {
+    step notice = call notify.send@1(recipient: policy.maintainers, message: "obligation", timeout: 30s)
+  }
+  BODY
+  outputs { done: true }
+}
+"#;
+
+/// Fails the main body, interrupts its teardown, and resumes with a host that would accept the
+/// failed step. The step must stay failed, untouched, while the teardown finishes.
+fn check_failed_body_stays_failed(
+    body: &str,
+    frame: &str,
+    refused_by_host: bool,
+    watch: Vec<Result<Value>>,
+    notify: Vec<Result<Value>>,
+    recorded: bool,
+) {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = INTERRUPTED_TEARDOWN_SOURCE.replace("BODY", body);
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run_id = "run-failed-body";
+    let run = admit_run(
+        &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
+    );
+    let obligation = FrameKey::new("fk1:finish").unwrap();
+    let record = FrameKey::new("fk1:$teardown/$body").unwrap();
+
+    let mut responses = notify;
+    responses.push(Err(ReduceError::Invalid("obligation interrupted")));
+    let host = MonitorHost::new(&trust, &pin, watch, responses);
+    if refused_by_host {
+        host.fail_authorize_at
+            .set(Some(Box::leak(frame.to_owned().into_boxed_str())));
+    }
+    let interrupted = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+    assert!(
+        matches!(&interrupted, Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:finish/notice"),
+        "{interrupted:?}"
+    );
+    assert_eq!(
+        store.obligation_settled(run_id, &obligation).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        store.checkpoint(run_id, &record).unwrap().is_some(),
+        recorded
+    );
+    drop(store);
+
+    // Any call at the failed step would now succeed.
+    let mut store = Store::open(&path).unwrap();
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("ready"))],
+        vec![Ok(json!({})), Ok(json!({}))],
+    );
+    let error = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap_err();
+    assert_eq!(host.watch.call_frames(), Vec::<String>::new());
+    assert_eq!(
+        host.notify.call_frames(),
+        ["reconcile:fk1:finish/notice"],
+        "{error:?}"
+    );
+    assert_eq!(
+        store.obligation_settled(run_id, &obligation).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        matches!(&error, ReduceError::TeardownFailure { frame: failed, .. } if failed.as_str() == frame),
+        recorded,
+        "{error:?}"
+    );
+}
+
+fn refused_body() -> Result<Value> {
+    Err(ReduceError::NotDispatched(Box::new(ReduceError::Invalid(
+        "body refused",
+    ))))
+}
+
+const BODY_NOTICE: &str = r#"step body_notice = call notify.send@1(recipient: policy.maintainers, message: "body", timeout: 30s)"#;
+
+#[test]
+fn an_unauthorized_main_call_is_not_dispatched_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(BODY_NOTICE, "fk1:body_notice", true, vec![], vec![], true);
+}
+
+#[test]
+fn a_refused_main_call_is_not_repeated_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(
+        BODY_NOTICE,
+        "fk1:body_notice",
+        false,
+        vec![],
+        vec![refused_body()],
+        true,
+    );
+}
+
+#[test]
+fn a_refused_suspend_wait_does_not_suspend_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(
+        r#"step body_notice = call notify.send@1(recipient: policy.maintainers, message: "body", execution_mode: "suspend_wait", suspend_timeout: 5m, timeout: 30s)"#,
+        "fk1:body_notice",
+        false,
+        vec![],
+        vec![refused_body()],
+        true,
+    );
+}
+
+#[test]
+fn a_refused_monitor_poll_is_not_repeated_after_an_interrupted_teardown() {
+    check_failed_body_stays_failed(
+        r#"monitor issue_watch {
+    watch: github.fetch_issue@2(repo: "org/app", issue_number: 42, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 2
+    until: ev.title == "ready"
+    on_exhaust: escalate("issue never became ready")
+    on_event(ev) { let seen = ev.title }
+  }"#,
+        "fk1:issue_watch#poll@0",
+        false,
+        vec![refused_body()],
+        vec![],
+        true,
+    );
+}
+
+#[test]
+fn a_refused_monitor_poll_stays_failed_when_a_reboot_delays_the_next_poll() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("refusal"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = INTERRUPTED_TEARDOWN_SOURCE.replace(
+        "BODY",
+        r#"monitor issue_watch {
+    watch: github.fetch_issue@2(repo: "org/app", issue_number: 42, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 3
+    max_events: 2
+    until: ev.title == "ready"
+    on_exhaust: escalate("issue never became ready")
+    on_event(ev) { let seen = ev.title }
+  }"#,
+    );
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run_id = "run-failed-poll-reboot";
+    let run = admit_run(
+        &mut store, &fixture, &trust, &program, "refusal", run_id, &inputs, &policy, &pin,
+    );
+    // The third watch answer would let the failed poll succeed.
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![
+            Ok(issue_payload("open")),
+            refused_body(),
+            Ok(issue_payload("ready")),
+        ],
+        vec![
+            Err(ReduceError::Invalid("obligation interrupted")),
+            Ok(json!({})),
+        ],
+    );
+    let waiting = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap();
+    assert!(
+        matches!(&waiting, Outcome::WaitingMonitor(wait) if wait.poll_count == 1),
+        "{waiting:?}"
+    );
+
+    // The same boot passes the monotonic schedule and reaches the refused poll.
+    host.advance_ms(10_000);
+    let interrupted = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
+    assert!(
+        matches!(&interrupted, Err(ReduceError::UncertainDispatch { frame, .. }) if frame == "fk1:finish/notice"),
+        "{interrupted:?}"
+    );
+    let watched = host.watch.call_frames();
+    assert_eq!(watched.len(), 2, "{watched:?}");
+
+    // The new boot has only the later UTC schedule, by which this poll is not due yet.
+    host.reboot("boot-2", 10_000);
+    let error = program
+        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+        .unwrap_err();
+    assert!(
+        matches!(&error, ReduceError::TeardownFailure { frame, .. } if frame.as_str() == "fk1:issue_watch#poll@1"),
+        "{error:?}"
+    );
+    assert_eq!(host.watch.call_frames(), watched);
+    assert_eq!(
+        store
+            .obligation_settled(run_id, &FrameKey::new("fk1:finish").unwrap())
+            .unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
+fn a_failed_expression_fails_again_without_a_record() {
+    check_failed_body_stays_failed(
+        "let large = 9223372036854775807\n  let overflow = large + 1",
+        "fk1:overflow",
+        false,
+        vec![],
+        vec![],
+        false,
+    );
+}
+
+#[test]
+fn an_unconfirmed_obligation_reconcile_can_resume() {
+    check_unconfirmed_obligation(&[
+        "dispatch interrupted",
+        "reconcile interrupted",
+        "typed operation value",
+    ]);
+}
+
+#[test]
+fn invalid_first_obligation_result_can_be_reconciled() {
+    check_unconfirmed_obligation(&["typed operation value"]);
+}
+
+fn check_unconfirmed_obligation(failures: &[&'static str]) {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("teardown"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow teardown {
+  limits { max_active_wall: 10m, max_wall: 20m }
+  obligation finish(on: always) {
+    step notice = call notify.send@1(recipient: policy.maintainers, message: "obligation", timeout: 30s)
+  }
+  cleanup(on: always) {
+    let cleanup_witness = true
+  }
+  outputs { done: true }
+}
+"#;
+    let program = compile_program(dir.path(), source);
+    let pin = default_pin(100_500);
+    let inputs = json!({});
+    let policy = json!({"maintainers": [ALICE]});
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
     let run = admit_run(
         &mut store,
         &fixture,
         &trust,
         &program,
-        "gated_tag",
-        "run-approval-slew",
+        "teardown",
+        "run-teardown",
         &inputs,
         &policy,
         &pin,
     );
-
-    // Step 1: at t=0, prepare decision expiring at NOW_MS + 105_000ms.
-    let host0 = MonitorHost::new(&trust, &pin, vec![], vec![]);
-    let out0 = program
-        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host0)
-        .unwrap();
-    let Outcome::Waiting(key) = out0 else {
-        panic!("expected Outcome::Waiting, got {out0:?}");
-    };
-
-    // Inspect prepared decision and sign it with bob (distinct from requester alice).
-    let (prepared, _) = approval::inspect(&store, &key).unwrap();
-    let signing_bytes = prepared.signing_bytes("approve").unwrap();
-    let proof = sign_proof(bob_principal, &bob, &signing_bytes);
-    let signed = approval::SignedDecision {
-        schema: "afl/signed-decision@3".into(),
-        canonical_preimage_jcs: String::from_utf8(signing_bytes).unwrap(),
-        signatures: vec![proof],
-    };
-
-    // Advance boot + UTC by 100_000ms:
-    // raw utc = NOW_MS + 100_000 < expires_at_ms (NOW_MS + 105_000),
-    // BUT conservative utc_hi = NOW_MS + 100_000 + err_local(100_000, 100_500) = NOW_MS + 111_173 > expires_at_ms!
-    // Admission.now_ms MUST use conservative utc_hi and reject the expired decision!
-    let host1 = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
-    host1.advance_ms(100_000);
-    *host1.decision_response.lock().unwrap() = Some(DecisionResponse {
-        choice: "approve".into(),
-        receipt: signed,
-    });
-    let err = program
-        .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host1)
-        .unwrap_err();
-    assert!(
-        matches!(err, ReduceError::Approval(approval::Error::Expired)),
-        "expected approval::Error::Expired when expiry falls between raw utc and conservative utc_hi, got {err:?}"
+    let host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![],
+        failures
+            .iter()
+            .map(|&failure| match failure {
+                "typed operation value" => Ok(json!(false)),
+                _ => Err(ReduceError::Invalid(failure)),
+            })
+            .chain(std::iter::once(Ok(json!({}))))
+            .collect(),
     );
+    let execute =
+        |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
+    let cleanup = program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.path.ends_with("/cleanup_witness"))
+        .unwrap();
+    let cleanup_frame = FrameKey::new(format!("fk1:{}", cleanup.path)).unwrap();
+    for &expected in failures {
+        assert!(matches!(
+            execute(&mut store),
+            Err(ReduceError::UncertainDispatch { frame, source })
+                if frame == "fk1:finish/notice"
+                    && matches!(source.as_ref(), ReduceError::Invalid(reason) if *reason == expected)
+        ));
+        assert!(matches!(
+            store.list_run_effects(&run.run_id).unwrap().as_slice(),
+            [effect] if effect.state == EffectState::Ambiguous
+        ));
+        assert!(
+            store
+                .checkpoint(&run.run_id, &cleanup_frame)
+                .unwrap()
+                .is_none()
+        );
+    }
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        execute(&mut store).unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    assert_eq!(
+        host.notify.call_frames(),
+        std::iter::once("fk1:finish/notice")
+            .chain(std::iter::repeat_n(
+                "reconcile:fk1:finish/notice",
+                failures.len(),
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        store
+            .obligation_settled(&run.run_id, &FrameKey::new("fk1:finish").unwrap())
+            .unwrap(),
+        Some(true)
+    );
+    assert!(
+        store
+            .checkpoint(&run.run_id, &cleanup_frame)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn interrupted_cleanup_keeps_the_earlier_obligation_failure() {
+    check_interrupted_teardown(false, false);
+}
+
+#[test]
+fn interrupted_teardown_restores_registrations_from_the_failed_obligation() {
+    check_interrupted_teardown(true, false);
+}
+
+#[test]
+fn interrupted_teardown_keeps_both_trapped_obligations() {
+    check_interrupted_teardown(true, true);
+}
+
+fn check_interrupted_teardown(nested: bool, two_traps: bool) {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("teardown"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow teardown {
+  inputs { n: Int }
+  limits { max_active_wall: 10m, max_wall: 20m }
+  obligation a(on: always) {
+    let witness = true
+  }
+  obligation b(on: always) {
+    let witness = a.settled || (in.n + 1 == 0)
+  }
+  cleanup(on: always) {
+    step notice = call notify.send@1(recipient: policy.maintainers, message: "cleanup", timeout: 30s)
+  }
+  outputs { done: true }
+}
+"#;
+    let source = if nested {
+        source.replace(
+            "  obligation b(on: always) {\n",
+            r#"  obligation b(on: always) {
+    obligation inner(on: always) {
+      step notice = call notify.send@1(recipient: policy.maintainers, message: "nested", timeout: 30s)
+    }
+"#,
+        )
+    } else {
+        source.to_owned()
+    };
+    let source = if two_traps {
+        source
+            .replace(
+                "    let witness = a.settled || (in.n + 1 == 0)",
+                r#"    step witness = call notify.send@1(recipient: policy.maintainers, message: "retry probe", timeout: 30s)"#,
+            )
+            .replace(
+                "  cleanup(on: always) {",
+                "  obligation c(on: always) {\n    let trap = in.n + 1\n  }\n  cleanup(on: always) {",
+            )
+    } else {
+        source
+    };
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({"n": i64::MAX});
+    let policy = json!({"maintainers": [ALICE]});
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "teardown",
+        "run-teardown-failure",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let mut responses = vec![
+        Err(ReduceError::Invalid("dispatch interrupted")),
+        Ok(json!({})),
+    ];
+    if nested {
+        responses.push(Ok(json!({})));
+    }
+    if two_traps {
+        // Let b finish if it is incorrectly retried after the first trap.
+        responses.push(Ok(json!({})));
+    }
+    let host = MonitorHost::new(&trust, &pin, vec![], responses);
+    if two_traps {
+        host.fail_authorize_at.set(Some("fk1:b/witness"));
+    }
+    let execute =
+        |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
+    assert!(matches!(
+        execute(&mut store),
+        Err(ReduceError::UncertainDispatch { frame, .. })
+            if !nested || frame == "fk1:b/inner/notice"
+    ));
+    assert!(host.fail_authorize_at.get().is_none());
+    let a = FrameKey::new("fk1:a").unwrap();
+    let b = FrameKey::new("fk1:b").unwrap();
+    assert_eq!(
+        store.obligation_settled(&run.run_id, &a).unwrap(),
+        Some(!nested)
+    );
+    assert_eq!(
+        store.obligation_settled(&run.run_id, &b).unwrap(),
+        Some(false)
+    );
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let first = if two_traps { "c" } else { "b" };
+    for _ in 0..2 {
+        assert!(matches!(
+            execute(&mut store),
+            Err(ReduceError::TeardownFailure { frame, message })
+                if frame.as_str() == format!("fk1:{first}")
+                    && message == format!("required AFL obligation `{first}` did not settle")
+        ));
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &b).unwrap(),
+            Some(false)
+        );
+    }
+    let witness = FrameKey::new("fk1:b/witness").unwrap();
+    assert!(store.checkpoint(&run.run_id, &witness).unwrap().is_none());
+    if two_traps {
+        let calls = host.notify.call_frames();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[..2],
+            ["fk1:b/inner/notice", "reconcile:fk1:b/inner/notice"]
+        );
+    }
+    if nested {
+        let inner = FrameKey::new("fk1:b/inner").unwrap();
+        assert_eq!(
+            store.obligation_settled(&run.run_id, &inner).unwrap(),
+            Some(true)
+        );
+    }
+    let effects = store.list_run_effects(&run.run_id).unwrap();
+    assert_eq!(effects.len(), if nested { 2 } else { 1 });
+    assert!(
+        effects
+            .iter()
+            .all(|effect| matches!(&effect.state, EffectState::Completed(_)))
+    );
+}
+
+#[test]
+fn unavailable_settlement_defers_monitor_teardown_until_resume() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("watch_pr"), &fixture.anchor(), NOW_MS).unwrap();
+    let source = ON_DIFF_SOURCE
+        .replace(
+            "  monitor issue_watch {",
+            "  cleanup(on: always) {\n    let cleanup_witness = true\n  }\n  monitor issue_watch {",
+        )
+        .replace("ev.title == \"ready\"", "settled(\"ready\")");
+    let program = compile_program(dir.path(), &source);
+    let pin = default_pin(100_500);
+    let inputs = json!({"repo": REPO, "issue_number": 42});
+    let policy = json!({"allowed_repos": [REPO]});
+    let path = dir.path().join("store");
+    let mut store = Store::create(&path).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "watch_pr",
+        "run-settlement-unavailable",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let witness = program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.path.ends_with("/cleanup_witness"))
+        .unwrap();
+    let frame = FrameKey::new(format!("fk1:{}", witness.path)).unwrap();
+    let mut host = MonitorHost::new(
+        &trust,
+        &pin,
+        vec![Ok(issue_payload("v0")), Ok(issue_payload("v0"))],
+        vec![],
+    );
+    let execute = |store: &mut Store, host: &MonitorHost<'_>| {
+        program.execute(store, &run.run_id, &inputs, &policy, &pin, host)
+    };
+    host.settlement_unavailable = true;
+    assert!(matches!(
+        execute(&mut store, &host),
+        Err(ReduceError::SettlementUnavailable(name)) if name == "ready"
+    ));
+    assert!(store.checkpoint(&run.run_id, &frame).unwrap().is_none());
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    host.settlement_unavailable = false;
+    assert!(matches!(
+        execute(&mut store, &host).unwrap(),
+        Outcome::WaitingMonitor(_)
+    ));
+    host.mark_settled("ready");
+    host.advance_ms(10_000);
+    assert_eq!(
+        execute(&mut store, &host).unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    assert!(store.checkpoint(&run.run_id, &frame).unwrap().is_some());
 }
 
 #[test]

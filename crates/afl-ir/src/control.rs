@@ -163,7 +163,10 @@ impl<'s> Compiler<'s> {
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
+                    nested.deferred_outbox = false;
                     nested.loop_depth += 1;
+                    nested.memory_accesses.clear();
+                    nested.hook_accesses.clear();
                     self.emit(&path, "cleanup", json!({"on": "always"}), stmt.span)?;
                     let (_, cost, _) = self.block(&mut nested, &path, body)?;
                     bound = bound.add(cost, stmt.span)?;
@@ -194,7 +197,10 @@ impl<'s> Compiler<'s> {
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
+                    nested.deferred_outbox = false;
                     nested.loop_depth += 1;
+                    nested.memory_accesses.clear();
+                    nested.hook_accesses.clear();
                     let path = join(prefix, name.kind);
                     self.emit(
                         &path,
@@ -266,6 +272,9 @@ impl<'s> Compiler<'s> {
                         operands["filter"] = predicate;
                     }
                     self.emit(&path, "hook", operands, stmt.span)?;
+                    if event.kind == "on_drain" {
+                        nested.deferred_outbox = false;
+                    }
                     let (_, cost, _) = self.block(&mut nested, &path, body)?;
                     self.hook_bounds.insert(path, cost);
                     scope.hook_accesses.push(nested.memory_accesses);
@@ -477,7 +486,7 @@ impl<'s> Compiler<'s> {
             continuation = continuation.meet(nested.pc);
             dependent |= nested.dependent_continuation;
             spent.extend(nested.spent);
-            if scope.concurrent_depth > 0 {
+            if scope.deferred_outbox {
                 crate::memory::check_read_after_write_in_barrier(
                     &scope.memory_accesses[..prior_access_count],
                     &nested.memory_accesses,
@@ -748,7 +757,7 @@ impl<'s> Compiler<'s> {
         crate::memory::check_parallel_hook_accesses(&arm_accesses, &arm_hook_accesses)?;
         let prior_access_count = scope.memory_accesses.len();
         for accesses in arm_accesses {
-            if scope.concurrent_depth > 0 {
+            if scope.deferred_outbox {
                 crate::memory::check_read_after_write_in_barrier(
                     &scope.memory_accesses[..prior_access_count],
                     &accesses,
@@ -842,7 +851,7 @@ impl<'s> Compiler<'s> {
         if max > 0 {
             scope.depend_on(nested.pc);
         }
-        if scope.concurrent_depth > 0 {
+        if scope.deferred_outbox {
             crate::memory::check_read_after_write_in_barrier(
                 &scope.memory_accesses,
                 &nested.memory_accesses,
@@ -1018,7 +1027,7 @@ impl<'s> Compiler<'s> {
                 &nested.hook_accesses,
             )?;
         }
-        if scope.concurrent_depth > 0 {
+        if scope.deferred_outbox {
             crate::memory::check_read_after_write_in_barrier(
                 &scope.memory_accesses,
                 &nested.memory_accesses,
@@ -1180,5 +1189,158 @@ impl Coverage {
             || (matches!(ty, Type::Optional(_))
                 && self.values.contains("some")
                 && self.values.contains("null"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn drain_hook_in_parallel_uses_immediate_memory_results() {
+        let compiled = crate::compile(
+            "drain.afl",
+            r#"afl 1
+workflow arm_drain {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2, fail_fast: true) {
+    worker: branch true {
+      true => {
+        hook drained on_drain() for arm_drain {
+          step drain_put = call kv.put(key: frame_key(), value: "drained", timeout: 1m)
+          let drain_version: Int = drain_put.version
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .unwrap();
+        let put = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path.ends_with("/drain_put"))
+            .unwrap();
+        assert_eq!(put.operands["deferred"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn parallel_teardown_reads_after_arm_write() {
+        crate::compile(
+            "cleanup.afl",
+            r#"afl 1
+workflow cleanup_reads {
+  limits { max_active_wall: 20m, max_wall: 20m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2) {
+    worker: branch true {
+      true => {
+        step arm_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+        cleanup(on: always) {
+          step cleanup_get = call kv.get(key: frame_key(), timeout: 1m)
+          hook cleanup_drain on_drain() for cleanup_reads {
+            step drain_get = call kv.get(key: frame_key(), timeout: 1m)
+          }
+        }
+        obligation finish(on: always) {
+          step obligation_get = call kv.get(key: frame_key(), timeout: 1m)
+          hook obligation_drain on_drain() for cleanup_reads {
+            step drain_get = call kv.get(key: frame_key(), timeout: 1m)
+          }
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parallel_cleanup_reads_after_its_own_write() {
+        crate::compile(
+            "cleanup.afl",
+            r#"afl 1
+workflow cleanup_writes {
+  limits { max_active_wall: 20m, max_wall: 20m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2) {
+    worker: branch true {
+      true => {
+        hook read_on_drain on_drain() for cleanup_writes {
+          step arm_get = call kv.get(key: frame_key(), timeout: 1m)
+        }
+        obligation finish(on: always) {
+          step obligation_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+          step obligation_get = call kv.get(key: frame_key(), timeout: 1m)
+        }
+        cleanup(on: always) {
+          step cleanup_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+          step cleanup_get = call kv.get(key: frame_key(), timeout: 1m)
+          step checked = branch true {
+            true => {
+              step branch_get = call kv.get(key: frame_key(), timeout: 1m)
+              emit branch_get.found
+            }
+            else => { emit false }
+          }
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parallel_arm_rejects_read_after_write() {
+        let err = crate::compile(
+            "parallel.afl",
+            r#"afl 1
+workflow arm_reads {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2) {
+    worker: branch true {
+      true => {
+        step arm_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+        step arm_get = call kv.get(key: frame_key(), timeout: 1m)
+        emit arm_get.found
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.diagnostics[0].code, "E0407");
     }
 }

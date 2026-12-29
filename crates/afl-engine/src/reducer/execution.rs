@@ -181,8 +181,10 @@ pub fn capture_memory_snapshots(
                 .memory_kv_entries_bounded(&scope, &binding.name, entry_budget)?
                 .into_iter()
                 .map(|(key_bytes, entry)| {
-                    let key: Value = serde_json::from_slice(&key_bytes)?;
-                    let value: Value = serde_json::from_slice(&entry.value)?;
+                    let key: Value = serde_json::from_slice(&key_bytes)
+                        .map_err(|_| Error::Invalid("stored memory kv key"))?;
+                    let value: Value = serde_json::from_slice(&entry.value)
+                        .map_err(|_| Error::Invalid("stored memory kv value"))?;
                     Ok(json!({
                         "key": key,
                         "value": value,
@@ -194,7 +196,8 @@ pub fn capture_memory_snapshots(
                 .memory_event_log_ordered_bounded(&scope, &binding.name, entry_budget)?
                 .into_iter()
                 .map(|entry| {
-                    let payload: Value = serde_json::from_slice(&entry.payload)?;
+                    let payload: Value = serde_json::from_slice(&entry.payload)
+                        .map_err(|_| Error::Invalid("stored memory event_log payload"))?;
                     Ok(json!({
                         "seq": entry.seq,
                         "payload": payload,
@@ -557,6 +560,13 @@ pub trait PublicationAdapter {
     ) -> Result<Option<crate::publication::Receipt>> {
         Err(Error::AdapterUnavailable(call.operation.into()))
     }
+
+    /// Check the live consumer of a decision that still waits for its answer.
+    /// This reads only; a changed consumer is `approval::Error::Binding`.
+    fn check_pending_consumer(
+        &self,
+        pending: &crate::publication::PendingConsumer<'_>,
+    ) -> Result<()>;
 
     fn publish(
         &self,
@@ -966,15 +976,9 @@ impl Program {
         state.bind_actor(&execution.run, host.trust().owners())?;
         let result = self.reduce(store, &run_id, state, None, Some(&execution));
         if let Some(coordinator) = coordinator
-            && matches!(&result, Err(Error::Deadline | Error::Approval(_)))
+            && let Err(error) = &result
         {
-            crate::subrun::local::cancel_root(
-                store,
-                &run_id,
-                "parent deadline or cancellation",
-                settlement_time(host.clock()?.evidence, &pin.origin, pin.max_slew_ppm)?,
-                Some(&mut coordinator.borrow_mut()),
-            )?;
+            execution.settle_root_error(store, coordinator, error)?;
         }
         result
     }
@@ -1176,6 +1180,38 @@ pub(super) fn resolve_max_cost_usd(limits: &Value, state: &super::State) -> Resu
 }
 
 impl Execution<'_> {
+    /// Settle the children of a root that is cancelled or past its deadline. After a lost or
+    /// regressing clock reading the root can still resume, so its children stay as they are.
+    pub(super) fn settle_root_error(
+        &self,
+        store: &mut Store,
+        coordinator: &RefCell<SubrunCoordinator>,
+        error: &Error,
+    ) -> Result<()> {
+        let ended = match error {
+            Error::Approval(_) => true,
+            Error::Deadline => {
+                self.host
+                    .cancellation()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || self
+                        .record_clock(store)
+                        .is_ok_and(|(clock, _)| self.clock_remaining(&clock).is_err())
+            }
+            _ => false,
+        };
+        if ended {
+            crate::subrun::local::cancel_root(
+                store,
+                &self.run.run_id,
+                "parent deadline or cancellation",
+                self.settlement_time()?,
+                Some(&mut coordinator.borrow_mut()),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn settlement_time(&self) -> Result<i64> {
         settlement_time(
             self.host.clock()?.evidence,
@@ -1316,9 +1352,12 @@ impl Execution<'_> {
         ))
     }
 
-    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, ClockEvidence, Duration)> {
+    pub(super) fn record_clock(
+        &self,
+        store: &mut Store,
+    ) -> Result<(RunClock, (i64, ClockEvidence))> {
         // Persist the observation before any refusal, including a wall deadline.
-        let (clock, (utc, now)) = store.update_run_clock(
+        store.update_run_clock(
             &self
                 .subruns
                 .as_ref()
@@ -1326,7 +1365,10 @@ impl Execution<'_> {
                 .unwrap_or(&self.run)
                 .run_id,
             |saved, wait, monitor| self.observe_clock(saved, self.host.clock()?, wait, monitor),
-        )?;
+        )
+    }
+
+    fn clock_remaining(&self, clock: &RunClock) -> Result<Duration> {
         let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
@@ -1347,7 +1389,12 @@ impl Execution<'_> {
             Some(remaining)
         }
         .ok_or(Error::Deadline)?;
-        Ok((utc, now, Duration::from_millis(remaining)))
+        Ok(Duration::from_millis(remaining))
+    }
+
+    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, ClockEvidence, Duration)> {
+        let (clock, (utc, now)) = self.record_clock(store)?;
+        Ok((utc, now, self.clock_remaining(&clock)?))
     }
 
     pub(super) fn time(&self, store: &mut Store) -> Result<(i64, Duration)> {
@@ -1452,14 +1499,20 @@ impl Execution<'_> {
         call: &Call<'_>,
         saved: Option<&RunClock>,
     ) -> std::result::Result<crate::publication::LiveAdmission<'_>, crate::publication::Error> {
+        use crate::publication::Error as PublicationError;
+
+        let publication_error = |error: Error, context| match error {
+            Error::Approval(error) => PublicationError::Approval(error),
+            Error::Store(error) => PublicationError::Store(error),
+            Error::Deadline => PublicationError::Deadline,
+            error if error.stops_teardown() => PublicationError::Host(Box::new(error)),
+            _ => PublicationError::Invalid(context),
+        };
         self.authorize(call)
-            .map_err(|_| crate::publication::Error::Invalid("live operation authority"))?;
-        let saved = saved.ok_or(crate::publication::Error::Invalid("publication clock"))?;
-        self.sample_admission(saved).map_err(|error| match error {
-            Error::Approval(error) => crate::publication::Error::Approval(error),
-            Error::Deadline => crate::publication::Error::Deadline,
-            _ => crate::publication::Error::Invalid("live admission"),
-        })
+            .map_err(|error| publication_error(error, "live operation authority"))?;
+        let saved = saved.ok_or(PublicationError::Invalid("publication clock"))?;
+        self.sample_admission(saved)
+            .map_err(|error| publication_error(error, "live admission"))
     }
 
     pub(super) fn authorize(&self, call: &Call<'_>) -> Result<()> {

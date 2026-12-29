@@ -104,7 +104,8 @@ impl Profile {
     pub fn verify_source(&self) -> io::Result<()> {
         let source_changed = || invalid("Kimi auth profile directory changed after staging");
         let oauth_changed = || invalid("Kimi OAuth directory changed after staging");
-        let source = open_directory(fd::CWD, &self.source_path).map_err(|_| source_changed())?;
+        let source = open_directory(fd::CWD, &self.source_path)
+            .map_err(|error| changed_at(&self.source_path, error, source_changed()))?;
         if !same_entry(&source.metadata()?, &self.source.metadata()?) {
             return Err(source_changed());
         }
@@ -116,19 +117,30 @@ impl Profile {
                 if !same_entry(&current.metadata()?, &identity) {
                     return Err(oauth_changed());
                 }
-                if fs::read_link(&link).map_err(|_| link_changed())?
+                if fs::read_link(&link).map_err(|error| changed_at(&link, error, link_changed()))?
                     != self.source_path.join("oauth")
-                    || !same_entry(&fs::metadata(&link).map_err(|_| link_changed())?, &identity)
+                    || !same_entry(
+                        &fs::metadata(&link)
+                            .map_err(|error| changed_at(&link, error, link_changed()))?,
+                        &identity,
+                    )
                 {
                     return Err(link_changed());
                 }
             }
             (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-                if !fs::symlink_metadata(&link)
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-                {
-                    return Err(link_changed());
+                match fs::symlink_metadata(&link) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_at(&link, error)),
+                    Ok(_) => return Err(link_changed()),
                 }
+            }
+            (_, Err(error)) => {
+                return Err(changed_at(
+                    &self.source_path.join("oauth"),
+                    error,
+                    oauth_changed(),
+                ));
             }
             _ => return Err(oauth_changed()),
         }
@@ -417,7 +429,24 @@ impl ProfileBudget {
 }
 
 fn io_at(path: &Path, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    // `O_NOFOLLOW` refuses a symlink. That is what the entry is, not a failure to read it.
+    let kind = if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+        io::ErrorKind::InvalidData
+    } else {
+        error.kind()
+    };
+    io::Error::new(kind, format!("{}: {error}", path.display()))
+}
+
+/// A missing entry, or one of another type, is a change. Any other error is a failure to read it.
+fn changed_at(path: &Path, error: io::Error, changed: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput => {
+            changed
+        }
+        _ if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => changed,
+        _ => io_at(path, error),
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -800,6 +829,26 @@ api_key = "af-broker-placeholder"
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_unreadable_source_is_not_a_changed_one() {
+        use rustix::io::Errno;
+
+        let kind = |errno: Errno| {
+            super::changed_at(
+                Path::new("profile"),
+                std::io::Error::from_raw_os_error(errno.raw_os_error()),
+                super::invalid("changed"),
+            )
+            .kind()
+        };
+        for errno in [Errno::NOENT, Errno::NOTDIR, Errno::LOOP] {
+            assert_eq!(kind(errno), std::io::ErrorKind::InvalidData);
+        }
+        for errno in [Errno::IO, Errno::ACCESS, Errno::MFILE] {
+            assert_ne!(kind(errno), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
     fn broker_refuses_oauth_writable_by_other_users_at_the_source() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -989,6 +1038,16 @@ disabled = ["other"]
             fs::read(source.path().join("oauth/token.json")).unwrap(),
             b"new login"
         );
+    }
+
+    #[test]
+    fn a_symlinked_entry_is_invalid_and_not_unreadable() {
+        let source = tempfile::tempdir().unwrap();
+        symlink("/dev/null", source.path().join("device_id")).unwrap();
+        let Err(error) = Profile::stage(source.path()) else {
+            panic!("a symlinked profile entry was staged");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
     }
 
     #[test]
