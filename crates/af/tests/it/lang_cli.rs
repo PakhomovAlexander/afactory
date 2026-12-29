@@ -1219,6 +1219,43 @@ fn kimi_cli_review_loop_simulates_one_bounded_repair_and_disposes_worktrees() {
 }
 
 #[test]
+fn targeted_repair_template_checks_compiles_and_simulates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "targeted-repair.afl";
+    let suite = include_str!("../../../../.af/afl/lib/targeted-repair.afl.sim.json");
+    valid(
+        &validator("afl-sim-suite-v2.json"),
+        &serde_json::from_str(suite).unwrap(),
+    );
+    std::fs::write(
+        root.join(source),
+        include_str!("../../../../.af/afl/lib/targeted-repair.afl"),
+    )
+    .unwrap();
+    std::fs::write(root.join("targeted-repair.afl.sim.json"), suite).unwrap();
+
+    success(run_in_offline_directory(root, &["check", source]));
+    let compilation = success(run_in_offline_directory(root, &["compile", source]));
+    valid(
+        &validator("afl-compilation-v6.json"),
+        &serde_json::from_str(&compilation).unwrap(),
+    );
+    let report: Value = serde_json::from_str(&success(run_in_offline_directory(
+        root,
+        &["test", "--json", source],
+    )))
+    .unwrap();
+    assert_eq!(report["passed"], 5);
+    assert_eq!(report["failed"], 0);
+    let cases = report["suites"][0]["cases"].as_array().unwrap();
+    for (case, attempts) in cases.iter().zip([2, 4, 4, 3, 3]) {
+        assert_eq!(case["counts"]["agent_attempts"], attempts, "{case}");
+        assert_eq!(case["counts"]["remote_mutations"], 0, "{case}");
+    }
+}
+
+#[test]
 fn issue_free_open_pr_refuses_candidate_contributor_and_bad_observations() {
     use serde_json::json;
 
