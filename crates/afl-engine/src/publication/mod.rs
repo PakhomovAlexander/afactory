@@ -486,9 +486,7 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         remote: &mut impl Remote,
     ) -> Result<PreparedDecision> {
-        let recorded = store
-            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
-            .is_some();
+        let recorded = decision_recorded(store, &spec)?;
         let (spec, pr) = self
             .bind_decision(store, spec, admission, remote, &|| Ok(()))
             .map_err(|error| {
@@ -528,9 +526,7 @@ impl Publication<'_> {
         timing: &PublicationTiming<'_>,
     ) -> Result<PreparedDecision> {
         let initial = timing.sample()?;
-        let recorded = store
-            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
-            .is_some();
+        let recorded = decision_recorded(store, &spec)?;
         let (spec, pr) = self
             .bind_decision(store, spec, &initial.admission(), remote, &|| {
                 timing.sample().map(drop)
@@ -635,6 +631,18 @@ impl Publication<'_> {
         }
         Ok(())
     }
+}
+
+fn decision_recorded(store: &Store, spec: &DecisionSpec) -> Result<bool> {
+    let recorded = store
+        .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+        .is_some();
+    if !recorded && store.checkpoint(&spec.run_id, &spec.frame)?.is_some() {
+        return Err(Error::Approval(approval::Error::Store(
+            crate::storage::Error::Conflict("decision checkpoint"),
+        )));
+    }
+    Ok(recorded)
 }
 
 fn binding_error(error: Error) -> Error {
