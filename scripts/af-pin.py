@@ -981,6 +981,8 @@ def check(
             or env_flag("GITHUB_ACTIONS", default=False)
         )
     )
+    if must_reconcile and not effective_repo:
+        effective_repo = os.environ.get("GH_REPO", "") or os.environ.get("GITHUB_REPOSITORY", "")
     if not problems:
         problems += digest_problems(
             version,
