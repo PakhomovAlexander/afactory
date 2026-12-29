@@ -626,6 +626,27 @@ impl EventStore {
         })
     }
 
+    /// Observe one committed SQLite snapshot across multiple reads on this connection.
+    /// The first read pins the snapshot, and dropping the transaction releases it on
+    /// success or failure. A WAL writer can continue committing while it is held.
+    pub fn with_read_transaction<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self
+            .conn
+            .is_readonly(rusqlite::MAIN_DB)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("A read transaction requires a read-only Event Store".into());
+        }
+        let _tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        read(self)
+    }
+
     /// The path of this Store's database file, when it has one: its directory is the Store's
     /// instance, which Telemetry names by its canonical path (design §5). A read; it changes
     /// nothing.

@@ -94,3 +94,51 @@ af task deliver repair-cli --confirm repair-cli \
 
 The fixture verifies one original negative-offset case and the existing pagination check. Its
 eight command Attempts demonstrate mechanics and authority; they run without a live model.
+
+## AFL V1 template for implementation and bugfix workflows
+
+The [targeted-repair template](../../.af/afl/lib/targeted-repair.afl) starts with a sealed
+candidate. Copy the schemas, subflow and required imports into the caller's AFL source.
+Use the example workflow to bind four separate agents for repair writing, bugs discovery,
+correctness discovery and read-only fix verification. The caller provides the original base
+SHA, the sealed candidate and the requirements ArtifactRef, and selects the check profile.
+Set the bounded `policy.max_repair_rounds` to 1–3. The initial check and assessment count
+as round one. A value of 2 allows one repair. For the migration, bind `blockers_only`
+from the pipeline's reviewed severity policy. The default gates on blockers and majors
+and the blocker-only setting treats majors as advisory. Minors are advisory in both modes.
+Before a live migration, bind a writer harness that accepts `input.open_findings` and
+returns a PatchCandidate against the mounted candidate tree. The native Codex writer's
+closed issue-implementation input requires an explicit binding for this structured handoff.
+
+Each round runs the check profile against its current sealed tree. A failed check sends
+its summary and any already-open findings to the next repair round. The first green tree
+gets a parallel bugs and correctness review. Once discovery opens findings, later green
+trees go to the independent fix verifier. The verifier receives the checked candidate tree and diff,
+the original finding snapshot's commit and diff digest, the current check digest and the structured
+findings grouped by reviewer and severity. The subflow requires an exact match of the
+verified findings for acceptance. A partial verdict leaves the original set open for the
+next round. This keeps one stable verification obligation across retries.
+
+The caller handles the returned `result.assessment.outcome`.
+
+| Outcome | Meaning |
+| --- | --- |
+| `review_passed` | Checks passed and discovery found no required fixes on the returned snapshot. |
+| `targeted_fixes_passed` | Checks passed and the independent verifier confirmed all required findings on the repaired snapshot. |
+| `changes_requested` | Rounds ran out with required findings still open after the latest green check. |
+| `checks_failed` | Rounds ran out with the latest check failing. Any outstanding review findings are retained. |
+
+Use the latest snapshot and check digest for any outer goal evaluation. Keep publication
+and acceptance decisions in the caller. This AFL result carries workflow evidence. Native
+Task acceptance still requires the exact typed receipts and authority described above,
+and `targeted_fixes_passed` carries the narrow guarantee from ADR-0054.
+
+Run the strict neighboring simulation suite offline with the CLI built from this checkout.
+The template uses local AFL `schema` declarations. The released `af 0.16.0` binary pinned
+by this checkout predates those declarations.
+
+```sh
+af lang check .af/afl/lib/targeted-repair.afl
+af lang compile .af/afl/lib/targeted-repair.afl
+af lang test .af/afl/lib/targeted-repair.afl
+```
