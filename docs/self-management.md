@@ -74,6 +74,79 @@ installs and how to switch. After commands, `af` also checks for a newer release
 [the release check](#the-release-check) below says when it runs, what bounds it, what it
 records and what `af self status` prints from it.
 
+### Upgrade safety and unfinished work
+
+A release replays only the persisted shapes it writes; `af` never performs implicit Store
+migration, never deletes active or historical Stores, and never opens a Store written by an older
+release with a newer binary
+([ADR-0145](adr/0145-read-only-what-this-release-writes-and-version-every-changed-shape.md)).
+Before mutating the installation or retargeting `~/.local/bin/af`, `af self update`,
+`af self channel` (without `--no-update`), `af self rollback`, `af self remove`, `af self prune`,
+and background `auto_update = "always"` inspect configured Task, Review, Scenario, and AFL Stores
+strictly read-only (without creating `-wal`/`-shm` sidecars or adding release markers) to detect
+unfinished work:
+
+- In-flight AF Tasks (`submitted`, `ready`, `running`, `waiting` including pending plan or human
+  approvals, or live writer leases) in default roots, registered Stores (`stores.toml`), and
+  Project Workspaces (`workspaces.toml`).
+- In-flight AFL runs (`$XDG_STATE_HOME/afl/runs.sqlite`) without a terminal checkpoint, including
+  pending decision approvals, reserved or ambiguous effects, suspended waits, and active migrations.
+- Active Scenario runs (`$XDG_STATE_HOME/af/scenarios/runs/scenarios.sqlite` or registered Scenario
+  Stores) in `ready`, `running`, or `waiting` state, including pending decision approvals.
+- Live Store locks (`*.lock`) held by running `af` processes, or unreadable Stores belonging to the
+  outgoing release.
+
+When unfinished work exists for the outgoing release, an upgrade or channel switch does not
+download, install, or retarget the default binary silently:
+
+- **Non-interactive runs** refuse before any mutation (exit 1), list the unfinished items and
+  pending approvals, and state the three safe choices:
+  1. **Finish on the old version:** complete or cancel unfinished work on the current release
+     (`AF_VERSION=<old> af ...`), then rerun `af self update`.
+  2. **Install alongside without changing the default:** run `af self install <new>` to install and
+     verify the new release beside the current one while keeping the old binary, default symlink,
+     and all Stores untouched (invoke the new release explicitly with `AF_VERSION=<new> af ...`).
+  3. **Start the new version with fresh state:** keep the old binary and Stores untouched and run
+     the new release against a separate `--state <new-dir>` or clean `XDG_STATE_HOME`.
+- **Interactive terminals** display the same unfinished-work summary and safe choices, then ask
+  for explicit confirmation (`[y/N]`) before installing alongside and switching the default.
+  Declining (`n`, empty Enter, or EOF) cancels with zero mutation to binaries, symlinks,
+  configuration, or Stores. Confirming keeps the previous binary and all existing Stores untouched
+  (no migration) so `AF_VERSION=<old>` or `af self rollback` can return to them.
+- **Same-version continuation:** targeting the already-active release
+  (`af self update --version <current>`) is not a cross-version switch and leaves the running
+  binary and its Stores usable.
+- **Background `auto_update = "always"`:** records the newest available release in the check cache
+  but skips background installation and default retargeting while unfinished work exists.
+- **`af self status`:** shows an `active work:` line in human output when unfinished work is
+  detected, and in `af/self-status@2` (`--json`) keeps its schema while steering `next_action`
+  away from an in-place update toward safe alongside installation (`af self install <version>`).
+- **`af self remove` and `af self prune`:** refuse to delete an installed release while unfinished
+  work written by that release exists in configured Stores, so the original runtime stays available.
+
+#### Project pin conflicts (`.af/af.lock`)
+
+- Inside a repository whose `.af/af.lock` is invalid/refused (for example, a symlink, oversized
+  file, or nightly pin) or pins a version different from the update target that is not installed on
+  the machine, `af self update` and `af self channel` refuse before mutation and explain the safe
+  choices (`af self install <pinned>`, `af self install <target>`, or refreshing the lock with
+  fresh state via `af onboard --refresh-lock --af <target>`).
+- When the project's pinned version is already installed, `af self update` retains that version so
+  the project continues dispatching to its pin until refreshed, and prints a note naming the lock.
+- During command dispatch, if a repository pins a newer release that is not installed, or pins any
+  release whose archive or receipt digest disagrees with `.af/af.lock`, dispatch refuses before
+  execution. If a repository pins an older release that is not installed and its target Store
+  already exists with state written by another release or unfinished work, dispatch also refuses
+  before execution rather than falling back to the newer binary against the older Store.
+
+#### Rollback
+
+`af self rollback` verifies that the previously active version is still installed before changing
+the default symlink. Rolling back *to* the release that owns unfinished work restores that
+original runtime cleanly so its Stores remain usable without migration. Rolling back *away* from
+unfinished work owned by the current release follows the same refusal / interactive confirmation
+guard before mutating the default symlink.
+
 ## Channels
 
 `[self] channel` says what `af self` installs and updates to:
@@ -296,8 +369,17 @@ af self uninstall           # every installed version and the default link
 af self uninstall --purge   # also config, state, cache, Stores, completions and man pages
 ```
 
-Without `--purge`, `uninstall` keeps af's config, state and cache, and names the completion files
-and man pages `setup-shell --write` installed, with the `rm` line that removes them: af itself is
-gone once it finishes. `--purge` removes those too, with every registered Store and the Claude
-history af's Workers left in each registered Claude config directory
-([ADR-0144](adr/0144-hold-afs-disk-use-to-a-machine-budget.md)).
+Without `--purge`, `uninstall` keeps af's config, state, cache, and all Stores (Task, Review,
+Project, Scenario, and AFL) untouched, and names the completion files and man pages
+`setup-shell --write` installed, with the `rm` line that removes them: af itself is gone once it
+finishes. If unfinished work exists in those Stores, `uninstall` prints a preservation notice
+naming the `af self install <version>` command that restores the original runtime; if a running
+`af` process currently holds a live Store lock, `uninstall` refuses before mutation.
+
+`--purge` removes those directories too, with every registered Store and the Claude history af's
+Workers left in each registered Claude config directory
+([ADR-0144](adr/0144-hold-afs-disk-use-to-a-machine-budget.md)), except reserved OS-account wake
+authority. `--purge` refuses before removing any binary or Store whenever unfinished work (in-flight
+Tasks, AFL runs, Scenario runs, pending approvals, held Store locks, or incompatible Stores) exists
+in configured Stores; finish or cancel that work first, or run `af self uninstall` without
+`--purge` to keep user state intact.

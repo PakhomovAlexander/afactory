@@ -1406,3 +1406,695 @@ fn uninstall_names_the_shell_files_it_leaves_and_purge_removes_them() {
     assert!(text.contains("af man page(s) from"), "{text}");
     assert!(!zsh.exists() && !man.join("af.1").exists());
 }
+
+// ------------------------------------------------------------------------------------------
+// GA 21: Upgrade safety, unfinished work protection, project pin conflicts, rollback & uninstall
+
+fn sha256_path(path: &Path) -> String {
+    common::sha256_hex(&std::fs::read(path).unwrap())
+}
+
+/// Create a purpose-built foreign-release Task Store fixture written by `release` (never touching
+/// any real user Store) with a clean checkpoint and no `-wal`/`-shm` sidecars.
+fn make_foreign_task_store(dir: &Path, release: Option<&str>) {
+    std::fs::create_dir_all(dir.join("cas/objects")).unwrap();
+    let db = dir.join("events.sqlite");
+    drop(af_store::EventStore::open(&db).unwrap());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("DELETE FROM store_writers;").unwrap();
+    conn.execute(
+        "INSERT INTO events (envelope, run_id, sequence, event_id, type, occurred_at, artifact_refs, payload)
+         VALUES ('review.kernel/RunEvent@7', 'task:old-work', 0, 'evt00000000000000000000001', 'TaskTransition@9', '2026-01-01T00:00:00Z', '[]', '{}')",
+        [],
+    )
+    .unwrap();
+    if let Some(version) = release {
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES (?1, '{}')",
+            [version],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    let _ = std::fs::remove_file(dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(dir.join("events.sqlite-shm"));
+}
+
+/// Create a purpose-built AFL Store fixture (`$XDG_STATE_HOME/afl/runs.sqlite`) with one
+/// in-flight run awaiting decision approval, cleanly checkpointed without WAL sidecars.
+fn make_pending_afl_store(sandbox: &Sandbox, run_id: &str) -> std::path::PathBuf {
+    let afl_dir = sandbox.path("state/afl");
+    std::fs::create_dir_all(&afl_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&afl_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let db = afl_dir.join("runs.sqlite");
+    {
+        let mut store = afl_engine::storage::Store::create(&db).unwrap();
+        let header = afl_engine::storage::RunHeader {
+            pin_digest: "sha256:fixture".into(),
+            bytes: b"{}".to_vec(),
+        };
+        store.record_run(run_id, &header).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO decisions
+             (run_id, frame_key, step_id, nonce, expires_at_ms, choice, op_id, args_jcs, preimage, revoked, denial_receipt)
+             VALUES (?1, 'fk1:approve', 'approve', 'n-1', ?2, 'approve', ?3, ?4, ?5, 0, NULL)",
+            rusqlite::params![
+                run_id,
+                i64::MAX,
+                afl_engine::approval::STRUCTURAL_DECISION_OP,
+                b"{}".as_slice(),
+                b"preimage".as_slice(),
+            ],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-wal"));
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-shm"));
+    db
+}
+
+/// Mark the fixture AFL run terminal (succeeded) and clear its pending decision.
+fn complete_afl_run(db: &Path, run_id: &str) {
+    {
+        let mut store = afl_engine::storage::Store::open(db).unwrap();
+        store
+            .record_checkpoint(
+                run_id,
+                &afl_engine::storage::FrameKey::new("fk1:$cli_terminal").unwrap(),
+                b"{\"schema\":\"afl/cli-terminal@1\"}",
+            )
+            .unwrap();
+    }
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute(
+        "UPDATE decisions SET revoked = 1 WHERE run_id = ?1",
+        [run_id],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+    let _ = std::fs::remove_file(db.with_file_name("runs.sqlite-wal"));
+    let _ = std::fs::remove_file(db.with_file_name("runs.sqlite-shm"));
+}
+
+/// Create a purpose-built Scenario Store fixture with one run waiting on a human decision.
+fn make_waiting_scenario_store(sandbox: &Sandbox, run_id: &str) -> std::path::PathBuf {
+    let store_dir = sandbox.path("state/af/scenarios");
+    let runs_dir = store_dir.join("runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    write(&runs_dir.join("scenario-owner"), "af/scenario-store@18\n");
+    let db = runs_dir.join("scenarios.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
+    )
+    .unwrap();
+    let doc = serde_json::json!({
+        "schema": "af/scenario-store@18",
+        "writer_version": VERSION,
+        "runs": {
+            run_id: {
+                "status": "waiting",
+                "waiting": { "kind": "decision", "step": "approve-release" }
+            }
+        }
+    });
+    conn.execute(
+        "INSERT INTO journal VALUES (1, ?1, 'fixture')",
+        [doc.to_string()],
+    )
+    .unwrap();
+    db
+}
+
+fn complete_scenario_run(db: &Path, run_id: &str) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let doc = serde_json::json!({
+        "schema": "af/scenario-store@18",
+        "writer_version": VERSION,
+        "runs": {
+            run_id: { "status": "succeeded" }
+        }
+    });
+    conn.execute(
+        "UPDATE journal SET document = ?1 WHERE id = 1",
+        [doc.to_string()],
+    )
+    .unwrap();
+}
+
+/// Compute the default local Task Store path under `sandbox.path("state")` for `repo`.
+fn default_task_store_in(sandbox: &Sandbox, repo: &Path) -> std::path::PathBuf {
+    let canonical = std::fs::canonicalize(repo).unwrap();
+    let digest = common::sha256_hex(canonical.as_os_str().as_encoded_bytes());
+    sandbox.path(&format!("state/af/task/local/{}", &digest[..16]))
+}
+
+#[test]
+fn update_refuses_before_mutation_when_unfinished_work_exists_and_allows_safe_choices() {
+    let newer = next_release_version();
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    let real = sandbox.adopt_real_binary();
+    // Activate VERSION as the initial managed default before creating unfinished work.
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // 1. Real unfinished AF Task opened by VERSION (without --execute) in a registered Store.
+    let fixture_root = sandbox.path("task-fixture");
+    std::fs::create_dir_all(&fixture_root).unwrap();
+    let (repo, task_state) = crate::task_gc::fixture(&fixture_root);
+    let opened = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "start", "--file", "gc-older.json", "--state"])
+        .arg(&task_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(opened.status.success(), "{}", err(&opened));
+    let opened_doc: serde_json::Value = serde_json::from_slice(&opened.stdout).unwrap();
+    let plan_id = opened_doc["plan_id"].as_str().unwrap().to_string();
+
+    // 2. Purpose-built unfinished AFL run (pending decision approval) + waiting Scenario run.
+    let afl_db = make_pending_afl_store(&sandbox, "afl-pending-1");
+    let scenario_db = make_waiting_scenario_store(&sandbox, "sc-waiting-1");
+
+    // Snapshot Store digests before attempting any self-management operations.
+    let task_db = task_state.join("events.sqlite");
+    let task_before = sha256_path(&task_db);
+    let afl_before = sha256_path(&afl_db);
+    let scenario_before = sha256_path(&scenario_db);
+
+    // `af self status` surfaces active work in human mode and keeps `af/self-status@2` valid in JSON.
+    let status_text = sandbox
+        .command(&real)
+        .args(["self", "status"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(status_text.status.success(), "{}", err(&status_text));
+    assert!(
+        out(&status_text).contains("active work:")
+            && out(&status_text).contains("3 unfinished item(s)")
+            && out(&status_text).contains("2 pending approval(s)"),
+        "{}",
+        out(&status_text)
+    );
+    let status_json = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(status_json.status.success(), "{}", err(&status_json));
+    let status_doc: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    crate::schemas::valid(
+        &crate::schemas::validator("self-status-v2.json"),
+        &status_doc,
+    );
+
+    // `af self update --check` still reports exit 10 and warns about unfinished work on stderr.
+    let check = sandbox
+        .command(&real)
+        .args(["self", "update", "--check"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(10), "{}", err(&check));
+    assert!(out(&check).contains(&newer), "{}", out(&check));
+    assert!(
+        err(&check).contains("unfinished work detected")
+            && err(&check).contains(&format!("af self install {newer}")),
+        "{}",
+        err(&check)
+    );
+
+    // Non-interactive `af self update` MUST refuse BEFORE downloading, installing, or mutating.
+    let refused = sandbox
+        .command(&real)
+        .args(["self", "update"])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{}", out(&refused));
+    let stderr = err(&refused);
+    assert!(
+        stderr.contains("refusing update")
+            && stderr.contains("gc-older")
+            && stderr.contains("afl-pending-1")
+            && stderr.contains("sc-waiting-1")
+            && stderr.contains("2 pending approval(s)")
+            && stderr.contains("No implicit Store migration")
+            && stderr.contains("Safe choices:")
+            && stderr.contains(&format!("1. Finish unfinished work on af {VERSION}"))
+            && stderr.contains(&format!(
+                "2. Retain af {VERSION} and its Store(s) untouched"
+            ))
+            && stderr.contains(&format!("af self install {newer}"))
+            && stderr.contains(&format!("3. Start af {newer} with fresh state"))
+            && stderr.contains("af self rollback")
+            && stderr.contains("nothing was changed"),
+        "{stderr}"
+    );
+    assert!(
+        !sandbox.versions().join(&newer).exists(),
+        "new version must not be installed when refused"
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&task_db), task_before);
+    assert_eq!(sha256_path(&afl_db), afl_before);
+    assert_eq!(sha256_path(&scenario_db), scenario_before);
+    assert!(!afl_db.with_file_name("runs.sqlite-wal").exists());
+    assert!(!afl_db.with_file_name("runs.sqlite-shm").exists());
+
+    // Same-version continuation (`--version VERSION`) is allowed and leaves the Task usable.
+    let same = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(same.status.success(), "{}", err(&same));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // Safe Choice (2): `af self install <newer>` installs alongside without moving the default.
+    let alongside = sandbox
+        .command(&real)
+        .args(["self", "install", &newer])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(alongside.status.success(), "{}", err(&alongside));
+    assert!(sandbox.versions().join(&newer).join("af").is_file());
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(
+        out(&alongside).contains(&format!("default remains af {VERSION}"))
+            && out(&alongside).contains("untouched"),
+        "{}",
+        out(&alongside)
+    );
+
+    // Finish all unfinished work on the original VERSION runtime, proving the fixture remained
+    // completely usable on its original binary.
+    let finished = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args([
+            "task",
+            "run",
+            "gc-older",
+            "--confirm-plan",
+            &plan_id,
+            "--state",
+        ])
+        .arg(&task_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(finished.status.success(), "{}", err(&finished));
+    let finished_doc: serde_json::Value = serde_json::from_slice(&finished.stdout).unwrap();
+    assert_eq!(finished_doc["result"]["acceptance"], "satisfied");
+    complete_afl_run(&afl_db, "afl-pending-1");
+    complete_scenario_run(&scenario_db, "sc-waiting-1");
+
+    // Once all unfinished work is terminal, `af self update` succeeds cleanly.
+    let updated = sandbox
+        .command(&real)
+        .args(["self", "update"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(updated.status.success(), "{}", err(&updated));
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+}
+
+#[test]
+fn project_pin_conflicts_refuse_before_mutation_for_self_update_and_older_pin_stores() {
+    let newer = next_release_version();
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let old_digest = sandbox.publish("0.8.1", false);
+    sandbox.sign("0.8.1", &signer, None);
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    // Also publish a tampered release to re-verify bad checksum refusal beside active fixtures.
+    sandbox.publish("0.8.5", true);
+    sandbox.sign("0.8.5", &signer, None);
+
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    // Case 1: Inside a repo pinning uninstalled 0.8.1, `af self update` refuses before mutation.
+    let repo = sandbox.pinned_repo("pinned-old", &Sandbox::lock("0.8.1", Some(&old_digest)));
+    let refused_update = sandbox
+        .command(&real)
+        .args(["self", "update"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_update.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_update)
+    );
+    assert!(
+        err(&refused_update).contains("project pin conflict")
+            && err(&refused_update).contains("pins af 0.8.1, which is not installed")
+            && err(&refused_update).contains("af self install 0.8.1")
+            && err(&refused_update).contains(&format!("af self install {newer}"))
+            && err(&refused_update).contains("nothing was changed"),
+        "{}",
+        err(&refused_update)
+    );
+    assert!(!sandbox.versions().join(&newer).exists());
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // Case 2: Inside a repo with a refused nightly pin, `af self update` refuses before mutation.
+    let bad_repo = sandbox.pinned_repo(
+        "pinned-nightly",
+        &Sandbox::lock("0.14.0-nightly.20261029", None),
+    );
+    let refused_bad = sandbox
+        .command(&real)
+        .args(["self", "update"])
+        .current_dir(&bad_repo)
+        .output()
+        .unwrap();
+    assert_eq!(refused_bad.status.code(), Some(1), "{}", out(&refused_bad));
+    assert!(
+        err(&refused_bad).contains("project pin conflict")
+            && err(&refused_bad).contains("never pinned")
+            && err(&refused_bad).contains("nothing was changed"),
+        "{}",
+        err(&refused_bad)
+    );
+    assert!(!sandbox.versions().join(&newer).exists());
+
+    // Case 3: Repo pinned to older 0.8.1 (not installed, offline) whose default Task Store was
+    // written by 0.8.1: dispatch MUST refuse before execution rather than opening 0.8.1's Store
+    // with the newer VERSION binary!
+    let old_store = default_task_store_in(&sandbox, &repo);
+    make_foreign_task_store(&old_store, Some("0.8.1"));
+    let old_db = old_store.join("events.sqlite");
+    let before = sha256_path(&old_db);
+
+    let refused_dispatch = sandbox
+        .command(&real)
+        .args(["task", "list"])
+        .current_dir(&repo)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_dispatch.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_dispatch)
+    );
+    assert!(
+        err(&refused_dispatch).contains("was written by af 0.8.1")
+            && err(&refused_dispatch).contains("No implicit Store migration")
+            && err(&refused_dispatch).contains("af self install 0.8.1")
+            && err(&refused_dispatch).contains("--state <new-dir>"),
+        "{}",
+        err(&refused_dispatch)
+    );
+    // Byte-for-byte unchanged, no VERSION marker added, no WAL/SHM created.
+    assert_eq!(sha256_path(&old_db), before);
+    assert!(!old_store.join("events.sqlite-wal").exists());
+    assert!(!old_store.join("events.sqlite-shm").exists());
+
+    // Positive control: explicitly targeting fresh state (`--state <new-dir>`) does not conflict
+    // with the untouched 0.8.1 Store.
+    let fresh_state = sandbox.path("fresh-state");
+    let fresh_run = sandbox
+        .command(&real)
+        .args(["task", "list", "--state"])
+        .arg(&fresh_state)
+        .current_dir(&repo)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(fresh_run.status.success(), "{}", err(&fresh_run));
+    assert_eq!(sha256_path(&old_db), before);
+
+    // Case 4: Bad checksum refusal leaves default, versions, and Stores completely untouched.
+    let bad_checksum = sandbox
+        .command(&real)
+        .args(["self", "install", "0.8.5"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(!bad_checksum.status.success());
+    assert!(
+        err(&bad_checksum).contains("checksum mismatch"),
+        "{}",
+        err(&bad_checksum)
+    );
+    assert!(!sandbox.versions().join("0.8.5").exists());
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&old_db), before);
+}
+
+#[test]
+fn rollback_restores_prior_runtime_for_its_store_and_guards_active_current_work() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    sandbox.publish("0.8.1", false);
+    sandbox.sign("0.8.1", &signer, None);
+
+    // Install 0.8.1 first (becomes default), then adopt VERSION and switch default to VERSION.
+    let install_old = sandbox
+        .command(common::af_binary())
+        .args(["self", "install", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(install_old.status.success(), "{}", err(&install_old));
+    assert_eq!(sandbox.default_target().as_deref(), Some("0.8.1"));
+
+    let real = sandbox.adopt_real_binary();
+    let activate_new = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate_new.status.success(), "{}", err(&activate_new));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // Place a foreign Store owned by 0.8.1 under default task state.
+    let old_store = sandbox.path("state/af/task/local/aaaaaaaaaaaaaaaa");
+    make_foreign_task_store(&old_store, Some("0.8.1"));
+    let old_db = old_store.join("events.sqlite");
+    let old_before = sha256_path(&old_db);
+
+    // `remove` and `prune` protect 0.8.1 while 0.8.1 owns state in configured Stores.
+    let refused_remove = sandbox
+        .command(&real)
+        .args(["self", "remove", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(!refused_remove.status.success());
+    assert!(
+        err(&refused_remove).contains("owns unfinished work"),
+        "{}",
+        err(&refused_remove)
+    );
+    write(
+        &sandbox.path("config/af/config.toml"),
+        "[self]\nkeep_versions = 1\n",
+    );
+    let prune = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(prune.status.success(), "{}", err(&prune));
+    assert!(
+        sandbox.versions().join("0.8.1/af").is_file(),
+        "prune must keep version owning unfinished Store"
+    );
+
+    // Add active unfinished work owned by CURRENT (VERSION): rollback AWAY from VERSION must
+    // refuse before mutation!
+    let afl_db = make_pending_afl_store(&sandbox, "current-afl-run");
+    let afl_before = sha256_path(&afl_db);
+    let refused_rollback = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_rollback.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_rollback)
+    );
+    assert!(
+        err(&refused_rollback).contains("refusing rollback")
+            && err(&refused_rollback).contains("current-afl-run")
+            && err(&refused_rollback).contains("nothing was changed"),
+        "{}",
+        err(&refused_rollback)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&old_db), old_before);
+    assert_eq!(sha256_path(&afl_db), afl_before);
+
+    // Once VERSION's own work completes, rolling back TO 0.8.1 MUST SUCCEED even though 0.8.1's
+    // Store is still present, restoring 0.8.1 as default with zero mutation to 0.8.1's Store!
+    complete_afl_run(&afl_db, "current-afl-run");
+    let rollback = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(rollback.status.success(), "{}", err(&rollback));
+    assert_eq!(sandbox.default_target().as_deref(), Some("0.8.1"));
+    assert!(
+        out(&rollback).contains("af 0.8.1 is the default again")
+            && out(&rollback).contains("can now continue its 1 unfinished item(s)"),
+        "{}",
+        out(&rollback)
+    );
+    assert_eq!(sha256_path(&old_db), old_before);
+    assert!(!old_store.join("events.sqlite-wal").exists());
+    assert!(!old_store.join("events.sqlite-shm").exists());
+}
+
+#[test]
+fn uninstall_preserves_stores_by_default_and_purge_refuses_while_unfinished_work_exists() {
+    let sandbox = Sandbox::new();
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    // Create unfinished AFL run + foreign 0.8.1 Task Store.
+    let afl_db = make_pending_afl_store(&sandbox, "uninstall-afl-1");
+    let foreign_store = sandbox.path("state/af/task/local/bbbbbbbbbbbbbbbb");
+    make_foreign_task_store(&foreign_store, Some("0.8.1"));
+    let foreign_db = foreign_store.join("events.sqlite");
+    let afl_before = sha256_path(&afl_db);
+    let foreign_before = sha256_path(&foreign_db);
+
+    // `--purge` MUST refuse before unlinking any binary, symlink, or Store!
+    let refused_purge = sandbox
+        .command(&real)
+        .args(["self", "uninstall", "--purge"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_purge.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_purge)
+    );
+    assert!(
+        err(&refused_purge).contains("purge refused:")
+            && err(&refused_purge).contains("uninstall-afl-1")
+            && err(&refused_purge).contains("without --purge"),
+        "{}",
+        err(&refused_purge)
+    );
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&afl_db), afl_before);
+    assert_eq!(sha256_path(&foreign_db), foreign_before);
+
+    // Plain `af self uninstall` refuses while a live Store lock is held.
+    let lock_path = foreign_store.join("running.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let _held = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .expect("lock fixture Store");
+    let refused_live = sandbox
+        .command(&real)
+        .args(["self", "uninstall"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_live.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_live)
+    );
+    assert!(
+        err(&refused_live).contains("holds a Store lock now"),
+        "{}",
+        err(&refused_live)
+    );
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+    drop(_held);
+    std::fs::remove_file(&lock_path).unwrap();
+
+    // Plain `af self uninstall` removes binaries & symlink while preserving ALL Stores untouched.
+    let uninstalled = sandbox
+        .command(&real)
+        .args(["self", "uninstall"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(uninstalled.status.success(), "{}", err(&uninstalled));
+    assert!(
+        out(&uninstalled).contains("kept config, state, and cache")
+            && out(&uninstalled).contains("preserved 2 unfinished item(s)")
+            && out(&uninstalled).contains("af self install"),
+        "{}",
+        out(&uninstalled)
+    );
+    assert!(!sandbox.versions().exists());
+    assert!(std::fs::symlink_metadata(sandbox.path("bin/af")).is_err());
+    assert_eq!(sha256_path(&afl_db), afl_before);
+    assert_eq!(sha256_path(&foreign_db), foreign_before);
+}

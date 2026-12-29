@@ -2027,3 +2027,202 @@ fn the_anonymous_route_needs_no_gh_and_says_its_real_reason() {
     assert!(status < hint, "{stderr}");
     assert!(stderr.contains("GitHub CLI is not installed"), "{stderr}");
 }
+
+/// GA 21: interactive `af self update` refuses/cancels with zero mutation when unfinished work
+/// exists, explicit confirmation preserves the old binary and Stores untouched (no migration),
+/// rollback restores the original runtime so the unfinished fixture completes cleanly, and
+/// background `auto_update = "always"` never silently retargets over unfinished work.
+#[test]
+fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_back_cleanly() {
+    let newer = newer_release();
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    let real = sandbox.adopt_real_binary();
+    let home = sandbox.path("home");
+
+    // Set VERSION as the initial managed default.
+    let activate = headless(
+        &sandbox,
+        &real,
+        &home,
+        &["self", "update", "--version", VERSION],
+    );
+    assert!(activate.status.success(), "{}", err(&activate));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // Create a real unfinished Task under VERSION using an isolated fixture repo & Store.
+    let fixture_root = sandbox.path("task-fixture");
+    std::fs::create_dir_all(&fixture_root).unwrap();
+    let (repo, task_state) = crate::task_gc::fixture(&fixture_root);
+    let opened = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "start", "--file", "gc-older.json", "--state"])
+        .arg(&task_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(opened.status.success(), "{}", err(&opened));
+    let opened_doc: serde_json::Value = serde_json::from_slice(&opened.stdout).unwrap();
+    let plan_id = opened_doc["plan_id"].as_str().unwrap().to_string();
+
+    // Also place an unfinished AFL run with a pending decision in the sandbox's AFL Store.
+    let afl_dir = sandbox.path("state/afl");
+    std::fs::create_dir_all(&afl_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&afl_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let afl_db = afl_dir.join("runs.sqlite");
+    {
+        let mut store = afl_engine::storage::Store::create(&afl_db).unwrap();
+        store
+            .record_run(
+                "interactive-afl-1",
+                &afl_engine::storage::RunHeader {
+                    pin_digest: "sha256:fixture".into(),
+                    bytes: b"{}".to_vec(),
+                },
+            )
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-wal"));
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-shm"));
+
+    let task_db = task_state.join("events.sqlite");
+    let task_before = common::sha256_hex(&std::fs::read(&task_db).unwrap());
+    let afl_before = common::sha256_hex(&std::fs::read(&afl_db).unwrap());
+    let self_state_before = std::fs::read(sandbox.path("state/af/self.toml")).unwrap();
+
+    // Step 1: Background `auto_update = "always"` caches `latest` but MUST NOT silently switch
+    // the default while unfinished work exists.
+    write(
+        &config_file(&sandbox),
+        "[self]\nauto_update = \"always\"\ncheck_every = \"1s\"\n",
+    );
+    let bg = sandbox.refresh_check(&real).output().unwrap();
+    assert!(bg.status.success(), "{}", err(&bg));
+    let cache = std::fs::read_to_string(cache_file(&sandbox)).unwrap();
+    assert!(cache.contains(&format!("latest = \"{newer}\"")), "{cache}");
+    assert!(
+        !cache.contains("[auto_updated]"),
+        "background auto_update must not activate over unfinished work: {cache}"
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(!sandbox.versions().join(&newer).exists());
+    // Restore default notify policy so only explicit update runs below.
+    write(&config_file(&sandbox), "[self]\nauto_update = \"notify\"\n");
+    let self_state_after_bg = std::fs::read(sandbox.path("state/af/self.toml")).unwrap();
+
+    let streams = tempfile::tempdir().unwrap();
+    let stdout = streams.path().join("stdout");
+    let run_pty_update = |answer: &str| {
+        let mut terminal = OnTerminal::start(&sandbox, &home, &stdout, &real, &["self", "update"]);
+        let prompt = terminal.wait_for("[y/N]");
+        terminal.type_line(answer);
+        let (code, shown) = terminal.finish();
+        let written = String::from_utf8_lossy(&std::fs::read(&stdout).unwrap()).into_owned();
+        (prompt, code, shown, written)
+    };
+
+    // Step 2: Interactive cancellation (`"n"` and empty Enter `""`) causes ZERO mutation.
+    for answer in ["n", ""] {
+        let (prompt, code, shown, written) = run_pty_update(answer);
+        assert!(
+            prompt.contains("gc-older")
+                && prompt.contains("interactive-afl-1")
+                && prompt.contains("Safe choices:")
+                && prompt.contains(&format!("af self install {newer}"))
+                && prompt.contains("No implicit Store migration"),
+            "{prompt}"
+        );
+        assert_eq!(code, 1, "cancel with {answer:?}: {shown}");
+        assert!(
+            shown.contains("update cancelled — nothing was changed"),
+            "{shown}"
+        );
+        assert!(written.is_empty(), "{written}");
+        assert!(!sandbox.versions().join(&newer).exists());
+        assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+        assert_eq!(
+            std::fs::read(sandbox.path("state/af/self.toml")).unwrap(),
+            self_state_after_bg
+        );
+        assert_eq!(
+            common::sha256_hex(&std::fs::read(&task_db).unwrap()),
+            task_before
+        );
+        assert_eq!(
+            common::sha256_hex(&std::fs::read(&afl_db).unwrap()),
+            afl_before
+        );
+    }
+    assert!(
+        !self_state_before.is_empty(),
+        "initial activation history existed"
+    );
+
+    // Step 3: Explicit confirmation (`"y"`) installs `<newer>` verified alongside `VERSION`, moves
+    // default to `<newer>`, and preserves `VERSION` binary + all Stores byte-for-byte untouched.
+    let (_, code, shown, written) = run_pty_update("y");
+    assert_eq!(code, 0, "{shown}\n{written}");
+    assert!(
+        written.contains(&format!("af {newer} is now the default"))
+            && written.contains(&format!("kept af {VERSION} and its Store(s) untouched"))
+            && written.contains("af self rollback"),
+        "{written}"
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+    let receipt =
+        std::fs::read_to_string(sandbox.versions().join(&newer).join("receipt.toml")).unwrap();
+    assert!(receipt.contains("verified_by = \"minisign\""), "{receipt}");
+    assert_eq!(
+        common::sha256_hex(&std::fs::read(&task_db).unwrap()),
+        task_before
+    );
+    assert_eq!(
+        common::sha256_hex(&std::fs::read(&afl_db).unwrap()),
+        afl_before
+    );
+
+    // Step 4: Rollback restores `VERSION` cleanly (since the active work belongs to `VERSION`!),
+    // and the original `VERSION` binary continues and finishes `gc-older` cleanly!
+    let rollback = headless(&sandbox, &real, &home, &["self", "rollback"]);
+    assert!(rollback.status.success(), "{}", err(&rollback));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(
+        out(&rollback).contains(&format!("af {VERSION} is the default again"))
+            && out(&rollback).contains("can now continue its 2 unfinished item(s)"),
+        "{}",
+        out(&rollback)
+    );
+
+    let finished = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args([
+            "task",
+            "run",
+            "gc-older",
+            "--confirm-plan",
+            &plan_id,
+            "--state",
+        ])
+        .arg(&task_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(finished.status.success(), "{}", err(&finished));
+    let finished_doc: serde_json::Value = serde_json::from_slice(&finished.stdout).unwrap();
+    assert_eq!(finished_doc["result"]["acceptance"], "satisfied");
+    assert_eq!(
+        common::sha256_hex(&std::fs::read(&afl_db).unwrap()),
+        afl_before
+    );
+}

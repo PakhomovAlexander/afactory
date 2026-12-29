@@ -34,6 +34,8 @@ use sha2::{Digest, Sha256};
 use crate::cli::{Af, Shell};
 use crate::config::{self, AutoUpdate, Channel, InstallPins, SelfPolicy};
 
+mod active_work;
+
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const TARGET: &str = env!("AF_TARGET");
 pub(crate) const COMMIT: &str = env!("AF_GIT_COMMIT");
@@ -2411,6 +2413,13 @@ pub(crate) fn maybe_dispatch(argv: &[String], producer_held: bool) {
             eprintln!("af: {why}: {reason}");
             std::process::exit(1);
         }
+        refuse_if_pin_store_conflicts(
+            argv,
+            &request,
+            &why,
+            &reason,
+            "af onboard --refresh-lock --af <version>",
+        );
         eprintln!(
             "af: {why}: {reason}; this af {VERSION} runs instead — fix: af onboard --refresh-lock --af <version>"
         );
@@ -2482,7 +2491,7 @@ pub(crate) fn maybe_dispatch(argv: &[String], producer_held: bool) {
                         std::process::exit(1);
                     }
                     Err(InstallError::Other(reason)) => {
-                        not_installed(&request, &why, &reason);
+                        not_installed(argv, &request, &why, &reason);
                         return;
                     }
                 }
@@ -2495,7 +2504,12 @@ pub(crate) fn maybe_dispatch(argv: &[String], producer_held: bool) {
             Ok(Some(binary)) => break binary,
             Ok(None) if !looked_again => looked_again = true,
             Ok(None) => {
-                not_installed(&request, &why, "it was removed while this command started");
+                not_installed(
+                    argv,
+                    &request,
+                    &why,
+                    "it was removed while this command started",
+                );
                 return;
             }
             Err(InstallError::Mismatch(reason)) => {
@@ -2604,11 +2618,59 @@ fn pin_installed(
     Ok(Some(binary))
 }
 
+fn state_from_argv(argv: &[String]) -> Option<PathBuf> {
+    let mut iter = argv.iter().skip(1);
+    while let Some(word) = iter.next() {
+        if word == "--state" {
+            return iter.next().map(PathBuf::from);
+        } else if let Some(value) = word.strip_prefix("--state=") {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+/// Refuse falling back to this newer binary under an uninstalled older project pin when the
+/// target Store already exists and belongs to another release or holds unfinished work.
+fn refuse_if_pin_store_conflicts(
+    argv: &[String],
+    request: &Request,
+    why: &str,
+    reason: &str,
+    fix: &str,
+) {
+    let store_dir = state_from_argv(argv).or_else(|| {
+        let lock = request.lock.as_ref()?;
+        let repo = lock.parent()?.parent()?;
+        let canonical = std::fs::canonicalize(repo).ok()?;
+        let xdg = crate::xdg_state_root().ok()?;
+        crate::task_commands::default_task_state(&xdg, &canonical).ok()
+    });
+    let Some(store_dir) = store_dir else {
+        return;
+    };
+    let Some(store_reason) = active_work::inspect_store_for_pin(&store_dir, &request.version)
+    else {
+        return;
+    };
+    eprintln!(
+        "af: {why}, and that release is not installed ({reason}); refusing to run af {VERSION} against incompatible or unfinished state: {store_reason}\n\
+         No implicit Store migration is performed, existing Stores are never deleted, and af {VERSION} must not open Stores written by af {0}.\n\
+         Safe choices:\n\
+           1. Install and finish work on the pinned version: {fix}\n\
+           2. Keep the old Store untouched and run af {VERSION} with fresh state: rerun with `--state <new-dir>`\n\
+           3. After finishing or archiving old work, update the pin: `af onboard --refresh-lock --af {VERSION}`",
+        request.version
+    );
+    std::process::exit(1);
+}
+
 /// The requested release is not installed and will not be, for `reason`. Fail closed whenever
 /// running on would mean an older binary interpreting a newer release's pin, or ignoring an
-/// explicit request. An older pin under a newer binary is the #47 case: return, so this binary
+/// explicit request, or running a newer binary against an older pin's existing Store. An older
+/// pin under a newer binary with no conflicting Store is the #47 case: return, so this binary
 /// runs, and say so.
-fn not_installed(request: &Request, why: &str, reason: &str) {
+fn not_installed(argv: &[String], request: &Request, why: &str, reason: &str) {
     let explicit = request.lock.is_none();
     let newer = match (Version::parse(&request.version), Version::parse(VERSION)) {
         (Ok(pinned), Ok(running)) => pinned > running,
@@ -2629,6 +2691,7 @@ fn not_installed(request: &Request, why: &str, reason: &str) {
         );
         std::process::exit(1);
     }
+    refuse_if_pin_store_conflicts(argv, request, why, reason, &fix);
     eprintln!(
         "af: {why}; that release is not installed ({reason}), so this af {VERSION} runs instead — fix: {fix}"
     );
@@ -2949,11 +3012,13 @@ fn check_lock_path(paths: &Paths) -> PathBuf {
 
 /// The one command `af self status` names, as its JSON carries it: `rm` of a stalled check's
 /// lock first; else the update to a pre-release newer than both the running af and `latest`,
-/// as the text's `(you run …: af self update --rc)` says; else none.
+/// as the text's `(you run …: af self update --rc)` says (or `af self install <pre>` when
+/// unfinished work blocks switching the default); else none.
 fn status_next_action(
     stalled_lock: Option<&Path>,
     latest: Option<&str>,
     prerelease: Option<&str>,
+    active_work_blocks_update: bool,
 ) -> Option<String> {
     if let Some(lock) = stalled_lock {
         return Some(format!(
@@ -2966,7 +3031,13 @@ fn status_next_action(
     let latest = parse(latest);
     parse(prerelease)
         .filter(|pre| latest.as_ref().is_none_or(|latest| pre > latest) && *pre > running)
-        .map(|_| "af self update --rc".to_string())
+        .map(|pre| {
+            if active_work_blocks_update {
+                format!("af self install {pre}")
+            } else {
+                "af self update --rc".to_string()
+            }
+        })
 }
 
 /// The check lock's file, created with its directory when missing.
@@ -3142,6 +3213,17 @@ fn run_check(paths: &Paths, policy: &SelfPolicy, cache: &mut CheckCache) -> Resu
         && let Ok(running) = Version::parse(VERSION)
         && running_receipt(paths).is_some()
     {
+        let current = observed.version.as_deref().unwrap_or(VERSION);
+        if active_work::evaluate_preflight(
+            paths,
+            current,
+            latest,
+            active_work::TransitionKind::Update,
+        )
+        .blocked
+        {
+            return Ok(());
+        }
         let latest = if policy.channel == Channel::Nightly {
             if nightly_version_date(&running).is_none() || !nightly_newer(latest, &running) {
                 return Ok(());
@@ -3255,6 +3337,7 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
     let default = default_version(&paths);
     let stalled = check_held_since(&paths).filter(|since| stalled_check(&paths, *since).is_some());
     let receipt = running_receipt(&paths);
+    let active_work = active_work::scan_active_work(&paths, true);
     let view = StatusView {
         schema: STATUS_SCHEMA,
         version: running_version(),
@@ -3281,6 +3364,7 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
             stalled.map(|_| check_lock_path(&paths)).as_deref(),
             cache.latest.as_deref(),
             cache.latest_prerelease.as_deref(),
+            !active_work.is_empty(),
         ),
         policy: PolicyView {
             update_check: policy.update_check,
@@ -3416,6 +3500,12 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
     if let Some(stalled) = stalled.and_then(|since| stalled_check(&paths, since)) {
         println!("check:      {stalled}");
     }
+    if !active_work.is_empty() {
+        println!(
+            "active work: {}",
+            active_work::format_status_line(&active_work)
+        );
+    }
     println!(
         "policy:     auto_update={} channel={} check_every={}s install_pins={} keep_versions={} source={}",
         view.policy.auto_update,
@@ -3506,6 +3596,50 @@ fn refresh_inline(paths: &Paths, policy: &SelfPolicy) {
     }
 }
 
+/// Check whether the current repository's `.af/af.lock` conflicts with switching the default
+/// binary to `target`. Refuses before mutation if the lock itself is invalid/refused or pins a
+/// version different from `target` that is not installed on this machine.
+fn check_project_pin_conflict(paths: &Paths, target: &str) -> Result<Option<Pinned>, String> {
+    let pinned = match read_pinned(Path::new(".")) {
+        Ok(Some(pinned)) => pinned,
+        Ok(None) => return Ok(None),
+        Err(reason) => {
+            return Err(format!(
+                "project pin conflict: {reason}; nothing was changed"
+            ));
+        }
+    };
+    if pinned.pin.version == target {
+        return Ok(Some(pinned));
+    }
+    if installed(paths, &pinned.pin.version).is_none() {
+        return Err(format!(
+            "project pin conflict: {} pins af {}, which is not installed, while this command targets af {target}; nothing was changed\n\
+             No implicit Store migration is performed, existing Stores are never deleted, and af {target} must not open Stores written by af {}.\n\
+             Safe choices:\n\
+               1. Install and finish work on the pinned version: `af self install {}`\n\
+               2. Retain current state and install af {target} alongside without changing the default: `af self install {target}`\n\
+               3. After finishing existing work, install af {target} and move this project to fresh state: `af self install {target} && af onboard --refresh-lock --af {target}`",
+            pinned.lock.display(),
+            pinned.pin.version,
+            pinned.pin.version,
+            pinned.pin.version,
+        ));
+    }
+    Ok(Some(pinned))
+}
+
+fn note_pinned_project_retained(pinned: Option<&Pinned>, target: &str) {
+    if let Some(pinned) = pinned.filter(|pinned| pinned.pin.version != target) {
+        println!(
+            "note: {} pins af {}; this project keeps running af {} (retained installed) until you refresh the lock (`af onboard --refresh-lock --af {target}`)",
+            pinned.lock.display(),
+            pinned.pin.version,
+            pinned.pin.version,
+        );
+    }
+}
+
 pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(), String> {
     let paths = paths()?;
     let policy = config::load_machine()?.self_policy()?;
@@ -3565,6 +3699,13 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
     };
     if check {
         if target > running {
+            let target_str = target.to_string();
+            let active = active_work::scan_active_work(&paths, false);
+            if !active.blocking_for_target(&target_str).is_empty() {
+                eprintln!(
+                    "af self: unfinished work detected; finish on af {VERSION} before updating, or install alongside with `af self install {target}`"
+                );
+            }
             println!("af {target} is available (running {VERSION})");
             std::process::exit(10);
         }
@@ -3572,6 +3713,13 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
             && channel != Channel::Rc
             && !running.pre.is_empty()
         {
+            let pre_str = prerelease.to_string();
+            let active = active_work::scan_active_work(&paths, false);
+            if !active.blocking_for_target(&pre_str).is_empty() {
+                eprintln!(
+                    "af self: unfinished work detected; finish on af {VERSION} before updating, or install alongside with `af self install {prerelease}`"
+                );
+            }
             println!("af {prerelease} is available (running {VERSION}) — af self update --rc");
             std::process::exit(10);
         }
@@ -3588,12 +3736,26 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
     let target = target.to_string();
     require_self_managed(&target)?;
     require_receipt(&paths)?;
+    let pinned_here = check_project_pin_conflict(&paths, &target)?;
+    let current = default_version(&paths).unwrap_or_else(|| running_version().to_string());
+    let confirmed_with_active_work = active_work::guard_transition(
+        &paths,
+        &current,
+        &target,
+        active_work::TransitionKind::Update,
+    )?;
     if installed(&paths, &target).is_none() {
         install(&paths, &policy, &target, None)
             .map_err(|error| update_failed(&error.to_string(), &target))?;
     }
     set_default(&paths, &target)?;
     println!("af {target} is now the default ({})", paths.bin.display());
+    if confirmed_with_active_work {
+        println!(
+            "kept af {current} and its Store(s) untouched (no implicit migration); use `AF_VERSION={current} af ...` or `af self rollback` to continue old work, and use fresh state for af {target}"
+        );
+    }
+    note_pinned_project_retained(pinned_here.as_ref(), &target);
     Ok(())
 }
 
@@ -3657,7 +3819,18 @@ pub(crate) fn channel(choice: Option<Channel>, no_update: bool) -> Result<(), St
     };
     let previous = policy.channel;
     policy.channel = channel;
-    let staged = stage_newest(&paths, &policy, channel).map_err(unchanged)?;
+    let current = default_version(&paths).unwrap_or_else(|| running_version().to_string());
+    let (latest, prerelease) =
+        resolve_channel_latest(&paths, &policy, channel).map_err(unchanged)?;
+    let pinned_here = check_project_pin_conflict(&paths, &latest)?;
+    let confirmed_with_active_work = active_work::guard_transition(
+        &paths,
+        &current,
+        &latest,
+        active_work::TransitionKind::Channel,
+    )?;
+    let staged =
+        install_channel_latest(&paths, &policy, channel, latest, prerelease).map_err(unchanged)?;
     let written = config::set_user_string("self", "channel", channel.name()).map_err(unchanged)?;
     let before = default_version(&paths);
     if let Err(error) = set_default(&paths, &staged.version) {
@@ -3720,6 +3893,13 @@ pub(crate) fn channel(choice: Option<Channel>, no_update: bool) -> Result<(), St
             channel.name()
         );
     }
+    if confirmed_with_active_work {
+        println!(
+            "kept af {current} and its Store(s) untouched (no implicit migration); use `AF_VERSION={current} af ...` or `af self rollback` to continue old work, and use fresh state for af {}",
+            staged.version
+        );
+    }
+    note_pinned_project_retained(pinned_here.as_ref(), &staged.version);
     Ok(())
 }
 
@@ -3735,10 +3915,13 @@ struct Staged {
     prerelease: Option<String>,
 }
 
-/// List `channel` at the release source and install its newest unless it is installed,
-/// verified as every install is: nothing here touches the default or the configuration. A
-/// listing that fails is noted in the check cache as a failed attempt.
-fn stage_newest(paths: &Paths, policy: &SelfPolicy, channel: Channel) -> Result<Staged, String> {
+/// List `channel` at the release source and resolve its newest version or nightly tag without
+/// downloading or installing anything yet.
+fn resolve_channel_latest(
+    paths: &Paths,
+    policy: &SelfPolicy,
+    channel: Channel,
+) -> Result<(String, Option<String>), String> {
     let src = source(policy);
     let tags = match src.tags(channel != Channel::Stable) {
         Ok(tags) => tags,
@@ -3758,6 +3941,18 @@ fn stage_newest(paths: &Paths, policy: &SelfPolicy, channel: Channel) -> Result<
         ));
     };
     let prerelease = latest_prerelease_of(&tags, channel).map(|newest| newest.to_string());
+    Ok((latest, prerelease))
+}
+
+/// Install `latest` on `channel` unless it is already installed, verified as every install is:
+/// nothing here touches the default or the configuration.
+fn install_channel_latest(
+    paths: &Paths,
+    policy: &SelfPolicy,
+    channel: Channel,
+    latest: String,
+    prerelease: Option<String>,
+) -> Result<Staged, String> {
     if channel == Channel::Nightly {
         let (version, _) = install_nightly(paths, policy, &latest, None)
             .map_err(|error| update_failed(&error.to_string(), &latest))?;
@@ -3817,6 +4012,10 @@ fn update_nightly(paths: &Paths, policy: &SelfPolicy, check: bool) -> Result<(),
         }
         return Ok(());
     }
+    let current = default_version(paths).unwrap_or_else(|| running.to_string());
+    let pinned_here = check_project_pin_conflict(paths, &tag)?;
+    let confirmed_with_active_work =
+        active_work::guard_transition(paths, &current, &tag, active_work::TransitionKind::Update)?;
     let (version, _) = install_nightly(paths, policy, &tag, None)
         .map_err(|error| update_failed(&error.to_string(), &tag))?;
     if !Version::parse(&version).is_ok_and(|version| version > running) {
@@ -3829,6 +4028,12 @@ fn update_nightly(paths: &Paths, policy: &SelfPolicy, check: bool) -> Result<(),
         "af {version} ({tag}) is now the default ({})",
         paths.bin.display()
     );
+    if confirmed_with_active_work {
+        println!(
+            "kept af {current} and its Store(s) untouched (no implicit migration); use `AF_VERSION={current} af ...` or `af self rollback` to continue old work, and use fresh state for af {version}"
+        );
+    }
+    note_pinned_project_retained(pinned_here.as_ref(), &version);
     Ok(())
 }
 
@@ -3899,8 +4104,32 @@ pub(crate) fn rollback() -> Result<(), String> {
         .map(|activation| activation.version.clone())
         .find(|version| Some(version) != current.as_ref())
         .ok_or("nothing to roll back to: only one version was ever activated")?;
+    if installed(&paths, &previous).is_none() {
+        return Err(format!(
+            "af {previous} is not installed — fix: af self install {previous}"
+        ));
+    }
+    let from = current.unwrap_or_else(|| running_version().to_string());
+    let confirmed_with_active_work = active_work::guard_transition(
+        &paths,
+        &from,
+        &previous,
+        active_work::TransitionKind::Rollback,
+    )?;
     set_default(&paths, &previous)?;
     println!("af {previous} is the default again");
+    let report = active_work::scan_active_work(&paths, true);
+    let restored = report.owned_by(&previous);
+    if !restored.is_empty() {
+        println!(
+            "af {previous} can now continue its {} unfinished item(s) in existing Store(s) untouched",
+            restored.len()
+        );
+    } else if confirmed_with_active_work {
+        println!(
+            "kept af {from} and its Store(s) untouched (no implicit migration); use `AF_VERSION={from} af ...` to return to af {from}'s work"
+        );
+    }
     Ok(())
 }
 
@@ -3909,12 +4138,31 @@ pub(crate) fn install_command(version: &str) -> Result<(), String> {
     let policy = config::load_machine()?.self_policy()?;
     let version = version.trim_start_matches('v');
     parse_version(version)?;
+    let existing_default = default_version(&paths);
+    if existing_default.is_none() && version != running_version() {
+        active_work::guard_transition(
+            &paths,
+            running_version(),
+            version,
+            active_work::TransitionKind::FirstDefault,
+        )?;
+    }
     let binary = match installed(&paths, version) {
         Some(binary) => binary,
         None => install(&paths, &policy, version, None).map_err(|error| error.to_string())?,
     };
     println!("af {version} installed at {}", binary.display());
-    if default_version(&paths).is_none() {
+    if let Some(current) = existing_default {
+        if version != current
+            && !active_work::scan_active_work(&paths, false)
+                .blocking_for_target(version)
+                .is_empty()
+        {
+            println!(
+                "default remains af {current}; existing Store(s) and unfinished work are untouched (run the new version with `AF_VERSION={version} af ...` against fresh state)"
+            );
+        }
+    } else {
         set_default(&paths, version)?;
         println!("af {version} is the default ({})", paths.bin.display());
     }
@@ -3932,9 +4180,10 @@ pub(crate) fn remove(version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the installed `version` unless it is the default or a project pins it. The check and
-/// the removal are one critical section under the versions lock, which every activation holds:
-/// a version a background check makes the default meanwhile is never deleted from under it.
+/// Remove the installed `version` unless it is the default, a project pins it, or it owns
+/// unfinished work in configured Stores. The check and the removal are one critical section under
+/// the versions lock, which every activation holds: a version a background check makes the
+/// default meanwhile is never deleted from under it.
 fn remove_version(paths: &Paths, version: &str) -> Result<(), String> {
     let _versions = install_lock(paths)?;
     if installed(paths, version).is_none() {
@@ -3948,6 +4197,11 @@ fn remove_version(paths: &Paths, version: &str) -> Result<(), String> {
     if pinned_everywhere_locked(paths).contains(version) {
         return Err(format!(
             "af {version} is pinned by a project this machine has seen (`af self status --json` lists them) — fix: re-pin those projects first"
+        ));
+    }
+    if active_work::active_writer_versions(paths).contains(version) {
+        return Err(format!(
+            "af {version} owns unfinished work in configured Store(s) — fix: finish that work on af {version} first so its Store remains usable by its original runtime"
         ));
     }
     remove_version_dir(paths, version)
@@ -3974,19 +4228,22 @@ pub(crate) fn prune() -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the installed versions beyond the newest `keep`, never the default or a pinned one,
-/// all read and removed under the versions lock as [`remove_version`] does. Returns how many
-/// were removed.
+/// Remove the installed versions beyond the newest `keep`, never the default, a pinned one, or
+/// one owning unfinished work, all read and removed under the versions lock as [`remove_version`]
+/// does. Returns how many were removed.
 fn prune_versions(paths: &Paths, keep: usize) -> Result<usize, String> {
     let _versions = install_lock(paths)?;
     let default = default_version(paths);
     let pinned = pinned_everywhere_locked(paths);
+    let active_writers = active_work::active_writer_versions(paths);
     let versions = installed_versions(paths);
     let mut removed = 0;
     let total = versions.len();
     for (index, version) in versions.iter().enumerate() {
         let version = version.to_string();
-        let protected = Some(&version) == default.as_ref() || pinned.contains(&version);
+        let protected = Some(&version) == default.as_ref()
+            || pinned.contains(&version)
+            || active_writers.contains(&version);
         let within_keep = total - index <= keep;
         if protected || within_keep {
             continue;
@@ -4001,6 +4258,16 @@ fn prune_versions(paths: &Paths, keep: usize) -> Result<usize, String> {
 pub(crate) fn uninstall(purge: bool) -> Result<(), String> {
     let paths = paths()?;
     require_receipt(&paths)?;
+    let active_report = active_work::scan_active_work(&paths, true);
+    if purge && !active_report.is_empty() {
+        return Err(active_work::format_purge_refusal(&active_report));
+    }
+    if !purge && active_report.has_live_lock() {
+        return Err(
+            "a running af process holds a Store lock now — fix: wait for it to finish, then run `af self uninstall` again"
+                .to_string(),
+        );
+    }
     if purge {
         // A purge also visits registered Stores and overlapping configured roots. Once
         // authority exists (even partially), refuse the entire teardown before any unlink.
@@ -4092,6 +4359,12 @@ pub(crate) fn uninstall(purge: bool) -> Result<(), String> {
         }
     } else {
         println!("kept config, state, and cache (add --purge to remove them)");
+        if !active_report.is_empty() {
+            println!(
+                "{}",
+                active_work::format_uninstall_preserved_notice(&active_report)
+            );
+        }
         // This af is gone now, so what it leaves is named with the command that removes it.
         let mut left: Vec<String> = Vec::new();
         for (shell, path) in &shell.completions {
