@@ -1303,6 +1303,105 @@ fn targeted_repair_template_checks_compiles_and_simulates() {
 }
 
 #[test]
+fn anomaly_guardian_workflows_check_compile_and_simulate() {
+    let dir = tempfile::tempdir().unwrap();
+    macro_rules! stage {
+        ($path:literal) => {{
+            let target = dir.path().join($path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(
+                target,
+                include_bytes!(concat!(
+                    "../../../../.af/afl/system/af-anomaly-guardian/",
+                    $path
+                )),
+            )
+            .unwrap();
+        }};
+    }
+
+    stage!("af_anomaly_guardian.afl");
+    stage!("af_anomaly_guardian.afl.sim.json");
+    stage!("afl.lock");
+    stage!("ext/af_anomaly_obs/package.toml");
+    stage!("ext/af_anomaly_obs/afl-ext.toml");
+    stage!("ext/af_anomaly_obs/observer.rs");
+    stage!("ext/af_anomaly_obs/scan-in.json");
+    stage!("ext/af_anomaly_obs/scan-out.json");
+    stage!("remediation/remediate_af_anomaly.afl");
+    stage!("remediation/remediate_af_anomaly.afl.sim.json");
+    stage!("remediation/afl.lock");
+    stage!("handoff/prepare_af_anomaly.afl");
+    stage!("handoff/prepare_af_anomaly.afl.sim.json");
+    stage!("handoff/afl.lock");
+
+    let manifest: toml::Table = toml::from_str(
+        &std::fs::read_to_string(dir.path().join("ext/af_anomaly_obs/afl-ext.toml")).unwrap(),
+    )
+    .unwrap();
+    let scan = &manifest["ops"]["scan"];
+    assert_eq!(scan["effect_class"].as_str(), Some("read_only"));
+    for key in ["egress", "secrets", "writable_paths"] {
+        assert!(scan[key].as_array().unwrap().is_empty(), "{key}");
+    }
+    let operation = "@ext/af_anomaly_obs@1.scan@1";
+    assert!(afl_ir::is_monitor_watch(operation));
+    assert_eq!(
+        serde_json::to_value(afl_ir::trust::effect_class(operation).unwrap()).unwrap(),
+        "read_only"
+    );
+
+    for (source, lock, expected_attempts) in [
+        ("af_anomaly_guardian.afl", "afl.lock", &[0, 0, 0, 0][..]),
+        (
+            "handoff/prepare_af_anomaly.afl",
+            "handoff/afl.lock",
+            &[0][..],
+        ),
+        (
+            "remediation/remediate_af_anomaly.afl",
+            "remediation/afl.lock",
+            &[4, 2, 4, 4][..],
+        ),
+    ] {
+        for (schema, artifact) in [
+            ("afl-lock-v1.json", lock.to_owned()),
+            ("afl-sim-suite-v2.json", format!("{source}.sim.json")),
+        ] {
+            valid(
+                &validator(schema),
+                &serde_json::from_slice(&std::fs::read(dir.path().join(artifact)).unwrap())
+                    .unwrap(),
+            );
+        }
+        success(run_in_offline_directory(dir.path(), &["check", source]));
+        let compiled: Value = serde_json::from_str(&success(run_in_offline_directory(
+            dir.path(),
+            &["compile", source],
+        )))
+        .unwrap();
+        valid(&validator("afl-compilation-v6.json"), &compiled);
+
+        let simulate = || {
+            success(run_in_offline_directory(
+                dir.path(),
+                &["test", "--json", "--seed", "17..17", source],
+            ))
+        };
+        let report: Value = serde_json::from_str(&simulate()).unwrap();
+        let replay: Value = serde_json::from_str(&simulate()).unwrap();
+        let cases = report["suites"][0]["cases"].as_array().unwrap();
+        assert_eq!(report["passed"], expected_attempts.len());
+        assert_eq!(report["failed"], 0);
+        assert_eq!(report["suites"][0]["cases"], replay["suites"][0]["cases"]);
+        for (case, attempts) in cases.iter().zip(expected_attempts) {
+            assert_eq!(case["counts"]["agent_attempts"], *attempts, "{case}");
+            assert_eq!(case["counts"]["remote_mutations"], 0, "{case}");
+        }
+    }
+}
+
+#[test]
 fn implementation_and_bugfix_workflows_check_compile_and_simulate() {
     let dir = tempfile::tempdir().unwrap();
     let suite_schema = validator("afl-sim-suite-v2.json");

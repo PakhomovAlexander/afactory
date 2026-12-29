@@ -1,0 +1,25 @@
+afl 1
+
+import "@af/git@1" as git
+
+// A local subrun can carry the observed packet. Repair and decision require
+// independent admission under the remediation workflow's own authority.
+workflow prepare_af_anomaly {
+  inputs {
+    detector: Text
+    fingerprint: Text
+    evidence: ArtifactRef
+    base_sha: git.Sha
+    base_tree: git.RepoTree
+  }
+
+  limits { max_active_wall: 5s, max_wall: 5s }
+
+  outputs {
+    detector: in.detector
+    fingerprint: in.fingerprint
+    evidence: in.evidence
+    base_sha: in.base_sha
+    base_tree: in.base_tree
+  }
+}

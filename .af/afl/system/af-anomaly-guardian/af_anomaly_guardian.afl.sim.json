@@ -1,0 +1,324 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "af_anomaly_guardian.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "org_ns": "afactory",
+    "max_polls": 4
+  },
+  "trust": {
+    "owners": {}
+  },
+  "cases": [
+    {
+      "name": "quiet_epoch",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "telemetry#poll@0": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256",
+          "state": "quiet",
+          "cooldown_slot": 0
+        },
+        "telemetry#poll@*": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256",
+          "state": "quiet",
+          "cooldown_slot": 0
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "events_observed": 0,
+        "reason": "monitor_exhausted"
+      }
+    },
+    {
+      "name": "a1_catch_22_dispatch",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "telemetry#poll@0": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256",
+          "state": "quiet",
+          "cooldown_slot": 0
+        },
+        "telemetry#poll@*": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256",
+          "state": "active",
+          "cooldown_slot": 42
+        },
+        "telemetry@0/prior": {
+          "found": false,
+          "value": null,
+          "version": 0,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        "telemetry@0/record/dispatch/child": {
+          "child_run_id": "anomaly-remediation-1",
+          "status": "succeeded",
+          "outputs_digest": "sha256:000000000000000000000000000000000000000000000000000000000000001a",
+          "output_summary": "recorded anomaly packet",
+          "expect_input": {
+            "target": "prepare_af_anomaly",
+            "inputs": {
+              "base_sha": "sha1:0000000000000000000000000000000000000001",
+              "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+              "detector": "evaluator_evidence_gap",
+              "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+              "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+            }
+          }
+        },
+        "telemetry@0/record/saved": {
+          "version": 1,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "value": {
+              "state": "active",
+              "cooldown_slot": 42
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "events_observed": 1,
+        "reason": "monitor_exhausted"
+      }
+    },
+    {
+      "name": "cross_epoch_dedup_and_cooldown_expiry",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "telemetry#poll@0": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256",
+          "state": "active",
+          "cooldown_slot": 42
+        },
+        "telemetry#poll@*": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000004@application/json:256",
+          "state": "active",
+          "cooldown_slot": 43
+        },
+        "telemetry#poll@1": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+          "state": "active",
+          "cooldown_slot": 42
+        },
+        "telemetry@0/prior": {
+          "found": true,
+          "value": {
+            "some": {
+              "state": "active",
+              "cooldown_slot": 42
+            }
+          },
+          "version": 1,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        "telemetry@1/prior": {
+          "found": true,
+          "value": {
+            "some": {
+              "state": "active",
+              "cooldown_slot": 42
+            }
+          },
+          "version": 1,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        "telemetry@1/record/dispatch/child": {
+          "child_run_id": "anomaly-remediation-2",
+          "status": "succeeded",
+          "outputs_digest": "sha256:000000000000000000000000000000000000000000000000000000000000001a",
+          "output_summary": "recorded anomaly packet",
+          "expect_input": {
+            "target": "prepare_af_anomaly",
+            "inputs": {
+              "base_sha": "sha1:0000000000000000000000000000000000000001",
+              "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+              "detector": "evaluator_evidence_gap",
+              "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+              "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000004@application/json:256"
+            }
+          }
+        },
+        "telemetry@1/record/saved": {
+          "version": 2,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "value": {
+              "state": "active",
+              "cooldown_slot": 43
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "events_observed": 2,
+        "reason": "monitor_exhausted"
+      }
+    },
+    {
+      "name": "post_merge_resolution_then_regression",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "telemetry#poll@0": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256",
+          "state": "active",
+          "cooldown_slot": 42
+        },
+        "telemetry#poll@*": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000006@application/json:256",
+          "state": "regressed",
+          "cooldown_slot": 42
+        },
+        "telemetry#poll@1": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000005@application/json:256",
+          "state": "resolved",
+          "cooldown_slot": 42
+        },
+        "telemetry@0/prior": {
+          "found": true,
+          "value": {
+            "some": {
+              "state": "active",
+              "cooldown_slot": 42
+            }
+          },
+          "version": 1,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        "telemetry@0/record/saved": {
+          "version": 2,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "value": {
+              "state": "resolved",
+              "cooldown_slot": 42
+            }
+          }
+        },
+        "telemetry@1/prior": {
+          "found": true,
+          "value": {
+            "some": {
+              "state": "resolved",
+              "cooldown_slot": 42
+            }
+          },
+          "version": 1,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        "telemetry#poll@2": {
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "detector": "evaluator_evidence_gap",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256",
+          "state": "active",
+          "cooldown_slot": 42
+        },
+        "telemetry@2/prior": {
+          "found": true,
+          "value": {
+            "some": {
+              "state": "resolved",
+              "cooldown_slot": 42
+            }
+          },
+          "version": 1,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        "telemetry@2/record/dispatch/child": {
+          "child_run_id": "anomaly-remediation-3",
+          "status": "succeeded",
+          "outputs_digest": "sha256:000000000000000000000000000000000000000000000000000000000000001a",
+          "output_summary": "recorded anomaly packet",
+          "expect_input": {
+            "target": "prepare_af_anomaly",
+            "inputs": {
+              "base_sha": "sha1:0000000000000000000000000000000000000001",
+              "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+              "detector": "evaluator_evidence_gap",
+              "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+              "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000006@application/json:256"
+            }
+          }
+        },
+        "telemetry@2/record/saved": {
+          "version": 3,
+          "expect_input": {
+            "key": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "value": {
+              "state": "regressed",
+              "cooldown_slot": 42
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "events_observed": 3,
+        "reason": "monitor_exhausted"
+      }
+    }
+  ]
+}

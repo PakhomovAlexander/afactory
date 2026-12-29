@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["fingerprint", "detector", "evidence", "state", "cooldown_slot"],
+  "properties": {
+    "fingerprint": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "detector": {"type": "string"},
+    "evidence": {"type": "string", "pattern": "^artifact:sha256:[a-f0-9]{64}@application/json:[1-9][0-9]{0,4}$"},
+    "state": {"enum": ["quiet", "active", "resolved", "regressed"]},
+    "cooldown_slot": {"type": "integer", "minimum": 0, "maximum": 4294967295}
+  }
+}
