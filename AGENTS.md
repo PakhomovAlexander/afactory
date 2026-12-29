@@ -21,12 +21,13 @@ contract, fixture, gate, budget, or sandbox boundary to make a test or review pa
 review corpora belong in consuming repositories, not here.
 
 - Every change to this repository is made through af Tasks: an implementation pipeline makes
-  it and a verification pipeline checks it. Its pull request description carries the `af task
-  report` of those Tasks, the block between `<!-- af-task-report:v1 -->` and
-  `<!-- /af-task-report -->` that `af task report TASK_ID...` prints; the `PR report` check
-  refuses a description without exactly one well-formed block, apart from Dependabot and
-  `release/` pull requests
-  ([ADR-0142](docs/adr/0142-carry-the-af-task-report-in-every-pull-request.md)).
+  it and a verification pipeline checks it. The `PR report` check accepts a signed AFL run
+  report verified by the read-only job in the same run. Otherwise the description needs exactly
+  one well-formed block from `af task report TASK_ID...` between `<!-- af-task-report:v1 -->`
+  and `<!-- /af-task-report -->`. Any legacy block present must pass validation. Dependabot and
+  this repository's `release/` pull requests are exempt from the native description check.
+  [ADR-0142](docs/adr/0142-carry-the-af-task-report-in-every-pull-request.md)
+  [Hosted AFL reports](docs/afl-publication.md#hosted-pull-request-verification)
 - When you meet a defect or gap, record a private Project backlog Report immediately and keep
   working on the current Task. From its registered checkout, run `af backlog record --report-id ID
   --title TITLE --observed FACT --json` with any available `--repro` and `--evidence-file`.

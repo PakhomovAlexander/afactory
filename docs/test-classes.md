@@ -368,8 +368,17 @@ checks keep all ten documented: `test:functional`, `test:e2e`, `test:uix`, `test
 Change labels directly on the release PR to rerun selected CI automatically. Remove `release:full`
 before choosing exclusions or a partial allowlist. No policy file, metadata commit or additional
 approval is required. CI checks the release branch/workspace version and resolves the event's labels.
-Release PRs run the selected checks on Linux and macOS using the PR event. The shared validator
-validates an explicitly supplied plan first and requires one for release calls outside PR events.
+Release PRs run fast validation by default on Linux, including the always-on release contract
+and preflight checks. An explicit full profile also runs the perf class on Linux. The tagged
+commit runs the bound selection on both Linux and macOS, and publication requires validation,
+multi-target builds, archive and binary smoke tests, and signed checksums. Pin PRs use ordinary
+PR validation. The shared validator validates an explicitly supplied plan first and requires one
+for release calls outside PR events.
+
+When failed jobs are rerun, validation uses the resolver output and the newest retained artifact
+for each job in the same workflow run. A class that passed on an earlier attempt can supply its
+receipt if it was left untouched by the rerun. The gate still requires successful dependency
+results and a receipt that matches the exact plan for every selected class and platform.
 
 On the exact version-bump commit, **only when its version tag is absent**, `release-test-policy.py`
 reads GitHub's commit-associated PR API with `gh api` and explicit pagination. The resolver job has

@@ -276,6 +276,11 @@ trust has yet to be configured. A fork cannot qualify as a GitHub AFL
 publication because the GitHub publication adapter creates its ref in the
 target repository.
 
+A successful `verified` verdict from the read-only job satisfies the required report check for
+the verified description. The `not-required` verdict leaves the legacy `af task report` requirement
+in force for non-exempt pull requests. Any legacy block included still must pass validation. The
+native job also checks What and Why, maintains Lines added, and validates test quarantine.
+
 ### Operator setup
 
 1. Protect the target branch and review changes to the verifier, the
@@ -310,10 +315,11 @@ target repository.
    [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 4. Open the test PR with the configured publisher. Once the open has settled,
    leave the original signed report and its envelope comment at the start of
-   the description, byte for byte. Append the genuine `af task report` block
-   and any required Lines added and test quarantine blocks. Use the block
-   markers without extra headings after the signed comment. The native job
-   can fill or refresh Lines added. Take the author Store offline before
+   the description, byte for byte. Append `## What` and `## Why` with visible
+   prose after the envelope and before any native blocks. A verified report
+   makes the `af task report` block optional. Use the block markers for Lines
+   added and any required test quarantine block. The native job can fill or
+   refresh Lines added. Take the author Store offline before
    qualifying the hosted jobs. Check that both report jobs pass on the exact
    PR. Removing the envelope must fail the AFL job and the required
    `af task report` check.

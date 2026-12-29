@@ -1,6 +1,6 @@
-# Every change is made through af Tasks, and its pull request description carries their
-# `af task report` block (ADR-0142) and the lines it adds per directory (ADR-0195), which this
-# job keeps up to date (ADR-0270). Dependabot and `release/` pull requests are exempt.
+# The pull request description carries a verified signed AFL run report or an `af task report`
+# block (ADR-0142), and the lines it adds per directory (ADR-0195), which this job keeps up
+# to date (ADR-0270). Dependabot and same-repository `release/` PRs are exempt from the native checks.
 #
 # Only trusted code judges a pull request. `pull_request_target` runs this workflow as the base
 # branch holds it, not as the pull request changed it, and the job checks out the exact event base commit,
@@ -58,25 +58,43 @@ jobs:
         run: |
           git fetch --no-tags origin "refs/pull/$NUMBER/head"
           git cat-file -e "$HEAD_SHA^{commit}" || git fetch --no-tags origin "$HEAD_SHA"
-      - name: Check the af task report and lines added blocks in the description
+      - name: Check the PR description and maintain the lines added block
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AFL_RESULT: ${{ needs.afl-report.result }}
+          AFL_VERDICT: ${{ needs.afl-report.outputs.verdict }}
+          AFL_BODY_SHA256: ${{ needs.afl-report.outputs.body-sha256 }}
         run: |
+          set -o pipefail
+          report_args=()
+          if [ "$AFL_RESULT" = success ] && [ "$AFL_VERDICT" = verified ]; then
+            # The read-only job verifies the live body. Apply its verdict only to those bytes.
+            event_sha256=$(jq -j '.pull_request.body // ""' "$GITHUB_EVENT_PATH" | sha256sum | cut -d' ' -f1)
+            if [ "$event_sha256" != "$AFL_BODY_SHA256" ]; then
+              echo "AFL run report: the verified description differs from the event description" >&2
+              exit 1
+            fi
+            report_args+=(--afl-verified)
+          fi
           stale="$RUNNER_TEMP/stale.md"
           current="$RUNNER_TEMP/current.md"
           refreshed="$RUNNER_TEMP/refreshed.md"
           # The event's description: a bad report block fails here; a stale or absent lines
           # block passes and writes $stale, which says the description needs a refresh.
-          python3 scripts/check-pr-report.py --event "$GITHUB_EVENT_PATH" --refresh-into "$stale"
+          python3 scripts/check-pr-report.py "${report_args[@]}" \
+            --event "$GITHUB_EVENT_PATH" --refresh-into "$stale"
           if [ ! -f "$stale" ]; then exit 0; fi
           # Refresh the description as it is now, not as the event saw it, and write back its
           # body alone. A non-zero exit of either `gh` call falls back to the refusal below.
           if gh api "repos/$REPO/pulls/$NUMBER" --template '{{if .body}}{{.body}}{{end}}' > "$current" &&
-            python3 scripts/check-pr-report.py --body "$current" --diff "$BASE_SHA" "$HEAD_SHA" \
+            { [ "${#report_args[@]}" -eq 0 ] ||
+              [ "$(sha256sum < "$current" | cut -d' ' -f1)" = "$AFL_BODY_SHA256" ]; } &&
+            python3 scripts/check-pr-report.py "${report_args[@]}" \
+              --body "$current" --diff "$BASE_SHA" "$HEAD_SHA" \
               --refresh-into "$refreshed"; then
             if [ ! -f "$refreshed" ]; then exit 0; fi
             if gh api --method PATCH "repos/$REPO/pulls/$NUMBER" -F "body=@$refreshed" --silent; then
@@ -85,7 +103,7 @@ jobs:
             fi
           fi
           echo "lines added: the description was not refreshed; the block to paste follows" >&2
-          python3 scripts/check-pr-report.py --event "$GITHUB_EVENT_PATH"
+          python3 scripts/check-pr-report.py "${report_args[@]}" --event "$GITHUB_EVENT_PATH"
           exit 1
 
       - name: Require a completed AFL report verdict
@@ -110,6 +128,7 @@ jobs:
     name: AFL run report
     outputs:
       verdict: ${{ steps.verify.outputs.verdict }}
+      body-sha256: ${{ steps.verify.outputs.body-sha256 }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -151,6 +170,9 @@ jobs:
       - name: Verify the current signed AFL run report when required
         id: verify
         run: |
+          set -o pipefail
           python3 -I scripts/check-afl-pr-report.py --event "$GITHUB_EVENT_PATH" \
             --live "$RUNNER_TEMP/afl-pr.json" --repository "$REPO" --af target/debug/af \
             --verdict "$GITHUB_OUTPUT"
+          body_sha256=$(jq -j '.body // ""' "$RUNNER_TEMP/afl-pr.json" | sha256sum | cut -d' ' -f1)
+          echo "body-sha256=$body_sha256" >> "$GITHUB_OUTPUT"
