@@ -3,9 +3,9 @@
   "id": "AFLIP-2026-12-23-explicit-filesystem-dataflow",
   "title": "Explicit filesystem and Git repository dataflow in AFL",
   "kind": "language",
-  "status": "review",
+  "status": "accepted",
   "steward": "Antigravity (draft author)",
-  "next_action": "Phase 0 formal design review re-verified on Option B native-CLI proposal with zero_blockers: true (Antigravity 0, Terra 0, Astra 0; zero pi-personal per owner-directive-20261224-explicit-filesystem-antigravity-no-pi and owner-directive-20261226-explicit-filesystem-option-b-native-clis). Complete AF branch verification, full CI, and autonomous protected merge of Phases 0-4 while pausing before HOST-01..HOST-03 / GOV-01 host mutations.",
+  "next_action": "Accepted and shipped in v0.16.0 (PRs #1512, #1517, #1521; pinned in PR #1524). Track non-blocking structured code-mode write classification follow-up in Issue #1511; worker binary parity (HOST-01) and additive workflow admission routes (HOST-02/HOST-03) remain separately owner-gated.",
   "requires": [],
   "supersedes": [],
   "review": {
@@ -14,6 +14,25 @@
     "kimi": "afl-run:task-609:run-exec-be0ab7110136dfcccc5d0136a39e5de7dbd43351edbc108f81569c46bb0a57e2#antigravity_challenge(gemini-4-neon-medium,blockers=0,substitutes-kimi-per-owner-directive-20261224-explicit-filesystem-antigravity-no-pi)",
     "evaluation": "afl-run:task-609:run-exec-be0ab7110136dfcccc5d0136a39e5de7dbd43351edbc108f81569c46bb0a57e2#astra_evaluation(gpt-6.3-astra,blockers=0,verdict=READY_OPTION_B_NATIVE_CLIS)"
   },
-  "decision": null,
-  "availability": []
+  "decision": {
+    "disposition": "accepted",
+    "by": "owner (Alexander Pakhomov)",
+    "subject_sha256": "sha256:a9bc9dd2e6b8aa3f633942864886f96cd607aa78f2ad6596ecba2197d736e572",
+    "evidence": "owner-directive-20261229-close-gov01-explicit-filesystem-dataflow.json (2026-12-29T09:27:42Z) + PR #1512 (merge e85909bda6baf998373ae3a5b590ff0e3c85ae70) + signed stable release v0.16.0 (https://github.com/PakhomovAlexander/afactory/releases/tag/v0.16.0)",
+    "reason": "Option B native-CLI explicit filesystem and Git repository dataflow design passed Phase 0 multi-perspective review with zero blockers (Antigravity, Terra, Astra), Phases 1-4 passed AF branch verification r41 and merged in PR #1512 (with follow-ups PR #1517, PR #1521), and shipped in signed stable v0.16.0; owner explicitly approved closing GOV-01 while keeping HOST-01..HOST-03 paused."
+  },
+  "availability": [
+    {
+      "surface": "compiler+simulator",
+      "version": "0.16.0",
+      "scope": "language, compiler (afl/ir@5), offline simulator (afl/sim-suite@2), and @af/git@1.RepoTree / @std/fs@1.DirRef schemas",
+      "evidence": "https://github.com/PakhomovAlexander/afactory/releases/tag/v0.16.0 (PR #1512 merge e85909bda6, PR #1517, PR #1521; Pin PR #1524 merge b02db97bd4)"
+    },
+    {
+      "surface": "runtime",
+      "version": "0.16.0",
+      "scope": "OS-confined read-only filesystem and sanitized RepoTree materialization for native codex and agy CLIs (soft_per_attempt budgets)",
+      "evidence": "https://github.com/PakhomovAlexander/afactory/releases/tag/v0.16.0 (PR #1512 merge e85909bda6, PR #1517, PR #1521; verified by AF review r41 on task-605)"
+    }
+  ]
 }
