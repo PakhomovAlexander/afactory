@@ -1,0 +1,790 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "research-kimi-codex.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "allowed_repos": [
+      "acme/afactory"
+    ],
+    "allowed_metrics": [
+      "release_build_elapsed_ms"
+    ],
+    "target_branch": "main"
+  },
+  "trust": {
+    "owners": {}
+  },
+  "cases": [
+    {
+      "name": "measured_improvement_accepted",
+      "run_meta": {
+        "started_by": "principal:experiment-operator@acme.example",
+        "start_time": "2026-12-01T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/afactory",
+        "metric": "release_build_elapsed_ms",
+        "requirements": "artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@text/markdown:1024",
+        "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+        "hypothesis": "Reduce release link work while retaining the build outputs"
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/afactory",
+          "verified_metric": "release_build_elapsed_ms",
+          "resolved_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/x-git-tree:1024",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "score": 1000,
+          "report_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_ref": "artifact:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@application/octet-stream:1024"
+        },
+        "base": {
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+          "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "git_tree_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "search@0/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 1,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@0/trial": {
+          "expect_input": {
+            "origin_base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "base_ref": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+            "expected_worker_fingerprint": "hw:epyc-linux-x86_64:release-build"
+          },
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "diff_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "changed_paths": [
+            "Cargo.toml"
+          ],
+          "report_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "touches_protected_paths": false,
+          "score": 900
+        },
+        "search@0/comparison": {
+          "expect_input": {
+            "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "candidate_score": 900,
+            "best_score": 1000
+          },
+          "is_improvement": true,
+          "measured_score": 900,
+          "report_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        },
+        "verdict/checks": {
+          "expect_input": {
+            "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          },
+          "passed": true,
+          "checks_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "summary": "Task checks passed"
+        },
+        "verdict/reviews/bugs": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024"
+          },
+          "blockers": 0,
+          "summary": "Patch reviewed"
+        },
+        "verdict/reviews/correctness": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024"
+          },
+          "blockers": 0,
+          "summary": "Patch reviewed"
+        },
+        "verdict/goal/evaluation": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+            "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024"
+          },
+          "accepted": true,
+          "reason": "Measured objective and requirements met"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "accepted",
+          "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+          "baseline_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_commit": "sha1:1111111111111111111111111111111111111111",
+          "candidate_diff": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "baseline_score": 1000,
+          "candidate_score": 900,
+          "trials": 1,
+          "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "comparison_report": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "hypothesis": "Reduce release link work while retaining the build outputs"
+        }
+      }
+    },
+    {
+      "name": "regressions_exhaust_revision_budget",
+      "run_meta": {
+        "started_by": "principal:experiment-operator@acme.example",
+        "start_time": "2026-12-01T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/afactory",
+        "metric": "release_build_elapsed_ms",
+        "requirements": "artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@text/markdown:1024",
+        "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+        "hypothesis": "Reduce release link work while retaining the build outputs"
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/afactory",
+          "verified_metric": "release_build_elapsed_ms",
+          "resolved_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/x-git-tree:1024",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "score": 1000,
+          "report_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_ref": "artifact:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@application/octet-stream:1024"
+        },
+        "base": {
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+          "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "git_tree_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "search@0/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 1,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@0/trial": {
+          "expect_input": {
+            "origin_base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "base_ref": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+            "expected_worker_fingerprint": "hw:epyc-linux-x86_64:release-build"
+          },
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "diff_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "changed_paths": [
+            "Cargo.toml"
+          ],
+          "report_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "touches_protected_paths": false,
+          "score": 1100
+        },
+        "search@0/comparison": {
+          "expect_input": {
+            "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "candidate_score": 1100,
+            "best_score": 1000
+          },
+          "is_improvement": false,
+          "measured_score": 1100,
+          "report_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        },
+        "search@1/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 2,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@1/trial": {
+          "expect_input": {
+            "origin_base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "base_ref": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "patch_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+            "expected_worker_fingerprint": "hw:epyc-linux-x86_64:release-build"
+          },
+          "patch_sha": "sha1:2222222222222222222222222222222222222222",
+          "tree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+          "diff_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "changed_paths": [
+            "Cargo.toml"
+          ],
+          "report_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "touches_protected_paths": false,
+          "score": 1050
+        },
+        "search@1/comparison": {
+          "expect_input": {
+            "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_report": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+            "candidate_score": 1050,
+            "best_score": 1000
+          },
+          "is_improvement": false,
+          "measured_score": 1050,
+          "report_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "changes_requested",
+          "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+          "baseline_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_commit": "sha1:2222222222222222222222222222222222222222",
+          "candidate_diff": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+          "baseline_score": 1000,
+          "candidate_score": 1050,
+          "trials": 2,
+          "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_report": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "comparison_report": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "hypothesis": "Reduce release link work while retaining the build outputs"
+        }
+      }
+    },
+    {
+      "name": "unmeasured_claim_refused",
+      "run_meta": {
+        "started_by": "principal:experiment-operator@acme.example",
+        "start_time": "2026-12-01T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/afactory",
+        "metric": "release_build_elapsed_ms",
+        "requirements": "artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@text/markdown:1024",
+        "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+        "hypothesis": "The patch claims a 30% reduction in release-build elapsed time"
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/afactory",
+          "verified_metric": "release_build_elapsed_ms",
+          "resolved_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/x-git-tree:1024",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "score": 1000,
+          "report_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_ref": "artifact:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@application/octet-stream:1024"
+        },
+        "base": {
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+          "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "git_tree_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "search@0/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 1,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@0/trial": {
+          "error": "measurement_unavailable"
+        }
+      },
+      "expect": {
+        "status": "failed",
+        "error_code": "measurement_unavailable"
+      }
+    },
+    {
+      "name": "revision_reaches_verified_improvement",
+      "run_meta": {
+        "started_by": "principal:experiment-operator@acme.example",
+        "start_time": "2026-12-01T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/afactory",
+        "metric": "release_build_elapsed_ms",
+        "requirements": "artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@text/markdown:1024",
+        "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+        "hypothesis": "Reduce release link work while retaining the build outputs"
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/afactory",
+          "verified_metric": "release_build_elapsed_ms",
+          "resolved_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/x-git-tree:1024",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "score": 1000,
+          "report_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_ref": "artifact:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@application/octet-stream:1024"
+        },
+        "base": {
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+          "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "git_tree_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "search@0/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 1,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@0/trial": {
+          "expect_input": {
+            "origin_base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "base_ref": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+            "expected_worker_fingerprint": "hw:epyc-linux-x86_64:release-build"
+          },
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "diff_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "changed_paths": [
+            "Cargo.toml"
+          ],
+          "report_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "touches_protected_paths": false,
+          "score": 1100
+        },
+        "search@0/comparison": {
+          "expect_input": {
+            "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "candidate_score": 1100,
+            "best_score": 1000
+          },
+          "is_improvement": false,
+          "measured_score": 1100,
+          "report_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        },
+        "search@1/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 2,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@1/trial": {
+          "expect_input": {
+            "origin_base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "base_ref": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "patch_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+            "expected_worker_fingerprint": "hw:epyc-linux-x86_64:release-build"
+          },
+          "patch_sha": "sha1:2222222222222222222222222222222222222222",
+          "tree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+          "diff_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "changed_paths": [
+            "Cargo.toml"
+          ],
+          "report_digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "touches_protected_paths": false,
+          "score": 850
+        },
+        "search@1/comparison": {
+          "expect_input": {
+            "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_report": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+            "candidate_score": 850,
+            "best_score": 1000
+          },
+          "is_improvement": true,
+          "measured_score": 850,
+          "report_digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+        },
+        "verdict/checks": {
+          "expect_input": {
+            "tree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          },
+          "passed": true,
+          "checks_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "summary": "Task checks passed"
+        },
+        "verdict/reviews/bugs": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024"
+          },
+          "blockers": 0,
+          "summary": "Patch reviewed"
+        },
+        "verdict/reviews/correctness": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024"
+          },
+          "blockers": 0,
+          "summary": "Patch reviewed"
+        },
+        "verdict/goal/evaluation": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+            "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024"
+          },
+          "accepted": true,
+          "reason": "Measured objective and requirements met"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "accepted",
+          "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+          "baseline_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_commit": "sha1:2222222222222222222222222222222222222222",
+          "candidate_diff": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/x-patch:1024",
+          "baseline_score": 1000,
+          "candidate_score": 850,
+          "trials": 2,
+          "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_report": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "comparison_report": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+          "hypothesis": "Reduce release link work while retaining the build outputs"
+        }
+      }
+    },
+    {
+      "name": "below_threshold_requests_changes",
+      "run_meta": {
+        "started_by": "principal:experiment-operator@acme.example",
+        "start_time": "2026-12-01T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/afactory",
+        "metric": "release_build_elapsed_ms",
+        "requirements": "artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@text/markdown:1024",
+        "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+        "hypothesis": "Reduce release link work while retaining the build outputs"
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/afactory",
+          "verified_metric": "release_build_elapsed_ms",
+          "resolved_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/x-git-tree:1024",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "score": 1000,
+          "report_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_ref": "artifact:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@application/octet-stream:1024"
+        },
+        "base": {
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+          "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "git_tree_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "search@0/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 1,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@0/trial": {
+          "expect_input": {
+            "origin_base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "base_ref": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+            "expected_worker_fingerprint": "hw:epyc-linux-x86_64:release-build"
+          },
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "diff_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "changed_paths": [
+            "Cargo.toml"
+          ],
+          "report_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "touches_protected_paths": false,
+          "score": 901
+        },
+        "search@0/comparison": {
+          "expect_input": {
+            "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "candidate_score": 901,
+            "best_score": 1000
+          },
+          "is_improvement": true,
+          "measured_score": 901,
+          "report_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "changes_requested",
+          "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+          "baseline_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_commit": "sha1:1111111111111111111111111111111111111111",
+          "candidate_diff": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "baseline_score": 1000,
+          "candidate_score": 901,
+          "trials": 1,
+          "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "comparison_report": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "hypothesis": "Reduce release link work while retaining the build outputs"
+        }
+      }
+    },
+    {
+      "name": "independent_evaluator_can_refuse_improvement",
+      "run_meta": {
+        "started_by": "principal:experiment-operator@acme.example",
+        "start_time": "2026-12-01T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/afactory",
+        "metric": "release_build_elapsed_ms",
+        "requirements": "artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@text/markdown:1024",
+        "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+        "hypothesis": "Reduce release link work while retaining the build outputs"
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/afactory",
+          "verified_metric": "release_build_elapsed_ms",
+          "resolved_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/x-git-tree:1024",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "score": 1000,
+          "report_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_ref": "artifact:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@application/octet-stream:1024"
+        },
+        "base": {
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+          "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "git_tree_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "search@0/proposal": {
+          "expect_mounts": {
+            "requirements": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+            "source_tree": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
+          "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "expect_input": {
+            "input": {
+              "round": 1,
+              "base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "prior_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "base_tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024"
+            }
+          }
+        },
+        "search@0/trial": {
+          "expect_input": {
+            "origin_base_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "base_ref": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "patch_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+            "expected_worker_fingerprint": "hw:epyc-linux-x86_64:release-build"
+          },
+          "patch_sha": "sha1:1111111111111111111111111111111111111111",
+          "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "diff_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "changed_paths": [
+            "Cargo.toml"
+          ],
+          "report_digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "touches_protected_paths": false,
+          "score": 850
+        },
+        "search@0/comparison": {
+          "expect_input": {
+            "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            "candidate_score": 850,
+            "best_score": 1000
+          },
+          "is_improvement": true,
+          "measured_score": 850,
+          "report_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        },
+        "verdict/checks": {
+          "expect_input": {
+            "tree_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          },
+          "passed": true,
+          "checks_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+          "summary": "Task checks passed"
+        },
+        "verdict/reviews/bugs": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024"
+          },
+          "blockers": 0,
+          "summary": "Patch reviewed"
+        },
+        "verdict/reviews/correctness": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024"
+          },
+          "blockers": 0,
+          "summary": "Patch reviewed"
+        },
+        "verdict/goal/evaluation": {
+          "expect_mounts": {
+            "diff_patch": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+            "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024"
+          },
+          "accepted": false,
+          "reason": "Requirements incomplete"
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "changes_requested",
+          "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+          "baseline_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_commit": "sha1:1111111111111111111111111111111111111111",
+          "candidate_diff": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/x-patch:1024",
+          "baseline_score": 1000,
+          "candidate_score": 850,
+          "trials": 1,
+          "baseline_report": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "candidate_report": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+          "comparison_report": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+          "hypothesis": "Reduce release link work while retaining the build outputs"
+        }
+      }
+    },
+    {
+      "name": "source_moved_after_baseline",
+      "run_meta": {
+        "started_by": "principal:experiment-operator@acme.example",
+        "start_time": "2026-12-01T12:00:00Z"
+      },
+      "inputs": {
+        "repo": "acme/afactory",
+        "metric": "release_build_elapsed_ms",
+        "requirements": "artifact:sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc@text/markdown:1024",
+        "research_report": "artifact:sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee@text/markdown:1024",
+        "hypothesis": "Reduce release link work while retaining the build outputs"
+      },
+      "mocks": {
+        "baseline": {
+          "verified_repo": "acme/afactory",
+          "verified_metric": "release_build_elapsed_ms",
+          "resolved_commit": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/x-git-tree:1024",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
+          "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "score": 1000,
+          "report_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "worker_fingerprint": "hw:epyc-linux-x86_64:release-build",
+          "harness_integrity_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "profile_ref": "artifact:sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff@application/octet-stream:1024"
+        },
+        "base": {
+          "tree_ref": "artifact:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@application/vnd.afl.local-tree+json:1024",
+          "commit_sha": "sha1:cccccccccccccccccccccccccccccccccccccccc",
+          "git_tree_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "expect": {
+        "status": "cancelled"
+      }
+    }
+  ]
+}
