@@ -13,8 +13,9 @@ pub mod windows_confinement;
 mod worker_fence;
 #[cfg(unix)]
 pub use confinement::{
-    ConfinedInvocation, ConfinedOutput, OverlayInvocation, OverlayOutput, ReadOnlyMount,
-    ReadWriteMount, node_prompt,
+    ConfinedInvocation, ConfinedOutput, MAX_OVERLAY_STDERR_BYTES, OverlayInvocation, OverlayOutput,
+    ReadOnlyMount, ReadWriteMount, bound_diagnostic_utf8, diagnostic_has_credential_material,
+    node_prompt, sanitize_diagnostic_text, screen_overlay_stderr,
 };
 pub use ext_test_report::{
     EXT_TEST_REPORT_SCHEMA, ExtTestReport, ExtTestReportAuthority, LockedTargetKey,

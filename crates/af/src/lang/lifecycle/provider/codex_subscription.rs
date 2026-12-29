@@ -363,7 +363,13 @@ impl Subscription<'_> {
             return Err(Error::PermitDenied.into());
         }
         if let Some(implementer) = &self.config.codex_implementer {
-            implementer.authorize_scope(self.local_git, trust, run, call)?;
+            implementer.authorize_scope_for_model(
+                self.local_git,
+                trust,
+                run,
+                call,
+                &self.config.model,
+            )?;
         } else {
             let tools_ok = if call.workspace_access == Some("readonly") {
                 call.tools.iter().all(|tool| {

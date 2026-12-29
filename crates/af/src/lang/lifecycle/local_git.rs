@@ -131,6 +131,26 @@ pub(super) struct SourceBinding<'a> {
     pub(super) diff: &'a str,
 }
 
+pub(super) enum ImplementerPatchError {
+    /// `git apply` itself rejected the submitted candidate patch on `source_tree`.
+    /// Eligible for a single corrective model turn even when `diagnostic` is `None`.
+    Rejected {
+        error: reducer::Error,
+        diagnostic: Option<String>,
+    },
+    /// Any non-apply failure (patch size, tree load, git verification, overlay setup,
+    /// parent restoration, supervision, scope check, no-op patch, sealing, or persistence).
+    Other(reducer::Error),
+}
+
+impl ImplementerPatchError {
+    pub(super) fn into_error(self) -> reducer::Error {
+        match self {
+            Self::Rejected { error, .. } | Self::Other(error) => error,
+        }
+    }
+}
+
 impl LocalGit<'_> {
     pub(super) fn authorize(&self, call: &Call<'_>) -> reducer::Result<()> {
         match call.operation {
@@ -476,7 +496,11 @@ impl LocalGit<'_> {
     }
 
     pub(super) fn admits_task_profile(&self) -> bool {
-        self.config.profiles.contains_key("task")
+        self.admits_profile("task")
+    }
+
+    pub(super) fn admits_profile(&self, profile: &str) -> bool {
+        self.config.profiles.contains_key(profile)
     }
 
     pub(super) fn implementer_source(
@@ -497,15 +521,16 @@ impl LocalGit<'_> {
         }
         let diff_text =
             std::str::from_utf8(&diff).map_err(|_| af_connector::Error::MountUnavailable)?;
-        let remaining = limit
-            .checked_sub(diff.len())
-            .ok_or(af_connector::Error::MountUnavailable)?;
         verify_program(&self.config.git).map_err(binding_error)?;
-        let files =
-            overlay.source_text(pack, &tree, &diff, remaining, deadline, call.cancellation)?;
+        let files = overlay.source_text(pack, &tree, &diff, limit, deadline, call.cancellation)?;
+        let files_bytes: usize = files.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let compact_diff = compact_prior_diff(diff_text, &files);
+        if files_bytes.saturating_add(compact_diff.len()) > limit {
+            return Err(af_connector::Error::MountUnavailable.into());
+        }
         Ok(json!({
             "source_tree": {"editable_paths": self.config.changed_paths, "files": files},
-            "prior_diff": diff_text,
+            "prior_diff": compact_diff,
         }))
     }
 
@@ -516,37 +541,68 @@ impl LocalGit<'_> {
         deadline: Instant,
         call: &Call<'_>,
     ) -> reducer::Result<(String, String)> {
+        self.implementer_patch_diagnosed(tree_ref, patch, deadline, call)
+            .map_err(ImplementerPatchError::into_error)
+    }
+
+    pub(super) fn implementer_patch_diagnosed(
+        &self,
+        tree_ref: &str,
+        patch: &[u8],
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> std::result::Result<(String, String), ImplementerPatchError> {
         if patch.is_empty() || patch.len() > MAX_DIFF {
-            return Err(reducer::Error::Invalid("AFL implementer patch size"));
+            return Err(ImplementerPatchError::Other(reducer::Error::Invalid(
+                "AFL implementer patch size",
+            )));
         }
-        let (parent, diff, pack, overlay) = self.load_tree(tree_ref)?;
-        verify_program(&self.config.git).map_err(binding_error)?;
-        let (mut tree, diff) = overlay.snapshot(
-            pack,
-            Some((&parent, &diff)),
-            Some(patch),
-            deadline,
-            call.cancellation,
-        )?;
+        let (parent, diff, pack, overlay) = self
+            .load_tree(tree_ref)
+            .map_err(ImplementerPatchError::Other)?;
+        verify_program(&self.config.git)
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
+        let (mut tree, diff) = overlay
+            .snapshot_diagnosed(
+                pack,
+                Some((&parent, &diff)),
+                Some(patch),
+                deadline,
+                call.cancellation,
+            )
+            .map_err(|failure| {
+                if failure.is_patch_rejected() {
+                    ImplementerPatchError::Rejected {
+                        error: reducer::Error::from(failure.error),
+                        diagnostic: failure.diagnostic,
+                    }
+                } else {
+                    ImplementerPatchError::Other(reducer::Error::from(failure.error))
+                }
+            })?;
         tree.history_mode = parent.history_mode.clone();
         tree.shallow_roots = parent.shallow_roots.clone();
         tree.repo_slug = parent.repo_slug.clone();
         tree.origin_issuer = parent.origin_issuer.clone();
         if tree.git_tree_sha == parent.git_tree_sha {
-            return Err(reducer::Error::Invalid(
+            return Err(ImplementerPatchError::Other(reducer::Error::Invalid(
                 "AFL implementer patch changes no files",
-            ));
+            )));
         }
         let (tree_ref, _) = self
             .artifacts()
             .save_tree(&tree, &diff)
-            .map_err(binding_error)?;
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
         self.record_origin_attestation(&tree_ref, &tree)
-            .map_err(binding_error)?;
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
         let patch_ref = self
             .artifacts()
             .reference("patch", PATCH, patch)
-            .map_err(binding_error)?;
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
         Ok((tree_ref, patch_ref))
     }
 
@@ -1402,6 +1458,283 @@ fn canonical(path: &Path) -> Result<()> {
     host::require_canonical(path, "AFL local Git path")
 }
 
+/// Split a canonical Git diff strictly at column-0 `diff --git ` line boundaries so
+/// embedded `"diff --git "` substrings inside hunk context/added/removed lines can never
+/// create phantom sections.
+fn split_git_diff_sections(diff_text: &str) -> Vec<&str> {
+    let bytes = diff_text.as_bytes();
+    let mut sections = Vec::new();
+    let mut start = 0usize;
+    for (idx, _) in diff_text.match_indices("diff --git ") {
+        if idx == 0 || bytes[idx - 1] == b'\n' {
+            if idx > start {
+                sections.push(&diff_text[start..idx]);
+            }
+            start = idx;
+        }
+    }
+    if start < diff_text.len() {
+        sections.push(&diff_text[start..]);
+    }
+    sections
+}
+
+/// Decode a Git C-quoted path (`"..."` with optional trailing `\t` delimiter) per Git's
+/// `core.quotePath=true` encoding.
+fn unquote_git_c_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let tail = &bytes[i + 1..];
+                if tail.is_empty() || tail == b"\t" {
+                    return String::from_utf8(out).ok();
+                }
+                return None;
+            }
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                match bytes[i] {
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(0x0a),
+                    b'r' => out.push(0x0d),
+                    b't' => out.push(0x09),
+                    b'v' => out.push(0x0b),
+                    b'0'..=b'3' => {
+                        if i + 2 >= bytes.len() {
+                            return None;
+                        }
+                        let d0 = bytes[i] - b'0';
+                        let d1 = bytes[i + 1];
+                        let d2 = bytes[i + 2];
+                        if !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2) {
+                            return None;
+                        }
+                        out.push((d0 << 6) | ((d1 - b'0') << 3) | (d2 - b'0'));
+                        i += 2;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Decode a canonical Git `--- ` or `+++ ` patch path (either C-quoted or unquoted with
+/// optional trailing `\t`) and strip `expected_prefix` (`"a/"` or `"b/"`).
+fn decode_git_patch_path(raw: &str, expected_prefix: &str) -> Option<String> {
+    let decoded = if raw.starts_with('"') {
+        unquote_git_c_path(raw)?
+    } else {
+        let trimmed = raw.strip_suffix('\t').unwrap_or(raw);
+        if trimmed.contains('\t') {
+            return None;
+        }
+        trimmed.to_owned()
+    };
+    decoded.strip_prefix(expected_prefix).map(ToOwned::to_owned)
+}
+
+/// Parse a pure new-file hunk header `@@ -0,0 +1[,N] @@...`, returning the expected number
+/// of added lines `N` (defaulting to `1` when `,N` is omitted).
+fn parse_new_file_hunk_count(header: &str) -> Option<usize> {
+    let rest = header.strip_prefix("@@ -0,0 +1")?;
+    let (count, after_range) = if let Some(after_comma) = rest.strip_prefix(',') {
+        let digits_len = after_comma
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            return None;
+        }
+        let n: usize = after_comma[..digits_len].parse().ok()?;
+        (n, &after_comma[digits_len..])
+    } else {
+        (1usize, rest)
+    };
+    if count == 0 || !after_range.starts_with(" @@") {
+        return None;
+    }
+    Some(count)
+}
+
+/// Collect paths that appear in multiple sections or in any non-pure-addition section
+/// (e.g. type-changes emitted as `deleted file mode` + `new file mode` for the same path)
+/// so they are always retained verbatim.
+fn collect_protected_diff_paths(sections: &[&str]) -> BTreeSet<String> {
+    let mut seen_once = BTreeSet::new();
+    let mut protected = BTreeSet::new();
+    for &section in sections {
+        if !section.starts_with("diff --git ") {
+            continue;
+        }
+        let mut src_path: Option<String> = None;
+        let mut dst_path: Option<String> = None;
+        let mut non_pure_add = false;
+        for line in section.split_inclusive('\n').skip(1) {
+            let trimmed = line.strip_suffix('\n').unwrap_or(line);
+            if trimmed.starts_with("@@ ")
+                || trimmed == "GIT binary patch"
+                || trimmed.starts_with("Binary files ")
+            {
+                break;
+            }
+            if trimmed.starts_with("deleted file mode ")
+                || trimmed.starts_with("old mode ")
+                || trimmed.starts_with("new mode ")
+                || trimmed.starts_with("rename from ")
+                || trimmed.starts_with("copy from ")
+            {
+                non_pure_add = true;
+            } else if let Some(rest) = trimmed.strip_prefix("--- ") {
+                if rest != "/dev/null" {
+                    non_pure_add = true;
+                    src_path = decode_git_patch_path(rest, "a/");
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("+++ ")
+                && rest != "/dev/null"
+            {
+                dst_path = decode_git_patch_path(rest, "b/");
+            }
+        }
+        for path in src_path.into_iter().chain(dst_path) {
+            if non_pure_add || !seen_once.insert(path.clone()) {
+                protected.insert(path);
+            }
+        }
+    }
+    protected
+}
+
+/// Attempt to compact a single verified pure `100644` new-file section whose reconstructed
+/// added bytes exactly match `files.get(&path)`. Returns `None` to preserve the section
+/// verbatim for any non-100644 mode (`100755`, `120000`), type-change, modification,
+/// binary patch, undecodable path, or byte mismatch.
+fn try_compact_new_file_section(
+    section: &str,
+    files: &BTreeMap<String, String>,
+    protected_paths: &BTreeSet<String>,
+) -> Option<String> {
+    let mut lines = section.split_inclusive('\n');
+    let first = lines.next()?;
+    let header_line = first.strip_suffix('\n').unwrap_or(first);
+    if !header_line.starts_with("diff --git ") {
+        return None;
+    }
+    let mut saw_new_file_mode_100644 = false;
+    let mut saw_dev_null = false;
+    let mut new_path: Option<String> = None;
+    let mut hunk_header: Option<&str> = None;
+    for line in &mut lines {
+        let trimmed = line.strip_suffix('\n').unwrap_or(line);
+        if trimmed == "new file mode 100644" {
+            if saw_new_file_mode_100644 {
+                return None;
+            }
+            saw_new_file_mode_100644 = true;
+        } else if trimmed.starts_with("index ") {
+            // Canonical new-file index header (e.g. `index 0000000..abcdef0`).
+            continue;
+        } else if trimmed == "--- /dev/null" {
+            if saw_dev_null {
+                return None;
+            }
+            saw_dev_null = true;
+        } else if let Some(rest) = trimmed.strip_prefix("+++ ") {
+            if new_path.is_some() {
+                return None;
+            }
+            new_path = Some(decode_git_patch_path(rest, "b/")?);
+        } else if trimmed.starts_with("@@ ") {
+            hunk_header = Some(trimmed);
+            break;
+        } else {
+            // Any other header (`new file mode 100755`, `new file mode 120000`,
+            // `deleted file mode`, `old mode`, `new mode`, `rename from`, `copy from`,
+            // `Binary files`, `GIT binary patch`, or unknown metadata) stays verbatim.
+            return None;
+        }
+    }
+    if !saw_new_file_mode_100644 || !saw_dev_null {
+        return None;
+    }
+    let path = new_path?;
+    if protected_paths.contains(&path) {
+        return None;
+    }
+    let expected_content = files.get(&path)?;
+    let expected_line_count = parse_new_file_hunk_count(hunk_header?)?;
+
+    let mut reconstructed = String::with_capacity(expected_content.len());
+    let mut added_lines = 0usize;
+    let mut saw_no_newline = false;
+    for line in lines {
+        if saw_no_newline {
+            return None;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            reconstructed.push_str(added);
+            added_lines += 1;
+        } else if line == "\\ No newline at end of file\n" || line == "\\ No newline at end of file"
+        {
+            if added_lines == 0 || !reconstructed.ends_with('\n') {
+                return None;
+            }
+            reconstructed.pop();
+            saw_no_newline = true;
+        } else {
+            return None;
+        }
+    }
+    if added_lines != expected_line_count || reconstructed != *expected_content {
+        return None;
+    }
+    let line_count = expected_content.lines().count();
+    Some(format!(
+        "{header_line}\nnew file mode 100644\nnew file: {path} ({line_count} lines, {} bytes; full content already provided in source_tree.files)\n",
+        expected_content.len()
+    ))
+}
+
+/// Compact pure `100644` new-file additions inside `prior_diff` when the reconstructed
+/// added bytes exactly equal the file text already present in `source_tree.files`,
+/// preventing 2x token duplication while preserving modifications, deletions, executable
+/// (`100755`), symlink (`120000`), and type-change sections byte-for-byte.
+fn compact_prior_diff(diff_text: &str, files: &BTreeMap<String, String>) -> String {
+    if diff_text.is_empty() || !diff_text.contains("diff --git ") {
+        return diff_text.to_owned();
+    }
+    let sections = split_git_diff_sections(diff_text);
+    let protected_paths = collect_protected_diff_paths(&sections);
+    let mut out = String::with_capacity(diff_text.len().min(4096));
+    for section in sections {
+        if let Some(compacted) = try_compact_new_file_section(section, files, &protected_paths) {
+            out.push_str(&compacted);
+        } else {
+            out.push_str(section);
+        }
+    }
+    out
+}
+
 pub(super) fn verify_program(program: &Path) -> Result<()> {
     canonical(program)?;
     #[cfg(not(test))]
@@ -1754,5 +2087,223 @@ mod symlink_graph_tests {
             fs::read_to_string(target.join(quoted_rel)).unwrap(),
             "quoted content\n"
         );
+    }
+
+    #[test]
+    fn compact_prior_diff_deduplicates_new_files_while_preserving_modifications() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "design.md".to_owned(),
+            "line 1\nline 2\nline 3\n".to_owned(),
+        );
+        files.insert(
+            "existing.rs".to_owned(),
+            "fn main() { new(); }\n".to_owned(),
+        );
+        let raw_diff = concat!(
+            "diff --git a/design.md b/design.md\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/design.md\n",
+            "@@ -0,0 +1,3 @@\n",
+            "+line 1\n",
+            "+line 2\n",
+            "+line 3\n",
+            "diff --git a/existing.rs b/existing.rs\n",
+            "--- a/existing.rs\n",
+            "+++ b/existing.rs\n",
+            "@@ -1 +1 @@\n",
+            "-fn main() { old(); }\n",
+            "+fn main() { new(); }\n",
+        );
+        let compacted = compact_prior_diff(raw_diff, &files);
+        assert!(
+            compacted.contains("new file mode 100644\nnew file: design.md (3 lines, 21 bytes; full content already provided in source_tree.files)"),
+            "{compacted}"
+        );
+        assert!(!compacted.contains("+line 1\n"), "{compacted}");
+        assert!(compacted.contains("-fn main() { old(); }\n"), "{compacted}");
+        assert!(compacted.contains("+fn main() { new(); }\n"), "{compacted}");
+    }
+
+    #[test]
+    fn compact_prior_diff_preserves_embedded_diff_text_and_non_100644_modes_and_decodes_quoted_paths()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_ok = |args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "AFL")
+                .env("GIT_AUTHOR_EMAIL", "afl@example.invalid")
+                .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_NAME", "AFL")
+                .env("GIT_COMMITTER_EMAIL", "afl@example.invalid")
+                .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+                .output()
+                .expect("git should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        git_ok(&["init", "-q"]);
+        fs::write(
+            repo.join("mod.txt"),
+            "diff --git a/x b/x\n-- /dev/null\nkeep\n",
+        )
+        .unwrap();
+        fs::write(repo.join("typechg_reg_to_link"), "regular\n").unwrap();
+        std::os::unix::fs::symlink("mod.txt", repo.join("typechg_link_to_reg")).unwrap();
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-q", "-m", "base"]);
+        let base = String::from_utf8(git_ok(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // 1. Modified file whose hunk contains embedded `diff --git `, `--- /dev/null`, `+++ b/doc.md`.
+        fs::write(
+            repo.join("mod.txt"),
+            "diff --git a/x b/x\n++ b/doc.md\nkeep\n",
+        )
+        .unwrap();
+        // 2. Pure 100644 new file whose body itself contains embedded diff text.
+        let doc_body = "# Example\ndiff --git a/x b/x\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n";
+        fs::write(repo.join("doc.md"), doc_body).unwrap();
+        // 3. New 100755 executable file.
+        let exec_path = repo.join("run.sh");
+        fs::write(&exec_path, "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o755)).unwrap();
+        // 4. New 120000 symlink.
+        std::os::unix::fs::symlink("doc.md", repo.join("link.md")).unwrap();
+        // 5. Type-changes (regular -> symlink AND symlink -> regular).
+        fs::remove_file(repo.join("typechg_reg_to_link")).unwrap();
+        std::os::unix::fs::symlink("doc.md", repo.join("typechg_reg_to_link")).unwrap();
+        fs::remove_file(repo.join("typechg_link_to_reg")).unwrap();
+        fs::write(repo.join("typechg_link_to_reg"), "now regular\n").unwrap();
+        // 6. Canonical Git-quoted UTF-8, space-containing, quote+space, and no-trailing-newline paths.
+        fs::write(repo.join("café.md"), "coffee\n").unwrap();
+        fs::write(repo.join("résumé.md"), "cv").unwrap();
+        fs::write(repo.join("my file.md"), "spaced\n").unwrap();
+        fs::write(repo.join("q \"name\".md"), "quoted\n").unwrap();
+
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-q", "-m", "head"]);
+        let head = String::from_utf8(git_ok(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let canonical_args = af_connector::canonical_patch_args(&base, &head);
+        let raw_diff = String::from_utf8(git_ok(&canonical_args)).unwrap();
+
+        let files = BTreeMap::from([
+            (
+                "mod.txt".to_owned(),
+                "diff --git a/x b/x\n++ b/doc.md\nkeep\n".to_owned(),
+            ),
+            ("doc.md".to_owned(), doc_body.to_owned()),
+            ("run.sh".to_owned(), "#!/bin/sh\necho hi\n".to_owned()),
+            ("link.md".to_owned(), "doc.md".to_owned()),
+            ("typechg_reg_to_link".to_owned(), "doc.md".to_owned()),
+            ("typechg_link_to_reg".to_owned(), "now regular\n".to_owned()),
+            ("café.md".to_owned(), "coffee\n".to_owned()),
+            ("résumé.md".to_owned(), "cv".to_owned()),
+            ("my file.md".to_owned(), "spaced\n".to_owned()),
+            ("q \"name\".md".to_owned(), "quoted\n".to_owned()),
+        ]);
+
+        let compacted = compact_prior_diff(&raw_diff, &files);
+
+        // Embedded diff inside modification hunk must be preserved byte-for-byte.
+        assert!(
+            compacted.contains(" diff --git a/x b/x\n--- /dev/null\n+++ b/doc.md\n keep\n"),
+            "modification hunk corrupted:\n{compacted}"
+        );
+        // Pure 100644 new file containing embedded diff text compacts cleanly with zero leftover hunk.
+        assert!(
+            compacted.contains("new file: doc.md ("),
+            "doc.md should be compacted:\n{compacted}"
+        );
+        assert!(
+            !compacted.contains("+# Example\n"),
+            "doc.md hunk body should be omitted:\n{compacted}"
+        );
+        assert!(
+            !compacted.contains("+diff --git a/x b/x\n"),
+            "embedded diff in doc.md must not leak as phantom section:\n{compacted}"
+        );
+        // Executable 100755 and symlink 120000 modes must be preserved verbatim.
+        assert!(
+            compacted.contains("new file mode 100755\n") && compacted.contains("+#!/bin/sh\n"),
+            "100755 mode/body must be preserved:\n{compacted}"
+        );
+        assert!(
+            compacted.contains("diff --git a/link.md b/link.md\nnew file mode 120000\n")
+                && compacted.contains("+doc.md\n\\ No newline at end of file\n"),
+            "120000 symlink mode/target must be preserved:\n{compacted}"
+        );
+        // Both type-change pairs (regular->symlink and symlink->regular) stay verbatim.
+        assert!(
+            compacted.contains("deleted file mode 120000\n")
+                && compacted.contains("+now regular\n"),
+            "symlink->regular type-change must stay verbatim:\n{compacted}"
+        );
+        assert!(
+            compacted.contains("deleted file mode 100644\n")
+                && compacted.contains(
+                    "diff --git a/typechg_reg_to_link b/typechg_reg_to_link\nnew file mode 120000\n"
+                ),
+            "regular->symlink type-change must stay verbatim:\n{compacted}"
+        );
+        // Git-quoted UTF-8, space-delimited, quote+space, and no-EOF-newline 100644 files compact.
+        assert!(
+            compacted.contains("new file: café.md (1 lines, 7 bytes; full content already provided in source_tree.files)"),
+            "UTF-8 quoted path café.md should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+coffee\n"), "{compacted}");
+        assert!(
+            compacted.contains("new file: résumé.md (1 lines, 2 bytes; full content already provided in source_tree.files)"),
+            "UTF-8 quoted no-newline path résumé.md should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+cv\n"), "{compacted}");
+        assert!(
+            compacted.contains("new file: my file.md (1 lines, 7 bytes; full content already provided in source_tree.files)"),
+            "space path with trailing tab should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+spaced\n"), "{compacted}");
+        assert!(
+            compacted.contains("new file: q \"name\".md (1 lines, 7 bytes; full content already provided in source_tree.files)"),
+            "quoted+space path with trailing tab should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+quoted\n"), "{compacted}");
+
+        // Byte mismatch or malformed quoted path must leave the section unchanged byte-for-byte.
+        let mismatched = concat!(
+            "diff --git a/doc.md b/doc.md\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/doc.md\n",
+            "@@ -0,0 +1 @@\n",
+            "+different content\n",
+        );
+        assert_eq!(compact_prior_diff(mismatched, &files), mismatched);
+
+        let bad_quote = concat!(
+            "diff --git \"a/bad\\999.md\" \"b/bad\\999.md\"\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ \"b/bad\\999.md\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+x\n",
+        );
+        assert_eq!(compact_prior_diff(bad_quote, &files), bad_quote);
     }
 }

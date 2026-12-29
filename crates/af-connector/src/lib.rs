@@ -17,9 +17,11 @@ pub use af_extension::{
 pub use af_extension::{
     ArtifactMount, ConfinedInvocation, ConfinedOutput, HttpsInference, InferenceBinding,
     InferenceChallenge, InferenceContext, InferenceEndpoint, InferenceGrant, InferencePermit,
-    InferenceTransport, InferenceTransportError, Invocation, MAX_STREAM_RESPONSE_BYTES,
-    ReadOnlyMount, ReadPermit, ReadWriteMount, UnixMount, node_prompt, receive_descriptors,
-    recovered_response,
+    InferenceTransport, InferenceTransportError, Invocation,
+    MAX_OVERLAY_STDERR_BYTES as MAX_APPLY_DIAGNOSTIC_BYTES, MAX_STREAM_RESPONSE_BYTES,
+    ReadOnlyMount, ReadPermit, ReadWriteMount, UnixMount, bound_diagnostic_utf8,
+    diagnostic_has_credential_material, node_prompt, receive_descriptors, recovered_response,
+    sanitize_diagnostic_text, screen_overlay_stderr,
 };
 #[cfg(all(unix, not(test)))]
 mod overlay;
@@ -32,7 +34,7 @@ mod overlay {
 #[cfg(unix)]
 pub use overlay::{
     BenchmarkBaseline, BenchmarkInput, BenchmarkTree, CheckProfile, CheckResult, MAX_DIFF,
-    MAX_PACK, Overlay, OverlayScope, OverlayTree,
+    MAX_PACK, Overlay, OverlayScope, OverlayTree, PatchApplyError, PatchApplyErrorKind,
 };
 
 #[cfg(unix)]
