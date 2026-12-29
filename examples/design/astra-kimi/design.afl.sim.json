@@ -1,0 +1,358 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "design.afl",
+  "mocks_mode": "strict",
+  "policy": {},
+  "trust": {
+    "owners": {
+      "maintainers": [
+        "principal:maintainer@afactory.example"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "clean_design_accepted",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "requirements": "Design bounded recovery for interrupted read-only scans.",
+        "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512",
+        "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+      },
+      "mocks": {
+        "reviewed@0/draft": {
+          "expect_input": {
+            "input": {
+              "previous_draft": "",
+              "terra_feedback": "",
+              "kimi_feedback": ""
+            }
+          },
+          "expect_filesystem": {
+            "cwd": "repo",
+            "entries": {
+              "repo": {
+                "kind": "repo_tree",
+                "access": "read_only",
+                "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512"
+              }
+            }
+          },
+          "blockers": 0,
+          "summary": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+        },
+        "reviewed@0/challenges/terra": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+            }
+          },
+          "accepted": true,
+          "reason": "The checkpoint is covered by the current Snapshot."
+        },
+        "reviewed@0/challenges/kimi": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+            }
+          },
+          "accepted": true,
+          "reason": "The design covers interruption and stale Snapshot tests.",
+          "expect_mounts": {
+            "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+          }
+        },
+        "result/verification": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans.",
+              "terra_challenge": {
+                "accepted": true,
+                "reason": "The checkpoint is covered by the current Snapshot."
+              },
+              "kimi_challenge": {
+                "accepted": true,
+                "reason": "The design covers interruption and stale Snapshot tests."
+              }
+            }
+          },
+          "expect_filesystem": {
+            "cwd": "repo",
+            "entries": {
+              "repo": {
+                "kind": "repo_tree",
+                "access": "read_only",
+                "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512"
+              }
+            }
+          },
+          "accepted": true,
+          "reason": "Both challenges pass on this draft and it covers the original requirements.",
+          "expect_mounts": {
+            "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+          }
+        },
+        "result/disposition/accept_design": {
+          "decision": "accepted",
+          "signers": [
+            "principal:maintainer@afactory.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "status": "accepted",
+          "rounds": 1,
+          "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans.",
+          "terra_passed": true,
+          "terra_reason": "The checkpoint is covered by the current Snapshot.",
+          "kimi_passed": true,
+          "kimi_reason": "The design covers interruption and stale Snapshot tests.",
+          "verification_reason": "Both challenges pass on this draft and it covers the original requirements."
+        }
+      }
+    },
+    {
+      "name": "challenge_objection_repaired_and_accepted",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "requirements": "Design bounded recovery for interrupted read-only scans.",
+        "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512",
+        "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+      },
+      "mocks": {
+        "reviewed@0/draft": {
+          "expect_input": {
+            "input": {
+              "previous_draft": "",
+              "terra_feedback": "",
+              "kimi_feedback": ""
+            }
+          },
+          "expect_filesystem": {
+            "cwd": "repo",
+            "entries": {
+              "repo": {
+                "kind": "repo_tree",
+                "access": "read_only",
+                "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512"
+              }
+            }
+          },
+          "blockers": 0,
+          "summary": "Use the checkpoint in src/scan.rs:42 to resume a scan."
+        },
+        "reviewed@0/challenges/terra": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42 to resume a scan."
+            }
+          },
+          "accepted": true,
+          "reason": "The checkpoint is covered by the current Snapshot."
+        },
+        "reviewed@0/challenges/kimi": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42 to resume a scan."
+            }
+          },
+          "accepted": false,
+          "reason": "Specify stale Snapshot behavior and a regression test.",
+          "expect_mounts": {
+            "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+          }
+        },
+        "reviewed@1/draft": {
+          "expect_input": {
+            "input": {
+              "previous_draft": "Use the checkpoint in src/scan.rs:42 to resume a scan.",
+              "terra_feedback": "The checkpoint is covered by the current Snapshot.",
+              "kimi_feedback": "Specify stale Snapshot behavior and a regression test."
+            }
+          },
+          "blockers": 0,
+          "summary": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+        },
+        "reviewed@1/challenges/terra": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+            }
+          },
+          "accepted": true,
+          "reason": "The checkpoint is covered by the current Snapshot."
+        },
+        "reviewed@1/challenges/kimi": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+            }
+          },
+          "accepted": true,
+          "reason": "The design covers interruption and stale Snapshot tests.",
+          "expect_mounts": {
+            "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+          }
+        },
+        "result/verification": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans.",
+              "terra_challenge": {
+                "accepted": true,
+                "reason": "The checkpoint is covered by the current Snapshot."
+              },
+              "kimi_challenge": {
+                "accepted": true,
+                "reason": "The design covers interruption and stale Snapshot tests."
+              }
+            }
+          },
+          "expect_filesystem": {
+            "cwd": "repo",
+            "entries": {
+              "repo": {
+                "kind": "repo_tree",
+                "access": "read_only",
+                "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512"
+              }
+            }
+          },
+          "accepted": true,
+          "reason": "Both challenges pass on this draft and it covers the original requirements.",
+          "expect_mounts": {
+            "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+          }
+        },
+        "result/disposition/accept_design": {
+          "decision": "accepted",
+          "signers": [
+            "principal:maintainer@afactory.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "status": "accepted",
+          "rounds": 2,
+          "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans.",
+          "terra_passed": true,
+          "terra_reason": "The checkpoint is covered by the current Snapshot.",
+          "kimi_passed": true,
+          "kimi_reason": "The design covers interruption and stale Snapshot tests.",
+          "verification_reason": "Both challenges pass on this draft and it covers the original requirements."
+        }
+      }
+    },
+    {
+      "name": "passes_from_different_drafts_cannot_be_combined",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "requirements": "Design bounded recovery for interrupted read-only scans.",
+        "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512",
+        "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+      },
+      "mocks": {
+        "reviewed@0/draft": {
+          "expect_input": {
+            "input": {
+              "previous_draft": "",
+              "terra_feedback": "",
+              "kimi_feedback": ""
+            }
+          },
+          "expect_filesystem": {
+            "cwd": "repo",
+            "entries": {
+              "repo": {
+                "kind": "repo_tree",
+                "access": "read_only",
+                "source": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@application/vnd.afl.local-tree+json:512"
+              }
+            }
+          },
+          "blockers": 0,
+          "summary": "Use the checkpoint in src/scan.rs:42 to resume a scan."
+        },
+        "reviewed@0/challenges/terra": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42 to resume a scan."
+            }
+          },
+          "accepted": true,
+          "reason": "The checkpoint is covered by the current Snapshot."
+        },
+        "reviewed@0/challenges/kimi": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42 to resume a scan."
+            }
+          },
+          "accepted": false,
+          "reason": "Specify stale Snapshot behavior and a regression test.",
+          "expect_mounts": {
+            "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+          }
+        },
+        "reviewed@1/draft": {
+          "expect_input": {
+            "input": {
+              "previous_draft": "Use the checkpoint in src/scan.rs:42 to resume a scan.",
+              "terra_feedback": "The checkpoint is covered by the current Snapshot.",
+              "kimi_feedback": "Specify stale Snapshot behavior and a regression test."
+            }
+          },
+          "blockers": 0,
+          "summary": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+        },
+        "reviewed@1/challenges/terra": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+            }
+          },
+          "accepted": false,
+          "reason": "The revised recovery contract lacks a bounded retry policy."
+        },
+        "reviewed@1/challenges/kimi": {
+          "expect_input": {
+            "input": {
+              "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans."
+            }
+          },
+          "accepted": true,
+          "reason": "The design covers interruption and stale Snapshot tests.",
+          "expect_mounts": {
+            "source_excerpt": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@text/plain:256"
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "status": "changes_requested",
+          "rounds": 2,
+          "draft": "Use the checkpoint in src/scan.rs:42, reject stale Snapshot IDs, and test interrupted scans.",
+          "terra_passed": false,
+          "terra_reason": "The revised recovery contract lacks a bounded retry policy.",
+          "kimi_passed": true,
+          "kimi_reason": "The design covers interruption and stale Snapshot tests.",
+          "verification_reason": "Both challenges must pass on the same draft."
+        }
+      }
+    }
+  ]
+}

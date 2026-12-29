@@ -1164,6 +1164,53 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
 }
 
 #[test]
+fn design_astra_kimi_requires_two_challenges_on_the_same_draft() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let source = include_str!("../../../../examples/design/astra-kimi/design.afl");
+    let suite = include_str!("../../../../examples/design/astra-kimi/design.afl.sim.json");
+    let release_lock: Value = serde_json::from_str(include_str!(
+        "../../../../examples/design/astra-kimi/afl.lock"
+    ))
+    .unwrap();
+    valid(&validator("afl-lock-v1.json"), &release_lock);
+    assert_eq!(
+        release_lock["closure"]["source_digest"],
+        afl_ir::source_digest(source)
+    );
+    valid(
+        &validator("afl-sim-suite-v2.json"),
+        &serde_json::from_str(suite).unwrap(),
+    );
+    std::fs::write(root.join("design.afl"), source).unwrap();
+    std::fs::write(root.join("design.afl.sim.json"), suite).unwrap();
+    // This binary carries the checkout's catalog. The checked-in lock belongs to the pinned
+    // release, so generate a lock for this catalog only in the test directory.
+    success(run_in_offline_directory(
+        root,
+        &["pkg", "lock", "design.afl"],
+    ));
+    let report: Value = serde_json::from_str(&success(run_in_offline_directory(
+        root,
+        &["test", "--json", "design.afl"],
+    )))
+    .unwrap();
+    assert_eq!(report["passed"], 3);
+    assert_eq!(report["failed"], 0);
+    let cases = report["suites"][0]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for (case, (attempts, status)) in
+        cases
+            .iter()
+            .zip([(4, "accepted"), (7, "accepted"), (6, "changes_requested")])
+    {
+        assert_eq!(case["counts"]["agent_attempts"], attempts, "{case}");
+        assert_eq!(case["counts"]["remote_mutations"], 0, "{case}");
+        assert_eq!(case["outputs"]["status"], status, "{case}");
+    }
+}
+
+#[test]
 fn kimi_cli_review_loop_simulates_one_bounded_repair_and_disposes_worktrees() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
