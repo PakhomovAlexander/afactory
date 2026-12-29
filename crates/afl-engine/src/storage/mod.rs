@@ -112,6 +112,7 @@ pub enum Error {
 
 /// Run-independent spelling produced by the reducer for a structural frame.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct FrameKey(String);
 
 impl FrameKey {
@@ -129,6 +130,14 @@ impl FrameKey {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for FrameKey {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
     }
 }
 

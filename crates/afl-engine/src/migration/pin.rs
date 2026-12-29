@@ -50,7 +50,8 @@ pub(crate) fn check_pin(pin: &str, bytes: &[u8], ir: &Ir) -> super::Result<()> {
     if !matches {
         return Err(invalid());
     }
-    Ok(())
+    crate::reducer::check_cleanup_placement(ir)
+        .map_err(|error| MigrationError::PinIncompatible(error.to_string()))
 }
 
 pub(super) fn check_target_trust(

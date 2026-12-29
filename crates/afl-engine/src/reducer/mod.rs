@@ -225,12 +225,10 @@ impl Program {
                     .join("\n"),
             )
         })?;
-        let ops = &compilation.ir.opcodes;
         // A branch or match used as an expression is a pure block, which the parser keeps free
         // of cleanups, so every cleanup is a top-level opcode.
-        for cleanup in ops.iter().filter(|op| op.op == "cleanup") {
-            check_cleanup_ancestry(&cleanup.path, ops.iter().map(Step::from))?;
-        }
+        check_cleanup_placement(&compilation.ir)
+            .map_err(|_| Error::Unavailable("cleanup".to_owned()))?;
         Ok(Self {
             ir: compilation.ir,
             closure_digest: source.closure_digest().into(),
@@ -973,7 +971,7 @@ fn teardown_failure_key(frame: &FrameKey) -> Result<FrameKey> {
     let path = frame
         .as_str()
         .strip_prefix("fk1:")
-        .expect("validated frame key");
+        .ok_or(Error::Invalid("FrameKey@1"))?;
     Ok(FrameKey::new(format!("{TEARDOWN_FAILURE_FRAME}/{path}"))?)
 }
 
@@ -1255,6 +1253,14 @@ impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
             operands: &op.operands,
         }
     }
+}
+
+pub(crate) fn check_cleanup_placement(ir: &afl_ir::Ir) -> Result<()> {
+    for cleanup in ir.opcodes.iter().filter(|op| op.op == "cleanup") {
+        check_cleanup_ancestry(&cleanup.path, ir.opcodes.iter().map(Step::from))
+            .map_err(|_| Error::Unavailable(format!("cleanup at {}", cleanup.path)))?;
+    }
+    Ok(())
 }
 
 fn check_cleanup_ancestry<'a>(path: &str, mut ops: impl Iterator<Item = Step<'a>>) -> Result<()> {
