@@ -533,7 +533,6 @@ impl Program {
                             continue;
                         }
                         let start = entry.registration_counts();
-                        let waiting = std::mem::take(&mut entry.drain_hooks);
                         entry.drain_hooks.push(hook);
                         let result = reducer.fire_hooks(
                             &ops,
@@ -543,8 +542,7 @@ impl Program {
                             &state,
                             &mut journal,
                         );
-                        let entry = journal.as_mut().expect("run journal");
-                        drop(entry.drain_hooks.splice(0..1, waiting));
+                        journal.as_mut().expect("run journal").drain_hooks.clear();
                         (frame, start, result)
                     } else if !entry.drain_hooks.is_empty() {
                         drain_hooks = std::mem::take(&mut entry.drain_hooks).into_iter();
