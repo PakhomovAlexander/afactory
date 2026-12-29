@@ -1,5 +1,5 @@
 {
-  "schema": "afl/sim-suite@1",
+  "schema": "afl/sim-suite@2",
   "scenario": "01-parallel-research.afl",
   "mocks_mode": "strict",
   "policy": {
@@ -27,10 +27,11 @@
       },
       "mocks": {
         "worktree": {
-          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "expect_input": {"repo": "PakhomovAlexander/afactory", "branch": "main", "issue_number": 1439},
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64",
           "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
-          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
-          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
           "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "panel/hot_path": {
@@ -64,7 +65,7 @@
           "reason": "1. Batch WAL checkpoints (storage/wal.rs). 2. Avoid payload clones in replay_events (storage/journal.rs). 3. Reuse JCS buffers (storage/memory.rs)."
         },
         "rm_wt": {
-          "released": true
+          "expect_input": {"worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64"}
         }
       },
       "expect": {
@@ -98,10 +99,11 @@
       },
       "mocks": {
         "worktree": {
-          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "expect_input": {"repo": "PakhomovAlexander/afactory", "branch": "main", "issue_number": 1439},
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64",
           "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
-          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
-          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
           "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "panel/hot_path": {
@@ -123,7 +125,7 @@
           "reason": "Two required tracks grounded in journal.rs and storage/memory.rs; optional io_conc timed out gracefully."
         },
         "rm_wt": {
-          "released": true
+          "expect_input": {"worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64"}
         }
       },
       "expect": {
@@ -151,10 +153,11 @@
       },
       "mocks": {
         "worktree": {
-          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "expect_input": {"repo": "PakhomovAlexander/afactory", "branch": "main", "issue_number": 1439},
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64",
           "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
-          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
-          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
           "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "panel/hot_path": {
@@ -177,7 +180,7 @@
           "reason": "Researchers lacked mounted source evidence; findings are not grounded."
         },
         "rm_wt": {
-          "released": true
+          "expect_input": {"worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64"}
         }
       },
       "expect": {
