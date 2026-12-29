@@ -435,6 +435,45 @@ fn signed_denial_is_durable_and_cannot_endorse_the_consumer() {
 }
 
 #[test]
+fn an_expired_decision_of_a_revoked_requester_is_a_trust_error() {
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let none = BTreeSet::new();
+    let admission = Admission {
+        trust: &trust,
+        revoked: &none,
+        now_ms: NOW,
+    };
+    let dir = tempdir().unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run = run(&trust, true);
+    start(&mut store, &fixture, &run, &admission);
+    let spec = spec(&run, &["src/lib.rs"]);
+    let prepared = approval::prepare(&mut store, &spec, &admission).unwrap();
+    let vote = signed(&prepared, "open_pr", |bytes| {
+        vec![proof(OWNER, &fixture.owner, bytes)]
+    });
+    let requester = BTreeSet::from([run.on_behalf_of.clone()]);
+    let mut consume_expired = |revoked: &BTreeSet<String>| {
+        consume(
+            &mut store,
+            &prepared,
+            "open_pr",
+            &vote,
+            &spec.consumer,
+            "open",
+            &Admission {
+                trust: &trust,
+                revoked,
+                now_ms: spec.expires_at_ms,
+            },
+        )
+    };
+    assert!(matches!(consume_expired(&none), Err(Error::PendingExpired)));
+    assert!(matches!(consume_expired(&requester), Err(Error::Trust(_))));
+}
+
+#[test]
 fn requester_challenge_is_durable_single_use_and_binds_principal_and_inputs() {
     let fixture = Fixture::new();
     let trust = fixture.trust();

@@ -739,6 +739,31 @@ fn publication_checks_live_binding_before_expiry_without_a_vote() {
         matches!(result, Err(PublicationError::Approval(Error::Expired))),
         "{result:?}"
     );
+    // A revoked requester is a trust error, also when the decision has expired.
+    let revoked = || {
+        Ok(LiveAdmission {
+            trust: &setup.trust,
+            revoked: BTreeSet::from([OWNER.into()]),
+            now_ms: prepared.expires_at_ms(),
+            observed_utc_ms: prepared.expires_at_ms(),
+        })
+    };
+    let result = target.publish(
+        &mut store,
+        Approval {
+            key: &key,
+            choice: "open_pr",
+            signed: &vote,
+        },
+        &setup.admission(),
+        None,
+        &mut GitHub::new(REPO, &mut service),
+        &PublicationTiming::new(&revoked, None),
+    );
+    assert!(
+        matches!(result, Err(PublicationError::Approval(Error::Trust(_)))),
+        "{result:?}"
+    );
     assert_eq!(
         approval::inspect(&store, &key).unwrap().1,
         DecisionStatus::Pending

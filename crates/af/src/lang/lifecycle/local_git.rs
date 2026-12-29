@@ -1296,12 +1296,26 @@ impl LocalGit<'_> {
             return Err(reducer::Error::Invalid("publication snapshot binding"));
         }
         verify_program(&self.config.git).map_err(binding_error)?;
-        Ok(overlay.snapshot_repository(pack, &tree, &diff, deadline, call.cancellation)?)
+        overlay
+            .snapshot_repository(pack, &tree, &diff, deadline, call.cancellation)
+            .map_err(publication_snapshot_error)
     }
 
     fn receipt(&self, effect: &EffectRequest) -> Result<PathBuf> {
         self.state
             .object(&self.artifacts().kind("receipt"), &effect.key.effect_id)
+    }
+}
+
+fn publication_snapshot_error(error: af_connector::Error) -> reducer::Error {
+    match error {
+        af_connector::Error::TimedOut => reducer::Error::Deadline,
+        af_connector::Error::Cancelled
+        | af_connector::Error::AgentFailed
+        | af_connector::Error::ConfinementUnavailable => {
+            reducer::Error::HostUnavailable(error.to_string())
+        }
+        error => reducer::Error::Connector(error),
     }
 }
 
@@ -1891,6 +1905,36 @@ mod symlink_graph_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_snapshot_errors_preserve_resumability() {
+        use af_connector::Error;
+
+        let error = publication_snapshot_error(Error::TimedOut);
+        assert!(matches!(error, reducer::Error::Deadline));
+        assert!(error.stops_teardown());
+
+        for error in [
+            Error::Cancelled,
+            Error::AgentFailed,
+            Error::ConfinementUnavailable,
+        ] {
+            let message = error.to_string();
+            let error = publication_snapshot_error(error);
+            assert!(matches!(
+                &error,
+                reducer::Error::HostUnavailable(detail) if detail == &message
+            ));
+            assert!(error.stops_teardown());
+        }
+
+        let error = publication_snapshot_error(Error::InvalidResult);
+        assert!(matches!(
+            error,
+            reducer::Error::Connector(Error::InvalidResult)
+        ));
+        assert!(!error.stops_teardown());
+    }
 
     fn delegation_resumes_with_restored_record(kind: &str, delegated: bool, missing: bool) {
         let dir = tempfile::tempdir().unwrap();
