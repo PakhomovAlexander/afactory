@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust};
+use afl_engine::approval::{self, KeyQuorum, Proof, TrustAnchor, VerifiedTrust};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -267,7 +267,8 @@ impl Host {
             }
             let dev: DevTrust = value.try_into().map_err(refused)?;
             return Ok((
-                VerifiedTrust::verify(&dev.trust, &dev.anchor, now).map_err(refused)?,
+                VerifiedTrust::verify(&dev.trust, &dev.anchor, now)
+                    .map_err(trust_verification_failure)?,
                 true,
             ));
         }
@@ -276,9 +277,20 @@ impl Host {
             .as_ref()
             .ok_or_else(|| refused("no host AFL trust anchor is configured"))?;
         Ok((
-            VerifiedTrust::verify(bytes, anchor, now).map_err(refused)?,
+            VerifiedTrust::verify(bytes, anchor, now).map_err(trust_verification_failure)?,
             false,
         ))
+    }
+}
+
+fn trust_verification_failure(error: approval::Error) -> super::Failure {
+    if matches!(error, approval::Error::Expired) {
+        super::Failure {
+            unavailable: true,
+            ..refused(error)
+        }
+    } else {
+        refused(error)
     }
 }
 
@@ -534,6 +546,16 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_expired_trust_is_unavailable() {
+        let expired = trust_verification_failure(approval::Error::Expired);
+        assert!(expired.unavailable);
+        assert_eq!(expired.exit, 3);
+        assert_eq!(expired.message, refused(approval::Error::Expired).message);
+
+        assert!(!trust_verification_failure(approval::Error::Binding).unavailable);
+    }
 
     #[test]
     fn host_file_io_failures_are_unavailable() {
