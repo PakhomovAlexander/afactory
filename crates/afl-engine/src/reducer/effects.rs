@@ -1376,7 +1376,7 @@ impl Reducer<'_> {
             );
             // Preparation skips the quorum check for a recorded denial.
             if status == DecisionStatus::Denied {
-                match approval::check_spec_quorum(&spec, &exec.run, admission) {
+                match prepared.check_live_quorum(&exec.run, admission) {
                     Err(approval::Error::Unsatisfiable) => {
                         return Ok(super::decision::unsatisfiable());
                     }

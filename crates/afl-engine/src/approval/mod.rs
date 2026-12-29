@@ -512,6 +512,14 @@ impl PreparedDecision {
         Ok(self.preimage.authorized_choices.contains(choice))
     }
 
+    pub(crate) fn check_live_quorum(
+        &self,
+        run: &RunContext,
+        admission: &Admission<'_>,
+    ) -> Result<()> {
+        self.check_quorum(admission.trust, &self.eligible(run, admission)?)
+    }
+
     fn eligible(&self, run: &RunContext, admission: &Admission<'_>) -> Result<BTreeSet<String>> {
         eligible(
             &self.preimage.authority,
@@ -868,7 +876,7 @@ fn prepare_inner(
                     .check_pending_expiry(&status, admission.now_ms)
                     .map_err(|error| error.at_decision(&key, admission.now_ms))?;
                 if status != DecisionStatus::Denied {
-                    current.check_quorum(admission.trust, &current.eligible(&run, admission)?)?;
+                    current.check_live_quorum(&run, admission)?;
                 }
             }
             Ok(Some(current))
@@ -883,7 +891,7 @@ fn prepare_inner(
         return Err(Error::Expired);
     }
     prepared.check_consumer(&spec.consumer, &run, admission.trust)?;
-    prepared.check_quorum(admission.trust, &prepared.eligible(&run, admission)?)?;
+    prepared.check_live_quorum(&run, admission)?;
     if !record {
         return Ok(prepared);
     }
