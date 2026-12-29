@@ -599,7 +599,7 @@ else:
             digests[target] = hashlib.sha256(archive.read_bytes()).hexdigest()
         before = lock.read_bytes()
         base = git('rev-parse', 'HEAD')
-        based = {**env, 'AF_PIN_TARGET_BASE': base}
+        based = {**signed_env, 'AF_PIN_TARGET_BASE': base}
         evidence = root / '.af/release-checksums' / f'v{version}'
         sign_release(version, digests, missing=omitted)
         run([*refresh, version], 1, 'signed release pin preparation refused', environment=signed_env)
