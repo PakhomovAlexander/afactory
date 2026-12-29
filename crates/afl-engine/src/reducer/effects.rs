@@ -397,11 +397,10 @@ fn expr_producer_ref(expr: &Value) -> String {
     if let Some(r) = expr.get("ref").and_then(Value::as_str) {
         return r.split('.').next().unwrap_or(r).to_owned();
     }
-    if let Some(base) = expr.get("base") {
-        return expr_producer_ref(base);
-    }
-    if let Some(target) = expr.get("target") {
-        return expr_producer_ref(target);
+    for access in ["member", "index", "tuple_index"] {
+        if let Some(base) = expr.get(access).and_then(|pair| pair.get(0)) {
+            return expr_producer_ref(base);
+        }
     }
     "$literal".to_owned()
 }
@@ -3033,6 +3032,62 @@ mod git_sha_tests {
                 "{sha}"
             );
         }
+    }
+
+    /// The compiler and the engine must agree on the shape of a filesystem entry.
+    #[test]
+    fn a_compiled_context_filesystem_binds_its_source() {
+        use afl_ir::package::{self, LockMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflow.afl");
+        std::fs::write(
+            &path,
+            r#"afl 1
+workflow reader {
+  inputs { note: ArtifactRef }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  context files {
+    include: ["read the note"]
+    filesystem: { entries: { "docs/note.txt": { source: in.note, access: read_only } } }
+    max_tokens: 1000
+    on_overflow: fail
+  }
+}
+"#,
+        )
+        .unwrap();
+        let loaded = package::load(&path, LockMode::Generate).unwrap();
+        let program = crate::reducer::Program::compile(&loaded, "workflow.afl").unwrap();
+        let context = program
+            .ir()
+            .opcodes
+            .iter()
+            .find(|op| op.op == "context")
+            .unwrap();
+        let note = format!("artifact:sha256:{}@text/plain:4", "0".repeat(64));
+        let mut state = State::default();
+        state.values.insert("in".into(), json!({"note": note}));
+        state.value_trust.insert("in".into(), "Untrusted".into());
+
+        let bound = Reducer::default()
+            .context(&context.operands, &state)
+            .unwrap();
+        let entry = &bound["filesystem"]["entries"]["docs/note.txt"];
+        assert_eq!(entry["source"], note);
+        assert_eq!(entry["origin_attestation"]["producer_ref"], "in");
+        verify_filesystem_bindings(&json!({"context": bound}), &state).unwrap();
+    }
+
+    #[test]
+    fn filesystem_provenance_follows_member_access_to_the_producer() {
+        let output = json!({"member": [{"ref": "build"}, "report"]});
+        assert_eq!(expr_producer_ref(&output), "build");
+        assert_eq!(
+            expr_producer_ref(&json!({"index": [output, {"literal": 0}]})),
+            "build"
+        );
+        assert_eq!(expr_producer_ref(&json!({"literal": "x"})), "$literal");
     }
 
     #[test]

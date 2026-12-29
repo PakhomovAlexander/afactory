@@ -942,7 +942,7 @@ impl LocalGit<'_> {
             run_git_env(args, stdin_bytes, &[])
         };
         run_git(&["init", "--quiet"], None)?;
-        run_git(&["unpack-objects", "--strict"], Some(&pack))?;
+        // The strict unpack follows parents, so it must know the history boundary first.
         if !tree.shallow_roots.is_empty() {
             let mut shallow_text = String::new();
             for root in &tree.shallow_roots {
@@ -958,6 +958,7 @@ impl LocalGit<'_> {
                 host_io_error("E_FILESYSTEM_MOUNT_ERROR: failed to write .git/shallow")
             })?;
         }
+        run_git(&["unpack-objects", "--strict"], Some(&pack))?;
         // Verify declared history bound and exact permitted Git object closure before exposing.
         let permitted_out = String::from_utf8(run_git(
             &["rev-list", "--objects", &tree.base_sha],
@@ -3564,6 +3565,81 @@ mod symlink_graph_tests {
                 && git_hint.contains("root-owned"),
             "{git_detail} / {git_hint}"
         );
+    }
+
+    /// A bounded history leaves parents out of the pack. The strict unpack must accept that.
+    #[test]
+    fn materialize_repo_tree_with_bounded_history() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&source)
+                .args([
+                    "-c",
+                    "user.name=AFL",
+                    "-c",
+                    "user.email=afl@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        for content in ["first", "second", "third"] {
+            fs::write(source.join("note.txt"), content).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", content]);
+        }
+        let state_dir = root.path().join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let state = State(state_dir);
+        let repo_slug = "org/repo";
+        let lg = LocalGit {
+            state: &state,
+            run: "run-bounded-history",
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        for (depth, mode) in [(0, "none"), (2, "shallow:2")] {
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (commit, git_tree_sha, shallow_roots, pack) =
+                af_source_git::Repo::open(&source, Path::new("/dev/null"))
+                    .capture_repo_snapshot(
+                        Path::new("/usr/bin/git"),
+                        (Some("main"), None),
+                        Some(depth),
+                        MAX_PACK,
+                        deadline,
+                        &cancel,
+                    )
+                    .unwrap();
+            let tree = OverlayTree {
+                schema: "afl/repo-tree@2".into(),
+                base_tree_ref: lg.artifacts().put("pack", &pack).unwrap(),
+                base_sha: commit.clone(),
+                commit_sha: commit,
+                git_tree_sha,
+                diff_ref: digest(&[]),
+                changed_paths: Vec::new(),
+                history_mode: mode.into(),
+                shallow_roots,
+                repo_slug: Some(repo_slug.into()),
+                origin_issuer: Some(format!("local-git:{repo_slug}")),
+            };
+            let (tree_ref, _) = lg.artifacts().save_tree(&tree, &[]).unwrap();
+            lg.record_origin_attestation(&tree_ref, &tree).unwrap();
+            let target = root.path().join(mode);
+            lg.materialize_repo_tree(&tree_ref, &target, deadline, &cancel)
+                .unwrap_or_else(|error| panic!("{mode}: {error}"));
+            assert_eq!(
+                fs::read_to_string(target.join("note.txt")).unwrap(),
+                "third"
+            );
+        }
     }
 }
 
