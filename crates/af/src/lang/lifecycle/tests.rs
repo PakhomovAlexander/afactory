@@ -8154,7 +8154,7 @@ fn grant_backed_resume_error_retains_reservation_and_subrun_executes_under_root_
     ]))
     .unwrap();
     trust["workflows"]["unavailable"]["allowed_ops"] =
-        toml::Value::try_from(json!([read_op])).unwrap();
+        toml::Value::try_from(json!(["@std/control@1.decide@1", read_op])).unwrap();
     f.sign_trust(&toml::to_string(&trust).unwrap());
 
     let ws_root = f.dir.path().join("ws");
@@ -8192,15 +8192,16 @@ fn grant_backed_resume_error_retains_reservation_and_subrun_executes_under_root_
         r#"afl 1
 import "@af/git@1" as git
 workflow unavailable {
-  limits { max_wall: 1m, max_active_wall: 30s }
+  limits { max_wall: 3m, max_active_wall: 30s }
   step files = call git.read_files@1(
     paths: ["hello.txt"]
     timeout: 30s
   )
+  step allow = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 2m, bind: [files.count])
   outputs { count: files.count }
 }
 "#,
-        false,
+        true,
     );
     let parent_pin = f.pin(
         &format!(
@@ -8208,14 +8209,14 @@ workflow unavailable {
 import "@std/control@1" as control
 import "@af/git@1" as git
 workflow gated {{
-  limits {{ max_wall: 4m, max_active_wall: 1m, max_subrun_depth: 1 }}
+  limits {{ max_wall: 6m, max_active_wall: 1m, max_subrun_depth: 1 }}
   step child = call control.spawn_subrun@1(
     target: "unavailable",
     pin_digest: "{child_pin}",
-    authority_ops: ["{read_op}"],
+    authority_ops: ["@std/control@1.decide@1", "{read_op}"],
     inputs: {{}},
     child_max_active_wall: 30s,
-    child_max_wall: 1m,
+    child_max_wall: 3m,
     child_admission_wait: 10s,
     parent_slot_reacquire_wait: 10s
   )
@@ -8336,24 +8337,53 @@ workflow gated {{
     assert_eq!(status_after_err["grants"][0]["runs_used"], 0);
     assert_eq!(status_after_err["grants"][0]["reserved_tokens"], 10000);
 
-    // 2) Release the lock and resume: the child subrun calls `@af/review@1.summarize_reviews@1`
-    //    and must be authorized under the root grant reservation after lineage verification.
+    // 2) Release the lock and resume: the child subrun reads a file under the root grant
+    //    reservation after lineage verification, and then waits for its own decision.
     drop(lease);
-    let waiting_out = stage_7d_command(&f, &["lang", "resume", &run_id, "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        waiting_out.status.success(),
-        "resume after transient error failed: {}\n{}",
-        String::from_utf8_lossy(&waiting_out.stdout),
-        String::from_utf8_lossy(&waiting_out.stderr),
+    let resume = || {
+        let out = stage_7d_command(&f, &["lang", "resume", &run_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "resume failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        parse_harness_json(&out.stdout)
+    };
+    let approve = |waiting: &Value| {
+        let preimage = fixture_jcs(
+            &waiting["pending_decisions"][0]["choice_preimages"]["yes"]["canonical_jcs_object"],
+        );
+        json!({
+            "schema": "afl/signed-decision@3",
+            "canonical_preimage_jcs": preimage,
+            "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, preimage.as_bytes())}],
+        })
+    };
+    let child_id = derive_child_run_id(&run_id, &FrameKey::new("fk1:child").unwrap()).unwrap();
+    let child_waiting = resume();
+    assert_eq!(
+        child_waiting["status"], "waiting_decision",
+        "{child_waiting}"
     );
-    let waiting = parse_harness_json(&waiting_out.stdout);
+    assert_eq!(auth_status()["grants"][0]["active_reservations"], 1);
+
+    // The end of the child is not the end of the root run, which owns the reservation.
+    let child_done = f.json(
+        &["decide", &child_id, "--step", "allow", "--choice", "yes"],
+        0,
+        Some(&approve(&child_waiting)),
+    );
+    assert_eq!(child_done["status"], "succeeded");
+    assert_eq!(auth_status()["grants"][0]["active_reservations"], 1);
+
+    let waiting = resume();
     assert_eq!(waiting["status"], "waiting_decision");
     assert_eq!(auth_status()["grants"][0]["active_reservations"], 1);
 
     // 3) Verify both root and descendant subrun attempt usage are aggregated into root grant reconciliation.
-    let child_id = derive_child_run_id(&run_id, &FrameKey::new("fk1:child").unwrap()).unwrap();
     let store_path = f.dir.path().join("state/afl/runs.sqlite");
     {
         let conn = rusqlite::Connection::open(&store_path).unwrap();
@@ -8385,18 +8415,10 @@ workflow gated {{
     assert_eq!(queried.trace.cost_microusd, 10);
 
     // 4) Decide to completion; root reconciliation settles the grant with root + descendant usage.
-    let decision_preimage = fixture_jcs(
-        &waiting["pending_decisions"][0]["choice_preimages"]["yes"]["canonical_jcs_object"],
-    );
-    let receipt = json!({
-        "schema": "afl/signed-decision@3",
-        "canonical_preimage_jcs": decision_preimage,
-        "signatures": [{"signer": APPROVER, "signature": sign(&f.approver, decision_preimage.as_bytes())}],
-    });
     let done = f.json(
         &["decide", &run_id, "--step", "confirm", "--choice", "yes"],
         0,
-        Some(&receipt),
+        Some(&approve(&waiting)),
     );
     assert_eq!(done["status"], "succeeded");
     assert_eq!(done["outputs"]["id"], child_id);

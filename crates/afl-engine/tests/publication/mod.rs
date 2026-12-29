@@ -1842,6 +1842,41 @@ fn publish_and_observe(lose_reply: bool) {
         Receipt::Open { number: 42 }
     );
 
+    // A newer version can use a record that this one cannot, so the run stays resumable.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let saved: Vec<u8> = db
+        .query_row(
+            "SELECT checkpoint FROM checkpoints WHERE frame_key LIKE 'fk1:git-publication/%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let write = |bytes: &[u8]| {
+        let changed = db
+            .execute(
+                "UPDATE checkpoints SET checkpoint = ?1
+                 WHERE frame_key LIKE 'fk1:git-publication/%'",
+                [bytes],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    let mut newer: Value = serde_json::from_slice(&saved).unwrap();
+    newer["schema"] = json!("afl/git-dispatch@2");
+    for unusable in [
+        b"{".to_vec(),
+        af_contracts::canonical_json::canonicalize(&newer).unwrap(),
+    ] {
+        write(&unusable);
+        let error = publish_open(&setup, &mut store, &mut service, &prepared, &signed).unwrap_err();
+        assert!(
+            matches!(&error, PublicationError::Host(source) if source.stops_teardown()),
+            "{error:?}"
+        );
+    }
+    write(&saved);
+    drop(db);
+
     let frame = FrameKey::new("fk1:merge").unwrap();
     let publication = Publication {
         repo: &setup.directory,
@@ -1924,7 +1959,8 @@ fn publish_and_observe(lose_reply: bool) {
             None,
             &mut GitHub::new(REPO, &mut service)
         ),
-        Err(PublicationError::RequiredChecksUnmet)
+        Err(PublicationError::Host(error))
+            if error.stops_teardown() && error.to_string().contains("RequiredChecksUnmet")
     ));
     service.checks = true;
     if lose_reply {
