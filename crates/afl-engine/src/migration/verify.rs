@@ -10,9 +10,9 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    BODY_FAILURE_FRAME, SourceExecution, VERIFY_GOAL, call_checkpoint, check_call_checkpoint,
-    check_structural_checkpoint, completed_call_value, decision_request_trigger,
-    is_teardown_failure_frame, read_call_checkpoint,
+    BODY_FAILURE_FRAME, MigrationBindings, SourceExecution, VERIFY_GOAL, call_checkpoint,
+    check_call_checkpoint, check_structural_checkpoint, completed_call_value,
+    decision_request_trigger, is_teardown_failure_frame, read_call_checkpoint,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -39,6 +39,17 @@ pub struct VerificationInput<'a> {
     pub new_pin_bytes: &'a [u8],
     pub from_step: &'a str,
     pub active_fence: Option<ExpectedFence<'a>>,
+}
+
+impl VerificationInput<'_> {
+    /// Verify an unfenced migration against a proposed target run ID without writing to the Store.
+    pub fn verify_for_target(
+        &self,
+        store: &Store,
+        target_run_id: &str,
+    ) -> Result<VerificationReport, MigrationError> {
+        Ok(verify_with_target(store, self, false, Some(target_run_id))?.report)
+    }
 }
 
 /// An in-flight effect on the source run that is not yet in `Completed` state.
@@ -99,6 +110,15 @@ pub(super) fn verify(
     input: &VerificationInput<'_>,
     committed: bool,
 ) -> Result<VerifiedCutover, MigrationError> {
+    verify_with_target(store, input, committed, None)
+}
+
+fn verify_with_target(
+    store: &Store,
+    input: &VerificationInput<'_>,
+    committed: bool,
+    proposed_target: Option<&str>,
+) -> Result<VerifiedCutover, MigrationError> {
     // 1. Source run existence and pin digest match.
     let source_run = store
         .run(input.source_run_id)?
@@ -111,7 +131,7 @@ pub(super) fn verify(
     }
 
     // 2. Fence ownership check.
-    if let Some(expected) = input.active_fence {
+    let target_run_id = if let Some(expected) = input.active_fence {
         let record = store
             .migration(expected.migration_id)?
             .ok_or_else(|| MigrationError::MigrationNotFound(expected.migration_id.to_string()))?;
@@ -144,6 +164,7 @@ pub(super) fn verify(
                 actual_epoch: expected.fence_epoch,
             });
         }
+        Some(record.target_run_id)
     } else {
         if committed {
             return Err(MigrationError::PinIncompatible(
@@ -176,7 +197,9 @@ pub(super) fn verify(
                 });
             }
         }
-    }
+        None
+    };
+    let target_run_id = target_run_id.as_deref().or(proposed_target);
 
     // 3. IR schema, workflow, and input compatibility.
     check_programs(input)?;
@@ -187,32 +210,47 @@ pub(super) fn verify(
         });
     }
     check_inputs_compatible(input)?;
-    let source_admitted = input
-        .source_execution
-        .as_ref()
-        .map(|src| (src.binding.inputs, src.binding.policy, src.binding.env));
+    let source_admitted = input.source_execution.map(|source| source.binding);
+    // A migrated run keeps the authenticated starter and requester.
+    let target_run =
+        target_run_id
+            .zip(source_admitted)
+            .map(|(id, source)| crate::approval::RunContext {
+                run_id: id.into(),
+                ..(*source.run).clone()
+            });
     let target_admitted = if pin_policy_and_env_identical(input.old_pin_bytes, input.new_pin_bytes)
     {
-        source_admitted
+        source_admitted.map(|mut binding| {
+            binding.run = target_run.as_ref().unwrap_or(binding.run);
+            binding
+        })
     } else {
         None
     };
-    let source_cap = crate::reducer::resolve_workflow_cost_cap(
-        input.old_ir,
-        input.old_pin_bytes,
-        source_admitted,
-    )
-    .map_err(|e| {
+    let source = MigrationBindings {
+        ir: input.old_ir,
+        pin_bytes: input.old_pin_bytes,
+        run_id: input.source_run_id,
+        admitted: source_admitted,
+    };
+    let target = MigrationBindings {
+        ir: input.new_ir,
+        pin_bytes: input.new_pin_bytes,
+        run_id: target_run_id.unwrap_or(input.source_run_id),
+        admitted: target_admitted,
+    };
+    if target_run_id.is_some() {
+        source
+            .check_restart_inputs(&target)
+            .map_err(MigrationError::PinIncompatible)?;
+    }
+    let source_cap = source.resolve_cost_cap().map_err(|e| {
         MigrationError::PinIncompatible(format!(
             "could not resolve source workflow cost limit: {e}"
         ))
     })?;
-    let target_cap = crate::reducer::resolve_workflow_cost_cap(
-        input.new_ir,
-        input.new_pin_bytes,
-        target_admitted,
-    )
-    .map_err(|e| {
+    let target_cap = target.resolve_cost_cap().map_err(|e| {
         MigrationError::PinIncompatible(format!(
             "could not resolve target workflow cost limit: {e}"
         ))
@@ -282,10 +320,34 @@ pub(super) fn verify(
                 ),
             });
         }
+        if source.run_id != target.run_id
+            && !matches!(old_op.op.as_str(), "limits" | "policy")
+            && crate::reducer::reads_run_id(&old_op.operands)
+        {
+            return Err(MigrationError::PrefixDivergence {
+                step: old_op.path.clone(),
+                detail: "run.id differs under the target run".into(),
+            });
+        }
         prefix_paths.insert(old_op.path.clone());
         if old_op.is_step() {
             committed_prefix_steps.push(old_op.path.clone());
         }
+    }
+
+    // A copied container checkpoint can depend on its body beyond the cut.
+    if source.run_id != target.run_id
+        && let Some(op) = input.old_ir.opcodes[old_cut_idx..].iter().find(|op| {
+            crate::reducer::reads_run_id(&op.operands)
+                && old_prefix
+                    .iter()
+                    .any(|ancestor| is_descendant(&op.path, &ancestor.path))
+        })
+    {
+        return Err(MigrationError::PrefixDivergence {
+            step: op.path.clone(),
+            detail: "run.id differs under the target run".into(),
+        });
     }
 
     // Verify control edges within the committed prefix are preserved identically.
@@ -312,6 +374,9 @@ pub(super) fn verify(
 
     // 5. Zero un-reconciled in-flight effects on source_run_id.
     let effects = store.list_run_effects(input.source_run_id)?;
+    let source_execution = input
+        .source_execution
+        .filter(SourceExecution::has_execution);
     let mut unreconciled = Vec::new();
     let mut dispatch_frames = BTreeSet::new();
     let mut merge_claim_frames = BTreeSet::new();
@@ -354,7 +419,7 @@ pub(super) fn verify(
                             &"completed effect is outside the matching call prefix",
                         ));
                     }
-                    let source = input.source_execution.ok_or_else(|| {
+                    let source = source_execution.ok_or_else(|| {
                         invalid(&"missing attested source execution for publication replay")
                     })?;
                     source
@@ -386,7 +451,7 @@ pub(super) fn verify(
                     // adapter identity, even if its dispatch record is missing.
                     let run = crate::approval::recorded_run(store, input.source_run_id)
                         .map_err(|error| invalid_frame(frame, error))?;
-                    let source = input.source_execution.ok_or_else(|| {
+                    let source = source_execution.ok_or_else(|| {
                         invalid_frame(frame, "missing attested source execution policy")
                     })?;
                     if run != *source.binding.run || run.workflow != input.old_ir.workflow_id {
@@ -424,7 +489,7 @@ pub(super) fn verify(
                     // Grant issuance records its own checkpoint and effect atomically.
                     continue;
                 } else if in_prefix(opcode, trigger) {
-                    let source = input.source_execution.ok_or_else(|| {
+                    let source = source_execution.ok_or_else(|| {
                         invalid_frame(
                             frame,
                             "missing attested source execution for completed call",
@@ -1154,7 +1219,7 @@ mod tests {
 
     fn frame_ir(opcodes: Value) -> Ir {
         serde_json::from_value(json!({
-            "schema": "afl/ir@4", "afl_version": 1, "workflow_id": "issue",
+            "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "issue",
             "inputs": [], "outputs": [], "edges": [], "ir_digest": "", "opt_mode": "none",
             "opcodes": opcodes
         }))

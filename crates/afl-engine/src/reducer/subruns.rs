@@ -1,10 +1,10 @@
 use std::{cell::RefCell, collections::BTreeSet};
 
 use afl_ir::{Trust, trust::EffectClass};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
-    Control, Error, Journal, Reducer, Result, State, Step, effects,
+    Control, Error, Journal, Reducer, Result, RunBinding, State, Step, effects,
     execution::{Execution, builtin_subrun},
     string,
 };
@@ -130,6 +130,53 @@ fn limit(value: &Value, field: &str) -> Result<u64> {
         .ok_or(Error::Invalid("compiled subrun limit"))
 }
 
+fn external_input(value: &Value, ty: &Value) -> Result<Value> {
+    let spec = &ty["value"];
+    match ty["kind"].as_str() {
+        Some("optional") if value.is_null() => Ok(Value::Null),
+        Some("optional") => external_input(
+            afl_ir::runtime::unwrap_some(value).ok_or(Error::Invalid("subrun optional input"))?,
+            spec,
+        ),
+        Some("union") => {
+            let (arm, inner) = spec
+                .as_array()
+                .and_then(|arms| afl_ir::runtime::tagged_member(value, arms))
+                .ok_or(Error::Invalid("subrun union input"))?;
+            Ok(afl_ir::binding::tagged(arm, external_input(inner, arm)?))
+        }
+        Some("list" | "tuple") => super::array(value)?
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let item_type = if ty["kind"] == "tuple" {
+                    &spec[i]
+                } else {
+                    spec
+                };
+                external_input(item, item_type)
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Value::Array),
+        Some("record" | "schema") => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            value
+                .as_object()
+                .ok_or(Error::Invalid("subrun input record"))?
+                .iter()
+                .map(|(name, item)| Ok((name.clone(), external_input(item, &fields[name])?)))
+                .collect::<Result<serde_json::Map<_, _>>>()
+                .map(Value::Object)
+        }
+        Some("scalar") => Ok(value.clone()),
+        _ => Err(Error::Invalid("subrun input type")),
+    }
+}
+
 impl Reducer<'_> {
     pub(super) fn spawn_subrun(
         &self,
@@ -159,7 +206,11 @@ impl Reducer<'_> {
         let spec = &step.operands["subrun"];
         let target = string(&arguments["target"])?;
         let pin = string(&arguments["pin_digest"])?;
-        let inputs = &arguments["inputs"];
+        let input_arg = &step.operands["args"]["inputs"];
+        let inputs = &external_input(
+            &arguments["inputs"],
+            input_arg.get("ty").unwrap_or(&input_arg["type"]),
+        )?;
         let depth = limit(spec, "depth")?;
         let child_depth_limit = limit(spec, "child_max_subrun_depth")?;
         if depth == 0 || depth.saturating_add(child_depth_limit) > scope.remaining_depth {
@@ -250,9 +301,10 @@ impl Reducer<'_> {
             authority_ops: authority.clone(),
             preferred_worker: None,
         };
-        let mut child_state = child
+        // Check bindings that do not need the allocated child ID before handoff.
+        child
             .program
-            .bind_with_env(inputs, &child.policy, &child.env)?;
+            .validate_bindings(inputs, &child.policy, &child.env)?;
         let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
         let requester = scope.requester.unwrap_or(&exec.run);
         let mut run = requester.clone();
@@ -316,16 +368,6 @@ impl Reducer<'_> {
                 )?;
                 let mut ancestors = scope.ancestors.clone();
                 ancestors.push(target.into());
-                child_state.values.insert(
-                    "run".into(),
-                    json!({
-                        "id": id, "started_by": run.started_by, "requested_by": run.on_behalf_of,
-                    }),
-                );
-                child_state.values.insert(
-                    "$owners".into(),
-                    serde_json::to_value(exec.host.trust().groups())?,
-                );
                 let child_exec = Execution {
                     run,
                     pin: exec.pin,
@@ -342,9 +384,28 @@ impl Reducer<'_> {
                     }),
                 };
                 use super::Outcome;
+                // The reducer exposes an Identifier while the journal uses the durable ID.
+                let afl_run = RunContext {
+                    run_id: id.replacen(':', "_", 1),
+                    ..child_exec.run.clone()
+                };
                 let reduced = child
                     .program
-                    .reduce(store, id, child_state, None, Some(&child_exec));
+                    .bind_with_run(
+                        inputs,
+                        &child.policy,
+                        &child.env,
+                        RunBinding::Admitted(&afl_run),
+                    )
+                    .and_then(|mut state| {
+                        state.values.insert(
+                            "$owners".into(),
+                            serde_json::to_value(exec.host.trust().groups())?,
+                        );
+                        child
+                            .program
+                            .reduce(store, id, state, None, Some(&child_exec))
+                    });
                 // Pending effects must remain reachable through the child handoff.
                 let reduced = match reduced {
                     Err(error)
@@ -500,5 +561,59 @@ mod tests {
             child_completion(Err(Error::Deadline), true, true),
             Ok(Err(Error::Deadline))
         ));
+    }
+
+    #[test]
+    fn forwards_optional_union_in_external_form() {
+        use crate::reducer::Program;
+        use serde_json::json;
+
+        let source = r#"afl 1
+workflow parent {
+  inputs {
+    x: Optional<Int> | Bool
+  }
+  outputs { x: in.x }
+}
+"#;
+        let parent = afl_ir::compile("parent.afl", source).unwrap().ir;
+        let child = afl_ir::compile(
+            "child.afl",
+            &source.replace("workflow parent", "workflow child"),
+        )
+        .unwrap()
+        .ir;
+        let empty = json!({});
+        let bind = |ir: &afl_ir::Ir, inputs: &Value| {
+            Program::bind_ir(ir, inputs, &empty, &empty, None).unwrap()
+        };
+        let ty = json!({"kind": "record", "value": {"x": parent.inputs[0]["type"]}});
+        let parent = bind(&parent, &json!({"x": 7}));
+        let value = &parent.values["in"];
+        let wire = external_input(value, &ty).unwrap();
+        assert_eq!(wire, json!({"x": {"type": value["x"]["type"], "value": 7}}));
+        let bytes = canonical(&wire).unwrap();
+        let resumed = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bind(&child, &resumed).values["in"], *value);
+    }
+
+    #[test]
+    fn external_subrun_inputs_require_a_type() {
+        use serde_json::json;
+
+        let wrapped = json!({"some": 7});
+        for (value, ty) in [
+            (wrapped.clone(), Value::Null),
+            (
+                json!({"x": wrapped}),
+                json!({"kind": "record", "value": {}}),
+            ),
+            (json!([wrapped]), json!({"kind": "tuple", "value": []})),
+        ] {
+            assert!(matches!(
+                external_input(&value, &ty),
+                Err(Error::Invalid("subrun input type"))
+            ));
+        }
     }
 }

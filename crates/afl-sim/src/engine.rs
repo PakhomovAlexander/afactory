@@ -1276,7 +1276,11 @@ fn fields(
                 .map_err(|_| fail("E0803", format!("invalid value for {name}")))?
         } else if !decl["default"].is_null() {
             let default = eval(&decl["default"]["expression"], scope, "")?;
-            if !typed(&default, &decl["type"], true) {
+            if !afl_ir::runtime::valid_evaluated_input(
+                &default,
+                &decl["type"],
+                values::validate_input_scalar,
+            ) {
                 return Err(fail("E0803", format!("invalid value for {name}")).into());
             }
             default
@@ -1291,7 +1295,7 @@ fn fields(
         {
             return Err(denied("E0701", format!("{name}: range exceeded")));
         }
-        let normalized = values::normalize(value, &decl["type"], &Value::Null)?;
+        let normalized = values::normalize(value, &decl["type"], &decl["type"])?;
         if let Some(allowlist) = decl["within"].as_str() {
             let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
             let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;
@@ -1300,25 +1304,29 @@ fn fields(
                 .get("$owners")
                 .and_then(|owners| owners.get(policy_key))
                 .cloned();
-            let (allowed_type, allowed_raw) =
-                if let Some(decl) = policy_decls.iter().find(|decl| decl["name"] == policy_key) {
-                    (
-                        serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?,
-                        lookup(scope, allowlist)?,
-                    )
-                } else if let Some(builtin) = afl_ir::policy_value_type(policy_key) {
-                    (builtin, lookup(scope, allowlist)?)
-                } else if let Some(members) = owner_group {
-                    (
-                        Type::List(Box::new(Type::Scalar("Principal".into()))),
-                        members,
-                    )
-                } else {
-                    return Err(invalid().into());
-                };
+            let declared = policy_decls.iter().find(|decl| decl["name"] == policy_key);
+            let (allowed_type, allowed_raw) = if let Some(decl) = declared {
+                (
+                    serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?,
+                    lookup(scope, allowlist)?,
+                )
+            } else if let Some(builtin) = afl_ir::policy_value_type(policy_key) {
+                (builtin, lookup(scope, allowlist)?)
+            } else if let Some(members) = owner_group {
+                (
+                    Type::List(Box::new(Type::Scalar("Principal".into()))),
+                    members,
+                )
+            } else {
+                return Err(invalid().into());
+            };
             let (kind, target) = ty.within_operation(&allowed_type).ok_or_else(invalid)?;
             let comparable = values::normalize(normalized.clone(), &json!(target), &decl["type"])?;
-            let allowed = values::normalize(allowed_raw, &json!(allowed_type), &Value::Null)?;
+            let allowed = if declared.is_some() {
+                allowed_raw
+            } else {
+                values::normalize(allowed_raw, &json!(allowed_type), &Value::Null)?
+            };
             if !within(&comparable, &allowed, kind) {
                 return Err(denied(
                     "E0401",

@@ -557,6 +557,99 @@ workflow watch_pr {
 "#;
 
 #[test]
+fn notify_binds_union_input_as_text() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust = VerifiedTrust::verify(&fixture.document("union_notice"), &fixture.anchor(), NOW_MS)
+        .unwrap();
+    let program = compile_program(
+        dir.path(),
+        r#"afl 1
+import "@std/notify@1" as notify
+workflow union_notice {
+  inputs { message_text: Identifier | Text }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  step notice = call notify.send@1(
+    recipient: policy.maintainers, message: in.message_text, timeout: 30s
+  )
+  outputs { done: true }
+}
+"#,
+    );
+    let pin = default_pin(100_500);
+    let inputs = json!({"message_text": {"type": {"kind": "scalar", "value": "Identifier"}, "value": "notice"}});
+    let policy = json!({"maintainers": [ALICE]});
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run = admit_run(
+        &mut store,
+        &fixture,
+        &trust,
+        &program,
+        "union_notice",
+        "run-notice",
+        &inputs,
+        &policy,
+        &pin,
+    );
+    let host = MonitorHost::new(&trust, &pin, vec![], vec![Ok(json!({}))]);
+    assert_eq!(
+        program
+            .execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host)
+            .unwrap(),
+        Outcome::Succeeded(json!({"done": true}))
+    );
+    let effects = store.list_run_effects(&run.run_id).unwrap();
+    assert_eq!(effects.len(), 1);
+    let arguments: Value = serde_json::from_slice(&effects[0].request.consumer.args_jcs).unwrap();
+    assert_eq!(arguments["business_args"]["message"], "notice");
+}
+
+#[test]
+fn admitted_run_metadata_survives_reopening_the_store() {
+    let dir = private_tempdir();
+    let fixture = TrustFixture::new();
+    let trust =
+        VerifiedTrust::verify(&fixture.document("metadata"), &fixture.anchor(), NOW_MS).unwrap();
+    let program = compile_program(
+        dir.path(),
+        r#"afl 1
+workflow metadata {
+  inputs {
+    id: Identifier = run.id
+    starter: Principal = run.started_by
+    requester: Principal = run.requested_by
+  }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  outputs {
+    direct: { id: run.id, starter: run.started_by, requester: run.requested_by }
+    bound: { id: in.id, starter: in.starter, requester: in.requester }
+  }
+}
+"#,
+    );
+    let pin = default_pin(100_500);
+    let empty = json!({});
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let run_id = "run-metadata";
+    let run = admit_run(
+        &mut store, &fixture, &trust, &program, "metadata", run_id, &empty, &empty, &pin,
+    );
+    let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+    let execute =
+        |store: &mut Store| program.execute(store, &run.run_id, &empty, &empty, &pin, &host);
+    let expected = Outcome::Succeeded(json!({
+        "direct": {"id": run_id, "starter": ALICE, "requester": ALICE},
+        "bound": {"id": run_id, "starter": ALICE, "requester": ALICE},
+    }));
+    assert_eq!(execute(&mut store).unwrap(), expected);
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(execute(&mut store).unwrap(), expected);
+}
+
+#[test]
 fn publication_sample_preserves_unavailable_revocations() {
     let dir = private_tempdir();
     let fixture = TrustFixture::new();
@@ -1863,6 +1956,11 @@ fn structural_decision_expiring_during_host_response_is_cancelled() {
 }
 
 #[test]
+fn decision_waits_and_replays_with_union_bytes_and_size_bindings() {
+    check_approval_expiry(true, ApprovalResume::TypedBindings);
+}
+
+#[test]
 fn revoked_approver_does_not_mask_decision_expiry() {
     for structural in [true, false] {
         check_approval_expiry(
@@ -1961,6 +2059,7 @@ fn expired_approval_refuses_a_changed_consumer() {
 enum ApprovalResume {
     OnResume,
     DuringResponse,
+    TypedBindings,
     Revoked {
         advance_ms: u64,
         expected: Outcome,
@@ -2086,6 +2185,13 @@ workflow gated_tag {
     } else {
         source.to_owned()
     };
+    let source = if matches!(resume, ApprovalResume::TypedBindings) {
+        source
+            .replace("    target_sha: git.Sha", "    target_sha: git.Sha\n    selected: Int | Text\n    data: Bytes\n    length: Size")
+            .replace("bind: [in.repo, in.target_sha]", "bind: [in.selected, in.data, in.length]")
+    } else {
+        source
+    };
     let hook_registrations = matches!(resume, ApprovalResume::HookRegistrations);
     let source = if hook_registrations {
         source.replace(
@@ -2115,7 +2221,12 @@ workflow gated_tag {
             },
         },
     );
-    let inputs = json!({"repo": REPO, "target_sha": "a".repeat(40)});
+    let mut inputs = json!({"repo": REPO, "target_sha": "a".repeat(40)});
+    if matches!(resume, ApprovalResume::TypedBindings) {
+        inputs["selected"] = json!(7);
+        inputs["data"] = json!("AQI");
+        inputs["length"] = json!(2);
+    }
     let policy = json!({"allowed_repos": [REPO], "maintainers": [ALICE, bob_principal]});
     let store_path = dir.path().join("store-approval.sqlite");
     let mut store = Store::create(&store_path).unwrap();
@@ -2147,6 +2258,7 @@ workflow gated_tag {
             ("run-expired-consumer-with-response", true, true),
         ],
         ApprovalResume::Revoked { .. } => &[("run-revoked-approver", false, false)],
+        ApprovalResume::TypedBindings => &[("run-typed-bindings", false, false)],
         ApprovalResume::MismatchedSpec => &[("run-mismatched-spec", false, false)],
         ApprovalResume::MismatchedConsumer => &[
             ("run-mismatched-consumer-no-response", false, false),
@@ -2317,6 +2429,22 @@ workflow gated_tag {
             continue;
         }
         let (prepared, _) = approval::inspect(&store, &key).unwrap();
+        if matches!(resume, ApprovalResume::TypedBindings) {
+            let signed = String::from_utf8(prepared.signing_bytes("approve").unwrap()).unwrap();
+            assert!(
+                signed.contains(
+                    r#"\"bindings\":[{\"$b64u\":\"AQI\"},{\"$i64\":\"2\"},{\"$i64\":\"7\"}]"#
+                ),
+                "{signed}"
+            );
+            let mut reopened = Store::open(&store_path).unwrap();
+            let host = MonitorHost::new(&trust, &pin, vec![], vec![]);
+            assert_eq!(
+                execute(&mut reopened, &host).unwrap(),
+                Outcome::Waiting(key)
+            );
+            continue;
+        }
         let respond = |choice: &str| {
             let signing_bytes = prepared.signing_bytes(choice).unwrap();
             DecisionResponse {

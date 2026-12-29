@@ -2073,14 +2073,14 @@ impl<'s> Compiler<'s> {
         if let Some(policy) = scope.values.get("policy") {
             nested.values.insert("policy".into(), policy.clone());
         }
+        let expected = self.resolve_type(result)?;
         self.stack.push(name);
         self.emit(path, "subflow", json!({"name": name, "args": args}), span)?;
-        let compiled = self.block(&mut nested, path, body);
+        let compiled = self.block_with_result(&mut nested, path, body, Some(&expected));
         self.stack.pop();
         let (result_value, bound, _) = compiled?;
         let value =
             result_value.ok_or_else(|| error("E0301", body.span, "subflow must emit a result"))?;
-        let expected = self.resolve_type(result)?;
         expect(&value, &expected, body.span)?;
         check_range(&value, type_range(result)?, body.span)?;
         if !expected.bindable() {

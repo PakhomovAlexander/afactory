@@ -47,7 +47,8 @@ pub fn reconcile_cutover_effects(
     let policy = source.binding.execution;
     let checked = approval::read_run(store, &run.run_id, host.trust())
         .map_err(|error| MigrationError::PinIncompatible(error.to_string()))?;
-    if &checked != run
+    if !source.has_execution()
+        || &checked != run
         || source.owners != host.trust().owners()
         || run.workflow != ir.workflow_id
         || migration.source_run_id != run.run_id
@@ -124,7 +125,10 @@ pub fn reconcile_cutover_effects(
                 request.frame.as_str()
             )));
         };
-        let observed = observe_cutover_effect(store, &execution, op, request, &effect.state)
+        let observed =
+            observe_cutover_effect(store, &execution, op, request, &effect.state, |store| {
+                source.replay_arguments(store, ir, &effects, request)
+            })
             .map_err(|error| {
                 MigrationError::PinIncompatible(format!(
                     "reconciliation at {}: {error}",
@@ -195,6 +199,7 @@ fn observe_cutover_effect(
     opcode: &afl_ir::Opcode,
     effect: &EffectRequest,
     state: &EffectState,
+    replay_arguments: impl FnOnce(&Store) -> Result<Value>,
 ) -> Result<Option<(EffectState, Option<Vec<u8>>)>> {
     let operation = effect.consumer.op_id.as_str();
     if let EffectState::Completed(bytes) = state {
@@ -209,8 +214,16 @@ fn observe_cutover_effect(
     {
         return Ok(None);
     }
-    let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
-    let arguments = recorded_arguments(&bound["business_args"])?;
+    let fields = &opcode.operands["args"];
+    let arguments = if fields.as_object().is_some_and(|args| {
+        args.values()
+            .any(|field| contains_union(field.get("ty").unwrap_or(&field["type"])))
+    }) {
+        replay_arguments(store)?
+    } else {
+        let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
+        recorded_arguments(&bound["business_args"])?
+    };
     let step = Step {
         path: &opcode.path,
         opcode: &opcode.op,
@@ -266,6 +279,14 @@ fn observe_cutover_effect(
     }
 }
 
+fn contains_union(ty: &Value) -> bool {
+    match ty {
+        Value::Object(fields) => ty["kind"] == "union" || fields.values().any(contains_union),
+        Value::Array(items) => items.iter().any(contains_union),
+        _ => false,
+    }
+}
+
 fn reconciliation_timeout(operands: &Value, timeout: Duration) -> Duration {
     operands["timing"]["reconcile_timeout_ms"]
         .as_u64()
@@ -304,7 +325,7 @@ impl Reducer<'_> {
         state: &State,
         source: &SourceExecution<'_>,
         effect: &EffectRequest,
-    ) -> Result<()> {
+    ) -> Result<Value> {
         let run = source.binding.run;
         let frame = state.frame(step.path)?;
         let operation = string(&step.operands["operation"])?;
@@ -322,7 +343,8 @@ impl Reducer<'_> {
                     "publication arguments differ from pinned source call",
                 ));
             }
-            return check_publication_arguments(step, &arguments, &effect.consumer);
+            check_publication_arguments(step, &arguments, &effect.consumer)?;
+            return Ok(arguments);
         }
         bind_invocation_filesystem_trust(step, state, &mut arguments)?;
         verify_filesystem_bindings(&arguments, state)?;
@@ -357,7 +379,7 @@ impl Reducer<'_> {
         {
             return Err(Error::Invalid("completed effect consumer binding"));
         }
-        Ok(())
+        Ok(arguments)
     }
 }
 
@@ -968,7 +990,7 @@ fn recorded_arguments(value: &Value) -> Result<Value> {
                             .map_err(|_| Error::Invalid(RECORDED_SHAPE))?;
                         Ok(json!(number))
                     }
-                    "$ident" | "$principal" | "$digest" | "$uri" | "$artifact_ref" => {
+                    "$ident" | "$principal" | "$digest" | "$uri" | "$artifact_ref" | "$b64u" => {
                         Ok(json!(recorded_text(value)?))
                     }
                     _ => Err(Error::Invalid(RECORDED_SHAPE)),
@@ -1962,12 +1984,14 @@ impl Reducer<'_> {
                 }
             }
         };
+        let union_triage =
+            operation == super::bench::TRIAGE_UNTRUSTED && contains_union(call.result_type);
         let validation = match operation {
             super::bench::RUN_SUITE => super::bench::verify_run_suite(exec, &call, &mut value),
             super::bench::RUN_PATCH => {
                 super::bench::verify_run_patch(step, exec, &call, &mut value)
             }
-            super::bench::TRIAGE_UNTRUSTED => {
+            super::bench::TRIAGE_UNTRUSTED if !union_triage => {
                 super::bench::verify_triage_output(step, &call, &value, endorsement.is_some())
             }
             _ => Ok(()),
@@ -1975,7 +1999,11 @@ impl Reducer<'_> {
         let in_teardown = *in_teardown;
         let outcome = validation.and_then(|()| {
             let bytes = canonical(&value)?;
-            Ok((bytes, result(step, &call, value)?))
+            let transition = result(step, &call, value)?;
+            if union_triage && let Control::Bind(value) = &transition {
+                super::bench::verify_triage_output(step, &call, value, endorsement.is_some())?;
+            }
+            Ok((bytes, transition))
         });
         match outcome {
             Ok((bytes, transition)) => {
@@ -2328,7 +2356,13 @@ fn result(step: Step<'_>, call: &Call<'_>, value: Value) -> Result<Control> {
 }
 
 pub(super) fn bind_result(step: Step<'_>, value: Value) -> Result<Control> {
-    bindable(&step.operands["result_type"], &value)?.signing_bytes()?;
+    let ty = &step.operands["result_type"];
+    let value = if contains_union(ty) {
+        afl_ir::runtime::normalize(value, ty, &Value::Null).map_err(Error::Invalid)?
+    } else {
+        value
+    };
+    bindable(ty, &value)?.signing_bytes()?;
     Ok(Control::Bind(value))
 }
 
@@ -2417,6 +2451,10 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
         "scalar" => match string(spec)? {
             "Bool" => Bindable::Bool(value.as_bool().ok_or(invalid)?),
             "Int" => Bindable::Int(number()?),
+            "Size" => Bindable::Int(value.as_i64().filter(|size| *size >= 0).ok_or(invalid)?),
+            "Bytes" => {
+                Bindable::Bytes(afl_ir::runtime::decode_bytes(string(value)?).map_err(|_| invalid)?)
+            }
             "Duration" => Bindable::Duration(number()?),
             "Timestamp" => Bindable::Timestamp(number()?),
             "Principal" => Bindable::Principal(text()?),
@@ -2437,27 +2475,25 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
                 Bindable::ArtifactRef(text()?)
             }
             "Uri" | "@std/types@1.Url" => Bindable::Uri(text()?),
-            "@af/git@1.RepoSlug" => {
-                let repo = text()?;
-                if !repo.split_once('/').is_some_and(|(owner, name)| {
-                    [owner, name].iter().all(|part| {
-                        !matches!(*part, "" | "." | "..")
-                            && part
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-                    })
-                }) {
-                    return Err(invalid);
-                }
-                Bindable::Text(repo)
-            }
-            "Text"
+            "Text" => Bindable::Text(text()?),
+            domain @ ("@af/git@1.RepoSlug"
             | "@af/git@1.Branch"
             | "@std/types@1.Email"
             | "@std/types@1.Slug"
-            | "@std/types@1.DateIso" => Bindable::Text(text()?),
+            | "@std/types@1.DateIso") => {
+                let value = string(value)?;
+                if !afl_ir::valid_refined_string(domain, value) {
+                    return Err(invalid);
+                }
+                Bindable::Text(value.into())
+            }
             _ => return Err(invalid),
         },
+        "union" => {
+            let (arm, inner) =
+                afl_ir::runtime::tagged_member(value, array(spec)?).ok_or(invalid)?;
+            bindable(arm, inner)?
+        }
         "list" => Bindable::List(
             array(value)?
                 .iter()
@@ -2775,6 +2811,56 @@ fn dispatch_watch_attempts(
 mod tests {
     use super::*;
     use crate::reducer::execution::ExecutionPolicy;
+
+    #[test]
+    fn durable_encoders_recurse_into_the_selected_union_member() {
+        let bytes = json!({"kind": "scalar", "value": "Bytes"});
+        let size = json!({"kind": "scalar", "value": "Size"});
+        let tuple = json!({"kind": "tuple", "value": [bytes, size]});
+        let text = json!({"kind": "scalar", "value": "Text"});
+        let ty = json!({"kind": "union", "value": [tuple, text]});
+        let value = json!({"type": tuple, "value": ["AQI", 2]});
+        for bound in [
+            bindable(&ty, &value),
+            super::super::decision::encode(&ty, &value),
+        ] {
+            assert_eq!(
+                bound.unwrap().signing_bytes().unwrap(),
+                br#"[{"$b64u":"AQI"},{"$i64":"2"}]"#.to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn union_call_results_are_tagged_on_completion_and_replay() {
+        let int = json!({"kind": "scalar", "value": "Int"});
+        let expected = json!({"topic": {"type": int, "value": 7}});
+        for (other, topic, valid) in [
+            ("Text", json!(7), true),
+            ("Text", json!(false), false),
+            ("Size", json!(7), false),
+        ] {
+            let operands = json!({
+                "result_type": {"kind": "record", "value": {
+                    "topic": {"kind": "union", "value": [int, {"kind": "scalar", "value": other}]}
+                }}
+            });
+            let step = Step {
+                path: "triage",
+                opcode: "call",
+                operands: &operands,
+            };
+            let value = json!({"topic": topic});
+            let bytes = canonical(&value).unwrap();
+            for result in [bind_result(step, value), replay_result(step, &bytes)] {
+                if valid {
+                    assert!(matches!(result.unwrap(), Control::Bind(value) if value == expected));
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
+    }
 
     #[test]
     fn completed_hook_checkpoint_requires_the_pinned_binding_and_result() {

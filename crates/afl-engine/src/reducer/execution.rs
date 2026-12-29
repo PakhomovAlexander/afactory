@@ -17,7 +17,7 @@ pub use super::clock::{
     check_retention_safety, effective_local_ppm, err_local, err_remote,
 };
 use super::clock::{elapsed_local, inflate_local};
-use super::{Error, Program, Result};
+use super::{Error, Program, Result, RunBinding};
 pub use crate::storage::{Allowance, ClockEvidence};
 use crate::{
     approval::{
@@ -839,7 +839,7 @@ impl Program {
         policy: &Value,
         execution: &ExecutionPolicy,
     ) -> Result<RunContext> {
-        self.bind(inputs, policy)?;
+        self.bind_with_run(inputs, policy, &json!({}), RunBinding::Admitted(&run))?;
         run.workflow.clone_from(&self.ir.workflow_id);
         run.inputs_digest = hash(&canonical(inputs)?);
         run.pin_digest = hash(&self.execution_pin_bytes(&run, inputs, policy, execution)?);
@@ -905,7 +905,8 @@ impl Program {
                 .map(|provider| (provider, provider))
                 .collect::<BTreeMap<_, _>>(),
         )?;
-        let mut state = self.bind(inputs, policy)?;
+        let mut state =
+            self.bind_with_run(inputs, policy, &json!({}), RunBinding::Admitted(&run))?;
         state.values.insert("env".into(), env);
         self.execute_bound(store, run, state, pin, host, owner)
     }
@@ -922,7 +923,12 @@ impl Program {
         if &run != binding.run || run.workflow != self.ir.workflow_id {
             return Err(Error::PinMismatch);
         }
-        let state = self.bind_with_env(binding.inputs, binding.policy, binding.env)?;
+        let state = self.bind_with_run(
+            binding.inputs,
+            binding.policy,
+            binding.env,
+            RunBinding::Admitted(&run),
+        )?;
         self.execute_bound(store, run, state, binding.execution, host, None)
     }
 
@@ -973,7 +979,7 @@ impl Program {
         } else {
             execution.with_admission(store, |_, _, _| Ok(()))?;
         }
-        state.bind_actor(&execution.run, host.trust().owners())?;
+        state.bind_owners(host.trust().owners())?;
         let result = self.reduce(store, &run_id, state, None, Some(&execution));
         if let Some(coordinator) = coordinator
             && let Err(error) = &result

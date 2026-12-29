@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 /// The public version-three decision preimage. The caller resolves run and
@@ -65,6 +64,10 @@ pub fn tagged(ty: &Value, value: Value) -> Value {
 
 /// Encode one evaluated value with the signed-decision@3 type wrappers.
 pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
+    encode_value(ty, value, false)
+}
+
+fn encode_value(ty: &Value, value: &Value, in_union: bool) -> Result<Value, &'static str> {
     let spec = &ty["value"];
     match ty["kind"].as_str() {
         Some("union") => {
@@ -72,11 +75,15 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
             if !spec.as_array().is_some_and(|arms| arms.contains(arm)) {
                 return Err("missing or invalid decision union alternative");
             }
-            encode_v3(arm, value.get("value").ok_or("missing union value")?)
+            encode_value(arm, value.get("value").ok_or("missing union value")?, true)
         }
         Some("empty") if value.is_null() => Ok(Value::Null),
         Some("optional") if value.is_null() => Ok(Value::Null),
-        Some("optional") => encode_v3(spec, value),
+        Some("optional") => encode_value(
+            spec,
+            crate::runtime::unwrap_some(value).unwrap_or(value),
+            in_union,
+        ),
         Some("list" | "tuple") => {
             let items = value.as_array().ok_or("expected decision sequence")?;
             if ty["kind"] == "tuple"
@@ -90,13 +97,14 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    encode_v3(
+                    encode_value(
                         if ty["kind"] == "tuple" {
                             &spec[index]
                         } else {
                             spec
                         },
                         item,
+                        in_union,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -112,10 +120,11 @@ pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
                 .as_object()
                 .ok_or("expected decision record")?
                 .iter()
-                .map(|(key, item)| Ok((key.clone(), encode_v3(&fields[key], item)?)))
+                .map(|(key, item)| Ok((key.clone(), encode_value(&fields[key], item, in_union)?)))
                 .collect::<Result<_, _>>()
                 .map(Value::Object)
         }
+        Some("scalar") if in_union && spec == "@af/git@1.Sha" => encode_scalar("Text", value),
         Some("scalar") => encode_scalar(spec.as_str().ok_or("invalid decision type")?, value),
         _ => Err("unsupported decision type"),
     }
@@ -134,13 +143,14 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         {
             return Ok(value.clone());
         }
-        "Int" | "Duration" | "Timestamp" => {
+        "Int" | "Size" | "Duration" | "Timestamp" => {
             let integer = value
                 .as_i64()
+                .filter(|integer| ty != "Size" || *integer >= 0)
                 .ok_or("expected signed 64-bit decision value")?
                 .to_string();
             let key = match ty {
-                "Int" => "$i64",
+                "Int" | "Size" => "$i64",
                 "Duration" => "$dur_ms",
                 _ => "$ts_ms",
             };
@@ -148,9 +158,7 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         }
         "Bytes" => {
             let bytes = value.as_str().ok_or("expected decision byte string")?;
-            URL_SAFE_NO_PAD
-                .decode(bytes)
-                .map_err(|_| "invalid base64url decision bytes")?;
+            crate::runtime::decode_bytes(bytes).map_err(|_| "invalid base64url decision bytes")?;
             "$b64u"
         }
         "Principal" => "$principal",
@@ -487,6 +495,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_three_wraps_a_nonunion_git_sha_as_a_digest() {
+        let ty = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+        let value = json!("sha1:0123456789abcdef0123456789abcdef01234567");
+        let wire = encode_v3(&ty, &value).unwrap();
+        assert_eq!(
+            canonical(&wire).unwrap(),
+            r#"{"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}"#
+        );
+    }
+
+    #[test]
+    fn version_three_encodes_size_as_a_nonnegative_integer() {
+        let size = json!({"kind": "scalar", "value": "Size"});
+        assert_eq!(encode_v3(&size, &json!(0)), Ok(json!({"$i64": "0"})));
+        assert!(encode_v3(&size, &json!(-1)).is_err());
+        assert!(encode_v3(&size, &json!(1.5)).is_err());
+    }
+
+    #[test]
+    fn version_three_encodes_the_payload_of_a_present_optional() {
+        let optional = json!({
+            "kind": "optional", "value": {"kind": "scalar", "value": "Int"}
+        });
+        assert_eq!(
+            encode_v3(&optional, &json!({"some": 7})),
+            Ok(json!({"$i64": "7"}))
+        );
+        assert_eq!(encode_v3(&optional, &Value::Null), Ok(Value::Null));
     }
 
     #[test]

@@ -17,6 +17,162 @@ fn reject(source: &str, expected: &str) {
     );
 }
 
+#[test]
+fn annotated_tuple_resolves_empty_literals() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_tuple {
+  let pair: (List<Int>, Optional<Text>) = ([], none)
+}
+"#,
+    );
+    assert_eq!(
+        artifact.ir.opcodes[0].operands["ty"],
+        serde_json::json!({
+            "kind": "tuple",
+            "value": [
+                {"kind": "list", "value": {"kind": "scalar", "value": "Int"}},
+                {"kind": "optional", "value": {"kind": "scalar", "value": "Text"}}
+            ]
+        })
+    );
+}
+
+#[test]
+fn empty_tuple_literal_selects_a_unique_union_member() {
+    let source = r#"afl 1
+workflow union_tuple {
+  let pair: (List<Int>, Bool) | Text = ([], true)
+}
+"#;
+    let artifact = verify(source);
+    let value = &artifact.ir.opcodes[0].operands;
+    assert_eq!(
+        value["expression"]["coerce"]["from"],
+        value["ty"]["value"][0]
+    );
+    reject(&source.replace("| Text", "| (List<Text>, Bool)"), "E0201");
+    reject(
+        &source.replace(
+            "  let pair: (List<Int>, Bool) | Text = ([], true)",
+            "  let inferred = ([], true)\n  let pair: (List<Int>, Bool) | Text = inferred",
+        ),
+        "E0201",
+    );
+}
+
+#[test]
+fn annotation_preserves_the_inferred_type_of_empty_indexing() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_index {
+  let inferred = [][0]
+  let x: Int = [][0]
+}
+"#,
+    );
+    let ops = &artifact.ir.opcodes;
+    assert_eq!(ops[0].operands["ty"], serde_json::json!({"kind": "empty"}));
+    assert_eq!(ops[0].operands, ops[1].operands);
+}
+
+#[test]
+fn union_comparisons_coerce_the_right_operand_in_both_orders() {
+    let artifact = verify(
+        r#"afl 1
+workflow union_compare {
+  inputs { a: Text | Int, b: Int | Text }
+  let eq_ab = in.a == in.b
+  let eq_ba = in.b == in.a
+  let ne_ab = in.a != in.b
+  let ne_ba = in.b != in.a
+}
+"#,
+    );
+    for (path, op, lhs, rhs) in [
+        ("eq_ab", "eq", "in.a", "in.b"),
+        ("eq_ba", "eq", "in.b", "in.a"),
+        ("ne_ab", "ne", "in.a", "in.b"),
+        ("ne_ba", "ne", "in.b", "in.a"),
+    ] {
+        let opcode = artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == path)
+            .unwrap();
+        let expression = &opcode.operands["expression"];
+        assert_eq!(expression["binary"], op);
+        assert_eq!(expression["lhs"]["ref"], lhs);
+        assert_eq!(expression["rhs"]["coerce"]["expression"]["ref"], rhs);
+    }
+}
+
+#[test]
+fn only_fallible_union_coercions_taint_the_continuation() {
+    for (target, trust) in [
+        (
+            "List<Int | Text> | List<Int | Identifier> | Bool",
+            "Untrusted",
+        ),
+        ("List<Int | Text> | Bool", "Top"),
+        ("List<Int> | List<Int | Text> | Bool", "Top"),
+    ] {
+        let artifact = verify(&format!(
+            r#"afl 1
+workflow coercion_trust {{
+  inputs {{ raw: List<Int> | Bool }}
+  let selected = branch true {{
+    true => {{
+      let widened: {target} = in.raw
+      emit true
+    }}
+    else => {{ emit false }}
+  }}
+  let later = true
+  outputs {{ continued: later }}
+}}
+"#
+        ));
+        assert_eq!(artifact.ir.outputs[0]["value"]["trust"], trust);
+    }
+}
+
+#[test]
+fn widening_an_empty_reference_preserves_continuation_trust() {
+    for (empty, target) in [("none", "Optional<Int | Text>"), ("[]", "List<Int | Text>")] {
+        let artifact = verify(&format!(
+            r#"afl 1
+workflow empty_coercion_trust {{
+  inputs {{ flag: Bool }}
+  let n = branch in.flag {{
+    true => {{ emit {empty} }}
+    else => {{ emit {empty} }}
+  }}
+  let widened: {target} = n
+  let later = true
+  outputs {{ continued: later }}
+}}
+"#
+        ));
+        assert_eq!(artifact.ir.outputs[0]["value"]["trust"], "Top", "{empty}");
+    }
+}
+
+#[test]
+fn branch_literals_follow_git_name_rules() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow branch_names {
+  let branch_name: git.Branch = "feature/-v1"
+}
+"#;
+    verify(source);
+    for name in ["HEAD", "-feature"] {
+        reject(&source.replace("feature/-v1", name), "E0201");
+    }
+}
+
 fn tagged() -> String {
     MISSING.replace(
         "choice: [\"ok\"]",
@@ -313,6 +469,49 @@ workflow supported_names {
         &source.replace("policy.prefixes\n", "policy.people\n"),
         "E0201",
     );
+}
+
+#[test]
+fn subflow_emits_use_the_declared_result_type() {
+    let artifact = verify(
+        r#"afl 1
+subflow names() -> List<Int> {
+  emit []
+}
+subflow as_text(x: Identifier | Text) -> Text {
+  emit branch true {
+    true => { emit x }
+    else => { emit "fallback" }
+  }
+}
+workflow subflow_results {
+  inputs { raw: Identifier | Text }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  step listed = call names()
+  step converted = call as_text(x: in.raw)
+  outputs { list_out: listed, text_out: converted }
+}
+"#,
+    );
+    let emit = |path: &str| {
+        &artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == path && op.op == "emit")
+            .unwrap()
+            .operands
+    };
+    let int_list = serde_json::json!({"kind": "list", "value": {"kind": "scalar", "value": "Int"}});
+    let text = serde_json::json!({"kind": "scalar", "value": "Text"});
+    assert_eq!(emit("listed/$exit")["ty"], int_list);
+    let branch = emit("converted/$exit");
+    assert_eq!(branch["ty"], text);
+    let arms = branch["expression"]["dispatch"].as_array().unwrap();
+    let nested = arms.iter().find(|op| op["op"] == "emit").unwrap();
+    assert_eq!(nested["operands"]["expression"]["coerce"]["type"], text);
+    assert_eq!(artifact.ir.outputs[0]["value"]["ty"], int_list);
+    assert_eq!(artifact.ir.outputs[1]["value"]["ty"], text);
 }
 
 #[test]
@@ -2367,9 +2566,7 @@ workflow bench_untrusted_branch_patch {
     reject(untrusted_branch_to_run_patch, "E0401");
 }
 
-#[test]
-fn triage_untrusted_enforces_endorsement_and_keeps_text_task_output() {
-    let source = r#"afl 1
+const TRIAGE_SOURCE: &str = r#"afl 1
 import "@std/types@1" as std
 import "@std/agent@1" as std_agent
 
@@ -2419,6 +2616,32 @@ workflow triage_flow {
     decision: next.choice
   }
 }"#;
+
+#[test]
+fn decision_binds_a_union_that_its_consumer_takes() {
+    let source = TRIAGE_SOURCE.replace("topic: Text", "topic: Identifier | Text");
+    let artifact = verify(&source);
+    let decision = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "approve")
+        .unwrap();
+    let topic = &decision.operands["consumer_binding"]["args"]["topic"];
+    assert_eq!(topic["type"]["kind"], "union");
+    assert_eq!(topic["expression"]["ref"], "in.topic");
+    reject(
+        &source.replace(
+            "in.topic, in.sponsor_fee_cents",
+            "in.episode_slug, in.sponsor_fee_cents",
+        ),
+        "E0506",
+    );
+}
+
+#[test]
+fn triage_untrusted_enforces_endorsement_and_keeps_text_task_output() {
+    let source = TRIAGE_SOURCE;
     let artifact = verify(source);
     let call = artifact
         .ir

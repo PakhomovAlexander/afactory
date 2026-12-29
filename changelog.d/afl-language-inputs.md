@@ -1,0 +1,2 @@
+- Annotated empty AFL lists and optionals keep their declared element type.
+- Runs and simulations refuse invalid branch names, email addresses, slugs and ISO dates as inputs.
