@@ -1474,6 +1474,57 @@ fn issue_free_open_pr_refuses_candidate_contributor_and_bad_observations() {
 }
 
 #[test]
+fn perf_research_workflows_verify_and_simulate() {
+    let workspace = std::env::var_os("AF_WORKSPACE_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let perf = workspace.join("docs/design/afl-v1/scenarios/perf");
+    let compilation = validator("afl-compilation-v6.json");
+    let lock_schema = validator("afl-lock-v1.json");
+    let suite_schema = validator("afl-sim-suite-v2.json");
+    let report_schema = validator("afl-sim-test-report-v2.json");
+
+    for name in ["research-experiment-codex", "research-kimi-codex"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = format!("{name}.afl");
+        let suite = format!("{source}.sim.json");
+        let fixture = perf.join(name);
+        for file in [&source, &suite] {
+            std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+        }
+        let lock = std::fs::read(fixture.join("afl.lock")).unwrap();
+        valid(&lock_schema, &serde_json::from_slice(&lock).unwrap());
+        success(run_in_offline_directory(root, &["pkg", "lock", &source]));
+        assert_eq!(
+            std::fs::read(root.join("afl.lock")).unwrap(),
+            lock,
+            "{name}"
+        );
+
+        success(run_in_offline_directory(root, &["check", &source]));
+        let compiled = success(run_in_offline_directory(root, &["compile", &source]));
+        valid(&compilation, &serde_json::from_str(&compiled).unwrap());
+        valid(
+            &suite_schema,
+            &serde_json::from_slice(&std::fs::read(root.join(&suite)).unwrap()).unwrap(),
+        );
+        let simulation = success(run_in_offline_directory(
+            root,
+            &["test", &source, "--seed", "1..2", "--json"],
+        ));
+        let report: Value = serde_json::from_str(&simulation).unwrap();
+        valid(&report_schema, &report);
+        assert_eq!(report["passed"], 14, "{name}");
+        assert_eq!(report["failed"], 0, "{name}");
+        assert_eq!(report["paid_budget_verified"], false, "{name}");
+        for case in report["suites"][0]["cases"].as_array().unwrap() {
+            assert_eq!(case["counts"]["remote_mutations"], 0, "{name}");
+        }
+    }
+}
+
+#[test]
 fn normative_simulation_suites_are_reproducible_and_reconcile_once() {
     let schema = validator("afl-sim-suite-v2.json");
     for fixture in [ISSUE_SUITE, REVIEW_SUITE] {
