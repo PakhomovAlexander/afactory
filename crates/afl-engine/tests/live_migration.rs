@@ -3523,8 +3523,8 @@ workflow union_replay {
         .execute(
             "INSERT INTO operation_attempts
                  (authority_id, effect_id, run_id, cost_microusd, tokens,
-                  reserved_cost_microusd, reserved_tokens, launched)
-             VALUES (?1, ?2, ?3, 0, 0, 0, 0, 1)",
+                  reserved_cost_microusd, reserved_tokens, launched, usage_reported)
+             VALUES (?1, ?2, ?3, 0, 0, 0, 0, 1, 0)",
             (
                 &effect.key.authority_instance_id,
                 &effect.key.effect_id,
