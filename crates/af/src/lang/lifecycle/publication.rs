@@ -325,6 +325,9 @@ impl PublicationAdapter for GitHubPublication<'_> {
         ttl_ms: i64,
         record: bool,
     ) -> reducer::Result<PreparedDecision> {
+        let recorded = store
+            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+            .is_some();
         let timing = call.timing;
         timing.sample().map_err(publication_error)?;
         let (login, _) = self.config.account(call.call.operation)?;
@@ -333,14 +336,32 @@ impl PublicationAdapter for GitHubPublication<'_> {
         if let Some(open) = &self.config.open
             && call.call.operation == OPEN
         {
-            private_path(&open.signing_key, false)?;
-            check_report_key(&open.signing_key, &self.config.publisher_key)
-                .map_err(publication_error)?;
+            private_path(&open.signing_key, false)
+                .and_then(|()| {
+                    check_report_key(&open.signing_key, &self.config.publisher_key)
+                        .map_err(publication_error)
+                })
+                .map_err(|error| {
+                    if recorded {
+                        pending_consumer_error(error)
+                    } else {
+                        error
+                    }
+                })?;
         }
-        self.with_target(call, store, call.deadline, true, |store, target, remote| {
+        let mut entered = false;
+        let result = self.with_target(call, store, call.deadline, true, |store, target, remote| {
+            entered = true;
             target
                 .prepare_relative(store, spec, remote, ttl_ms, record, timing)
                 .map_err(publication_error)
+        });
+        result.map_err(|error| {
+            if recorded && !entered {
+                pending_consumer_error(error)
+            } else {
+                error
+            }
         })
     }
 
@@ -436,7 +457,9 @@ impl PublicationAdapter for GitHubPublication<'_> {
             public_key: &self.config.publisher_key,
             sign: &sign,
         });
-        let receipt = self.with_target(call, store, deadline, true, |store, target, remote| {
+        let mut entered = false;
+        let result = self.with_target(call, store, deadline, true, |store, target, remote| {
+            entered = true;
             target
                 .publish(
                     store,
@@ -452,6 +475,13 @@ impl PublicationAdapter for GitHubPublication<'_> {
                     }
                     error => publication_error(error),
                 })
+        });
+        let receipt = result.map_err(|error| {
+            if entered {
+                error
+            } else {
+                pending_consumer_error(error)
+            }
         })?;
         #[cfg(test)]
         if fs::remove_file(self.state.0.join("stop-after-publication-result")).is_ok() {
