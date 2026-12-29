@@ -6,6 +6,42 @@ fn workspace() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
 }
 
+#[test]
+fn report_entries_share_one_snapshot_across_a_writer_commit() {
+    use af_contracts::task::TaskWaitingReasonV1;
+    use af_contracts::task::state::TaskStatePhaseV1;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("events.sqlite");
+    let cas = Cas::open(directory.path().join("cas")).unwrap();
+    let mut writer = EventStore::open(&path).unwrap();
+    let open = super::super::gate_history::tests::task_with_identity;
+    open(&cas, &mut writer, "first", "fixture", "policy");
+    let (second, lease) = open(&cas, &mut writer, "second", "fixture", "policy");
+    let reader = EventStore::open_read_only(&path).unwrap();
+    let (before, _) = read_entries(&cas, &reader, directory.path(), ["second"], true).unwrap();
+    let ids = std::iter::once("first").chain(std::iter::once_with(|| {
+        // The first report entry has already pinned the reader's SQLite snapshot.
+        // Commit on the other connection before any report read of the second Task.
+        writer
+            .wait_task(&cas, &lease, TaskWaitingReasonV1::NeedsInput)
+            .unwrap();
+        "second"
+    }));
+    let (report, _) = read_entries(&cas, &reader, directory.path(), ids, true).unwrap();
+    assert_eq!(report.tasks[1].state, before.tasks[0].state);
+    assert_eq!(report.tasks[1].wall_ms, 0);
+    assert_eq!(report.tasks[1].review_rounds, Some(0));
+
+    let (next, _) = read_entries(&cas, &reader, directory.path(), ["second"], true).unwrap();
+    assert_eq!(next.tasks[0].state.phase, TaskStatePhaseV1::Waiting);
+    let updated = writer.task_projection(&cas, "second").unwrap().unwrap();
+    assert_eq!(
+        next.tasks[0].wall_ms,
+        updated.last_recorded_unix_ms() - second.last_recorded_unix_ms()
+    );
+}
+
 fn model(provider_kind: &str, model: &str) -> Option<TaskReportWorkerV1> {
     Some(TaskReportWorkerV1::Model {
         provider_kind: provider_kind.into(),
