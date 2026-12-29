@@ -138,9 +138,11 @@ impl<'a> Evidence<'a, '_> {
         if binding["consumer_frame"] != frame.as_str()
             || binding["repository"] != self.exec.run.repository
             || binding["workflow"] != self.exec.run.workflow
-            || !binding["business_args"].is_object()
         {
             return Err(Error::Invalid("review evidence consumer binding"));
+        }
+        if !binding["business_args"].is_object() {
+            return Err(Error::Invalid(super::RECORDED_SHAPE));
         }
         let identity = hash(&canonical(&json!([
             key.authority_instance_id,
@@ -194,7 +196,7 @@ impl<'a> Evidence<'a, '_> {
         };
         let checkpoint: Checkpoint = serde_json::from_slice(&bytes)?;
         if checkpoint.schema != CHECKPOINT_SCHEMA {
-            return Err(Error::Invalid("review context checkpoint schema"));
+            return Err(Error::Invalid("checkpoint schema"));
         }
         let Control::Bind(context) = checkpoint.control else {
             return Ok(None);

@@ -39,6 +39,8 @@ pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
     opcode == "decide" || opcode == "grant" && operands["authority"]["kind"] == "all_of"
 }
 
+const RECORDED_SHAPE: &str = "recorded effect shape";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid {0} in AFL execution")]
@@ -162,7 +164,9 @@ impl Error {
                 | Self::HostUnavailable(_)
                 | Self::Store(_)
                 | Self::Json(_)
-                | Self::Invalid("checkpoint schema" | "checkpoint object encoding")
+                | Self::Invalid(
+                    "checkpoint schema" | RECORDED_SHAPE | "checkpoint object encoding"
+                )
                 | Self::Approval(_)
                 | Self::UnknownOutcome(_)
                 | Self::UncertainDispatch { .. }
@@ -2249,6 +2253,10 @@ fn bind_emit(control: Control) -> Control {
 
 fn string(value: &Value) -> Result<&str> {
     value.as_str().ok_or(Error::Invalid("text value"))
+}
+
+fn recorded_text(value: &Value) -> Result<&str> {
+    value.as_str().ok_or(Error::Invalid(RECORDED_SHAPE))
 }
 
 fn failure_exit(action: &str, reason: &str) -> Result<Control> {

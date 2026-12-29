@@ -311,11 +311,11 @@ impl Reducer<'_> {
                     let ev_bytes = epoch
                         .ev_payload
                         .as_ref()
-                        .ok_or(Error::Invalid("missing monitor ev_payload"))?;
+                        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
                     let ev_ref = epoch
                         .ev_payload_ref
                         .as_deref()
-                        .ok_or(Error::Invalid("missing monitor ev_payload_ref"))?;
+                        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
                     if hash(ev_bytes) != ev_ref {
                         return Err(Error::Invalid("monitor ev_payload digest mismatch"));
                     }
@@ -471,9 +471,7 @@ impl Reducer<'_> {
 }
 
 fn completed_control(epoch: &MonitorEpochState) -> Result<Control> {
-    let outcome = epoch
-        .outcome
-        .ok_or(Error::Invalid("completed monitor outcome"))?;
+    let outcome = epoch.outcome.ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let reason = epoch
         .outcome_reason
         .clone()
@@ -522,13 +520,13 @@ fn compute_next_poll_at(
     let boot_id = epoch
         .anchor_boot_id
         .clone()
-        .ok_or(Error::Invalid("monitor anchor_boot_id"))?;
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let anchor_boot_ns = epoch
         .anchor_boot_ns
-        .ok_or(Error::Invalid("monitor anchor_boot_ns"))?;
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let anchor_utc_ms = epoch
         .anchor_utc_ms
-        .ok_or(Error::Invalid("monitor anchor_utc_ms"))?;
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let elapsed_ms = if now.boot_id == boot_id {
         now.boot_ms
             .checked_sub(anchor_boot_ns / 1_000_000)

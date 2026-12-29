@@ -7,15 +7,15 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, Reducer, Result, SourceExecution,
-    State, Step, array,
+    CHECKPOINT_SCHEMA, Checkpoint, Control, Error, Journal, RECORDED_SHAPE, Reducer, Result,
+    SourceExecution, State, Step, array,
     execution::{
         AgentMemoryBinding, AgentMemorySnapshot, Call, DispatchKind, Execution, ExecutionPolicy,
         Host, Observation, PublicationCall, WatchObservation, builtin_bench, builtin_review,
         capture_memory_snapshots, memory_snapshot_digest, recorded_response,
     },
     monitor::{MonitorWait, poll_is_due, retry_poll_at},
-    string,
+    recorded_text, string,
 };
 use crate::{
     approval::{
@@ -818,7 +818,7 @@ fn check_publication_arguments(
     }
     let original = stored["business_args"]
         .as_object()
-        .ok_or(Error::Invalid("recorded publication arguments"))?;
+        .ok_or(Error::Invalid(RECORDED_SHAPE))?;
     for (name, field) in fields {
         let value = &arguments[name];
         if name == "review_summary" && consumer.op_id == publication::MERGE && value.is_null() {
@@ -964,14 +964,15 @@ fn recorded_arguments(value: &Value) -> Result<Value> {
             {
                 return match tag.as_str() {
                     "$i64" | "$dur_ms" | "$ts_ms" => {
-                        Ok(json!(string(value)?.parse::<i64>().map_err(|_| {
-                            Error::Invalid("recorded integer argument")
-                        })?))
+                        let number = recorded_text(value)?
+                            .parse::<i64>()
+                            .map_err(|_| Error::Invalid(RECORDED_SHAPE))?;
+                        Ok(json!(number))
                     }
                     "$ident" | "$principal" | "$digest" | "$uri" | "$artifact_ref" => {
-                        Ok(json!(string(value)?))
+                        Ok(json!(recorded_text(value)?))
                     }
-                    _ => Err(Error::Invalid("recorded argument type")),
+                    _ => Err(Error::Invalid(RECORDED_SHAPE)),
                 };
             }
             Ok(Value::Object(
@@ -2191,9 +2192,9 @@ fn recorded_memory_snapshots(
     let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
     let raw = bound
         .get("memory_snapshots")
-        .ok_or(Error::Invalid("missing reserved memory snapshots"))?;
-    let snapshots: Vec<AgentMemorySnapshot> = serde_json::from_value(raw.clone())
-        .map_err(|_| Error::Invalid("reserved memory snapshots"))?;
+        .ok_or(Error::Invalid(RECORDED_SHAPE))?;
+    let snapshots: Vec<AgentMemorySnapshot> =
+        serde_json::from_value(raw.clone()).map_err(|_| Error::Invalid(RECORDED_SHAPE))?;
     if snapshots.len() != bindings.len() {
         return Err(Error::Invalid("reserved memory snapshot count mismatch"));
     }
@@ -2226,10 +2227,10 @@ fn recorded_git_subject(effect: &EffectRequest) -> Result<approval::GitSubject> 
     let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)?;
     let git = &bound["git"];
     Ok(approval::GitSubject {
-        repository: string(&git["repository"])?.into(),
-        base: string(&git["base"])?.into(),
-        head: string(&git["head"])?.into(),
-        cumulative_diff_digest: string(&git["cumulative_diff_digest"]["$digest"])?.into(),
+        repository: recorded_text(&git["repository"])?.into(),
+        base: recorded_text(&git["base"])?.into(),
+        head: recorded_text(&git["head"])?.into(),
+        cumulative_diff_digest: recorded_text(&git["cumulative_diff_digest"]["$digest"])?.into(),
         changed_paths: serde_json::from_value(git["changed_paths"].clone())?,
     })
 }
