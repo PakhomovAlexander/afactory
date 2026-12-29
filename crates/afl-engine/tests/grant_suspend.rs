@@ -986,10 +986,10 @@ workflow grant_shape_wf {
     max_cost_usd: 1
   }
   hook alert on_exhaust(target: tag_grant) for grant_shape_wf {
-    step sent = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 30s)
+    step sent = call notify.send@1(recipient: policy.owners, message: "obligation_settled", timeout: 30s)
   }
   obligation finish(on: always) {
-    step settle = call notify.send@1(recipient: policy.owners, message: "obligation_settled", timeout: 30s)
+    step settle = call notify.send@1(recipient: policy.owners, message: "finished", timeout: 30s)
   }
   step wt = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: 1, timeout: 1m)
   step tag_grant = grant(policy.owners) {
@@ -1016,7 +1016,7 @@ workflow grant_shape_wf {
     );
     let inputs = json!({ "repo": REPO });
 
-    // Stop in the exhaust hook of the second call, which reads the grant again after a resume.
+    // The adapter fails this one message: stop in the exhaust hook of the second call, which reads the grant again after a resume.
     host.adapter.fail_notify.store(true, Ordering::SeqCst);
     resume_suspend_workflow(&program, &mut store, &run, &host, &inputs).unwrap_err();
     let changed = rusqlite::Connection::open(&path)
