@@ -54,9 +54,9 @@ RECEIPT_FIELDS = frozenset({
     'workflow_ref_sha', 'harness_digest', 'artifact_digest', 'status',
 })
 TAGGED_CONTEXT = {'release': 'tagged_release', 'release_pr': 'tagged_release_pr'}
-CONTEXTS = ('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release', *TAGGED_CONTEXT.values())
+CONTEXTS = ('pr', 'gate', 'release_pr', 'local', 'release', *TAGGED_CONTEXT.values())
 STRICT_FLAKE_CONTEXTS = frozenset({
-    'release_pr', 'release', 'tagged_release', 'tagged_release_pr', 'merge_group',
+    'release_pr', 'release', 'tagged_release', 'tagged_release_pr',
 })
 PERF_VARIANTS = (
     ('trace', 'af-contracts/perf-trace,af-contracts/perf-calibration',
@@ -226,7 +226,7 @@ def quarantine_disallowed(plan):
     """Return True when channel policy forbids omitting active quarantined tests.
 
     Stable releases (including Stable release PRs and tagged releases) and full
-    release-channel / merge-group runs must not omit quarantined tests.
+    release-channel runs must not omit quarantined tests.
     """
     context = plan['context']
     if context not in STRICT_FLAKE_CONTEXTS:
@@ -389,7 +389,7 @@ def resolve(labels=(), context='local', sha=None, version=None):
         raise ValueError('contradictory release profiles')
     if full and (negative or (positive and positive != set(CLASSES))):
         raise ValueError('release:full refuses exclusions or a partial allowlist')
-    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'merge_group', 'tagged_release_pr') else list(CLASSES)
+    defaults = FAST if context in ('pr', 'gate', 'release_pr', 'tagged_release_pr') else list(CLASSES)
     if fast:
         defaults = FAST
     selection = set(CLASSES) if full else (positive or set(defaults)) - negative
@@ -431,14 +431,10 @@ def validate_plan(plan):
 
 
 def event_labels(event):
-    if 'pull_request' not in event and 'merge_group' in event:
-        return []
     return [item['name'] for item in event['pull_request']['labels']]
 
 
 def event_context(event):
-    if 'pull_request' not in event and 'merge_group' in event:
-        return 'merge_group'
     pr = event['pull_request']
     if pr.get('base', {}).get('ref', '').startswith('af-gate/'):
         return 'gate'
@@ -1690,7 +1686,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     plan = sub.add_parser('plan')
-    plan.add_argument('--context', choices=('pr', 'gate', 'release_pr', 'merge_group', 'local', 'release'), default='local')
+    plan.add_argument('--context', choices=('pr', 'gate', 'release_pr', 'local', 'release'), default='local')
     plan.add_argument('--label', action='append', default=[])
     plan.add_argument('--event')
     plan.add_argument('--bound')

@@ -3322,9 +3322,12 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         self.assertIn('--check-needs-verification', reconcile)
         self.assertIn("if: steps.preflight.outputs.needs_verification == 'true'", reconcile)
         self.assertIn('rustup toolchain install 1.88.0 --profile minimal', reconcile)
-        self.assertIn('secrets.AF_RECONCILER_TOKEN || github.token', reconcile)
+        self.assertNotIn('github.token', reconcile)
+        self.assertNotIn('checks: write', reconcile)
+        self.assertIn('GH_TOKEN: ${{ secrets.AF_RECONCILER_TOKEN }}', reconcile)
         self.assertIn('AF_RECONCILER_STATE_KEY', reconcile)
         self.assertIn('AF_RECONCILER_APP_SLUG', reconcile)
+        self.assertIn('AF_RECONCILER_APP_ID', reconcile)
         self.assertIn('scripts/attempt-ledger.py reconcile', reconcile)
         # Every external action in reconcile-checks.yml must be pinned to a 40-hex commit SHA.
         actions = tc.re.findall(r'uses: ([^\s]+)', reconcile)
@@ -3485,6 +3488,9 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         # 2. publish_check_run PATCHes in_progress, skips identical completed, and POSTs fresh on invalidation.
         calls = []
         existing_checks = []
+        hmac_key = 'reconciler-test-secret'
+        app_slug = 'af-reconciler'
+        trusted_app = {'id': 4242, 'slug': app_slug}
 
         class StubPublishClient(al.GhApiClient):
             def __init__(self):
@@ -3508,22 +3514,26 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         st_done = {**st_in_prog, 'verdict_status': 'completed', 'verdict_conclusion': 'success', 'reason': 'verified'}
         st_gen2 = {**st_in_prog, 'candidate_generation': 2, 'generation_digest': '2' * 64}
 
-        existing_checks.append({'id': 50, 'name': al.CANONICAL_CHECK_NAME, 'status': 'in_progress', 'output': {'summary': ''}})
-        client.publish_check_run(sha, st_done, [])
+        existing_checks.append({
+            'id': 50, 'name': al.CANONICAL_CHECK_NAME, 'status': 'in_progress',
+            'app': trusted_app, 'output': {'summary': ''},
+        })
+        client.publish_check_run(sha, st_done, [], hmac_key=hmac_key, trusted_app_slug=app_slug)
         self.assertEqual(calls[-1][0], 'PATCH')
         self.assertEqual(calls[-1][1], 'check-runs/50')
 
         # Completed check with identical state -> idempotent no-op (no extra POST/PATCH).
         existing_checks[:] = [{
             'id': 50, 'name': al.CANONICAL_CHECK_NAME, 'status': 'completed',
-            'output': {'summary': al.encode_generation_marker(st_done)},
+            'app': trusted_app,
+            'output': {'summary': al.encode_generation_marker(st_done, hmac_key=hmac_key)},
         }]
         before = len(calls)
-        client.publish_check_run(sha, st_done, [])
+        client.publish_check_run(sha, st_done, [], hmac_key=hmac_key, trusted_app_slug=app_slug)
         self.assertEqual(len(calls), before)
 
         # Invalidating a completed check back to in_progress MUST POST a fresh check run (never PATCH 422).
-        client.publish_check_run(sha, st_gen2, ['rerun started'])
+        client.publish_check_run(sha, st_gen2, ['rerun started'], hmac_key=hmac_key, trusted_app_slug=app_slug)
         self.assertEqual(calls[-1][0], 'POST')
         self.assertEqual(calls[-1][1], 'check-runs')
 
@@ -3555,6 +3565,10 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
                 return []
 
             def get_workflow_run(self, run_id):
+                if run_id == 100:
+                    return {'id': 100, 'workflow_id': 1, 'name': 'CI', 'event': 'pull_request',
+                            'run_attempt': 1, 'head_sha': sha, 'status': 'completed',
+                            'conclusion': 'success', 'updated_at': t0}
                 assert run_id == 200
                 return {'id': 200, 'workflow_id': 2, 'name': 'PR report', 'run_attempt': 1,
                         'head_sha': base_sha, 'status': 'completed', 'conclusion': 'success', 'updated_at': t0}
@@ -3564,6 +3578,10 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
 
             def list_pull_requests_for_commit(self, head_sha):
                 return [nobuild_pr]
+
+            def list_pull_request_files(self, pr_number):
+                assert pr_number == 77
+                return [{'filename': '.af/af.lock'}]
 
             def list_all_attempt_jobs(self, run_id, current_attempt):
                 return {1: [
@@ -3575,7 +3593,9 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
             def publish_check_run(self, head_sha, state, diagnostics):
                 published.append((head_sha, state, diagnostics))
 
-        res_nobuild = al._reconcile_live_sha(LiveStubClient(), sha)
+        res_nobuild = al._reconcile_live_sha(
+            LiveStubClient(), sha, hmac_key=hmac_key, trusted_app_slug=app_slug,
+        )
         self.assertEqual(res_nobuild['state']['verdict_conclusion'], 'success')
         self.assertEqual(res_nobuild['state']['workflows']['PR report']['run_id'], 200)
         self.assertEqual(len(published), 1)
@@ -3590,7 +3610,7 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
             )
 
         # 4. _verify_ci_run_remotely rejects tampered plan ZIP, recomputes evidence digests,
-        # and enforces independent trusted-main policy (including macOS on release/pin-* PRs).
+        # and enforces independent trusted-main policy matching ci.yml's Linux-only PR matrix.
         plan = tc.resolve(['test:functional'], 'pr', self.SOURCE_SHA)
         plan_zip = self._zip_bytes({'plan.json': json.dumps(plan)})
         plan_digest = al.bytes_sha256(plan_zip)
@@ -3631,7 +3651,11 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
             def get_commit(self, commit_sha):
                 return {'sha': commit_sha, 'parents': [{'sha': base_sha}, {'sha': sha}]}
 
+            def compare_commits(self, b_sha, h_sha):
+                return {'status': 'ahead', 'files': [{'filename': 'crates/af/src/lib.rs'}]}
+
             def get_commit_harness_digest(self, commit_sha):
+                assert commit_sha == base_sha, f'expected trusted base harness digest, got {commit_sha}'
                 return self_outer.HARNESS_DIGEST
 
             def list_all_attempt_jobs(self, run_id, current_attempt):
@@ -3730,15 +3754,15 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         self.assertFalse(is_transient)
         self.assertIn('disagrees with independently recomputed trusted main policy', err)
 
-        # release/pin-* PR with only Linux receipts fails closed because ci.yml requires Linux + macOS.
+        # release/pin-* PR with Linux-only receipts succeeds because ci.yml invokes validate.yml without release: true.
         verdict, err, is_transient = al._verify_ci_run_remotely(
             ok_client, sha, 100, 1,
             pr={'head': {'ref': 'release/pin-v0.16.0-rc.10', 'sha': sha},
                 'base': {'ref': 'main', 'sha': base_sha}, 'labels': [{'name': 'test:functional'}]},
         )
-        self.assertIsNone(verdict)
+        self.assertIsNone(err)
         self.assertFalse(is_transient)
-        self.assertIn("missing job for required cell ('macOS'", err)
+        self.assertEqual(verdict['status'], 'verified')
 
     def test_carried_over_jobs_partial_rerun_producer_and_ledger(self):
         al = self.al
@@ -4476,6 +4500,7 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
                     }],
                 },
                 'pull_requests': [nobuild_pr],
+                'pull_request_files': {'77': [{'filename': '.af/af.lock'}]},
                 'jobs_by_attempt': {
                     '100': {
                         '1': [
@@ -4725,17 +4750,19 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
                 return [
                     {
                         'id': 100, 'name': al.CANONICAL_CHECK_NAME, 'status': 'in_progress',
+                        'app': {'id': 4242, 'slug': 'af-reconciler'},
                         'output': {'summary': authentic_marker},
                     },
                     {
                         'id': 999, 'name': al.CANONICAL_CHECK_NAME, 'status': 'completed',
                         'conclusion': 'success',
+                        'app': {'id': 4242, 'slug': 'af-reconciler'},
                         'output': {'summary': al.encode_generation_marker(res1['state'])},
                     },
                 ]
 
         recovered_state, is_auth = al._fetch_authenticated_state(
-            ForgedOverlayClient(), sha, hmac_key=hmac_key,
+            ForgedOverlayClient(), sha, hmac_key=hmac_key, trusted_app_slug='af-reconciler',
         )
         self.assertTrue(is_auth)
         self.assertEqual(recovered_state, res_post_edit['state'])
@@ -4810,6 +4837,391 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         r3 = al.reconcile_candidate(r2['state'], s3, now='2026-12-24T10:01:05Z', ledger_verdict={'schema': al.LEDGER_VERDICT_SCHEMA, 'status': 'verified', 'candidate_sha': 'a'*40, 'run_id': 100, 'current_attempt': 1})
         self.assertEqual(r3['state']['verdict_conclusion'], 'success')
 
+    def test_reconciler_derives_platforms_strictly_from_trusted_workflow_policy(self):
+        al = self.al
+        sha = self.CANDIDATE_SHA
+        base_sha = '9' * 40
+        release_plan = tc.resolve(['test:functional'], 'release_pr', self.SOURCE_SHA, '0.16.0')
+        release_pr = {
+            'number': 88,
+            'head': {'ref': 'release/v0.16.0', 'sha': sha},
+            'base': {'ref': 'main', 'sha': base_sha},
+            'labels': [{'name': 'test:functional'}],
+        }
+        pin_plan = tc.resolve(['test:functional'], 'pr', self.SOURCE_SHA)
+        pin_pr = {
+            'number': 89,
+            'head': {'ref': 'release/pin-v0.16.0', 'sha': sha},
+            'base': {'ref': 'main', 'sha': base_sha},
+            'labels': [{'name': 'test:functional'}],
+        }
+
+        # Against trusted repo workflows (.github/workflows/ci.yml calls validate.yml without release: true),
+        # both release/v* and release/pin-* PRs expect Linux-only receipts matching ci.yml 100%.
+        resolved_plan, platforms = al.resolve_expected_plan_from_trusted_policy(
+            {'event': 'pull_request'},
+            head_sha=sha,
+            pr=release_pr,
+            candidate_plan=release_plan,
+            resolve_fn=tc.resolve,
+            event_context_fn=tc.event_context,
+            commit_lookup_fn=lambda s: {'sha': s, 'parents': [{'sha': base_sha}, {'sha': sha}]},
+        )
+        self.assertEqual(resolved_plan, release_plan)
+        self.assertEqual(platforms, ['Linux'])
+
+        resolved_pin, pin_platforms = al.resolve_expected_plan_from_trusted_policy(
+            {'event': 'pull_request'},
+            head_sha=sha,
+            pr=pin_pr,
+            candidate_plan=pin_plan,
+            resolve_fn=tc.resolve,
+            event_context_fn=tc.event_context,
+            commit_lookup_fn=lambda s: {'sha': s, 'parents': [{'sha': base_sha}, {'sha': sha}]},
+        )
+        self.assertEqual(resolved_pin, pin_plan)
+        self.assertEqual(pin_platforms, ['Linux'])
+
+        # End-to-end _verify_ci_run_remotely accepts Linux-only receipts for a release/v0.16.0 PR.
+        plan_zip = self._zip_bytes({'plan.json': json.dumps(release_plan)})
+        base_ev = b'{"step":"base"}\n'
+        func_ev = json.dumps({'plan': release_plan, 'classes': {'functional': {'passed': 1}}}).encode('utf-8')
+        base_r = self._hosted_receipt(
+            release_plan, platform='Linux', kind='base', run_id=300, run_attempt=1, job_id=31,
+            workflow_ref_sha=self.SOURCE_SHA, harness_digest=self.HARNESS_DIGEST,
+            artifact_digest=al.bytes_sha256(f'base-metrics.jsonl\0{len(base_ev)}\0'.encode('utf-8') + base_ev),
+        )
+        func_r = self._hosted_receipt(
+            release_plan, platform='Linux', kind='functional', run_id=300, run_attempt=1, job_id=32,
+            workflow_ref_sha=self.SOURCE_SHA, harness_digest=self.HARNESS_DIGEST,
+            artifact_digest=al.bytes_sha256(f'report.json\0{len(func_ev)}\0'.encode('utf-8') + func_ev),
+        )
+        base_zip = self._zip_bytes({'base-metrics.jsonl': base_ev, 'receipt.json': json.dumps(base_r)})
+        func_zip = self._zip_bytes({'class-evidence/report.json': func_ev, 'class-evidence/receipt.json': json.dumps(func_r)})
+
+        self_outer = self
+
+        class LinuxOnlyReleasePrClient:
+            def get_workflow_run(self, run_id):
+                return {'id': run_id, 'event': 'pull_request', 'head_sha': sha}
+
+            def get_commit(self, commit_sha):
+                return {'sha': commit_sha, 'parents': [{'sha': base_sha}, {'sha': sha}]}
+
+            def list_pull_request_files(self, pr_number):
+                return [{'filename': 'CHANGELOG.md'}]
+
+            def get_commit_harness_digest(self, commit_sha):
+                assert commit_sha == base_sha
+                return self_outer.HARNESS_DIGEST
+
+            def list_all_attempt_jobs(self, run_id, current_attempt):
+                return {1: [
+                    {'id': 30, 'run_attempt': 1, 'name': 'validation / resolve', 'status': 'completed', 'conclusion': 'success'},
+                    {'id': 31, 'run_attempt': 1, 'name': 'validation / base (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                    {'id': 32, 'run_attempt': 1, 'name': 'validation / class functional (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                ]}
+
+            def list_run_artifacts(self, run_id):
+                return [
+                    {'id': 1, 'name': al.plan_artifact_name(300, 1), 'expired': False,
+                     'digest': al.bytes_sha256(plan_zip), 'workflow_run': {'id': 300, 'head_sha': sha}},
+                    {'id': 2, 'name': al.receipt_artifact_name('Linux', 'base', '0', 300, 1), 'expired': False,
+                     'digest': al.bytes_sha256(base_zip), 'workflow_run': {'id': 300, 'head_sha': sha}},
+                    {'id': 3, 'name': al.receipt_artifact_name('Linux', 'functional', '0', 300, 1), 'expired': False,
+                     'digest': al.bytes_sha256(func_zip), 'workflow_run': {'id': 300, 'head_sha': sha}},
+                ]
+
+            def download_artifact_zip(self, artifact_id):
+                return {1: plan_zip, 2: base_zip, 3: func_zip}[artifact_id]
+
+        verdict, err, is_transient = al._verify_ci_run_remotely(
+            LinuxOnlyReleasePrClient(), sha, 300, 1, pr=release_pr,
+        )
+        self.assertIsNone(err)
+        self.assertFalse(is_transient)
+        self.assertEqual(verdict['status'], 'verified')
+
+        # When trusted ci.yml explicitly sets `with: release: true`, reconciler requires Linux + macOS.
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = Path(tmp) / '.github/workflows'
+            wf_dir.mkdir(parents=True)
+            (wf_dir / 'validate.yml').write_text(
+                'name: Validate\non:\n  workflow_call:\n    inputs:\n      release:\n        type: boolean\n        default: false\n',
+                encoding='utf-8',
+            )
+            (wf_dir / 'ci.yml').write_text(
+                'name: CI\njobs:\n  validation:\n    uses: ./.github/workflows/validate.yml\n    with:\n      release: true\n',
+                encoding='utf-8',
+            )
+            _, dual_platforms = al.resolve_expected_plan_from_trusted_policy(
+                {'event': 'pull_request'},
+                head_sha=sha,
+                pr=release_pr,
+                candidate_plan=release_plan,
+                resolve_fn=tc.resolve,
+                event_context_fn=tc.event_context,
+                commit_lookup_fn=lambda s: {'sha': s, 'parents': [{'sha': base_sha}, {'sha': sha}]},
+                trusted_workflow_root=tmp,
+            )
+            self.assertEqual(dual_platforms, ['Linux', 'macOS'])
+            verdict_dual, err_dual, _ = al._verify_ci_run_remotely(
+                LinuxOnlyReleasePrClient(), sha, 300, 1, pr=release_pr, trusted_workflow_root=tmp,
+            )
+            self.assertIsNone(verdict_dual)
+            self.assertIn("missing job for required cell ('macOS'", err_dual)
+
+            # Dynamic expression in ci.yml fails closed rather than guessing platforms.
+            (wf_dir / 'ci.yml').write_text(
+                "name: CI\njobs:\n  validation:\n    uses: ./.github/workflows/validate.yml\n    with:\n      release: ${{ startsWith(github.head_ref, 'release/') }}\n",
+                encoding='utf-8',
+            )
+            with self.assertRaisesRegex(al.LedgerError, 'unsupported non-boolean value'):
+                al.resolve_expected_plan_from_trusted_policy(
+                    {'event': 'pull_request'},
+                    head_sha=sha,
+                    pr=release_pr,
+                    candidate_plan=release_plan,
+                    resolve_fn=tc.resolve,
+                    event_context_fn=tc.event_context,
+                    commit_lookup_fn=lambda s: {'sha': s, 'parents': [{'sha': base_sha}, {'sha': sha}]},
+                    trusted_workflow_root=tmp,
+                )
+
+    def test_reconciler_fails_closed_on_candidate_modified_validation_or_harness_code(self):
+        al = self.al
+        sha = self.CANDIDATE_SHA
+        base_sha = '9' * 40
+        t0 = '2026-12-23T08:00:00+00:00'
+        hmac_key = 'reconciler-secret-key'
+        app_slug = 'af-reconciler'
+
+        plan = tc.resolve(['test:functional'], 'pr', self.SOURCE_SHA)
+        plan_zip = self._zip_bytes({'plan.json': json.dumps(plan)})
+        base_ev = b'{"step":"base"}\n'
+        func_ev = json.dumps({'plan': plan, 'classes': {'functional': {'passed': 1}}}).encode('utf-8')
+        base_r = self._hosted_receipt(
+            plan, platform='Linux', kind='base', run_id=400, run_attempt=1, job_id=41,
+            workflow_ref_sha=self.SOURCE_SHA, harness_digest=self.HARNESS_DIGEST,
+            artifact_digest=al.bytes_sha256(f'base-metrics.jsonl\0{len(base_ev)}\0'.encode('utf-8') + base_ev),
+        )
+        func_r = self._hosted_receipt(
+            plan, platform='Linux', kind='functional', run_id=400, run_attempt=1, job_id=42,
+            workflow_ref_sha=self.SOURCE_SHA, harness_digest=self.HARNESS_DIGEST,
+            artifact_digest=al.bytes_sha256(f'report.json\0{len(func_ev)}\0'.encode('utf-8') + func_ev),
+        )
+        base_zip = self._zip_bytes({'base-metrics.jsonl': base_ev, 'receipt.json': json.dumps(base_r)})
+        func_zip = self._zip_bytes({'class-evidence/report.json': func_ev, 'class-evidence/receipt.json': json.dumps(func_r)})
+
+        self_outer = self
+
+        def make_client(pr_files, *, base_harness_digest=None, labels=None):
+            published = []
+            pr_obj = {
+                'number': 91, 'state': 'open', 'body': 'report', 'draft': False,
+                'head': {'ref': 'feat/tamper', 'sha': sha},
+                'base': {'ref': 'main', 'sha': base_sha},
+                'labels': [{'name': lbl} for lbl in (labels if labels is not None else ['test:functional'])],
+            }
+
+            class CandidateBoundaryClient:
+                def list_workflows(self):
+                    return [{'id': 1, 'name': 'CI'}, {'id': 2, 'name': 'PR report'}]
+
+                def list_check_runs(self, head_sha, check_name=None):
+                    return []
+
+                def list_workflow_runs(self, wf_id, head_sha):
+                    if wf_id == 1:
+                        return [{'id': 400, 'workflow_id': 1, 'name': 'CI', 'event': 'pull_request',
+                                 'run_attempt': 1, 'head_sha': sha, 'status': 'completed',
+                                 'conclusion': 'success', 'updated_at': t0}]
+                    return [{'id': 500, 'workflow_id': 2, 'name': 'PR report', 'run_attempt': 1,
+                             'head_sha': sha, 'status': 'completed', 'conclusion': 'success', 'updated_at': t0}]
+
+                def get_workflow_run(self, run_id):
+                    return {'id': run_id, 'event': 'pull_request', 'head_sha': sha}
+
+                def list_run_jobs(self, run_id):
+                    return []
+
+                def list_pull_requests_for_commit(self, head_sha):
+                    return [pr_obj]
+
+                def list_pull_request_files(self, pr_number):
+                    return list(pr_files)
+
+                def get_commit(self, commit_sha):
+                    return {'sha': commit_sha, 'parents': [{'sha': base_sha}, {'sha': sha}]}
+
+                def get_commit_harness_digest(self, commit_sha):
+                    if commit_sha == base_sha:
+                        return base_harness_digest or self_outer.HARNESS_DIGEST
+                    # Candidate commit has self-signed matching digest, which MUST NOT be trusted!
+                    return self_outer.HARNESS_DIGEST
+
+                def list_all_attempt_jobs(self, run_id, current_attempt):
+                    if labels and 'nobuild' in labels:
+                        return {1: [
+                            {'id': 1, 'run_attempt': 1, 'name': 'validation / resolve', 'status': 'completed', 'conclusion': 'skipped'},
+                            {'id': 2, 'run_attempt': 1, 'name': 'validation / lint', 'status': 'completed', 'conclusion': 'success'},
+                            {'id': 3, 'run_attempt': 1, 'name': 'validation / check (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                        ]}
+                    return {1: [
+                        {'id': 40, 'run_attempt': 1, 'name': 'validation / resolve', 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 41, 'run_attempt': 1, 'name': 'validation / base (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                        {'id': 42, 'run_attempt': 1, 'name': 'validation / class functional (ubuntu-latest)', 'status': 'completed', 'conclusion': 'success'},
+                    ]}
+
+                def list_run_artifacts(self, run_id):
+                    return [
+                        {'id': 1, 'name': al.plan_artifact_name(400, 1), 'expired': False,
+                         'digest': al.bytes_sha256(plan_zip), 'workflow_run': {'id': 400, 'head_sha': sha}},
+                        {'id': 2, 'name': al.receipt_artifact_name('Linux', 'base', '0', 400, 1), 'expired': False,
+                         'digest': al.bytes_sha256(base_zip), 'workflow_run': {'id': 400, 'head_sha': sha}},
+                        {'id': 3, 'name': al.receipt_artifact_name('Linux', 'functional', '0', 400, 1), 'expired': False,
+                         'digest': al.bytes_sha256(func_zip), 'workflow_run': {'id': 400, 'head_sha': sha}},
+                    ]
+
+                def download_artifact_zip(self, artifact_id):
+                    return {1: plan_zip, 2: base_zip, 3: func_zip}[artifact_id]
+
+                def publish_check_run(self, head_sha, state, diagnostics, **_kw):
+                    published.append((head_sha, state, diagnostics))
+
+            return CandidateBoundaryClient(), pr_obj, published
+
+        # Negative tests: modifying any protected validation workflow, ledger script, or harness file
+        # cannot produce a passing reconciled verdict even with well-formed candidate receipts!
+        for protected_file in (
+            '.github/workflows/validate.yml',
+            '.github/workflows/ci.yml',
+            'scripts/attempt-ledger.py',
+            'scripts/test-classes.py',
+            'scripts/performance/perflab/kernel_guard.py',
+            'crates/af/build.rs',
+        ):
+            with self.subTest(protected_file=protected_file):
+                client, pr_obj, published = make_client([{'filename': protected_file}])
+                verdict, err, is_transient = al._verify_ci_run_remotely(client, sha, 400, 1, pr=pr_obj)
+                self.assertIsNone(verdict)
+                self.assertFalse(is_transient)
+                self.assertIn('modifies protected validation/harness code', err)
+
+                reconciled = al._reconcile_live_sha(
+                    client, sha, hmac_key=hmac_key, trusted_app_slug=app_slug,
+                )
+                self.assertEqual(reconciled['state']['verdict_status'], 'completed')
+                self.assertEqual(reconciled['state']['verdict_conclusion'], 'failure')
+                self.assertEqual(reconciled['state']['reason'], 'attempt_ledger_unverified')
+                self.assertEqual(len(published), 1)
+                self.assertEqual(published[0][1]['verdict_conclusion'], 'failure')
+
+        # Even if a candidate modifies a harness-covered file like Cargo.toml (changing harness_digest
+        # relative to trusted base), verifying against trusted base's harness_digest fails closed!
+        different_base_digest = 'sha256:' + 'f' * 64
+        client_cargo, pr_cargo, _ = make_client(
+            [{'filename': 'Cargo.toml'}],
+            base_harness_digest=different_base_digest,
+        )
+        verdict, err, is_transient = al._verify_ci_run_remotely(client_cargo, sha, 400, 1, pr=pr_cargo)
+        self.assertIsNone(verdict)
+        self.assertFalse(is_transient)
+        self.assertIn('harness_digest', err)
+
+        # nobuild PR modifying validate.yml ALSO fails closed!
+        client_nb, pr_nb, _ = make_client(
+            [{'filename': '.github/workflows/validate.yml'}],
+            labels=['nobuild'],
+        )
+        verdict_nb, err_nb, is_transient_nb = al._verify_ci_run_remotely(client_nb, sha, 400, 1, pr=pr_nb)
+        self.assertIsNone(verdict_nb)
+        self.assertFalse(is_transient_nb)
+        self.assertIn('modifies protected validation/harness code', err_nb)
+
+    def test_reconciler_requires_dedicated_publisher_identity_and_hmac_without_github_token_fallback(self):
+        al = self.al
+        sha = self.CANDIDATE_SHA
+        t0 = '2026-12-23T08:00:00+00:00'
+
+        # Workflow must never fall back to github.token and must fail closed when secrets/vars are absent.
+        reconcile_yml = (ROOT / '.github/workflows/reconcile-checks.yml').read_text(encoding='utf-8')
+        self.assertNotIn('github.token', reconcile_yml)
+        self.assertNotIn('GITHUB_TOKEN', reconcile_yml)
+        self.assertNotIn('checks: write', reconcile_yml)
+        self.assertIn('GH_TOKEN: ${{ secrets.AF_RECONCILER_TOKEN }}', reconcile_yml)
+        self.assertIn('secrets.AF_RECONCILER_TOKEN is required', reconcile_yml)
+        self.assertIn('secrets.AF_RECONCILER_STATE_KEY is required', reconcile_yml)
+
+        st = {
+            'schema': al.CANDIDATE_GENERATION_SCHEMA, 'head_sha': sha,
+            'candidate_generation': 1, 'generation_digest': '1' * 64,
+            'workflows': {}, 'pr_state': None, 'awaiting_workflows': {},
+            'verdict_status': 'completed', 'verdict_conclusion': 'success',
+            'reason': 'verified', 'heartbeat_at': t0,
+        }
+
+        class DummyClient(al.GhApiClient):
+            def __init__(self):
+                super().__init__('o/r')
+
+            def list_check_runs(self, head_sha, check_name=None):
+                return [{
+                    'id': 1, 'name': al.CANONICAL_CHECK_NAME, 'status': 'completed',
+                    'conclusion': 'success', 'app': {'id': 15368, 'slug': 'github-actions'},
+                    'output': {'summary': al.encode_generation_marker(st)},
+                }]
+
+            def _gh_json(self, endpoint, *, method='GET', payload=None):
+                raise AssertionError('must fail closed before calling GitHub API')
+
+        dummy = DummyClient()
+        invalid_trust_configs = [
+            ('missing_all', {'hmac_key': None, 'trusted_app_slug': None, 'trusted_app_id': None}),
+            ('missing_hmac', {'hmac_key': None, 'trusted_app_slug': 'af-reconciler', 'trusted_app_id': None}),
+            ('missing_publisher', {'hmac_key': 'secret', 'trusted_app_slug': None, 'trusted_app_id': None}),
+            ('github_actions_slug', {'hmac_key': 'secret', 'trusted_app_slug': 'github-actions', 'trusted_app_id': None}),
+            ('github_actions_id', {'hmac_key': 'secret', 'trusted_app_slug': None, 'trusted_app_id': 15368}),
+        ]
+        for label, cfg in invalid_trust_configs:
+            with self.subTest(config=label):
+                with self.assertRaises(al.LedgerError):
+                    al._fetch_authenticated_state(dummy, sha, **cfg)
+                with self.assertRaises(al.LedgerError):
+                    dummy.publish_check_run(sha, st, [], **cfg)
+                with self.assertRaises(al.LedgerError):
+                    al._reconcile_live_sha(dummy, sha, **cfg)
+
+        # CLI `reconcile` and `merge-admission` fail closed without dedicated publisher identity,
+        # HMAC key, or GH_TOKEN (for live --repo mode).
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ('GH_TOKEN', 'AF_RECONCILER_STATE_KEY', 'AF_RECONCILER_APP_SLUG', 'AF_RECONCILER_APP_ID')}
+        missing_auth = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/attempt-ledger.py'), 'reconcile',
+             '--repo', 'o/r', '--head-sha', sha],
+            capture_output=True, text=True, env=clean_env,
+        )
+        self.assertNotEqual(missing_auth.returncode, 0)
+        self.assertIn('AF_RECONCILER_STATE_KEY', missing_auth.stderr)
+
+        missing_token = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/attempt-ledger.py'), 'reconcile',
+             '--repo', 'o/r', '--head-sha', sha,
+             '--state-hmac-key', 'secret', '--trusted-app-slug', 'af-reconciler'],
+            capture_output=True, text=True, env=clean_env,
+        )
+        self.assertNotEqual(missing_token.returncode, 0)
+        self.assertIn('AF_RECONCILER_TOKEN', missing_token.stderr)
+
+        forged_app_cli = subprocess.run(
+            [sys.executable, str(ROOT / 'scripts/attempt-ledger.py'), 'merge-admission',
+             '--repo', 'o/r', '--head-sha', sha,
+             '--state-hmac-key', 'secret', '--trusted-app-slug', 'github-actions'],
+            capture_output=True, text=True, env=clean_env,
+        )
+        self.assertNotEqual(forged_app_cli.returncode, 0)
+        self.assertIn('never github-actions', forged_app_cli.stderr)
+
     def test_safe_zip_members_rejects_noncanonical_dot_prefix(self):
         import io, zipfile
         al = self._load_attempt_ledger_mod()
@@ -4838,11 +5250,11 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
         entry.update(overrides)
         return entry
 
-    def test_merge_group_context_and_strict_flake_contexts_cover_all_release_contexts(self):
-        self.assertIn('merge_group', tc.CONTEXTS)
-        expected_strict = {'release_pr', 'release', 'tagged_release', 'tagged_release_pr', 'merge_group'}
+    def test_strict_flake_contexts_cover_all_release_contexts_and_v3_schemas_stay_immutable(self):
+        self.assertNotIn('merge_group', tc.CONTEXTS)
+        expected_strict = {'release_pr', 'release', 'tagged_release', 'tagged_release_pr'}
         self.assertEqual(set(tc.STRICT_FLAKE_CONTEXTS), expected_strict)
-        # Every release and merge_group context in CONTEXTS enables strict flakes;
+        # Every release context in CONTEXTS enables strict flakes;
         # ordinary PR, gate, and local contexts do not unless explicitly requested.
         for context in tc.CONTEXTS:
             version = '1.2.3-rc.1' if context in tc.TAGGED_CONTEXT.values() else None
@@ -4850,20 +5262,9 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             expected = context in expected_strict
             self.assertEqual(tc.strict_flakes_enabled(plan), expected, context)
             self.assertTrue(tc.strict_flakes_enabled(plan, strict_flakes=True), context)
-        # merge_group defaults to FAST and parses merge_group webhook payloads.
-        mg_plan = tc.resolve([], 'merge_group', self.sha)
-        self.assertEqual(mg_plan['selected'], tc.FAST)
-        self.assertEqual(tc.validate_plan(mg_plan), mg_plan)
-        mg_event = {'merge_group': {'head_sha': self.sha, 'base_ref': 'refs/heads/main'}}
-        self.assertEqual(tc.event_context(mg_event), 'merge_group')
-        self.assertEqual(tc.event_labels(mg_event), [])
-        tc.check_release_pr(mg_event)
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / 'plan.json'
-            subprocess.run([sys.executable, str(ROOT / 'scripts/test-classes.py'), 'plan',
-                            '--context', 'merge_group', '--sha', self.sha, '--output', str(output)],
-                           check=True, capture_output=True)
-            self.assertEqual(tc.read(output), mg_plan)
+        # ADR-0145: v3 plan/binding schemas do not accept unversioned context additions.
+        with self.assertRaisesRegex(ValueError, 'unknown selection context'):
+            tc.resolve([], 'merge_group', self.sha)
         tc.schema_parity()
 
     def test_run_class_propagates_strict_flakes_and_diagnostics_dir_by_context(self):
@@ -4873,7 +5274,6 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             ('gate', None, False),
             ('local', None, False),
             ('release_pr', None, True),
-            ('merge_group', None, True),
             ('release', None, True),
             ('tagged_release', '1.2.3', True),
             ('tagged_release_pr', '1.2.3-rc.1', True),
@@ -4929,7 +5329,6 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             tc.resolve(['release:fast'], 'release', self.sha, '1.2.3'),
             tc.resolve(['release:full'], 'release', self.sha),
             tc.resolve(['release:full'], 'release_pr', self.sha),
-            tc.resolve(['release:full'], 'merge_group', self.sha),
         ]
         allowed_plans = [
             tc.resolve([], 'pr', self.sha),
@@ -4937,7 +5336,6 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             tc.resolve([], 'tagged_release_pr', self.sha, '1.2.3-rc.1'),
             tc.resolve(['release:fast'], 'release_pr', self.sha),
             tc.resolve([], 'release_pr', self.sha, '1.2.3-rc.1'),
-            tc.resolve([], 'merge_group', self.sha),
         ]
         with mock.patch.object(tc, 'QUARANTINE', qpath), \
                 mock.patch.dict(os.environ, {'AF_TEST_QUARANTINE_TODAY': '2026-10-29'}):
@@ -5029,7 +5427,7 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             self.assertEqual(list(out.glob('*.xml')), [])
             # Copy one authoritative shard XML to out/rust.xml and confirm tc.report() sees only it.
             shutil.copyfile(junit, out / 'rust.xml')
-            plan = tc.resolve(['test:uix'], 'merge_group', self.sha)
+            plan = tc.resolve(['test:uix'], 'release_pr', self.sha)
             reported = tc.report(plan, sorted(out.glob('*.xml')))
             self.assertEqual(len(reported['junit_runs']), 1)
             self.assertEqual(reported['classes']['uix']['count'], 2)

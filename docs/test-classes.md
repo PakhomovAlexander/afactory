@@ -425,8 +425,11 @@ failure, cancellation, or missing/tampered receipt at `A_latest(C)` permanently 
 attempts. Every hosted `af.test-class-receipt/4` binds `job_id`, `job_name`, `workflow_ref_sha`,
 `harness_digest`, and a recomputed `artifact_digest` over sibling evidence files.
 `.github/workflows/reconcile-checks.yml` recomputes required cells independently from trusted `main`
-policy and live PR metadata, maintains unified monotonic `candidate_generation` fencing across `CI`
-and `PR report` (supporting dedicated reconciler App identity and HMAC-authenticated state markers),
+policy, trusted workflow definitions, and live PR metadata, fails closed when a PR modifies
+protected validation workflows, scripts, or harness files relative to the trusted base commit,
+maintains unified monotonic `candidate_generation` fencing across `CI` and `PR report` (requiring
+a dedicated reconciler App token/identity and HMAC-authenticated state markers with no default
+Actions token fallback),
 defers on transient API errors without emitting false terminal failures, enforces
 `check_merge_admission()` before publishing `success`, and closes orphaned checks after a 210-minute
 heartbeat lease (above the 180-minute class timeout). All current `validate.yml` producers (`base`,
