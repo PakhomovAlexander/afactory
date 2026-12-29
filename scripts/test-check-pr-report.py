@@ -8,6 +8,7 @@ drift apart: a renderer change fails there, a checker change that refuses the bl
 The quarantine block (ADR-0268, amended 2026-10-30) is proven on temporary git repositories:
 `scripts/pr-quarantine.py` renders it and the check compares it with the commits it names.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -68,13 +69,14 @@ def event(body, author='contributor', branch='af/paginate', head_repo='owner/afa
         'base': {'ref': 'main', 'repo': {'full_name': 'owner/afactory'}}}}
 
 
-def check(payload, *, as_body=False):
+def check(payload, *, as_body=False, afl_verified=False):
     """Run the script on an event payload (or a bare body) and return (exit code, output)."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / ('body.md' if as_body else 'event.json')
         path.write_text(payload if as_body else json.dumps(payload), encoding='utf-8')
         flag = '--body' if as_body else '--event'
-        result = subprocess.run([sys.executable, '-I', str(SCRIPT), flag, str(path)],
+        args = ['--afl-verified'] if afl_verified else []
+        result = subprocess.run([sys.executable, '-I', str(SCRIPT), flag, str(path), *args],
                                 capture_output=True, text=True, env={})
         return result.returncode, result.stdout + result.stderr
 
@@ -126,18 +128,43 @@ def sections():
         code, said = check(event(body))
         assert code == 0, said
         cases += 1
-    # An ordinary or fork PR cannot bypass What/Why by pasting an AFL envelope marker.
+    # An envelope marker cannot bypass What/Why, regardless of the PR's origin.
     spoofed = '<!-- afl-run-report@1 fake -->\n' + BLOCK + '\n' + LINES
     for payload in [event(spoofed),
-                    event(spoofed, branch='af-publication/abc', head_repo='fork/afactory')]:
+                    event(spoofed, branch='af-publication/abc', head_repo='fork/afactory'),
+                    event(spoofed, branch='af-publication/abc')]:
         code, said = check(payload)
         assert code == 1 and 'add visible prose under `## What`' in said, said
         cases += 1
-    # A base-repository af-publication/ PR with an AFL envelope skips What/Why (sealed by AFL).
-    code, said = check(event(spoofed, branch='af-publication/abc', head_repo='owner/afactory'))
-    assert code == 0, said
-    cases += 1
     return cases
+
+
+def verified_afl():
+    """A trusted verdict substitutes only for the absence of a legacy block."""
+    signed = '<!-- afl-run-report@1 fixture -->\n'
+    body = signed + '\n' + INTRO + LINES
+    for as_body in (False, True):
+        code, said = check(body if as_body else event(body, branch='af-publication/abc'),
+                           as_body=as_body, afl_verified=True)
+        assert code == 0 and 'satisfied by the verified signed AFL run report' in said, said
+    code, said = check(event(body))
+    assert code == 1 and 'no af task report block' in said, said
+    code, said = check(event(body + BLOCK), afl_verified=True)
+    assert code == 0, said
+    cases = [
+        (body + '<!-- af-task-report:v1 -->\n', 'no end marker'),
+        (body + '<!-- af-task-report:v1 -->\n<!-- /af-task-report -->\n', 'no pipeline line'),
+        (body + BLOCK + '\n' + BLOCK, '2 af task report blocks'),
+        (body + '\n```\n' + BLOCK + '\n```\n', 'inside a code block'),
+        (signed + '\n' + INTRO, 'no lines added block'),
+        (body.replace('## What', '## Change'), 'add visible prose under `## What`'),
+        (body.replace('Large listings time out.', ''), 'add visible prose under `## Why`'),
+        (body + QBEGIN + '\n' + QEND + '\n', 'the quarantine block is empty'),
+    ]
+    for invalid, diagnostic in cases:
+        code, said = check(event(invalid, branch='af-publication/abc'), afl_verified=True)
+        assert code == 1 and diagnostic in said, said
+    return 4 + len(cases)
 
 
 def main():
@@ -733,14 +760,16 @@ def main():
                                  '--no-diff'], capture_output=True, text=True, env={})
         assert result.returncode == 0, result.stdout + result.stderr
         assert 'the figures were not compared' in result.stdout, result.stdout
-    workflow_contract()
+    workflow_cases = workflow_contract()
     refreshes = refreshing(pipeline)
     quarantine_cases = quarantine()
     section_cases = sections()
+    afl_cases = verified_afl()
     print(f'check-pr-report: {len(passing) + 1} passing and {len(failing)} failing cases, '
           f'{len(TYPE6_AUDIT)} type 6 names; lines added: {len(lines_passing)} passing and '
           f'{len(lines_failing)} failing cases; {refreshes} refresh cases; test quarantine: '
-          f'{quarantine_cases} cases; What and Why: {section_cases} cases')
+          f'{quarantine_cases} cases; What and Why: {section_cases} cases; '
+          f'verified AFL: {afl_cases} checker cases and {workflow_cases} workflow cases')
 
 
 GIT_ENV = {
@@ -1140,6 +1169,18 @@ def refreshing(pipeline):
         assert 'no pipeline line' in said and HOW in said, said
         code, said, wrote = run(description('', ''))
         assert code == 1 and wrote is None and 'no af task report block' in said, said
+        # Verified AFL descriptions preserve the signed prefix and refresh through either input.
+        signed = '<!-- afl-run-report@1 fixture -->\n'
+        afl_body = signed + '\n' + INTRO
+        payload = event(afl_body)
+        payload['pull_request']['base']['sha'] = base
+        payload['pull_request']['head']['sha'] = head
+        code, said, wrote = run(None, '--afl-verified', event_payload=payload)
+        assert code == 0 and wrote == afl_body + FRESH, (said, wrote)
+        code, said, wrote = run(afl_body + STALE, '--afl-verified')
+        assert code == 0 and wrote == afl_body + FRESH, (said, wrote)
+        code, said, wrote = run(afl_body + STALE + '<!-- af-task-report:v1 -->\n', '--afl-verified')
+        assert code == 1 and wrote is None and 'no end marker' in said, said
         # A missing explanation cannot be repaired by refreshing the lines block.
         code, said, wrote = run(description(BLOCK, STALE).replace(
             'Large listings time out.', '<!-- Explain why. -->'))
@@ -1336,27 +1377,60 @@ def workflow_contract():
     assert workflow.key(native, 'if') == '${{ !cancelled() }}'
     assert '      pull-requests: write' in native
     native_steps = workflow.steps(native)
-    assert 'scripts/check-pr-report.py' in workflow.block(native_steps[-2], 'run')
+    native_check = native_steps[-2]
+    native_script = workflow.block(native_check, 'run')
+    checker_calls = [line for line in native_script.splitlines()
+                     if 'python3 scripts/check-pr-report.py' in line]
+    assert len(checker_calls) == 3 and all('"${report_args[@]}"' in call for call in checker_calls)
     assert '          ref: ${{ github.event.pull_request.base.sha }}' in native_steps[0]
     gate = native_steps[-1]
     assert '        if: ${{ !cancelled() }}' in gate
-    assert workflow.env(gate) == {
+    verdict_env = {
         'AFL_RESULT': '${{ needs.afl-report.result }}',
         'AFL_VERDICT': '${{ needs.afl-report.outputs.verdict }}',
     }
-    for result, verdict, code in (
+    assert workflow.env(gate) == verdict_env
+    assert {key: value for key, value in workflow.env(native_check).items()
+            if key.startswith('AFL_')} == {
+        **verdict_env,
+        'AFL_BODY_SHA256': '${{ needs.afl-report.outputs.body-sha256 }}',
+    }
+    verdict_cases = (
         ('success', 'verified', 0),
         ('success', 'not-required', 0),
         ('success', '', 1),
         ('failure', '', 1),
         ('skipped', '', 1),
         ('cancelled', '', 1),
-    ):
+        ('failure', 'verified', 1),
+    )
+    for result, verdict, code in verdict_cases:
         tested = subprocess.run(
             ['bash', '-e', '-c', workflow.block(gate, 'run')],
             env={'AFL_RESULT': result, 'AFL_VERDICT': verdict},
             capture_output=True, text=True)
         assert tested.returncode == code, (result, verdict, tested.stderr)
+    native_cases = (
+        ('success', 'verified', True, 0, 'satisfied by the verified signed AFL run report'),
+        ('success', 'verified', False, 1, 'differs from the event description'),
+        ('success', 'not-required', True, 1, 'no af task report block'),
+        ('success', '', True, 1, 'no af task report block'),
+        ('failure', 'verified', True, 1, 'no af task report block'),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        body = '<!-- afl-run-report@1 fixture -->\n\n' + INTRO + LINES
+        path = Path(tmp) / 'event.json'
+        path.write_text(json.dumps(event(body)), encoding='utf-8')
+        digest = hashlib.sha256(body.encode('utf-8')).hexdigest()
+        for result, verdict, matches, code, diagnostic in native_cases:
+            tested = subprocess.run(
+                ['bash', '-e', '-c', native_script], cwd=ROOT, capture_output=True, text=True,
+                env={**os.environ, 'AFL_RESULT': result, 'AFL_VERDICT': verdict,
+                     'AFL_BODY_SHA256': digest if matches else '0' * 64,
+                     'RUNNER_TEMP': tmp, 'GITHUB_EVENT_PATH': str(path),
+                     'PYTHONDONTWRITEBYTECODE': '1'})
+            said = tested.stdout + tested.stderr
+            assert tested.returncode == code and diagnostic in said, (result, verdict, said)
     assert '      pull-requests: write' not in afl
     permissions = afl[afl.index('    permissions:') + 1:afl.index('    env:')]
     assert permissions == ['      contents: read', '      pull-requests: read']
@@ -1380,8 +1454,10 @@ def workflow_contract():
     assert '--verdict "$GITHUB_OUTPUT"' in workflow.block(verify, 'run')
     assert '        id: verify' in verify
     assert '      verdict: ${{ steps.verify.outputs.verdict }}' in afl
+    assert '      body-sha256: ${{ steps.verify.outputs.body-sha256 }}' in afl
     assert 'GH_TOKEN' not in workflow.env(verify)
     assert workflow.key(afl, 'if') is None and not any('        if:' in line for line in verify)
+    return len(verdict_cases) + len(native_cases)
 
 
 def hosted_afl_verification(af):
@@ -1464,18 +1540,21 @@ def hosted_afl_verification(af):
             check_hosted(pr, live=pr, diagnostic='Verified afl/run-report@1', verdict='verified')
             git('restore', '--', '.af/afl-pr-report/publisher-login')
 
-            # CI's native checker must still ask for its real Task report. Once added, it
-            # can refresh the Lines added block without modifying the signed prefix.
+            # Verified evidence replaces the legacy block. What and Why can follow the
+            # signed prefix, which the lines refresh preserves byte for byte.
             event_file = root / 'event.json'
             refreshed = root / 'refreshed.md'
             native = [sys.executable, '-I', SCRIPT, '--event', event_file]
-            run(native, code=1)
             signed = pr['body']
-            pr['body'] += '\n' + BLOCK
+            pr['body'] += '\n' + INTRO
+            check_hosted(pr, live=pr, diagnostic='Verified afl/run-report@1', verdict='verified')
             event_file.write_text(json.dumps({'pull_request': pr}), encoding='utf-8')
+            run(native, code=1)
+            native.append('--afl-verified')
             run([*native, '--refresh-into', refreshed])
             live = dict(pr, body=refreshed.read_text(encoding='utf-8'))
-            assert live['body'].startswith(signed + '\n' + BLOCK)
+            assert live['body'].startswith(signed + '\n' + INTRO)
+            assert '<!-- af-task-report:v1 -->' not in live['body']
             check_hosted(pr, live=live, diagnostic='Verified afl/run-report@1', verdict='verified')
             event_file.write_text(json.dumps({'pull_request': live}), encoding='utf-8')
             assert b'figures match' in run(native)
@@ -1526,6 +1605,10 @@ def hosted_afl_verification(af):
             check_hosted(dict(pr, user={'login': 'other'}),
                          code=1, diagnostic='requires the configured publisher')
             check_hosted(dict(pr, body=signed + '\nAnother commit was approved.\n'),
+                         code=1, diagnostic='unexpected text after the signed AFL report')
+            check_hosted(dict(pr, body=signed + '\n## What\n\nPaginate the listing.\n'),
+                         code=1, diagnostic='expected What and Why sections')
+            check_hosted(dict(pr, body=signed + '\n' + BLOCK + '\n' + INTRO),
                          code=1, diagnostic='unexpected text after the signed AFL report')
             check_hosted(dict(pr, head=dict(pr['head'], repo={'full_name': 'fork/afactory'})),
                          code=1, diagnostic='requires the configured publisher')
