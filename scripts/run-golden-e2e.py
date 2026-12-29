@@ -205,6 +205,23 @@ def _is_sha256_digest(value: Any) -> bool:
     return isinstance(value, str) and bool(SHA256_RE.match(value))
 
 
+def _strict_json_equal(actual: Any, expected: Any) -> bool:
+    """Compare JSON values with strict type distinction (bool != int/float)."""
+    if type(actual) is bool or type(expected) is bool:
+        return type(actual) is type(expected) and actual == expected
+    if type(actual) is dict and type(expected) is dict:
+        if actual.keys() != expected.keys():
+            return False
+        return all(_strict_json_equal(actual[k], expected[k]) for k in expected)
+    if type(actual) is list and type(expected) is list:
+        if len(actual) != len(expected):
+            return False
+        return all(_strict_json_equal(a, b) for a, b in zip(actual, expected))
+    if type(actual) is not type(expected):
+        return False
+    return actual == expected
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, val in pairs:
@@ -315,12 +332,12 @@ def load_expected_suite(
             if not isinstance(expect, dict):
                 raise ValueError(f"fixture {sc.sim}: case {name!r} missing expect object")
             status = expect.get("status")
-            if status not in VALID_STATUSES:
+            if not isinstance(status, str) or status not in VALID_STATUSES:
                 raise ValueError(
                     f"fixture {sc.sim}: case {name!r} invalid expect.status {status!r}"
                 )
             reason = expect.get("reason")
-            if reason is not None and reason not in VALID_REASONS:
+            if reason is not None and (not isinstance(reason, str) or reason not in VALID_REASONS):
                 raise ValueError(
                     f"fixture {sc.sim}: case {name!r} invalid expect.reason {reason!r}"
                 )
@@ -838,9 +855,15 @@ def validate_simulation_report(
     summary["file"] = suite_file
     summary["ir_digest"] = suite_ir_digest
 
+    suite_file_is_str = isinstance(suite_file, str)
     if suite_error is not None:
         errors.append(f"simulation: suite error: {suite_error}")
-    if suite_file != sc.sim:
+    if not suite_file_is_str:
+        errors.append(
+            f"simulation: suite file identity must be string {sc.sim!r}, got "
+            f"{type(suite_file).__name__} ({suite_file!r})"
+        )
+    elif suite_file != sc.sim:
         errors.append(
             f"simulation: suite file identity mismatch: expected {sc.sim!r}, got {suite_file!r}"
         )
@@ -904,7 +927,8 @@ def validate_simulation_report(
             )
             continue
 
-        pair = (suite_file, name, seed)
+        pair_file = suite_file if suite_file_is_str else "<invalid-file>"
+        pair = (pair_file, name, seed)
         if pair in seen_pairs:
             duplicate_pairs.append(pair)
             errors.append(f"{ctx}: duplicate (file, case, seed) pair {pair}")
@@ -921,13 +945,13 @@ def validate_simulation_report(
 
         exp = expected_by_name[name]
         status = case["status"]
-        if status != exp.status:
+        if not isinstance(status, str) or status != exp.status:
             case_errors.append(
                 f"{ctx}: outcome status mismatch: expected {exp.status!r}, got {status!r}"
             )
 
         reason = case["reason"]
-        if reason is not None and reason not in VALID_REASONS:
+        if reason is not None and (not isinstance(reason, str) or reason not in VALID_REASONS):
             case_errors.append(f"{ctx}: invalid reason {reason!r}")
         if exp.reason is not None and reason != exp.reason:
             case_errors.append(
@@ -943,6 +967,10 @@ def validate_simulation_report(
             case_errors.append(
                 f"{ctx}: error_code mismatch: expected {exp.error_code!r}, got {error_code!r}"
             )
+        if exp.error_code is None and exp.status == "succeeded" and error_code is not None:
+            case_errors.append(
+                f"{ctx}: unexpected non-null error_code {error_code!r} on succeeded case"
+            )
 
         if case["detail"] is not None and not isinstance(case["detail"], str):
             case_errors.append(f"{ctx}: detail must be string or null")
@@ -952,9 +980,11 @@ def validate_simulation_report(
             case_errors.append(f"{ctx}: outputs must be an object")
         else:
             for out_k, out_v in exp.outputs.items():
-                if out_k not in outputs or outputs[out_k] != out_v:
+                if out_k not in outputs or not _strict_json_equal(outputs[out_k], out_v):
+                    actual_v = outputs.get(out_k)
                     case_errors.append(
-                        f"{ctx}: output {out_k!r} mismatch: expected {out_v!r}, got {outputs.get(out_k)!r}"
+                        f"{ctx}: output {out_k!r} mismatch: expected {out_v!r} "
+                        f"({type(out_v).__name__}), got {actual_v!r} ({type(actual_v).__name__})"
                     )
 
         for field_name in ("boot_ms", "active_ms", "valid_quorum_count"):
@@ -1054,7 +1084,7 @@ def validate_simulation_report(
 
         if case_errors:
             errors.extend(case_errors)
-        else:
+        elif suite_file_is_str and suite_file == expected_suite.sim_file:
             passed_unique_pairs.add(pair)
 
     missing_pairs = sorted(expected_pairs - seen_pairs)
@@ -1111,16 +1141,33 @@ def validate_simulation_report(
     return summary
 
 
-USER_HOME_PREFIX_RE = re.compile(r"^/(?:Users|home)/[^/]+(?=/|$)")
+USER_HOME_PREFIX_RE = re.compile(r"/(?:Users|home)/[^/\s:'\",;)\]]+")
+
+
+def _redact_text(text: str) -> str:
+    home = str(Path.home().resolve())
+    if len(home) > 1 and home not in ("/tmp", "/private/tmp", "/var"):
+        text = re.sub(
+            re.escape(home) + r"(?=/|\s|['\",;)\]]|$)",
+            "$HOME",
+            text,
+        )
+    return USER_HOME_PREFIX_RE.sub("$HOME", text)
 
 
 def _redact_path(path_str: str) -> str:
-    home = str(Path.home().resolve())
-    if path_str == home:
-        return "$HOME"
-    if path_str.startswith(home + os.sep):
-        return "$HOME" + path_str[len(home) :]
-    return USER_HOME_PREFIX_RE.sub("$HOME", path_str, count=1)
+    return _redact_text(path_str)
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively scrub local home directory paths from all strings in a JSON structure."""
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, list):
+        return [redact_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: redact_value(v) for k, v in value.items()}
+    return value
 
 
 def run_offline(
@@ -1251,6 +1298,9 @@ def run_offline(
         and total_unique_passes == results["expected_total_unique_passes"]
         and not top_errors
     )
+    if redact:
+        results = redact_value(results)
+        results["host"] = "<redacted>"
     return results
 
 
@@ -1338,10 +1388,13 @@ def run_live_admission_probe(
         and bool(report["probes"])
         and all(p["lock_ok"] and p["admitted"] for p in report["probes"])
     )
+    if redact:
+        report = redact_value(report)
+        report["host"] = "<redacted>"
     return report
 
 
-def resolve_af_bin(explicit: str | None) -> str:
+def resolve_af_bin(explicit: str | None, redact: bool = False) -> str:
     """Resolve the af binary under test portably without machine-specific paths."""
     if explicit:
         candidate = Path(explicit).expanduser()
@@ -1350,7 +1403,8 @@ def resolve_af_bin(explicit: str | None) -> str:
         found = shutil.which(explicit)
         if found:
             return str(Path(found).resolve())
-        raise SystemExit(f"error: --af-bin not found or not executable: {explicit}")
+        shown = _redact_text(explicit) if redact else explicit
+        raise SystemExit(f"error: --af-bin not found or not executable: {shown}")
 
     repo_root = Path(__file__).resolve().parent.parent
     for rel in ("target/debug/af", "target/release/af"):
@@ -1400,7 +1454,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.seeds < 1:
         parser.error("--seeds must be >= 1")
 
-    af_bin = resolve_af_bin(args.af_bin)
+    af_bin = resolve_af_bin(args.af_bin, redact=args.redact)
     suite_dir = Path(args.suite_dir).resolve()
     if args.mode == "offline":
         result = run_offline(
@@ -1430,7 +1484,23 @@ def main(argv: list[str] | None = None) -> int:
                         failure_reasons.append(
                             f"{sc['id']}.{step}: {step_res.get('error') or 'failed'}"
                         )
+        trust_init = result.get("trust_dev_init")
+        if isinstance(trust_init, dict) and not trust_init.get("ok"):
+            failure_reasons.append(
+                f"trust_dev_init: {trust_init.get('error') or 'failed'}"
+            )
+        for probe in result.get("probes", []):
+            if not probe.get("lock_ok"):
+                failure_reasons.append(
+                    f"{probe['id']}.lock: {probe.get('lock_error') or 'failed'}"
+                )
+            if not probe.get("admitted"):
+                failure_reasons.append(
+                    f"{probe['id']}.pin: {probe.get('error') or 'failed'}"
+                )
         summary_msg = "; ".join(failure_reasons[:6]) or "golden suite validation failed"
+        if args.redact:
+            summary_msg = _redact_text(summary_msg)
         print(f"error: golden e2e harness failed: {summary_msg}", file=sys.stderr)
         return 1
     return 0

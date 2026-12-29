@@ -827,6 +827,107 @@ class SimulationValidationTests(unittest.TestCase):
         self.assertFalse(out["passed"])
         self.assertIn("paid_budget_verified", out["error"])
 
+    def test_fails_on_bool_int_output_type_confusion(self):
+        # Direct recursive strict JSON equality checks
+        self.assertFalse(HARNESS._strict_json_equal(1, True))
+        self.assertFalse(HARNESS._strict_json_equal(True, 1))
+        self.assertFalse(HARNESS._strict_json_equal(0, False))
+        self.assertFalse(HARNESS._strict_json_equal(False, 0))
+        self.assertFalse(HARNESS._strict_json_equal(0.0, 0))
+        self.assertFalse(HARNESS._strict_json_equal([1], [True]))
+        self.assertFalse(HARNESS._strict_json_equal({"a": 0}, {"a": False}))
+        self.assertTrue(
+            HARNESS._strict_json_equal(
+                {"a": [True, 0, "x", None], "b": {"k": False}},
+                {"a": [True, 0, "x", None], "b": {"k": False}},
+            )
+        )
+
+        # Scenario 01: research_grounded expects bool True -> int 1 must FAIL
+        int_for_bool = self._valid_01()
+        for c in int_for_bool["suites"][0]["cases"]:
+            if c["name"] == "grounded_parallel_research_with_all_three_tracks" and c["seed"] == 1:
+                c["outputs"]["research_grounded"] = 1
+        out = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(int_for_bool)),
+            self.sc01,
+            self.suite01,
+            self.seeds,
+            self.ir01,
+        )
+        self.assertFalse(out["passed"])
+        self.assertIn("output 'research_grounded' mismatch", out["error"])
+
+        # Scenario 01: blocker_count expects int 0 -> bool False must FAIL
+        bool_for_int = self._valid_01()
+        for c in bool_for_int["suites"][0]["cases"]:
+            if c["name"] == "grounded_parallel_research_with_all_three_tracks" and c["seed"] == 1:
+                c["outputs"]["blocker_count"] = False
+        out = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(bool_for_int)),
+            self.sc01,
+            self.suite01,
+            self.seeds,
+            self.ir01,
+        )
+        self.assertFalse(out["passed"])
+        self.assertIn("output 'blocker_count' mismatch", out["error"])
+
+        # Nested object bool-as-int inside io_concurrency_report.some.blockers
+        nested = self._valid_01()
+        for c in nested["suites"][0]["cases"]:
+            if c["name"] == "grounded_parallel_research_with_all_three_tracks" and c["seed"] == 1:
+                c["outputs"]["io_concurrency_report"]["some"]["blockers"] = False
+        out = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(nested)),
+            self.sc01,
+            self.suite01,
+            self.seeds,
+            self.ir01,
+        )
+        self.assertFalse(out["passed"])
+        self.assertIn("output 'io_concurrency_report' mismatch", out["error"])
+
+    def test_fails_cleanly_on_unhashable_file_or_reason_without_type_error(self):
+        # Non-string / unhashable suites[0].file must fail cleanly, never raise TypeError
+        for bad_file in (["05-dev-issue-to-pr.afl.sim.json"], {"bad": 1}, 42, None):
+            with self.subTest(bad_file=bad_file):
+                rep = self._valid_05()
+                rep["suites"][0]["file"] = bad_file
+                out = self._validate_05(rep)
+                self.assertFalse(out["passed"])
+                self.assertEqual(out["unique_passes"], 0)
+                self.assertIn("suite file identity must be string", out["error"])
+
+        # Unhashable case.reason must fail cleanly, never raise TypeError
+        rep_reason = self._valid_05()
+        rep_reason["suites"][0]["cases"][0]["reason"] = ["decide_expired"]
+        out = self._validate_05(rep_reason)
+        self.assertFalse(out["passed"])
+        self.assertIn("invalid reason", out["error"])
+
+        # Unhashable fixture expect.status / expect.reason must fail cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            suite_dir = Path(tmp) / "golden"
+            shutil.copytree(GOLDEN_DIR, suite_dir)
+            sim_path = suite_dir / self.sc01.sim
+            data = json.loads(sim_path.read_text(encoding="utf-8"))
+            data["cases"][0]["expect"]["status"] = ["succeeded"]
+            sim_path.write_text(json.dumps(data), encoding="utf-8")
+            suite, summary = HARNESS.load_expected_suite(suite_dir, self.sc01, seeds=8)
+            self.assertIsNone(suite)
+            self.assertFalse(summary["passed"])
+            self.assertIn("invalid expect.status", summary["error"])
+
+    def test_fails_on_unexpected_non_null_error_code_on_succeeded_case(self):
+        rep = self._valid_05()
+        for c in rep["suites"][0]["cases"]:
+            if c["name"] == HARNESS.RECOVERY_CASE_NAME and c["seed"] == 1:
+                c["error_code"] = "E0999"
+        out = self._validate_05(rep)
+        self.assertFalse(out["passed"])
+        self.assertIn("unexpected non-null error_code", out["error"])
+
 
 class SubprocessCLITests(unittest.TestCase):
     def test_usr_bin_true_negative_control_fails_closed_offline(self):
@@ -891,6 +992,9 @@ class SubprocessCLITests(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertFalse(report["passed"])
         self.assertFalse(report["trust_dev_init"]["ok"])
+        self.assertIn("trust_dev_init:", proc.stderr)
+        self.assertIn("01-parallel-research.lock:", proc.stderr)
+        self.assertIn("01-parallel-research.pin:", proc.stderr)
 
     def test_valid_fake_af_passes_all_five_suites_at_100_seeds(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1025,6 +1129,122 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                     self.assertFalse(target["passed"])
                     self.assertFalse(target[expected_field]["passed"])
                     self.assertNotEqual(target[expected_field]["exit_code"], 0)
+
+    def test_unhashable_suite_file_in_subprocess_still_writes_out_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            wrapper = Path(tmp) / "bad-file-af"
+            wrapper.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+if proc.returncode == 0 and args[:2] == ["lang", "test"] and "--json" in args and args[2].startswith("05-"):
+    payload = json.loads(proc.stdout)
+    payload["suites"][0]["file"] = ["not", "a", "string"]
+    print(json.dumps(payload))
+    sys.exit(0)
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            out_file = Path(tmp) / "bad-file-report.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    str(wrapper),
+                    "--seeds",
+                    "8",
+                    "--out",
+                    str(out_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertTrue(out_file.is_file(), "expected --out report to be written")
+            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            sc05 = next(s for s in report["scenarios"] if s["id"] == "05-dev-issue-to-pr")
+            self.assertFalse(sc05["simulation"]["passed"])
+            self.assertIn("suite file identity must be string", sc05["simulation"]["error"])
+
+    def test_redact_recursively_scrubs_paths_in_json_errors_and_stderr(self):
+        # Unit check on recursive helper
+        redacted = HARNESS.redact_value(
+            {
+                "err": "failed reading '/Users/alice/secret/a.afl' and /home/bob/private/b.json",
+                "nested": [{"msg": "see /Users/carol/work/dir; also /home/dave"}],
+            }
+        )
+        self.assertEqual(
+            redacted["err"],
+            "failed reading '$HOME/secret/a.afl' and $HOME/private/b.json",
+        )
+        self.assertEqual(
+            redacted["nested"][0]["msg"],
+            "see $HOME/work/dir; also $HOME",
+        )
+
+        # End-to-end subprocess check: stderr error strings and JSON report must not leak /Users/ or /home/
+        with tempfile.TemporaryDirectory() as tmp:
+            leaky_af = Path(tmp) / "leaky-af"
+            leaky_af.write_text(
+                f"""#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("af 0.16.0-leaky")
+    sys.exit(0)
+print("fatal: cannot open /Users/alice/private-repo/secret.afl or /home/bob/keys/tok.json", file=sys.stderr)
+sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            leaky_af.chmod(0o755)
+            out_file = Path(tmp) / "redacted.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    str(leaky_af),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                    "--out",
+                    str(out_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            raw_out_file = out_file.read_text(encoding="utf-8")
+            for stream_name, text in [
+                ("--out", raw_out_file),
+                ("stdout", proc.stdout),
+                ("stderr", proc.stderr),
+            ]:
+                self.assertNotIn("/Users/alice", text, f"leaked macOS user path in {stream_name}")
+                self.assertNotIn("/home/bob", text, f"leaked Linux user path in {stream_name}")
+                self.assertIn("$HOME/private-repo/secret.afl", text, f"expected redacted path in {stream_name}")
+            report = json.loads(raw_out_file)
+            self.assertEqual(report["host"], "<redacted>")
 
 
 if __name__ == "__main__":
