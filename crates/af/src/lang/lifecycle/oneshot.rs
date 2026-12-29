@@ -517,6 +517,15 @@ fn synthesized_local_owners() -> afl_ir::OwnerGroups {
     owners
 }
 
+fn should_bind_user_grant(
+    required_providers: &[String],
+    has_trust: bool,
+    has_grant: bool,
+    approve_once: bool,
+) -> bool {
+    !required_providers.is_empty() || !has_trust || has_grant || approve_once
+}
+
 fn resolve_inspection_owners(
     trust_path: Option<&Path>,
     grant_bound_opt_in: bool,
@@ -865,10 +874,12 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
 
     // Atomically reserve a run slot & bounded allowance via Session Grant, Standing/YOLO, or --approve-once.
 
-    let mut bound_grant: Option<BoundUserGrant> = if !required_providers.is_empty()
-        || args.trust.is_none()
-        || args.grant.is_some()
-    {
+    let mut bound_grant: Option<BoundUserGrant> = if should_bind_user_grant(
+        &required_providers,
+        args.trust.is_some(),
+        args.grant.is_some(),
+        args.approve_once,
+    ) {
         let providers_query = if required_providers.is_empty() {
             vec!["*".to_string()]
         } else {
@@ -1642,5 +1653,24 @@ workflow bad_decide_demo {
         let verified_owners = resolve_inspection_owners(Some(&dev_trust), true)
             .expect("grant-bound unsafe local trust should verify for preflight owner extraction");
         assert!(verified_owners.contains_key("local_dev"));
+    }
+
+    #[test]
+    fn approve_once_aligns_preflight_opt_in_with_grant_binding_for_providerless_dev_trust() {
+        // Explicit `--trust` on a provider-less workflow with `--approve-once` MUST enter the
+        // grant-binding path so preflight (`args.grant.is_some() || args.approve_once`) and setup
+        // stay consistent.
+        assert!(should_bind_user_grant(&[], true, false, true));
+        assert!(should_bind_user_grant(&[], true, true, false));
+        assert!(should_bind_user_grant(&[], false, false, false));
+        assert!(should_bind_user_grant(
+            &["codex".into()],
+            true,
+            false,
+            false
+        ));
+        // Signed `--trust` on a provider-less workflow without `--grant` or `--approve-once`
+        // does not require a user grant.
+        assert!(!should_bind_user_grant(&[], true, false, false));
     }
 }

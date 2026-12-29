@@ -232,6 +232,105 @@ impl VerifiedTrust {
         &self.body.owners
     }
 
+    /// Verify that an `afl/unsafe-local-trust@1` document stays strictly within the
+    /// grant-bound local-dev envelope when host admission does not enable
+    /// `allow_unsafe_local_trust = true`.
+    ///
+    /// Enforces all five invariants:
+    /// 1. Single principal equal to `local_principal` (no forged reviewers/delegates).
+    /// 2. Single owner group `local_dev = [local_principal]` and no directories/delegated grants.
+    /// 3. Every workflow sets `allow_self_approval = true`, `sole_operator = Some(local_principal)`,
+    ///    `quorum_group = "local_dev"`, `minimum_quorum = 1`, no extra groups or protected group.
+    /// 4. No wildcard packages; package effect classes restricted to `sandbox_exec`/`read_only`/`pure`
+    ///    for `@std/agent@1`, `pure` for `@std/control@1`, and `read_only`/`pure` for all other packages.
+    /// 5. Every workflow repository is a concrete `owner/repo` slug (no wildcards/globs) and does
+    ///    not match any host-admitted repository (case-insensitively).
+    pub fn check_grant_scoped_local_dev(
+        &self,
+        local_principal: &str,
+        host_admitted_repos_lower: &BTreeSet<String>,
+    ) -> std::result::Result<(), &'static str> {
+        if self.body.principals.len() != 1 || !self.body.principals.contains_key(local_principal) {
+            return Err(
+                "grant-scoped unsafe local trust must declare only principal:afl-local-dev",
+            );
+        }
+        let expected_owners = BTreeSet::from([local_principal.to_owned()]);
+        if self.body.owners.len() != 1
+            || self.body.owners.get("local_dev") != Some(&expected_owners)
+        {
+            return Err(
+                "grant-scoped unsafe local trust must declare only owners.local_dev = [principal:afl-local-dev]",
+            );
+        }
+        if !self.body.identity_directory.is_empty()
+            || !self.body.payee_directory.is_empty()
+            || !self.body.requester_delegates.is_empty()
+            || !self.body.grants.is_empty()
+        {
+            return Err(
+                "grant-scoped unsafe local trust must not declare directories, requester delegates, or delegated grants",
+            );
+        }
+        if self.body.workflows.is_empty() {
+            return Err("grant-scoped unsafe local trust must declare at least one workflow");
+        }
+        for policy in self.body.workflows.values() {
+            if !policy.allow_self_approval
+                || policy.sole_operator.as_deref() != Some(local_principal)
+                || policy.quorum_group != "local_dev"
+                || policy.minimum_quorum != 1
+                || !policy.required_groups.is_empty()
+                || !policy.all_of_groups.is_empty()
+                || policy.protected_group.is_some()
+            {
+                return Err(
+                    "grant-scoped unsafe local trust requires sole-operator local_dev self-approval without extra approval groups",
+                );
+            }
+            if policy.repositories.is_empty() {
+                return Err("grant-scoped unsafe local trust must declare a concrete repository");
+            }
+            for repo in &policy.repositories {
+                if !is_concrete_repo_slug(repo) {
+                    return Err(
+                        "grant-scoped unsafe local trust forbids wildcard or malformed repository patterns",
+                    );
+                }
+                if host_admitted_repos_lower.contains(&repo.to_ascii_lowercase()) {
+                    return Err(
+                        "grant-scoped unsafe local trust cannot target a host-admitted repository without host allow_unsafe_local_trust = true",
+                    );
+                }
+            }
+        }
+        for (pkg, policy) in &self.body.packages {
+            if pkg.contains('*') || !policy.allowed_attestations.is_empty() {
+                return Err(
+                    "grant-scoped unsafe local trust forbids wildcard packages and attestations",
+                );
+            }
+            for effect in &policy.allowed_effect_classes {
+                let allowed = if pkg == "@std/agent@1" {
+                    matches!(
+                        effect,
+                        EffectClass::SandboxExec | EffectClass::ReadOnly | EffectClass::Pure
+                    )
+                } else if pkg == "@std/control@1" {
+                    matches!(effect, EffectClass::Pure)
+                } else {
+                    matches!(effect, EffectClass::ReadOnly | EffectClass::Pure)
+                };
+                if !allowed {
+                    return Err(
+                        "grant-scoped unsafe local trust forbids mutation or non-agent sandbox_exec effect classes",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_workflow(&self, workflow: &str) -> Result<()> {
         if !self.body.workflows.contains_key(workflow) {
             return Err(Error::Trust("workflow outside signed scope"));
@@ -533,4 +632,22 @@ pub(crate) fn verify_signature(key: &str, signature: &str, bytes: &[u8]) -> Resu
     let signature = Signature::from_slice(&signature).map_err(|_| Error::Signature)?;
     key.verify_strict(bytes, &signature)
         .map_err(|_| Error::Signature)
+}
+
+fn is_concrete_repo_slug(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if name.contains('/') {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(name)
 }

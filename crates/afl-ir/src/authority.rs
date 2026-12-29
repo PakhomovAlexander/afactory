@@ -476,7 +476,10 @@ impl<'s> Compiler<'s> {
                     _ => {}
                 }
             }
-            if !values
+            // Keep index 0 strictly as the compiler's implicit `run.started_by`
+            // sentinel so an explicit author `exclude: [run.started_by]` lands
+            // at index >= 1 and is never conflated with the implicit default.
+            if !values[1..]
                 .iter()
                 .any(|prior| prior.expression == value.expression)
             {

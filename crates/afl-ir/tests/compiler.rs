@@ -4685,3 +4685,51 @@ fn tools_release_baseline_preserves_both_pinned_linux_diagnostics() {
         assert_eq!(current["diagnostics"][0]["code"], "tools.contract_required");
     }
 }
+
+#[test]
+fn explicit_exclude_run_started_by_is_preserved_at_index_one_and_deduplicated() {
+    let compile_excludes = |exclude_clause: &str| {
+        let source = format!(
+            r#"afl 1
+workflow explicit_exclude_demo {{
+  limits {{ max_wall: 5m, max_active_wall: 30s }}
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.owners,{exclude_clause}
+    expires: 1m
+  )
+  outputs {{ ok: true }}
+}}
+"#
+        );
+        let artifact = verify(&source);
+        let decide = artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "decide" && op.path == "gate")
+            .expect("decide opcode");
+        decide.operands["authority"]["exclude"]
+            .as_array()
+            .expect("exclude array")
+            .clone()
+    };
+
+    // 1) Implicit default only: single sentinel at index 0.
+    let implicit_only = compile_excludes("");
+    assert_eq!(implicit_only.len(), 1);
+    assert_eq!(implicit_only[0]["expression"]["ref"], "run.started_by");
+
+    // 2) Explicit author `exclude: [run.started_by]` lands at index 1 (distinct from implicit index 0).
+    let explicit_once = compile_excludes("\n    exclude: [run.started_by],");
+    assert_eq!(explicit_once.len(), 2);
+    assert_eq!(explicit_once[0]["expression"]["ref"], "run.started_by");
+    assert_eq!(explicit_once[1]["expression"]["ref"], "run.started_by");
+
+    // 3) Duplicate author entries deduplicate against index >= 1 only.
+    let explicit_twice = compile_excludes("\n    exclude: [run.started_by, run.started_by],");
+    assert_eq!(explicit_twice.len(), 2);
+    assert_eq!(explicit_twice[0]["expression"]["ref"], "run.started_by");
+    assert_eq!(explicit_twice[1]["expression"]["ref"], "run.started_by");
+}

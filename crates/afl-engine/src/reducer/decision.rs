@@ -457,14 +457,14 @@ fn sole_operator_allow_self_approval_structural_decision_respects_policy_and_exp
     use crate::approval::{KeyQuorum, Proof, RunContext, TrustAnchor, VerifiedTrust};
     use crate::reducer::{Outcome, Program};
 
-    let make_trust = |allow_self_approval: bool| -> VerifiedTrust {
+    let make_trust = |allow_self_approval: bool, with_sole_operator: bool| -> VerifiedTrust {
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let public = format!(
             "ed25519:{}",
             af_contracts::hex::encode(key.verifying_key().as_bytes())
         );
         let principal = "principal:afl-local-dev";
-        let sole = if allow_self_approval {
+        let sole = if with_sole_operator {
             format!("sole_operator = \"{principal}\"\n")
         } else {
             String::new()
@@ -520,12 +520,12 @@ max_output_trust = "VerifiedOp"
         VerifiedTrust::verify(&signed, &anchor, 1_700_000_000_000).unwrap()
     };
 
-    let run_case = |source: &str, allow_self_approval: bool| -> Outcome {
+    let run_case = |source: &str, allow_self_approval: bool, with_sole_operator: bool| -> Outcome {
         let dir = tempfile::tempdir().unwrap();
         let wf = dir.path().join("workflow.afl");
         std::fs::write(&wf, source).unwrap();
         let loaded = afl_ir::package::load(&wf, afl_ir::package::LockMode::Generate).unwrap();
-        let trust = make_trust(allow_self_approval);
+        let trust = make_trust(allow_self_approval, with_sole_operator);
         let program = Program::compile_pinned(&loaded, "workflow.afl", trust.owners()).unwrap();
         let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
         let inputs = json!({});
@@ -592,19 +592,43 @@ workflow self_approval_demo {
 }
 "#;
 
+    let explicit_exclude_starter_decide = r#"afl 1
+workflow self_approval_demo {
+  limits { max_wall: 5m, max_active_wall: 30s }
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.local_dev,
+    exclude: [run.started_by],
+    expires: 1m
+  )
+  outputs { ok: true }
+}
+"#;
+
     // 1) Sole operator with allow_self_approval=true enters waiting_decision (not unsatisfiable).
     assert!(matches!(
-        run_case(default_decide, true),
+        run_case(default_decide, true, true),
         Outcome::Waiting(key) if key.step_id == "gate"
     ));
     // 2) Separation of duties (allow_self_approval=false) still escalates unsatisfiable.
     assert_eq!(
-        run_case(default_decide, false),
+        run_case(default_decide, false, false),
         Outcome::Escalated("decide_unsatisfiable_escalated".into())
     );
     // 3) Explicit author `exclude: [policy.excluded]` still excludes principal even when allow_self_approval=true.
     assert_eq!(
-        run_case(explicit_exclude_decide, true),
+        run_case(explicit_exclude_decide, true, true),
+        Outcome::Escalated("decide_unsatisfiable_escalated".into())
+    );
+    // 4) Explicit author `exclude: [run.started_by]` still excludes starter when allow_self_approval=true AND sole_operator=Some(starter).
+    assert_eq!(
+        run_case(explicit_exclude_starter_decide, true, true),
+        Outcome::Escalated("decide_unsatisfiable_escalated".into())
+    );
+    // 5) Explicit author `exclude: [run.started_by]` still excludes starter when allow_self_approval=true AND sole_operator=None.
+    assert_eq!(
+        run_case(explicit_exclude_starter_decide, true, false),
         Outcome::Escalated("decide_unsatisfiable_escalated".into())
     );
 }

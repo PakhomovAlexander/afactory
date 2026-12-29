@@ -177,6 +177,51 @@ impl Configuration {
         &self.local_repositories
     }
 
+    pub(super) fn admitted_repositories_lower(&self) -> BTreeSet<String> {
+        let mut repos = BTreeSet::new();
+        let mut insert = |repo: &str| {
+            repos.insert(repo.to_ascii_lowercase());
+        };
+        for repo in self.github_publication.keys() {
+            insert(repo);
+        }
+        for repo in self.local_repositories.keys() {
+            insert(repo);
+        }
+        for repo in &self.readonly_github_repositories {
+            insert(repo);
+        }
+        for repo in self.settlement_sources.keys() {
+            insert(repo);
+        }
+        for connector in self.connectors.values() {
+            for repo in &connector.repositories {
+                insert(repo);
+            }
+        }
+        for provider in self.providers.values() {
+            for repo in provider.repositories() {
+                insert(repo);
+            }
+        }
+        if let Some(harness) = &self.bench_harness {
+            for repo in &harness.repositories {
+                insert(repo);
+            }
+        }
+        for sub in self.codex_subscriptions.values() {
+            for repo in &sub.allowed_repositories {
+                insert(repo);
+            }
+        }
+        for agy in self.antigravity.values() {
+            for repo in &agy.allowed_repositories {
+                insert(repo);
+            }
+        }
+        repos
+    }
+
     fn clock_contract_for(
         &self,
         operation: &str,
@@ -2246,7 +2291,9 @@ fn admitted_readonly_git_root(
     pin: &LoadedPin,
     repository: &str,
 ) -> Result<Option<PathBuf>> {
-    if let Some(repo_cfg) = config.local_repositories.get(repository) {
+    if host.permits_host_sinks(pin.unsafe_local)
+        && let Some(repo_cfg) = config.local_repositories.get(repository)
+    {
         return Ok(Some(
             fs::canonicalize(repo_cfg.repository()).map_err(refused)?,
         ));
@@ -2292,21 +2339,23 @@ fn admitted_readonly_github(
         return Ok(None);
     }
     if host.bound_grant.is_some() && super::readonly_connectors::valid_repo_slug(repository) {
-        if let Some(publication) = config.github_publication.get(repository) {
-            let dir = publication.readonly_gh_config_dir().map(Path::to_path_buf);
-            let allow_ambient = dir.is_none();
-            return super::readonly_connectors::verify_admitted_gh(
-                publication.gh(),
-                dir,
-                allow_ambient,
-            )
-            .map(Some);
-        }
-        if let Some(gh) = config.readonly_github_gh.as_deref() {
-            let dir = config.readonly_github_gh_config_dir.clone();
-            let allow_ambient = dir.is_none();
-            return super::readonly_connectors::verify_admitted_gh(gh, dir, allow_ambient)
+        if host.permits_host_sinks(pin.unsafe_local) {
+            if let Some(publication) = config.github_publication.get(repository) {
+                let dir = publication.readonly_gh_config_dir().map(Path::to_path_buf);
+                let allow_ambient = dir.is_none();
+                return super::readonly_connectors::verify_admitted_gh(
+                    publication.gh(),
+                    dir,
+                    allow_ambient,
+                )
                 .map(Some);
+            }
+            if let Some(gh) = config.readonly_github_gh.as_deref() {
+                let dir = config.readonly_github_gh_config_dir.clone();
+                let allow_ambient = dir.is_none();
+                return super::readonly_connectors::verify_admitted_gh(gh, dir, allow_ambient)
+                    .map(Some);
+            }
         }
         for candidate in [Path::new("/usr/local/bin/gh"), Path::new("/usr/bin/gh")] {
             if candidate.exists() {
@@ -2396,6 +2445,10 @@ impl BoundExecution {
             }
             return Ok(());
         };
+        let host_sinks_permitted = host.permits_host_sinks(pin.unsafe_local);
+        let admitted_local_repo = host_sinks_permitted
+            .then(|| config.local_repositories.get(&run.repository))
+            .flatten();
         let mut operations = BTreeMap::new();
         let mut providers = BTreeMap::new();
         let mut clock_contracts = BTreeMap::new();
@@ -2459,12 +2512,7 @@ impl BoundExecution {
                         })?;
                     providers.insert(
                         id.into(),
-                        route.declaration(
-                            id,
-                            run,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        route.declaration(id, run, pin, admitted_local_repo)?,
                     );
                 } else if let Some(env_provider) = pin
                     .environment
@@ -2517,12 +2565,7 @@ impl BoundExecution {
                         })?;
                     providers.insert(
                         id.into(),
-                        route.declaration(
-                            id,
-                            run,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        route.declaration(id, run, pin, admitted_local_repo)?,
                     );
                 } else if pin.environment.provider(id).is_some_and(|provider| {
                     provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
@@ -2542,18 +2585,18 @@ impl BoundExecution {
                         .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
                     providers.insert(
                         id.into(),
-                        route.declaration(
-                            id,
-                            run,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        route.declaration(id, run, pin, admitted_local_repo)?,
                     );
                 } else if let Some(provider) = config
                     .providers
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
                 {
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted HTTPS provider `{id}` without host `allow_unsafe_local_trust = true`"
+                        )));
+                    }
                     if let Some(bound) =
                         host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
                         && let Some(env_provider) = pin.environment.provider(id)
@@ -2569,11 +2612,7 @@ impl BoundExecution {
                     }
                     providers.insert(
                         id.to_owned(),
-                        provider.declaration(
-                            id,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        provider.declaration(id, pin, admitted_local_repo)?,
                     );
                 }
             }
@@ -2610,6 +2649,12 @@ impl BoundExecution {
                     .get(&run.repository)
                     .filter(|registration| registration.handles(operation))
                 {
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted GitHub publication `{operation}` for `{}` without host `allow_unsafe_local_trust = true`",
+                            run.repository
+                        )));
+                    }
                     operations.insert(
                         operation.to_owned(),
                         registration.declaration(&run.repository, operation)?,
@@ -2628,6 +2673,12 @@ impl BoundExecution {
                 }
             } else if local_git::handles(operation) {
                 if let Some(repository) = config.local_repositories.get(&run.repository) {
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted local repository `{}` for `{operation}` without host `allow_unsafe_local_trust = true`",
+                            run.repository
+                        )));
+                    }
                     operations.insert(
                         operation.to_owned(),
                         repository.declaration(&run.repository, operation)?,
@@ -2639,10 +2690,13 @@ impl BoundExecution {
                     .as_ref()
                     .filter(|harness| harness.repositories.contains(&run.repository))
                 {
-                    let local_repo = config
-                        .local_repositories
-                        .get(&run.repository)
-                        .map(|repo| (run.repository.as_str(), repo));
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted benchmark harness `{operation}` without host `allow_unsafe_local_trust = true`"
+                        )));
+                    }
+                    let local_repo =
+                        admitted_local_repo.map(|repo| (run.repository.as_str(), repo));
                     operations.insert(
                         operation.to_owned(),
                         harness.declaration(operation, local_repo)?,
@@ -2653,6 +2707,11 @@ impl BoundExecution {
                 .get(operation)
                 .filter(|connector| connector.repositories.contains(&run.repository))
             {
+                if !host_sinks_permitted {
+                    return Err(refused(format!(
+                        "unsafe local trust cannot bind host-admitted connector `{operation}` without host `allow_unsafe_local_trust = true`"
+                    )));
+                }
                 operations.insert(operation.to_owned(), connector.declaration(operation)?);
             }
         }
@@ -2807,6 +2866,10 @@ impl BoundExecution {
         } else {
             None
         };
+        let host_sinks_permitted = host.permits_host_sinks(pin.unsafe_local);
+        let admitted_local_repo = host_sinks_permitted
+            .then(|| config.local_repositories.get(&run.repository))
+            .flatten();
         let bench_operations: Vec<(&str, &OperationPin)> = self
             .policy
             .operations
@@ -2819,6 +2882,11 @@ impl BoundExecution {
         let bench_harness = if bench_operations.is_empty() {
             None
         } else {
+            if !host_sinks_permitted {
+                return Err(refused(
+                    "unsafe local trust cannot open host-admitted benchmark harness without host `allow_unsafe_local_trust = true`",
+                ));
+            }
             let harness = config
                 .bench_harness
                 .as_ref()
@@ -2828,10 +2896,7 @@ impl BoundExecution {
                         bench_operations[0].0.into(),
                     ))
                 })?;
-            let local_repo = config
-                .local_repositories
-                .get(&run.repository)
-                .map(|repo| (run.repository.as_str(), repo));
+            let local_repo = admitted_local_repo.map(|repo| (run.repository.as_str(), repo));
             let mut live_pin = None;
             for (operation, pinned) in &bench_operations {
                 let live = harness.declaration(operation, local_repo)?;
@@ -2852,10 +2917,8 @@ impl BoundExecution {
             ))
         };
         let local_git = if local_operations.is_empty() {
-            let repository = config
-                .local_repositories
-                .get(&run.repository)
-                .unwrap_or_else(|| local_git::Configuration::read_only_git());
+            let repository =
+                admitted_local_repo.unwrap_or_else(|| local_git::Configuration::read_only_git());
             Some(local_git::LocalGit {
                 config: repository,
                 repository: &run.repository,
@@ -2863,6 +2926,11 @@ impl BoundExecution {
                 run: &run.run_id,
             })
         } else {
+            if !host_sinks_permitted {
+                return Err(refused(
+                    "unsafe local trust cannot open host-admitted local repository without host `allow_unsafe_local_trust = true`",
+                ));
+            }
             let repository = config
                 .local_repositories
                 .get(&run.repository)
@@ -2883,6 +2951,11 @@ impl BoundExecution {
         for (operation, pinned) in &self.policy.operations {
             if pinned.kind != DispatchKind::RemoteMutation {
                 continue;
+            }
+            if !host_sinks_permitted {
+                return Err(refused(format!(
+                    "unsafe local trust cannot open host-admitted GitHub publication `{operation}` without host `allow_unsafe_local_trust = true`"
+                )));
             }
             let registration = config
                 .github_publication
@@ -2910,6 +2983,11 @@ impl BoundExecution {
         let connectors = connector_operations
             .into_iter()
             .map(|(operation, pinned)| {
+                if !host_sinks_permitted {
+                    return Err(refused(format!(
+                        "unsafe local trust cannot open host-admitted connector `{operation}` without host `allow_unsafe_local_trust = true`"
+                    )));
+                }
                 let declaration = config
                     .connectors
                     .get(operation)
@@ -2960,12 +3038,7 @@ impl BoundExecution {
                         pin.unsafe_local,
                     )
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = route.declaration(
-                    id,
-                    run,
-                    pin,
-                    config.local_repositories.get(&run.repository),
-                )?;
+                let live = route.declaration(id, run, pin, admitted_local_repo)?;
                 if &live != pinned {
                     return Err(refused(
                         "AFL subscription route differs from the signed run",
@@ -2998,12 +3071,7 @@ impl BoundExecution {
                 let route = host
                     .resolve_antigravity(id, env_provider, wants_readonly_ws, pin.unsafe_local)
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = route.declaration(
-                    id,
-                    run,
-                    pin,
-                    config.local_repositories.get(&run.repository),
-                )?;
+                let live = route.declaration(id, run, pin, admitted_local_repo)?;
                 if &live != pinned {
                     return Err(refused("AFL Antigravity route differs from the signed run"));
                 }
@@ -3033,12 +3101,7 @@ impl BoundExecution {
                     .claude_subscriptions
                     .get(id)
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = route.declaration(
-                    id,
-                    run,
-                    pin,
-                    config.local_repositories.get(&run.repository),
-                )?;
+                let live = route.declaration(id, run, pin, admitted_local_repo)?;
                 if &live != pinned {
                     return Err(refused(
                         "AFL Claude subscription route differs from the signed run",
@@ -3064,7 +3127,12 @@ impl BoundExecution {
                     ),
                 );
             } else {
-                let repository = config.local_repositories.get(&run.repository);
+                if !host_sinks_permitted {
+                    return Err(refused(format!(
+                        "unsafe local trust cannot open host-admitted HTTPS provider `{id}` without host `allow_unsafe_local_trust = true`"
+                    )));
+                }
+                let repository = admitted_local_repo;
                 let config = config
                     .providers
                     .get(id)
@@ -3275,6 +3343,11 @@ fn bind_delegated_reads(
             }) else {
                 continue;
             };
+            if !host.permits_host_sinks(parent.unsafe_local) {
+                return Err(refused(format!(
+                    "unsafe local trust cannot bind delegated host connector `{operation}` without host `allow_unsafe_local_trust = true`"
+                )));
+            }
             if !child
                 .trust
                 .allows_workflow_operation(workflow, repository, operation)
@@ -8203,5 +8276,447 @@ protected_paths = []
         let zero = effective_run_ceiling(&config, &make_host(Some(0)));
         assert_eq!(zero.cost_microusd, 0);
         assert_eq!(zero.tokens, 500_000);
+    }
+
+    #[test]
+    fn unsafe_local_without_host_consent_cannot_bind_host_admitted_sinks() {
+        use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = State(state_dir);
+
+        let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+        let args_schema = json!({"type": "object"});
+        let result_schema = json!({"type": "object"});
+        let dummy_digest = format!("sha256:{}", "0".repeat(64));
+
+        let env_toml = r#"schema = "afl-env/1"
+
+[runtime]
+max_slew_ppm = 100500
+
+[providers.prod_api]
+backend = "codex"
+endpoint = "https://api.prod.invalid/v1/responses"
+model = "gpt-5"
+reasoning_effort = "medium"
+max_attempt_cost_usd = 0.25
+budget_enforcement = "hard"
+credential_ref = "prod://api"
+"#;
+        let env_path = root.join("env.toml");
+        fs::write(&env_path, env_toml).unwrap();
+        let policy_path = root.join("policy.toml");
+        fs::write(
+            &policy_path,
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"org/prod\"]\nallowed_metrics = [\"p99\"]\n",
+        )
+        .unwrap();
+
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(key.verifying_key().as_bytes())
+        );
+
+        let make_dev_trust = |workflow: &str, allowed_ops: &[&str], packages_toml: &str| {
+            let ops_list = allowed_ops
+                .iter()
+                .map(|op| format!("\"{op}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = format!(
+                r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+
+[principals."principal:afl-local-dev"]
+pubkey = "{pubkey}"
+
+[owners]
+local_dev = ["principal:afl-local-dev"]
+
+[workflows.{workflow}]
+repositories = ["org/prod"]
+allowed_ops = [{ops_list}]
+allow_self_approval = false
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+{packages_toml}"#
+            );
+            let preimage = VerifiedTrust::signing_bytes(&body).unwrap();
+            let proof = Proof {
+                signer: "dev".into(),
+                signature: format!(
+                    "ed25519:{}",
+                    URL_SAFE_NO_PAD.encode(key.sign(&preimage).to_bytes())
+                ),
+            };
+            let mut table: toml::Table = toml::from_str(&body).unwrap();
+            for field in ["root_signatures", "policy_admin_signatures"] {
+                table.insert(field.into(), toml::Value::try_from([&proof]).unwrap());
+            }
+            let signed = toml::to_string(&table).unwrap();
+            let quorum = || KeyQuorum {
+                threshold: 1,
+                keys: BTreeMap::from([("dev".into(), pubkey.clone())]),
+            };
+            let anchor = TrustAnchor {
+                minimum_serial: 1,
+                roots: quorum(),
+                policy_admins: quorum(),
+            };
+            let dev_doc = toml::to_string(&json!({
+                "schema": "afl/unsafe-local-trust@1",
+                "anchor": anchor,
+                "trust": signed,
+            }))
+            .unwrap();
+            let path = root.join(format!("dev-trust-{workflow}.toml"));
+            fs::write(&path, dev_doc).unwrap();
+            path
+        };
+
+        let mut host: host::Host = serde_json::from_value(json!({
+            "allow_unsafe_local_trust": false,
+            "execution": {
+                "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+                "run_ceiling": { "cost_microusd": 1000000, "tokens": 100000 },
+                "providers": {
+                    "prod_api": {
+                        "harness": {
+                            "executable": root.join("bin"),
+                            "executable_digest": dummy_digest,
+                            "authority_instance_id": "prod-api",
+                            "repositories": ["org/prod"],
+                            "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id.clone()).unwrap(),
+                            "operation": {
+                                "name": "@std/agent@1.run@1",
+                                "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                                "args_schema": args_schema,
+                                "effect_class": "inference",
+                                "max_result_bytes": 512
+                            },
+                            "result_schema": result_schema,
+                            "ceiling": { "cost_microusd": 250000, "tokens": 10000 }
+                        },
+                        "environment_digest": digest(env_toml.as_bytes()),
+                        "endpoint": {
+                            "hostname": "api.prod.invalid",
+                            "address": "127.0.0.1",
+                            "port": 443,
+                            "path": "/v1/responses"
+                        },
+                        "credential_ref": "prod://api",
+                        "minisign_secret_key": root.join("secret"),
+                        "minisign_public_key": "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+                        "max_request_bytes": 4096,
+                        "max_response_bytes": 512,
+                        "max_output_tokens": 512,
+                        "hard_cost_cap_microusd": 250000
+                    }
+                },
+                "github_publication": {
+                    "org/prod": {
+                        "branches": ["main"],
+                        "gh": "/usr/bin/gh",
+                        "git": "/usr/bin/git",
+                        "publisher_login": "af-bot",
+                        "publisher_key": pubkey,
+                        "open": {
+                            "gh_config_dir": root.join("gh-open"),
+                            "signing_key": root.join("pub.key")
+                        },
+                        "merge": {
+                            "gh_config_dir": root.join("gh-merge"),
+                            "login": "af-merger",
+                            "git_repository": root.join("repo")
+                        }
+                    }
+                },
+                "local_repositories": {
+                    "org/prod": {
+                        "repository": root.join("repo"),
+                        "git": "/usr/bin/git",
+                        "branches": ["main"],
+                        "changed_paths": ["src/lib.rs"]
+                    }
+                },
+                "bench_harness": {
+                    "executable": root.join("bench"),
+                    "executable_digest": dummy_digest,
+                    "authority_instance_id": "prod-bench",
+                    "repositories": ["org/prod"],
+                    "verifying_key": pubkey,
+                    "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id.clone()).unwrap(),
+                    "run_suite": {
+                        "name": "@af/bench@1.run_suite@1",
+                        "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                        "args_schema": args_schema,
+                        "effect_class": "sandbox_exec",
+                        "max_result_bytes": 512
+                    },
+                    "run_suite_result_schema": result_schema,
+                    "run_patch": {
+                        "name": "@af/bench@1.run_patch@1",
+                        "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                        "args_schema": args_schema,
+                        "effect_class": "sandbox_exec",
+                        "max_result_bytes": 512
+                    },
+                    "run_patch_result_schema": result_schema,
+                    "ceiling": { "cost_microusd": 0, "tokens": 0 }
+                },
+                "connectors": {
+                    "@af/github@2.fetch_issue@2": {
+                        "executable": root.join("conn"),
+                        "executable_digest": dummy_digest,
+                        "authority_instance_id": "prod-conn",
+                        "repositories": ["org/prod"],
+                        "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+                        "operation": {
+                            "name": "@af/github@2.fetch_issue@2",
+                            "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                            "args_schema": args_schema,
+                            "effect_class": "read_only",
+                            "max_result_bytes": 512
+                        },
+                        "result_schema": result_schema,
+                        "ceiling": { "cost_microusd": 0, "tokens": 0 }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        host.bound_grant = Some(crate::auth::BoundUserGrant {
+            grant_id: "grant-user".into(),
+            run_id: "run-1".into(),
+            reserved_tokens: 100_000,
+            reserved_cost_microusd: None,
+            strict_token_ceiling: false,
+            mode: crate::auth::GrantMode::All,
+            providers: vec!["*".into()],
+            repositories: Vec::new(),
+            expires_at_ms: None,
+        });
+
+        let mut permissive_loader = host::Host::default();
+        permissive_loader.allow_unsafe_local_trust = true;
+
+        let assert_refused = |workflow: &str,
+                              source: &str,
+                              allowed_ops: &[&str],
+                              packages_toml: &str,
+                              expected_fragment: &str| {
+            let wf_dir = root.join(workflow);
+            fs::create_dir_all(&wf_dir).unwrap();
+            let wf_path = wf_dir.join(format!("{workflow}.afl"));
+            fs::write(&wf_path, source).unwrap();
+            let loaded_pkg =
+                afl_ir::package::load(&wf_path, afl_ir::package::LockMode::Generate).unwrap();
+            fs::write(wf_dir.join("afl.lock"), loaded_pkg.lock_bytes()).unwrap();
+            let trust_path = make_dev_trust(workflow, allowed_ops, packages_toml);
+            let trust_bytes = fs::read_to_string(&trust_path).unwrap();
+            // Layer A independently refuses non-grant-scoped / host-repo dev trust.
+            assert!(
+                host.verify(&trust_bytes, true, 1_700_000_000_000).is_err(),
+                "Layer A must refuse {workflow} dev trust on strict host"
+            );
+            // Even if an unsafe_local pin reaches BoundExecution::bind, Layer B MUST
+            // independently refuse every host-admitted sink!
+            let pin = LoadedPin::load(
+                wf_path,
+                env_path.clone(),
+                trust_path,
+                Some(policy_path.clone()),
+                None,
+                |bytes| permissive_loader.verify(bytes, true, 1_700_000_000_000),
+            )
+            .expect("permissive test loader builds unsafe_local pin");
+            assert!(pin.unsafe_local);
+            let mut run = RunContext {
+                run_id: format!("run-{workflow}"),
+                pin_digest: format!("sha256:{}", "a".repeat(64)),
+                trust_digest: pin.trust.digest().to_owned(),
+                trust_serial: 1,
+                workflow: workflow.into(),
+                repository: "org/prod".into(),
+                inputs_digest: format!("sha256:{}", "b".repeat(64)),
+                started_by: "principal:afl-local-dev".into(),
+                on_behalf_of: "principal:afl-local-dev".into(),
+            };
+            let err = BoundExecution::bind(&state, &mut run, &pin, &host).expect_err(
+                "Layer B must refuse host sink when unsafe_local && !allow_unsafe_local_trust",
+            );
+            assert_eq!(
+                err.exit, 3,
+                "unexpected exit for {workflow}: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains(expected_fragment),
+                "expected `{expected_fragment}` for {workflow}, got: {}",
+                err.message
+            );
+        };
+
+        // 1) Host-admitted HTTPS provider refused.
+        assert_refused(
+            "https_sink",
+            r#"afl 1
+workflow https_sink {
+  limits { max_active_wall: 5m, max_wall: 10m, max_cost_usd: 1 }
+  agent a {
+    provider: env.prod_api
+    timeout: 1m
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context c { include: [], max_tokens: 512, on_overflow: fail }
+  step r = agent.run(agent: a, context: c)
+  outputs { ok: true }
+}
+"#,
+            &["@std/agent@1.run@1"],
+            r#"
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted HTTPS provider `prod_api`",
+        );
+
+        // 2) Host-admitted local_repositories refused.
+        assert_refused(
+            "git_sink",
+            r#"afl 1
+import "@af/git@1" as git
+workflow git_sink {
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step s = call git.snapshot_repo@1(repo: "org/prod", branch: "main", timeout: 1m)
+  outputs { ok: true }
+}
+"#,
+            &["@af/git@1.snapshot_repo@1"],
+            r#"
+[packages."@af/git@1"]
+allowed_ops = ["snapshot_repo"]
+allowed_effect_classes = ["read_only"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted local repository `org/prod`",
+        );
+
+        // 3) Host-admitted connector refused.
+        assert_refused(
+            "conn_sink",
+            r#"afl 1
+import "@af/github@2" as gh
+workflow conn_sink {
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step i = call gh.fetch_issue@2(repo: "org/prod", issue_number: 1, timeout: 1m)
+  outputs { ok: true }
+}
+"#,
+            &["@af/github@2.fetch_issue@2"],
+            r#"
+[packages."@af/github@2"]
+allowed_ops = ["fetch_issue"]
+allowed_effect_classes = ["read_only"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted connector `@af/github@2.fetch_issue@2`",
+        );
+
+        // 4) Host-admitted GitHub publication sink refused.
+        assert_refused(
+            "pub_sink",
+            r#"afl 1
+import "@af/git@1" as git
+workflow pub_sink {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    head: git.Sha
+    pr: Int<1..999999>
+  }
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step snap = call git.fetch_pr@1(repo: in.repo, pr_number: in.pr, head_sha: in.head, timeout: 1m)
+  step gate = decide(
+    choice: ["merge", "reject"],
+    authorized_choices: ["merge"],
+    quorum: 1 of policy.local_dev,
+    exclude: [snap.contributors, run.started_by],
+    expires: 1m,
+    bind: [in.repo, in.pr, snap.base_branch, snap.base_sha, in.head, snap.diff_digest]
+  )
+  require gate is "merge" else cancel("rejected")
+  step m = call git.merge@1(
+    repo: in.repo,
+    pr_number: in.pr,
+    base_branch: snap.base_branch,
+    base_sha: snap.base_sha,
+    head_sha: in.head,
+    diff_digest: snap.diff_digest,
+    endorse_with: gate,
+    timeout: 1m
+  )
+  outputs { ok: true }
+}
+"#,
+            &[
+                "@af/git@1.fetch_pr@1",
+                "@std/control@1.decide@1",
+                "@af/git@1.merge@1",
+            ],
+            r#"
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+max_output_trust = "VerifiedOp"
+
+[packages."@af/git@1"]
+allowed_ops = ["fetch_pr", "merge"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted GitHub publication `@af/git@1.merge@1`",
+        );
+
+        // 5) Host-admitted benchmark harness sink refused.
+        assert_refused(
+            "bench_sink",
+            r#"afl 1
+import "@af/bench@1" as bench
+workflow bench_sink {
+  policy { allowed_metrics: List<Identifier> }
+  inputs { metric: Identifier within policy.allowed_metrics }
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step b = call bench.run_suite@1(
+    repo_ref: "org/prod",
+    branch: "main",
+    metric: in.metric,
+    timeout: 1m
+  ) with approval(policy.local_dev, quorum: 1, expires: 1m)
+  outputs { ok: true }
+}
+"#,
+            &["@af/bench@1.run_suite@1"],
+            r#"
+[packages."@af/bench@1"]
+allowed_ops = ["run_suite"]
+allowed_effect_classes = ["sandbox_exec"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted benchmark harness `@af/bench@1.run_suite@1`",
+        );
     }
 }

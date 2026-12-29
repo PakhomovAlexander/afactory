@@ -582,6 +582,10 @@ impl Configuration {
         self.harness.repositories.contains(repository)
     }
 
+    pub(super) fn repositories(&self) -> &std::collections::BTreeSet<String> {
+        &self.harness.repositories
+    }
+
     pub(super) fn declaration(
         &self,
         id: &str,

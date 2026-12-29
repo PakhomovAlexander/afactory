@@ -275,6 +275,36 @@ impl Host {
             .ok_or_else(|| refused("the host has no principal for this effective user"))
     }
 
+    pub(super) fn permits_host_sinks(&self, unsafe_local: bool) -> bool {
+        !unsafe_local || self.allow_unsafe_local_trust
+    }
+
+    fn admitted_repositories_lower(&self) -> BTreeSet<String> {
+        let mut repos = self
+            .execution
+            .as_ref()
+            .map(super::execution::Configuration::admitted_repositories_lower)
+            .unwrap_or_default();
+        for profile in &self.system_profiles {
+            for repo in &profile.allowed_repositories {
+                repos.insert(repo.to_ascii_lowercase());
+            }
+        }
+        repos
+    }
+
+    fn verify_dev_trust(&self, value: toml::Table, now: i64) -> Result<(VerifiedTrust, bool)> {
+        let dev: DevTrust = value.try_into().map_err(refused)?;
+        let verified = VerifiedTrust::verify(&dev.trust, &dev.anchor, now)
+            .map_err(trust_verification_failure)?;
+        if !self.allow_unsafe_local_trust {
+            verified
+                .check_grant_scoped_local_dev(DEV_PRINCIPAL, &self.admitted_repositories_lower())
+                .map_err(refused)?;
+        }
+        Ok((verified, true))
+    }
+
     pub(super) fn verify(
         &self,
         bytes: &str,
@@ -288,12 +318,7 @@ impl Host {
                     "unsafe local trust requires host admission and --allow-unsafe-local-trust (or a grant-bound `af lang run`)",
                 ));
             }
-            let dev: DevTrust = value.try_into().map_err(refused)?;
-            return Ok((
-                VerifiedTrust::verify(&dev.trust, &dev.anchor, now)
-                    .map_err(trust_verification_failure)?,
-                true,
-            ));
+            return self.verify_dev_trust(value, now);
         }
         let anchor = self
             .anchor
@@ -307,9 +332,12 @@ impl Host {
 
     /// Verify a trust document solely for preflight owner extraction in `af lang run`
     /// before user-grant reservation runs. Production `afl-trust/1` documents still
-    /// verify against the host anchor; `afl/unsafe-local-trust@1` is only accepted when
-    /// the caller opted into a grant-bound local run (or host policy permits dev trust),
-    /// and execution admission still enforces `Self::verify` after grant reservation.
+    /// verify against the host anchor; when `allow_unsafe_local_trust = false`,
+    /// `afl/unsafe-local-trust@1` requires a grant-bound local run AND must satisfy all
+    /// `check_grant_scoped_local_dev` invariants (sole `principal:afl-local-dev`,
+    /// `allow_self_approval = true`, read-only/pure/agent-only effects, concrete repo
+    /// disjoint from all host-admitted repositories). Execution admission still enforces
+    /// `Self::verify` after grant reservation.
     pub(super) fn verify_for_preflight(
         &self,
         bytes: &str,
@@ -323,12 +351,7 @@ impl Host {
                     "unsafe local trust requires host admission and --allow-unsafe-local-trust (or a grant-bound `af lang run`)",
                 ));
             }
-            let dev: DevTrust = value.try_into().map_err(refused)?;
-            return Ok((
-                VerifiedTrust::verify(&dev.trust, &dev.anchor, now)
-                    .map_err(trust_verification_failure)?,
-                true,
-            ));
+            return self.verify_dev_trust(value, now);
         }
         self.verify(bytes, false, now)
     }
@@ -760,5 +783,343 @@ mod tests {
             .resolve_codex_subscription("test", &codex_env, false, true)
             .unwrap();
         assert!(codex_cfg.allow_user_home);
+    }
+
+    #[test]
+    fn grant_scoped_dev_trust_enforces_all_five_invariants_in_preflight_and_verify() {
+        let now_ms = 1_700_000_000_000;
+        let dev_key = SigningKey::from_bytes(&[13u8; 32]);
+        let dev_pub = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(dev_key.verifying_key().as_bytes())
+        );
+
+        let sign_dev_trust = |body: &str| -> String {
+            let preimage = VerifiedTrust::signing_bytes(body).unwrap();
+            let proof = Proof {
+                signer: "local-dev".into(),
+                signature: format!(
+                    "ed25519:{}",
+                    URL_SAFE_NO_PAD.encode(dev_key.sign(&preimage).to_bytes())
+                ),
+            };
+            let mut table: toml::Table = toml::from_str(body).unwrap();
+            for field in ["root_signatures", "policy_admin_signatures"] {
+                table.insert(field.into(), toml::Value::try_from([&proof]).unwrap());
+            }
+            let signed = toml::to_string(&table).unwrap();
+            let quorum = || KeyQuorum {
+                threshold: 1,
+                keys: BTreeMap::from([("local-dev".into(), dev_pub.clone())]),
+            };
+            let dev = DevTrust {
+                schema: DEV_SCHEMA.into(),
+                anchor: TrustAnchor {
+                    minimum_serial: 1,
+                    roots: quorum(),
+                    policy_admins: quorum(),
+                },
+                trust: signed,
+            };
+            toml::to_string(&dev).unwrap()
+        };
+
+        let root_key = SigningKey::from_bytes(&[9u8; 32]);
+        let root_pub = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(root_key.verifying_key().as_bytes())
+        );
+        let root_quorum = || KeyQuorum {
+            threshold: 1,
+            keys: BTreeMap::from([("prod-root".into(), root_pub.clone())]),
+        };
+        let grant = crate::auth::BoundUserGrant {
+            grant_id: "grant-user".into(),
+            run_id: "run-1".into(),
+            reserved_tokens: 1_000,
+            reserved_cost_microusd: None,
+            strict_token_ceiling: false,
+            mode: crate::auth::GrantMode::All,
+            providers: vec!["*".into()],
+            repositories: Vec::new(),
+            expires_at_ms: None,
+        };
+
+        let exec: super::super::execution::Configuration = serde_json::from_value(json!({
+            "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+            "run_ceiling": { "cost_microusd": 0, "tokens": 20000000 },
+            "readonly_github_repositories": ["PakhomovAlexander/afactory"]
+        }))
+        .unwrap();
+        let strict_host = Host {
+            allow_unsafe_local_trust: false,
+            anchor: Some(TrustAnchor {
+                minimum_serial: 1,
+                roots: root_quorum(),
+                policy_admins: root_quorum(),
+            }),
+            execution: Some(exec),
+            bound_grant: Some(grant),
+            ..Host::default()
+        };
+
+        let assert_both_refused = |doc: &str, expected: &str, label: &str| {
+            let Err(pre_err) = strict_host.verify_for_preflight(doc, true, now_ms) else {
+                panic!("{label}: expected preflight refusal");
+            };
+            assert_eq!(pre_err.exit, 3, "{label}: {}", pre_err.message);
+            assert!(
+                pre_err.message.contains(expected),
+                "{label} preflight expected `{expected}`, got: {}",
+                pre_err.message
+            );
+            let Err(ver_err) = strict_host.verify(doc, true, now_ms) else {
+                panic!("{label}: expected verify refusal");
+            };
+            assert_eq!(ver_err.exit, 3, "{label}: {}", ver_err.message);
+            assert!(
+                ver_err.message.contains(expected),
+                "{label} verify expected `{expected}`, got: {}",
+                ver_err.message
+            );
+        };
+
+        // 0) Valid strictly-scoped local-dev trust (matches GA-20 T03/T06b & synthesize_scoped_trust)
+        let valid_doc = sign_dev_trust(&format!(
+            r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+
+[principals."{DEV_PRINCIPAL}"]
+pubkey = "{dev_pub}"
+
+[owners]
+local_dev = ["{DEV_PRINCIPAL}"]
+
+[workflows.local_demo]
+repositories = ["local/dev"]
+allowed_ops = ["@std/agent@1.run@1", "@std/control@1.decide@1"]
+allow_self_approval = true
+sole_operator = "{DEV_PRINCIPAL}"
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+max_output_trust = "VerifiedOp"
+
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+max_output_trust = "VerifiedOp"
+"#
+        ));
+        // Without grant opt-in / bound_grant, MUST still fail closed!
+        let no_grant_host = Host {
+            allow_unsafe_local_trust: false,
+            anchor: strict_host.anchor.as_ref().map(|_| TrustAnchor {
+                minimum_serial: 1,
+                roots: root_quorum(),
+                policy_admins: root_quorum(),
+            }),
+            ..Host::default()
+        };
+        assert!(
+            no_grant_host
+                .verify_for_preflight(&valid_doc, false, now_ms)
+                .is_err()
+        );
+        assert!(no_grant_host.verify(&valid_doc, true, now_ms).is_err());
+        // With grant opt-in / bound_grant, strictly-scoped local-dev trust succeeds!
+        let (_, pre_unsafe) = strict_host
+            .verify_for_preflight(&valid_doc, true, now_ms)
+            .expect("strictly-scoped local/dev trust should pass preflight with grant");
+        assert!(pre_unsafe);
+        let (_, ver_unsafe) = strict_host
+            .verify(&valid_doc, true, now_ms)
+            .expect("strictly-scoped local/dev trust should pass verify with grant");
+        assert!(ver_unsafe);
+
+        // 1) Invariant 1: Forged reviewer principal refused.
+        let fake_key = SigningKey::from_bytes(&[17u8; 32]);
+        let fake_pub = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(fake_key.verifying_key().as_bytes())
+        );
+        let forged_principal = sign_dev_trust(&format!(
+            r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+packages = {{}}
+
+[principals."{DEV_PRINCIPAL}"]
+pubkey = "{dev_pub}"
+
+[principals."principal:fake-reviewer"]
+pubkey = "{fake_pub}"
+
+[owners]
+local_dev = ["{DEV_PRINCIPAL}"]
+
+[workflows.local_demo]
+repositories = ["local/dev"]
+allowed_ops = ["structural"]
+allow_self_approval = true
+sole_operator = "{DEV_PRINCIPAL}"
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+        ));
+        assert_both_refused(
+            &forged_principal,
+            "principal:afl-local-dev",
+            "forged_principal",
+        );
+
+        // 2) Invariant 3: `allow_self_approval = false` refused.
+        let no_self_approval = sign_dev_trust(&format!(
+            r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+packages = {{}}
+
+[principals."{DEV_PRINCIPAL}"]
+pubkey = "{dev_pub}"
+
+[owners]
+local_dev = ["{DEV_PRINCIPAL}"]
+
+[workflows.local_demo]
+repositories = ["local/dev"]
+allowed_ops = ["structural"]
+allow_self_approval = false
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+        ));
+        assert_both_refused(
+            &no_self_approval,
+            "sole-operator local_dev self-approval",
+            "allow_self_approval_false",
+        );
+
+        // 3) Invariant 4: Mutation & non-agent sandbox_exec & wildcard packages refused.
+        for (label, pkg, eff) in [
+            (
+                "reconcilable_mutation",
+                "@af/github@2",
+                "reconcilable_mutation",
+            ),
+            ("cas_mutation", "@af/ledger@1", "cas_mutation"),
+            ("non_agent_sandbox", "@std/exec@1", "sandbox_exec"),
+            ("wildcard_pkg", "@std/*", "sandbox_exec"),
+        ] {
+            let mut_doc = sign_dev_trust(&format!(
+                r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+
+[principals."{DEV_PRINCIPAL}"]
+pubkey = "{dev_pub}"
+
+[owners]
+local_dev = ["{DEV_PRINCIPAL}"]
+
+[workflows.local_demo]
+repositories = ["local/dev"]
+allowed_ops = ["structural"]
+allow_self_approval = true
+sole_operator = "{DEV_PRINCIPAL}"
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[packages."{pkg}"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["{eff}"]
+max_output_trust = "VerifiedOp"
+"#
+            ));
+            let expected = if pkg.contains('*') {
+                "wildcard packages"
+            } else {
+                "forbids mutation or non-agent sandbox_exec"
+            };
+            assert_both_refused(&mut_doc, expected, label);
+        }
+
+        // 4) Invariant 5: Host-admitted repo (exact & case-variant) and wildcards refused.
+        for (label, repo, expected) in [
+            (
+                "exact_host_repo",
+                "PakhomovAlexander/afactory",
+                "host-admitted repository",
+            ),
+            (
+                "lowercase_host_repo",
+                "pakhomovalexander/afactory",
+                "host-admitted repository",
+            ),
+            ("wildcard_repo", "*/*", "wildcard or malformed repository"),
+            (
+                "prefix_glob_repo",
+                "Pakhomov*/*",
+                "wildcard or malformed repository",
+            ),
+            (
+                "traversal_repo",
+                "../afactory",
+                "wildcard or malformed repository",
+            ),
+        ] {
+            let repo_doc = sign_dev_trust(&format!(
+                r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+packages = {{}}
+
+[principals."{DEV_PRINCIPAL}"]
+pubkey = "{dev_pub}"
+
+[owners]
+local_dev = ["{DEV_PRINCIPAL}"]
+
+[workflows.local_demo]
+repositories = ["{repo}"]
+allowed_ops = ["structural"]
+allow_self_approval = true
+sole_operator = "{DEV_PRINCIPAL}"
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+            ));
+            assert_both_refused(&repo_doc, expected, label);
+        }
+
+        // 5) Root-consented `allow_unsafe_local_trust = true` permits custom dev trust with opt-in.
+        let root_opted_in = Host {
+            allow_unsafe_local_trust: true,
+            anchor: Some(TrustAnchor {
+                minimum_serial: 1,
+                roots: root_quorum(),
+                policy_admins: root_quorum(),
+            }),
+            ..Host::default()
+        };
+        assert!(
+            root_opted_in
+                .verify(&no_self_approval, true, now_ms)
+                .is_ok()
+        );
     }
 }
