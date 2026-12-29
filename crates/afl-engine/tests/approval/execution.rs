@@ -340,7 +340,13 @@ impl Host for TestHost<'_> {
         if self.mode == "pending" {
             return Ok(None);
         }
-        let choice = if self.mode == "deny" { "no" } else { "ok" };
+        let inline = prepared.choices().contains("approve");
+        let choice = match (self.mode, inline) {
+            ("deny", false) => "no",
+            ("deny", true) => "reject",
+            (_, false) => "ok",
+            (_, true) => "approve",
+        };
         Ok(Some(DecisionResponse {
             choice: choice.into(),
             receipt: signed(prepared, choice, |bytes| {
@@ -2112,6 +2118,67 @@ fn decision_requested_hook_precedes_bound_pending_decision() {
         fs::read_to_string(path.join("notification")).unwrap(),
         notification
     );
+}
+
+#[test]
+fn inline_approval_precedes_the_call_start_hook() {
+    let approve_start = "  step approve = decide(";
+    let approve_end = "  step tag = call ";
+    let (before, rest) = REMOTE_SOURCE.split_once(approve_start).unwrap();
+    let (_, tag) = rest.split_once(approve_end).unwrap();
+    let source = format!(
+        "{before}  hook started on_step_start(target: tag) for tag_release {{\n    let marker = true\n  }}\n  \
+         hook asked on_step_start() for tag_release {{\n    let marker = true\n  }}\n\
+         {approve_end}{tag}"
+    )
+    .replace(
+        "endorse_with: approve, timeout: 1m)",
+        "timeout: 1m) with approval(policy.maintainers, quorum: 1, expires: 2m)",
+    );
+    let started = FrameKey::new("fk1:tag/$on_step_start/$hook/started/marker").unwrap();
+    let asked = FrameKey::new("fk1:tag/approval/$on_step_start/$hook/asked/marker").unwrap();
+    let policy = pin(REMOTE, 2);
+    for mode in ["approve", "deny"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let (program, mut store) = setup(path, &source, REMOTE, &policy);
+        let waiting = TestHost::new(path, &policy, "pending");
+        for _ in 0..2 {
+            let outcome = execute(&program, &mut store, &waiting, REMOTE).unwrap();
+            assert!(matches!(outcome, RunOutcome::Waiting(_)), "{outcome:?}");
+            assert!(store.checkpoint("run_reference", &asked).unwrap().is_some());
+            assert!(
+                store
+                    .checkpoint("run_reference", &started)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let host = TestHost::new(path, &policy, mode);
+        // The second execution replays the recorded call and must agree.
+        for _ in 0..2 {
+            let outcome = execute(&program, &mut store, &host, REMOTE).unwrap();
+            let approved = mode == "approve";
+            assert_eq!(
+                matches!(outcome, RunOutcome::Succeeded(_)),
+                approved,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                matches!(outcome, RunOutcome::Cancelled(_)),
+                !approved,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                store
+                    .checkpoint("run_reference", &started)
+                    .unwrap()
+                    .is_some(),
+                approved
+            );
+            assert_remote(path, usize::from(approved), approved);
+        }
+    }
 }
 
 #[test]

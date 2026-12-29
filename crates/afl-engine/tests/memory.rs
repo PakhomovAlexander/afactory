@@ -186,9 +186,7 @@ workflow invalid_memory_cleanup {
     let result = program.start(&mut store, run_id, &empty, &empty);
     assert!(matches!(
         result,
-        Err(Error::Store(StorageError::Invalid(
-            "memory cas_put idempotency key"
-        )))
+        Err(Error::Invalid("memory idempotency key"))
     ));
     let scope = MemoryScopeKey::for_run(run_id).unwrap();
     let witness = store

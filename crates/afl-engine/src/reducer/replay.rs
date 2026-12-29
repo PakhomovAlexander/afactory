@@ -9,8 +9,10 @@ use serde_json::Value;
 use super::{
     Checkpoint, Cleanup, Control, DrainHook, Error, Obligation, Program, Reducer, Result,
     RunBinding, State, Step, check_teardown_registration, decision_request_trigger,
+    effects::inline_approval,
     execution::{AdmittedExecution, ExecutionPolicy},
-    record_teardown_failure, terminal_kind,
+    is_step_hook_event, read_step_hook_filter, record_teardown_failure, step_hook_in_scope,
+    terminal_kind,
 };
 use crate::{
     approval, publication,
@@ -20,7 +22,7 @@ use crate::{
 };
 
 pub(crate) const VERIFY_GOAL: &str = "@af/review@1.verify_goal@1";
-const REACHED_CALL: &str = "completed the source call binding replay";
+pub(super) const REACHED_CALL: &str = "completed the source call binding replay";
 const UNREACHED_DECISION_HOOK: &str = "source decision hook was not reached during binding replay";
 
 /// Original execution inputs, policy, environment and owner groups authenticated
@@ -41,8 +43,51 @@ pub(super) struct BindingReplay<'a> {
     pub(super) obligations: RefCell<Vec<Obligation>>,
     pub(super) drain_hooks: RefCell<Vec<DrainHook>>,
     pub(super) cleanups: RefCell<Vec<Cleanup>>,
-    pub(super) hooks: RefCell<Vec<(String, State)>>,
+    pub(super) hooks: RefCell<Vec<(String, String, State)>>,
     pub(super) arguments: RefCell<Option<Value>>,
+}
+
+impl BindingReplay<'_> {
+    fn supports_step_hook(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        frame: &FrameKey,
+        event: &str,
+    ) -> Result<bool> {
+        let run_id = &self.source.binding.run.run_id;
+        if step.opcode == "call"
+            && let Some(approval) = inline_approval(ops, step)
+        {
+            let Some(bytes) = self
+                .store
+                .checkpoint(run_id, &state.frame(approval.path)?)?
+            else {
+                return Ok(false);
+            };
+            if !matches!(Checkpoint::decode(&bytes)?.control, Control::Bind(value) if value["choice"] == "approve")
+            {
+                return Ok(false);
+            }
+        }
+        if event == "on_step_start" {
+            return Ok(true);
+        }
+        if let Some(bytes) = self.store.checkpoint(run_id, frame)? {
+            return Ok(event == "on_step_complete"
+                && !matches!(
+                    Checkpoint::decode(&bytes)?.control,
+                    Control::Cancelled(_) | Control::Escalated(_)
+                ));
+        }
+        let completed = step.opcode == "call"
+            && self.effects.iter().any(|effect| {
+                &effect.request.frame == frame && matches!(effect.state, EffectState::Completed(_))
+            });
+        // The error phase also needs an occurrence checkpoint from the live reducer.
+        Ok(completed == (event == "on_step_complete"))
+    }
 }
 
 impl BindingReplay<'_> {
@@ -178,6 +223,10 @@ impl Reducer<'_> {
             terminal => terminal,
         };
         let replay = self.replay.as_ref().expect("binding replay");
+        replay
+            .hooks
+            .borrow_mut()
+            .retain(|(_, event, _)| !is_step_hook_event(event));
         let mut first_failure = None;
         let drain_frame = FrameKey::new("fk1:$drain")?;
         let kind = terminal_kind(&terminal);
@@ -313,24 +362,95 @@ impl Reducer<'_> {
         // Descend only into containers that can enclose the exact runtime frame.
         let mut searched_decision_hook = false;
         if let Some(tail) = target.strip_prefix(frame.as_str()) {
-            if decision_request_trigger(step.opcode, step.operands)
-                && let Some(body) = tail.strip_prefix("/$hook/")
-            {
-                let step_id = step.path.rsplit('/').next().expect("decision path");
+            let hook = tail.split_once("/$hook/").and_then(|(suffix, body)| {
+                if suffix.is_empty() && decision_request_trigger(step.opcode, step.operands) {
+                    return Some(("on_decision_requested", body));
+                }
+                let event = suffix.strip_prefix("/$")?;
+                (step.is_step()
+                    && state.hook_trigger.is_none()
+                    && state.decision_hook.is_none()
+                    && is_step_hook_event(event))
+                .then_some((event, body))
+            });
+            if let Some((event, body)) = hook {
+                let step_id = step.path.rsplit('/').next().expect("step path");
+                let decision = event == "on_decision_requested";
+                if !decision && !replay.supports_step_hook(ops, step, state, frame, event)? {
+                    return Err(Error::Invalid("source step hook phase"));
+                }
                 let obligation_start = replay.obligations.borrow().len();
                 let hooks = replay.hooks.borrow().clone();
-                for (path, captured) in hooks {
+                for (path, kind, mut captured) in hooks {
+                    if kind != event {
+                        continue;
+                    }
                     let registration = captured.frame(&path)?;
+                    if !decision && !step_hook_in_scope(&registration, frame) {
+                        continue;
+                    }
                     let prefix = registration
                         .as_str()
                         .strip_prefix("fk1:")
                         .expect("frame key");
-                    if body
+                    let contains_call = body
                         .strip_prefix(prefix)
-                        .is_some_and(|tail| tail.starts_with('/'))
-                    {
-                        self.decision_hook(ops, &path, captured, frame, step_id, &mut None)?;
+                        .is_some_and(|tail| tail.starts_with('/'));
+                    if !decision || contains_call {
+                        if decision {
+                            self.decision_hook(ops, &path, captured, frame, step_id, &mut None)?;
+                        } else {
+                            let hook = ops
+                                .iter()
+                                .find(|op| op.path == path && op.opcode == "hook")
+                                .ok_or(Error::Invalid("registered step hook"))?;
+                            if !hook.operands["target"].is_null()
+                                && hook.operands["target"] != step_id
+                            {
+                                continue;
+                            }
+                            captured.hook_trigger =
+                                Some(FrameKey::new(format!("{}/${event}", frame.as_str()))?);
+                            let run_id = &replay.source.binding.run.run_id;
+                            if !hook.operands["filter"].is_null() {
+                                let filter = captured.frame(&format!("{path}/$filter"))?;
+                                let bytes = replay
+                                    .store
+                                    .checkpoint(run_id, &filter)?
+                                    .ok_or(Error::Invalid("missing step hook filter checkpoint"))?;
+                                if !read_step_hook_filter(&bytes)? {
+                                    if contains_call {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if event == "on_error" {
+                                let evidence = captured.frame(&format!("{path}/$error"))?;
+                                if replay.store.checkpoint(run_id, &evidence)?.as_deref()
+                                    != Some(b"true")
+                                {
+                                    return Err(Error::Invalid(
+                                        "missing step hook error checkpoint",
+                                    ));
+                                }
+                            }
+                            captured.inherit_settlement(state);
+                            match self.block(ops, &path, &mut captured, &mut None)? {
+                                Control::Next => {}
+                                Control::Cancelled(_) | Control::Escalated(_) => break,
+                                _ => return Err(Error::Invalid("step hook exit")),
+                            }
+                        }
                     }
+                    if !decision && contains_call {
+                        break;
+                    }
+                }
+                if !decision {
+                    return Err(Error::Invalid(
+                        "source step hook was not reached during binding replay",
+                    ));
                 }
                 // The decision checkpoint restores its registrations in teardown order.
                 let registered_target = replay
@@ -406,6 +526,51 @@ impl Reducer<'_> {
         }
         Ok(None)
     }
+
+    pub(super) fn replay_exhaust_hooks(
+        &self,
+        replay: &BindingReplay<'_>,
+        ops: &[Step<'_>],
+        path: &str,
+        state: &State,
+        trigger: &FrameKey,
+    ) -> Result<()> {
+        let prefix = format!("{}/$hook/", trigger.as_str());
+        if !replay.target.frame.as_str().starts_with(&prefix) {
+            return Ok(());
+        }
+        let target = path.rsplit('/').next().expect("revise path");
+        let hooks = replay.hooks.borrow().clone();
+        for (path, kind, mut captured) in hooks
+            .into_iter()
+            .chain(Self::forward_exhaust_hooks(ops, path, state))
+        {
+            if kind != "on_exhaust" {
+                continue;
+            }
+            let hook = ops
+                .iter()
+                .find(|op| op.path == path && op.opcode == "hook")
+                .ok_or(Error::Invalid("registered exhaustion hook"))?;
+            if !hook.operands["target"].is_null() && hook.operands["target"] != target {
+                continue;
+            }
+            captured.path.clone_from(&path);
+            if !hook.operands["filter"].is_null()
+                && !self.hook_matches(ops, &path, &captured, target)?
+            {
+                continue;
+            }
+            captured.hook_trigger = Some(trigger.clone());
+            captured.inherit_settlement(state);
+            match self.block(ops, &path, &mut captured, &mut None)? {
+                Control::Next => {}
+                _ => return Err(Error::Invalid("event hook exit")),
+            }
+        }
+        Ok(())
+    }
+
     fn replay_call(
         &self,
         replay: &BindingReplay<'_>,
@@ -530,6 +695,7 @@ signature = "ed25519:{signature}"
         Cleanups,
         Settlement,
         ExpiredDecision,
+        ExpiredHook,
     }
 
     #[test]
@@ -892,6 +1058,11 @@ signature = "ed25519:{signature}"
         }
     }
 
+    #[test]
+    fn binding_replay_rejects_a_root_step_hook_effect_during_cleanup() {
+        check_binding_replay(BindingReplayCase::ExpiredHook);
+    }
+
     fn check_binding_replay(case: BindingReplayCase) {
         let with_cleanups = matches!(
             case,
@@ -899,6 +1070,7 @@ signature = "ed25519:{signature}"
         );
         let with_obligations = matches!(case, BindingReplayCase::Settlement);
         let expired_decision = matches!(case, BindingReplayCase::ExpiredDecision);
+        let expired_hook = matches!(case, BindingReplayCase::ExpiredHook);
         let source_afl = r#"afl 1
 import "@std/notify@1" as notify
 
@@ -968,6 +1140,27 @@ workflow fold_replay {
                 .unwrap();
                 ir.opcodes.extend(declarations);
             }
+        }
+        if expired_hook {
+            let index = ir
+                .opcodes
+                .iter()
+                .position(|op| op.path == "total/ping")
+                .unwrap();
+            let mut call = ir.opcodes.remove(index);
+            call.path = "starting/ping".into();
+            call.operands["args"]["message"]["expression"] = json!({"literal": "b"});
+            ir.opcodes = serde_json::from_value(json!([
+                {"path": "starting", "op": "hook", "operands": {
+                    "event": "on_step_start", "target": "read", "workflow": "fold_replay"
+                }},
+                call,
+                {"path": "finish", "op": "cleanup", "operands": {"on": "always"}},
+                {"path": "finish/read", "op": "branch", "operands": {
+                    "subject": {"expression": {"literal": true}}, "arms": []
+                }}
+            ]))
+            .unwrap();
         }
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::create(dir.path().join("fold_replay.sqlite")).unwrap();
@@ -1149,7 +1342,9 @@ workflow fold_replay {
                 .unwrap();
         }
 
-        let target_frame = FrameKey::new(if expired_decision {
+        let target_frame = FrameKey::new(if expired_hook {
+            "fk1:finish/read/$on_step_start/$hook/starting/ping"
+        } else if expired_decision {
             "fk1:gate/$hook/requested/finish/ping"
         } else if with_cleanups {
             "fk1:finish/ping"
@@ -1209,11 +1404,26 @@ workflow fold_replay {
                 obligations: RefCell::new(Vec::new()),
                 drain_hooks: RefCell::new(Vec::new()),
                 cleanups: RefCell::new(Vec::new()),
-                hooks: RefCell::new(Vec::new()),
+                hooks: RefCell::new(if expired_hook {
+                    // Exercise teardown with a registration already present at root entry.
+                    vec![("starting".into(), "on_step_start".into(), state.clone())]
+                } else {
+                    Vec::new()
+                }),
                 arguments: RefCell::new(None),
             }),
         };
-        reducer.replay_to_consumer(&ops, &mut state).unwrap();
+        let result = reducer.replay_to_consumer(&ops, &mut state);
+        if expired_hook {
+            assert!(matches!(
+                result,
+                Err(Error::Invalid(
+                    "source step hook was not reached during binding replay"
+                ))
+            ));
+            return;
+        }
+        result.unwrap();
         if with_obligations {
             assert!(
                 state

@@ -51,6 +51,8 @@ pub(crate) fn check_pin(pin: &str, bytes: &[u8], ir: &Ir) -> super::Result<()> {
         return Err(invalid());
     }
     crate::reducer::check_cleanup_placement(ir)
+        .map_err(|error| MigrationError::PinIncompatible(error.to_string()))?;
+    crate::reducer::check_supported_budget_threshold(ir)
         .map_err(|error| MigrationError::PinIncompatible(error.to_string()))
 }
 
@@ -145,6 +147,48 @@ mod tests {
             assert_eq!(result.is_err(), refused, "{container}: {result:?}");
             if let Err(error) = result {
                 assert!(error.to_string().contains("cleanup"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pinned_program_with_on_budget_threshold_is_refused() {
+        for (label, opcode, refused) in [
+            (
+                "on_budget_threshold hook",
+                json!({"path": "h", "op": "hook", "operands": {"event": "on_budget_threshold"}}),
+                true,
+            ),
+            (
+                "$budget_pause decide",
+                json!({"path": "example/$budget_pause", "op": "decide", "operands": {}}),
+                true,
+            ),
+            (
+                "on_step_start hook",
+                json!({"path": "h", "op": "hook", "operands": {"event": "on_step_start"}}),
+                false,
+            ),
+        ] {
+            let mut ir: Ir = serde_json::from_value(json!({
+                "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "example",
+                "ir_digest": "", "inputs": [], "outputs": [], "edges": [],
+                "opcodes": [opcode],
+                "opt_mode": "none"
+            }))
+            .unwrap();
+            ir.ir_digest = hash(&serde_json::to_vec(&ir).unwrap());
+            let bytes = serde_json::to_vec(&json!({
+                "schema": "afl/structural-run@1", "ir_digest": ir.ir_digest
+            }))
+            .unwrap();
+            let result = check_pin(&hash(&bytes), &bytes, &ir);
+            assert_eq!(result.is_err(), refused, "{label}: {result:?}");
+            if let Err(error) = result {
+                assert!(
+                    error.to_string().contains("on_budget_threshold"),
+                    "{label}: {error}"
+                );
             }
         }
     }

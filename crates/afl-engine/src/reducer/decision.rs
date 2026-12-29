@@ -207,16 +207,7 @@ impl Reducer<'_> {
         step_id: &str,
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<()> {
-        let hook = ops
-            .iter()
-            .find(|op| op.path == path)
-            .ok_or(Error::Invalid("registered hook"))?;
-        let args = hook.operands;
-        if args["target"]
-            .as_str()
-            .is_some_and(|target| target != step_id)
-            || !args["filter"].is_null() && self.eval(&args["filter"], &captured)? != true
-        {
+        if !self.hook_matches(ops, path, &captured, step_id)? {
             return Ok(());
         }
         captured.decision_hook = Some((path.into(), frame.clone()));
@@ -227,6 +218,24 @@ impl Reducer<'_> {
             return Err(Error::Invalid("decision hook exit"));
         }
         Ok(())
+    }
+
+    pub(super) fn hook_matches(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        captured: &State,
+        step_id: &str,
+    ) -> Result<bool> {
+        let hook = ops
+            .iter()
+            .find(|op| op.path == path)
+            .ok_or(Error::Invalid("registered hook"))?;
+        let args = hook.operands;
+        Ok(args["target"]
+            .as_str()
+            .is_none_or(|target| target == step_id)
+            && (args["filter"].is_null() || self.eval(&args["filter"], captured)? == true))
     }
 }
 

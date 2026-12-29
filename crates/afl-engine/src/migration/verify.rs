@@ -10,9 +10,10 @@ use serde_json::Value;
 use super::MigrationError;
 use crate::publication::{self, GateEvidence};
 use crate::reducer::{
-    BODY_FAILURE_FRAME, MigrationBindings, SourceExecution, VERIFY_GOAL, call_checkpoint,
+    BODY_FAILURE_FRAME, MigrationBindings, SourceExecution, Step, VERIFY_GOAL, call_checkpoint,
     check_call_checkpoint, check_structural_checkpoint, completed_call_value,
-    decision_request_trigger, is_teardown_failure_frame, read_call_checkpoint,
+    decision_request_trigger, is_step_hook_event, is_teardown_failure_frame, read_call_checkpoint,
+    read_step_hook_filter,
 };
 
 use crate::storage::{CutoverState, EffectState, FrameKey, RunFenceStatus, Store};
@@ -384,9 +385,12 @@ fn verify_with_target(
     let mut ordinary_checkpoints = BTreeMap::new();
     let mut review_results = BTreeMap::new();
     let mut seen_completed = BTreeSet::new();
-    let in_prefix = |op: &Opcode, trigger: Option<&Opcode>| {
+    let in_prefix = |frame: &FrameKey, op: &Opcode, trigger: Option<&Opcode>| {
         prefix_paths.contains(&op.path)
-            && trigger.is_none_or(|decision| prefix_paths.contains(&decision.path))
+            && trigger.is_none_or(|step| {
+                prefix_paths.contains(&step.path)
+                    && !(post_step_hook(frame, step) && is_descendant(input.from_step, &step.path))
+            })
     };
     for eff in &effects {
         match &eff.state {
@@ -411,7 +415,7 @@ fn verify_with_target(
                     && matches!(operation, Some(publication::OPEN | publication::MERGE));
                 if publication {
                     let invalid = |detail: &dyn std::fmt::Display| invalid_frame(frame, detail);
-                    if !in_prefix(opcode, trigger)
+                    if !in_prefix(frame, opcode, trigger)
                         || opcode.op != "call"
                         || opcode.operands["operation"] != eff.request.consumer.op_id
                     {
@@ -457,7 +461,7 @@ fn verify_with_target(
                     if run != *source.binding.run || run.workflow != input.old_ir.workflow_id {
                         return Err(invalid_frame(frame, "source workflow binding"));
                     }
-                    if trigger.is_some() || verification || in_prefix(opcode, trigger) {
+                    if trigger.is_some() || verification || in_prefix(frame, opcode, trigger) {
                         source
                             .check_consumer(store, input.old_ir, &effects, &eff.request)
                             .map_err(|error| invalid_frame(frame, error))?;
@@ -471,8 +475,10 @@ fn verify_with_target(
                     )
                     .map_err(|error| invalid_frame(frame, error))?;
                     if verification {
-                        review_results
-                            .insert(frame.clone(), (value.clone(), in_prefix(opcode, trigger)));
+                        review_results.insert(
+                            frame.clone(),
+                            (value.clone(), in_prefix(frame, opcode, trigger)),
+                        );
                     }
                     let checkpoint = call_checkpoint(opcode, value)
                         .map_err(|error| invalid_frame(frame, error))?;
@@ -488,7 +494,7 @@ fn verify_with_target(
                 {
                     // Grant issuance records its own checkpoint and effect atomically.
                     continue;
-                } else if in_prefix(opcode, trigger) {
+                } else if in_prefix(frame, opcode, trigger) {
                     let source = source_execution.ok_or_else(|| {
                         invalid_frame(
                             frame,
@@ -592,7 +598,7 @@ fn verify_with_target(
                     read_call_checkpoint(bytes).map_err(|error| invalid_frame(frame, error))?;
                 call_checkpoint(opcode, value.clone())
                     .map_err(|error| invalid_frame(frame, error))?;
-                entry.insert((value, in_prefix(opcode, trigger)));
+                entry.insert((value, in_prefix(frame, opcode, trigger)));
             }
         }
     }
@@ -671,8 +677,14 @@ fn verify_with_target(
                 input.old_ir.workflow_id
             )));
         };
-        if in_prefix(opcode, trigger) {
-            if expected.is_none() {
+        if in_prefix(&frame, opcode, trigger) {
+            if trigger.is_some() && frame.as_str().ends_with("/$filter") {
+                read_step_hook_filter(&bytes).map_err(|error| invalid_frame(&frame, error))?;
+            } else if trigger.is_some() && frame.as_str().ends_with("/$error") {
+                if bytes != b"true" {
+                    return Err(invalid_frame(&frame, "step hook error checkpoint"));
+                }
+            } else if expected.is_none() {
                 check_checkpoint_registrations(input, &frame, &bytes, &mut checkpoint_obligations)?;
             }
             prefix_checkpoints.insert(frame, bytes);
@@ -683,7 +695,7 @@ fn verify_with_target(
     // could dispatch again under a different effect identity.
     for frame in &completed_frames {
         if !resolve_frame(input.old_ir, frame)
-            .is_some_and(|(opcode, trigger)| in_prefix(opcode, trigger))
+            .is_some_and(|(opcode, trigger)| in_prefix(frame, opcode, trigger))
         {
             let detail = "completed effect must be in the checkpointed migration prefix";
             if has_hook_path(input.old_ir, frame) {
@@ -727,7 +739,7 @@ fn verify_with_target(
         if checkpoint_obligations.remove(&frame) {
             prefix_obligations.push(frame);
         } else if let Some((opcode, trigger)) = resolve_frame(input.old_ir, &frame)
-            && in_prefix(opcode, trigger)
+            && in_prefix(&frame, opcode, trigger)
         {
             if !same_registration(input.old_ir, input.new_ir, &opcode.path, &opcode.op) {
                 return Err(MigrationError::PrefixDivergence {
@@ -794,16 +806,29 @@ pub(crate) fn infer_from_frames(
         .filter(|frame| !matches!(frame.as_str(), "fk1:$cli_terminal" | BODY_FAILURE_FRAME))
         .filter_map(|frame| resolve_frame(old_ir, frame).map(|(opcode, _)| opcode.path.clone()))
         .collect();
-    let completed_steps: BTreeSet<&str> = completed
-        .iter()
-        .filter_map(|frame| resolve_frame(old_ir, frame))
-        .flat_map(|(opcode, trigger)| std::iter::once(opcode).chain(trigger))
-        .map(|opcode| opcode.path.as_str())
-        .collect();
+    let mut completed_steps = BTreeSet::new();
+    let mut completed_bodies = BTreeSet::new();
+    for frame in completed {
+        if let Some((opcode, trigger)) = resolve_frame(old_ir, frame) {
+            completed_steps.insert(opcode.path.as_str());
+            if let Some(trigger) = trigger {
+                completed_steps.insert(trigger.path.as_str());
+                if post_step_hook(frame, trigger) {
+                    completed_bodies.insert(trigger.path.as_str());
+                }
+            }
+        }
+    }
     let completed_prefix_len = old_ir
         .opcodes
         .iter()
-        .rposition(|op| completed_steps.contains(op.path.as_str()))
+        .rposition(|op| {
+            completed_steps.contains(op.path.as_str())
+                || op
+                    .path
+                    .match_indices('/')
+                    .any(|(index, _)| completed_bodies.contains(&op.path[..index]))
+        })
         .map_or(0, |index| index + 1);
 
     let divergence = old_ir
@@ -1038,8 +1063,8 @@ fn same_registration(old_ir: &Ir, new_ir: &Ir, path: &str, expected_op: &str) ->
         .eq(new.map(|op| (&op.path, &op.op, &op.operands)))
 }
 
-/// Resolves the body and the hook's required prefix opcode, if any.
-/// A drain trigger is synthetic, so its required prefix opcode is the hook registration.
+/// Resolves the body and, for a registered hook, its triggering step.
+/// A drain trigger is synthetic, so the hook registration stands in for it.
 /// Callers retain the original frame for checkpoint and effect identity.
 pub(crate) fn resolve_frame<'a>(
     ir: &'a Ir,
@@ -1054,38 +1079,77 @@ pub(crate) fn resolve_frame<'a>(
         }
         return Some((&ir.opcodes[lookup(path)?], None));
     };
-    let body_path = epoch_frame_path(ir, body)?;
+    if trigger == "$drain" {
+        let body_path = epoch_frame_path(ir, body)?;
+        let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
+        let mut hooks = ir
+            .opcodes
+            .iter()
+            .filter(|op| op.op == "hook" && is_descendant(&body_path, &op.path));
+        let hook = hooks.next()?;
+        return (hooks.next().is_none()
+            && hook.operands["workflow"] == ir.workflow_id
+            && hook.operands["event"] == "on_drain"
+            && (hook.operands["target"].is_null() || hook.operands["target"] == ir.workflow_id))
+            .then_some((opcode, Some(hook)));
+    }
+    let (trigger, phase) = trigger
+        .rsplit_once("/$")
+        .filter(|(_, event)| is_step_hook_event(event))
+        .map_or((trigger, None), |(path, event)| (path, Some(event)));
+    let checkpoint = body
+        .rsplit_once('/')
+        .filter(|(_, suffix)| phase.is_some() && matches!(*suffix, "$filter" | "$error"));
+    let body = checkpoint.map_or(body, |(path, _)| path);
+    let body_path = canonical_path(body);
     let opcode = ir.opcodes.iter().find(|op| op.path == body_path)?;
 
     let mut hooks = ir.opcodes.iter().enumerate().filter(|(_, op)| {
         op.op == "hook"
-            && (is_descendant(&body_path, &op.path) || trigger != "$drain" && op.path == body_path)
+            && (is_descendant(&body_path, &op.path)
+                || (checkpoint.is_some() || phase.is_none()) && op.path == body_path)
     });
     let (hook_index, hook) = hooks.next()?;
-    if hooks.next().is_some() || hook.operands["workflow"] != ir.workflow_id {
+    let event = hook.operands["event"].as_str()?;
+    // Only a decision hook keeps a checkpoint of its own registrations.
+    if checkpoint.is_none() && opcode.path == hook.path && event != "on_decision_requested" {
         return None;
     }
-    if trigger == "$drain" {
-        return (hook.operands["event"] == "on_drain"
-            && (hook.operands["target"].is_null() || hook.operands["target"] == ir.workflow_id))
-            .then_some((opcode, Some(hook)));
-    }
-
+    epoch_frame_path(ir, body)?;
     let trigger_index = lookup(epoch_frame_path(ir, trigger)?)?;
-    let decision = &ir.opcodes[trigger_index];
-    if !decision_request_trigger(&decision.op, &decision.operands)
-        || hook_index >= trigger_index
-        || hook.operands["event"] != "on_decision_requested"
-        || in_hook(ir, &decision.path)
+    let step = &ir.opcodes[trigger_index];
+    let valid_trigger = match (phase, event) {
+        (Some(phase), event) if phase == event => Step::from(step).is_step(),
+        (None, "on_decision_requested") => decision_request_trigger(&step.op, &step.operands),
+        (None, "on_exhaust") => step.op == "revise",
+        _ => false,
+    };
+    let scope = hook.path.rsplit_once('/').map(|(scope, _)| scope);
+    let forward_exhaust =
+        event == "on_exhaust" && scope == step.path.rsplit_once('/').map(|(scope, _)| scope);
+    if let Some((_, suffix)) = checkpoint
+        && (opcode.path != hook.path
+            || match suffix {
+                "$filter" => hook.operands["filter"].is_null(),
+                _ => event != "on_error",
+            })
     {
         return None;
     }
-    let step_id = decision.path.rsplit('/').next()?;
+    if hooks.next().is_some()
+        || !valid_trigger
+        || hook_index >= trigger_index && !forward_exhaust
+        || hook.operands["workflow"] != ir.workflow_id
+        || in_hook(ir, &step.path)
+    {
+        return None;
+    }
+    let step_id = step.path.rsplit('/').next()?;
     if !hook.operands["target"].is_null() && hook.operands["target"] != step_id {
         return None;
     }
-    if let Some((scope, _)) = hook.path.rsplit_once('/') {
-        if !is_descendant(&decision.path, scope) {
+    if let Some(scope) = scope {
+        if !is_descendant(&step.path, scope) {
             return None;
         }
         // Captured state and the trigger must share the registration scope's iteration.
@@ -1098,11 +1162,21 @@ pub(crate) fn resolve_frame<'a>(
             return None;
         }
     }
-    Some((opcode, Some(decision)))
+    Some((opcode, Some(step)))
+}
+
+fn post_step_hook(frame: &FrameKey, step: &Opcode) -> bool {
+    frame
+        .as_str()
+        .split_once("/$hook/")
+        .is_some_and(|(trigger, _)| match trigger.rsplit_once("/$") {
+            Some((_, event)) if is_step_hook_event(event) => event != "on_step_start",
+            _ => step.op == "revise",
+        })
 }
 
 // Runtime frames use the reducer's actual epoch spelling. An epoch belongs
-// to an enclosing loop, never to an arbitrary segment or a leaf decision.
+// to an enclosing loop, never to an arbitrary segment or a leaf step.
 fn epoch_frame_path(ir: &Ir, raw: &str) -> Option<String> {
     let mut path = String::new();
     let mut segments = raw.split('/').peekable();

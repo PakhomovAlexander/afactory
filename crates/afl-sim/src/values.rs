@@ -149,6 +149,9 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
         return lookup(scope, &format!("$owners.{group}"));
     }
     if let Some(name) = expr["settled"].as_str() {
+        if let Some(settled) = scope.get("$hook_settled") {
+            return Ok(json!(settled.get(name).is_some()));
+        }
         return scope
             .get("$settled")
             .and_then(|observations| observations.get(name))
@@ -159,7 +162,12 @@ pub(crate) fn eval(expr: &Value, scope: &Object, frame: &str) -> Result<Value> {
         return Ok(json!({ "some": eval(value, scope, frame)? }));
     }
     if expr["frame_key"] == true {
-        return Ok(json!(format!("fk1:{frame}")));
+        // Keep arm segments and strip item selectors from iteration epochs.
+        let segments: Vec<_> = frame
+            .split('/')
+            .map(|segment| segment.split('#').next().unwrap_or(segment))
+            .collect();
+        return Ok(json!(format!("fk1:{}", segments.join("/"))));
     }
     if let Some(fields) = expr["record"].as_object() {
         return fields

@@ -18,6 +18,263 @@ fn reject(source: &str, expected: &str) {
 }
 
 #[test]
+fn step_hook_memory_writes_require_an_unbarriered_target() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_write {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 1h, max_wall: 1h }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  hook record EVENT(target: TARGET) for hook_write {
+    step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)
+  }
+  REGION
+  step outside = call ready()
+}
+"#;
+    for event in ["on_step_start", "on_step_complete", "on_error"] {
+        for region in [
+            "step batch = parallel(max_concurrency: 2) {\n  work: call ready()\n  peer: call ready()\n}",
+            "step batch = parallel(max_concurrency: 2) {\n  work: optional(grace: 1s) call ready()\n  peer: call ready()\n}",
+            "step batch = for_each item in in.items with (max_items: 2, parallel: 2) {\n  step work = call ready()\n  yield work\n}",
+        ] {
+            let source = source.replace("EVENT", event).replace("REGION", region);
+            reject(&source.replace("TARGET", "work"), "E0407");
+            verify(&source.replace("TARGET", "outside"));
+        }
+    }
+}
+
+#[test]
+fn step_hook_guards_taint_the_same_continuation_as_require() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_guard {
+  inputs { proceed: Bool, divisor: Int }
+  limits { max_active_wall: 5m, max_wall: 5m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  HOOK
+  step work = call ready()
+  GUARD
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+  step later = call ready()
+}
+"#;
+    let require = r#"require in.proceed else cancel("stop")"#;
+    reject(
+        &source.replace("HOOK", "").replace("GUARD", require),
+        "E0401",
+    );
+    for event in ["on_step_start", "on_step_complete"] {
+        let hook =
+            |target| format!("hook gate {event}(target: {target}) for hook_guard {{ {require} }}");
+        let source = source.replace("GUARD", "");
+        reject(&source.replace("HOOK", &hook("work")), "E0401");
+        verify(&source.replace("HOOK", &hook("later")));
+    }
+
+    let forward = source
+        .replace("HOOK", "")
+        .replace("GUARD", "")
+        .replace(
+            "step work = call ready()",
+            r#"step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#,
+        )
+        .replace(
+            "  step later = call ready()",
+            "  step later = call ready()\n  hook gate on_exhaust(target: work) for hook_guard { GUARD }",
+        );
+    reject(&forward.replace("GUARD", require), "E0401");
+    verify(&forward.replace("GUARD", r#"require true else cancel("stop")"#));
+    reject(&forward.replace("GUARD", "let n = 1 / in.divisor"), "E0401");
+    verify(&forward.replace("GUARD", "let n = in.divisor"));
+}
+
+#[test]
+fn forward_exhaust_hook_checks_nested_memory_bindings_by_path() {
+    let hook = "local/hook";
+    for operands in [
+        serde_json::json!({ "memory": "local/kv" }),
+        serde_json::json!({ "memory": [{ "path": "local/kv" }] }),
+    ] {
+        let opcodes = [("local/hook/read", &operands)];
+        assert!(afl_ir::Ir::exhaust_hook_captures_bound(
+            hook,
+            opcodes,
+            |path| path == "local/kv"
+        ));
+        assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+            hook,
+            opcodes,
+            |_| false
+        ));
+        for missing in ["kv", "other/kv"] {
+            assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+                hook,
+                opcodes,
+                |path| path == missing
+            ));
+        }
+    }
+}
+
+#[test]
+fn forward_exhaust_hook_checks_literal_named_record_fields() {
+    let compiled = verify(
+        r#"afl 1
+workflow exhaust_capture {
+  let early = 1
+  step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  hook remember on_exhaust(target: work) for exhaust_capture {
+    let r = { literal: early }
+  }
+}
+"#,
+    );
+    let opcodes = || {
+        compiled
+            .ir
+            .opcodes
+            .iter()
+            .map(|op| (op.path.as_str(), &op.operands))
+    };
+    assert!(afl_ir::Ir::exhaust_hook_captures_bound(
+        "remember",
+        opcodes(),
+        |path| path == "early"
+    ));
+    assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+        "remember",
+        opcodes(),
+        |_| false
+    ));
+}
+
+#[test]
+fn enclosing_exhaust_hooks_check_revise_arms() {
+    let source = r#"afl 1
+workflow arm_exhaust {
+  inputs { proceed: Bool }
+  policy { items: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  REGION
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+}
+"#;
+    let hook = "hook gate on_exhaust(target: work) for arm_exhaust { HOOK_BODY }";
+    let revise = r#"revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#;
+    let write = r#"step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)"#;
+    verify(
+        &source
+            .replace("REGION", &format!("{hook}\n  step work = {revise}"))
+            .replace("HOOK_BODY", write),
+    );
+    for region in [
+        format!("step batch = parallel(max_concurrency: 2) {{ work: {revise} }}"),
+        format!(
+            "step batch = parallel(max_concurrency: 2) {{ work: optional(grace: 1s) {revise} }}"
+        ),
+        format!(
+            "step batch = for_each item in policy.items with (max_items: 2, parallel: 2) {{\n  step work = {revise}\n  yield work.count\n}}"
+        ),
+    ] {
+        let guard = r#"require in.proceed else cancel("stop")"#;
+        let earlier = source.replace("REGION", &format!("{hook}\n  {region}"));
+        reject(&earlier.replace("HOOK_BODY", write), "E0407");
+        reject(&earlier.replace("HOOK_BODY", guard), "E0401");
+        verify(&earlier.replace("HOOK_BODY", "let witness = true"));
+        // A hook declared later fires only for a loop in its own block.
+        let later = source.replace("REGION", &format!("{region}\n  {hook}"));
+        for body in [write, guard, "let witness = true"] {
+            verify(&later.replace("HOOK_BODY", body));
+        }
+    }
+}
+
+#[test]
+fn trusted_step_hook_guards_preserve_trust_for_later_writes() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_guard {
+  inputs { enabled: Bool }
+  policy { allowed: Bool }
+  limits { max_active_wall: 5m, max_wall: 5m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  hook gate EVENT(FILTER) for hook_guard {
+    require policy.allowed else cancel("stop")
+  }
+  step work = call ready()
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+}
+"#;
+    for event in ["on_step_start", "on_step_complete"] {
+        let source = source.replace("EVENT", event);
+        verify(&source.replace("FILTER", ""));
+        verify(&source.replace("FILTER", "true"));
+        reject(&source.replace("FILTER", "in.enabled"), "E0401");
+    }
+}
+
+#[test]
+fn inline_approval_completion_hook_guards_the_consuming_call() {
+    let source = r#"afl 1
+import "@af/bench@1" as bench
+workflow approval_guard {
+  policy { allowed_metrics: List<Identifier> }
+  inputs { proceed: Bool, metric: Identifier within policy.allowed_metrics }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  HOOK
+  step observed = call bench.run_suite@1(
+    repo_ref: "acme/repo"
+    branch: "main"
+    metric: in.metric
+    timeout: 1s
+  ) with approval(policy.owners, quorum: 1, exclude: [run.started_by], expires: 1s)
+}
+"#;
+    verify(&source.replace("HOOK", ""));
+    reject(
+        &source.replace(
+            "HOOK",
+            r#"hook gate on_step_complete() for approval_guard { require in.proceed else cancel("stop") }"#,
+        ),
+        "E0401",
+    );
+}
+
+#[test]
+fn step_hooks_inside_hooks_do_not_conflict_with_concurrent_steps() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow nested_hook_write {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  hook outer on_step_start(target: go) for nested_hook_write {
+    hook unused on_step_complete(target: work) for nested_hook_write {
+      step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)
+    }
+    step batch = for_each item in in.items with (max_items: 2, parallel: 2) {
+      step work = call ready()
+      yield work
+    }
+  }
+  step go = call ready()
+}
+"#;
+    verify(source);
+    reject(&source.replace("entry: \"seen\"", "entry: true"), "E0201");
+}
+
+#[test]
 fn annotated_tuple_resolves_empty_literals() {
     let artifact = verify(
         r#"afl 1
@@ -526,6 +783,57 @@ fn resource_checks_include_retries_grace_and_decision_expiry() {
         "E0701",
     );
     reject(&tagged().replace(", timeout: 2m", ""), "E0702");
+}
+
+#[test]
+fn wall_limit_diagnostics_report_both_configured_limits() {
+    let source = r#"afl 1
+workflow simple_v4 {
+  limits {
+    max_wall: 1m
+    max_active_wall: 2m
+  }
+  outputs { ok: true }
+}
+"#;
+    let errors = compile("test.afl", source).unwrap_err();
+    let diagnostic = &errors.diagnostics[0];
+    assert_eq!(diagnostic.code, "E0701", "{errors:#?}");
+    assert_eq!(
+        diagnostic.message,
+        "max_active_wall (120000ms) exceeds max_wall (60000ms)"
+    );
+
+    let source = r#"afl 1
+workflow entity_with_org_ns {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 30s
+    max_wall: 2m
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#;
+    let errors = compile("test.afl", source).unwrap_err();
+    let diagnostic = &errors.diagnostics[0];
+    assert_eq!(diagnostic.code, "E0701", "{errors:#?}");
+    assert!(
+        diagnostic
+            .message
+            .starts_with("critical path requires 60000ms active and 0ms wait")
+    );
+    assert!(
+        diagnostic
+            .message
+            .ends_with("with max_active_wall 30000ms and max_wall 120000ms")
+    );
 }
 
 #[test]
@@ -3088,6 +3396,31 @@ workflow parent_wf {{
         &ok.replace("child_max_wall: 600s", "child_max_wall: 60s"),
         "E0701",
     );
+
+    // The longest duration, twice, does not fit the wait bound.
+    let overflow = ok
+        .replace(
+            "child_admission_wait: 60s",
+            "child_admission_wait: 9223372036854775807ms",
+        )
+        .replace(
+            "parent_slot_reacquire_wait: 30s",
+            "parent_slot_reacquire_wait: 9223372036854775807ms",
+        );
+    for (source, message) in [
+        (
+            overflow.replace("max_wall: 690s", "max_wall: 119s"),
+            "max_active_wall (120000ms) exceeds max_wall (119000ms)",
+        ),
+        (
+            overflow,
+            "wall wait bound overflow with max_active_wall 120000ms and max_wall 690000ms",
+        ),
+    ] {
+        let errors = compile("test.afl", &source).unwrap_err();
+        assert_eq!(errors.diagnostics[0].code, "E0701", "{errors:#?}");
+        assert_eq!(errors.diagnostics[0].message, message);
+    }
 }
 
 #[test]
@@ -3291,6 +3624,114 @@ workflow grant_ok {
 }
 
 #[test]
+fn monitor_handler_hooks_charge_each_event() {
+    let source = r#"afl 1
+import "@af/calendar@1" as cal
+import "@std/notify@1" as notify
+workflow monitor_hooks {
+  limits { max_active_wall: 7s, max_wall: 10s }
+  monitor watch_event {
+    watch: cal.event_status@1(event_id: "observed", timeout: 1s)
+    mode: on_tick
+    every: 1s
+    max_events: 3
+    on_event(ev) {
+      HANDLER
+    }
+  }
+}
+"#;
+    let exhaust = r#"hook exhausted on_exhaust(target: search) for monitor_hooks {
+        step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+      }
+      step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+        continue { count: 1 }
+      }"#;
+    let drain = r#"hook finish on_drain() for monitor_hooks {
+        step alert = call notify.send@1(recipient: policy.owners, message: "drain", timeout: 1s)
+      }"#;
+    for (handler, active) in [(exhaust, "6s"), (drain, "7s")] {
+        let source = source
+            .replace("HANDLER", handler)
+            .replace("max_active_wall: 7s", &format!("max_active_wall: {active}"));
+        let below = if active == "7s" { "6999ms" } else { "5999ms" };
+        reject(&source.replace(active, below), "E0701");
+        verify(&source);
+    }
+}
+
+#[test]
+fn workflow_start_hook_counts_toward_target_subflow_limits() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+subflow scoped() -> Bool {
+  limits { max_active_wall: 2s, max_wall: 2s }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: Untrusted }
+  step work = call kv.get(key: "k", timeout: 1s)
+  emit work.found
+}
+workflow scoped_start {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  hook starting on_step_start(target: work) for scoped_start {
+    step alert = call notify.send@1(recipient: policy.owners, message: "starting", timeout: 1s)
+  }
+  step local = call scoped()
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(source);
+
+    let repeated = source.replace(
+        "  emit work.found",
+        "  step again = call kv.get(key: \"k\", timeout: 1s)\n  emit work.found",
+    );
+    for (registration, limit, below) in [
+        ("on_step_start(target: work)", "3s", "2999ms"),
+        ("on_step_complete(target: work)", "3s", "2999ms"),
+        ("on_step_complete(target: local)", "2s", "1999ms"),
+        ("on_step_start()", "4s", "3999ms"),
+        ("on_step_complete()", "4s", "3999ms"),
+        ("on_step_start(true)", "4s", "3999ms"),
+        ("on_step_complete(true)", "4s", "3999ms"),
+    ] {
+        let source = repeated.replace("on_step_start(target: work)", registration);
+        let limits = |active| format!("max_active_wall: {active}, max_wall: {limit}");
+        let original = "max_active_wall: 2s, max_wall: 2s";
+        reject(&source.replace(original, &limits(below)), "E0701");
+        verify(&source.replace(original, &limits(limit)));
+    }
+
+    let approval = r#"afl 1
+import "@af/bench@1" as bench
+import "@std/notify@1" as notify
+subflow scoped(metric: Identifier) -> Bool {
+  limits { max_active_wall: 2s, max_wall: 3s }
+  step work = call bench.run_suite@1(
+    repo_ref: "acme/repo", branch: "main", metric: metric, timeout: 1s
+  ) with approval(policy.owners, quorum: 1, exclude: [run.started_by], expires: 1s)
+  emit true
+}
+workflow scoped_start {
+  policy { allowed_metrics: List<Identifier> }
+  inputs { metric: Identifier within policy.allowed_metrics }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  hook requested on_decision_requested(target: work) for scoped_start {
+    step alert = call notify.send@1(recipient: policy.owners, message: "requested", timeout: 1s)
+  }
+  step local = call scoped(metric: in.metric)
+}
+"#;
+    reject(
+        &approval.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(approval);
+}
+
+#[test]
 fn nested_drain_hooks_count_each_epoch_toward_compiled_limits() {
     let source = r#"afl 1
 import "@std/notify@1" as notify
@@ -3320,6 +3761,88 @@ workflow drain_epochs {
     reject(
         &source.replace("max_active_wall: 1m", "max_active_wall: 5s"),
         "E0701",
+    );
+}
+
+#[test]
+fn targeted_exhaust_hooks_charge_each_possible_target_execution() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow exhaust_epochs {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 2s, max_wall: 2s }
+  hook exhausted on_exhaust(target: search) for exhaust_epochs {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step batch = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(source);
+}
+
+#[test]
+fn targeted_exhaust_hooks_add_bounds_for_all_matching_targets() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow exhaust_targets {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 4s, max_wall: 4s }
+  hook exhausted on_exhaust(target: search) for exhaust_targets {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step first = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+  step second = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 4s", "max_active_wall: 3999ms"),
+        "E0701",
+    );
+    verify(source);
+}
+
+#[test]
+fn subflow_exhaust_hook_bound_ignores_targets_outside_the_subflow() {
+    verify(
+        r#"afl 1
+import "@std/notify@1" as notify
+subflow scoped() -> Int {
+  limits { max_active_wall: 1s, max_wall: 1s }
+  hook exhausted on_exhaust(target: search) for scoped_exhaust {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  emit search.count
+}
+workflow scoped_exhaust {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  step result = call scoped()
+}
+"#,
     );
 }
 

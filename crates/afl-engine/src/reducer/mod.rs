@@ -124,6 +124,7 @@ impl Error {
         if let Self::ObservedProviderUsage { source, .. } = self {
             return source.stops_teardown();
         }
+        // An immutable Memory binding or receipt, or a worker's identity, cannot change on resume.
         if matches!(
             self,
             Self::Pool(crate::pool::PoolError::WorkerFingerprintMismatch { .. })
@@ -506,6 +507,7 @@ impl Program {
         admission: Option<&approval::Admission<'_>>,
         execution: Option<&execution::Execution<'_>>,
     ) -> Result<Outcome> {
+        check_supported_budget_threshold(&self.ir)?;
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let teardown_frame = FrameKey::new(TEARDOWN_FAILURE_FRAME)?;
         let saved_failure = store
@@ -1791,6 +1793,7 @@ struct BarrierScope {
     epoch: u64,
     next_seq: u64,
     outbox: BarrierOutbox,
+    hook_failed: Option<bool>,
 }
 
 impl BarrierScope {
@@ -1799,6 +1802,7 @@ impl BarrierScope {
             epoch,
             next_seq: 0,
             outbox: BarrierOutbox::default(),
+            hook_failed: None,
         }
     }
 
@@ -1807,6 +1811,7 @@ impl BarrierScope {
             epoch: parent.epoch,
             next_seq: parent.next_seq,
             outbox: BarrierOutbox::default(),
+            hook_failed: None,
         }
     }
 
@@ -1874,6 +1879,13 @@ struct Journal<'a, 'host> {
 }
 
 impl Journal<'_, '_> {
+    fn parallel_arm_hook_failed(&mut self) -> Option<&mut bool> {
+        self.barriers
+            .iter_mut()
+            .rev()
+            .find_map(|barrier| barrier.hook_failed.as_mut())
+    }
+
     fn replay_body_failure(&self, frame: &FrameKey) -> Result<()> {
         if !self.in_teardown
             && let Some((saved_frame, message)) = self.saved_body_failure
@@ -1965,7 +1977,7 @@ impl Journal<'_, '_> {
 }
 
 #[derive(Clone, Copy)]
-struct Step<'a> {
+pub(crate) struct Step<'a> {
     path: &'a str,
     opcode: &'a str,
     operands: &'a Value,
@@ -1987,6 +1999,63 @@ pub(crate) fn check_cleanup_placement(ir: &afl_ir::Ir) -> Result<()> {
             .map_err(|_| Error::Unavailable(format!("cleanup at {}", cleanup.path)))?;
     }
     Ok(())
+}
+
+pub(crate) fn check_supported_budget_threshold(ir: &afl_ir::Ir) -> Result<()> {
+    if ir.opcodes.iter().any(|op| {
+        (op.op == "hook" && op.operands["event"] == "on_budget_threshold")
+            || (op.op == "decide" && op.path.rsplit('/').next() == Some("$budget_pause"))
+    }) {
+        return Err(Error::Unavailable("on_budget_threshold".into()));
+    }
+    Ok(())
+}
+
+impl Step<'_> {
+    pub(crate) fn is_step(&self) -> bool {
+        !self
+            .path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with('$'))
+            && matches!(
+                self.opcode,
+                "call"
+                    | "decide"
+                    | "grant"
+                    | "parallel"
+                    | "branch"
+                    | "match"
+                    | "revise"
+                    | "for"
+                    | "for_each"
+                    | "subflow"
+            )
+    }
+}
+
+pub(crate) fn is_step_hook_event(event: &str) -> bool {
+    matches!(event, "on_step_start" | "on_step_complete" | "on_error")
+}
+
+pub(crate) fn read_step_hook_filter(bytes: &[u8]) -> Result<bool> {
+    match bytes {
+        b"true" => Ok(true),
+        b"false" => Ok(false),
+        _ => Err(Error::Invalid("step hook filter checkpoint")),
+    }
+}
+
+fn step_hook_in_scope(registration: &FrameKey, trigger: &FrameKey) -> bool {
+    registration
+        .as_str()
+        .rsplit_once('/')
+        .is_none_or(|(scope, _)| {
+            trigger
+                .as_str()
+                .strip_prefix(scope)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
 }
 
 fn check_cleanup_ancestry<'a>(path: &str, mut ops: impl Iterator<Item = Step<'a>>) -> Result<()> {
@@ -2098,6 +2167,10 @@ impl Reducer<'_> {
             entry.decision_hooks.truncate(hook_count);
             if !prefix.is_empty() {
                 entry.event_hooks.truncate(event_hook_count);
+            } else {
+                entry
+                    .event_hooks
+                    .retain(|(_, event, _)| !is_step_hook_event(event));
             }
         }
         result
@@ -2127,17 +2200,19 @@ impl Reducer<'_> {
                 if state.hook_trigger.is_some() || state.decision_hook.is_some() {
                     continue;
                 }
+                let step_event = is_step_hook_event(event);
                 if let Some(replay) = &self.replay {
-                    match event {
-                        "on_decision_requested" => replay
-                            .hooks
-                            .borrow_mut()
-                            .push((step.path.into(), state.clone())),
-                        "on_drain" => replay.drain_hooks.borrow_mut().push(DrainHook {
+                    if matches!(event, "on_decision_requested" | "on_exhaust") || step_event {
+                        replay.hooks.borrow_mut().push((
+                            step.path.into(),
+                            event.into(),
+                            state.clone(),
+                        ));
+                    } else if event == "on_drain" {
+                        replay.drain_hooks.borrow_mut().push(DrainHook {
                             path: step.path.into(),
                             captured: state.clone(),
-                        }),
-                        _ => {}
+                        });
                     }
                 }
                 if let Some(journal) = journal.as_mut() {
@@ -2150,7 +2225,7 @@ impl Reducer<'_> {
                             path: step.path.into(),
                             captured: state.clone(),
                         });
-                    } else if matches!(event, "on_exhaust" | "on_timeout") {
+                    } else if step_event || matches!(event, "on_exhaust" | "on_timeout") {
                         journal.event_hooks.push((
                             step.path.into(),
                             event.to_owned(),
@@ -2331,15 +2406,168 @@ impl Reducer<'_> {
         journal: &mut Option<Journal<'_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
+        if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
+            return self.checkpointed_frame(ops, step, state, journal, &key, None);
+        }
+
+        let target = step.path.rsplit('/').next().unwrap_or(step.path);
+        let fire = |event: &str, state: &State, journal: &mut Option<Journal<'_, '_>>| {
+            let result = self.fire_step_hooks(ops, event, &key, target, state, journal);
+            if event != "on_error"
+                && !matches!(&result, Ok(Control::Next))
+                && let Some(failed) = journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
+            {
+                *failed = true;
+            }
+            result
+        };
+
+        let approval = if step.opcode == "call"
+            && journal.as_ref().is_some_and(|entry| {
+                entry
+                    .event_hooks
+                    .iter()
+                    .any(|(_, event, _)| is_step_hook_event(event))
+            })
+            && effects::inline_approval(ops, step).is_some()
+        {
+            let mut nested = state.clone();
+            nested.path = step.path.into();
+            nested.exit_bench_roots.clear();
+            match self.call_state(ops, step, &mut nested, journal) {
+                Ok(None) => Some(Ok(nested)),
+                Ok(Some(exit)) => Some(Err(exit)),
+                Err(error) => Some(Err(cancel_pending_expiry(Err(error))?)),
+            }
+        } else {
+            None
+        };
+        if matches!(&approval, Some(Err(_))) {
+            return self.checkpointed_frame(ops, step, state, journal, &key, approval);
+        }
+        // Hook bodies replay their own checkpoints even when the step is stored.
+        let start = fire("on_step_start", state, journal)?;
+        if !matches!(start, Control::Next) {
+            return Ok(start);
+        }
+        let result = self.checkpointed_frame(ops, step, state, journal, &key, approval);
+        match &result {
+            Ok(Control::Cancelled(_) | Control::Escalated(_)) => {}
+            Ok(_) => {
+                let complete = fire("on_step_complete", state, journal)?;
+                if !matches!(complete, Control::Next) {
+                    return Ok(complete);
+                }
+            }
+            Err(error) if !error.stops_teardown() => {
+                if let Err(hook_error) = fire("on_error", state, journal)
+                    && hook_error.stops_teardown()
+                {
+                    return Err(hook_error);
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
+    fn fire_step_hooks(
+        &self,
+        ops: &[Step<'_>],
+        event: &str,
+        frame: &FrameKey,
+        target: &str,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<Control> {
+        let Some(entry) = journal
+            .as_ref()
+            .filter(|entry| entry.event_hooks.iter().any(|(_, kind, _)| kind == event))
+        else {
+            return Ok(Control::Next);
+        };
+        let hooks = entry.event_hooks.clone();
+        let trigger = FrameKey::new(format!("{}/${event}", frame.as_str()))?;
+        for (path, kind, mut captured) in hooks {
+            if kind != event {
+                continue;
+            }
+            let registration = captured.frame(&path)?;
+            if !step_hook_in_scope(&registration, frame) {
+                continue;
+            }
+            let hook = ops
+                .iter()
+                .find(|op| op.path == path && op.opcode == "hook")
+                .ok_or(Error::Invalid("registered step hook"))?;
+            if !hook.operands["target"].is_null() && hook.operands["target"] != target {
+                continue;
+            }
+            let entry = journal.as_mut().expect("step hook journal");
+            captured.path.clone_from(&path);
+            if !hook.operands["filter"].is_null() {
+                let declaration = registration
+                    .as_str()
+                    .strip_prefix("fk1:")
+                    .expect("frame key");
+                let filter =
+                    FrameKey::new(format!("{}/$hook/{declaration}/$filter", trigger.as_str()))?;
+                let matched = if let Some(bytes) = entry.store.checkpoint(entry.run_id, &filter)? {
+                    read_step_hook_filter(&bytes)?
+                } else {
+                    let matched = self.hook_matches(ops, &path, &captured, target)?;
+                    let bytes = if matched {
+                        b"true".as_slice()
+                    } else {
+                        b"false".as_slice()
+                    };
+                    entry
+                        .store
+                        .record_checkpoint(entry.run_id, &filter, bytes)?;
+                    matched
+                };
+                if !matched {
+                    continue;
+                }
+            }
+            captured.hook_trigger = Some(trigger.clone());
+            if event == "on_error" {
+                let evidence = captured.frame(&format!("{path}/$error"))?;
+                entry
+                    .store
+                    .record_checkpoint(entry.run_id, &evidence, b"true")?;
+            }
+            captured.inherit_settlement(state);
+            match self.block(ops, &path, &mut captured, journal)? {
+                Control::Next => {}
+                exit @ (Control::Cancelled(_) | Control::Escalated(_)) => return Ok(exit),
+                _ => return Err(Error::Invalid("step hook exit")),
+            }
+        }
+        Ok(Control::Next)
+    }
+
+    fn checkpointed_frame(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_>>,
+        key: &FrameKey,
+        approval: Option<std::result::Result<State, Control>>,
+    ) -> Result<Control> {
         if let Some(replay) = &self.replay
-            && let Some(control) = self.replay_frame(replay, ops, step, state, &key)?
+            && let Some(control) = self.replay_frame(replay, ops, step, state, key)?
         {
             return Ok(control);
         }
         if let Some(journal) = journal.as_mut()
-            && let Some(bytes) = journal.store.checkpoint(journal.run_id, &key)?
+            && let Some(bytes) = journal.store.checkpoint(journal.run_id, key)?
         {
             let checkpoint = Checkpoint::decode(&bytes)?;
+            if let Some(Err(exit)) = approval {
+                return Ok(exit);
+            }
             if let (Some(outbox), Some(barrier)) =
                 (checkpoint.deferred_writes, journal.barriers.last_mut())
             {
@@ -2383,7 +2611,12 @@ impl Reducer<'_> {
         let mut child = state.clone();
         child.path = step.path.into();
         child.exit_bench_roots.clear();
-        let (control, expiry) = match self.step(ops, step, &mut child, journal) {
+        let result = match approval.clone() {
+            Some(Ok(approved)) => self.effect(ops, step, &child, journal, Some(approved)),
+            Some(Err(exit)) => Ok(exit),
+            None => self.step(ops, step, &mut child, journal),
+        };
+        let (control, expiry) = match result {
             Err(Error::Approval(approval::Error::PendingExpiry(decision, now_ms))) => (
                 Ok(Control::Cancelled("decide_expired".into())),
                 Some((*decision, now_ms)),
@@ -2401,16 +2634,27 @@ impl Reducer<'_> {
                 )),
             ) => {
                 if let Some(entry) = journal.as_mut()
-                    && entry.store.checkpoint(entry.run_id, &key)?.is_some()
+                    && entry.store.checkpoint(entry.run_id, key)?.is_some()
                 {
                     undo_attempt(entry);
-                    return self.frame(ops, step, state, journal);
+                    return self.checkpointed_frame(ops, step, state, journal, key, approval);
                 }
                 (Err(error), None)
             }
             result => (result, None),
         };
         let control = control?;
+        if matches!(control, Control::Cancelled(_) | Control::Escalated(_))
+            && state.hook_trigger.is_none()
+            && state.decision_hook.is_none()
+            && journal
+                .as_mut()
+                .and_then(Journal::parallel_arm_hook_failed)
+                .is_some_and(|failed| *failed)
+        {
+            // Replay the hook body to recover the exit's origin if the join is interrupted.
+            return Ok(control);
+        }
         if let Some(entry) = journal {
             let deferred_writes =
                 entry.deferred_writes(barrier_snapshot.map(|(kv, events, _)| (kv, events)));
@@ -2433,27 +2677,27 @@ impl Reducer<'_> {
             if let Some((decision, now_ms)) = expiry {
                 if !entry
                     .store
-                    .expire_decision_with_checkpoint(&decision, now_ms, &key, &bytes)?
+                    .expire_decision_with_checkpoint(&decision, now_ms, key, &bytes)?
                 {
                     // Replay the checkpoint or the vote that won the transaction.
                     undo_attempt(entry);
-                    return self.frame(ops, step, state, journal);
+                    return self.checkpointed_frame(ops, step, state, journal, key, approval);
                 }
             } else if let Some(outbox) = entry.pending_barrier_commit.take() {
                 entry.store.commit_memory_barrier_with_checkpoint(
                     &outbox,
                     entry.run_id,
-                    &key,
+                    key,
                     &bytes,
                 )?;
-            } else if let Err(error) = entry.store.record_checkpoint(entry.run_id, &key, &bytes) {
+            } else if let Err(error) = entry.store.record_checkpoint(entry.run_id, key, &bytes) {
                 if matches!(error, storage::Error::Conflict("checkpoint"))
-                    && let Some(saved) = entry.store.checkpoint(entry.run_id, &key)?
+                    && let Some(saved) = entry.store.checkpoint(entry.run_id, key)?
                     && let Ok(Some(reason)) = checkpoint_cancellation(&saved)
                     && reason == "decide_expired"
                 {
                     undo_attempt(entry);
-                    return self.frame(ops, step, state, journal);
+                    return self.checkpointed_frame(ops, step, state, journal, key, approval);
                 }
                 return Err(error.into());
             }
@@ -2531,7 +2775,7 @@ impl Reducer<'_> {
             "parallel" => {
                 let mut results = serde_json::Map::new();
                 let pushed_barrier = if let Some(journal) = journal.as_mut() {
-                    let scope = if let Some(parent) = journal.barriers.last() {
+                    let mut scope = if let Some(parent) = journal.barriers.last() {
                         BarrierScope::new_nested(parent)
                     } else {
                         let barrier_frame = state.frame(path)?;
@@ -2540,12 +2784,14 @@ impl Reducer<'_> {
                             .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
                         BarrierScope::new(epoch)
                     };
+                    scope.hook_failed = Some(false);
                     journal.barriers.push(scope);
                     true
                 } else {
                     false
                 };
                 let mut arm_exit_roots = BTreeMap::new();
+                let mut hook_failure = None;
                 let arms_result: Result<std::result::Result<(), Control>> = (|| {
                     for arm in array(&args["arms"])? {
                         let arm_path = string(&arm["path"])?;
@@ -2554,9 +2800,16 @@ impl Reducer<'_> {
                             .find(|op| op.path == arm_path)
                             .ok_or(Error::Invalid("parallel arm"))?;
                         let mut arm_state = state.clone();
-                        let outcome = self.frame(ops, *arm_step, &mut arm_state, journal)?;
+                        let outcome = self.frame(ops, *arm_step, &mut arm_state, journal);
+                        let from_hook = journal
+                            .as_mut()
+                            .and_then(Journal::parallel_arm_hook_failed)
+                            .is_some_and(std::mem::take);
+                        if matches!(&outcome, Err(error) if error.stops_teardown()) {
+                            return outcome.map(Err);
+                        }
                         match outcome {
-                            Control::Bind(value) => {
+                            Ok(Control::Bind(value)) => {
                                 let name = arm_path
                                     .rsplit('/')
                                     .next()
@@ -2576,7 +2829,13 @@ impl Reducer<'_> {
                                 };
                                 results.insert(name.into(), value);
                             }
-                            exit => return Ok(Err(exit)),
+                            outcome if from_hook => {
+                                hook_failure.get_or_insert(outcome);
+                                if args["fail_fast"] != false {
+                                    break;
+                                }
+                            }
+                            outcome => return outcome.map(Err),
                         }
                     }
                     Ok(Ok(()))
@@ -2586,6 +2845,18 @@ impl Reducer<'_> {
                     journal.as_mut().and_then(|j| j.barriers.pop())
                 } else {
                     None
+                };
+                let arms_result = match hook_failure {
+                    Some(outcome) if !matches!(&arms_result, Err(error) if error.stops_teardown()) =>
+                    {
+                        if let Some(failed) =
+                            journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
+                        {
+                            *failed = true;
+                        }
+                        outcome.map(Err)
+                    }
+                    _ => arms_result,
                 };
                 match arms_result? {
                     Ok(()) => {
@@ -2624,7 +2895,7 @@ impl Reducer<'_> {
             }
             "grant" | "call" | "decide" => match opcode {
                 "grant" => self.grant_step(ops, step, state, journal),
-                "call" => self.effect(ops, step, state, journal),
+                "call" => self.effect(ops, step, state, journal, None),
                 _ if args["consumer_binding"].is_null() => {
                     self.structural_decision(ops, step, state, journal)
                 }
@@ -2744,17 +3015,15 @@ impl Reducer<'_> {
                 _ => return Err(Error::Invalid("revise exit")),
             }
         }
-        let target_name = path.rsplit('/').next().unwrap_or(path);
-        let trigger_frame = state.frame(path)?;
-        self.fire_hooks(
-            ops,
-            "on_exhaust",
-            target_name,
-            &trigger_frame,
-            state,
-            journal,
-        )?;
-        match string(&args["on_exhaust"])? {
+        let action = string(&args["on_exhaust"])?;
+        if let Err(error) = self.fire_revise_exhaust_hooks(ops, path, state, journal)
+            && (action == "emit_state"
+                || error.stops_teardown()
+                || matches!(error, Error::Invalid(replay::REACHED_CALL)))
+        {
+            return Err(error);
+        }
+        match action {
             "emit_state" => {
                 state.exit_bench_roots.clear();
                 rekey_bench_roots(&state_roots, "$state", "$exit", &mut state.exit_bench_roots);
@@ -2784,6 +3053,78 @@ impl Reducer<'_> {
                 )
             }
         }
+    }
+
+    fn fire_revise_exhaust_hooks(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_>>,
+    ) -> Result<()> {
+        let target = path.rsplit('/').next().expect("revise path");
+        let trigger = state.frame(path)?;
+        if let Some(replay) = &self.replay
+            && state.hook_trigger.is_none()
+            && state.decision_hook.is_none()
+        {
+            return self.replay_exhaust_hooks(replay, ops, path, state, &trigger);
+        }
+        let Some(entry) = journal
+            .as_mut()
+            .filter(|_| state.hook_trigger.is_none() && state.decision_hook.is_none())
+        else {
+            return self.fire_hooks(ops, "on_exhaust", target, &trigger, state, journal);
+        };
+        let registered = entry.event_hooks.len();
+        entry
+            .event_hooks
+            .extend(Self::forward_exhaust_hooks(ops, path, state));
+        // Exhaustion can see later sibling hooks whose captures are already bound.
+        let ops: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|op| {
+                op.opcode != "hook"
+                    || op.operands["event"] != "on_exhaust"
+                    || entry
+                        .event_hooks
+                        .iter()
+                        .any(|(path, _, _)| path.as_str() == op.path)
+            })
+            .collect();
+        let result = self.fire_hooks(&ops, "on_exhaust", target, &trigger, state, journal);
+        journal
+            .as_mut()
+            .expect("run journal")
+            .event_hooks
+            .truncate(registered);
+        result
+    }
+
+    fn forward_exhaust_hooks<'a>(
+        ops: &'a [Step<'a>],
+        path: &'a str,
+        state: &'a State,
+    ) -> impl Iterator<Item = (String, String, State)> + 'a {
+        let (parent, target) = path.rsplit_once('/').unwrap_or(("", path));
+        ops.iter()
+            .skip_while(move |op| op.path != path)
+            .skip(1)
+            .filter(move |hook| {
+                hook.opcode == "hook"
+                    && hook.operands["event"] == "on_exhaust"
+                    && hook.path.rsplit_once('/').map_or("", |(parent, _)| parent) == parent
+                    && hook.operands["target"]
+                        .as_str()
+                        .is_none_or(|name| name == target)
+                    && Ir::exhaust_hook_captures_bound(
+                        hook.path,
+                        ops.iter().map(|op| (op.path, op.operands)),
+                        |binding| state.values.contains_key(binding),
+                    )
+            })
+            .map(move |hook| (hook.path.into(), "on_exhaust".into(), state.clone()))
     }
 
     fn for_fold(
@@ -3008,6 +3349,15 @@ fn string(value: &Value) -> Result<&str> {
 
 fn recorded_text(value: &Value) -> Result<&str> {
     value.as_str().ok_or(Error::Invalid(RECORDED_SHAPE))
+}
+
+fn cancel_pending_expiry(result: Result<Control>) -> Result<Control> {
+    match result {
+        Err(Error::Approval(approval::Error::PendingExpired)) => {
+            Ok(Control::Cancelled("decide_expired".into()))
+        }
+        result => result,
+    }
 }
 
 fn failure_exit(action: &str, reason: &str) -> Result<Control> {
@@ -3418,6 +3768,128 @@ mod checkpoint_tests {
     }
 
     #[test]
+    fn parallel_preserves_a_hook_trap_when_a_sibling_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        let literal = json!({"expression": {"literal": "stop"}});
+        for (run, opcode, operands) in [
+            ("cancel", "abort", literal.clone()),
+            ("escalate", "escalate", literal.clone()),
+            (
+                "trap",
+                "let",
+                json!({"expression": {"ref": "sibling_trap"}}),
+            ),
+            ("pause", "let", literal.clone()),
+        ] {
+            let program = teardown_program(vec![
+                teardown_op(
+                    "completed",
+                    "hook",
+                    json!({"event": "on_step_complete", "target": "first"}),
+                ),
+                teardown_op(
+                    "completed/trap",
+                    "let",
+                    json!({"expression": {"ref": "first_hook_trap"}}),
+                ),
+                teardown_op(
+                    "joined",
+                    "parallel",
+                    json!({
+                        "fail_fast": false,
+                        "arms": [{"path": "joined/first"}, {"path": "joined/sibling"}]
+                    }),
+                ),
+                teardown_op("joined/first", "subflow", json!({"args": {}})),
+                teardown_op("joined/first/end", "emit", literal.clone()),
+                teardown_op("joined/sibling", "subflow", json!({"args": {}})),
+                teardown_op("joined/sibling/stop", opcode, operands),
+            ]);
+            let result = if run == "pause" {
+                store
+                    .record_run(run, &program.header(&empty, &empty).unwrap())
+                    .unwrap();
+                store
+                    .record_checkpoint(
+                        run,
+                        &FrameKey::new("fk1:joined/sibling/stop").unwrap(),
+                        br#"{"schema":"old","control":{"transition":"next"}}"#,
+                    )
+                    .unwrap();
+                program.resume(&mut store, run)
+            } else {
+                program.start(&mut store, run, &empty, &empty)
+            };
+            if run == "pause" {
+                assert!(matches!(result, Err(Error::Invalid("checkpoint schema"))));
+            } else {
+                assert!(
+                    matches!(&result, Err(Error::Reference(path)) if path == "first_hook_trap"),
+                    "{run}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_hook_failures_follow_parallel_fail_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        for (opcode, expression) in [
+            ("let", json!({"ref": "hook_trap"})),
+            ("abort", json!({"literal": "hook stop"})),
+            ("escalate", json!({"literal": "hook stop"})),
+        ] {
+            for fail_fast in [false, true] {
+                let run = format!("{opcode}-{fail_fast}");
+                let program = teardown_program(
+                    serde_json::from_value(json!([
+                        {"path": "starting", "op": "hook", "operands": {"event": "on_step_start", "target": "work"}},
+                        {"path": "starting/stop", "op": opcode, "operands": {"expression": expression}},
+                        {"path": "joined", "op": "parallel", "operands": {
+                            "fail_fast": fail_fast,
+                            "arms": [{"path": "joined/first"}, {"path": "joined/sibling"}]
+                        }},
+                        {"path": "joined/first", "op": "subflow", "operands": {"args": {}}},
+                        {"path": "joined/first/work", "op": "subflow", "operands": {"args": {}}},
+                        {"path": "joined/first/work/end", "op": "emit", "operands": {"expression": {"literal": true}}},
+                        {"path": "joined/first/end", "op": "emit", "operands": {"expression": {"ref": "joined/first/work"}}},
+                        {"path": "joined/sibling", "op": "subflow", "operands": {"args": {}}},
+                        {"path": "joined/sibling/end", "op": "emit", "operands": {"expression": {"literal": true}}}
+                    ]))
+                    .unwrap(),
+                );
+                let check = |store: &Store, result: Result<Outcome>| {
+                    match opcode {
+                        "let" => assert!(matches!(
+                            result,
+                            Err(Error::Reference(name)) if name == "hook_trap"
+                        )),
+                        "abort" => {
+                            assert_eq!(result.unwrap(), Outcome::Cancelled("hook stop".into()))
+                        }
+                        _ => assert_eq!(result.unwrap(), Outcome::Escalated("hook stop".into())),
+                    }
+                    assert_eq!(
+                        store
+                            .checkpoint(&run, &FrameKey::new("fk1:joined/sibling").unwrap())
+                            .unwrap()
+                            .is_some(),
+                        !fail_fast
+                    );
+                };
+                let result = program.start(&mut store, &run, &empty, &empty);
+                check(&store, result);
+                let result = program.resume(&mut store, &run);
+                check(&store, result);
+            }
+        }
+    }
+
+    #[test]
     fn match_and_parallel_cleanups_run_from_live_and_restored_registrations() {
         let dispatch = |body: &str| {
             json!({
@@ -3471,6 +3943,74 @@ mod checkpoint_tests {
                     "{run_id}: {path}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_trapping_inline_approval_precedes_the_call_hooks() {
+        let program = teardown_program(vec![
+            teardown_op(
+                "start",
+                "hook",
+                json!({"event": "on_step_start", "target": "work"}),
+            ),
+            teardown_op(
+                "start/marker",
+                "let",
+                json!({"expression": {"literal": true}}),
+            ),
+            teardown_op(
+                "failed",
+                "hook",
+                json!({"event": "on_error", "target": "work"}),
+            ),
+            teardown_op(
+                "failed/marker",
+                "let",
+                json!({"expression": {"literal": true}}),
+            ),
+            teardown_op(
+                "approved",
+                "hook",
+                json!({"event": "on_step_complete", "target": "approval"}),
+            ),
+            teardown_op(
+                "approved/trap",
+                "let",
+                json!({"expression": {"ref": "missing"}}),
+            ),
+            teardown_op(
+                "work/approval",
+                "decide",
+                json!({"consumer_binding": {"op_id": "test"}}),
+            ),
+            teardown_op("work", "call", json!({"operation": "test"})),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        let header = program.header(&empty, &empty).unwrap();
+        store.record_run("run", &header).unwrap();
+        store.record_checkpoint(
+            "run",
+            &FrameKey::new("fk1:work/approval").unwrap(),
+            br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"bind","value":{"choice":"approve"}}}"#,
+        ).unwrap();
+
+        assert!(matches!(
+            program.resume(&mut store, "run"),
+            Err(Error::Reference(name)) if name == "missing"
+        ));
+        for frame in [
+            "fk1:work/$on_step_start/$hook/start/marker",
+            "fk1:work/$on_error/$hook/failed/marker",
+        ] {
+            assert!(
+                store
+                    .checkpoint("run", &FrameKey::new(frame).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -3540,6 +4080,89 @@ mod checkpoint_tests {
                 Some(true)
             );
         }
+    }
+
+    #[test]
+    fn inherited_step_hook_checkpoints_are_reused_on_resume() {
+        use crate::migration::{
+            CutoverRequest, TargetRunAdmission, VerificationInput, execute_cutover,
+        };
+
+        let hook = |path, event| {
+            teardown_op(
+                path,
+                "hook",
+                json!({"event": event, "workflow": "teardown"}),
+            )
+        };
+        let witness = |path| teardown_op(path, "let", json!({"expression": {"literal": "kept"}}));
+        let mut program = teardown_program(vec![
+            hook("start", "on_step_start"),
+            witness("start/value"),
+            hook("finish", "on_step_complete"),
+            witness("finish/value"),
+            teardown_op(
+                "work",
+                "branch",
+                json!({"subject": {"expression": {"literal": true}}, "arms": []}),
+            ),
+            teardown_op("after", "let", json!({"expression": {"ref": "run.id"}})),
+        ]);
+        program.ir.ir_digest.clear();
+        program.ir.ir_digest = afl_ir::source_digest(&serde_json::to_string(&program.ir).unwrap());
+        program.closure_digest = afl_ir::source_digest("teardown fixture");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let empty = json!({});
+        let expected = Outcome::Succeeded(json!({}));
+        assert_eq!(
+            program.start(&mut store, "source", &empty, &empty).unwrap(),
+            expected
+        );
+        let header = store.run("source").unwrap().unwrap();
+        let boundary = FrameKey::new("fk1:after").unwrap();
+        let mut checkpoints = store.list_checkpoints("source").unwrap();
+        assert_eq!(checkpoints.len(), 4);
+        checkpoints.retain(|(frame, _)| frame != &boundary);
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &header.pin_digest,
+            new_pin_digest: &header.pin_digest,
+            old_ir: &program.ir,
+            old_pin_bytes: &header.bytes,
+            source_execution: None,
+            new_ir: &program.ir,
+            new_pin_bytes: &header.bytes,
+            from_step: "after",
+            active_fence: None,
+        };
+        let request = CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: header.pin_digest.clone(),
+            new_pin_digest: header.pin_digest.clone(),
+            from_step: "after".into(),
+            fence_owner_id: "owner".into(),
+        };
+        execute_cutover(
+            &mut store,
+            &request,
+            &input,
+            TargetRunAdmission::structural("target", header.clone()),
+            100,
+        )
+        .unwrap();
+        assert_eq!(store.list_checkpoints("target").unwrap(), checkpoints);
+        assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+        let mut resumed = store.list_checkpoints("target").unwrap();
+        assert_eq!(resumed.len(), 4);
+        resumed.retain(|(frame, _)| frame != &boundary);
+        assert_eq!(resumed, checkpoints);
+        assert_ne!(
+            store.checkpoint("target", &boundary).unwrap(),
+            store.checkpoint("source", &boundary).unwrap()
+        );
     }
 
     #[test]

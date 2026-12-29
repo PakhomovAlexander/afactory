@@ -1624,13 +1624,29 @@ fn observe_in_store(
                 Some(RecordedSubrunStatus::Unadmitted) => Status::new(&context, "running"),
                 Some(RecordedSubrunStatus::Admitted) | None => {
                     if let Some(snapshot) = snapshot.as_ref() {
-                        if let Some(outcome) = observed_outcome(store, snapshot)? {
+                        if let Some(terminal_cp) = snapshot
+                            .checkpoints
+                            .iter()
+                            .find(|cp| cp.frame.as_str() == TERMINAL_FRAME)
+                        {
+                            Status::terminal(
+                                &context,
+                                decode_terminal(
+                                    &terminal_cp.bytes,
+                                    &snapshot.run_id,
+                                    &snapshot.pin_digest,
+                                )?,
+                            )
+                        } else if let Some(outcome) = observed_outcome(store, snapshot)?
+                            && !decisions::replaced(store, &context)?
+                        {
+                            // A run that was replaced before it ended has no outcome of its own.
                             Status::terminal(&context, outcome)
                         } else {
-                            decisions::observe(store, snapshot, &context)?
+                            decisions::observe(store, Some(snapshot), &context)?
                         }
                     } else {
-                        Status::new(&context, "running")
+                        decisions::observe(store, None, &context)?
                     }
                 }
             };

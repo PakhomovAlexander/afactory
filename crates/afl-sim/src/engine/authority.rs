@@ -353,6 +353,10 @@ impl Execution<'_> {
         let authorized = list(&args["authorized_choices"])
             .iter()
             .any(|v| v == choice);
+        if !authorized && binding.is_null() {
+            self.event(frame, "decision_denied");
+            return Err(terminal(Status::Cancelled, None, None));
+        }
         self.shared.borrow_mut().receipts.insert(
             frame.into(),
             Receipt {
@@ -491,12 +495,14 @@ mod tests {
                 different
             );
             let mut receipt = Receipt {
-                authorized: true,
+                authorized: false,
                 authority: Value::Null,
                 op: Some("operation".into()),
                 args: bound,
                 consumed: false,
             };
+            assert!(receipt.consume("operation", &actual).is_err());
+            receipt.authorized = true;
             assert!(receipt.consume("operation", &different).is_err());
             assert!(receipt.consume("operation", &actual).is_ok());
             assert!(receipt.consume("operation", &actual).is_err());

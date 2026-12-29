@@ -1440,15 +1440,22 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         journal: &mut Option<Journal<'_, '_>>,
+        approved: Option<State>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
-        let mut nested = state.clone();
-        if operation != crate::subrun::SUBRUN_OP_ID
-            && journal.as_ref().is_some_and(|j| j.execution.is_some())
-            && let Some(exit) = self.call_state(ops, step, &mut nested, journal)?
-        {
-            return Ok(exit);
-        }
+        let nested = match approved {
+            Some(nested) => nested,
+            None => {
+                let mut nested = state.clone();
+                if operation != crate::subrun::SUBRUN_OP_ID
+                    && journal.as_ref().is_some_and(|j| j.execution.is_some())
+                    && let Some(exit) = self.call_state(ops, step, &mut nested, journal)?
+                {
+                    return Ok(exit);
+                }
+                nested
+            }
+        };
 
         let frame = state.frame(step.path)?;
         if let Some(entry) = journal.as_ref() {
