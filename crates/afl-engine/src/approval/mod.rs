@@ -894,7 +894,13 @@ fn prepare_inner(
     match store.record_pending_decision(&pending, &canonical(&prepared)?) {
         Ok(()) => Ok(prepared),
         Err(crate::storage::Error::Conflict("current decision")) => {
-            recover(store, prepared)?.ok_or(Error::Binding)
+            if let Some(current) = recover(store, prepared)? {
+                Ok(current)
+            } else if store.checkpoint(&spec.run_id, &spec.frame)?.is_some() {
+                Err(crate::storage::Error::Conflict("decision checkpoint").into())
+            } else {
+                Err(Error::Binding)
+            }
         }
         Err(err) => Err(err.into()),
     }
@@ -1111,6 +1117,7 @@ fn consume_inner(
     let (prepared, status) = inspect(store, request.key)?;
     let run = requester::read_root_run(store, &request.key.run_id, admission.trust)?;
     prepared.check_consumer(request.current, &run, admission.trust)?;
+    requester::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
     prepared.check_pending_expiry(&status, admission.now_ms)?;
     record_verified(
         store,
