@@ -2137,6 +2137,17 @@ fn decide_publication(
     f.json(&args, 3, Some(&receipt(APPROVER, &f.approver)));
     assert!(!gh_state.join("pushes").exists());
     let signed = receipt("principal:maintainer", &SigningKey::from_bytes(&[10; 32]));
+    if choice == "open_pr" {
+        // Another `gh` login must leave the run and its decision pending.
+        fs::write(gh_state.join("login"), "other").unwrap();
+        for (args, vote) in [(&["resume", run][..], None), (&args[..], Some(&signed))] {
+            let output = f.run(args, vote);
+            assert_eq!(output.status.code(), Some(3), "{args:?}: {output:?}");
+            let status = f.json(&["status", run], 0, None);
+            assert_eq!(status["pending_decisions"][0]["step_path"], step);
+        }
+        fs::remove_file(gh_state.join("login")).unwrap();
+    }
     if f.dir
         .path()
         .join("state/afl/stop-after-publication-result")
