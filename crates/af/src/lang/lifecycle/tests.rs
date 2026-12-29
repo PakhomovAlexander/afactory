@@ -7886,6 +7886,11 @@ fn lifecycle_watch_terminates_on_durable_denial_before_terminal_checkpoint() {
             checkpointed,
             "cancelled",
         );
+        // Teardown has not finished, so the grant of this run must stay reserved for a resume.
+        let store = Store::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let context = approval::recorded_run(&store, run).unwrap();
+        assert!(matches!(terminal(&store, &context), Ok(None)));
+        drop(store);
         let watch = stage_7d_command(&f, &["lang", "watch", run])
             .spawn()
             .unwrap();

@@ -489,19 +489,23 @@ impl Publication<'_> {
         let recorded = decision_recorded(store, &spec)?;
         let binding = self.bind_decision(store, spec.clone(), admission, remote, &|| Ok(()));
         let (spec, pr) = recheck_binding(binding, recorded, || decision_recorded(store, &spec))?;
-        let check_expiry = |store: &Store, prepared: &PreparedDecision| -> Result<()> {
+        let recorded = recorded || decision_recorded(store, &spec)?;
+        let check_expiry = |store: &Store, prepared: &PreparedDecision| -> Result<bool> {
             // Another process may have settled the decision that was recorded above.
             if let Some((_, status)) = store.decision(&prepared.key()?)? {
                 prepared.check_pending_expiry(&status, admission.now_ms)?;
+                return Ok(status == DecisionStatus::Denied);
             }
-            Ok(())
+            Ok(false)
         };
-        if recorded {
+        let denied = if recorded {
             let prepared = approval::validate(store, &spec, admission)?;
-            check_expiry(store, &prepared)?;
-        }
-        if let Some(pr) = &pr {
-            remote.check_merge(pr)?;
+            check_expiry(store, &prepared)?
+        } else {
+            false
+        };
+        if let Some(pr) = pr.filter(|_| !denied) {
+            remote.check_merge(&pr)?;
         }
         let prepared = approval::prepare(store, &spec, admission)?;
         check_expiry(store, &prepared)?;
@@ -525,14 +529,15 @@ impl Publication<'_> {
                 timing.sample().map(drop)
             });
         let (spec, pr) = recheck_binding(binding, recorded, || decision_recorded(store, &spec))?;
+        let recorded = recorded || decision_recorded(store, &spec)?;
         if let Some(pr) = &pr {
-            if recorded {
+            let denied = if recorded {
                 // Read the recorded binding and expiry before checking merge readiness.
                 let sample = timing.sample()?;
                 if let Target::Merge { report, .. } = self.target {
                     report.check_opening_authority(&sample)?;
                 }
-                approval::prepare_relative(
+                let prepared = approval::prepare_relative(
                     store,
                     spec.clone(),
                     &sample.admission(),
@@ -540,8 +545,16 @@ impl Publication<'_> {
                     ttl_ms,
                     false,
                 )?;
+                matches!(
+                    store.decision(&prepared.key()?)?,
+                    Some((_, DecisionStatus::Denied))
+                )
+            } else {
+                false
+            };
+            if !denied {
+                remote.check_merge(pr)?;
             }
-            remote.check_merge(pr)?;
             timing.sample()?;
         }
         let sample = timing.sample()?;
@@ -608,6 +621,7 @@ impl Publication<'_> {
         let admission = live.admission();
         let run =
             approval::requester::read_root_run(store, &prepared.key()?.run_id, admission.trust)?;
+        approval::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
         let current = self
             .current(store, &run, &admission, remote)
             .map_err(binding_error)?;

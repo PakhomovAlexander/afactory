@@ -875,9 +875,17 @@ fn prepare_inner(
                 current
                     .check_pending_expiry(&status, admission.now_ms)
                     .map_err(|error| error.at_decision(&key, admission.now_ms))?;
-                if status != DecisionStatus::Denied {
-                    current.check_live_quorum(&run, admission)?;
-                }
+            }
+            let requires_live_quorum = if status == DecisionStatus::Denied {
+                !matches!(
+                    current.preimage.consumer_binding.op_id.as_str(),
+                    STRUCTURAL_DECISION_OP | afl_ir::ISSUE_GRANT_OP
+                )
+            } else {
+                ttl_ms.is_some()
+            };
+            if requires_live_quorum {
+                current.check_live_quorum(&run, admission)?;
             }
             Ok(Some(current))
         };
