@@ -440,7 +440,8 @@ impl Adapter for RegisteredConnector<'_> {
         let Some(payload) = payload else {
             return Ok(SuspendResumeOutcome::Pending);
         };
-        let value = serde_json::from_slice(&payload)?;
+        let value =
+            serde_json::from_slice(&payload).map_err(|_| af_connector::Error::InvalidResult)?;
         self.connector.validate_result(call.operation, &value)?;
         Ok(SuspendResumeOutcome::Completed(value))
     }
