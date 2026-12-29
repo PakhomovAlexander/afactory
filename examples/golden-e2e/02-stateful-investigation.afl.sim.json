@@ -1,5 +1,5 @@
 {
-  "schema": "afl/sim-suite@1",
+  "schema": "afl/sim-suite@2",
   "scenario": "02-stateful-investigation.afl",
   "mocks_mode": "strict",
   "policy": {
@@ -29,10 +29,11 @@
       },
       "mocks": {
         "worktree": {
-          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "expect_input": {"repo": "PakhomovAlexander/afactory", "branch": "main", "issue_number": 426},
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64",
           "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
-          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
-          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
           "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "initial_kv": { "found": false, "value": null, "version": 0 },
@@ -58,7 +59,9 @@
         "final_kv": { "found": true, "value": { "some": "Round 1 runtime" }, "version": 2 },
         "final_log": { "entries": ["r0", "e0", "r1", "e1"], "summary": "4 non-duplicate findings across 2 rounds" },
         "verdict": { "accepted": true, "reason": "Verified v0->v2 CAS progression and 4 non-duplicate findings." },
-        "rm_wt": { "released": true }
+        "rm_wt": {
+          "expect_input": {"worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64"}
+        }
       },
       "expect": {
         "status": "succeeded",
