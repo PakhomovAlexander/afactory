@@ -36,6 +36,25 @@ sys.modules[SPEC.name] = HARNESS
 SPEC.loader.exec_module(HARNESS)
 
 
+def _copy_writable_tree(src: Path, dst: Path) -> None:
+    """Copy a fixture directory into a temp tree and ensure dirs/files are writable.
+
+    Inside read-only check sandboxes (e.g., `af` task checks), source fixtures
+    have `0o555`/`0o444` modes that `shutil.copytree` preserves via `copystat`.
+    """
+    shutil.copytree(src, dst, copy_function=shutil.copyfile)
+    for root, dirs, files in os.walk(dst, topdown=True):
+        os.chmod(root, 0o700)
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
+        for f in files:
+            p = os.path.join(root, f)
+            if not os.path.islink(p):
+                os.chmod(p, 0o600)
+
+
 def _fake_ir_digest(name: str) -> str:
     return HARNESS.sha256_bytes(f"fake-ir:{name}".encode("utf-8"))
 
@@ -349,7 +368,7 @@ class FixtureDerivationTests(unittest.TestCase):
             with self.subTest(case=label):
                 with tempfile.TemporaryDirectory() as tmp:
                     suite_dir = Path(tmp) / "golden"
-                    shutil.copytree(GOLDEN_DIR, suite_dir)
+                    _copy_writable_tree(GOLDEN_DIR, suite_dir)
                     sim_path = suite_dir / sc.sim
                     data = json.loads(sim_path.read_text(encoding="utf-8"))
                     mutate(data)
@@ -363,7 +382,7 @@ class FixtureDerivationTests(unittest.TestCase):
         sc = HARNESS.SCENARIOS[0]
         with tempfile.TemporaryDirectory() as tmp:
             suite_dir = Path(tmp) / "golden"
-            shutil.copytree(GOLDEN_DIR, suite_dir)
+            _copy_writable_tree(GOLDEN_DIR, suite_dir)
             sim_path = suite_dir / sc.sim
             real_copy = Path(tmp) / "outside.json"
             shutil.copyfile(sim_path, real_copy)
@@ -909,7 +928,7 @@ class SimulationValidationTests(unittest.TestCase):
         # Unhashable fixture expect.status / expect.reason must fail cleanly
         with tempfile.TemporaryDirectory() as tmp:
             suite_dir = Path(tmp) / "golden"
-            shutil.copytree(GOLDEN_DIR, suite_dir)
+            _copy_writable_tree(GOLDEN_DIR, suite_dir)
             sim_path = suite_dir / self.sc01.sim
             data = json.loads(sim_path.read_text(encoding="utf-8"))
             data["cases"][0]["expect"]["status"] = ["succeeded"]
