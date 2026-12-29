@@ -539,6 +539,7 @@ fn pending_consumer_error(error: reducer::Error) -> reducer::Error {
             approval::Error::Binding.into()
         }
         reducer::Error::Reference(message) => reducer::Error::HostUnavailable(message),
+        reducer::Error::Connector(error) => reducer::Error::HostUnavailable(error.to_string()),
         error => error,
     }
 }
@@ -570,6 +571,15 @@ mod tests {
         assert!(matches!(
             &error,
             reducer::Error::HostUnavailable(detail) if detail == message
+        ));
+        assert!(error.stops_teardown());
+
+        let connector_error = af_connector::Error::InvalidResult;
+        let message = connector_error.to_string();
+        let error = pending_consumer_error(reducer::Error::Connector(connector_error));
+        assert!(matches!(
+            &error,
+            reducer::Error::HostUnavailable(detail) if detail == &message
         ));
         assert!(error.stops_teardown());
 
