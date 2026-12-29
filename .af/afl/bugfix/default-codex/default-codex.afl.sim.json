@@ -1,0 +1,983 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "default-codex.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "max_repair_rounds": 2
+  },
+  "trust": {
+    "owners": {}
+  },
+  "cases": [
+    {
+      "name": "clean_on_round_one",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "patch": {
+          "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160",
+          "expect_input": {
+            "input": {
+              "base_sha": "sha1:0000000000000000000000000000000000000001"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+          }
+        },
+        "candidate": {
+          "commit_sha": "sha1:000000000000000000000000000000000000000a",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "changed_paths": [
+            "src/lib.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+          }
+        },
+        "result/repair@0/checks": {
+          "passed": true,
+          "summary": "Checks passed.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/bugs": {
+          "blockers": [],
+          "majors": [],
+          "minors": [
+            {
+              "file": "src/lib.rs",
+              "line": 3,
+              "title": "Stale comment",
+              "body": "The comment names the old routine.",
+              "fix": "Update the comment."
+            }
+          ],
+          "expect_input": {
+            "input": {
+              "focus": "bugs"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/correctness": {
+          "blockers": [],
+          "majors": [],
+          "minors": [],
+          "expect_input": {
+            "input": {
+              "focus": "correctness"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "goal/verdict": {
+          "accepted": true,
+          "feedback": "Requirements met.",
+          "expect_input": {
+            "input": {
+              "commit_sha": "sha1:000000000000000000000000000000000000000a",
+              "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+              "checks_digest": {
+                "some": "sha256:0000000000000000000000000000000000000000000000000000000000000064"
+              }
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "result": {
+            "rounds_used": 1,
+            "snapshot": {
+              "commit_sha": "sha1:000000000000000000000000000000000000000a",
+              "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+              "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+              "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+              "changed_paths": [
+                "src/lib.rs"
+              ]
+            },
+            "checks_digest": {
+              "some": "sha256:0000000000000000000000000000000000000000000000000000000000000064"
+            },
+            "assessment": {
+              "outcome": "review_passed",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": []
+                }
+              },
+              "finding_snapshot": {
+                "commit_sha": "sha1:000000000000000000000000000000000000000a",
+                "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+                "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+                "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+                "changed_paths": [
+                  "src/lib.rs"
+                ]
+              },
+              "feedback": "Checks passed."
+            }
+          },
+          "outcome": "verified",
+          "evaluation": {
+            "some": {
+              "accepted": true,
+              "feedback": "Requirements met."
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "targeted_repair_verified",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "patch": {
+          "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160",
+          "expect_input": {
+            "input": {
+              "base_sha": "sha1:0000000000000000000000000000000000000001"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+          }
+        },
+        "candidate": {
+          "commit_sha": "sha1:000000000000000000000000000000000000000a",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "changed_paths": [
+            "src/lib.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+          }
+        },
+        "result/repair@0/checks": {
+          "passed": true,
+          "summary": "Checks passed.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/bugs": {
+          "blockers": [
+            {
+              "file": "src/lib.rs",
+              "line": 21,
+              "title": "Empty input panics",
+              "body": "The first element is read before checking length.",
+              "fix": "Return an empty result before indexing."
+            }
+          ],
+          "majors": [],
+          "minors": [
+            {
+              "file": "src/lib.rs",
+              "line": 3,
+              "title": "Stale comment",
+              "body": "The comment names the old routine.",
+              "fix": "Update the comment."
+            }
+          ],
+          "expect_input": {
+            "input": {
+              "focus": "bugs"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/correctness": {
+          "blockers": [],
+          "majors": [
+            {
+              "file": "src/lib.rs",
+              "line": 35,
+              "title": "Cleanup runs twice",
+              "body": "The error and exit paths both close the same resource.",
+              "fix": "Use one cleanup path."
+            }
+          ],
+          "minors": [],
+          "expect_input": {
+            "input": {
+              "focus": "correctness"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@1/current/patch": {
+          "patch_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000033@text/x-patch:80",
+          "expect_input": {
+            "input": {
+              "prior_sha": "sha1:000000000000000000000000000000000000000a",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 21,
+                      "title": "Empty input panics",
+                      "body": "The first element is read before checking length.",
+                      "fix": "Return an empty result before indexing."
+                    }
+                  ],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 35,
+                      "title": "Cleanup runs twice",
+                      "body": "The error and exit paths both close the same resource.",
+                      "fix": "Use one cleanup path."
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@1/current/sealed": {
+          "commit_sha": "sha1:0000000000000000000000000000000000000014",
+          "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160",
+          "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+          "changed_paths": [
+            "src/lib.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000033@text/x-patch:80"
+          }
+        },
+        "result/repair@1/checks": {
+          "passed": true,
+          "summary": "Checks passed.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000065",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "result/repair@1/assessed/review/verdict": {
+          "fixed": {
+            "bugs": {
+              "blockers": [
+                {
+                  "file": "src/lib.rs",
+                  "line": 21,
+                  "title": "Empty input panics",
+                  "body": "The first element is read before checking length.",
+                  "fix": "Return an empty result before indexing."
+                }
+              ],
+              "majors": []
+            },
+            "correctness": {
+              "blockers": [],
+              "majors": [
+                {
+                  "file": "src/lib.rs",
+                  "line": 35,
+                  "title": "Cleanup runs twice",
+                  "body": "The error and exit paths both close the same resource.",
+                  "fix": "Use one cleanup path."
+                }
+              ]
+            }
+          },
+          "feedback": "Both required findings are fixed.",
+          "expect_input": {
+            "input": {
+              "finding_sha": "sha1:000000000000000000000000000000000000000a",
+              "finding_diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+              "candidate_sha": "sha1:0000000000000000000000000000000000000014",
+              "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+              "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000065",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 21,
+                      "title": "Empty input panics",
+                      "body": "The first element is read before checking length.",
+                      "fix": "Return an empty result before indexing."
+                    }
+                  ],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 35,
+                      "title": "Cleanup runs twice",
+                      "body": "The error and exit paths both close the same resource.",
+                      "fix": "Use one cleanup path."
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160"
+          }
+        },
+        "goal/verdict": {
+          "accepted": true,
+          "feedback": "Requirements met.",
+          "expect_input": {
+            "input": {
+              "commit_sha": "sha1:0000000000000000000000000000000000000014",
+              "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+              "checks_digest": {
+                "some": "sha256:0000000000000000000000000000000000000000000000000000000000000065"
+              }
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160"
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "result": {
+            "rounds_used": 2,
+            "snapshot": {
+              "commit_sha": "sha1:0000000000000000000000000000000000000014",
+              "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+              "diff_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160",
+              "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+              "changed_paths": [
+                "src/lib.rs"
+              ]
+            },
+            "checks_digest": {
+              "some": "sha256:0000000000000000000000000000000000000000000000000000000000000065"
+            },
+            "assessment": {
+              "outcome": "targeted_fixes_passed",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": []
+                }
+              },
+              "finding_snapshot": {
+                "commit_sha": "sha1:000000000000000000000000000000000000000a",
+                "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+                "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+                "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+                "changed_paths": [
+                  "src/lib.rs"
+                ]
+              },
+              "feedback": "Both required findings are fixed."
+            }
+          },
+          "outcome": "verified",
+          "evaluation": {
+            "some": {
+              "accepted": true,
+              "feedback": "Requirements met."
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "changes_requested_after_partial_fix",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "patch": {
+          "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160",
+          "expect_input": {
+            "input": {
+              "base_sha": "sha1:0000000000000000000000000000000000000001"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+          }
+        },
+        "candidate": {
+          "commit_sha": "sha1:000000000000000000000000000000000000000a",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "changed_paths": [
+            "src/lib.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+          }
+        },
+        "result/repair@0/checks": {
+          "passed": true,
+          "summary": "Checks passed.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/bugs": {
+          "blockers": [
+            {
+              "file": "src/lib.rs",
+              "line": 21,
+              "title": "Empty input panics",
+              "body": "The first element is read before checking length.",
+              "fix": "Return an empty result before indexing."
+            }
+          ],
+          "majors": [],
+          "minors": [
+            {
+              "file": "src/lib.rs",
+              "line": 3,
+              "title": "Stale comment",
+              "body": "The comment names the old routine.",
+              "fix": "Update the comment."
+            }
+          ],
+          "expect_input": {
+            "input": {
+              "focus": "bugs"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/correctness": {
+          "blockers": [],
+          "majors": [
+            {
+              "file": "src/lib.rs",
+              "line": 35,
+              "title": "Cleanup runs twice",
+              "body": "The error and exit paths both close the same resource.",
+              "fix": "Use one cleanup path."
+            }
+          ],
+          "minors": [],
+          "expect_input": {
+            "input": {
+              "focus": "correctness"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@1/current/patch": {
+          "patch_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000033@text/x-patch:80",
+          "expect_input": {
+            "input": {
+              "prior_sha": "sha1:000000000000000000000000000000000000000a",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 21,
+                      "title": "Empty input panics",
+                      "body": "The first element is read before checking length.",
+                      "fix": "Return an empty result before indexing."
+                    }
+                  ],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 35,
+                      "title": "Cleanup runs twice",
+                      "body": "The error and exit paths both close the same resource.",
+                      "fix": "Use one cleanup path."
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@1/current/sealed": {
+          "commit_sha": "sha1:0000000000000000000000000000000000000014",
+          "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160",
+          "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+          "changed_paths": [
+            "src/lib.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000033@text/x-patch:80"
+          }
+        },
+        "result/repair@1/checks": {
+          "passed": true,
+          "summary": "Checks passed.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000065",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "result/repair@1/assessed/review/verdict": {
+          "fixed": {
+            "bugs": {
+              "blockers": [
+                {
+                  "file": "src/lib.rs",
+                  "line": 21,
+                  "title": "Empty input panics",
+                  "body": "The first element is read before checking length.",
+                  "fix": "Return an empty result before indexing."
+                }
+              ],
+              "majors": []
+            },
+            "correctness": {
+              "blockers": [],
+              "majors": []
+            }
+          },
+          "feedback": "The correctness major is still open.",
+          "expect_input": {
+            "input": {
+              "finding_sha": "sha1:000000000000000000000000000000000000000a",
+              "finding_diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+              "candidate_sha": "sha1:0000000000000000000000000000000000000014",
+              "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+              "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000065",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 21,
+                      "title": "Empty input panics",
+                      "body": "The first element is read before checking length.",
+                      "fix": "Return an empty result before indexing."
+                    }
+                  ],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 35,
+                      "title": "Cleanup runs twice",
+                      "body": "The error and exit paths both close the same resource.",
+                      "fix": "Use one cleanup path."
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160"
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "result": {
+            "rounds_used": 2,
+            "snapshot": {
+              "commit_sha": "sha1:0000000000000000000000000000000000000014",
+              "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+              "diff_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160",
+              "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+              "changed_paths": [
+                "src/lib.rs"
+              ]
+            },
+            "checks_digest": {
+              "some": "sha256:0000000000000000000000000000000000000000000000000000000000000065"
+            },
+            "assessment": {
+              "outcome": "changes_requested",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 21,
+                      "title": "Empty input panics",
+                      "body": "The first element is read before checking length.",
+                      "fix": "Return an empty result before indexing."
+                    }
+                  ],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 35,
+                      "title": "Cleanup runs twice",
+                      "body": "The error and exit paths both close the same resource.",
+                      "fix": "Use one cleanup path."
+                    }
+                  ]
+                }
+              },
+              "finding_snapshot": {
+                "commit_sha": "sha1:000000000000000000000000000000000000000a",
+                "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+                "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+                "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+                "changed_paths": [
+                  "src/lib.rs"
+                ]
+              },
+              "feedback": "The correctness major is still open."
+            }
+          },
+          "outcome": "changes_requested",
+          "evaluation": null
+        }
+      }
+    },
+    {
+      "name": "gate_failed_after_repair",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+      },
+      "mocks": {
+        "patch": {
+          "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160",
+          "expect_input": {
+            "input": {
+              "base_sha": "sha1:0000000000000000000000000000000000000001"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024"
+          }
+        },
+        "candidate": {
+          "commit_sha": "sha1:000000000000000000000000000000000000000a",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "changed_paths": [
+            "src/lib.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+          }
+        },
+        "result/repair@0/checks": {
+          "passed": true,
+          "summary": "Checks passed.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/bugs": {
+          "blockers": [
+            {
+              "file": "src/lib.rs",
+              "line": 21,
+              "title": "Empty input panics",
+              "body": "The first element is read before checking length.",
+              "fix": "Return an empty result before indexing."
+            }
+          ],
+          "majors": [],
+          "minors": [
+            {
+              "file": "src/lib.rs",
+              "line": 3,
+              "title": "Stale comment",
+              "body": "The comment names the old routine.",
+              "fix": "Update the comment."
+            }
+          ],
+          "expect_input": {
+            "input": {
+              "focus": "bugs"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@0/assessed/review/lanes/correctness": {
+          "blockers": [],
+          "majors": [
+            {
+              "file": "src/lib.rs",
+              "line": 35,
+              "title": "Cleanup runs twice",
+              "body": "The error and exit paths both close the same resource.",
+              "fix": "Use one cleanup path."
+            }
+          ],
+          "minors": [],
+          "expect_input": {
+            "input": {
+              "focus": "correctness"
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@1/current/patch": {
+          "patch_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000033@text/x-patch:80",
+          "expect_input": {
+            "input": {
+              "prior_sha": "sha1:000000000000000000000000000000000000000a",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 21,
+                      "title": "Empty input panics",
+                      "body": "The first element is read before checking length.",
+                      "fix": "Return an empty result before indexing."
+                    }
+                  ],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 35,
+                      "title": "Cleanup runs twice",
+                      "body": "The error and exit paths both close the same resource.",
+                      "fix": "Use one cleanup path."
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "expect_mounts": {
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "candidate_tree": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "candidate_diff": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160"
+          }
+        },
+        "result/repair@1/current/sealed": {
+          "commit_sha": "sha1:0000000000000000000000000000000000000014",
+          "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160",
+          "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+          "changed_paths": [
+            "src/lib.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000033@text/x-patch:80"
+          }
+        },
+        "result/repair@1/checks": {
+          "passed": false,
+          "summary": "The repaired tree failed checks.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000065",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "result": {
+            "rounds_used": 2,
+            "snapshot": {
+              "commit_sha": "sha1:0000000000000000000000000000000000000014",
+              "tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000014@application/vnd.afl.local-tree+json:1024",
+              "diff_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000015@text/x-patch:160",
+              "diff_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000015",
+              "changed_paths": [
+                "src/lib.rs"
+              ]
+            },
+            "checks_digest": {
+              "some": "sha256:0000000000000000000000000000000000000000000000000000000000000065"
+            },
+            "assessment": {
+              "outcome": "checks_failed",
+              "open_findings": {
+                "bugs": {
+                  "blockers": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 21,
+                      "title": "Empty input panics",
+                      "body": "The first element is read before checking length.",
+                      "fix": "Return an empty result before indexing."
+                    }
+                  ],
+                  "majors": []
+                },
+                "correctness": {
+                  "blockers": [],
+                  "majors": [
+                    {
+                      "file": "src/lib.rs",
+                      "line": 35,
+                      "title": "Cleanup runs twice",
+                      "body": "The error and exit paths both close the same resource.",
+                      "fix": "Use one cleanup path."
+                    }
+                  ]
+                }
+              },
+              "finding_snapshot": {
+                "commit_sha": "sha1:000000000000000000000000000000000000000a",
+                "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+                "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+                "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+                "changed_paths": [
+                  "src/lib.rs"
+                ]
+              },
+              "feedback": "The repaired tree failed checks."
+            }
+          },
+          "outcome": "gate_failed",
+          "evaluation": null
+        }
+      }
+    }
+  ]
+}
