@@ -388,7 +388,9 @@ def run_bounded(argv, *, max_timeout=None, **kwargs):
         return subprocess.run(argv, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired:
         if DRIVER_DEADLINE is not None and (
-                time.monotonic() >= DRIVER_DEADLINE or (max_timeout is None and timeout < 14400)):
+                time.monotonic() >= DRIVER_DEADLINE
+                or (max_timeout is None and timeout < 14400)
+                or (max_timeout is not None and limit <= max_timeout)):
             raise DriverTimeout() from None
         raise
 
@@ -2043,44 +2045,44 @@ def main():
                     return 0
                 time.sleep(2)
         with lease(directory):
-            if args.command == 'manifest':
-                if not controller.path.exists():
-                    raise Refusal('missing_run: plan or cut first')
-                run_state = load(controller.path)
-                plan = run_state['plan']
-                if plan['repo'] != args.repo or plan['remote'] != args.remote:
-                    raise Refusal('identity_conflict: repository or remote differs')
-                if args.version is not None and plan['version'] != args.version:
-                    raise Refusal('version_conflict: manifest reservation holds version ' + plan['version'])
-                if args.source and plan['source'] != args.source:
-                    raise Refusal('source_conflict: manifest reservation holds source ' + plan['source'])
-                if controller.blob(plan['source'], 'scripts/release-manifest.py') != (
-                        ROOT / 'scripts/release-manifest.py').read_text().strip():
-                    raise Refusal('authority_source_mismatch: fetched source must contain reviewed scripts/release-manifest.py')
-                release_manifest = load_release_manifest()
-                try:
-                    payload = release_manifest.build_from_controller_state(
-                        directory,
-                        run_state,
-                        provisional=args.provisional,
-                        pin_mode=args.pin_mode,
-                        receipts_dir=args.receipts_dir,
-                        baseline_source_sha=args.baseline_source_sha,
-                        grant_path=args.grant,
-                        require_cut_gate=args.require_cut_gate,
-                        now_utc=args.now_utc,
-                        native_reference_report=args.native_reference_report,
-                        emit_inputs_dir=args.emit_inputs_dir,
-                        resume_only=args.resume_manifest,
-                        output_path=args.output,
-                        hold_lease=False,
-                    )
-                except release_manifest.ManifestError as error:
-                    raise Refusal(str(error)) from error
-                print(json.dumps(payload, sort_keys=True) if args.format == 'json'
-                      else release_manifest.render_markdown(payload))
-                return 0
             try:
+                if args.command == 'manifest':
+                    if not controller.path.exists():
+                        raise Refusal('missing_run: plan or cut first')
+                    run_state = load(controller.path)
+                    plan = run_state['plan']
+                    if plan['repo'] != args.repo or plan['remote'] != args.remote:
+                        raise Refusal('identity_conflict: repository or remote differs')
+                    if args.version is not None and plan['version'] != args.version:
+                        raise Refusal('version_conflict: manifest reservation holds version ' + plan['version'])
+                    if args.source and plan['source'] != args.source:
+                        raise Refusal('source_conflict: manifest reservation holds source ' + plan['source'])
+                    if controller.blob(plan['source'], 'scripts/release-manifest.py') != (
+                            ROOT / 'scripts/release-manifest.py').read_text().strip():
+                        raise Refusal('authority_source_mismatch: fetched source must contain reviewed scripts/release-manifest.py')
+                    release_manifest = load_release_manifest()
+                    try:
+                        payload = release_manifest.build_from_controller_state(
+                            directory,
+                            run_state,
+                            provisional=args.provisional,
+                            pin_mode=args.pin_mode,
+                            receipts_dir=args.receipts_dir,
+                            baseline_source_sha=args.baseline_source_sha,
+                            grant_path=args.grant,
+                            require_cut_gate=args.require_cut_gate,
+                            now_utc=args.now_utc,
+                            native_reference_report=args.native_reference_report,
+                            emit_inputs_dir=args.emit_inputs_dir,
+                            resume_only=args.resume_manifest,
+                            output_path=args.output,
+                            hold_lease=False,
+                        )
+                    except release_manifest.ManifestError as error:
+                        raise Refusal(str(error)) from error
+                    print(json.dumps(payload, sort_keys=True) if args.format == 'json'
+                          else release_manifest.render_markdown(payload))
+                    return 0
                 check_gh_capabilities()
                 if args.new:
                     controller.new_run()
@@ -2092,6 +2094,10 @@ def main():
                 display(controller.state, args.format)
             except (DriverTimeout, KeyboardInterrupt) as error:
                 reason = 'driver_timeout' if isinstance(error, DriverTimeout) else 'operator_interrupted'
+                if args.command == 'manifest':
+                    print('release: ' + reason + '; manifest interrupted (controller reservation retained)',
+                          file=sys.stderr)
+                    return 124 if isinstance(error, DriverTimeout) else 130
                 controller.stopped(reason)
                 if controller.state:
                     display(controller.state, args.format)

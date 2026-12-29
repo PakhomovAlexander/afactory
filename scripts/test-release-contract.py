@@ -2130,7 +2130,7 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         self.assertEqual(
             set(jobs),
             {'resolve', 'check', 'build', 'sign-bundle', 'qualify-exact-payload',
-             'qualify-aggregate', 'publish', 'pin'},
+             'qualify-aggregate', 'publish', 'qualify', 'pin'},
         )
         # Consistent af-$tag-$target.tar.gz naming (never double-v af-v$tag), and build
         # upload artifact names match sign-bundle's tightened download pattern.
@@ -2150,7 +2150,7 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
 
         # Explicit !cancelled() guard on every dependent job in the DAG.
         for job_id in ('check', 'build', 'sign-bundle', 'qualify-exact-payload',
-                       'qualify-aggregate', 'publish', 'pin'):
+                       'qualify-aggregate', 'publish', 'qualify', 'pin'):
             cond = _folded_job_if(jobs[job_id])
             self.assertIsNotNone(cond, f'{job_id} must declare an explicit if: guard')
             self.assertIn('!cancelled()', cond, f'{job_id} must guard with !cancelled()')
@@ -2174,8 +2174,8 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         self.assertEqual(len(upload_steps), 1)
         self.assertIn("if: steps.bundle.outputs.reused != 'true'", '\n'.join(upload_steps[0]))
 
-        # qualify-exact-payload & qualify-aggregate: unprivileged (zero write perms, zero secrets).
-        for job_id in ('qualify-exact-payload', 'qualify-aggregate'):
+        # qualify-exact-payload, qualify-aggregate & qualify: unprivileged (zero write perms, zero secrets).
+        for job_id in ('qualify-exact-payload', 'qualify-aggregate', 'qualify'):
             body = code_lines(jobs[job_id])
             self.assertIn('contents: read', body)
             self.assertNotIn('contents: write', body)
@@ -2214,7 +2214,7 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
         jobs = workflow_text.jobs(workflow)
         order = ['check', 'build', 'sign-bundle', 'qualify-exact-payload',
-                 'qualify-aggregate', 'publish', 'pin']
+                 'qualify-aggregate', 'publish', 'qualify', 'pin']
 
         def simulate(resolve_outputs, *, resolve_result='success', outcomes=None, cancelled=False):
             outcomes = outcomes or {}
@@ -2228,31 +2228,34 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
                 results[job_id] = outcomes.get(job_id, 'success') if should_run else 'skipped'
             return results
 
-        # (a) RC attestation reuse: check & build skipped, sign-bundle runs, qualify skipped, publish & pin run.
+        # (a) RC attestation reuse: check & build skipped, sign-bundle runs, exact-payload skipped, publish + qualify + pin run.
         rc_reuse = simulate({'tag': 'v0.16.0-rc.11', 'prerelease': 'true',
                              'reuse_attested': 'true', 'duplicate_intent_trigger': 'false'})
         self.assertEqual(rc_reuse, {
             'resolve': 'success', 'check': 'skipped', 'build': 'skipped',
             'sign-bundle': 'success', 'qualify-exact-payload': 'skipped',
-            'qualify-aggregate': 'skipped', 'publish': 'success', 'pin': 'success',
+            'qualify-aggregate': 'skipped', 'publish': 'success',
+            'qualify': 'success', 'pin': 'success',
         })
 
-        # (b) Stable attestation reuse: check & build skipped, sign-bundle + qualify-* + publish + pin MUST run.
+        # (b) Stable attestation reuse: check & build skipped, sign-bundle + qualify-* + publish + qualify + pin MUST run.
         stable_reuse = simulate({'tag': 'v0.16.0', 'prerelease': 'false',
                                  'reuse_attested': 'true', 'duplicate_intent_trigger': 'false'})
         self.assertEqual(stable_reuse, {
             'resolve': 'success', 'check': 'skipped', 'build': 'skipped',
             'sign-bundle': 'success', 'qualify-exact-payload': 'success',
-            'qualify-aggregate': 'success', 'publish': 'success', 'pin': 'success',
+            'qualify-aggregate': 'success', 'publish': 'success',
+            'qualify': 'success', 'pin': 'success',
         })
 
-        # (b2) Stable reuse blocked if qualify-exact-payload fails or qualify-aggregate is skipped/fails.
+        # (b2) Stable reuse blocked if qualify-exact-payload, qualify-aggregate, or manifest qualify fails.
         stable_qual_fail = simulate(
             {'tag': 'v0.16.0', 'prerelease': 'false', 'reuse_attested': 'true', 'duplicate_intent_trigger': 'false'},
             outcomes={'qualify-exact-payload': 'failure'},
         )
         self.assertEqual(stable_qual_fail['qualify-aggregate'], 'skipped')
         self.assertEqual(stable_qual_fail['publish'], 'skipped')
+        self.assertEqual(stable_qual_fail['qualify'], 'skipped')
         self.assertEqual(stable_qual_fail['pin'], 'skipped')
 
         stable_agg_fail = simulate(
@@ -2260,7 +2263,15 @@ class SeparatedPublishAndAflContract(unittest.TestCase):
             outcomes={'qualify-aggregate': 'failure'},
         )
         self.assertEqual(stable_agg_fail['publish'], 'skipped')
+        self.assertEqual(stable_agg_fail['qualify'], 'skipped')
         self.assertEqual(stable_agg_fail['pin'], 'skipped')
+
+        manifest_qual_fail = simulate(
+            {'tag': 'v0.16.0', 'prerelease': 'false', 'reuse_attested': 'true', 'duplicate_intent_trigger': 'false'},
+            outcomes={'qualify': 'failure'},
+        )
+        self.assertEqual(manifest_qual_fail['publish'], 'success')
+        self.assertEqual(manifest_qual_fail['pin'], 'skipped')
 
         # (c) Fallback full validation (RC & Stable).
         rc_full = simulate({'tag': 'v0.16.0-rc.11', 'prerelease': 'true',
@@ -3609,10 +3620,20 @@ class ReleaseManifestContract(unittest.TestCase):
         self.assertLess(workflow.index('\n  publish:\n'), workflow.index('\n  qualify:\n'))
         self.assertLess(workflow.index('\n  qualify:\n'), workflow.index('\n  pin:\n'))
 
+        # Structurally verify job dependency chain: qualify depends on publish, and pin depends on qualify.
+        self.assertEqual(workflow_text.key(jobs['qualify'], 'needs'), '[resolve, publish]')
+        self.assertEqual(workflow_text.key(jobs['pin'], 'needs'), '[resolve, publish, qualify]')
+
         publish_text = '\n'.join(jobs['publish'])
         self.assertIn('fetch-depth: 2', publish_text)
+        self.assertIn('scripts/release-bundle.py --download-by-id', publish_text)
+        self.assertIn('manifest_artifact: ${{ steps.manifest.outputs.manifest_artifact }}', publish_text)
+        self.assertIn('bundle_artifact: ${{ steps.manifest.outputs.bundle_artifact }}', publish_text)
         self.assertIn('python3 -I scripts/release-manifest.py build', publish_text)
-        self.assertIn('name: release-manifest-${{ needs.resolve.outputs.tag }}-${{ github.sha }}', publish_text)
+        self.assertIn('manifest_artifact="release-manifest-${RELEASE_TAG}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}"', publish_text)
+        self.assertIn('bundle_artifact="release-qualify-bundle-${RELEASE_TAG}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}"', publish_text)
+        self.assertIn('name: ${{ steps.manifest.outputs.manifest_artifact }}', publish_text)
+        self.assertIn('name: ${{ steps.manifest.outputs.bundle_artifact }}', publish_text)
         # Manifest generation must happen before Publish uploads any release asset.
         self.assertLess(
             publish_text.index('Generate and verify immutable release manifest'),
@@ -3620,13 +3641,18 @@ class ReleaseManifestContract(unittest.TestCase):
         )
 
         qualify_text = '\n'.join(jobs['qualify'])
-        self.assertEqual(workflow_text.key(jobs['qualify'], 'needs'), '[resolve, publish]')
         self.assertIn('contents: read', qualify_text)
         self.assertNotIn(': write', qualify_text)
         self.assertNotIn('secrets.', qualify_text)
         self.assertNotIn('GH_TOKEN', qualify_text)
         self.assertIn('persist-credentials: false', qualify_text)
+        self.assertIn('name: ${{ needs.publish.outputs.manifest_artifact }}', qualify_text)
+        self.assertIn('name: ${{ needs.publish.outputs.bundle_artifact }}', qualify_text)
         self.assertIn('python3 -I scripts/release-manifest.py verify', qualify_text)
+        self.assertIn('--repo-root .', qualify_text)
+        self.assertIn('--assets-dir target/signed-bundle', qualify_text)
+        self.assertIn('--dist-dir target/signed-bundle/dist', qualify_text)
+        self.assertIn('--inputs-dir target/release-manifest/inputs', qualify_text)
         self.assertIn('--require-signed', qualify_text)
 
     def test_release_manifest_policy_targets_and_excluded_ga_invariants(self):

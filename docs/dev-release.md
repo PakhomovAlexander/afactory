@@ -417,7 +417,7 @@ incomplete or unobservable collections refuse planning or recovery rather than i
 Every candidate and stable version binds one immutable `af.release-manifest/1` document
 (`scripts/release-manifest.py` and `./dev release manifest --repo OWNER/REPO --state-dir DIR`)
 reusing the release controller's exclusive mode-0700 repository lease (`lock`) and `run.json`
-reservation without altering `af.dev-release-run/3` state parity.
+reservation without altering `af.dev-release-run/4` state parity.
 
 The manifest binds exact repository, approved source SHA, tagged/merged release commit SHA,
 version, target list from `scripts/release_policy.py --matrix` (`aarch64-apple-darwin`,
@@ -458,14 +458,17 @@ Excluded GA IDs (`10`, `19`, `26`, `35`) are never required and are refused if s
 
 `.github/workflows/release.yml` runs `scripts/release-manifest.py build` inside `publish` right
 after restoring or retaining the signed bundle (and before uploading release assets), retaining
-the immutable `release-manifest-vVERSION-SHA` artifact for 90 days. A read-only `qualify` job
-(`permissions: contents: read`, no secrets) independently verifies the manifest and emitted
-inputs before publication completes. From one verified manifest, `emit-inputs` produces
-target-specific checksums (`checksums/<target>.sha256`, `checksums/targets.json`), lock check
-inputs (`lock/pin-check-input.json`), GitHub docs inputs (`docs/ga-11-github-docs.json`),
-website inputs (`docs/ga-12-website-manifest.json`), local VM qualification inputs
-(`qualification/ga-25-local-input.json`), two-host distributed qualification inputs
-(`qualification/ga-28-distributed-input.json`), and final anonymous download replay inputs
+the attempt-scoped `release-manifest-vVERSION-SHA-ATTEMPT` artifact for 90 days. A read-only
+`qualify` job (`permissions: contents: read`, `persist-credentials: false`, no secrets) runs
+after `publish`, downloads both the manifest and signed publication bundle, independently verifies
+the signatures, archive and executable digests, checked-out source components, lock, installer,
+and emitted inputs (`scripts/release-manifest.py verify --require-signed`), and gates the
+downstream `pin` job (`pin.needs: [resolve, publish, qualify]`). From one verified manifest,
+`emit-inputs` produces target-specific checksums (`checksums/<target>.sha256`,
+`checksums/targets.json`), lock check inputs (`lock/pin-check-input.json`), GitHub docs inputs
+(`docs/ga-11-github-docs.json`), website inputs (`docs/ga-12-website-manifest.json`), local VM
+qualification inputs (`qualification/ga-25-local-input.json`), two-host distributed qualification
+inputs (`qualification/ga-28-distributed-input.json`), and final anonymous download replay inputs
 (`qualification/ga-32-replay-input.json`), all bound to one `manifest_sha256` and indexed by
 `inputs-index.json`.
 

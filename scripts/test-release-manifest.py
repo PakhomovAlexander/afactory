@@ -862,6 +862,265 @@ class ReleaseManifestFixtures(unittest.TestCase):
         mpath.write_text(json.dumps(tampered), encoding='utf-8')
         self.assertIn('invalid_manifest', self.run_cli('verify', '--manifest', str(mpath), ok=False).stderr)
 
+    def _rehash_manifest(self, manifest_dict, name='rehashed.json'):
+        doc = json.loads(json.dumps(manifest_dict))
+        doc['manifest_sha256'] = RM.compute_manifest_sha256(doc)
+        path = self.root / name
+        path.write_text(json.dumps(doc, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        return path
+
+    def test_tampered_rehashed_manifest_fails_closed_on_schema_types_receipts_and_poison(self):
+        built = json.loads(self.run_cli(*self.build_args()).stdout)
+        base = built['manifest']
+
+        # B1: bool-as-int in authority limits refused even when manifest_sha256 is recomputed.
+        b1 = json.loads(json.dumps(base))
+        b1['authority']['af_task_tokens_limit'] = True
+        b1['authority']['spend_limit_usd'] = False
+        b1_path = self._rehash_manifest(b1, 'b1.json')
+        self.assertIn('missing_grant', self.run_cli('verify', '--manifest', str(b1_path), '--require-cut-gate', ok=False).stderr)
+
+        # B2: negative spend / string token limit refused.
+        b2a = json.loads(json.dumps(base))
+        b2a['authority']['spend_limit_usd'] = -999999
+        self.assertIn(
+            'missing_grant',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b2a, 'b2a.json')), '--require-cut-gate', ok=False).stderr,
+        )
+        b2b = json.loads(json.dumps(base))
+        b2b['authority']['af_task_tokens_limit'] = 'unlimited'
+        self.assertIn(
+            'missing_grant',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b2b, 'b2b.json')), '--require-cut-gate', ok=False).stderr,
+        )
+
+        # B3: poisoned upstream_receipts.receipts entry values (GA 19, failed state, stale SHA, bool count).
+        b3_ga19 = json.loads(json.dumps(base))
+        b3_ga19['upstream_receipts']['receipts']['21'] = {
+            'id': '19', 'revision': 'WRONG', 'state': 'failed',
+            'source_sha': '0' * 40, 'manifest_sha256': None,
+            'receipt_sha256': 'not-a-digest', 'verifier': '', 'checks_count': True,
+        }
+        self.assertIn(
+            'excluded_ga_receipt',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b3_ga19, 'b3-19.json')), '--require-cut-gate', ok=False).stderr,
+        )
+        b3_mismatch = json.loads(json.dumps(base))
+        b3_mismatch['upstream_receipts']['receipts']['21']['id'] = '20'
+        self.assertIn(
+            'invalid_manifest',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b3_mismatch, 'b3-id.json')), '--require-cut-gate', ok=False).stderr,
+        )
+        b3_failed = json.loads(json.dumps(base))
+        b3_failed['upstream_receipts']['receipts']['21']['state'] = 'failed'
+        self.assertIn(
+            'unaccepted_upstream_receipt',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b3_failed, 'b3-state.json')), '--require-cut-gate', ok=False).stderr,
+        )
+        b3_stale = json.loads(json.dumps(base))
+        b3_stale['upstream_receipts']['receipts']['21']['source_sha'] = '0' * 40
+        self.assertIn(
+            'stale_upstream_receipt',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b3_stale, 'b3-sha.json')), '--require-cut-gate', ok=False).stderr,
+        )
+        b3_count = json.loads(json.dumps(base))
+        b3_count['upstream_receipts']['receipts']['21']['checks_count'] = True
+        self.assertIn(
+            'invalid_manifest',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b3_count, 'b3-cnt.json')), '--require-cut-gate', ok=False).stderr,
+        )
+
+        # B4: invalid profile, controller_run_identity, components.native_reference_lock, validation, run_urls, release_contract.
+        for label, mutator, expected_err in (
+            ('profile', lambda d: d.__setitem__('profile', 'INVALID_PROFILE'), 'invalid_manifest'),
+            ('ctrl-id', lambda d: d.__setitem__('controller_run_identity', 'not-a-sha64'), 'invalid_manifest'),
+            ('nrl-forged-verified', lambda d: d['components'].__setitem__('native_reference_lock', {
+                'status': 'verified', 'cross_os_claim_eligible': True,
+                'lock_sha256': None, 'report_sha256': None, 'note': 'forged',
+            }), 'native_reference_unqualified'),
+            ('nrl-stale-true', lambda d: d['components']['native_reference_lock'].__setitem__('cross_os_claim_eligible', True), 'native_reference_unqualified'),
+            ('validation', lambda d: d.__setitem__('validation', 'corrupted'), 'invalid_manifest'),
+            ('run-urls-key', lambda d: d['run_urls'].__setitem__('leak', 'https://example.test/x'), 'invalid_manifest'),
+            ('rc-source', lambda d: d['components']['release_contract'].__setitem__('source', '0' * 40), 'stale_release_contract'),
+        ):
+            mutated = json.loads(json.dumps(base))
+            mutator(mutated)
+            res = self.run_cli(
+                'verify', '--manifest', str(self._rehash_manifest(mutated, f'b4-{label}.json')),
+                '--require-cut-gate', ok=False,
+            )
+            self.assertIn(expected_err, res.stderr, f'case {label}: {res.stderr}')
+
+        # B5: invalid calendar date refused; expired grant refused under --now-utc.
+        b5 = json.loads(json.dumps(base))
+        b5['authority']['expires_utc'] = '2026-99-99T99:99:99Z'
+        self.assertIn(
+            'invalid_timestamp',
+            self.run_cli('verify', '--manifest', str(self._rehash_manifest(b5, 'b5.json')), '--require-cut-gate', ok=False).stderr,
+        )
+        expired_verify = self.run_cli(
+            'verify', '--manifest', built['manifest_path'], '--require-cut-gate',
+            '--now-utc', '2027-01-01T00:00:00Z', ok=False,
+        )
+        self.assertIn('expired_grant', expired_verify.stderr)
+
+        # B11: null required_ids fails cleanly with ManifestError (no uncaught TypeError traceback).
+        b11 = json.loads(json.dumps(base))
+        b11['upstream_receipts']['required_ids'] = None
+        b11_res = self.run_cli(
+            'verify', '--manifest', str(self._rehash_manifest(b11, 'b11.json')),
+            '--require-cut-gate', ok=False,
+        )
+        self.assertIn('invalid_manifest', b11_res.stderr)
+        self.assertNotIn('Traceback', b11_res.stderr)
+        self.assertNotIn('TypeError', b11_res.stderr)
+
+        # B12: credential-bearing URLs and local host paths refused at both build and verify time.
+        for bad_url in (
+            'https://x-access-token:tok123@github.com/o/r/actions/runs/1',
+            '/Users/private-dev/secrets/pr.txt',
+            'file:///home/dev/manifest.json',
+        ):
+            b12 = json.loads(json.dumps(base))
+            b12['run_urls']['pull_request'] = bad_url
+            res_verify = self.run_cli(
+                'verify', '--manifest', str(self._rehash_manifest(b12, 'b12.json')),
+                '--require-cut-gate', ok=False,
+            )
+            self.assertRegex(res_verify.stderr, r'unredacted_secret_or_path|invalid_manifest')
+            bad_build_args = [
+                bad_url if arg == 'https://example.test/pull/1550' else arg
+                for arg in self.build_args()
+            ]
+            res_build = self.run_cli(*bad_build_args, ok=False)
+            self.assertRegex(res_build.stderr, r'unredacted_secret_or_path|invalid_manifest')
+
+    def test_verify_assets_without_repo_root_and_repo_component_drift_fail_closed(self):
+        built = json.loads(self.run_cli(*self.build_args()).stdout)
+        manifest_path = built['manifest_path']
+        base = built['manifest']
+        empty_dir = self.root / 'empty-assets'
+        empty_dir.mkdir()
+        pub_key = self.repo / 'crates/af/keys/release.pub'
+
+        # B6: passing --assets-dir/--dist-dir WITHOUT --repo-root or --release-pub MUST fail closed.
+        no_pub = self.run_cli(
+            'verify', '--manifest', manifest_path,
+            '--assets-dir', str(empty_dir), '--dist-dir', str(empty_dir),
+            '--require-signed', '--require-cut-gate', ok=False,
+        )
+        self.assertIn('missing_input', no_pub.stderr)
+
+        # B6 with --release-pub against empty dir fails closed on missing signature; real bundle passes.
+        missing_sig = self.run_cli(
+            'verify', '--manifest', manifest_path,
+            '--assets-dir', str(empty_dir), '--dist-dir', str(empty_dir),
+            '--release-pub', str(pub_key), '--require-signed', '--require-cut-gate', ok=False,
+        )
+        self.assertIn('missing_signature', missing_sig.stderr)
+
+        standalone_ok = self.run_cli(
+            'verify', '--manifest', manifest_path,
+            '--assets-dir', str(self.assets), '--dist-dir', str(self.dist),
+            '--release-pub', str(pub_key), '--require-signed', '--require-cut-gate',
+        )
+        self.assertTrue(json.loads(standalone_ok.stdout)['valid'])
+
+        # Standalone verification also catches tampered assets/install.sh.
+        orig_asset_install = (self.assets / 'install.sh').read_text(encoding='utf-8')
+        (self.assets / 'install.sh').write_text(orig_asset_install + '\n# tampered\n', encoding='utf-8')
+        bad_inst = self.run_cli(
+            'verify', '--manifest', manifest_path,
+            '--assets-dir', str(self.assets), '--dist-dir', str(self.dist),
+            '--release-pub', str(pub_key), '--require-signed', ok=False,
+        )
+        self.assertIn('installer_key_mismatch', bad_inst.stderr)
+        (self.assets / 'install.sh').write_text(orig_asset_install, encoding='utf-8')
+
+        # B9: verify --repo-root detects forged components even when manifest_sha256 is rehashed.
+        for label, field, subkey in (
+            ('schemas', 'schemas', 'sha256'),
+            ('examples', 'examples', 'sha256'),
+            ('policy', 'policy', 'sha256'),
+            ('tests-catalog', 'tests', 'catalog_sha256'),
+        ):
+            forged = json.loads(json.dumps(base))
+            forged['components'][field][subkey] = 'sha256:' + ('0' * 64)
+            forged_path = self._rehash_manifest(forged, f'b9-{label}.json')
+            res = self.run_cli(
+                'verify', '--manifest', str(forged_path),
+                '--repo-root', str(self.repo), '--require-signed', ok=False,
+            )
+            self.assertIn('component_drift', res.stderr, f'case {label}: {res.stderr}')
+
+    def test_grant_ga24_scope_dict_check_failures_and_uppercase_verified_receipts(self):
+        # B7: grant with allowed_ga_ids excluding 24 fails closed; including 24 succeeds.
+        self.write_grant(allowed_ga_ids=['25'])
+        self.assertIn('grant_scope_mismatch', self.run_cli(*self.build_args(), ok=False).stderr)
+        self.write_grant(allowed_ga_ids=[])
+        self.assertIn('grant_scope_mismatch', self.run_cli(*self.build_args(), ok=False).stderr)
+        self.write_grant(allowed_ga_ids=['24', '25', '28', '32'])
+        self.run_cli(*self.build_args())
+
+        # B8a: dict check entries with failing/blocked/missing statuses fail closed in upstream receipts.
+        for bad_checks in (
+            [{'name': 'critical', 'status': 'FAIL'}],
+            [{'name': 'secondary', 'result': 'BLOCKED'}],
+            [{'name': 'missing-status'}],
+            [''],
+        ):
+            self.write_upstream_receipts(overrides={'21': {'checks': bad_checks}})
+            self.assertIn('unaccepted_upstream_receipt', self.run_cli(*self.build_args(), ok=False).stderr)
+
+        # B8b: real workspace uppercase VERIFIED / ACCEPTED states & passing dict checks succeed,
+        # while LOCALLY_VERIFIED / HOLD / CHANGES_REQUESTED fail closed.
+        for bad_state in ('LOCALLY_VERIFIED', 'locally_verified', 'HOLD', 'CHANGES_REQUESTED', 'BLOCKED'):
+            self.write_upstream_receipts(overrides={'18': {'state': bad_state}})
+            self.assertIn('unaccepted_upstream_receipt', self.run_cli(*self.build_args(), ok=False).stderr)
+
+        self.write_upstream_receipts(overrides={
+            '01': {'state': 'VERIFIED', 'checks': [{'name': 'pin-audit', 'status': 'PASS'}]},
+            '21': {'state': 'ACCEPTED', 'checks': [{'name': 'docs-gate', 'result': 'OK'}]},
+        })
+        built = json.loads(self.run_cli(*self.build_args()).stdout)
+        self.assertEqual(built['manifest']['upstream_receipts']['receipts']['01']['state'], 'verified')
+        self.assertEqual(built['manifest']['upstream_receipts']['receipts']['21']['state'], 'accepted')
+
+        # Same rules enforced on record-gate (GA 25/28/32): reject FAIL dicts, LOCALLY_VERIFIED, blank verifier;
+        # accept uppercase VERIFIED + passing dict checks.
+        msha = built['manifest']['manifest_sha256']
+        bad_gate = self.root / 'gate-25-bad.json'
+        for override, expected in (
+            ({'checks': [{'name': 'smoke', 'status': 'FAIL'}]}, 'unaccepted_qualification_receipt'),
+            ({'state': 'LOCALLY_VERIFIED'}, 'unaccepted_qualification_receipt'),
+            ({'verifier': '   '}, 'unaccepted_qualification_receipt'),
+            ({'run_url': 'https://user:pass@example.test/run/1'}, 'unredacted_secret_or_path'),
+        ):
+            doc = {
+                'revision': RM.GA_REVISION, 'id': '25', 'manifest_sha256': msha,
+                'source_sha': self.baseline_sha, 'state': 'VERIFIED',
+                'verifier': 'independent-qa-25', 'run_url': 'https://example.test/runs/25',
+                'checks': [{'name': 'smoke', 'status': 'PASS'}], 'blocker': None,
+            }
+            doc.update(override)
+            bad_gate.write_text(json.dumps(doc), encoding='utf-8')
+            res = self.run_cli(
+                'record-gate', '--state-dir', str(self.state), '--gate', '25', '--receipt', str(bad_gate), ok=False
+            )
+            self.assertIn(expected, res.stderr)
+
+        good_gate = self.root / 'gate-25-upper.json'
+        good_gate.write_text(json.dumps({
+            'revision': RM.GA_REVISION, 'id': '25', 'manifest_sha256': msha,
+            'source_sha': self.baseline_sha, 'state': 'VERIFIED',
+            'verifier': 'independent-qa-25', 'run_url': 'https://example.test/runs/25',
+            'checks': [{'name': 'smoke', 'status': 'PASS'}], 'blocker': None,
+        }), encoding='utf-8')
+        recorded = json.loads(
+            self.run_cli('record-gate', '--state-dir', str(self.state), '--gate', '25', '--receipt', str(good_gate)).stdout
+        )
+        self.assertEqual(recorded['qualification']['gates']['25']['status'], 'complete')
+
 
 if __name__ == '__main__':
     unittest.main()

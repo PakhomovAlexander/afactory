@@ -28,6 +28,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 
@@ -48,6 +49,14 @@ REQUIRED_UPSTREAM_RECEIPTS = ('01', '06', '11', '18', '20', '21')
 EXCLUDED_GA_IDS = ('10', '19', '26', '35')
 QUALIFICATION_GATES = ('25', '28', '32')
 ACCEPTED_RECEIPT_STATES = ('accepted', 'verified', 'passed')
+PASSING_CHECK_STATUSES = ('pass', 'passed', 'ok')
+VALID_TEST_CLASSES = ('functional', 'e2e', 'uix', 'perf')
+POISON_PATTERNS = (
+    re.compile(r'https?://[^\s/@]+@', re.I),
+    re.compile(r'(?:^|[\s"\'(])/(?:Users|home|var/folders|private/var)/'),
+    re.compile(r'\bfile://', re.I),
+    re.compile(r'\b(?:ghp_|github_pat_|x-access-token[:@]|bearer\s+[A-Za-z0-9._-]{8,})', re.I),
+)
 
 RELEASE_VERSION_RE = re.compile(
     r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?$'
@@ -559,6 +568,139 @@ def qualification_schema():
     }
 
 
+def _is_nonneg_int(value):
+    return type(value) is int and value >= 0
+
+
+def _is_pos_int(value):
+    return type(value) is int and value > 0
+
+
+def _is_nonneg_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+
+def _is_digest(value):
+    return isinstance(value, str) and bool(DIGEST_RE.fullmatch(value))
+
+
+def _is_sha40(value):
+    return isinstance(value, str) and bool(SHA40_RE.fullmatch(value))
+
+
+def _is_sha64(value):
+    return isinstance(value, str) and bool(SHA64_RE.fullmatch(value))
+
+
+def _reject_poisoned_string(value, label):
+    if not isinstance(value, str):
+        return
+    if '\0' in value:
+        raise ManifestError(f'invalid_manifest: NUL byte refused in {label}')
+    for pattern in POISON_PATTERNS:
+        if pattern.search(value):
+            raise ManifestError(
+                f'unredacted_secret_or_path: {label} contains credential-bearing URL or local host path'
+            )
+
+
+def _reject_poisoned_strings(node, path='manifest'):
+    if isinstance(node, str):
+        _reject_poisoned_string(node, path)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(key, str):
+                _reject_poisoned_string(key, f'{path}.{key}')
+            _reject_poisoned_strings(value, f'{path}.{key}')
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            _reject_poisoned_strings(item, f'{path}[{index}]')
+
+
+def _validate_safe_url(value, label):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ManifestError(f'invalid_manifest: {label} must be a non-empty https URL or null')
+    cleaned = value.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ManifestError(f'invalid_manifest: {label} contains whitespace or control characters')
+    _reject_poisoned_string(cleaned, label)
+    parsed = urlsplit(cleaned)
+    if (parsed.scheme != 'https' or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or '@' in parsed.netloc):
+        raise ManifestError(
+            f'invalid_manifest: {label} must be a credential-free https:// URL'
+        )
+    return cleaned
+
+
+def _validate_receipt_state(state, *, ga_id, error_code):
+    if not isinstance(state, str):
+        raise ManifestError(
+            f'{error_code}: GA {ga_id} state is {state!r}, expected accepted/verified/passed'
+        )
+    normalized = state.strip().lower()
+    if normalized not in ACCEPTED_RECEIPT_STATES:
+        raise ManifestError(
+            f'{error_code}: GA {ga_id} state is {state!r}, expected accepted/verified/passed'
+        )
+    return normalized
+
+
+def _validate_receipt_checks(checks, *, ga_id, error_code):
+    if not isinstance(checks, list) or not checks:
+        raise ManifestError(f'{error_code}: GA {ga_id} has no recorded passing checks')
+    for index, item in enumerate(checks):
+        if isinstance(item, str):
+            if not item.strip():
+                raise ManifestError(f'{error_code}: GA {ga_id} checks[{index}] is blank')
+            _reject_poisoned_string(item, f'GA {ga_id} checks[{index}]')
+        elif isinstance(item, dict):
+            if not item:
+                raise ManifestError(f'{error_code}: GA {ga_id} checks[{index}] is empty')
+            status_fields = [key for key in ('status', 'result') if key in item]
+            if not status_fields:
+                raise ManifestError(
+                    f'{error_code}: GA {ga_id} checks[{index}] dict missing explicit status/result'
+                )
+            for field in status_fields:
+                val = item[field]
+                if not isinstance(val, str) or val.strip().lower() not in PASSING_CHECK_STATUSES:
+                    raise ManifestError(
+                        f'{error_code}: GA {ga_id} checks[{index}].{field} is {val!r}; refusing non-passing check'
+                    )
+        else:
+            raise ManifestError(f'{error_code}: GA {ga_id} checks[{index}] has unsupported type')
+
+
+def _validate_rel_paths(paths, label):
+    if not isinstance(paths, list) or any(not isinstance(p, str) or not p for p in paths):
+        raise ManifestError(f'invalid_manifest: {label} must be a list of relative paths')
+    for rel in paths:
+        if rel.startswith('/') or '\\' in rel or '..' in rel.split('/'):
+            raise ManifestError(f'invalid_manifest: unsafe path {rel!r} in {label}')
+        _reject_poisoned_string(rel, label)
+
+
+def _validate_tree_rev(obj, label, *, require_nonempty=False, require_catalog=False):
+    expected_keys = {'sha256', 'file_count', 'paths'}
+    if require_catalog:
+        expected_keys.add('catalog_sha256')
+    if not isinstance(obj, dict) or set(obj) != expected_keys:
+        raise ManifestError(f'invalid_manifest: invalid {label} component structure')
+    if not _is_digest(obj['sha256']):
+        raise ManifestError(f'invalid_manifest: invalid sha256 in {label}')
+    if not _is_nonneg_int(obj['file_count']):
+        raise ManifestError(f'invalid_manifest: invalid file_count in {label}')
+    if require_nonempty and obj['file_count'] < 1:
+        raise ManifestError(f'invalid_manifest: {label} must contain at least one file')
+    _validate_rel_paths(obj['paths'], f'{label}.paths')
+    if require_catalog and not _is_digest(obj['catalog_sha256']):
+        raise ManifestError(f'invalid_manifest: invalid catalog_sha256 in {label}')
+
+
 def validate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise ManifestError('invalid_manifest: manifest must be a JSON object')
@@ -568,11 +710,12 @@ def validate_manifest(manifest):
         missing = sorted(expected_keys - set(manifest))
         extra = sorted(set(manifest) - expected_keys)
         raise ManifestError(f'invalid_manifest: key mismatch missing={missing} extra={extra}')
+    _reject_poisoned_strings(manifest)
     if manifest['schema'] != MANIFEST_SCHEMA:
         raise ManifestError('invalid_manifest: unsupported manifest schema')
     if manifest['ga_revision'] != GA_REVISION:
         raise ManifestError('invalid_manifest: unsupported GA revision')
-    if not isinstance(manifest['manifest_sha256'], str) or not DIGEST_RE.fullmatch(manifest['manifest_sha256']):
+    if not _is_digest(manifest['manifest_sha256']):
         raise ManifestError('invalid_manifest: malformed manifest_sha256')
     recomputed = compute_manifest_sha256(manifest)
     if manifest['manifest_sha256'] != recomputed:
@@ -583,7 +726,7 @@ def validate_manifest(manifest):
     if not isinstance(manifest['repository'], str) or not REPO_RE.fullmatch(manifest['repository']):
         raise ManifestError('invalid_manifest: invalid repository')
     for field in ('source_sha', 'release_commit_sha'):
-        if not isinstance(manifest[field], str) or not SHA40_RE.fullmatch(manifest[field]):
+        if not _is_sha40(manifest[field]):
             raise ManifestError(f'invalid_manifest: invalid {field}')
     version = manifest['version']
     if not isinstance(version, str) or not RELEASE_VERSION_RE.fullmatch(version):
@@ -592,13 +735,18 @@ def validate_manifest(manifest):
         raise ManifestError('invalid_manifest: tag differs from version')
     if type(manifest['prerelease']) is not bool or manifest['prerelease'] != ('-rc.' in version):
         raise ManifestError('invalid_manifest: prerelease disagrees with version')
+    if manifest['profile'] not in ('fast', 'full', 'custom'):
+        raise ManifestError(f'invalid_manifest: invalid profile {manifest["profile"]!r}')
+    ctrl_id = manifest['controller_run_identity']
+    if ctrl_id is not None and not _is_sha64(ctrl_id):
+        raise ManifestError('invalid_manifest: controller_run_identity must be 64-hex or null')
     mode = manifest['mode']
     if mode not in ('signed', 'provisional'):
         raise ManifestError('invalid_manifest: unsupported mode')
     targets = manifest['targets']
     if (not isinstance(targets, list) or not targets
-            or targets != sorted(set(targets))
-            or any(not isinstance(t, str) or not TARGET_RE.fullmatch(t) for t in targets)):
+            or any(not isinstance(t, str) or not TARGET_RE.fullmatch(t) for t in targets)
+            or targets != sorted(set(targets))):
         raise ManifestError('invalid_manifest: invalid targets list')
     artifacts = manifest['artifacts']
     if not isinstance(artifacts, dict) or sorted(artifacts) != targets:
@@ -617,24 +765,35 @@ def validate_manifest(manifest):
             if row['provisional_only']:
                 raise ManifestError(f'invalid_manifest: signed manifest cannot mark {target} provisional')
             for dfield in ('archive_sha256', 'executable_sha256'):
-                if not isinstance(row[dfield], str) or not DIGEST_RE.fullmatch(row[dfield]):
+                if not _is_digest(row[dfield]):
                     raise ManifestError(f'invalid_manifest: missing/invalid {dfield} for {target}')
             for bfield in ('archive_bytes', 'executable_bytes'):
-                if type(row[bfield]) is not int or row[bfield] <= 0:
+                if not _is_pos_int(row[bfield]):
                     raise ManifestError(f'invalid_manifest: missing/invalid {bfield} for {target}')
+        else:
+            if not row['provisional_only']:
+                raise ManifestError(f'invalid_manifest: provisional manifest must mark {target} provisional_only')
+            nullable_fields = (
+                row['archive_sha256'], row['archive_bytes'],
+                row['executable_sha256'], row['executable_bytes'],
+            )
+            if not all(v is None for v in nullable_fields):
+                if (not _is_digest(row['archive_sha256']) or not _is_digest(row['executable_sha256'])
+                        or not _is_pos_int(row['archive_bytes']) or not _is_pos_int(row['executable_bytes'])):
+                    raise ManifestError(f'invalid_manifest: malformed provisional artifact fields for {target}')
     sig = manifest['signature']
     if not isinstance(sig, dict) or set(sig) != {
         'status', 'public_key_path', 'public_key_sha256', 'checksums_sha256',
         'signature_sha256', 'trusted_comment', 'provenance', 'provisional_reason',
     }:
         raise ManifestError('invalid_manifest: invalid signature object')
-    if sig['public_key_path'] != 'crates/af/keys/release.pub' or not DIGEST_RE.fullmatch(str(sig['public_key_sha256'])):
+    if sig['public_key_path'] != 'crates/af/keys/release.pub' or not _is_digest(sig['public_key_sha256']):
         raise ManifestError('invalid_manifest: invalid release public key metadata')
     if mode == 'signed':
-        if sig['status'] != 'verified':
+        if sig['status'] != 'verified' or sig['provisional_reason'] is not None:
             raise ManifestError('invalid_signature: signed manifest requires verified signature status')
-        if (not DIGEST_RE.fullmatch(str(sig['checksums_sha256']))
-                or not DIGEST_RE.fullmatch(str(sig['signature_sha256']))
+        if (not _is_digest(sig['checksums_sha256'])
+                or not _is_digest(sig['signature_sha256'])
                 or sig['trusted_comment'] != f'af v{version}'
                 or not isinstance(sig['provenance'], dict)):
             raise ManifestError('invalid_signature: incomplete signed metadata')
@@ -644,30 +803,38 @@ def validate_manifest(manifest):
                 or prov['version'] != version
                 or prov['source'] != manifest['release_commit_sha']
                 or prov['repository'] != manifest['repository']
-                or not re.fullmatch(r'[0-9]+', str(prov['run_id']))
-                or not DIGEST_RE.fullmatch(str(prov['sha256']))):
+                or not isinstance(prov['run_id'], str)
+                or not re.fullmatch(r'[0-9]+', prov['run_id'])
+                or not _is_digest(prov['sha256'])):
             raise ManifestError('provenance_mismatch: manifest provenance disagrees with release identity')
     else:
-        if sig['status'] != 'provisional_unsigned' or not sig['provisional_reason']:
-            raise ManifestError('invalid_manifest: provisional manifest must record provisional_unsigned reason')
+        if (sig['status'] != 'provisional_unsigned'
+                or not isinstance(sig['provisional_reason'], str)
+                or not sig['provisional_reason'].strip()
+                or sig['checksums_sha256'] is not None
+                or sig['signature_sha256'] is not None
+                or sig['trusted_comment'] is not None
+                or sig['provenance'] is not None):
+            raise ManifestError('invalid_manifest: provisional manifest must record provisional_unsigned reason only')
     installer = manifest['installer']
     if (not isinstance(installer, dict)
             or set(installer) != {'path', 'sha256', 'embedded_release_key_matches'}
             or installer['path'] != 'install.sh'
-            or not DIGEST_RE.fullmatch(str(installer['sha256']))
+            or not _is_digest(installer['sha256'])
             or installer['embedded_release_key_matches'] is not True):
         raise ManifestError('installer_key_mismatch: invalid installer record')
     lock = manifest['lock']
     if (not isinstance(lock, dict)
             or set(lock) != {'path', 'sha256', 'pinned_version', 'digests', 'pin_mode', 'pin_status'}
             or lock['path'] != '.af/af.lock'
-            or not DIGEST_RE.fullmatch(str(lock['sha256']))
-            or not RELEASE_VERSION_RE.fullmatch(str(lock['pinned_version']))
+            or not _is_digest(lock['sha256'])
+            or not isinstance(lock['pinned_version'], str)
+            or not RELEASE_VERSION_RE.fullmatch(lock['pinned_version'])
             or lock['pin_mode'] not in ('prospective', 'exact')
             or lock['pin_status'] not in ('matches_manifest', 'pending_pin_pr')
             or not isinstance(lock['digests'], dict)
             or not lock['digests']
-            or any(not TARGET_RE.fullmatch(str(k)) or not DIGEST_RE.fullmatch(str(v))
+            or any(not isinstance(k, str) or not TARGET_RE.fullmatch(k) or not _is_digest(v)
                    for k, v in lock['digests'].items())):
         raise ManifestError('invalid_pin: invalid lock record in manifest')
     if lock['pin_mode'] == 'exact' and lock['pin_status'] != 'matches_manifest':
@@ -678,20 +845,115 @@ def validate_manifest(manifest):
         if sorted(lock['digests']) != targets:
             raise ManifestError('invalid_pin: lock targets disagree with manifest targets')
         for target in targets:
-            if artifacts[target]['archive_sha256'] != lock['digests'][target]:
+            if artifacts[target]['archive_sha256'] is None or artifacts[target]['archive_sha256'] != lock['digests'][target]:
                 raise ManifestError(f'invalid_pin: lock digest mismatch for {target}')
+
+    components = manifest['components']
+    expected_components = {
+        'schemas', 'examples', 'policy', 'fixtures', 'tests',
+        'release_contract', 'native_reference_lock',
+    }
+    if not isinstance(components, dict) or set(components) != expected_components:
+        raise ManifestError('invalid_manifest: invalid components structure')
+    _validate_tree_rev(components['schemas'], 'components.schemas', require_nonempty=True)
+    _validate_tree_rev(components['examples'], 'components.examples')
+    _validate_tree_rev(components['policy'], 'components.policy', require_nonempty=True)
+    _validate_tree_rev(components['fixtures'], 'components.fixtures')
+    _validate_tree_rev(components['tests'], 'components.tests', require_catalog=True)
+    rc = components['release_contract']
+    if (not isinstance(rc, dict)
+            or set(rc) != {'path', 'sha256', 'schema', 'version', 'source', 'capabilities'}
+            or rc['path'] != 'scripts/release-contract.json'
+            or not _is_digest(rc['sha256'])
+            or rc['schema'] != 'af.dev-release-contract/2'
+            or not isinstance(rc['version'], str)
+            or not RELEASE_VERSION_RE.fullmatch(rc['version'])
+            or not _is_sha40(rc['source'])
+            or not _is_digest(rc['capabilities'])):
+        raise ManifestError('invalid_manifest: invalid components.release_contract')
+    if mode == 'signed' and (rc['version'] != version or rc['source'] != manifest['source_sha']):
+        raise ManifestError(
+            'stale_release_contract: signed manifest release_contract version/source disagrees with manifest'
+        )
+    nrl = components['native_reference_lock']
+    if (not isinstance(nrl, dict)
+            or set(nrl) != {'status', 'cross_os_claim_eligible', 'lock_sha256', 'report_sha256', 'note'}
+            or nrl['status'] not in ('verified', 'stale_hold')
+            or type(nrl['cross_os_claim_eligible']) is not bool
+            or not isinstance(nrl['note'], str) or not nrl['note'].strip()):
+        raise ManifestError('invalid_manifest: invalid components.native_reference_lock')
+    if nrl['status'] == 'verified':
+        if (nrl['cross_os_claim_eligible'] is not True
+                or not _is_digest(nrl['lock_sha256'])
+                or not _is_digest(nrl['report_sha256'])):
+            raise ManifestError(
+                'native_reference_unqualified: verified native_reference_lock requires '
+                'cross_os_claim_eligible=true, lock_sha256, and report_sha256'
+            )
+    else:
+        if (nrl['cross_os_claim_eligible'] is not False
+                or nrl['lock_sha256'] is not None
+                or nrl['report_sha256'] is not None):
+            raise ManifestError(
+                'native_reference_unqualified: stale_hold native_reference_lock cannot claim cross_os_claim_eligible'
+            )
+
+    validation = manifest['validation']
+    if (not isinstance(validation, dict)
+            or set(validation) != {'profile', 'selected_classes', 'test_plan_sha256'}
+            or validation['profile'] != manifest['profile']
+            or not isinstance(validation['selected_classes'], list)
+            or not validation['selected_classes']
+            or len(set(validation['selected_classes'])) != len(validation['selected_classes'])
+            or any(c not in VALID_TEST_CLASSES for c in validation['selected_classes'])
+            or (validation['test_plan_sha256'] is not None and not _is_digest(validation['test_plan_sha256']))):
+        raise ManifestError('invalid_manifest: invalid validation object')
+
     upstream = manifest['upstream_receipts']
     if (not isinstance(upstream, dict)
             or set(upstream) != {'status', 'required_ids', 'receipts'}
             or upstream['status'] not in ('complete', 'workflow_only')
+            or not isinstance(upstream['required_ids'], list)
             or tuple(upstream['required_ids']) != REQUIRED_UPSTREAM_RECEIPTS
             or not isinstance(upstream['receipts'], dict)):
         raise ManifestError('invalid_manifest: invalid upstream_receipts structure')
-    for key in upstream['receipts']:
+    receipt_keys = {
+        'id', 'revision', 'state', 'source_sha',
+        'manifest_sha256', 'receipt_sha256', 'verifier', 'checks_count',
+    }
+    for key, entry in upstream['receipts'].items():
         if key in EXCLUDED_GA_IDS or key not in REQUIRED_UPSTREAM_RECEIPTS:
             raise ManifestError(f'excluded_ga_receipt: invalid upstream receipt id {key!r}')
+        if not isinstance(entry, dict) or set(entry) != receipt_keys:
+            raise ManifestError(f'invalid_manifest: invalid upstream receipt entry for GA {key}')
+        entry_id = _normalize_ga_id(entry.get('id'))
+        if entry_id != key:
+            raise ManifestError(
+                f'invalid_manifest: upstream receipt key {key!r} disagrees with entry id {entry_id!r}'
+            )
+        if entry['revision'] != GA_REVISION:
+            raise ManifestError(f'stale_upstream_receipt: GA {key} revision differs from {GA_REVISION}')
+        _validate_receipt_state(entry['state'], ga_id=key, error_code='unaccepted_upstream_receipt')
+        if not _is_sha40(entry['source_sha']):
+            raise ManifestError(f'stale_upstream_receipt: GA {key} source_sha must be 40-hex')
+        if key != '01' and entry['source_sha'] not in (manifest['source_sha'], manifest['release_commit_sha']):
+            raise ManifestError(
+                f'stale_upstream_receipt: GA {key} source_sha {entry["source_sha"]} differs from manifest source'
+            )
+        if entry['manifest_sha256'] is not None and (
+                not isinstance(entry['manifest_sha256'], str) or not entry['manifest_sha256'].strip()):
+            raise ManifestError(f'invalid_manifest: GA {key} manifest_sha256 must be non-empty string or null')
+        if not _is_digest(entry['receipt_sha256']):
+            raise ManifestError(f'invalid_manifest: GA {key} receipt_sha256 malformed')
+        if not isinstance(entry['verifier'], str) or not entry['verifier'].strip():
+            raise ManifestError(f'invalid_manifest: GA {key} verifier missing')
+        if not _is_pos_int(entry['checks_count']):
+            raise ManifestError(f'invalid_manifest: GA {key} checks_count must be positive integer')
+    if upstream['status'] == 'workflow_only' and upstream['receipts']:
+        raise ManifestError('invalid_manifest: workflow_only upstream_receipts must be empty')
     if upstream['status'] == 'complete' and set(upstream['receipts']) != set(REQUIRED_UPSTREAM_RECEIPTS):
         raise ManifestError('missing_upstream_receipt: complete upstream receipts require 01, 06, 11, 18, 20, 21')
+
     authority = manifest['authority']
     if (not isinstance(authority, dict)
             or set(authority) != {
@@ -701,11 +963,28 @@ def validate_manifest(manifest):
             or authority['status'] not in ('granted', 'workflow_only')):
         raise ManifestError('invalid_manifest: invalid authority structure')
     if authority['status'] == 'granted':
-        if (not authority['grant_id'] or not authority['approved_by']
+        if (not isinstance(authority['grant_id'], str) or not authority['grant_id'].strip()
+                or not isinstance(authority['approved_by'], str) or not authority['approved_by'].strip()
+                or not _is_nonneg_number(authority['spend_limit_usd'])
+                or not _is_nonneg_int(authority['af_task_tokens_limit'])
                 or type(authority['signing_authorized']) is not bool
-                or not DIGEST_RE.fullmatch(str(authority['grant_sha256']))
-                or not ISO_UTC_RE.fullmatch(str(authority['expires_utc']))):
-            raise ManifestError('missing_grant: incomplete grant authority in manifest')
+                or not _is_digest(authority['grant_sha256'])):
+            raise ManifestError('missing_grant: incomplete or malformed grant authority in manifest')
+        _parse_utc(authority['expires_utc'], label='authority.expires_utc')
+    else:
+        for field in (
+            'grant_id', 'approved_by', 'spend_limit_usd', 'af_task_tokens_limit',
+            'signing_authorized', 'expires_utc', 'grant_sha256',
+        ):
+            if authority[field] is not None:
+                raise ManifestError(f'invalid_manifest: workflow_only authority.{field} must be null')
+
+    run_urls = manifest['run_urls']
+    expected_url_keys = {'release_workflow', 'pull_request', 'release_page', 'qualification_workflow'}
+    if not isinstance(run_urls, dict) or set(run_urls) != expected_url_keys:
+        raise ManifestError('invalid_manifest: invalid run_urls object')
+    for key, value in run_urls.items():
+        _validate_safe_url(value, f'run_urls.{key}')
     return manifest
 
 
@@ -717,16 +996,39 @@ def validate_qualification(state):
         raise ManifestError('foreign_state: qualification state has missing or unknown fields')
     if state['schema'] != QUALIFICATION_SCHEMA or state['ga_revision'] != GA_REVISION:
         raise ManifestError('foreign_state: unsupported qualification schema or GA revision')
-    if not REPO_RE.fullmatch(str(state['repository'])):
+    if not isinstance(state['repository'], str) or not REPO_RE.fullmatch(state['repository']):
         raise ManifestError('foreign_state: invalid qualification repository')
-    if not RELEASE_VERSION_RE.fullmatch(str(state['version'])):
+    if not isinstance(state['version'], str) or not RELEASE_VERSION_RE.fullmatch(state['version']):
         raise ManifestError('foreign_state: invalid qualification version')
     if state['tag'] != 'v' + state['version']:
         raise ManifestError('foreign_state: qualification tag mismatch')
-    if not DIGEST_RE.fullmatch(str(state['manifest_sha256'])):
+    if state['controller_run_identity'] is not None and not _is_sha64(state['controller_run_identity']):
+        raise ManifestError('foreign_state: invalid qualification controller_run_identity')
+    if not _is_digest(state['manifest_sha256']):
         raise ManifestError('foreign_state: invalid qualification manifest_sha256')
+    if (not _is_pos_int(state['invocation_count'])
+            or not _is_nonneg_int(state['reuse_count'])
+            or not _is_pos_int(state['charge_count'])
+            or type(state['created']) is not int
+            or type(state['updated']) is not int):
+        raise ManifestError('foreign_state: invalid qualification counters or timestamps')
+    if state['status'] not in ('in_progress', 'ready_for_qualification', 'qualified', 'invalidated', 'failed'):
+        raise ManifestError('foreign_state: invalid qualification status')
+    if not isinstance(state['steps'], dict) or not isinstance(state['history'], list):
+        raise ManifestError('foreign_state: invalid qualification steps or history')
     if not isinstance(state['gates'], dict) or set(state['gates']) != set(QUALIFICATION_GATES):
         raise ManifestError('foreign_state: qualification gates must be exactly 25, 28, 32')
+    gate_keys = {'status', 'manifest_sha256', 'receipt_sha256', 'run_url', 'updated', 'invalidated_reason'}
+    for gate_id, row in state['gates'].items():
+        if (not isinstance(row, dict) or set(row) != gate_keys
+                or row['status'] not in ('pending', 'complete', 'invalidated', 'failed')
+                or (row['manifest_sha256'] is not None and not _is_digest(row['manifest_sha256']))
+                or (row['receipt_sha256'] is not None and not _is_digest(row['receipt_sha256']))
+                or (row['updated'] is not None and type(row['updated']) is not int)
+                or (row['invalidated_reason'] is not None and not isinstance(row['invalidated_reason'], str))):
+            raise ManifestError(f'foreign_state: invalid gate row for GA {gate_id}')
+        if row['run_url'] is not None:
+            _validate_safe_url(row['run_url'], f'gates.{gate_id}.run_url')
     return state
 
 
@@ -1313,17 +1615,15 @@ def verify_upstream_receipts(
             raise ManifestError(
                 f'stale_upstream_receipt: GA {ga_id} revision {doc.get("revision")!r} != {GA_REVISION!r}'
             )
-        state = doc.get('state')
-        if state not in ACCEPTED_RECEIPT_STATES:
-            raise ManifestError(
-                f'unaccepted_upstream_receipt: GA {ga_id} state is {state!r}, expected accepted/verified/passed'
-            )
+        state = _validate_receipt_state(
+            doc.get('state'), ga_id=ga_id, error_code='unaccepted_upstream_receipt'
+        )
         checks = doc.get('checks')
-        if not isinstance(checks, list) or not checks or any(not item for item in checks):
-            raise ManifestError(f'unaccepted_upstream_receipt: GA {ga_id} has no recorded passing checks')
+        _validate_receipt_checks(checks, ga_id=ga_id, error_code='unaccepted_upstream_receipt')
         verifier = doc.get('verifier')
         if not isinstance(verifier, str) or not verifier.strip():
             raise ManifestError(f'unaccepted_upstream_receipt: GA {ga_id} missing verifier identity')
+        _reject_poisoned_string(verifier, f'GA {ga_id} verifier')
         rec_source = doc.get('source_sha')
         if not isinstance(rec_source, str) or not SHA40_RE.fullmatch(rec_source):
             raise ManifestError(f'stale_upstream_receipt: GA {ga_id} missing valid 40-hex source_sha')
@@ -1416,6 +1716,8 @@ def verify_grant(
         raise ManifestError('missing_grant: grant_id must be non-empty')
     if not isinstance(doc['approved_by'], str) or not doc['approved_by'].strip():
         raise ManifestError('missing_grant: approved_by must be non-empty')
+    _reject_poisoned_string(doc['grant_id'], 'grant.grant_id')
+    _reject_poisoned_string(doc['approved_by'], 'grant.approved_by')
     spend = doc['spend_limit_usd']
     if (isinstance(spend, bool) or not isinstance(spend, (int, float))
             or not math.isfinite(spend) or spend < 0):
@@ -1447,10 +1749,13 @@ def verify_grant(
             f'grant_scope_mismatch: grant allowed_source_sha {doc["allowed_source_sha"]!r} differs from {source_sha!r}'
         )
     if 'allowed_ga_ids' in doc:
-        if not isinstance(doc['allowed_ga_ids'], list):
-            raise ManifestError('grant_scope_mismatch: allowed_ga_ids must be a list')
-        for item in doc['allowed_ga_ids']:
-            _normalize_ga_id(item)
+        if not isinstance(doc['allowed_ga_ids'], list) or not doc['allowed_ga_ids']:
+            raise ManifestError('grant_scope_mismatch: allowed_ga_ids must be a non-empty list')
+        normalized_ga_ids = [_normalize_ga_id(item) for item in doc['allowed_ga_ids']]
+        if '24' not in normalized_ga_ids:
+            raise ManifestError(
+                'grant_scope_mismatch: grant allowed_ga_ids does not authorize GA 24'
+            )
 
     return {
         'status': 'granted',
@@ -1630,9 +1935,7 @@ def build_manifest(
         if unknown_url_keys:
             raise ManifestError(f'invalid_manifest: unknown run_urls keys {sorted(unknown_url_keys)}')
         for key, value in run_urls.items():
-            if value is not None and (not isinstance(value, str) or not value.strip()):
-                raise ManifestError(f'invalid_manifest: run_urls.{key} must be non-empty string or null')
-            urls[key] = value.strip() if isinstance(value, str) else None
+            urls[key] = _validate_safe_url(value, f'run_urls.{key}')
 
     manifest = {
         'schema': MANIFEST_SCHEMA,
@@ -2297,14 +2600,19 @@ def record_gate_result(state_dir, *, gate_id, receipt_path, repo_root=None, hold
             )
         if normalized_gate == '32' and manifest['mode'] != 'signed':
             raise ManifestError('unsigned_candidate: GA 32 final replay requires a signed manifest')
-        state = receipt.get('state')
-        if state not in ACCEPTED_RECEIPT_STATES:
-            raise ManifestError(
-                f'unaccepted_qualification_receipt: GA {normalized_gate} state is {state!r}; refusing pass'
-            )
+        _validate_receipt_state(
+            receipt.get('state'), ga_id=normalized_gate, error_code='unaccepted_qualification_receipt'
+        )
         checks = receipt.get('checks')
-        if not isinstance(checks, list) or not checks or any(not item for item in checks):
-            raise ManifestError(f'unaccepted_qualification_receipt: GA {normalized_gate} has no passing checks')
+        _validate_receipt_checks(
+            checks, ga_id=normalized_gate, error_code='unaccepted_qualification_receipt'
+        )
+        verifier = receipt.get('verifier')
+        if not isinstance(verifier, str) or not verifier.strip():
+            raise ManifestError(
+                f'unaccepted_qualification_receipt: GA {normalized_gate} missing verifier identity'
+            )
+        _reject_poisoned_string(verifier, f'GA {normalized_gate} verifier')
         if receipt.get('blocker'):
             raise ManifestError(
                 f'unaccepted_qualification_receipt: GA {normalized_gate} has unresolved blocker: {receipt["blocker"]}'
@@ -2318,8 +2626,8 @@ def record_gate_result(state_dir, *, gate_id, receipt_path, repo_root=None, hold
 
         now = int(time.time())
         run_url = receipt.get('run_url')
-        if run_url is None and isinstance(receipt.get('run_id'), str):
-            run_url = receipt['run_id']
+        if run_url is not None:
+            run_url = _validate_safe_url(run_url, f'GA {normalized_gate} run_url')
         qual['gates'][normalized_gate] = {
             'status': 'complete',
             'manifest_sha256': manifest['manifest_sha256'],
@@ -2346,9 +2654,12 @@ def verify_manifest_on_disk(
     assets_dir=None,
     dist_dir=None,
     inputs_dir=None,
+    release_pub=None,
     require_signed=False,
     require_cut_gate=False,
     verify_pin_script=True,
+    verify_release_contract=True,
+    now_utc=None,
 ):
     manifest, _ = _read_json_object(manifest_path, max_bytes=STATE_LIMIT_BYTES, label='manifest.json')
     validate_manifest(manifest)
@@ -2361,10 +2672,32 @@ def verify_manifest_on_disk(
             raise ManifestError('missing_upstream_receipt: cut gate requires complete upstream receipts')
         if manifest['authority']['status'] != 'granted' or manifest['authority']['signing_authorized'] is not True:
             raise ManifestError('missing_grant: cut gate requires explicit spend and signing authority')
+    if now_utc is not None and manifest['authority']['status'] == 'granted':
+        expires = _parse_utc(manifest['authority']['expires_utc'], label='authority.expires_utc')
+        now = _parse_utc(now_utc, label='now_utc')
+        if expires <= now:
+            raise ManifestError(
+                f'expired_grant: manifest grant {manifest["authority"]["grant_id"]} expired at '
+                f'{manifest["authority"]["expires_utc"]}'
+            )
 
-    if assets_dir is not None and repo_root is not None:
-        release_pub = Path(repo_root) / 'crates/af/keys/release.pub'
+    if assets_dir is not None or dist_dir is not None:
+        pub_path = (
+            Path(release_pub) if release_pub is not None
+            else (Path(repo_root) / 'crates/af/keys/release.pub' if repo_root is not None else None)
+        )
+        if pub_path is None:
+            raise ManifestError(
+                'missing_input: --assets-dir/--dist-dir verification requires --repo-root or --release-pub'
+            )
+        pub_sha, _ = sha256_file(pub_path, max_bytes=CHECKSUM_LIMIT_BYTES, label='release.pub')
+        if pub_sha != manifest['signature']['public_key_sha256']:
+            raise ManifestError('invalid_signature: release.pub digest differs from manifest')
         if manifest['mode'] == 'signed':
+            if assets_dir is None:
+                raise ManifestError(
+                    'missing_signature: signed bundle verification requires --assets-dir with SHA256SUMS.minisig'
+                )
             artifacts, signature = verify_signed_bundle(
                 assets_dir,
                 dist_dir if dist_dir is not None else assets_dir,
@@ -2372,18 +2705,48 @@ def verify_manifest_on_disk(
                 version=manifest['version'],
                 release_commit_sha=manifest['release_commit_sha'],
                 targets=manifest['targets'],
-                release_pub_path=release_pub,
+                release_pub_path=pub_path,
                 expected_executables={t: manifest['artifacts'][t]['executable_sha256'] for t in manifest['targets']},
             )
             if artifacts != manifest['artifacts']:
                 raise ManifestError('archive_hash_mismatch: on-disk artifacts differ from manifest')
             if signature != manifest['signature']:
                 raise ManifestError('invalid_signature: on-disk signature/provenance differs from manifest')
+            if repo_root is None:
+                published_installer = Path(assets_dir) / 'install.sh'
+                if os.path.lexists(published_installer):
+                    pub_inst_sha, _ = sha256_file(
+                        published_installer, max_bytes=STATE_LIMIT_BYTES, label='assets/install.sh'
+                    )
+                    if pub_inst_sha != manifest['installer']['sha256']:
+                        raise ManifestError(
+                            'installer_key_mismatch: published install.sh differs from manifest'
+                        )
+        elif dist_dir is not None:
+            artifacts, _ = verify_provisional_bundle(
+                dist_dir,
+                version=manifest['version'],
+                targets=manifest['targets'],
+                release_pub_path=pub_path,
+                reason=manifest['signature']['provisional_reason'],
+                expected_executables={
+                    t: manifest['artifacts'][t]['executable_sha256']
+                    for t in manifest['targets']
+                    if manifest['artifacts'][t]['executable_sha256'] is not None
+                },
+            )
+            if artifacts != manifest['artifacts']:
+                raise ManifestError('archive_hash_mismatch: on-disk provisional artifacts differ from manifest')
 
     if repo_root is not None:
-        release_pub = Path(repo_root) / 'crates/af/keys/release.pub'
+        release_pub_path = Path(release_pub) if release_pub is not None else (Path(repo_root) / 'crates/af/keys/release.pub')
+        matrix_targets = sorted(row['target'] for row in release_policy.build_matrix(repo_root)['include'])
+        if matrix_targets != manifest['targets']:
+            raise ManifestError(
+                f'archive_inventory_mismatch: repo targets {matrix_targets} differ from manifest {manifest["targets"]}'
+            )
         published_installer = Path(assets_dir) / 'install.sh' if assets_dir is not None else None
-        installer = verify_installer(repo_root, release_pub, published_installer=published_installer)
+        installer = verify_installer(repo_root, release_pub_path, published_installer=published_installer)
         if installer != manifest['installer']:
             raise ManifestError('installer_key_mismatch: on-disk install.sh differs from manifest')
         lock = verify_lock_and_pin(
@@ -2396,6 +2759,19 @@ def verify_manifest_on_disk(
         )
         if lock['sha256'] != manifest['lock']['sha256'] or lock['digests'] != manifest['lock']['digests']:
             raise ManifestError('invalid_pin: on-disk .af/af.lock differs from manifest')
+        on_disk_components = collect_components(
+            repo_root,
+            version=manifest['version'],
+            source_sha=manifest['source_sha'],
+            release_commit_sha=manifest['release_commit_sha'],
+            verify_release_contract=verify_release_contract,
+            native_reference_report=None,
+        )
+        for comp_key in ('schemas', 'examples', 'policy', 'fixtures', 'tests', 'release_contract'):
+            if on_disk_components[comp_key] != manifest['components'][comp_key]:
+                raise ManifestError(
+                    f'component_drift: on-disk components.{comp_key} differs from manifest'
+                )
 
     verified_inputs = None
     if inputs_dir is not None:
@@ -2600,9 +2976,12 @@ def _build_parser():
     p_verify.add_argument('--assets-dir', type=Path)
     p_verify.add_argument('--dist-dir', type=Path)
     p_verify.add_argument('--inputs-dir', type=Path)
+    p_verify.add_argument('--release-pub', type=Path)
+    p_verify.add_argument('--now-utc', help='Optional UTC clock YYYY-MM-DDTHH:MM:SSZ to check grant expiry')
     p_verify.add_argument('--require-signed', action='store_true')
     p_verify.add_argument('--require-cut-gate', action='store_true')
     p_verify.add_argument('--skip-pin-script', action='store_true')
+    p_verify.add_argument('--skip-release-contract', action='store_true')
 
     p_emit = sub.add_parser('emit-inputs', help='Emit GA 11/12/25/28/32 inputs from a verified manifest')
     p_emit.add_argument('--manifest', type=Path, required=True)
@@ -2644,9 +3023,12 @@ def main(argv=None):
                 assets_dir=args.assets_dir,
                 dist_dir=args.dist_dir,
                 inputs_dir=args.inputs_dir,
+                release_pub=args.release_pub,
                 require_signed=args.require_signed,
                 require_cut_gate=args.require_cut_gate,
                 verify_pin_script=not args.skip_pin_script,
+                verify_release_contract=not args.skip_release_contract,
+                now_utc=args.now_utc,
             )
             print(pretty_json_bytes(result).decode('utf-8'), end='')
             return 0

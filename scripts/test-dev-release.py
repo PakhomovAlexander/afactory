@@ -4942,11 +4942,11 @@ class ReleaseDriverTimeoutConversion(unittest.TestCase):
     def test_validation_plan_zip_timeout_converts_to_driver_timeout(self):
         ctrl = self._controller()
         selected = {'id': 10, 'run_attempt': 1, 'head_sha': 'd' * 40}
-        artifact = {'id': 99, 'name': 'validation-plan-1', 'digest': 'sha256:' + '0' * 64}
+        artifact = {'id': 99, 'name': 'validation-plan-10-1', 'digest': 'sha256:' + '0' * 64}
         clock = iter([100.0, 105.0, 106.0])
         with (mock.patch.object(self.module, 'DRIVER_DEADLINE', 105.0),
               mock.patch.object(self.module.time, 'monotonic', side_effect=lambda: next(clock)),
-              mock.patch.object(ctrl, 'validation_plan_artifact', return_value=(artifact, 1)),
+              mock.patch.object(ctrl, '_resolve_validation_plan_artifact', return_value=(artifact, 1)),
               mock.patch.object(self.module.subprocess, 'run',
                                 side_effect=subprocess.TimeoutExpired(['gh', 'api'], 5.0))):
             with self.assertRaises(self.module.DriverTimeout):
@@ -4955,7 +4955,7 @@ class ReleaseDriverTimeoutConversion(unittest.TestCase):
     def test_pr_checks_timeout_converts_to_driver_timeout_and_main_exits_124(self):
         ctrl = self._controller()
         plan = {
-            'schema': 'af.test-plan/3', 'profile': 'fast', 'context': 'release_pr',
+            'schema': 'af.test-plan/4', 'profile': 'fast', 'context': 'release_pr',
             'sha': 'f' * 40, 'version': '0.16.1-rc.1', 'labels': [],
             'selected': ['functional'], 'catalog_sha256': '0' * 64, 'classes': {},
         }
@@ -5032,6 +5032,42 @@ class ReleaseDriverTimeoutConversion(unittest.TestCase):
                                 side_effect=subprocess.TimeoutExpired(['gh'], 2.0))):
             with self.assertRaises(self.module.DriverTimeout):
                 self.module.check_gh_capabilities()
+
+    def test_manifest_command_driver_timeout_exits_124_without_mutating_run_json(self):
+        ctrl = self._controller()
+        state_dir = self.root / 'manifest-timeout-state'
+        state_dir.mkdir(mode=0o700)
+        run_state = ctrl.state
+        run_state['identity'] = self.module.digest(run_state['plan'])
+        self.module.save(state_dir / 'run.json', run_state)
+        before = (state_dir / 'run.json').read_bytes()
+
+        argv = ['dev-release.py', 'manifest', '--repo', 'o/r', '--remote', str(self.root / 'remote.git'),
+                '--state', str(state_dir), '--format', 'json', '--timeout', '5']
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(self.module.Controller, 'blob', side_effect=self.module.DriverTimeout),
+              mock.patch.object(sys, 'stderr', stderr),
+              mock.patch.object(sys, 'stdout', stdout)):
+            code = self.module.main()
+        self.assertEqual(code, 124, stderr.getvalue())
+        self.assertIn('driver_timeout', stderr.getvalue())
+        self.assertIn('manifest interrupted', stderr.getvalue())
+        self.assertEqual((state_dir / 'run.json').read_bytes(), before)
+
+        # Also verify raw subprocess.TimeoutExpired inside Controller.blob() converts via run_bounded -> 124.
+        stderr2 = io.StringIO()
+        clock = iter([500.0, 504.0, 505.5])
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(self.module.time, 'monotonic', side_effect=lambda: next(clock)),
+              mock.patch.object(self.module.subprocess, 'run',
+                                side_effect=subprocess.TimeoutExpired(['git', 'show'], 1.0)),
+              mock.patch.object(sys, 'stderr', stderr2),
+              mock.patch.object(sys, 'stdout', io.StringIO())):
+            code2 = self.module.main()
+        self.assertEqual(code2, 124, stderr2.getvalue())
+        self.assertEqual((state_dir / 'run.json').read_bytes(), before)
 
 
 if __name__ == '__main__':
