@@ -142,3 +142,41 @@ af lang check .af/afl/lib/targeted-repair.afl
 af lang compile .af/afl/lib/targeted-repair.afl
 af lang test .af/afl/lib/targeted-repair.afl
 ```
+
+### Phase 1 implementation and bugfix workflows
+
+The AFL V1 programs use versioned Git and check operations and the repository's major
+severity gate. Both discovery lanes keep blockers and majors as repair obligations.
+Minors remain advisory. The first round checks the initial sealed patch. A second round
+can repair the gate failure or the open findings. A separate read-only agent verifies
+the exact finding set on the repaired tree, and an independent evaluator checks the Task
+requirements on the final candidate. The program reports `verified`, `changes_requested`,
+or `gate_failed`. The evaluation output is absent when checks or review stopped the workflow
+before goal evaluation. The repair assessment records whether verification covered a clean
+discovery round or the original findings only.
+
+| Workflow | AFL source |
+| --- | --- |
+| `impl/default-codex` | [default-codex.afl](../../.af/afl/impl/default-codex/default-codex.afl) |
+| `impl/default-codex-targeted` | [default-codex-targeted.afl](../../.af/afl/impl/default-codex-targeted/default-codex-targeted.afl) |
+| `impl/light-kimi-codex` | [light-kimi-codex.afl](../../.af/afl/impl/light-kimi-codex/light-kimi-codex.afl) |
+| `bugfix/default-codex` | [default-codex.afl](../../.af/afl/bugfix/default-codex/default-codex.afl) |
+| `bugfix/light-codex` | [light-codex.afl](../../.af/afl/bugfix/light-codex/light-codex.afl) |
+| `bugfix/light-kimi-terra-sol` | [light-kimi-terra-sol.afl](../../.af/afl/bugfix/light-kimi-terra-sol/light-kimi-terra-sol.afl) |
+| `bugfix/research-fix-codex` | [research-fix-codex.afl](../../.af/afl/bugfix/research-fix-codex/research-fix-codex.afl) |
+
+The targeted implementation workflow sets a two-round limit. The other workflows accept a
+policy bound of one or two rounds. The research fix workflow requires a research report
+ArtifactRef and mounts it for the initial writer alongside the requirements and source tree.
+Each workflow has its own directory because `afl.lock` binds the exact program bytes
+and package closure. Regenerate it with `af lang pkg lock PATH` after editing a program.
+Run the neighboring strict simulation suite with a checkout-built CLI:
+
+```sh
+af lang check .af/afl/impl/default-codex/default-codex.afl
+af lang compile .af/afl/impl/default-codex/default-codex.afl
+af lang test .af/afl/impl/default-codex/default-codex.afl
+```
+
+Live pins require the operator's admitted provider bindings, trust and round policy.
+The native Task catalog remains the execution authority for the existing TOML packages.

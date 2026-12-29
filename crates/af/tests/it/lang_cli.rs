@@ -1256,6 +1256,139 @@ fn targeted_repair_template_checks_compiles_and_simulates() {
 }
 
 #[test]
+fn implementation_and_bugfix_workflows_check_compile_and_simulate() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite_schema = validator("afl-sim-suite-v2.json");
+    let compilation_schema = validator("afl-compilation-v6.json");
+    let lock_schema = validator("afl-lock-v1.json");
+    let template = include_str!("../../../../.af/afl/lib/targeted-repair.afl");
+    let shared = template
+        .split_once("import ")
+        .unwrap()
+        .1
+        .split_once("// Driver and example caller.")
+        .unwrap()
+        .0;
+
+    macro_rules! workflow {
+        ($kind:literal, $name:literal) => {
+            (
+                concat!($kind, "/", $name, "/", $name, ".afl"),
+                include_str!(concat!(
+                    "../../../../.af/afl/",
+                    $kind,
+                    "/",
+                    $name,
+                    "/",
+                    $name,
+                    ".afl"
+                )),
+                include_str!(concat!(
+                    "../../../../.af/afl/",
+                    $kind,
+                    "/",
+                    $name,
+                    "/",
+                    $name,
+                    ".afl.sim.json"
+                )),
+                include_str!(concat!(
+                    "../../../../.af/afl/",
+                    $kind,
+                    "/",
+                    $name,
+                    "/afl.lock"
+                )),
+            )
+        };
+    }
+    for (path, program, suite, lock) in [
+        workflow!("impl", "default-codex"),
+        workflow!("impl", "default-codex-targeted"),
+        workflow!("impl", "light-kimi-codex"),
+        workflow!("bugfix", "default-codex"),
+        workflow!("bugfix", "light-codex"),
+        workflow!("bugfix", "light-kimi-terra-sol"),
+        workflow!("bugfix", "research-fix-codex"),
+    ] {
+        assert_eq!(
+            program
+                .split_once("import ")
+                .unwrap()
+                .1
+                .split_once("schema GoalVerdict")
+                .unwrap()
+                .0,
+            shared,
+            "{path} diverged from the shared repair template",
+        );
+        let source = dir.path().join(path);
+        let workflow_dir = source.parent().unwrap();
+        std::fs::create_dir_all(workflow_dir).unwrap();
+        std::fs::write(&source, program).unwrap();
+        std::fs::write(workflow_dir.join("afl.lock"), lock).unwrap();
+        std::fs::write(dir.path().join(format!("{path}.sim.json")), suite).unwrap();
+        valid(&suite_schema, &serde_json::from_str(suite).unwrap());
+        valid(&lock_schema, &serde_json::from_str(lock).unwrap());
+
+        success(run_in_offline_directory(dir.path(), &["check", path]));
+        let compilation = success(run_in_offline_directory(dir.path(), &["compile", path]));
+        valid(
+            &compilation_schema,
+            &serde_json::from_str(&compilation).unwrap(),
+        );
+        let report: Value = serde_json::from_str(&success(run_in_offline_directory(
+            dir.path(),
+            &["test", "--json", path],
+        )))
+        .unwrap();
+        let mut expected = vec![
+            ("clean_on_round_one", "verified", "review_passed", 4),
+            (
+                "targeted_repair_verified",
+                "verified",
+                "targeted_fixes_passed",
+                6,
+            ),
+            (
+                "changes_requested_after_partial_fix",
+                "changes_requested",
+                "changes_requested",
+                5,
+            ),
+            (
+                "gate_failed_after_repair",
+                "gate_failed",
+                "checks_failed",
+                4,
+            ),
+        ];
+        if path == "impl/default-codex/default-codex.afl" {
+            expected.push((
+                "goal_rejected_after_clean_review",
+                "changes_requested",
+                "review_passed",
+                4,
+            ));
+        }
+        assert_eq!(report["passed"], expected.len(), "{path}: {report}");
+        assert_eq!(report["failed"], 0, "{path}: {report}");
+        let cases = report["suites"][0]["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), expected.len(), "{path}");
+        for (case, (name, outcome, assessment, attempts)) in cases.iter().zip(expected) {
+            assert_eq!(case["name"], name, "{path}");
+            assert_eq!(case["outputs"]["outcome"], outcome, "{path}: {name}");
+            assert_eq!(
+                case["outputs"]["result"]["assessment"]["outcome"], assessment,
+                "{path}: {name}",
+            );
+            assert_eq!(case["counts"]["agent_attempts"], attempts, "{path}: {name}");
+            assert_eq!(case["counts"]["remote_mutations"], 0, "{path}: {name}");
+        }
+    }
+}
+
+#[test]
 fn issue_free_open_pr_refuses_candidate_contributor_and_bad_observations() {
     use serde_json::json;
 
