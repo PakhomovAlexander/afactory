@@ -47,6 +47,8 @@ const BENCH_PATCH_INPUTS: &str = "patch-inputs";
 const BENCH_INCREMENTAL_PATCH: &str = "incremental.diff";
 const BENCH_CUMULATIVE_PATCH: &str = "cumulative.diff";
 const NOTIFY: &str = "@std/notify@1.send@1";
+const ANOMALY_SCAN: &str = "@ext/af_anomaly_obs@1.scan@1";
+const ANOMALY_MIRROR: &str = "/run/af-anomaly-obs/telemetry.json";
 const RUN_PREFIX: &str = "run-exec-";
 const SCHEMA: &str = "afl/cli-execution@3";
 static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
@@ -299,15 +301,33 @@ impl Adapter for RegisteredConnector<'_> {
         }
         #[cfg(test)]
         log_monitor_invocation(effect)?;
-        let reply = self.connector.invoke_watch(Invocation {
-            operation: call.operation,
-            arguments: call.arguments.clone(),
-            mounts: Vec::new(),
-            resource: None,
-            permit: None,
-            timeout: call.timeout,
-            cancellation: call.cancellation,
-        })?;
+        let mut mounts = Vec::new();
+        if call.operation == ANOMALY_SCAN {
+            if !cfg!(target_os = "linux") {
+                return Err(af_connector::Error::ConfinementUnavailable.into());
+            }
+            let path = Path::new(ANOMALY_MIRROR);
+            host::check_root_directories(path)
+                .map_err(|_| reducer::Error::Invalid("anomaly mirror directory ownership"))?;
+            let metadata =
+                fs::symlink_metadata(path).map_err(|_| af_connector::Error::MountUnavailable)?;
+            if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(reducer::Error::Invalid("anomaly mirror file ownership"));
+            }
+            mounts.push(ReadOnlyMount::file("af-anomaly-telemetry", path.into())?);
+        }
+        let reply = self.connector.invoke_watch_with_ro_mounts(
+            Invocation {
+                operation: call.operation,
+                arguments: call.arguments.clone(),
+                mounts: Vec::new(),
+                resource: None,
+                permit: None,
+                timeout: call.timeout,
+                cancellation: call.cancellation,
+            },
+            mounts,
+        )?;
         let completed_at = self.clock.read(self.max_slew_ppm)?.evidence;
         watch_receipt::save(
             self.state,
@@ -469,6 +489,14 @@ impl ConnectorConfiguration {
         {
             return Err(refused(
                 "AFL notification connector requires explicit recipients",
+            ));
+        }
+        if operation == ANOMALY_SCAN
+            && (self.operation.effect_class != EffectClass::ReadOnly
+                || self.repositories.len() != 1)
+        {
+            return Err(refused(
+                "AFL anomaly observer requires read-only registration for one repository",
             ));
         }
         Ok(OperationPin {

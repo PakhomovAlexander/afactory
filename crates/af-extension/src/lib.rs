@@ -389,13 +389,23 @@ impl Connector {
     /// Collect a terminal watch reply through the same confined descriptor transport.
     #[cfg(unix)]
     pub fn invoke_watch(&self, invocation: Invocation<'_>) -> Result<WatchReply, Error> {
+        self.invoke_watch_with_ro_mounts(invocation, Vec::new())
+    }
+
+    /// Collect a terminal watch reply with host-admitted read-only path mounts.
+    #[cfg(unix)]
+    pub fn invoke_watch_with_ro_mounts(
+        &self,
+        invocation: Invocation<'_>,
+        ro_mounts: Vec<ReadOnlyMount>,
+    ) -> Result<WatchReply, Error> {
         self.invoke_outcome(
             invocation,
             Transport::RpcFd(Vec::new()),
             None,
             None,
             PooledInvocation::default(),
-            confinement::command,
+            move |program| confinement::command_with_mounts(program, &ro_mounts, &[]),
         )
         .and_then(|reply| reply.ok_or(Error::InvalidResult))
         .or_else(|error| match error {

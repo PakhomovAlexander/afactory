@@ -79,10 +79,19 @@ impl Connector {
 
     /// Invoke an installed subprocess watch. Overlay tools have their own dispatch table.
     pub fn invoke_watch(&self, invocation: Invocation<'_>) -> Result<protocol::WatchReply, Error> {
+        self.invoke_watch_with_ro_mounts(invocation, Vec::new())
+    }
+
+    pub fn invoke_watch_with_ro_mounts(
+        &self,
+        invocation: Invocation<'_>,
+        ro_mounts: Vec<ReadOnlyMount>,
+    ) -> Result<protocol::WatchReply, Error> {
         if overlay::is_local_operation(invocation.operation) {
             return Err(Error::OperationUnavailable);
         }
-        self.subprocess.invoke_watch(invocation)
+        self.subprocess
+            .invoke_watch_with_ro_mounts(invocation, ro_mounts)
     }
 
     #[cfg(unix)]

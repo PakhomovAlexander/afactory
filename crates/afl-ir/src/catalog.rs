@@ -13,6 +13,7 @@ pub(crate) const LEDGER: &str = "@af/ledger@1";
 pub(crate) const PODCAST: &str = "@af/podcast@1";
 pub(crate) const RELEASE: &str = "@af/release@1";
 pub(crate) const ISSUE_SYNC_REF: &str = "@ext/issue_sync_ref@1";
+pub(crate) const ANOMALY_OBSERVER: &str = "@ext/af_anomaly_obs@1";
 pub(crate) const EXEC: &str = "@std/exec@1";
 pub(crate) const WORKSPACE: &str = "@af/workspace@1";
 pub(crate) const FS: &str = "@std/fs@1";
@@ -47,7 +48,7 @@ pub(crate) const PACKAGES: &[&str] = &[
 ];
 
 pub(crate) fn known_package(package: &str) -> bool {
-    PACKAGES.contains(&package) || package == CONTROL
+    PACKAGES.contains(&package) || matches!(package, CONTROL | ANOMALY_OBSERVER)
 }
 
 pub(crate) fn deferred(name: &str) -> bool {
@@ -665,6 +666,17 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
             &[("rolled_back", "Bool")],
         )
         .mutation(false, true),
+        (ANOMALY_OBSERVER, "scan", "1") => Op::new(
+            &[],
+            &[
+                ("fingerprint", "Text"),
+                ("detector", "Text"),
+                ("evidence", "ArtifactRef"),
+                ("state", "Text"),
+                ("cooldown_slot", "Int"),
+            ],
+        )
+        .monitor_watch(),
         (ISSUE_SYNC_REF, "sync_issue", "1") => Op::new(
             &[("issue_key", "Text"), ("title", "Text"), ("state", "Text")],
             &[

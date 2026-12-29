@@ -27,3 +27,7 @@ rustix = { version = "1.1.4", features = ["net", "process"] }
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "af-anomaly-observer"
+path = "../../.af/afl/system/af-anomaly-guardian/ext/af_anomaly_obs/observer.rs"

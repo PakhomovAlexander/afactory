@@ -1,0 +1,18 @@
+schema = "afl-package/1"
+package = "@ext/af_anomaly_obs@1"
+
+[[artifacts]]
+path = "afl-ext.toml"
+digest = "sha256:b0aeafb8fe08f05ca600906db23675e397156005be762db8a521c767f275f6a2"
+
+[[artifacts]]
+path = "observer.rs"
+digest = "sha256:ddd47cee2dedc0a8785e4b0e48bbdfe6ef080509b4f962ad83e57c8fb4b8430f"
+
+[[artifacts]]
+path = "scan-in.json"
+digest = "sha256:2656294ca60aa23acaa3e6e1b688fa8b754196e6636657eb146a559936511803"
+
+[[artifacts]]
+path = "scan-out.json"
+digest = "sha256:db88366fbf14172e1c1dd0a0f16d7dc627d2a071ffa884d2cf30e97a9e379299"

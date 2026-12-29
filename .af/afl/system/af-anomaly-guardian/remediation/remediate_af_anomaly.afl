@@ -1,0 +1,143 @@
+afl 1
+
+import "@af/git@1" as git
+import "@std/exec@1" as exec
+
+schema Diagnosis {
+  supported: Bool
+  hypothesis: Text
+  reproduction: Text
+}
+
+schema Challenge {
+  accepted: Bool
+  reason: Text
+}
+
+workflow remediate_af_anomaly {
+  inputs {
+    detector: Text
+    fingerprint: Text
+    evidence: ArtifactRef
+    base_sha: git.Sha
+    base_tree: git.RepoTree
+  }
+
+  policy {
+    unprotected_paths: List<Text>
+  }
+
+  limits {
+    max_active_wall: 27m
+    max_wall: 33m
+    max_cost_usd: 4
+  }
+
+  agent diagnose {
+    provider: env.diagnose
+    read_only: true
+    timeout: 4m
+    retries: 0
+    result_schema: Diagnosis
+    role: "Use the immutable evidence to diagnose the anomaly. Identify the violated invariant, give a minimal reproduction and state whether the evidence supports the diagnosis."
+  }
+
+  agent challenge {
+    provider: env.challenge
+    read_only: true
+    timeout: 4m
+    retries: 0
+    result_schema: Challenge
+    role: "Independently falsify the proposed diagnosis. Reject missing evidence, alternative explanations and any repair that weakens a contract, test, gate, budget or sandbox."
+  }
+
+  agent repair {
+    provider: env.repair
+    timeout: 6m
+    retries: 0
+    result_schema: "@af/git@1/PatchCandidate"
+    role: "Return one targeted patch and its focused regression against the mounted base. Preserve contracts, sandboxing and gates."
+  }
+
+  agent verify {
+    provider: env.verify
+    read_only: true
+    timeout: 4m
+    retries: 0
+    result_schema: Challenge
+    role: "Verify the sealed diff against the original anomaly and reproduction. Reject unrelated changes, overbroad fixes and weakened guardrails."
+  }
+
+  context evidence {
+    include: [in.detector, in.fingerprint, in.evidence]
+    mounts: { source: in.base_tree, receipt: in.evidence }
+    max_tokens: 12000
+    on_overflow: fail
+  }
+
+  step diagnosis = agent.run(agent: diagnose, context: evidence)
+  require diagnosis.supported else cancel("Diagnosis lacks evidence")
+
+  step challenged = agent.run(agent: challenge, context: evidence, input: { diagnosis: diagnosis })
+  require challenged.accepted else cancel("Independent challenge rejected the diagnosis")
+
+  step patch = agent.run(agent: repair, context: evidence, input: { diagnosis: diagnosis, challenge: challenged })
+  step sealed = call git.seal_snapshot@1(
+    base_sha: in.base_sha
+    base_tree_ref: in.base_tree
+    patch_ref: patch.patch_ref
+    timeout: 1m
+    retries: 0
+  )
+  require sealed.commit_sha != in.base_sha else cancel("Repair made no change")
+
+  step checked = call exec.run@1(tree_ref: sealed.tree_ref, profile: "task", timeout: 6m, retries: 0)
+  require checked.passed else cancel("Deterministic repair checks failed")
+
+  context candidate {
+    include: [in.detector, in.fingerprint, in.evidence, checked.summary]
+    mounts: { source: sealed.tree_ref, diff: sealed.diff_ref, receipt: in.evidence }
+    max_tokens: 24000
+    on_overflow: fail
+  }
+
+  step verified = agent.run(agent: verify, context: candidate, input: { diagnosis: diagnosis })
+  require verified.accepted else cancel("Independent repair verification rejected the candidate")
+
+  // Only exact paths in the signed allowlist can use the single-group decision.
+  step decision = branch sealed.changed_paths within policy.unprotected_paths {
+    true => {
+      step standard = decide(
+        choice: ["approve", "reject"]
+        authorized_choices: ["approve"]
+        quorum: 1 of policy.maintainers
+        exclude: [run.started_by]
+        expires: 5m
+        bind: [in.fingerprint, in.evidence, in.base_sha, sealed.commit_sha, sealed.diff_digest, sealed.changed_paths, checked.checks_digest]
+      )
+      require standard is "approve" else cancel("Repair declined")
+      emit "approved"
+    }
+    else => {
+      step protected = decide(
+        choice: ["approve", "reject"]
+        authorized_choices: ["approve"]
+        quorum: 1 of policy.maintainers
+        require: [policy.protected_owners]
+        exclude: [run.started_by]
+        expires: 5m
+        bind: [in.fingerprint, in.evidence, in.base_sha, sealed.commit_sha, sealed.diff_digest, sealed.changed_paths, checked.checks_digest]
+      )
+      require protected is "approve" else cancel("Protected repair declined")
+      emit "approved_protected"
+    }
+  }
+
+  outputs {
+    status: decision
+    fingerprint: in.fingerprint
+    candidate_sha: sealed.commit_sha
+    diff_digest: sealed.diff_digest
+    checks_digest: checked.checks_digest
+  }
+}
