@@ -14,7 +14,7 @@ use std::{
 };
 
 use afl_engine::{
-    approval::{self, KeyQuorum, Proof, VerifiedTrust},
+    approval::{self, KeyQuorum, Proof, RunContext, VerifiedTrust},
     storage::Store,
 };
 use afl_ir::package::{self, LockMode};
@@ -32,7 +32,7 @@ use crate::auth::{
 
 use super::{
     Inputs, LoadedPin, Result, State, TERMINAL_FRAME, advance, cluster_slot, digest, emit,
-    execution, finish, host, invalid, now, observed_outcome, provider, refused,
+    execution, finish, host, invalid, now, observed_outcome, provider, refused, terminal,
 };
 
 #[derive(Debug, Args)]
@@ -782,6 +782,19 @@ pub(super) fn reconcile_bound_grant_for_run(
     }
 }
 
+pub(super) fn settle_ended_grant(
+    store: &Store,
+    state: &State,
+    context: &RunContext,
+    grant: Option<&BoundUserGrant>,
+) {
+    if let Some(grant) = grant
+        && matches!(terminal(store, context), Ok(Some(_)))
+    {
+        let _ = reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, true);
+    }
+}
+
 fn collect_step_traces(store: &Store, run_id: &str) -> Vec<TraceStep> {
     let Ok(Some(snapshot)) = store.inspect_run(run_id) else {
         return Vec::new();
@@ -1006,22 +1019,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     let slot = match cluster_slot::Slot::open(&state, &mut store, &context, &host) {
         Ok(slot) => slot,
         Err(error) => {
-            if let Some(grant) = &bound_grant {
-                let is_terminal = store
-                    .inspect_run(&context.run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                    .is_some();
-                if is_terminal {
-                    let _ = reconcile_bound_grant_for_run(
-                        &state.store_path(),
-                        grant,
-                        &context.run_id,
-                        true,
-                    );
-                }
-            }
+            settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
             return Err(refused(format!(
                 "AFL run {}: {}",
                 context.run_id, error.message
@@ -1043,23 +1041,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     let status_doc = match advance_res {
         Ok(doc) => doc,
         Err(err) => {
-            if let Some(grant) = &bound_grant {
-                let is_terminal = store
-                    .inspect_run(&context.run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                    .is_some();
-                if is_terminal {
-                    // The reason the run stopped matters more than a failed settlement.
-                    let _ = reconcile_bound_grant_for_run(
-                        &state.store_path(),
-                        grant,
-                        &context.run_id,
-                        true,
-                    );
-                }
-            }
+            settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
             return Err(err.for_run(&context.run_id));
         }
     };

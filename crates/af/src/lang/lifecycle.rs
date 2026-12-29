@@ -1360,22 +1360,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
                     doc
                 }
                 Err(err) => {
-                    if let Some(grant) = &bound_grant {
-                        let is_terminal = store
-                            .inspect_run(&context.run_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                            .is_some();
-                        if is_terminal {
-                            oneshot::reconcile_bound_grant_for_run(
-                                &state.store_path(),
-                                grant,
-                                &context.run_id,
-                                true,
-                            )?;
-                        }
-                    }
+                    oneshot::settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
                     return Err(err);
                 }
             };
@@ -1425,22 +1410,7 @@ pub(super) fn resume(args: &Resume) -> i32 {
                     }
                 }
                 Err(err) => {
-                    if let Some(grant) = &bound_grant {
-                        let is_terminal = store
-                            .inspect_run(&parent.run_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                            .is_some();
-                        if is_terminal {
-                            oneshot::reconcile_bound_grant_for_run(
-                                &state.store_path(),
-                                grant,
-                                &parent.run_id,
-                                true,
-                            )?;
-                        }
-                    }
+                    oneshot::settle_ended_grant(&store, &state, &parent, bound_grant.as_ref());
                     return Err(err);
                 }
             }

@@ -8,7 +8,7 @@ use afl_engine::{
 
 use super::{
     Decide, Result, State, Status, advance, emit, execution, host, invalid, io, load_run_pin, now,
-    observed_outcome, oneshot, refused, run_inputs, terminal, text,
+    oneshot, refused, run_inputs, terminal, text,
 };
 
 pub(super) fn status<'a>(
@@ -154,13 +154,14 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             &serde_json::to_string_pretty(&document).map_err(invalid)?,
         );
     }
-    let slot = if root == context.run_id {
-        super::cluster_slot::Slot::open(&state, &mut store, &context, &host)?
+    let parent;
+    let root_context = if root == context.run_id {
+        &context
     } else {
-        let (root_context, _) =
-            load_run_pin(&state, &mut store, &root, &host, allow_unsafe_decide, false)?;
-        super::cluster_slot::Slot::open(&state, &mut store, &root_context, &host)?
+        (parent, _) = load_run_pin(&state, &mut store, &root, &host, allow_unsafe_decide, false)?;
+        &parent
     };
+    let slot = super::cluster_slot::Slot::open(&state, &mut store, root_context, &host)?;
     if slot.is_some() {
         (_, pin) = load_run_pin(
             &state,
@@ -242,22 +243,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             doc
         }
         Err(err) => {
-            if let Some(grant) = &bound_grant {
-                let is_terminal = store
-                    .inspect_run(&root)
-                    .ok()
-                    .flatten()
-                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                    .is_some();
-                if is_terminal {
-                    oneshot::reconcile_bound_grant_for_run(
-                        &state.store_path(),
-                        grant,
-                        &root,
-                        true,
-                    )?;
-                }
-            }
+            oneshot::settle_ended_grant(&store, &state, root_context, bound_grant.as_ref());
             return Err(err);
         }
     };
