@@ -21,18 +21,51 @@ releases on that line (`1.N.1`, `1.N.2`, …).
 
 ## Reporting a vulnerability
 
-Report privately through GitHub's vulnerability reporting for this repository:
+- **Audience:** The AFactory repository maintainer.
+- **Visibility:** **Private** — never open a public GitHub issue or pull request for a
+  security vulnerability or sensitive report.
+- **Email:** There is no email route for security reports or ordinary feedback.
 
-<https://github.com/PakhomovAlexander/afactory/security/advisories/new>
+### Private reporting status
 
-Do not open a public issue, discussion, or pull request for a vulnerability, and do not
-include secrets, tokens, or private repository contents in the report; a description of the
-path and a redacted reproduction are enough. There is no email route.
+GitHub Private Vulnerability Reporting (`/security/advisories/new`) is not yet enabled on
+this repository. Before public promotion, the maintainer will enable and privately verify
+GitHub Private Vulnerability Reporting — or record an owner-approved private intake route
+here — and replace this notice with the verified private intake link.
 
-You will get an acknowledgement within 7 days. After that, expect a first assessment of
-severity and scope, a fix or a mitigation on the supported line, and credit in the advisory
-and the CHANGELOG unless you ask not to be named. Coordinated disclosure is the default: the
-advisory is published when the fixed release is available.
+Until that verified private route is live, do not post vulnerability details, credentials,
+private paths, or raw logs in any public issue or pull request.
+
+### What to include
+
+A short plain-language description of the issue and how to reproduce it is enough. If
+helpful, you may also include:
+
+- Your AFactory version (`af --version`) and operating system/architecture (optional)
+- What you expected to happen versus what happened (optional)
+- A short redacted error snippet of 1–5 lines (optional)
+
+### What to omit
+
+Never include secrets, tokens, API keys, OAuth login URLs or codes, prompts, private
+repository names, personal home paths, or raw log files in any report. Replace sensitive
+values before sharing:
+
+- Replace local paths such as `/Users/alex/work/private-app` with `/path/to/repo`.
+- Replace tokens or keys such as `Bearer eyJ...` or `sk-...` with `<REDACTED_TOKEN>`.
+- Paste only the 1–5 error lines that show the problem rather than a full terminal log.
+
+### Response and disclosure
+
+Once your report reaches the verified private route, you will get an acknowledgement within
+7 days. After that, expect a first assessment of severity and scope, a fix or a mitigation
+on the supported line, and credit in the advisory and the CHANGELOG unless you ask not to be
+named. Coordinated disclosure is the default: the advisory is published when the fixed
+release is available.
+
+For non-sensitive questions, first-run feedback, or ordinary bugs, use the public issue forms
+at <https://github.com/PakhomovAlexander/afactory/issues/new/choose> (public; requires
+signing in to GitHub).
 
 ## Security model
 

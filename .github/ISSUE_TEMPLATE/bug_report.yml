@@ -1,67 +1,55 @@
-name: Bug report
-description: af did something other than what its documentation or contract says.
+name: Report a reproducible bug
+description: Report something in AFactory or AFL that broke or behaved unexpectedly.
 title: "bug: "
 labels: [bug, triage/pending]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. Only what happened, the af version and the evidence are required;
-        the exact policy af read and the exact command make a bug reproducible, so add them when
-        you have them. Triage labels the issue later, asynchronously. Redact anything private
-        (repository names, issue keys, prompts) but keep the shape of the policy intact.
-        Security vulnerabilities go through https://github.com/PakhomovAlexander/afactory/security/advisories/new, never here.
-  - type: input
-    id: version
+        **Audience and visibility:** This form opens a **public GitHub issue** visible to the AFactory maintainer and anyone on the internet. Submitting requires signing in to GitHub.
+
+        **Sensitive or security reports:** Do **not** report security vulnerabilities here. Follow [SECURITY.md](https://github.com/PakhomovAlexander/afactory/blob/main/SECURITY.md#reporting-a-vulnerability) for private reporting.
+
+        **What to omit before submitting:** Never include prompts, API keys, OAuth tokens, login URLs or codes, private repository names, personal home paths, or raw log files.
+
+        **Quick redaction example:** Replace `/Users/alex/src/company-app` with `/path/to/repo`, replace `ghp_...` or `Bearer ...` with `<REDACTED_TOKEN>`, and trim terminal output to the 1–5 lines showing the error.
+  - type: textarea
+    id: description
     attributes:
-      label: af version
-      description: The output of `af self status` (or `af --version --json` for a source build).
-      placeholder: "af 1.0.0 · target aarch64-apple-darwin · key: embedded"
+      label: What happened?
+      description: Briefly describe what went wrong and the steps to reproduce it, if you know them.
+      placeholder: "Example: Ran the quickstart example in a clean folder. Setup exited with an error instead of printing the next step."
     validations:
       required: true
   - type: input
-    id: platform
+    id: af_version
     attributes:
-      label: OS and target
-      description: Operating system, version, and the release target you installed (or "source build").
-      placeholder: "macOS 15.6 / aarch64-apple-darwin"
+      label: AFactory version (optional)
+      description: Optional — output of `af --version`, or how you installed AFactory.
+      placeholder: "Example: af 0.16.0"
+    validations:
+      required: false
+  - type: input
+    id: os_arch
+    attributes:
+      label: Operating system and architecture (optional)
+      description: Optional — OS name, version, and CPU architecture.
+      placeholder: "Example: macOS 15 (arm64) or Ubuntu 24.04 (x86_64)"
     validations:
       required: false
   - type: textarea
-    id: policy
+    id: expected_result
     attributes:
-      label: Relevant `.af/` policy
-      description: The pipeline, worker, or project excerpt that af read. Include the `[gate]` binding and provider when a sandbox is involved.
-      render: toml
+      label: Expected result (optional)
+      description: Optional — what you expected AFactory or AFL to do instead.
     validations:
       required: false
   - type: textarea
-    id: command
+    id: redacted_error
     attributes:
-      label: Command
-      description: The exact `af …` invocation, with the environment variables that mattered (`AF_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` as names, never their contents).
-      render: shell
-    validations:
-      required: false
-  - type: textarea
-    id: expected
-    attributes:
-      label: Expected behaviour
-      description: What the documentation, ADR, or contract says should happen.
-    validations:
-      required: false
-  - type: textarea
-    id: actual
-    attributes:
-      label: What happened
-      description: What happened instead, including the exact error line.
-    validations:
-      required: true
-  - type: textarea
-    id: evidence
-    attributes:
-      label: Evidence
-      description: The output of `af review report` for the affected run, or the relevant stderr. Captured stdout/stderr is redacted for granted paths only, so check it before pasting.
+      label: Short redacted error message (optional)
+      description: Optional — paste only the 1–5 lines showing the error, with all tokens, usernames, private repository names, local paths, and prompts removed. Never attach raw log files.
+      placeholder: "Example: error: could not verify checksum for /path/to/archive.tar.gz"
       render: text
     validations:
-      required: true
+      required: false
