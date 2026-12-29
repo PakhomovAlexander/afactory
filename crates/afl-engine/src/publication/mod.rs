@@ -860,6 +860,7 @@ impl Publication<'_> {
             let (_, status) = store
                 .decision(approval.key)?
                 .ok_or(approval::Error::Binding)?;
+            approval::check_run(&run, sample.trust, &sample.revoked, sample.now_ms)?;
             Ok(prepared.check_live_expiry(&status, sample)?)
         };
         let merge_actor = if let Some(pr) = &current.pr {
