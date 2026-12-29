@@ -6053,19 +6053,19 @@ workflow fold_roots {
         first_state
             .bench_roots
             .insert("in.initial".into(), "fk1:suite_a".into());
-        let first_store = SharedStore::new(&mut store);
-        let mut first_journal = Some(Journal::new_root(
-            &first_store,
-            "run-fold-replace",
-            None,
-            None,
-            None,
-        ));
-        Reducer::default()
-            .block(&replaced_ops, "", &mut first_state, &mut first_journal)
-            .expect("initial journaled fold runs");
-        drop(first_journal);
-        drop(first_store);
+        {
+            let first_store = SharedStore::new(&mut store);
+            let mut first_journal = Some(Journal::new_root(
+                &first_store,
+                "run-fold-replace",
+                None,
+                None,
+                None,
+            ));
+            Reducer::default()
+                .block(&replaced_ops, "", &mut first_state, &mut first_journal)
+                .expect("initial journaled fold runs");
+        }
         assert!(!first_state.bench_roots.contains_key("replaced"));
 
         let mut replay_state = program
