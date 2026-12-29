@@ -5364,7 +5364,7 @@ workflow unavailable {
         let declaration = &mut host["execution"]["connectors"][READ];
         let operation = &mut declaration["operation"];
         operation["args_schema"]["properties"]["issue_number"] =
-            toml::Value::try_from(json!({"enum":[1, 2, 4, 5]})).unwrap();
+            toml::Value::try_from(json!({"enum":[1, 2, 3, 4, 5]})).unwrap();
         let schema = serde_json::to_value(&operation["args_schema"]).unwrap();
         operation["args_schema_digest"] = af_connector::schema_digest(&schema).unwrap().into();
         declaration["ceiling"] =
@@ -5391,7 +5391,7 @@ workflow unavailable {
         set_clock("original-boot", 1_000_000, utc);
         let pin = f.pin(&source, true);
 
-        for number in [1, 2, 4, 5] {
+        for number in [1, 2, 3, 4, 5] {
             set_clock("original-boot", 1_000_000, utc);
             if number == 1 && !can_launch {
                 continue;
@@ -5463,10 +5463,13 @@ workflow unavailable {
                 }
 
                 let buffer_callback = |timestamp: i64| {
-                    let body = serde_json::to_vec(&json!({
+                    let mut body = serde_json::to_vec(&json!({
                         "author": APPROVER, "editors": [APPROVER], "title": "Gateway callback",
                         "requirements_ref": "artifact:sha256:9f4673dd2a46453eaa1b52b53c2ac2b52c9e6b654488a99f2af33b124d1367d4@text/markdown:4200"
                     })).unwrap();
+                    if number == 3 {
+                        body.truncate(10);
+                    }
                     // Reproduce the daemon's committed callback at the SQLite boundary.
                     // Authenticated HTTP delivery to that boundary is exercised in af-gateway.
                     assert_eq!(
@@ -5499,6 +5502,13 @@ workflow unavailable {
                     let timestamp = utc + 2_000;
                     set_clock("callback-boot", 1, timestamp);
                     buffer_callback(timestamp);
+                    if number == 3 {
+                        // A body that is not JSON fails the call, and teardown still runs.
+                        let failed = f.json(&resume, 1, None);
+                        assert!(settled(), "{failed}");
+                        assert_eq!(f.json(&resume, 1, None)["status"], failed["status"]);
+                        continue;
+                    }
                     let done = f.json(&resume, 0, None);
                     assert_eq!(done["outputs"]["title"], "Gateway callback");
                     done

@@ -13,3 +13,6 @@
 - Fail an AFL run on a memory request that can never succeed, on stored memory that is not valid JSON or too large for an agent call, or a repository snapshot or checkout that is refused before it starts.
 - Fail an AFL agent call, and run the teardown, when it is refused before a provider process or request started, such as a mounted artifact that does not match its digest.
 - Refuse a remote worker pool for the AFL providers that only run locally before the call is reserved, and capture agent memory within the limit of the called Codex or Antigravity provider.
+- Fail a suspended AFL call, and run the teardown, when its external callback is not valid JSON.
+- Escalate an AFL publication decision when a recorded denial leaves too few eligible approvers after a resume.
+- Refuse an AFL migration to a program with a cleanup where the engine cannot run it.

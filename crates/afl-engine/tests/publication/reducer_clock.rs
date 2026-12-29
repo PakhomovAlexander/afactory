@@ -52,6 +52,7 @@ enum Pending {
     Unavailable,
     ChecksPendingBeforeVote,
     ChecksPendingWithVote,
+    DeniedBeforeCheckpoint,
 }
 
 impl Host for ClockHost<'_> {
@@ -76,7 +77,14 @@ impl Host for ClockHost<'_> {
     }
 
     fn revoked(&self) -> ReduceResult<BTreeSet<String>> {
-        Ok(BTreeSet::new())
+        // A denying maintainer is revoked before the run resumes.
+        Ok(
+            if self.pending == Some(Pending::DeniedBeforeCheckpoint) && self.late_ms.get() > 0 {
+                BTreeSet::from([MAINTAINER.into()])
+            } else {
+                BTreeSet::new()
+            },
+        )
     }
 
     fn cancellation(&self) -> &AtomicBool {
@@ -95,7 +103,9 @@ impl Host for ClockHost<'_> {
 
     fn decision(&self, prepared: &PreparedDecision) -> ReduceResult<Option<DecisionResponse>> {
         match self.pending {
-            Some(Pending::ChecksPendingBeforeVote) => return Ok(None),
+            Some(Pending::ChecksPendingBeforeVote | Pending::DeniedBeforeCheckpoint) => {
+                return Ok(None);
+            }
             Some(Pending::ChecksPendingWithVote) if self.late_ms.get() > 0 => {}
             Some(_) if self.answered.replace(true) => return Ok(None),
             _ => {}
@@ -127,7 +137,12 @@ impl Adapter for ClockHost<'_> {
             "base_branch": self.setup.subject.base_branch,
             "base_sha": self.setup.subject.base_sha,
             "diff_digest": diff.diff_digest,
-            "contributors": [OWNER],
+            // Then only the publication adapter knows that the owner sponsored the change.
+            "contributors": if self.pending == Some(Pending::DeniedBeforeCheckpoint) {
+                json!([])
+            } else {
+                json!([OWNER])
+            },
             "touches_protected_paths": false,
         }))
     }
@@ -245,6 +260,11 @@ fn an_undelivered_approval_checks_its_consumer_before_its_expiry() {
 fn expired_merge_approval_is_settled_when_required_checks_become_pending() {
     run_merge(None, true, Some(Pending::ChecksPendingBeforeVote));
     run_merge(None, true, Some(Pending::ChecksPendingWithVote));
+}
+
+#[test]
+fn recorded_denial_counts_the_sponsors_the_publication_adapter_excluded() {
+    run_merge(None, true, Some(Pending::DeniedBeforeCheckpoint));
 }
 
 #[test]
@@ -436,8 +456,15 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
     let package = package::load(&file, LockMode::Generate).unwrap();
     let program = Program::compile(&package, "workflow.afl").unwrap();
     let mut setup = setup(directory.path());
+    let mut trust = setup.fixture.trust_body_with_pr_read(true);
+    if pending == Some(Pending::DeniedBeforeCheckpoint) {
+        // The owner sponsored the change, so this membership must not add an eligible voter.
+        let members = format!(r#"maintainers = ["{MAINTAINER}""#);
+        assert!(trust.contains(&members));
+        trust = trust.replace(&members, &format!(r#"{members}, "{OWNER}""#));
+    }
     setup.trust = VerifiedTrust::verify(
-        &setup.fixture.trust_document_with_pr_read(true),
+        &setup.fixture.sign_trust(&trust),
         &setup.fixture.anchor(),
         NOW,
     )
@@ -531,7 +558,10 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
     );
     let writes = directory.path().join("merge-dispatches.jsonl");
     if let Some(pending) = pending {
-        if pending == Pending::ChecksPendingBeforeVote {
+        if matches!(
+            pending,
+            Pending::ChecksPendingBeforeVote | Pending::DeniedBeforeCheckpoint
+        ) {
             assert!(
                 matches!(&outcome, Ok(Outcome::Waiting(key)) if Some(key) == decision.as_ref())
             );
@@ -541,7 +571,37 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
                 "{pending:?}: {outcome:?}"
             );
         }
-        host.late_ms.set(120_000);
+        host.late_ms
+            .set(if pending == Pending::DeniedBeforeCheckpoint {
+                1_000
+            } else {
+                120_000
+            });
+        if pending == Pending::DeniedBeforeCheckpoint {
+            // The process stopped after it recorded the denial, before the frame checkpoint.
+            let key = decision.as_ref().unwrap();
+            let (prepared, _) = approval::inspect(&store, key).unwrap();
+            let denial = signed(&prepared, "reject", |bytes| {
+                vec![
+                    proof(MAINTAINER, &setup.fixture.maintainer, bytes),
+                    setup.fixture.ci_proof(bytes),
+                ]
+            });
+            let changed = rusqlite::Connection::open(directory.path().join("store"))
+                .unwrap()
+                .execute(
+                    "UPDATE decisions SET revoked = 2, denial_receipt = ?1 WHERE nonce = ?2",
+                    rusqlite::params![
+                        af_contracts::canonical_json::canonicalize(
+                            &serde_json::to_value(&denial).unwrap()
+                        )
+                        .unwrap(),
+                        key.nonce
+                    ],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
         if matches!(
             pending,
             Pending::ChecksPendingBeforeVote | Pending::ChecksPendingWithVote
@@ -566,6 +626,13 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
                     Outcome::Cancelled("decide_expired".into())
                 );
                 assert_eq!(status, DecisionStatus::Revoked);
+            }
+            Pending::DeniedBeforeCheckpoint => {
+                assert_eq!(
+                    outcome.unwrap(),
+                    Outcome::Escalated("decide_unsatisfiable_escalated".into())
+                );
+                assert_eq!(status, DecisionStatus::Denied);
             }
             Pending::MovedBase => {
                 assert!(

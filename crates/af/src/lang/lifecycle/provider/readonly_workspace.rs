@@ -1526,7 +1526,12 @@ mod tests {
 
         // Case 3: Turn 2 is refused before its process starts. Turn 1 already reached the
         // provider, so the call must stay unresolved. A refused first turn launched nothing.
-        for refused_turn in [0, 1] {
+        // Only the usage that the first turn reported is known then.
+        let reported = Allowance {
+            cost_microusd: 0,
+            tokens: 50,
+        };
+        for (refused_turn, first_usage) in [(0, None), (1, None), (1, Some(reported))] {
             let turn = AtomicUsize::new(0);
             let err = dispatch_turns(
                 dir.path(),
@@ -1550,10 +1555,15 @@ mod tests {
                         "pattern": null,
                         "result": null
                     });
-                    Ok((reply, None))
+                    Ok((reply, first_usage))
                 },
             )
             .unwrap_err();
+            let observed = match &err {
+                reducer::Error::ObservedProviderUsage { usage, .. } => Some(*usage),
+                _ => None,
+            };
+            assert_eq!(observed, first_usage, "{err:?}");
             let not_started = matches!(err, reducer::Error::NotDispatched(_));
             assert_eq!(not_started, refused_turn == 0, "{err:?}");
         }

@@ -666,6 +666,117 @@ fn check_open_preparation(relative: bool) {
     }
 }
 
+/// Lets another process change the decision while the issue is read, then moves the base.
+struct RacingService<'a> {
+    service: &'a mut Service,
+    race: Option<Box<dyn FnOnce() + 'a>>,
+}
+
+impl GitHubIo for RacingService<'_> {
+    fn get(&mut self, endpoint: &str) -> Result<Value, PublicationError> {
+        self.service.get(endpoint)
+    }
+
+    fn post(&mut self, endpoint: &str, body: &Value) -> Result<Value, PublicationError> {
+        self.service.post(endpoint, body)
+    }
+
+    fn publisher_login(&mut self) -> Result<String, PublicationError> {
+        self.service.publisher_login()
+    }
+
+    fn issue_actors(
+        &mut self,
+        repo: &str,
+        issue: i64,
+    ) -> Result<BTreeSet<String>, PublicationError> {
+        if let Some(race) = self.race.take() {
+            race();
+        }
+        self.service.issue_actors(repo, issue)
+    }
+
+    fn push_create(
+        &mut self,
+        _: &Subject,
+        _: &str,
+        _: &dyn Fn() -> Result<(), PublicationError>,
+    ) -> Result<(), PublicationError> {
+        unreachable!("preparation does not push")
+    }
+}
+
+#[test]
+fn a_decision_recorded_during_a_remote_read_keeps_the_run_resumable() {
+    for (relative, checkpoint) in [(false, false), (true, false), (false, true), (true, true)] {
+        let directory = tempdir().unwrap();
+        let setup = setup(directory.path());
+        let path = directory.path().join("store");
+        let mut store = Store::create(&path).unwrap();
+        let mut service = setup.service();
+        let mut other_service = setup.service();
+        let frame = FrameKey::new("fk1:open").unwrap();
+        let gate = FrameKey::new("fk1:gate").unwrap();
+        let publication = setup.open(&frame, &gate);
+        let ttl_ms = 60_000;
+        let spec = publication_spec(&setup, &mut store, false, ttl_ms);
+        let race = || {
+            let mut other = Store::open(&path).unwrap();
+            if checkpoint {
+                other
+                    .record_checkpoint(&spec.run_id, &spec.frame, b"{}")
+                    .unwrap();
+            } else {
+                publication
+                    .prepare(
+                        &mut other,
+                        spec.clone(),
+                        &setup.admission(),
+                        &mut GitHub::new(REPO, &mut other_service),
+                    )
+                    .unwrap();
+            }
+            git(
+                directory.path(),
+                &["update-ref", "refs/heads/main", "candidate^"],
+            );
+        };
+        let mut racing = RacingService {
+            service: &mut service,
+            race: Some(Box::new(race)),
+        };
+        let mut remote = GitHub::new(REPO, &mut racing);
+        let result = if relative {
+            let sample = || {
+                Ok(LiveAdmission {
+                    trust: &setup.trust,
+                    revoked: BTreeSet::new(),
+                    now_ms: NOW,
+                    observed_utc_ms: NOW,
+                })
+            };
+            publication.prepare_relative(
+                &mut store,
+                spec.clone(),
+                &mut remote,
+                ttl_ms,
+                true,
+                &PublicationTiming::new(&sample, None),
+            )
+        } else {
+            publication.prepare(&mut store, spec.clone(), &setup.admission(), &mut remote)
+        };
+        let expected = match &result {
+            Err(PublicationError::Approval(Error::Binding)) => !checkpoint,
+            Err(PublicationError::Approval(Error::Store(
+                afl_engine::storage::Error::Conflict("decision checkpoint"),
+            ))) => checkpoint,
+            _ => false,
+        };
+        assert!(expected, "relative={relative} {checkpoint}: {result:?}");
+    }
+}
+
 #[test]
 fn publication_reports_a_committed_expiry_before_reading_the_moved_base() {
     let directory = tempdir().unwrap();

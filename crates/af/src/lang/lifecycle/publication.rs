@@ -599,6 +599,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_decision_recorded_during_the_setup_keeps_the_run_resumable() {
+        for (before, now, resumable) in [
+            (false, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let failed = Err::<(), _>(reducer::Error::Invalid("GitHub PR body"));
+            let error = recheck_pending_consumer(failed, before, || Ok(now)).unwrap_err();
+            assert_eq!(error.stops_teardown(), resumable, "{error:?}");
+        }
+        recheck_pending_consumer(Ok(()), false, || panic!("nothing failed")).unwrap();
+    }
+
+    #[test]
     fn pending_consumer_errors_preserve_resumability() {
         for error in [
             reducer::Error::Invalid("GitHub PR body"),
