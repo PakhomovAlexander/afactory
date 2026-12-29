@@ -2098,3 +2098,578 @@ fn uninstall_preserves_stores_by_default_and_purge_refuses_while_unfinished_work
     assert_eq!(sha256_path(&afl_db), afl_before);
     assert_eq!(sha256_path(&foreign_db), foreign_before);
 }
+
+#[test]
+fn wal_present_foreign_stores_never_create_shm_on_status_or_update() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let newer = next_release_version();
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    sandbox.publish("0.14.0", false);
+    sandbox.sign("0.14.0", &signer, None);
+
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+    let install_014 = sandbox
+        .command(&real)
+        .args(["self", "install", "0.14.0"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(install_014.status.success(), "{}", err(&install_014));
+
+    let list_dir = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // 1. WAL-present, SHM-absent foreign Task Store (0.15.0).
+    let task_015 = sandbox.path("state/af/task/local/wal0150000000000");
+    make_foreign_task_store(&task_015, Some("0.15.0"));
+    std::fs::write(task_015.join("events.sqlite-wal"), vec![0x37u8; 4096]).unwrap();
+    assert!(!task_015.join("events.sqlite-shm").exists());
+
+    // 2. WAL-present, SHM-absent foreign Task Store (0.14.0) inside a read-only (0500) dir.
+    let task_014 = sandbox.path("state/af/task/local/wal0140000000000");
+    make_foreign_task_store(&task_014, Some("0.14.0"));
+    std::fs::write(task_014.join("events.sqlite-wal"), vec![0x37u8; 4096]).unwrap();
+    assert!(!task_014.join("events.sqlite-shm").exists());
+
+    // 3. WAL-present, SHM-absent foreign AFL Store (afl/store@24).
+    let afl_dir = sandbox.path("state/afl");
+    std::fs::create_dir_all(&afl_dir).unwrap();
+    let afl_db = afl_dir.join("runs.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&afl_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE store_identity (format TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+             INSERT INTO store_identity VALUES ('afl/store@24', 0);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-shm"));
+    std::fs::write(afl_dir.join("runs.sqlite-wal"), vec![0x37u8; 4096]).unwrap();
+    assert!(!afl_dir.join("runs.sqlite-shm").exists());
+
+    let entries_015_before = list_dir(&task_015);
+    let entries_014_before = list_dir(&task_014);
+    let entries_afl_before = list_dir(&afl_dir);
+    let digests_before = (
+        sha256_path(&task_015.join("events.sqlite")),
+        sha256_path(&task_015.join("events.sqlite-wal")),
+        sha256_path(&task_014.join("events.sqlite")),
+        sha256_path(&task_014.join("events.sqlite-wal")),
+        sha256_path(&afl_db),
+        sha256_path(&afl_dir.join("runs.sqlite-wal")),
+    );
+
+    // Make the 0.14.0 Store directory read-only (`0500`) to prove provenance survives strictly
+    // immutable reads without needing write permission for `-shm`.
+    std::fs::set_permissions(&task_014, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let status = sandbox
+        .command(&real)
+        .args(["self", "status"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    let status_json = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    let refused_update = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", &newer])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let refused_remove = sandbox
+        .command(&real)
+        .args(["self", "remove", "0.14.0"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+
+    // Always restore directory permissions before assertions so TempDir cleans up cleanly.
+    std::fs::set_permissions(&task_014, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(status.status.success(), "{}", err(&status));
+    assert!(out(&status).contains("active work:"), "{}", out(&status));
+    assert!(status_json.status.success(), "{}", err(&status_json));
+    assert_eq!(
+        refused_update.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_update)
+    );
+    assert!(
+        !refused_remove.status.success() && err(&refused_remove).contains("owns unfinished work"),
+        "0.14.0 provenance must survive 0500 immutable scan: {}",
+        err(&refused_remove)
+    );
+
+    assert_eq!(list_dir(&task_015), entries_015_before);
+    assert_eq!(list_dir(&task_014), entries_014_before);
+    assert_eq!(list_dir(&afl_dir), entries_afl_before);
+    assert!(!task_015.join("events.sqlite-shm").exists());
+    assert!(!task_014.join("events.sqlite-shm").exists());
+    assert!(!afl_dir.join("runs.sqlite-shm").exists());
+    assert_eq!(
+        (
+            sha256_path(&task_015.join("events.sqlite")),
+            sha256_path(&task_015.join("events.sqlite-wal")),
+            sha256_path(&task_014.join("events.sqlite")),
+            sha256_path(&task_014.join("events.sqlite-wal")),
+            sha256_path(&afl_db),
+            sha256_path(&afl_dir.join("runs.sqlite-wal")),
+        ),
+        digests_before
+    );
+}
+
+#[test]
+fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let newer = next_release_version();
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+
+    // Adopt VERSION (0.16.0) as default and install `<newer>` (0.17.0) beside it.
+    let real = sandbox.adopt_real_binary();
+    let activate_old = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate_old.status.success(), "{}", err(&activate_old));
+    let install_new = sandbox
+        .command(&real)
+        .args(["self", "install", &newer])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(install_new.status.success(), "{}", err(&install_new));
+
+    let switch_default_to_newer = |sb: &Sandbox, at_old: &str, at_new: &str| {
+        write(
+            &sb.path("state/af/self.toml"),
+            &format!(
+                "[[activations]]\nversion = \"{VERSION}\"\nat = \"{at_old}\"\n\n\
+                 [[activations]]\nversion = \"{newer}\"\nat = \"{at_new}\"\n"
+            ),
+        );
+        let link = sb.path("bin/af");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(sb.versions().join(&newer).join("af"), &link).unwrap();
+    };
+
+    // Case 2A: Same-schema AFL run (`afl/store@38`) created BEFORE activating `<newer>` MUST
+    // allow `AF_TEST_RUNNING_VERSION=<newer> af self rollback` back to VERSION.
+    let afl_db = make_pending_afl_store(&sandbox, "old-afl-run");
+    let afl_before = sha256_path(&afl_db);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let now_iso = |offset_secs: i64| -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + offset_secs;
+        // Format via sqlite so there is zero duplicated calendar math in tests.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1, 'unixepoch')",
+            [secs],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    switch_default_to_newer(&sandbox, &now_iso(-120), &now_iso(0));
+
+    let rollback_2a = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        rollback_2a.status.success(),
+        "rollback over pre-upgrade AFL run failed: {}",
+        err(&rollback_2a)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&afl_db), afl_before);
+
+    // Negative control for 2A: an AFL run created AFTER activating `<newer>` MUST block rollback.
+    switch_default_to_newer(&sandbox, &now_iso(-120), &now_iso(-5));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let _ = std::fs::remove_file(&afl_db);
+    let post_afl_db = make_pending_afl_store(&sandbox, "new-afl-run");
+    let refused_2a = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(refused_2a.status.code(), Some(1), "{}", out(&refused_2a));
+    assert!(
+        err(&refused_2a).contains("refusing rollback") && err(&refused_2a).contains("new-afl-run"),
+        "{}",
+        err(&refused_2a)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+    let _ = std::fs::remove_file(&post_afl_db);
+
+    // Case 2B: Old-schema AFL Store (`afl/store@24`) MUST NOT block rollback `<newer> -> VERSION`.
+    {
+        let conn = rusqlite::Connection::open(&afl_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE store_identity (format TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+             INSERT INTO store_identity VALUES ('afl/store@24', 0);",
+        )
+        .unwrap();
+    }
+    let old_afl_before = sha256_path(&afl_db);
+    switch_default_to_newer(&sandbox, "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
+    let rollback_2b = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        rollback_2b.status.success(),
+        "rollback over old-schema AFL Store failed: {}",
+        err(&rollback_2b)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&afl_db), old_afl_before);
+    let _ = std::fs::remove_file(&afl_db);
+
+    // Case 2C: Old-schema Scenario Store (`af/scenario-store@15`, `writer_version = VERSION`)
+    // MUST NOT block rollback `<newer> -> VERSION` and reports restoration for VERSION.
+    let runs_dir = sandbox.path("state/af/scenarios/runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    std::fs::write(runs_dir.join("scenario-owner"), "af/scenario-store@15\n").unwrap();
+    let sc_db = runs_dir.join("scenarios.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&sc_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
+        )
+        .unwrap();
+        let doc = serde_json::json!({
+            "schema": "af/scenario-store@15",
+            "writer_version": VERSION,
+            "runs": { "sc-old": { "status": "waiting" } }
+        });
+        conn.execute(
+            "INSERT INTO journal VALUES (1, ?1, 'digest')",
+            [doc.to_string()],
+        )
+        .unwrap();
+    }
+    let sc_before = sha256_path(&sc_db);
+    switch_default_to_newer(&sandbox, "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
+    let rollback_2c = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        rollback_2c.status.success(),
+        "rollback over old-schema Scenario Store failed: {}",
+        err(&rollback_2c)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(
+        out(&rollback_2c).contains("can now continue its 1 unfinished item(s)"),
+        "{}",
+        out(&rollback_2c)
+    );
+    assert_eq!(sha256_path(&sc_db), sc_before);
+}
+
+#[test]
+fn live_afl_subrun_lock_blocks_uninstall_and_update() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let newer = next_release_version();
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    // Hold `runs.sqlite-afl-subrun` even before `runs.sqlite` exists.
+    let afl_dir = sandbox.path("state/afl");
+    std::fs::create_dir_all(&afl_dir).unwrap();
+    let subrun_lock = afl_dir.join("runs.sqlite-afl-subrun");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&subrun_lock)
+        .unwrap();
+    let guard = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+        .expect("hold AFL subrun lock");
+
+    let refused_uninstall = sandbox
+        .command(&real)
+        .args(["self", "uninstall"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_uninstall.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_uninstall)
+    );
+    assert!(
+        err(&refused_uninstall).contains("holds a Store lock now"),
+        "{}",
+        err(&refused_uninstall)
+    );
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    let refused_update = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", &newer])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_update.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_update)
+    );
+    assert!(
+        err(&refused_update).contains("runs.sqlite-afl-subrun")
+            && err(&refused_update).contains("nothing was changed"),
+        "{}",
+        err(&refused_update)
+    );
+    assert!(!sandbox.versions().join(&newer).exists());
+
+    drop(guard);
+    let ok_uninstall = sandbox
+        .command(&real)
+        .args(["self", "uninstall"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(ok_uninstall.status.success(), "{}", err(&ok_uninstall));
+}
+
+#[test]
+fn nightly_channel_refusal_prints_valid_safe_choices_never_invalid_install_tag() {
+    let keys = tempfile::tempdir().unwrap();
+    let release = Signer::new(&keys.path().join("release"));
+    let nightly = Signer::new(&keys.path().join("nightly"));
+    let sandbox = Sandbox::new().with_key(&release);
+    let nightly_tag = "nightly-2026.12.29";
+    let nightly_ver = format!("{}-nightly.20261229", next_release_version());
+    sandbox.publish_nightly(nightly_tag, &nightly_ver);
+    sandbox.sign_tag(nightly_tag, &nightly, None);
+
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    let _afl_db = make_pending_afl_store(&sandbox, "nightly-blocker-run");
+    let refused = sandbox
+        .command(&real)
+        .args(["self", "channel", "nightly"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_NIGHTLY_KEY", &nightly.public_key_file)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "{}", out(&refused));
+    let stderr = err(&refused);
+    assert!(
+        !stderr.contains("af self install nightly-") && !stderr.contains("AF_VERSION=nightly-"),
+        "nightly refusal emitted invalid install/env command:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("af self channel nightly --no-update")
+            && stderr.contains("nothing was changed"),
+        "{stderr}"
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // Executing the exact printed safe choice succeeds without mutating the default binary.
+    let no_update = sandbox
+        .command(&real)
+        .args(["self", "channel", "nightly", "--no-update"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_NIGHTLY_KEY", &nightly.public_key_file)
+        .output()
+        .unwrap();
+    assert!(no_update.status.success(), "{}", err(&no_update));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+}
+
+#[test]
+fn status_text_and_json_next_action_agree_with_current_work_and_ignore_unrelated_foreign() {
+    let sandbox = Sandbox::new();
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    let pre = format!("{}-rc.1", next_release_version());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cache_path = sandbox.path("cache/af/self/latest.toml");
+    write(
+        &cache_path,
+        &format!(
+            "schema = \"af/self-check@4\"\n\
+             checked_at_epoch = {now}\n\
+             latest = \"{VERSION}\"\n\
+             latest_prerelease = \"{pre}\"\n\
+             channel = \"stable\"\n"
+        ),
+    );
+
+    // Case A: Only an unrelated foreign 0.14.0 Store exists -> text and JSON BOTH keep
+    // `af self update --rc`.
+    let foreign_014 = sandbox.path("state/af/task/local/foreign014000000");
+    make_foreign_task_store(&foreign_014, Some("0.14.0"));
+    let text_a = sandbox
+        .command(&real)
+        .args(["self", "status"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    let json_a = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(text_a.status.success(), "{}", err(&text_a));
+    assert!(json_a.status.success(), "{}", err(&json_a));
+    let doc_a: serde_json::Value = serde_json::from_slice(&json_a.stdout).unwrap();
+    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &doc_a);
+    assert_eq!(doc_a["next_action"].as_str(), Some("af self update --rc"));
+    assert!(
+        out(&text_a).contains(&format!("(you run {VERSION}: af self update --rc)")),
+        "{}",
+        out(&text_a)
+    );
+
+    // Case B: Unfinished work owned by the current release exists -> text and JSON BOTH steer
+    // identically to `af self install <pre>`.
+    let _afl_db = make_pending_afl_store(&sandbox, "status-parity-run");
+    let text_b = sandbox
+        .command(&real)
+        .args(["self", "status"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    let json_b = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(text_b.status.success(), "{}", err(&text_b));
+    assert!(json_b.status.success(), "{}", err(&json_b));
+    let doc_b: serde_json::Value = serde_json::from_slice(&json_b.stdout).unwrap();
+    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &doc_b);
+    let expected_action = format!("af self install {pre}");
+    assert_eq!(
+        doc_b["next_action"].as_str(),
+        Some(expected_action.as_str())
+    );
+    assert!(
+        out(&text_b).contains(&format!("(you run {VERSION}: {expected_action})")),
+        "{}",
+        out(&text_b)
+    );
+    assert!(out(&text_b).contains("active work:"), "{}", out(&text_b));
+
+    // Case C: Plain stable update without pre-release keeps `next_action = null`.
+    write(
+        &cache_path,
+        &format!(
+            "schema = \"af/self-check@4\"\n\
+             checked_at_epoch = {now}\n\
+             latest = \"{}\"\n\
+             channel = \"stable\"\n",
+            next_release_version()
+        ),
+    );
+    let json_c = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(json_c.status.success(), "{}", err(&json_c));
+    let doc_c: serde_json::Value = serde_json::from_slice(&json_c.stdout).unwrap();
+    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &doc_c);
+    assert!(doc_c["next_action"].is_null(), "{doc_c}");
+}

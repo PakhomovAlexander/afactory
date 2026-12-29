@@ -93,8 +93,9 @@ unfinished work:
   pending decision approvals, reserved or ambiguous effects, suspended waits, and active migrations.
 - Active Scenario runs (`$XDG_STATE_HOME/af/scenarios/runs/scenarios.sqlite` or registered Scenario
   Stores) in `ready`, `running`, or `waiting` state, including pending decision approvals.
-- Live Store locks (`*.lock`) held by running `af` processes, or unreadable Stores belonging to the
-  outgoing release.
+- Live Store locks (`*.lock`, plus AFL's `runs.sqlite-afl-subrun` execution lease) held by running
+  `af` processes, uncheckpointed WAL files (`*-wal`) detected without creating `-shm` sidecars, or
+  unreadable Stores belonging to the outgoing release.
 
 When unfinished work exists for the outgoing release, an upgrade or channel switch does not
 download, install, or retarget the default binary silently:
@@ -106,6 +107,9 @@ download, install, or retarget the default binary silently:
   2. **Install alongside without changing the default:** run `af self install <new>` to install and
      verify the new release beside the current one while keeping the old binary, default symlink,
      and all Stores untouched (invoke the new release explicitly with `AF_VERSION=<new> af ...`).
+     On the `nightly` channel, record the channel without switching the default yet via
+     `af self channel nightly --no-update`, or install a specific nightly semver alongside via
+     `af self install <core>-nightly.<YYYYMMDD>`.
   3. **Start the new version with fresh state:** keep the old binary and Stores untouched and run
      the new release against a separate `--state <new-dir>` or clean `XDG_STATE_HOME`.
 - **Interactive terminals** display the same unfinished-work summary and safe choices, then ask
@@ -119,8 +123,11 @@ download, install, or retarget the default binary silently:
 - **Background `auto_update = "always"`:** records the newest available release in the check cache
   but skips background installation and default retargeting while unfinished work exists.
 - **`af self status`:** shows an `active work:` line in human output when unfinished work is
-  detected, and in `af/self-status@2` (`--json`) keeps its schema while steering `next_action`
-  away from an in-place update toward safe alongside installation (`af self install <version>`).
+  detected. When a newer pre-release is known and unfinished work blocks switching to it, both the
+  human `last check:` line and `af/self-status@2`'s `next_action` (`--json`) steer from
+  `af self update --rc` to safe alongside installation (`af self install <version>`); a stalled
+  check lock (`rm <check_lock>`) remains highest priority, and `next_action` stays `null` for
+  plain stable updates (matching `af/self-status@2`).
 - **`af self remove` and `af self prune`:** refuse to delete an installed release while unfinished
   work written by that release exists in configured Stores, so the original runtime stays available.
 
@@ -296,9 +303,9 @@ A release older than the running one is always qualified (`latest stable 0.12.0`
 `af self status --json` prints one `af/self-status@2` document
 ([schema](../schemas/self-status-v2.json)) with `last_check`, `last_attempt`, `last_error`,
 `latest`, `latest_prerelease`, `check_stalled_since`, `check_lock` and `next_action` beside the
-installation, the pin and the policy. `next_action` is the command the text names: `rm` of the
-lock file for a check that has held it over an hour, else `af self update --rc` while a newer
-pre-release is known. A check that fails, `af self update --check` included, is recorded as the
+installation, the pin and the policy. `next_action` is the command the text names: `rm` of the lock file for a check that has held it
+over an hour, else `af self update --rc` while a newer pre-release is known (or
+`af self install <pre>` when unfinished work blocks updating to that pre-release), else `null`. A check that fails, `af self update --check` included, is recorded as the
 last attempt with its cause, and `af doctor` warns about it and about a stalled check with the
 same fix. `latest` always names the newest release of the configured `[self] channel`, a
 nightly's tag on the `nightly` channel, where `policy.channel` is `nightly`: an explicit

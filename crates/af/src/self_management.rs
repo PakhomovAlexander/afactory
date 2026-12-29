@@ -2912,7 +2912,12 @@ fn newer_on_release_channel(
 /// when X is no older than a stable `running`; otherwise each qualified (`latest stable X`,
 /// `latest pre-release Y`), and the command when a newer pre-release waits for a pre-release
 /// user, so a release older than the one running is never shown as simply the latest.
-fn latest_text(running: &Version, latest: Option<&str>, prerelease: Option<&str>) -> String {
+fn latest_text(
+    running: &Version,
+    latest: Option<&str>,
+    prerelease: Option<&str>,
+    active_work_blocks_update: bool,
+) -> String {
     let parse = |version: Option<&str>| version.and_then(|version| Version::parse(version).ok());
     let (latest, prerelease) = (parse(latest), parse(prerelease));
     let prerelease = prerelease.filter(|pre| latest.as_ref().is_none_or(|latest| pre > latest));
@@ -2934,7 +2939,12 @@ fn latest_text(running: &Version, latest: Option<&str>, prerelease: Option<&str>
     if let Some(prerelease) = &prerelease {
         let mut part = format!("latest pre-release {prerelease}");
         if prerelease > running {
-            part.push_str(&format!(" (you run {running}: af self update --rc)"));
+            let command = if active_work_blocks_update {
+                format!("af self install {prerelease}")
+            } else {
+                "af self update --rc".to_string()
+            };
+            part.push_str(&format!(" (you run {running}: {command})"));
         }
         parts.push(part);
     }
@@ -3027,7 +3037,7 @@ fn status_next_action(
         ));
     }
     let parse = |version: Option<&str>| version.and_then(|version| Version::parse(version).ok());
-    let running = Version::parse(VERSION).ok()?;
+    let running = Version::parse(running_version()).ok()?;
     let latest = parse(latest);
     parse(prerelease)
         .filter(|pre| latest.as_ref().is_none_or(|latest| pre > latest) && *pre > running)
@@ -3338,6 +3348,11 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
     let stalled = check_held_since(&paths).filter(|since| stalled_check(&paths, *since).is_some());
     let receipt = running_receipt(&paths);
     let active_work = active_work::scan_active_work(&paths, true);
+    let prerelease_blocked = cache.latest_prerelease.as_deref().is_some_and(|pre| {
+        !active_work::scan_active_work(&paths, false)
+            .blocking_for_target(pre)
+            .is_empty()
+    });
     let view = StatusView {
         schema: STATUS_SCHEMA,
         version: running_version(),
@@ -3364,7 +3379,7 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
             stalled.map(|_| check_lock_path(&paths)).as_deref(),
             cache.latest.as_deref(),
             cache.latest_prerelease.as_deref(),
-            !active_work.is_empty(),
+            prerelease_blocked,
         ),
         policy: PolicyView {
             update_check: policy.update_check,
@@ -3481,6 +3496,7 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
                 &running,
                 view.latest.as_deref(),
                 view.latest_prerelease.as_deref(),
+                prerelease_blocked,
             ),
         })
         .unwrap_or_default();
@@ -3609,10 +3625,24 @@ fn check_project_pin_conflict(paths: &Paths, target: &str) -> Result<Option<Pinn
             ));
         }
     };
-    if pinned.pin.version == target {
+    if active_work::same_release_target(target, &pinned.pin.version) {
         return Ok(Some(pinned));
     }
     if installed(paths, &pinned.pin.version).is_none() {
+        if let Some(tag_date) = nightly_tag_date(target) {
+            return Err(format!(
+                "project pin conflict: {} pins af {}, which is not installed, while this command targets {target}; nothing was changed\n\
+                 No implicit Store migration is performed, existing Stores are never deleted, and {target} must not open Stores written by af {}.\n\
+                 Safe choices:\n\
+                   1. Install and finish work on the pinned version: `af self install {}`\n\
+                   2. Retain current state and record the nightly channel without changing the default yet (`af self channel nightly --no-update`), or install a specific nightly version alongside (`af self install <core>-nightly.{tag_date:08}`)\n\
+                   3. After finishing existing work, switch to nightly and move this project to fresh state: `af self channel nightly && af onboard --refresh-lock --af <core>-nightly.{tag_date:08}`",
+                pinned.lock.display(),
+                pinned.pin.version,
+                pinned.pin.version,
+                pinned.pin.version,
+            ));
+        }
         return Err(format!(
             "project pin conflict: {} pins af {}, which is not installed, while this command targets af {target}; nothing was changed\n\
              No implicit Store migration is performed, existing Stores are never deleted, and af {target} must not open Stores written by af {}.\n\
@@ -4116,14 +4146,16 @@ pub(crate) fn rollback() -> Result<(), String> {
         &previous,
         active_work::TransitionKind::Rollback,
     )?;
+    // Count items owned by `previous` before `set_default` appends a new activation and replaces
+    // `$XDG_BIN_HOME/af`'s mtime.
+    let restored_count = active_work::scan_active_work(&paths, true)
+        .owned_by(&previous)
+        .len();
     set_default(&paths, &previous)?;
     println!("af {previous} is the default again");
-    let report = active_work::scan_active_work(&paths, true);
-    let restored = report.owned_by(&previous);
-    if !restored.is_empty() {
+    if restored_count > 0 {
         println!(
-            "af {previous} can now continue its {} unfinished item(s) in existing Store(s) untouched",
-            restored.len()
+            "af {previous} can now continue its {restored_count} unfinished item(s) in existing Store(s) untouched"
         );
     } else if confirmed_with_active_work {
         println!(
@@ -5012,41 +5044,52 @@ mod tests {
     fn a_status_qualifies_every_latest_below_or_beside_a_pre_release() {
         let rc3 = version("0.12.0-rc.3");
         assert_eq!(
-            latest_text(&rc3, Some("0.11.0"), Some("0.12.0-rc.5")),
+            latest_text(&rc3, Some("0.11.0"), Some("0.12.0-rc.5"), false),
             "latest stable 0.11.0 · latest pre-release 0.12.0-rc.5 (you run 0.12.0-rc.3: af self \
              update --rc)"
         );
+        // Active work steers text and JSON `next_action` identically to `af self install <pre>`.
+        assert_eq!(
+            latest_text(&rc3, Some("0.11.0"), Some("0.12.0-rc.5"), true),
+            "latest stable 0.11.0 · latest pre-release 0.12.0-rc.5 (you run 0.12.0-rc.3: af self \
+             install 0.12.0-rc.5)"
+        );
         // Nothing newer: both named, no command.
         assert_eq!(
-            latest_text(&version("0.12.0-rc.5"), Some("0.11.0"), Some("0.12.0-rc.5")),
+            latest_text(
+                &version("0.12.0-rc.5"),
+                Some("0.11.0"),
+                Some("0.12.0-rc.5"),
+                false
+            ),
             "latest stable 0.11.0 · latest pre-release 0.12.0-rc.5"
         );
         // A stable release below the running stable one is qualified too.
         assert_eq!(
-            latest_text(&version("0.12.1"), Some("0.12.0"), None),
+            latest_text(&version("0.12.1"), Some("0.12.0"), None, false),
             "latest stable 0.12.0"
         );
         // The plain form only for a stable af at or below the newest stable release.
         assert_eq!(
-            latest_text(&version("0.11.0"), Some("0.12.0"), None),
+            latest_text(&version("0.11.0"), Some("0.12.0"), None, false),
             "latest 0.12.0"
         );
         assert_eq!(
-            latest_text(&version("0.12.0"), Some("0.12.0"), None),
+            latest_text(&version("0.12.0"), Some("0.12.0"), None, false),
             "latest 0.12.0"
         );
         // A pre-release older than the newest stable release is not news.
         assert_eq!(
-            latest_text(&rc3, Some("0.12.0"), Some("0.12.0-rc.4")),
+            latest_text(&rc3, Some("0.12.0"), Some("0.12.0-rc.4"), false),
             "latest stable 0.12.0"
         );
-        assert_eq!(latest_text(&rc3, None, None), "");
+        assert_eq!(latest_text(&rc3, None, None, false), "");
         for (running, latest, pre) in [
             ("0.12.0-rc.3", Some("0.11.0"), Some("0.12.0-rc.5")),
             ("0.12.1", Some("0.12.0"), None),
             ("0.13.0-rc.1", Some("0.12.0"), None),
         ] {
-            let text = latest_text(&version(running), latest, pre);
+            let text = latest_text(&version(running), latest, pre, false);
             assert!(!text.starts_with("latest 0"), "{running}: {text}");
         }
     }

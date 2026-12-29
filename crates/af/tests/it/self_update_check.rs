@@ -2190,9 +2190,17 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
         afl_before
     );
 
-    // Step 4: Rollback restores `VERSION` cleanly (since the active work belongs to `VERSION`!),
-    // and the original `VERSION` binary continues and finishes `gc-older` cleanly!
-    let rollback = headless(&sandbox, &real, &home, &["self", "rollback"]);
+    // Step 4: Rollback invoked AS the newly activated `<newer>` binary restores `VERSION` cleanly
+    // (since both the Task and AFL Stores belong to `VERSION`!), and the original `VERSION` binary
+    // continues and finishes `gc-older` cleanly!
+    let rollback = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(&home)
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
     assert!(rollback.status.success(), "{}", err(&rollback));
     assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
     assert!(
