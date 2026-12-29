@@ -325,9 +325,15 @@ impl PublicationAdapter for GitHubPublication<'_> {
         ttl_ms: i64,
         record: bool,
     ) -> reducer::Result<PreparedDecision> {
-        let recorded = store
-            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
-            .is_some();
+        let run_id = spec.run_id.clone();
+        let frame = spec.frame.clone();
+        let step_id = spec.step_id.clone();
+        let decision_recorded = |store: &Store| -> reducer::Result<bool> {
+            Ok(store
+                .current_decision_key(&run_id, &frame, &step_id)?
+                .is_some())
+        };
+        let recorded = decision_recorded(store)?;
         let timing = call.timing;
         timing.sample().map_err(publication_error)?;
         let (login, _) = self.config.account(call.call.operation)?;
@@ -336,33 +342,30 @@ impl PublicationAdapter for GitHubPublication<'_> {
         if let Some(open) = &self.config.open
             && call.call.operation == OPEN
         {
-            private_path(&open.signing_key, false)
-                .and_then(|()| {
-                    check_report_key(&open.signing_key, &self.config.publisher_key)
-                        .map_err(publication_error)
-                })
-                .map_err(|error| {
-                    if recorded {
-                        pending_consumer_error(error)
-                    } else {
-                        error
-                    }
-                })?;
+            let result = private_path(&open.signing_key, false).and_then(|()| {
+                check_report_key(&open.signing_key, &self.config.publisher_key)
+                    .map_err(publication_error)
+            });
+            recheck_pending_consumer(result, recorded, || decision_recorded(store))?;
         }
         let mut entered = false;
-        let result = self.with_target(call, store, call.deadline, true, |store, target, remote| {
-            entered = true;
-            target
-                .prepare_relative(store, spec, remote, ttl_ms, record, timing)
-                .map_err(publication_error)
-        });
-        result.map_err(|error| {
-            if recorded && !entered {
-                pending_consumer_error(error)
-            } else {
-                error
-            }
-        })
+        let result = self.with_target(
+            call,
+            &mut *store,
+            call.deadline,
+            true,
+            |store, target, remote| {
+                entered = true;
+                target
+                    .prepare_relative(store, spec, remote, ttl_ms, record, timing)
+                    .map_err(publication_error)
+            },
+        );
+        if entered {
+            result
+        } else {
+            recheck_pending_consumer(result, recorded, || decision_recorded(store))
+        }
     }
 
     fn lookup(
@@ -559,6 +562,21 @@ fn publication_error(error: Error) -> reducer::Error {
         Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
         error => reducer::Error::Reference(error.to_string()),
     }
+}
+
+fn recheck_pending_consumer<T>(
+    result: reducer::Result<T>,
+    recorded: bool,
+    recheck: impl FnOnce() -> reducer::Result<bool>,
+) -> reducer::Result<T> {
+    let Err(error) = result else {
+        return result;
+    };
+    Err(if recorded || recheck()? {
+        pending_consumer_error(error)
+    } else {
+        error
+    })
 }
 
 /// Keep the run resumable when live publication state cannot satisfy a pending decision.

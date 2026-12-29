@@ -487,15 +487,8 @@ impl Publication<'_> {
         remote: &mut impl Remote,
     ) -> Result<PreparedDecision> {
         let recorded = decision_recorded(store, &spec)?;
-        let (spec, pr) = self
-            .bind_decision(store, spec, admission, remote, &|| Ok(()))
-            .map_err(|error| {
-                if recorded {
-                    binding_error(error)
-                } else {
-                    error
-                }
-            })?;
+        let binding = self.bind_decision(store, spec.clone(), admission, remote, &|| Ok(()));
+        let (spec, pr) = recheck_binding(binding, recorded, || decision_recorded(store, &spec))?;
         let check_expiry = |store: &Store, prepared: &PreparedDecision| -> Result<()> {
             // Another process may have settled the decision that was recorded above.
             if let Some((_, status)) = store.decision(&prepared.key()?)? {
@@ -527,17 +520,11 @@ impl Publication<'_> {
     ) -> Result<PreparedDecision> {
         let initial = timing.sample()?;
         let recorded = decision_recorded(store, &spec)?;
-        let (spec, pr) = self
-            .bind_decision(store, spec, &initial.admission(), remote, &|| {
+        let binding =
+            self.bind_decision(store, spec.clone(), &initial.admission(), remote, &|| {
                 timing.sample().map(drop)
-            })
-            .map_err(|error| {
-                if recorded {
-                    binding_error(error)
-                } else {
-                    error
-                }
-            })?;
+            });
+        let (spec, pr) = recheck_binding(binding, recorded, || decision_recorded(store, &spec))?;
         if let Some(pr) = &pr {
             if recorded {
                 // Read the recorded binding and expiry before checking merge readiness.
@@ -643,6 +630,22 @@ fn decision_recorded(store: &Store, spec: &DecisionSpec) -> Result<bool> {
         )));
     }
     Ok(recorded)
+}
+
+fn recheck_binding<T>(
+    result: Result<T>,
+    recorded: bool,
+    recheck: impl FnOnce() -> Result<bool>,
+) -> Result<T> {
+    let Err(error) = result else {
+        return result;
+    };
+    let recorded_now = recheck()?;
+    Err(if recorded || recorded_now {
+        binding_error(error)
+    } else {
+        error
+    })
 }
 
 fn binding_error(error: Error) -> Error {
