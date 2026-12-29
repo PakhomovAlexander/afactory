@@ -229,10 +229,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let status_doc = match adv {
         Ok(doc) => {
             if let Some(grant) = &bound_grant {
-                let is_terminal = matches!(
-                    doc.status,
-                    "succeeded" | "failed" | "cancelled" | "escalated"
-                );
+                let is_terminal = terminal(&store, root_context)?.is_some();
                 oneshot::reconcile_bound_grant_for_run(
                     &state.store_path(),
                     grant,

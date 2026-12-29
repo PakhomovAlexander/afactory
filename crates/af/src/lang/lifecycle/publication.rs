@@ -329,9 +329,15 @@ impl PublicationAdapter for GitHubPublication<'_> {
         let frame = spec.frame.clone();
         let step_id = spec.step_id.clone();
         let decision_recorded = |store: &Store| -> reducer::Result<bool> {
-            Ok(store
+            let recorded = store
                 .current_decision_key(&run_id, &frame, &step_id)?
-                .is_some())
+                .is_some();
+            if !recorded && store.checkpoint(&run_id, &frame)?.is_some() {
+                return Err(reducer::Error::Approval(approval::Error::Store(
+                    afl_engine::storage::Error::Conflict("decision checkpoint"),
+                )));
+            }
+            Ok(recorded)
         };
         let recorded = decision_recorded(store)?;
         let timing = call.timing;

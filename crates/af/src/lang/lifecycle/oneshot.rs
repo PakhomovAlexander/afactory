@@ -1049,11 +1049,8 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     // The run is recorded, so every error below has to name it.
     let report = || -> Result<TraceRecord> {
         let finished_at_ms = now()?;
-        let is_terminal = matches!(
-            status_doc.status,
-            "succeeded" | "failed" | "cancelled" | "escalated"
-        );
         let usage = if let Some(grant) = &bound_grant {
+            let is_terminal = terminal(&store, &context)?.is_some();
             reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, is_terminal)?
                 .expect("reconcile returns queried usage on Ok")
                 .trace
