@@ -557,10 +557,7 @@ impl<'a> Execution<'a> {
                     Stop::AmbiguousEffect(frame) => {
                         fail("E0804", format!("{frame}: AmbiguousEffect"))
                     }
-                    Stop::OptionalExpired(deadline) => fail(
-                        "E0804",
-                        format!("{event} reached the arm deadline at {deadline}ms"),
-                    ),
+                    Stop::OptionalExpired(_) => return Err(primary),
                 };
                 self.shared.borrow_mut().report.failures.push(failure);
                 Err(primary)
