@@ -435,6 +435,37 @@ fn signed_denial_is_durable_and_cannot_endorse_the_consumer() {
 }
 
 #[test]
+fn a_decision_whose_frame_has_a_checkpoint_is_not_prepared_again() {
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let revoked = BTreeSet::new();
+    let admission = Admission {
+        trust: &trust,
+        revoked: &revoked,
+        now_ms: NOW,
+    };
+    let dir = tempdir().unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run = run(&trust, true);
+    start(&mut store, &fixture, &run, &admission);
+    let spec = spec(&run, &["src/lib.rs"]);
+    // Another process expired the decision and committed this checkpoint.
+    store
+        .record_checkpoint(&run.run_id, &spec.frame, b"{}")
+        .unwrap();
+    let result = approval::prepare(&mut store, &spec, &admission);
+    assert!(
+        matches!(
+            result,
+            Err(Error::Store(afl_engine::storage::Error::Conflict(
+                "decision checkpoint"
+            )))
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn an_expired_decision_of_a_revoked_requester_is_a_trust_error() {
     let fixture = Fixture::new();
     let trust = fixture.trust();
