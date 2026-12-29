@@ -1541,7 +1541,29 @@ def aggregate(plan, needs, *, archive_mode=False, release_build=False):
         raise ValueError('resolver output missing or differs')
 
 
-def receipts(plan, directory, platforms, *, ledger_verdict=None):
+def artifact_dirs(directory, pattern, run_attempt):
+    """Choose the newest retained artifact for each job in this workflow run."""
+    dirs = sorted(path for path in Path(directory).glob(pattern) if path.is_dir())
+    if run_attempt is None:
+        return dirs
+    latest = {}
+    for path in dirs:
+        job, _, suffix = path.name.rpartition('-')
+        if re.fullmatch(r'[1-9][0-9]*', suffix):
+            attempt = int(suffix)
+            if attempt <= run_attempt and (job not in latest or attempt > latest[job][0]):
+                latest[job] = (attempt, path)
+    return [path for _, path in latest.values()]
+
+
+def class_receipt_paths(directory, run_attempt):
+    if run_attempt is None:
+        return list(Path(directory).rglob('receipt.json'))
+    return [receipt for artifact in artifact_dirs(directory, 'validation-class-*', run_attempt)
+            for receipt in artifact.rglob('receipt.json')]
+
+
+def receipts(plan, directory, platforms, run_attempt=None, *, ledger_verdict=None):
     expected = {(platform, kind) for platform in platforms for kind in plan['selected']}
     if ledger_verdict is not None:
         if (ledger_verdict.get('schema') != 'af.attempt-ledger-verdict/1'
@@ -1561,7 +1583,7 @@ def receipts(plan, directory, platforms, *, ledger_verdict=None):
         return
     observed = set()
     observed_all = set()
-    for path in sorted(Path(directory).rglob('receipt.json')):
+    for path in sorted(class_receipt_paths(directory, run_attempt)):
         value = read(path)
         try:
             validate_receipt(value, expected_plan=plan)
@@ -1612,13 +1634,14 @@ def _latest_attempt_paths(paths, root=None):
     return selected
 
 
-def aggregate_metrics(plan, directory, platforms, *, metrics_dir=None, ledger_verdict=None):
+def aggregate_metrics(plan, directory, platforms, run_attempt=None, *, metrics_dir=None, ledger_verdict=None):
     """Combine disjoint class jobs; base/container/perf-smoke command intervals remain separate."""
     metrics_root = Path(metrics_dir) if metrics_dir is not None else Path(directory)
     result = {'schema': 'af.test-validation-metrics/1', 'sha': plan['sha'], 'platforms': {},
               'note': 'Observed command envelope excludes resolver, runner setup and final aggregation. '
                       'Runner seconds sum outer class commands only; base/container/perf-smoke costs are separate. '
                       'These are not billed minutes or wall savings.'}
+    receipt_paths = class_receipt_paths(directory, run_attempt)
     for platform in platforms:
         classes, class_intervals, separate, inventory_counts = {}, [], {}, {}
         for kind in CLASSES:
@@ -1631,7 +1654,7 @@ def aggregate_metrics(plan, directory, platforms, *, metrics_dir=None, ledger_ve
                     raise ValueError(f'metrics require verified ledger receipt for {platform}:{kind}')
                 root = Path(entry['receipt_path']).parent
             else:
-                roots = [p.parent for p in sorted(Path(directory).rglob('receipt.json'))
+                roots = [p.parent for p in sorted(receipt_paths)
                          if read(p).get('platform') == platform and read(p).get('class') == kind]
                 if len(roots) != 1:
                     raise ValueError('metrics require exactly one selected class receipt')
@@ -1653,20 +1676,36 @@ def aggregate_metrics(plan, directory, platforms, *, metrics_dir=None, ledger_ve
             classes[kind] = dict(row, state='RAN', command_seconds=seconds)
             class_intervals.append(dict(outer[0], elapsed_seconds=seconds))
         intervals = list(class_intervals)
-        for name in ('base', 'container'):
-            raw_paths = list(metrics_root.glob(f'validation-{name}-{platform}-*/base-metrics.jsonl')) if name == 'base' else (
-                list(metrics_root.glob('validation-container-*/container-metrics.jsonl'))
-                if platform == 'Linux' and 'e2e' in plan['selected'] else [])
-            paths = _latest_attempt_paths(raw_paths, metrics_root)
-            records = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
-            separate[name + '_command_seconds'] = sum(r['elapsed_seconds'] for r in records) if records else None
-            intervals.extend(records)
-        smoke_raw = (
-            _latest_attempt_paths(list(metrics_root.glob('validation-telemetry-smoke-*/telemetry-smoke-metrics.jsonl')), metrics_root)
-            + _latest_attempt_paths(list(metrics_root.glob('validation-telemetry-runtime-smoke-*/telemetry-runtime-smoke-metrics.jsonl')), metrics_root)
-            if platform == 'Linux' and 'perf' in plan['selected'] else []
-        )
-        smoke_records = [json.loads(line) for path in smoke_raw for line in path.read_text().splitlines()]
+        if run_attempt is not None:
+            base_dirs = artifact_dirs(metrics_root, f'validation-base-{platform}-*', run_attempt)
+            container_dirs = (artifact_dirs(metrics_root, 'validation-container-*', run_attempt)
+                              if platform == 'Linux' and 'e2e' in plan['selected'] else [])
+            for name, dirs in (('base', base_dirs), ('container', container_dirs)):
+                paths = [path for artifact in dirs for path in artifact.glob(f'{name}-metrics.jsonl')]
+                records = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
+                separate[name + '_command_seconds'] = sum(r['elapsed_seconds'] for r in records) if records else None
+                intervals.extend(records)
+            smoke_paths = []
+            if platform == 'Linux' and 'perf' in plan['selected']:
+                for name in ('telemetry-smoke', 'telemetry-runtime-smoke'):
+                    smoke_paths.extend(path for artifact in artifact_dirs(metrics_root, f'validation-{name}-*', run_attempt)
+                                       for path in artifact.glob(f'{name}-metrics.jsonl'))
+            smoke_records = [json.loads(line) for path in smoke_paths for line in path.read_text().splitlines()]
+        else:
+            for name in ('base', 'container'):
+                raw_paths = list(metrics_root.glob(f'validation-{name}-{platform}-*/base-metrics.jsonl')) if name == 'base' else (
+                    list(metrics_root.glob('validation-container-*/container-metrics.jsonl'))
+                    if platform == 'Linux' and 'e2e' in plan['selected'] else [])
+                paths = _latest_attempt_paths(raw_paths, metrics_root)
+                records = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
+                separate[name + '_command_seconds'] = sum(r['elapsed_seconds'] for r in records) if records else None
+                intervals.extend(records)
+            smoke_raw = (
+                _latest_attempt_paths(list(metrics_root.glob('validation-telemetry-smoke-*/telemetry-smoke-metrics.jsonl')), metrics_root)
+                + _latest_attempt_paths(list(metrics_root.glob('validation-telemetry-runtime-smoke-*/telemetry-runtime-smoke-metrics.jsonl')), metrics_root)
+                if platform == 'Linux' and 'perf' in plan['selected'] else []
+            )
+            smoke_records = [json.loads(line) for path in smoke_raw for line in path.read_text().splitlines()]
         separate['perf_smoke'] = {
             'state': ('RAN' if smoke_records else 'NO EVIDENCE') if 'perf' in plan['selected'] and platform == 'Linux'
                      else 'NOT RUN',
@@ -1680,10 +1719,13 @@ def aggregate_metrics(plan, directory, platforms, *, metrics_dir=None, ledger_ve
                 row['runner_cost_share'] = row['command_seconds'] / runner if runner else None
             else:
                 row['not_run'] = inventory_counts.get(kind)
-        base_junit = _latest_attempt_paths(
-            list(metrics_root.glob(f'validation-base-{platform}-*/base-evidence/*.xml')),
-            metrics_root,
-        )
+        if run_attempt is not None:
+            base_junit = [path for artifact in base_dirs for path in artifact.glob('base-evidence/*.xml')]
+        else:
+            base_junit = _latest_attempt_paths(
+                list(metrics_root.glob(f'validation-base-{platform}-*/base-evidence/*.xml')),
+                metrics_root,
+            )
         base_counts = (
             report(plan, base_junit, evidence_root=metrics_root)['classes']['functional']
             if base_junit else None
@@ -3567,6 +3609,7 @@ def main():
     gate.add_argument('--needs', required=True)
     gate.add_argument('--evidence', required=True)
     gate.add_argument('--metrics-dir')
+    gate.add_argument('--run-attempt', type=int)
     gate.add_argument('--platforms', nargs='+', required=True)
     gate.add_argument('--ledger-repo')
     gate.add_argument('--run-id', type=int)
@@ -3781,8 +3824,8 @@ def main():
                 )
                 if args.ledger_output:
                     write(args.ledger_output, ledger_verdict)
-            receipts(plan, args.evidence, args.platforms, ledger_verdict=ledger_verdict)
-            value = aggregate_metrics(plan, args.evidence, args.platforms,
+            receipts(plan, args.evidence, args.platforms, args.run_attempt, ledger_verdict=ledger_verdict)
+            value = aggregate_metrics(plan, args.evidence, args.platforms, args.run_attempt,
                                       metrics_dir=args.metrics_dir, ledger_verdict=ledger_verdict)
             write('target/test-classes/validation-metrics.json', value)
             print(aggregate_summary(value))

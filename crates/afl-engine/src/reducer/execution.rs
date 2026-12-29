@@ -257,6 +257,8 @@ pub struct Call<'a> {
     /// Bounded read-only memory snapshots captured before reservation and bound into the effect.
     pub memory_snapshots: Vec<AgentMemorySnapshot>,
     pub read_only: bool,
+    /// Per-call workspace access mode (e.g. `Some("readonly")` or `None`).
+    pub workspace_access: Option<&'a str>,
     pub result_type: &'a Value,
     pub cancellation: &'a AtomicBool,
     /// Optional compiled pool placement reference (e.g. `env.bench_pool`).
@@ -423,6 +425,18 @@ pub trait Host {
         Err(Error::AdapterUnavailable(
             crate::subrun::SUBRUN_OP_ID.into(),
         ))
+    }
+
+    /// Persist host-side run-scoped artifact delegations (such as `RepoTree` origin
+    /// attestations) when an authorized parent run admits a child subrun with explicit `inputs`.
+    fn delegate_subrun_inputs(
+        &self,
+        _parent_run_id: &str,
+        _child_run_id: &str,
+        _repository: &str,
+        _inputs: &Value,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Return an independently admitted adapter whose declaration matches the call pin.

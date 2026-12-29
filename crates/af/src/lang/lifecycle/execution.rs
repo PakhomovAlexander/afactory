@@ -71,9 +71,17 @@ pub(super) struct Configuration {
     #[serde(default)]
     antigravity: BTreeMap<String, provider::antigravity::Configuration>,
     #[serde(default)]
+    claude_subscriptions: BTreeMap<String, provider::claude_subscription::Configuration>,
+    #[serde(default)]
     local_repositories: BTreeMap<String, local_git::Configuration>,
     #[serde(default)]
     github_publication: BTreeMap<String, publication::Configuration>,
+    #[serde(default)]
+    readonly_github_repositories: BTreeSet<String>,
+    #[serde(default)]
+    readonly_github_gh: Option<PathBuf>,
+    #[serde(default)]
+    readonly_github_gh_config_dir: Option<PathBuf>,
     #[serde(default)]
     bench_harness: Option<BenchHarnessConfiguration>,
     #[serde(default)]
@@ -101,6 +109,47 @@ fn default_true() -> bool {
 }
 
 impl Configuration {
+    pub(super) fn default_for_profiles() -> Self {
+        Self {
+            clock: ClockCalibration {
+                max_slew_ppm: 100_500,
+                utc_error_ms: 50,
+            },
+            run_ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 20_000_000,
+            },
+            connectors: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            codex_subscriptions: BTreeMap::new(),
+            antigravity: BTreeMap::new(),
+            claude_subscriptions: BTreeMap::new(),
+            local_repositories: BTreeMap::new(),
+            github_publication: BTreeMap::new(),
+            readonly_github_repositories: BTreeSet::new(),
+            readonly_github_gh: None,
+            readonly_github_gh_config_dir: None,
+            bench_harness: None,
+            clock_contracts: BTreeMap::new(),
+            settlement_sources: BTreeMap::new(),
+            local_worker: None,
+        }
+    }
+
+    pub(super) fn antigravity_explicit(
+        &self,
+        alias: &str,
+    ) -> Option<&provider::antigravity::Configuration> {
+        self.antigravity.get(alias)
+    }
+
+    pub(super) fn codex_subscription_explicit(
+        &self,
+        alias: &str,
+    ) -> Option<&provider::codex_subscription::Configuration> {
+        self.codex_subscriptions.get(alias)
+    }
+
     fn clock_contract_for(
         &self,
         operation: &str,
@@ -171,11 +220,8 @@ struct CallbackGateway {
 
 impl CallbackGateway {
     fn open(&self) -> Result<rusqlite::Connection> {
-        if !self.database.is_absolute()
-            || fs::canonicalize(&self.database).map_err(refused)? != self.database
-            || self.max_clock_width_ms == 0
-            || self.max_total_stored_bytes == 0
-        {
+        host::require_canonical(&self.database, "AFL callback gateway database")?;
+        if self.max_clock_width_ms == 0 || self.max_total_stored_bytes == 0 {
             return Err(refused("invalid AFL callback gateway declaration"));
         }
         #[cfg(not(test))]
@@ -477,22 +523,31 @@ fn is_bench_harness_op(operation: &str) -> bool {
 }
 
 pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -> Result<()> {
-    if !executable.is_absolute() || fs::canonicalize(executable).map_err(refused)? != executable {
-        return Err(refused(
-            "AFL connector requires a canonical executable path",
-        ));
-    }
+    host::require_canonical(executable, "AFL connector executable")?;
     #[cfg(not(test))]
     host::check_root_directories(executable)?;
     let mut file = open_regular(executable)?;
     let metadata = file.metadata().map_err(refused)?;
-    if metadata.mode() & 0o022 != 0
-        || metadata.mode() & 0o111 == 0
-        || (!cfg!(test) && metadata.uid() != 0)
-    {
-        return Err(refused(
-            "AFL connector requires a host-controlled executable",
-        ));
+    if !cfg!(test) && metadata.uid() != 0 {
+        return Err(refused(format!(
+            "AFL connector requires a host-controlled executable: '{}' is owned by uid {}, expected uid 0",
+            executable.display(),
+            metadata.uid()
+        )));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(refused(format!(
+            "AFL connector requires a host-controlled executable: '{}' has mode {:04o} (group/world writable)",
+            executable.display(),
+            metadata.mode() & 0o7777
+        )));
+    }
+    if metadata.mode() & 0o111 == 0 {
+        return Err(refused(format!(
+            "AFL connector requires a host-controlled executable: '{}' has mode {:04o} (not executable)",
+            executable.display(),
+            metadata.mode() & 0o7777
+        )));
     }
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -2018,6 +2073,126 @@ fn monitor_settlement_names(value: &Value, names: &mut BTreeSet<String>) {
     }
 }
 
+fn effective_run_ceiling(config: &Configuration, host: &host::Host) -> Allowance {
+    match &host.bound_grant {
+        Some(grant) => Allowance {
+            cost_microusd: match grant.reserved_cost_microusd {
+                Some(cap) => config.run_ceiling.cost_microusd.min(cap),
+                None => config.run_ceiling.cost_microusd,
+            },
+            tokens: config.run_ceiling.tokens.min(grant.reserved_tokens),
+        },
+        None => config.run_ceiling,
+    }
+}
+
+fn admitted_readonly_git_root(
+    config: &Configuration,
+    host: &host::Host,
+    pin: &LoadedPin,
+    repository: &str,
+) -> Result<Option<PathBuf>> {
+    if let Some(repo_cfg) = config.local_repositories.get(repository) {
+        return Ok(Some(
+            fs::canonicalize(repo_cfg.repository()).map_err(refused)?,
+        ));
+    }
+    if pin.unsafe_local && host.bound_grant.is_some() {
+        return Ok(host.readonly_workspace_override.clone());
+    }
+    Ok(None)
+}
+
+fn admitted_readonly_github(
+    config: &Configuration,
+    host: &host::Host,
+    pin: &LoadedPin,
+    repository: &str,
+) -> Result<Option<super::readonly_connectors::AdmittedGitHub>> {
+    if !pin.unsafe_local {
+        if let Some(publication) = config.github_publication.get(repository) {
+            let Some(dir) = publication.readonly_gh_config_dir() else {
+                return Ok(None);
+            };
+            return super::readonly_connectors::verify_admitted_gh(
+                publication.gh(),
+                Some(dir.to_path_buf()),
+                false,
+            )
+            .map(Some);
+        }
+        if config.readonly_github_repositories.contains(repository) {
+            let (Some(gh), Some(dir)) = (
+                config.readonly_github_gh.as_deref(),
+                config.readonly_github_gh_config_dir.as_deref(),
+            ) else {
+                return Ok(None);
+            };
+            return super::readonly_connectors::verify_admitted_gh(
+                gh,
+                Some(dir.to_path_buf()),
+                false,
+            )
+            .map(Some);
+        }
+        return Ok(None);
+    }
+    if host.bound_grant.is_some() && super::readonly_connectors::valid_repo_slug(repository) {
+        if let Some(publication) = config.github_publication.get(repository) {
+            let dir = publication.readonly_gh_config_dir().map(Path::to_path_buf);
+            let allow_ambient = dir.is_none();
+            return super::readonly_connectors::verify_admitted_gh(
+                publication.gh(),
+                dir,
+                allow_ambient,
+            )
+            .map(Some);
+        }
+        if let Some(gh) = config.readonly_github_gh.as_deref() {
+            let dir = config.readonly_github_gh_config_dir.clone();
+            let allow_ambient = dir.is_none();
+            return super::readonly_connectors::verify_admitted_gh(gh, dir, allow_ambient)
+                .map(Some);
+        }
+        for candidate in [Path::new("/usr/local/bin/gh"), Path::new("/usr/bin/gh")] {
+            if candidate.exists() {
+                return super::readonly_connectors::verify_admitted_gh(candidate, None, true)
+                    .map(Some);
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn admit_readonly_connector(
+    config: &Configuration,
+    host: &host::Host,
+    pin: &LoadedPin,
+    repository: &str,
+    operation: &str,
+) -> Result<Option<OperationPin>> {
+    match operation {
+        super::readonly_connectors::GIT_READ_FILES => {
+            let Some(root) = admitted_readonly_git_root(config, host, pin, repository)? else {
+                return Ok(None);
+            };
+            Ok(Some(
+                super::readonly_connectors::declaration_git_read_files(repository, &root),
+            ))
+        }
+        super::readonly_connectors::GITHUB_LIST_ISSUES
+        | super::readonly_connectors::GITHUB_LIST_WORKFLOW_RUNS => {
+            let Some(admitted) = admitted_readonly_github(config, host, pin, repository)? else {
+                return Ok(None);
+            };
+            Ok(Some(super::readonly_connectors::declaration_github(
+                operation, repository, &admitted,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
 impl BoundExecution {
     pub(super) fn bind(
         state: &State,
@@ -2046,7 +2221,10 @@ impl BoundExecution {
         host: &host::Host,
         source_policy: Option<ExecutionPolicy>,
     ) -> Result<()> {
-        let config = host.execution.as_ref().filter(|_| !pin.unsafe_local);
+        let config = host
+            .execution
+            .as_ref()
+            .filter(|_| !pin.unsafe_local || host.bound_grant.is_some());
         if let Some(source) = &source_policy
             && config.map(|config| config.run_ceiling) != Some(source.run_ceiling)
         {
@@ -2078,13 +2256,105 @@ impl BoundExecution {
                         "AFL agent provider must reference a declared env alias",
                     ));
                 };
-                if pin.environment.provider(id).is_some_and(|provider| {
+                if let Some(env_provider) = pin.environment.provider(id).filter(|provider| {
                     provider.backend == afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND
                 }) {
-                    let route = config
-                        .codex_subscriptions
-                        .get(id)
-                        .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
+                    let wants_readonly_ws = pin.program.ir().opcodes.iter().any(|candidate| {
+                        candidate.op == "call"
+                            && candidate.operands["harness"] == "afl-harness@1"
+                            && provider::alias(&candidate.operands["args"]["provider"]) == Some(id)
+                            && candidate
+                                .operands
+                                .get("workspace_access")
+                                .and_then(Value::as_str)
+                                == Some("readonly")
+                    });
+                    if let Some(bound) =
+                        host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
+                            env_provider.backend, bound.grant_id
+                        )));
+                    }
+                    if host.bound_grant.is_some()
+                        && !matches!(
+                            env_provider.budget_enforcement,
+                            crate::lang::config::BudgetEnforcement::SoftPerAttempt
+                        )
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) requires `budget_enforcement = \"soft_per_attempt\"` under a user grant",
+                            env_provider.backend
+                        )));
+                    }
+                    let route = host
+                        .resolve_codex_subscription(
+                            id,
+                            env_provider,
+                            wants_readonly_ws,
+                            pin.unsafe_local,
+                        )
+                        .ok_or_else(|| {
+                            refused(format!(
+                                "AFL Codex subscription provider `{id}` is not enrolled (enroll once with `af worker enroll-provider codex-subscription`)"
+                            ))
+                        })?;
+                    providers.insert(
+                        id.into(),
+                        route.declaration(
+                            id,
+                            run,
+                            pin,
+                            config.local_repositories.get(&run.repository),
+                        )?,
+                    );
+                } else if let Some(env_provider) = pin
+                    .environment
+                    .provider(id)
+                    .filter(|provider| provider.backend == afl_engine::pool::ANTIGRAVITY_BACKEND)
+                {
+                    let wants_readonly_ws = pin.program.ir().opcodes.iter().any(|candidate| {
+                        candidate.op == "call"
+                            && candidate.operands["harness"] == "afl-harness@1"
+                            && provider::alias(&candidate.operands["args"]["provider"]) == Some(id)
+                            && candidate
+                                .operands
+                                .get("workspace_access")
+                                .and_then(Value::as_str)
+                                == Some("readonly")
+                    });
+                    if let Some(bound) =
+                        host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
+                            env_provider.backend, bound.grant_id
+                        )));
+                    }
+                    if host.bound_grant.is_some()
+                        && !matches!(
+                            env_provider.budget_enforcement,
+                            crate::lang::config::BudgetEnforcement::SoftPerAttempt
+                        )
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) requires `budget_enforcement = \"soft_per_attempt\"` under a user grant",
+                            env_provider.backend
+                        )));
+                    }
+                    let route = host
+                        .resolve_antigravity(
+                            id,
+                            env_provider,
+                            wants_readonly_ws,
+                            pin.unsafe_local,
+                        )
+                        .ok_or_else(|| {
+                            refused(format!(
+                                "AFL Antigravity provider `{id}` is not enrolled (enroll once with `af worker enroll-provider antigravity`)"
+                            ))
+                        })?;
                     providers.insert(
                         id.into(),
                         route.declaration(
@@ -2095,10 +2365,19 @@ impl BoundExecution {
                         )?,
                     );
                 } else if pin.environment.provider(id).is_some_and(|provider| {
-                    provider.backend == afl_engine::pool::ANTIGRAVITY_BACKEND
+                    provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
                 }) {
+                    if let Some(bound) =
+                        host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
+                            afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND,
+                            bound.grant_id
+                        )));
+                    }
                     let route = config
-                        .antigravity
+                        .claude_subscriptions
                         .get(id)
                         .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
                     providers.insert(
@@ -2115,6 +2394,19 @@ impl BoundExecution {
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
                 {
+                    if let Some(bound) =
+                        host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
+                        && let Some(env_provider) = pin.environment.provider(id)
+                        && !matches!(
+                            env_provider.budget_enforcement,
+                            crate::lang::config::BudgetEnforcement::Hard
+                        )
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
+                            env_provider.backend, bound.grant_id
+                        )));
+                    }
                     providers.insert(
                         id.to_owned(),
                         provider.declaration(
@@ -2168,6 +2460,12 @@ impl BoundExecution {
                 .or_else(|| builtin_subrun(operation))
             {
                 operations.insert(operation.to_owned(), builtin);
+            } else if super::readonly_connectors::handles(operation) {
+                if let Some(decl) =
+                    admit_readonly_connector(config, host, pin, &run.repository, operation)?
+                {
+                    operations.insert(operation.to_owned(), decl);
+                }
             } else if local_git::handles(operation) {
                 if let Some(repository) = config.local_repositories.get(&run.repository) {
                     operations.insert(
@@ -2218,6 +2516,7 @@ impl BoundExecution {
             Some(source) => source.origin,
             None => config.clock.read(max_slew_ppm).map_err(refused)?.evidence,
         };
+        let effective_run_ceiling = effective_run_ceiling(config, host);
         let binding = Self {
             schema: SCHEMA.into(),
             pin_digest: run.pin_digest.clone(),
@@ -2225,7 +2524,7 @@ impl BoundExecution {
             policy: ExecutionPolicy {
                 origin,
                 max_slew_ppm,
-                run_ceiling: config.run_ceiling,
+                run_ceiling: effective_run_ceiling,
                 operations,
                 providers,
             },
@@ -2295,8 +2594,9 @@ impl BoundExecution {
             .execution
             .as_ref()
             .ok_or_else(|| refused("AFL host execution configuration is unavailable"))?;
+        let expected_run_ceiling = effective_run_ceiling(config, host);
         if self.policy.max_slew_ppm != pin.environment.max_slew_ppm()
-            || self.policy.run_ceiling != config.run_ceiling
+            || self.policy.run_ceiling != expected_run_ceiling
         {
             return Err(refused("AFL execution ceilings differ from the signed run"));
         }
@@ -2311,10 +2611,42 @@ impl BoundExecution {
                 ) && builtin_review(operation).is_none()
                     && builtin_bench(operation).is_none()
                     && builtin_subrun(operation).is_none()
+                    && !super::readonly_connectors::handles(operation)
                     && !is_bench_harness_op(operation)
             })
             .map(|(id, pin)| (id.as_str(), pin))
             .partition(|(operation, _)| local_git::handles(operation));
+        let readonly_operations: BTreeMap<&str, &OperationPin> = self
+            .policy
+            .operations
+            .iter()
+            .filter(|(operation, _)| super::readonly_connectors::handles(operation))
+            .map(|(id, pin)| (id.as_str(), pin))
+            .collect();
+        for (operation, pinned) in &readonly_operations {
+            let live = admit_readonly_connector(config, host, pin, &run.repository, operation)?
+                .ok_or_else(|| refused(reducer::Error::AdapterUnavailable((*operation).into())))?;
+            if &live != *pinned {
+                return Err(refused(
+                    "AFL built-in read connector differs from the signed run",
+                ));
+            }
+        }
+        let admitted_git_root =
+            if readonly_operations.contains_key(super::readonly_connectors::GIT_READ_FILES) {
+                admitted_readonly_git_root(config, host, pin, &run.repository)?
+            } else {
+                None
+            };
+        let admitted_github = if readonly_operations
+            .contains_key(super::readonly_connectors::GITHUB_LIST_ISSUES)
+            || readonly_operations
+                .contains_key(super::readonly_connectors::GITHUB_LIST_WORKFLOW_RUNS)
+        {
+            admitted_readonly_github(config, host, pin, &run.repository)?
+        } else {
+            None
+        };
         let bench_operations: Vec<(&str, &OperationPin)> = self
             .policy
             .operations
@@ -2360,7 +2692,16 @@ impl BoundExecution {
             ))
         };
         let local_git = if local_operations.is_empty() {
-            None
+            let repository = config
+                .local_repositories
+                .get(&run.repository)
+                .unwrap_or_else(|| local_git::Configuration::read_only_git());
+            Some(local_git::LocalGit {
+                config: repository,
+                repository: &run.repository,
+                state,
+                run: &run.run_id,
+            })
         } else {
             let repository = config
                 .local_repositories
@@ -2373,6 +2714,7 @@ impl BoundExecution {
             }
             Some(local_git::LocalGit {
                 config: repository,
+                repository: &run.repository,
                 state,
                 run: &run.run_id,
             })
@@ -2429,14 +2771,31 @@ impl BoundExecution {
             .collect::<Result<_>>()?;
         let mut subscriptions = BTreeMap::new();
         let mut antigravity = BTreeMap::new();
+        let mut claude_subscriptions = BTreeMap::new();
         let mut api_providers = BTreeMap::new();
         for (id, pinned) in &self.policy.providers {
-            if pin.environment.provider(id).is_some_and(|provider| {
-                provider.backend == afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND
-            }) {
-                let route = config
-                    .codex_subscriptions
-                    .get(id)
+            let wants_readonly_ws = pin.program.ir().opcodes.iter().any(|candidate| {
+                candidate.op == "call"
+                    && candidate.operands["harness"] == "afl-harness@1"
+                    && provider::alias(&candidate.operands["args"]["provider"]) == Some(id.as_str())
+                    && candidate
+                        .operands
+                        .get("workspace_access")
+                        .and_then(Value::as_str)
+                        == Some("readonly")
+            });
+            if let Some(env_provider) = pin
+                .environment
+                .provider(id)
+                .filter(|provider| provider.backend == afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND)
+            {
+                let route = host
+                    .resolve_codex_subscription(
+                        id,
+                        env_provider,
+                        wants_readonly_ws,
+                        pin.unsafe_local,
+                    )
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
                 let live = route.declaration(
                     id,
@@ -2449,15 +2808,32 @@ impl BoundExecution {
                         "AFL subscription route differs from the signed run",
                     ));
                 }
-                subscriptions.insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
-            } else if pin
+                let live_grant =
+                    host.bound_grant
+                        .as_ref()
+                        .map(|bound| provider::LiveGrantBinding {
+                            grant_id: bound.grant_id.clone(),
+                            run_id: run.run_id.clone(),
+                            repository: run.repository.clone(),
+                            provider_backend: env_provider.backend.clone(),
+                            strict_token_ceiling: bound.strict_token_ceiling,
+                        });
+                subscriptions.insert(
+                    id.as_str(),
+                    (
+                        route
+                            .adapter(id, pin, local_git)?
+                            .with_live_grant(live_grant),
+                        live,
+                    ),
+                );
+            } else if let Some(env_provider) = pin
                 .environment
                 .provider(id)
-                .is_some_and(|provider| provider.backend == afl_engine::pool::ANTIGRAVITY_BACKEND)
+                .filter(|provider| provider.backend == afl_engine::pool::ANTIGRAVITY_BACKEND)
             {
-                let route = config
-                    .antigravity
-                    .get(id)
+                let route = host
+                    .resolve_antigravity(id, env_provider, wants_readonly_ws, pin.unsafe_local)
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
                 let live = route.declaration(
                     id,
@@ -2468,7 +2844,45 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL Antigravity route differs from the signed run"));
                 }
-                antigravity.insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
+                let live_grant =
+                    host.bound_grant
+                        .as_ref()
+                        .map(|bound| provider::LiveGrantBinding {
+                            grant_id: bound.grant_id.clone(),
+                            run_id: run.run_id.clone(),
+                            repository: run.repository.clone(),
+                            provider_backend: env_provider.backend.clone(),
+                            strict_token_ceiling: bound.strict_token_ceiling,
+                        });
+                antigravity.insert(
+                    id.as_str(),
+                    (
+                        route
+                            .adapter(id, pin, local_git)?
+                            .with_live_grant(live_grant),
+                        live,
+                    ),
+                );
+            } else if pin.environment.provider(id).is_some_and(|provider| {
+                provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
+            }) {
+                let route = config
+                    .claude_subscriptions
+                    .get(id)
+                    .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
+                let live = route.declaration(
+                    id,
+                    run,
+                    pin,
+                    config.local_repositories.get(&run.repository),
+                )?;
+                if &live != pinned {
+                    return Err(refused(
+                        "AFL Claude subscription route differs from the signed run",
+                    ));
+                }
+                claude_subscriptions
+                    .insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
             } else {
                 let repository = config.local_repositories.get(&run.repository);
                 let config = config
@@ -2510,9 +2924,21 @@ impl BoundExecution {
         {
             return Err(refused("AFL settlement source differs from the signed run"));
         }
+        let provider_backends: BTreeMap<&str, String> = self
+            .policy
+            .providers
+            .keys()
+            .filter_map(|id| {
+                pin.environment
+                    .provider(id)
+                    .map(|p| (id.as_str(), p.backend.clone()))
+            })
+            .collect();
         let runtime = Runtime {
             state,
             host,
+            root_run_id: run.run_id.clone(),
+            allow_unsafe_local_trust: pin.unsafe_local,
             trust: &pin.trust,
             pool_env: pin.environment.pool_environment(),
             max_slew_ppm: self.policy.max_slew_ppm,
@@ -2522,9 +2948,17 @@ impl BoundExecution {
             bench_harness,
             local_git,
             local_operations,
+            readonly_adapter: crate::lang::lifecycle::readonly_connectors::BuiltinReadOnlyAdapter {
+                admitted_repository: run.repository.clone(),
+                admitted_git_root,
+                admitted_github,
+            },
+            readonly_operations,
+            provider_backends,
             providers: api_providers,
             subscriptions,
             antigravity,
+            claude_subscriptions,
             publication,
             clock_contracts,
             settlement_sources: &self.settlement_sources,
@@ -2544,6 +2978,8 @@ impl BoundExecution {
 pub(super) struct Runtime<'a> {
     state: &'a State,
     host: &'a host::Host,
+    root_run_id: String,
+    allow_unsafe_local_trust: bool,
     trust: &'a VerifiedTrust,
     pool_env: &'a afl_engine::pool::Environment,
     max_slew_ppm: u32,
@@ -2553,10 +2989,20 @@ pub(super) struct Runtime<'a> {
     bench_harness: Option<(BenchHarnessAdapter<'a>, OperationPin)>,
     local_git: Option<local_git::LocalGit<'a>>,
     local_operations: BTreeMap<&'a str, &'a OperationPin>,
+    readonly_adapter: super::readonly_connectors::BuiltinReadOnlyAdapter,
+    readonly_operations: BTreeMap<&'a str, &'a OperationPin>,
+    provider_backends: BTreeMap<&'a str, String>,
     providers: BTreeMap<&'a str, (provider::ProviderAdapter<'a>, OperationPin)>,
     subscriptions:
         BTreeMap<&'a str, (provider::codex_subscription::Subscription<'a>, OperationPin)>,
     antigravity: BTreeMap<&'a str, (provider::antigravity::Antigravity<'a>, OperationPin)>,
+    claude_subscriptions: BTreeMap<
+        &'a str,
+        (
+            provider::claude_subscription::ClaudeSubscription<'a>,
+            OperationPin,
+        ),
+    >,
     publication: Option<publication::GitHubPublication<'a>>,
     clock_contracts: BTreeMap<&'a str, ClockContract>,
     settlement_sources: &'a BTreeMap<String, PathBuf>,
@@ -2624,6 +3070,7 @@ fn bind_delegated_reads(
             pin,
             &parent.trust,
             parent.environment.max_slew_ppm(),
+            parent.unsafe_local,
         )?;
         let workflow = &child.program.ir().workflow_id;
         if op.operands["subrun"]["workflow"] != workflow.as_str() {
@@ -2685,8 +3132,9 @@ fn reopen_subrun(
     digest: &str,
     trust: &VerifiedTrust,
     max_slew_ppm: u32,
+    allow_unsafe_local_trust: bool,
 ) -> Result<LoadedPin> {
-    let pin = LoadedPin::reopen(state, digest, host, false)?;
+    let pin = LoadedPin::reopen(state, digest, host, allow_unsafe_local_trust)?;
     if pin.trust.digest() != trust.digest() || pin.environment.max_slew_ppm() != max_slew_ppm {
         return Err(refused(reducer::Error::PinMismatch));
     }
@@ -2770,6 +3218,7 @@ impl Host for Runtime<'_> {
             pin_digest,
             self.trust,
             self.max_slew_ppm,
+            self.allow_unsafe_local_trust,
         )
         .map_err(|error| reducer::Error::Compile(error.message))?;
         Ok(PinnedSubrun {
@@ -2777,6 +3226,22 @@ impl Host for Runtime<'_> {
             policy: pin.policy,
             env: pin.env,
         })
+    }
+
+    fn delegate_subrun_inputs(
+        &self,
+        parent_run_id: &str,
+        child_run_id: &str,
+        repository: &str,
+        inputs: &Value,
+    ) -> reducer::Result<()> {
+        local_git::delegate_repo_trees_to_child(
+            self.state,
+            parent_run_id,
+            child_run_id,
+            repository,
+            inputs,
+        )
     }
 
     fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
@@ -2787,11 +3252,17 @@ impl Host for Runtime<'_> {
             if let Some((adapter, declaration)) = self.antigravity.get(id) {
                 return Ok((adapter, declaration));
             }
+            if let Some((adapter, declaration)) = self.claude_subscriptions.get(id) {
+                return Ok((adapter, declaration));
+            }
             let (adapter, declaration) = self
                 .providers
                 .get(id)
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
             return Ok((adapter, declaration));
+        }
+        if let Some(declaration) = self.readonly_operations.get(call.operation) {
+            return Ok((&self.readonly_adapter, declaration));
         }
         if let Some(adapter) = &self.local_git
             && let Some(declaration) = self.local_operations.get(call.operation)
@@ -2819,11 +3290,72 @@ impl Host for Runtime<'_> {
         if let Some(slot) = self.cluster_slot {
             slot.check()?;
         }
+        if let Some(bound) = &self.host.bound_grant {
+            if bound.run_id != self.root_run_id {
+                return Err(reducer::Error::Reference(format!(
+                    "bound grant reservation `{}` does not match root run `{}`",
+                    bound.run_id, self.root_run_id
+                )));
+            }
+            if run.run_id != self.root_run_id {
+                let store = self
+                    .state
+                    .store(false)
+                    .map_err(|err| reducer::Error::Reference(err.message))?;
+                let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)
+                    .map_err(|err| {
+                        reducer::Error::Reference(format!(
+                            "failed to validate subrun lineage for `{}`: {err}",
+                            run.run_id
+                        ))
+                    })?;
+                if admitted_root != self.root_run_id {
+                    return Err(reducer::Error::Reference(format!(
+                        "subrun `{}` belongs to root `{admitted_root}`, not `{}`",
+                        run.run_id, self.root_run_id
+                    )));
+                }
+            }
+            let providers = match call.provider {
+                Some(id) => vec![
+                    self.provider_backends
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| id.to_owned()),
+                ],
+                None => vec!["*".to_owned()],
+            };
+            let required_mode = if call.provider.is_some() {
+                provider::readonly_workspace::required_grant_mode(
+                    call.read_only,
+                    call.workspace_access,
+                    call.tools,
+                )
+            } else if self.readonly_operations.contains_key(call.operation)
+                || builtin_review(call.operation).is_some()
+                || builtin_bench(call.operation).is_some()
+            {
+                crate::auth::GrantMode::ReadOnly
+            } else {
+                crate::auth::GrantMode::All
+            };
+            crate::auth::verify_bound_grant_active(
+                &bound.grant_id,
+                &self.root_run_id,
+                &providers,
+                Some(&run.repository),
+                required_mode,
+            )
+            .map_err(reducer::Error::Reference)?;
+        }
         if let Some(id) = call.provider {
             if let Some((adapter, _)) = self.subscriptions.get(id) {
                 return adapter.authorize(self.trust, run, call);
             }
             if let Some((adapter, _)) = self.antigravity.get(id) {
+                return adapter.authorize(self.trust, run, call);
+            }
+            if let Some((adapter, _)) = self.claude_subscriptions.get(id) {
                 return adapter.authorize(self.trust, run, call);
             }
             let (adapter, _) = self
@@ -2845,6 +3377,13 @@ impl Host for Runtime<'_> {
                 .as_ref()
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?
                 .authorize(call);
+        }
+        if self
+            .readonly_operations
+            .get(call.operation)
+            .is_some_and(|pin| *pin == call.pin)
+        {
+            return Ok(());
         }
         if builtin_review(call.operation).as_ref() == Some(call.pin)
             || builtin_bench(call.operation).as_ref() == Some(call.pin)
@@ -3609,6 +4148,7 @@ tokens = 0
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let admitted_anchor = runtime
             .bench_harness_anchor(&suite_call)
@@ -4993,6 +5533,7 @@ tokens = 0
                         placement: None,
                         pool_target: None,
                         local_launch_lock: None,
+                        workspace_access: None,
                     },
                     &effect,
                 )
@@ -5080,6 +5621,7 @@ tokens = 0
             placement: None,
             pool_target: None,
             local_launch_lock: None,
+            workspace_access: None,
         };
         let effect_req = EffectRequest {
             key: EffectKey {
@@ -5295,6 +5837,7 @@ tokens = 0
         .unwrap();
         let local = local_git::LocalGit {
             config: &config,
+            repository: "local/example",
             state: &state,
             run: &effect_req.run_id,
         };
@@ -6096,6 +6639,7 @@ int main(int argc, char **argv) {
                         placement: None,
                         pool_target: None,
                         local_launch_lock: None,
+                        workspace_access: None,
                     },
                     &effect,
                 )
@@ -6127,6 +6671,7 @@ int main(int argc, char **argv) {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
             &effect,
         ) {
@@ -6690,6 +7235,7 @@ int main(int argc, char **argv) {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
             &effect,
         ) {
@@ -6777,6 +7323,7 @@ int main(int argc, char **argv) {
                 placement: None,
                 pool_target: None,
                 local_launch_lock: None,
+                workspace_access: None,
             },
             &effect,
         );
@@ -6872,8 +7419,12 @@ int main(int argc, char **argv) {
             providers: BTreeMap::new(),
             codex_subscriptions: BTreeMap::new(),
             antigravity: BTreeMap::new(),
+            claude_subscriptions: BTreeMap::new(),
             local_repositories: BTreeMap::new(),
             github_publication: BTreeMap::new(),
+            readonly_github_repositories: BTreeSet::new(),
+            readonly_github_gh: None,
+            readonly_github_gh_config_dir: None,
             bench_harness: None,
             clock_contracts: BTreeMap::new(),
             settlement_sources: BTreeMap::new(),
@@ -6948,6 +7499,8 @@ protected_paths = []
         let runtime = Runtime {
             state: &state,
             host: &host,
+            root_run_id: "run-test".into(),
+            allow_unsafe_local_trust: false,
             trust: &trust,
             pool_env: &afl_engine::pool::Environment {
                 schema: "afl-env/1".into(),
@@ -6964,9 +7517,17 @@ protected_paths = []
             connectors: BTreeMap::new(),
             local_git: None,
             local_operations: BTreeMap::new(),
+            readonly_adapter: crate::lang::lifecycle::readonly_connectors::BuiltinReadOnlyAdapter {
+                admitted_repository: "acme/repo".into(),
+                admitted_git_root: None,
+                admitted_github: None,
+            },
+            readonly_operations: BTreeMap::new(),
+            provider_backends: BTreeMap::new(),
             providers: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             antigravity: BTreeMap::new(),
+            claude_subscriptions: BTreeMap::new(),
             publication: None,
             bench_harness: None,
             clock_contracts: BTreeMap::from([(watch_op, contract)]),
@@ -6999,5 +7560,61 @@ protected_paths = []
             contract: runtime.clock_contract(watch_op).unwrap(),
         });
         assert!(matches!(enforced, Err(reducer::Error::Deadline)));
+    }
+
+    #[test]
+    fn effective_run_ceiling_preserves_host_cost_ceiling_for_unlimited_cost_grant() {
+        let config = Configuration {
+            clock: ClockCalibration {
+                max_slew_ppm: 100,
+                utc_error_ms: 50,
+            },
+            run_ceiling: Allowance {
+                cost_microusd: 5_000_000,
+                tokens: 1_000_000,
+            },
+            connectors: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            codex_subscriptions: BTreeMap::new(),
+            antigravity: BTreeMap::new(),
+            claude_subscriptions: BTreeMap::new(),
+            local_repositories: BTreeMap::new(),
+            github_publication: BTreeMap::new(),
+            readonly_github_repositories: BTreeSet::new(),
+            readonly_github_gh: None,
+            readonly_github_gh_config_dir: None,
+            bench_harness: None,
+            clock_contracts: BTreeMap::new(),
+            settlement_sources: BTreeMap::new(),
+            local_worker: None,
+        };
+
+        let make_host = |reserved_cost_microusd: Option<u64>| {
+            let mut host = host::Host::default();
+            host.bound_grant = Some(crate::auth::BoundUserGrant {
+                grant_id: "grant-test".into(),
+                run_id: "run-1".into(),
+                reserved_tokens: 500_000,
+                reserved_cost_microusd,
+                strict_token_ceiling: false,
+                mode: crate::auth::GrantMode::ReadOnly,
+                providers: vec!["*".into()],
+                repositories: Vec::new(),
+                expires_at_ms: None,
+            });
+            host
+        };
+
+        let unlimited = effective_run_ceiling(&config, &make_host(None));
+        assert_eq!(unlimited.cost_microusd, 5_000_000);
+        assert_eq!(unlimited.tokens, 500_000);
+
+        let capped = effective_run_ceiling(&config, &make_host(Some(250_000)));
+        assert_eq!(capped.cost_microusd, 250_000);
+        assert_eq!(capped.tokens, 500_000);
+
+        let zero = effective_run_ceiling(&config, &make_host(Some(0)));
+        assert_eq!(zero.cost_microusd, 0);
+        assert_eq!(zero.tokens, 500_000);
     }
 }

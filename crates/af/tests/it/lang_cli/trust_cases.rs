@@ -174,7 +174,7 @@ policy_admin_signatures = [{{signer = "test_admin", signature = "ed25519:{}"}}]
 
 pub(super) fn simulated_call_suite(scenario: &str, mocks: Value, expect: Value) -> Value {
     serde_json::json!({
-        "schema": "afl/sim-suite@1",
+        "schema": "afl/sim-suite@2",
         "scenario": scenario,
         "mocks_mode": "strict",
         "policy": {},
@@ -541,7 +541,7 @@ pub(super) fn signed_policy_binds_each_mutation_to_protected_patterns_and_requir
         std::fs::write(root.join("fixture.ir.json"), &encoded).unwrap();
         success(run("check", "fixture.ir.json"));
         let document: Value = serde_json::from_str(&encoded).unwrap();
-        valid(&validator("afl-compilation-v5.json"), &document);
+        valid(&validator("afl-compilation-v6.json"), &document);
         let ir = afl_ir::Ir::parse_identity(&document["ir"].to_string()).unwrap();
         let mut ops = ir.opcodes.into_iter();
         let vote = ops.find(|op| op.op == "decide").unwrap();

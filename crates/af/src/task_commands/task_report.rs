@@ -8,23 +8,43 @@
 
 use super::*;
 use af_contracts::Severity;
-use af_contracts::finding_set::FindingSetV1;
+use af_contracts::finding_set::{FindingSetEntryV1, FindingSetV1};
 use af_contracts::task::execution::{TASK_OUTPUT_V1, TaskAttemptResultV1, TaskOutputV1};
 use af_contracts::task::execution_summary::*;
 use af_contracts::task::feedback::{TASK_RETRY_FEEDBACK_V1, TaskRetryFeedbackV1};
 use af_contracts::task::pipeline::TaskOperatorV1;
 use af_contracts::task::plan::WorkerExecutionV4;
+use af_contracts::task::repair::{TASK_REPAIR_CONTEXT_V1, TaskRepairContextV1};
+use af_contracts::task::review::{RepairAssessmentV1, ReviewHistoryV1, VerificationOutcomeV1};
 use af_contracts::task::runtime::{
     TASK_RUNTIME_EVIDENCE_V1, TaskRuntimeEvidenceV1, TaskRuntimeSpanKindV1,
 };
 use af_contracts::task::usage::{DecimalU128, TaskUnknownUsageCauseV1};
 use af_contracts::task::verification::{TASK_CHECK_RECEIPT_V2, TaskCheckReceiptV2};
+use af_contracts::task::{REPAIR_ASSESSMENT_V1, REVIEW_HISTORY_V1};
 use af_graph::task::{CompiledNode, CompiledOperator};
 use af_store::store::task::execution::TaskAttemptAccounting;
 
 /// The report over `task_ids`, in the order given, from the Store under `state`. An ID the
 /// Store does not hold, or one named twice, is an error that names it.
 pub(crate) fn read(state: &Path, task_ids: &[String]) -> Result<TaskReportV3, String> {
+    read_inner(state, task_ids, false).map(|(report, _)| report)
+}
+
+type Unresolved = [Option<u64>; 3];
+
+pub(crate) fn read_pr(
+    state: &Path,
+    task_ids: &[String],
+) -> Result<(TaskReportV3, Unresolved), String> {
+    read_inner(state, task_ids, true)
+}
+
+fn read_inner(
+    state: &Path,
+    task_ids: &[String],
+    receipt: bool,
+) -> Result<(TaskReportV3, Unresolved), String> {
     let mut seen = BTreeSet::new();
     for id in task_ids {
         if !seen.insert(id.as_str()) {
@@ -39,76 +59,90 @@ pub(crate) fn read(state: &Path, task_ids: &[String]) -> Result<TaskReportV3, St
         crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
     let store =
         EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
-    let mut pipelines: Vec<TaskReportPipelineV1> = Vec::new();
-    let mut tasks = Vec::new();
-    for id in task_ids {
-        let (task, pipeline) = entry(&cas, &store, state, id)?;
-        if let Some(pipeline) = pipeline
-            && !pipelines.contains(&pipeline)
-        {
-            pipelines.push(pipeline);
-        }
-        tasks.push(task);
-    }
-    TaskReportV3::new(pipelines, tasks)
+    read_entries(
+        &cas,
+        &store,
+        state,
+        task_ids.iter().map(String::as_str),
+        receipt,
+    )
 }
 
-/// Unresolved findings in each Task's latest complete Finding Set, for the PR receipt.
-/// An incomplete or collected review has unknown counts rather than zero.
-pub(crate) fn unresolved(state: &Path, report: &TaskReportV3) -> Result<[Option<u64>; 3], String> {
-    let cas =
-        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
-    let store =
-        EventStore::open_read_only(state.join("events.sqlite")).map_err(|e| e.to_string())?;
-    let mut totals = [Some(0u64); 3];
-    for task in &report.tasks {
-        if task.collected {
-            totals = [None; 3];
+fn read_entries<'a>(
+    cas: &Cas,
+    store: &EventStore,
+    state: &Path,
+    task_ids: impl IntoIterator<Item = &'a str>,
+    receipt: bool,
+) -> Result<(TaskReportV3, Unresolved), String> {
+    // Projection, result, timing, published evidence and Attempt walls all use
+    // the same committed view, even when another connection appends to the log.
+    store.with_read_transaction(|store| {
+        let mut pipelines: Vec<TaskReportPipelineV1> = Vec::new();
+        let mut tasks = Vec::new();
+        let mut totals = [Some(0u64); 3];
+        for id in task_ids {
+            let (task, pipeline, counts) = entry(cas, store, state, id, receipt)?;
+            if let Some(pipeline) = pipeline
+                && !pipelines.contains(&pipeline)
+            {
+                pipelines.push(pipeline);
+            }
+            for (total, count) in totals.iter_mut().zip(counts) {
+                *total = total.and_then(|value| count.and_then(|count| value.checked_add(count)));
+            }
+            tasks.push(task);
+        }
+        Ok((TaskReportV3::new(pipelines, tasks)?, totals))
+    })
+}
+
+/// Count open findings from the entry's latest round and its recorded repair evidence.
+fn unresolved(
+    cas: &Cas,
+    evidence: &ReportEvidence,
+    rounds: &[TaskReviewRoundV1],
+    review_ran: bool,
+    candidate: Option<&str>,
+) -> Result<Unresolved, String> {
+    let Some(latest) = rounds.last() else {
+        return Ok(if review_ran { [None; 3] } else { [Some(0); 3] });
+    };
+    let Some(id) = &latest.finding_set_id else {
+        return Ok([None; 3]);
+    };
+    let Some(envelope) = cas.get_optional_artifact(id).map_err(|e| e.to_string())? else {
+        return Ok([None; 3]);
+    };
+    let set: FindingSetV1 = serde_json::from_value(envelope.payload).map_err(|e| e.to_string())?;
+    set.validate()?;
+    let proofs = if candidate.is_some() && !set.findings.is_empty() {
+        repair_proofs(cas, evidence, rounds)
+    } else {
+        Vec::new()
+    };
+    let mut counts = [0u64; 3];
+    for finding in set.findings {
+        if !matches!(
+            finding.status.as_str(),
+            "open" | "pending-verification" | "contested"
+        ) || finding.scope == "out"
+        {
             continue;
         }
-        let run_id =
-            af_store::store::task::task_run_id(&task.task_id).map_err(|e| e.to_string())?;
-        let rounds = recorded_rounds(&cas, &store, &run_id)?;
-        let current = match rounds.last() {
-            Some(round) => match &round.finding_set_id {
-                Some(id) => {
-                    let set: FindingSetV1 =
-                        artifact(&cas, id, af_contracts::contract::FINDING_SET_V1)?;
-                    set.validate()?;
-                    let mut counts = [0u64; 3];
-                    for finding in set.findings {
-                        if !matches!(
-                            finding.status.as_str(),
-                            "open" | "pending-verification" | "contested"
-                        ) || finding.scope == "out"
-                        {
-                            continue;
-                        }
-                        let index = match finding.effective_severity.unwrap_or(finding.severity) {
-                            Severity::Blocker => 0,
-                            Severity::Major => 1,
-                            Severity::Minor => 2,
-                        };
-                        counts[index] += 1;
-                    }
-                    counts.map(Some)
-                }
-                None => [None; 3],
-            },
-            None if task
-                .findings
-                .as_ref()
-                .is_some_and(|finding| finding.review_ran) =>
-            {
-                [None; 3]
-            }
-            None => [Some(0); 3],
-        };
-        for (total, count) in totals.iter_mut().zip(current) {
-            *total = total.and_then(|value| count.and_then(|count| value.checked_add(count)));
+        if let Some(snapshot) = candidate
+            && repair_verified(&proofs, snapshot, &finding)
+        {
+            continue;
         }
+        let index = match finding.effective_severity.unwrap_or(finding.severity) {
+            Severity::Blocker => 0,
+            Severity::Major => 1,
+            Severity::Minor => 2,
+        };
+        counts[index] += 1;
     }
-    Ok(totals)
+    Ok(counts.map(Some))
 }
 
 /// Warn when multiple Tasks add the same legacy number or dated ADR identity.
@@ -201,7 +235,8 @@ fn entry(
     store: &EventStore,
     state_dir: &Path,
     id: &str,
-) -> Result<(TaskReportEntryV3, Option<TaskReportPipelineV1>), String> {
+    receipt: bool,
+) -> Result<(TaskReportEntryV3, Option<TaskReportPipelineV1>, Unresolved), String> {
     let not_found = || task_not_found(state_dir, id);
     let run_id = af_store::store::task::task_run_id(id).map_err(|_| not_found())?;
     // A collected Task keeps its retained summary and its event times; its records are gone.
@@ -231,7 +266,7 @@ fn entry(
             active_ms: times.active_ms,
             nodes: None,
         };
-        return Ok((task, None));
+        return Ok((task, None, [None; 3]));
     }
     let state = store
         .task_projection(cas, id)
@@ -253,7 +288,12 @@ fn entry(
         }
         None => (None, false),
     };
-    let rounds = recorded_rounds(cas, store, &run_id)?;
+    let evidence = report_evidence(cas, store, &run_id, receipt)?;
+    let rounds = evidence
+        .round_ids
+        .iter()
+        .map(|id| artifact(cas, id, TASK_REVIEW_ROUND_V1))
+        .collect::<Result<Vec<_>, _>>()?;
     let (attempts, nodes, review) = match &state.execution {
         Some(execution) => {
             let walls = store
@@ -291,6 +331,23 @@ fn entry(
     } else {
         None
     };
+    let counts = if receipt {
+        let candidate = result
+            .as_ref()
+            .and_then(|result| result.outputs.get("snapshot"))
+            .and_then(|port| port.snapshot_id.as_deref());
+        unresolved(
+            cas,
+            &evidence,
+            &rounds,
+            findings
+                .as_ref()
+                .is_some_and(|findings| findings.review_ran),
+            candidate,
+        )?
+    } else {
+        [None; 3]
+    };
     let task = TaskReportEntryV3 {
         round: 0,
         task_id: state.task_id.clone(),
@@ -314,7 +371,139 @@ fn entry(
         active_ms: times.active_ms,
         nodes: Some(nodes),
     };
-    Ok((task, pipeline))
+    Ok((task, pipeline, counts))
+}
+
+struct RepairProof {
+    snapshot_id: String,
+    finding_set: FindingSetV1,
+    assessment: RepairAssessmentV1,
+}
+
+fn repair_proofs(
+    cas: &Cas,
+    evidence: &ReportEvidence,
+    rounds: &[TaskReviewRoundV1],
+) -> Vec<RepairProof> {
+    use af_contracts::task::execution::{TASK_INVOCATION_V1, TaskInvocationV1};
+    let mut proofs = Vec::new();
+    for (id, invocation_id) in &evidence.repair_outputs {
+        let Ok(invocation) = artifact::<TaskInvocationV1>(cas, invocation_id, TASK_INVOCATION_V1)
+        else {
+            continue;
+        };
+        let Some(binding) = invocation.inputs.get("repair") else {
+            continue;
+        };
+        if binding.artifact_type != TASK_REPAIR_CONTEXT_V1 {
+            continue;
+        }
+        let [context_id] = binding.artifact_ids.as_slice() else {
+            continue;
+        };
+        let Ok(context) = artifact::<TaskRepairContextV1>(cas, context_id, TASK_REPAIR_CONTEXT_V1)
+        else {
+            continue;
+        };
+        if context.validate().is_err() {
+            continue;
+        }
+        let Ok(history) = artifact::<ReviewHistoryV1>(
+            cas,
+            &context.continuation.prior_history_id,
+            REVIEW_HISTORY_V1,
+        ) else {
+            continue;
+        };
+        if history.validate().is_err() {
+            continue;
+        }
+        let ReviewHistoryV1::Recorded {
+            subject_id: history_subject_id,
+            finding_set_id,
+            demand_set_id,
+            round_report_id,
+            ..
+        } = history
+        else {
+            continue;
+        };
+        if history_subject_id != context.continuation.previous_subject_id {
+            continue;
+        }
+        let Some((_, round)) = evidence.round_ids.iter().zip(rounds).find(|(id, round)| {
+            *id == &round_report_id
+                && round.snapshot_id == context.previous_snapshot_id
+                && round.subject_id == context.continuation.previous_subject_id
+                && round.finding_set_id.as_ref() == Some(&finding_set_id)
+                && round.demand_set_id.as_ref() == Some(&demand_set_id)
+        }) else {
+            continue;
+        };
+        let Ok(finding_set) =
+            artifact::<FindingSetV1>(cas, &finding_set_id, af_contracts::contract::FINDING_SET_V1)
+        else {
+            continue;
+        };
+        if round.validate().is_err()
+            || finding_set.validate().is_err()
+            || finding_set.subject_id != round.subject_id
+            || finding_set.round != round.round
+        {
+            continue;
+        }
+        if let Some(proof) = repair_assessment_proof(
+            cas,
+            id,
+            &context.continuation_id,
+            &context.continuation,
+            finding_set,
+        ) {
+            proofs.push(proof);
+        }
+    }
+    proofs
+}
+
+fn repair_assessment_proof(
+    cas: &Cas,
+    assessment_id: &str,
+    continuation_id: &str,
+    continuation: &af_contracts::task::review::VerificationContinuationV1,
+    finding_set: FindingSetV1,
+) -> Option<RepairProof> {
+    let envelope = cas.get_optional_artifact(assessment_id).ok().flatten()?;
+    if envelope.artifact_type != REPAIR_ASSESSMENT_V1 {
+        return None;
+    }
+    let snapshot_id = envelope.subject_snapshot_id?;
+    let assessment: RepairAssessmentV1 = serde_json::from_value(envelope.payload).ok()?;
+    assessment
+        .validate_continuation(continuation_id, continuation)
+        .ok()?;
+    if snapshot_id != assessment.current_snapshot_id {
+        return None;
+    }
+    Some(RepairProof {
+        snapshot_id,
+        finding_set,
+        assessment,
+    })
+}
+
+fn repair_verified(proofs: &[RepairProof], snapshot: &str, finding: &FindingSetEntryV1) -> bool {
+    proofs.iter().rev().find_map(|proof| {
+        let claim = proof.assessment.claims.get(&finding.finding_id)?;
+        // The closed Round can carry an older occurrence. A proof for that
+        // occurrence cannot settle a Finding seen again in a later Round.
+        (proof.snapshot_id == snapshot
+            && proof.finding_set.round >= finding.last_seen_round
+            && proof.finding_set.findings.iter().any(|prior| {
+                prior.finding_id == finding.finding_id
+                    && prior.last_seen_round == finding.last_seen_round
+            }))
+        .then_some(claim.outcome)
+    }) == Some(VerificationOutcomeV1::Positive)
 }
 
 /// The detail a report row prints beside the state: the state's own summary, then, for a
@@ -358,10 +547,46 @@ pub(super) fn recorded_rounds(
     store: &EventStore,
     run_id: &str,
 ) -> Result<Vec<TaskReviewRoundV1>, String> {
-    recorded_outputs(cas, store, run_id, TASK_REVIEW_ROUND_V1)?
+    report_evidence(cas, store, run_id, false)?
+        .round_ids
         .iter()
         .map(|id| artifact(cas, id, TASK_REVIEW_ROUND_V1))
         .collect()
+}
+
+#[derive(Default)]
+struct ReportEvidence {
+    round_ids: Vec<String>,
+    repair_outputs: Vec<(String, String)>,
+}
+
+fn report_evidence(
+    cas: &Cas,
+    store: &EventStore,
+    run_id: &str,
+    receipt: bool,
+) -> Result<ReportEvidence, String> {
+    let mut evidence = ReportEvidence::default();
+    let mut seen_rounds = BTreeSet::new();
+    published(cas, store, run_id, |_, output| {
+        for port in output.outputs.values() {
+            for id in &port.artifact_ids {
+                match port.artifact_type.as_str() {
+                    TASK_REVIEW_ROUND_V1 if seen_rounds.insert(id.clone()) => {
+                        evidence.round_ids.push(id.clone());
+                    }
+                    REPAIR_ASSESSMENT_V1 if receipt => {
+                        evidence
+                            .repair_outputs
+                            .push((id.clone(), output.invocation_id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(evidence)
 }
 
 /// The ID of every artifact of `artifact_type` an execution record of the Task published, in
@@ -1603,6 +1828,309 @@ fn row(cells: impl IntoIterator<Item = String>) -> String {
 /// renderer's own text, such as the `—` of a Task without a review.
 fn raw_row(cells: impl IntoIterator<Item = String>) -> String {
     format!("| {} |", cells.into_iter().collect::<Vec<_>>().join(" | "))
+}
+
+#[test]
+fn receipt_requires_assessment_for_the_same_context_subject_round_and_snapshot() {
+    use af_contracts::task::execution::{TASK_INVOCATION_V1, TaskInvocationV1};
+    use af_contracts::task::pipeline::ReceiptOutcomeV1;
+    use af_contracts::task::repair::TaskRepairClaimV1;
+    use af_contracts::task::review::{
+        ClaimVerificationV1, RepairScopeV1, ReviewConclusionV1, VerificationContinuationV1,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = crate::providers::open_task_cas(dir.path().join("cas")).unwrap();
+    let task_revision_id = cas.put_json(&json!("task revision")).unwrap();
+    let plan_id = cas.put_json(&json!("plan")).unwrap();
+    let previous_subject_id = cas.put_json(&json!("previous subject")).unwrap();
+    let current_subject_id = cas.put_json(&json!("current subject")).unwrap();
+    let candidate = cas.put_json(&json!("candidate snapshot")).unwrap();
+    let policy_id = cas.put_json(&json!("policy")).unwrap();
+    let check_receipt_id = cas.put_json(&json!("check receipt")).unwrap();
+    let continuation_id = cas.put_json(&json!("continuation")).unwrap();
+    let view_pos = cas.put_json(&json!("view pos")).unwrap();
+    let view_neg = cas.put_json(&json!("view neg")).unwrap();
+    let view_inc = cas.put_json(&json!("view inc")).unwrap();
+    let attestation_id = cas.put_json(&json!("attestation")).unwrap();
+    let receipt_id = cas.put_json(&json!("verification receipt")).unwrap();
+    let other = cas.put_json(&json!("unrelated identity")).unwrap();
+    let producer = af_contracts::Producer::KernelOperation {
+        run_id: af_store::store::task::task_run_id("repair-cli").unwrap(),
+        node_id: None,
+        operation_id: "receipt-regression".into(),
+    };
+    let put = |kind, payload| {
+        cas.put_artifact(kind, producer.clone(), vec![], None, payload)
+            .unwrap()
+            .0
+    };
+    let invocation = TaskInvocationV1 {
+        plan_id: plan_id.clone(),
+        node: "root.nodes.reduce".into(),
+        inputs: BTreeMap::new(),
+    };
+    let first_set = FindingSetV1 {
+        subject_id: previous_subject_id.clone(),
+        round: 1,
+        prior_finding_set_id: other.clone(),
+        reducer_version: af_contracts::finding_set::FINDING_REDUCER_VERSION_V2.into(),
+        identity_policy: "fixture".into(),
+        selected_report_ids: vec![],
+        relation_ids: vec![],
+        resolution_ids: vec![],
+        findings: ["fixed", "negative", "inconclusive"]
+            .into_iter()
+            .map(|id| FindingSetEntryV1 {
+                finding_id: id.into(),
+                status: "open".into(),
+                severity: Severity::Major,
+                effective_severity: None,
+                scope: "in".into(),
+                file: Some("src.rs".into()),
+                line: Some(1),
+                location_unrecorded: false,
+                title: "Original claim".into(),
+                body: "The claim was reported in Round 1".into(),
+                fix: None,
+                confidence: None,
+                source: "bugs".into(),
+                last_seen_round: 1,
+                report_ids: vec![],
+            })
+            .collect(),
+    };
+    let first_set_id = put(af_contracts::contract::FINDING_SET_V1, json!(first_set));
+    let finding_set = FindingSetV1 {
+        round: 2,
+        prior_finding_set_id: first_set_id.clone(),
+        ..first_set
+    };
+    let finding_set_id = put(af_contracts::contract::FINDING_SET_V1, json!(finding_set));
+    let round = TaskReviewRoundV1 {
+        invocation: invocation.clone(),
+        policy_id: policy_id.clone(),
+        subject_id: previous_subject_id.clone(),
+        snapshot_id: other.clone(),
+        round: 2,
+        outcome: ReceiptOutcomeV1::Failed,
+        conclusion: ReviewConclusionV1::ChangesRequested,
+        selected_results: BTreeMap::from([("bugs".into(), other.clone())]),
+        missing_reviewers: BTreeSet::new(),
+        finding_set_id: Some(finding_set_id.clone()),
+        demand_set_id: Some(other.clone()),
+    };
+    let round_report_id = put(TASK_REVIEW_ROUND_V1, json!(round));
+    let prior_history_id = put(
+        REVIEW_HISTORY_V1,
+        json!(ReviewHistoryV1::Recorded {
+            lineage_id: other.clone(),
+            subject_id: previous_subject_id.clone(),
+            finding_set_id,
+            demand_set_id: other.clone(),
+            round_report_id: round_report_id.clone(),
+        }),
+    );
+    let continuation = VerificationContinuationV1 {
+        task_revision_id,
+        plan_id,
+        prior_history_id,
+        previous_subject_id,
+        current_subject_id: current_subject_id.clone(),
+        current_snapshot_id: candidate.clone(),
+        policy_id,
+        claims: BTreeMap::from([
+            ("fixed".into(), view_pos.clone()),
+            ("negative".into(), view_neg.clone()),
+            ("inconclusive".into(), view_inc.clone()),
+        ]),
+    };
+    let assessment = RepairAssessmentV1 {
+        continuation_id: continuation_id.clone(),
+        current_subject_id,
+        current_snapshot_id: candidate.clone(),
+        check_receipt_id,
+        scope: RepairScopeV1::TargetedFixes,
+        claims: BTreeMap::from([
+            (
+                "fixed".into(),
+                ClaimVerificationV1 {
+                    expected_view_id: view_pos,
+                    attestation_id: attestation_id.clone(),
+                    receipt_id: receipt_id.clone(),
+                    outcome: VerificationOutcomeV1::Positive,
+                },
+            ),
+            (
+                "negative".into(),
+                ClaimVerificationV1 {
+                    expected_view_id: view_neg,
+                    attestation_id: attestation_id.clone(),
+                    receipt_id: receipt_id.clone(),
+                    outcome: VerificationOutcomeV1::Negative,
+                },
+            ),
+            (
+                "inconclusive".into(),
+                ClaimVerificationV1 {
+                    expected_view_id: view_inc,
+                    attestation_id,
+                    receipt_id,
+                    outcome: VerificationOutcomeV1::Inconclusive,
+                },
+            ),
+        ]),
+    };
+    let publish = |assessment: &RepairAssessmentV1, subject_snapshot: Option<&str>| {
+        cas.put_artifact(
+            REPAIR_ASSESSMENT_V1,
+            producer.clone(),
+            Vec::new(),
+            subject_snapshot.map(str::to_owned),
+            serde_json::to_value(assessment).unwrap(),
+        )
+        .unwrap()
+        .0
+    };
+    let proof_for = |assessment: &RepairAssessmentV1, subject_snapshot: Option<&str>| {
+        repair_assessment_proof(
+            &cas,
+            &publish(assessment, subject_snapshot),
+            &continuation_id,
+            &continuation,
+            finding_set.clone(),
+        )
+    };
+    let proofs = vec![proof_for(&assessment, Some(&candidate)).unwrap()];
+    let [fixed, negative, inconclusive] = finding_set.findings.as_slice() else {
+        unreachable!()
+    };
+    assert!(repair_verified(&proofs, &candidate, fixed));
+    assert!(!repair_verified(&proofs, &candidate, negative));
+    assert!(!repair_verified(&proofs, &candidate, inconclusive));
+    assert!(!repair_verified(&proofs, &other, fixed));
+    let mut rediscovered = fixed.clone();
+    rediscovered.last_seen_round = 3;
+    assert!(!repair_verified(&proofs, &candidate, &rediscovered));
+
+    let context = TaskRepairContextV1 {
+        invocation: invocation.clone(),
+        continuation_id: continuation_id.clone(),
+        continuation: continuation.clone(),
+        subject: af_contracts::SubjectV1::diff(&candidate, &other, &other),
+        previous_snapshot_id: round.snapshot_id.clone(),
+        claims: continuation
+            .claims
+            .iter()
+            .map(|(id, view)| {
+                (
+                    id.clone(),
+                    TaskRepairClaimV1 {
+                        original_view_id: other.clone(),
+                        current_view_id: view.clone(),
+                        file: "src.rs".into(),
+                        line: Some(1),
+                        title: "Original claim".into(),
+                        body: "Original claim body".into(),
+                        remedy: "Repair the claim".into(),
+                        attestation_id: other.clone(),
+                        attestation: af_contracts::ChangeAttestationV1 {
+                            finding_id: id.clone(),
+                            expected_finding_view_id: view.clone(),
+                            subject_id: continuation.current_subject_id.clone(),
+                            change_set_id: Some(other.clone()),
+                            changed_regions: vec![af_contracts::ChangedRegionV1 {
+                                path: "src.rs".into(),
+                                start_line: None,
+                                end_line: None,
+                            }],
+                            actor: "af/attest-fixes".into(),
+                            reason: "Sealed repair diff".into(),
+                            evidence_ids: vec![other.clone()],
+                        },
+                    },
+                )
+            })
+            .collect(),
+    };
+    context.validate().unwrap();
+    let context_id = put(TASK_REPAIR_CONTEXT_V1, json!(context));
+    let invocation_id = put(
+        TASK_INVOCATION_V1,
+        json!(TaskInvocationV1 {
+            inputs: BTreeMap::from([(
+                "repair".into(),
+                ArtifactInputV1 {
+                    artifact_type: TASK_REPAIR_CONTEXT_V1.into(),
+                    cardinality: af_contracts::PortCardinality::One,
+                    artifact_ids: vec![context_id],
+                    snapshot_id: Some(candidate.clone()),
+                },
+            )]),
+            ..invocation
+        }),
+    );
+    let first_round = TaskReviewRoundV1 {
+        round: 1,
+        finding_set_id: Some(first_set_id),
+        ..round.clone()
+    };
+    let mut evidence = ReportEvidence {
+        round_ids: vec![
+            put(TASK_REVIEW_ROUND_V1, json!(first_round)),
+            round_report_id,
+        ],
+        repair_outputs: vec![(publish(&assessment, Some(&candidate)), invocation_id)],
+    };
+    let rounds = [first_round, round];
+    assert_eq!(
+        unresolved(&cas, &evidence, &rounds, true, Some(&candidate)).unwrap(),
+        [Some(0), Some(2), Some(0)]
+    );
+    // The assessment must use the exact published Round, even on the same Subject.
+    evidence.round_ids[1] = other.clone();
+    assert_eq!(
+        unresolved(&cas, &evidence, &rounds, true, Some(&candidate)).unwrap(),
+        [Some(0), Some(3), Some(0)]
+    );
+
+    let mut proof = proof_for(&assessment, Some(&candidate)).unwrap();
+    proof.finding_set.findings.retain(|entry| entry != fixed);
+    assert!(!repair_verified(&[proof], &candidate, fixed));
+
+    // Stale envelope snapshot or mismatched continuation/subject must be rejected.
+    assert!(proof_for(&assessment, Some(&other)).is_none());
+    assert!(proof_for(&assessment, None).is_none());
+
+    let mut wrong_continuation = assessment.clone();
+    wrong_continuation.continuation_id = other.clone();
+    assert!(proof_for(&wrong_continuation, Some(&candidate)).is_none());
+
+    let mut wrong_subject = assessment.clone();
+    wrong_subject.current_subject_id = other.clone();
+    assert!(proof_for(&wrong_subject, Some(&candidate)).is_none());
+
+    // A TaskFixReceipt alone (without RepairAssessmentV1) does not produce a proof.
+    let (fix_receipt_id, _) = cas
+        .put_artifact(
+            af_contracts::task::repair::TASK_FIX_RECEIPT_V1,
+            producer,
+            Vec::new(),
+            Some(candidate),
+            json!({}),
+        )
+        .unwrap();
+    assert!(
+        repair_assessment_proof(
+            &cas,
+            &fix_receipt_id,
+            &continuation_id,
+            &continuation,
+            finding_set,
+        )
+        .is_none()
+    );
 }
 
 #[cfg(test)]

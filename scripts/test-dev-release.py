@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Hermetic subprocess release lifecycle against local Git and a fake GitHub server."""
 import atexit
+import argparse
 import copy
 import codecs
 from contextlib import contextmanager
 import hashlib
 import inspect
+import io
 import json
 import os
 import re
@@ -23,6 +25,7 @@ import textwrap
 import threading
 import unittest
 from unittest import mock
+import zipfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -366,7 +369,7 @@ if a[0]=='api':
    out({'total_count':len(rows)+(1 if d.get('ci_artifacts_partial_page') else 0),'artifacts':rows}, 'artifacts')
   state='pass' if observed_run_id==10 and d.get('ci_superseded') else d.get('checks','pass')
   status='in_progress' if state=='pending' else 'completed'
-  row={'id':observed_run_id,'workflow_id':339965080,'run_attempt':attempt,'head_sha':head,'head_branch':d['pr_branch'],'path':'.github/workflows/ci.yml','event':'pull_request','status':status,'conclusion':{'pass':'success','fail':'failure','cancel':'cancelled'}.get(state),'pull_requests':[{'number':pr['number'],'head':{'sha':head},'base':{'ref':'main','sha':base}}]}
+  row={'id':observed_run_id,'workflow_id':339965080,'run_attempt':attempt,'head_sha':head,'head_branch':d['pr_branch'],'path':'.github/workflows/ci.yml','event':'pull_request','status':status,'conclusion':{'pass':'success','fail':'failure','cancel':'cancelled','skip':'skipped'}.get(state),'pull_requests':[{'number':pr['number'],'head':{'sha':head},'base':{'ref':'main','sha':base}}]}
   row.update(d.get('ci_override',{}))
   if endpoint=='actions/runs/'+str(observed_run_id):
    if d.get('rerun_during_read'): row['run_attempt']+=1
@@ -376,10 +379,13 @@ if a[0]=='api':
    if d.get('ci_superseded'): prior.update(status='completed',conclusion='success')
    rows=[] if d.get('ci_missing') else ([prior] if d.get('ci_prior_run') else [])+[row];out({'total_count':len(rows)+(1 if d.get('ci_runs_partial_page') else 0),'workflow_runs':rows})
   names=['validation / resolve','validation / lint']
-  for os_name in ('ubuntu-latest','macos-latest'):
-   names += ['validation / '+n+' ('+os_name+')' for n in ['base','check']+['class '+c for c in plan['selected']]]
+  names += ['validation / '+n+' (ubuntu-latest)' for n in ['base','check']+['class '+c for c in plan['selected']]]
   hosted=resolver.catalog()['hosted_checks'];names += ['validation / '+n for n in hosted]
   jobs=[{'id':i+1,'name':n,'head_sha':head,'run_id':observed_run_id,'run_attempt':(d.get('job_attempt') if d.get('job_attempt') is not None else attempt),'status':'completed','conclusion':'skipped' if n.removeprefix('validation / ') in hosted and hosted[n.removeprefix('validation / ')] not in plan['selected'] else 'success'} for i,n in enumerate(names)]
+  if d.get('native_reference'):
+   running=d['native_reference']=='in_progress'
+   jobs.append({**jobs[0],'id':900,'name':'afl-native-reference / Offline reference (macos-latest)',
+                'status':'in_progress' if running else 'completed','conclusion':None if running else d['native_reference']})
   if d.get('job_attempt') is None:
    for j in jobs: j.pop('run_attempt') # Documented REST shape binds attempt via endpoint.
   if d.get('ci_duplicate'): jobs.append({**jobs[0],'id':999})
@@ -1560,7 +1566,8 @@ def _release_cli_template(root):
                  'scripts/release_policy.py', 'scripts/devrec_records.py', 'scripts/af-pin.py',
                  '.github/workflows/release.yml', 'scripts/changelog-notes.py',
                  'CHANGELOG.md', 'rust-toolchain.toml', '.github/workflows/ci.yml',
-                 '.github/workflows/validate.yml', 'scripts/test-classes.py'):
+                 '.github/workflows/validate.yml', 'scripts/test-classes.py',
+                 '.config/test-quarantine.json'):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(key / name, target)
@@ -3161,26 +3168,28 @@ class ReleaseCLI(unittest.TestCase):
                     expected = document['properties']['schema']['const']
                     document['properties']['schema']['const'] = declared
                     document['description'] = 'Retains expected identity: ' + expected
-                    path.write_text(json.dumps(document))
-                    self.assertTrue(all(token in path.read_text() for token in tokens))
-                    declaration = json.loads(original_declaration)
-                    declaration['capabilities'] = contract.capabilities(self.source)
-                    declaration_path.write_text(json.dumps(declaration))
-                    # Rebinding bytes does not bypass generated performance schema parity.
-                    # Controller identity admission must independently refuse both families.
-                    if name.startswith('schemas/performance-'):
-                        with self.assertRaisesRegex(ValueError, 'is stale'):
-                            contract.check(self.source)
-                    else:
-                        self.assertEqual(contract.check(self.source), '0.15.1-rc.3')
-                    self.commit('foreign declared identity with reviewed capabilities')
-                    self.git('-C', self.source, 'push', str(self.remote), 'main')
-                    result = self.cli('plan', ok=False)
-                    self.assertIn('source_inclusion: foreign required schema identity ' + name, result.stderr)
-                    self.assertFalse((self.state / 'candidate').exists())
-                    self.assertFalse(self.data().get('effects'))
-                    path.write_bytes(original)
-                    declaration_path.write_bytes(original_declaration)
+                    try:
+                        path.write_text(json.dumps(document))
+                        self.assertTrue(all(token in path.read_text() for token in tokens))
+                        declaration = json.loads(original_declaration)
+                        declaration['capabilities'] = contract.capabilities(self.source)
+                        declaration_path.write_text(json.dumps(declaration))
+                        # Rebinding bytes does not bypass generated performance schema parity.
+                        # Controller identity admission must independently refuse both families.
+                        if name.startswith('schemas/performance-'):
+                            with self.assertRaisesRegex(ValueError, 'is stale'):
+                                contract.check(self.source)
+                        else:
+                            self.assertEqual(contract.check(self.source), '0.15.1-rc.3')
+                        self.commit('foreign declared identity with reviewed capabilities')
+                        self.git('-C', self.source, 'push', str(self.remote), 'main')
+                        result = self.cli('plan', ok=False)
+                        self.assertIn('source_inclusion: foreign required schema identity ' + name, result.stderr)
+                        self.assertFalse((self.state / 'candidate').exists())
+                        self.assertFalse(self.data().get('effects'))
+                    finally:
+                        path.write_bytes(original)
+                        declaration_path.write_bytes(original_declaration)
         self.commit('restore reviewed schemas')
         self.git('-C', self.source, 'push', str(self.remote), 'main')
         self.cli('plan')
@@ -3234,6 +3243,21 @@ class ReleaseCLI(unittest.TestCase):
         self.data(pr=pr)
         self.assertIn('pr_collision', self.cli('resume', ok=False).stderr)
         self.assertNotIn('merge', self.data()['effects'])
+
+    def test_closed_superseded_prepub_pr_does_not_block_recut(self):
+        self.data(pr={
+            'number': 99, 'url': 'https://example.test/pr/99', 'state': 'CLOSED',
+            'isDraft': False, 'headRefOid': '0' * 40, 'baseRefName': 'main',
+            'mergeCommit': None, 'isCrossRepository': False, 'labels': [],
+        })
+        self.cli('plan')
+        self.data(checks='pending')
+        self.cli('rc')
+        pr = self.data()['pr']
+        self.assertEqual(pr['state'], 'OPEN')
+        pr['state'] = 'CLOSED'
+        self.data(pr=pr)
+        self.assertIn('pr_closed', self.cli('resume', ok=False).stderr)
 
     def test_planned_metadata_symlink_refused_before_materialization(self):
         target = self.base / 'untouched'
@@ -3464,7 +3488,7 @@ class ReleaseCLI(unittest.TestCase):
         self.data(checks='pass', ci_plan_labels=['release:full'], ci_plan_missing=True)
         self.cli('resume')
         self.assertNotIn('merge', self.data()['effects'])
-        self.data(ci_plan_missing=False, artifact_attempt=1, ci_attempt=2)
+        self.data(ci_plan_missing=False, artifact_attempt=3, ci_attempt=2)
         self.cli('resume')
         self.assertNotIn('merge', self.data()['effects'])
         self.data(artifact_attempt=2, ci_override={'path': '.github/workflows/ci.yml@refs/pull/1/merge'})
@@ -3556,11 +3580,14 @@ class ReleaseCLI(unittest.TestCase):
         self.cli('resume')
         self.assertNotIn('merge', self.data()['effects'])
 
-        self.data(formal_checks='pass', ci_attempt=2)
-        self.cli('resume')
-        self.assertNotIn('merge', self.data()['effects'])
+        self.data(formal_checks='pass', ci_attempt=2, ci_plan_missing=False, artifact_attempt=1)
+        for state, conclusion in (('cancel', 'cancelled'), ('skip', 'skipped')):
+            self.data(checks=state)
+            self.assertIn('checks_rejected: release CI ' + conclusion,
+                          self.cli('resume', ok=False).stderr)
+            self.assertNotIn('merge', self.data()['effects'])
 
-        self.data(ci_attempt=1)
+        self.data(ci_plan_missing=True, checks='skip')
         self.cli('resume')
         evidence = self.state_value()['receipts']['checks']['checks'][0]
         self.assertEqual(evidence['run_id'], 10)
@@ -3571,9 +3598,9 @@ class ReleaseCLI(unittest.TestCase):
         self.data(ci_missing=True)
         self.cli('rc')
         self.data(ci_missing=False)
-        for name in ('validation / class functional (macos-latest)',
+        for name in ('validation / class functional (ubuntu-latest)',
                      'validation / class e2e (ubuntu-latest)',
-                     'validation / class uix (macos-latest)',
+                     'validation / class uix (ubuntu-latest)',
                      'validation / container-probes',
                      'validation / telemetry-build-smoke',
                      'validation / telemetry-runtime-smoke'):
@@ -3611,6 +3638,27 @@ class ReleaseCLI(unittest.TestCase):
         self.assertEqual(skipped, {'validation / telemetry-build-smoke',
                                    'validation / telemetry-runtime-smoke'})
 
+    def test_failed_native_reference_does_not_gate_release_pr(self):
+        self.data(checks='fail', native_reference='failure', formal_checks='fail')
+        self.assertIn('required PR checks failed', self.cli('rc', ok=False).stderr)
+        self.assertNotIn('merge', self.data()['effects'])
+        self.data(formal_checks='pass', skip_job='validation / lint')
+        self.assertIn('rejected or skipped release validation', self.cli('resume', ok=False).stderr)
+        self.assertNotIn('merge', self.data()['effects'])
+        self.data(skip_job=None)
+        self.cli('resume')
+        jobs = self.state_value()['receipts']['checks']['checks'][0]['jobs']
+        self.assertTrue(all(j['name'].startswith('validation / ') for j in jobs))
+        self.assertEqual(self.data()['effects'].count('merge'), 1)
+
+    def test_running_native_reference_does_not_delay_release_pr(self):
+        self.data(checks='pending', native_reference='in_progress', missing_job='validation / lint')
+        self.cli('rc')
+        self.assertNotIn('merge', self.data()['effects'])
+        self.data(missing_job=None)
+        self.cli('resume')
+        self.assertEqual(self.data()['effects'].count('merge'), 1)
+
     def test_resume_refuses_modified_resolver_or_catalog(self):
         self.data(ci_missing=True)
         self.cli('rc')
@@ -3635,7 +3683,7 @@ class ReleaseCLI(unittest.TestCase):
         self.assertNotIn('merge', self.data()['effects'])
         self.data(skip_job='validation / telemetry-build-smoke')
         self.assertIn('checks_rejected', self.cli('resume', ok=False).stderr)
-        self.data(skip_job=None, missing_job='validation / class perf (macos-latest)')
+        self.data(skip_job=None, missing_job='validation / class perf (ubuntu-latest)')
         self.assertIn('incomplete or ambiguous', self.cli('resume', ok=False).stderr)
         self.assertNotIn('merge', self.data()['effects'])
 
@@ -3991,6 +4039,130 @@ class ReleaseCLI(unittest.TestCase):
         self.assertFalse(self.state_value()['published'])
         self.git('--git-dir', self.remote, 'update-ref', 'refs/tags/v0.15.1-rc.4', self.initial)
         self.assertIn('tag_collision', self.cli('resume', ok=False).stderr)
+
+
+class ReleasePRReruns(unittest.TestCase):
+    def setUp(self):
+        module = runpy.run_path(str(ROOT / 'scripts/dev-release.py'))
+        self.refusal = module['Refusal']
+        self.controller = module['Controller'](argparse.Namespace(repo='o/r'), ROOT)
+        base, head, merge, tree = (char * 40 for char in 'abcd')
+        self.pr = {'number': 1}
+        self.workflow = {'id': 42}
+        version = '0.15.3-rc.1'
+        branch = 'release/v' + version
+        self.controller.state = {'candidate': head, 'candidate_tree': tree, 'plan': {
+            'source': base, 'branch': branch, 'version': version, 'profile': 'fast',
+            'policy': {'pr_validation': {'workflow': 'ci.yml'}},
+        }}
+        self.controller.validation_policy = mock.Mock(return_value=self.workflow)
+        self.ci_run = {'id': 20, 'run_attempt': 2, 'head_sha': head, 'workflow_id': 42,
+                    'event': 'pull_request', 'path': '.github/workflows/ci.yml', 'head_branch': branch,
+                    'status': 'completed', 'conclusion': 'success', 'pull_requests': [
+                        {'number': 1, 'head': {'sha': head}, 'base': {'sha': base, 'ref': 'main'}}]}
+        self.prior_run = dict(self.ci_run, id=10, run_attempt=1)
+        self.commit = {'sha': merge, 'parents': [{'sha': base}, {'sha': head}], 'tree': {'sha': tree}}
+        resolver = module['test_classes']
+        plan = resolver.resolve([], 'release_pr', merge, version)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as bundle:
+            bundle.writestr('plan.json', json.dumps(plan))
+        self.archive = buf.getvalue()
+        self.artifact = {'id': 201, 'name': 'validation-plan-20-1', 'expired': False,
+                         'workflow_run': {'id': 20, 'head_sha': head},
+                         'digest': 'sha256:' + hashlib.sha256(self.archive).hexdigest()}
+        self.artifacts = [self.artifact]
+        hosted = resolver.catalog()['hosted_checks']
+        names = ['resolve', 'lint', 'base (ubuntu-latest)', 'check (ubuntu-latest)',
+                 *('class %s (ubuntu-latest)' % kind for kind in plan['selected']), *hosted]
+        self.jobs = {1: [
+            {'id': index, 'name': 'validation / ' + name, 'run_id': 20, 'head_sha': head,
+             'status': 'completed', 'conclusion': ('failure' if name == 'lint' else
+                 'skipped' if name in hosted and hosted[name] not in plan['selected'] else 'success')}
+            for index, name in enumerate(names, 1)],
+            2: [{'id': 100, 'name': 'validation / lint', 'run_id': 20, 'head_sha': head,
+                 'run_attempt': 2, 'status': 'completed', 'conclusion': 'success'}],
+        }
+        self.controller.api = mock.Mock(side_effect=self.api)
+        self.enterContext(mock.patch('subprocess.run', side_effect=self.gh))
+
+    def api(self, endpoint):
+        path = endpoint.split('?', 1)[0]
+        if path == 'actions/workflows/ci.yml/runs':
+            key, rows = 'workflow_runs', [self.ci_run, self.prior_run]
+        elif path == 'actions/runs/20/artifacts':
+            key, rows = 'artifacts', self.artifacts
+        elif path.startswith('actions/runs/20/attempts/') and path.endswith('/jobs'):
+            key, rows = 'jobs', self.jobs[int(path.split('/')[4])]
+        elif path == 'actions/runs/20':
+            return self.ci_run
+        elif path == 'git/commits/' + self.commit['sha']:
+            return self.commit
+        else:
+            self.fail('unexpected API request ' + endpoint)
+        return {key: rows, 'total_count': len(rows)}
+
+    def gh(self, argv, **kwargs):
+        if argv[:2] == ['gh', 'api']:
+            self.assertIn(argv[2], ('repos/o/r/actions/artifacts/201/zip', 'repos/o/r/actions/artifacts/202/zip'))
+            return subprocess.CompletedProcess(argv, 0, stdout=self.archive)
+        self.assertEqual(argv[:4], ['gh', 'pr', 'checks', '1'])
+        return subprocess.CompletedProcess(argv, 0, stdout='[]')
+
+    def test_failed_jobs_rerun_uses_retained_plan_and_latest_job_executions(self):
+        evidence, = self.controller.pr_checks(self.pr)
+        self.assertEqual(evidence['run_id'], 20)
+        self.assertEqual(evidence['attempt'], 2)
+        self.assertEqual(evidence['plan_artifact']['name'], 'validation-plan-20-1')
+        results = {job['name']: job for job in evidence['jobs']}
+        self.assertEqual(results['validation / resolve']['id'], 1)
+        self.assertEqual(results['validation / lint']['id'], 100)
+        self.assertEqual(results['validation / lint']['conclusion'], 'success')
+        self.assertEqual(len(results), len(self.jobs[1]))
+
+    def test_cancelled_or_skipped_rerun_with_retained_plan_blocks_prior_success(self):
+        for conclusion in ('cancelled', 'skipped'):
+            with self.subTest(conclusion=conclusion):
+                self.ci_run['conclusion'] = conclusion
+                self.assertEqual(self.controller.latest_pr_run(self.pr, self.workflow), self.ci_run)
+                with self.assertRaisesRegex(self.refusal, 'checks_rejected: release CI ' + conclusion):
+                    self.controller.pr_checks(self.pr)
+        self.artifacts.clear()
+        self.assertEqual(self.controller.latest_pr_run(self.pr, self.workflow), self.prior_run)
+
+    def test_latest_plan_within_current_attempt_takes_precedence(self):
+        self.jobs[2].append({
+            'id': 101, 'name': 'validation / resolve', 'run_id': 20,
+            'head_sha': self.ci_run['head_sha'], 'run_attempt': 2,
+            'status': 'completed', 'conclusion': 'success',
+        })
+        latest = dict(self.artifact, id=202, name='validation-plan-20-2')
+        self.artifacts.extend([latest, dict(latest, id=203, name='validation-plan-20-3')])
+        self.assertEqual(self.controller._resolve_validation_plan_artifact(self.ci_run), (latest, 2))
+        self.assertEqual(self.controller.validation_plan_artifact(self.ci_run), latest)
+        latest['expired'] = True
+        with self.assertRaisesRegex(self.refusal, 'expired'):
+            self.controller.validation_plan_artifact(self.ci_run)
+
+    def test_newer_failure_or_foreign_job_cannot_reuse_success(self):
+        job = self.jobs[2][0]
+        earlier = next(job for job in self.jobs[1] if job['name'] == 'validation / lint')
+        earlier['conclusion'] = 'success'
+        for field, value, error in (('conclusion', 'failure', 'rejected or skipped'),
+                                    ('run_id', 10, 'foreign CI job'),
+                                    ('run_attempt', 1, 'duplicate job'),
+                                    ('run_attempt', 3, 'exceeding listing attempt'),
+                                    ('head_sha', '0' * 40, 'foreign CI job')):
+            with self.subTest(field=field, value=value), mock.patch.dict(job, {field: value}):
+                with self.assertRaisesRegex(self.refusal, error):
+                    self.controller.pr_checks(self.pr)
+        # When resolve reran in attempt 2 without an attempt-2 plan, attempt 1's plan cannot pass.
+        with mock.patch.dict(job, {'name': 'validation / resolve'}):
+            self.assertIsNone(self.controller.pr_checks(self.pr))
+            # Even with an attempt-2 plan, attempt-1 downstream jobs are rejected as stale.
+            self.artifacts.append(dict(self.artifact, id=202, name='validation-plan-20-2'))
+            with self.assertRaisesRegex(self.refusal, 'stale downstream job'):
+                self.controller.pr_checks(self.pr)
 
 
 class MetadataObservation(unittest.TestCase):

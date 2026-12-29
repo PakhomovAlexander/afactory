@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import urllib.parse
 import zipfile
 
@@ -54,6 +55,55 @@ ARCHIVE_MANIFEST_SCHEMA = 'af.test-archive-manifest/1'
 CANONICAL_CHECK_NAME = 'ci / gate-verdict'
 DEFAULT_REQUIRED_WORKFLOWS = ('CI', 'PR report')
 PR_REPORT_CHECK_NAMES = frozenset({'af task report', 'AFL run report'})
+GITHUB_ACTIONS_APP_SLUG = 'github-actions'
+GITHUB_ACTIONS_APP_ID = 15368
+
+PROTECTED_VALIDATION_PREFIXES = (
+    '.github/workflows/',
+    '.github/actions/',
+    'scripts/performance/',
+    'fixtures/performance/',
+    '.config/devrec/',
+    'scripts/vendor/devrec/',
+    'crates/af-runtime/examples/perf-probe/',
+    'crates/af-process/examples/perf-supervisor/',
+)
+PROTECTED_VALIDATION_FILES = frozenset({
+    'scripts/attempt-ledger.py',
+    'scripts/test-classes.py',
+    'scripts/nextest-gate.py',
+    'scripts/devrec_records.py',
+    'scripts/worker-admission.py',
+    'scripts/verify.sh',
+    'scripts/verify-body.sh',
+    'scripts/ci-step.py',
+    'scripts/ci-disk.py',
+    'scripts/ci-rustc-wrapper.sh',
+    'scripts/ci-linker-wrapper.py',
+    'scripts/ci-linker-wrapper.sh',
+    'scripts/offline-isolation.py',
+    'scripts/run-sandbox-release-contract.py',
+    'scripts/release-smoke.sh',
+    'scripts/release_policy.py',
+    'scripts/resolve-release.sh',
+    'scripts/install-nextest.sh',
+    'makefile',
+    '.config/test-quarantine.json',
+    '.config/nextest.toml',
+    '.config/task-gate.json',
+    'schemas/test-class-plan-v3.json',
+    'schemas/release-test-binding-v3.json',
+    'schemas/test-class-receipt-v4.json',
+    'crates/af-runtime/examples/perf-probe.rs',
+    'crates/af-process/examples/perf-supervisor.rs',
+    'crates/af-contracts/src/perf_calibration.rs',
+    'crates/af-contracts/src/perf_trace.rs',
+})
+PROTECTED_VALIDATION_BASENAMES = frozenset({
+    'build.rs',
+    'rust-toolchain',
+    'rust-toolchain.toml',
+})
 # Class jobs run with timeout-minutes: 180 (10,800s); allow 30m buffer above max job timeout
 # so long quiet jobs are never falsely marked expired while still running.
 DEFAULT_HEARTBEAT_TTL_SECONDS = 12600
@@ -2010,8 +2060,63 @@ def check_merge_admission(current_state, live_snapshot, ledger_verdict):
 # GitHub API & Offline Fixture Adapters
 # ---------------------------------------------------------------------------
 
+def _fold_repo_path(path):
+    if not isinstance(path, str) or not path.strip():
+        raise LedgerError(f'invalid repository path: {path!r}')
+    norm = path.replace('\\', '/').lstrip('/')
+    while norm.startswith('./'):
+        norm = norm[2:]
+    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', norm).casefold())
+
+
+def is_protected_validation_path(path):
+    """Return True if path controls CI workflows, test selection, ledger/gate logic, or the protected harness."""
+    folded = _fold_repo_path(path)
+    parts = [part for part in folded.split('/') if part]
+    if not parts or '..' in parts:
+        return True
+    if any(folded.startswith(prefix) for prefix in PROTECTED_VALIDATION_PREFIXES):
+        return True
+    if folded in PROTECTED_VALIDATION_FILES:
+        return True
+    if parts[-1] in PROTECTED_VALIDATION_BASENAMES:
+        return True
+    if '.cargo' in parts[:-1]:
+        return True
+    return False
+
+
+def require_reconciler_trust_config(*, hmac_key=None, trusted_app_slug=None, trusted_app_id=None):
+    """Fail closed unless a dedicated publisher identity and HMAC state key are configured."""
+    if not isinstance(hmac_key, str) or not hmac_key.strip():
+        raise LedgerError(
+            'reconciler requires AF_RECONCILER_STATE_KEY (--state-hmac-key) '
+            'to authenticate ci / gate-verdict state markers'
+        )
+    has_slug = isinstance(trusted_app_slug, str) and bool(trusted_app_slug.strip())
+    has_id = trusted_app_id is not None
+    if not has_slug and not has_id:
+        raise LedgerError(
+            'reconciler requires a dedicated publisher identity '
+            '(AF_RECONCILER_APP_SLUG / --trusted-app-slug or '
+            'AF_RECONCILER_APP_ID / --trusted-app-id)'
+        )
+    if has_slug and trusted_app_slug.strip().lower() == GITHUB_ACTIONS_APP_SLUG:
+        raise LedgerError(
+            'reconciler publisher identity must be a dedicated GitHub App, never github-actions'
+        )
+    if has_id:
+        _require_pos_int(trusted_app_id, 'trusted_app_id')
+        if trusted_app_id == GITHUB_ACTIONS_APP_ID:
+            raise LedgerError(
+                'reconciler publisher identity must be a dedicated GitHub App, never github-actions'
+            )
+
+
 def _is_trusted_check_run(check, *, trusted_app_slug=None, trusted_app_id=None):
     if not isinstance(check, dict) or check.get('name') != CANONICAL_CHECK_NAME:
+        return False
+    if trusted_app_slug is None and trusted_app_id is None:
         return False
     app = check.get('app') if isinstance(check.get('app'), dict) else {}
     if trusted_app_id is not None and app.get('id') != trusted_app_id:
@@ -2210,6 +2315,10 @@ class GhApiClient:
     def list_open_pull_requests(self):
         return self._pages_list('pulls?state=open')
 
+    def list_pull_request_files(self, pr_number):
+        _require_pos_int(pr_number, 'pr_number')
+        return self._pages_list(f'pulls/{pr_number}/files', max_pages=30)
+
     def publish_check_run(
         self,
         head_sha,
@@ -2220,6 +2329,11 @@ class GhApiClient:
         trusted_app_slug=None,
         trusted_app_id=None,
     ):
+        require_reconciler_trust_config(
+            hmac_key=hmac_key,
+            trusted_app_slug=trusted_app_slug,
+            trusted_app_id=trusted_app_id,
+        )
         marker = encode_generation_marker(state, hmac_key=hmac_key)
         summary_lines = [
             f'Candidate generation: `{state["candidate_generation"]}`',
@@ -2356,6 +2470,14 @@ class FixtureApiClient:
         by_sha = self.data.get('pull_requests_by_sha') or {}
         return list(by_sha.get(head_sha, self.data.get('pull_requests', [])))
 
+    def list_pull_request_files(self, pr_number):
+        by_pr = self.data.get('pull_request_files') or {}
+        if str(pr_number) in by_pr:
+            return list(by_pr[str(pr_number)])
+        if 'pr_files' in self.data:
+            return list(self.data['pr_files'])
+        raise LedgerError(f'fixture missing pull_request_files for PR #{pr_number}')
+
 
 def _load_test_classes_module():
     import importlib.util
@@ -2370,6 +2492,234 @@ def _load_validate_plan_fn():
     return mod.validate_plan, mod.catalog
 
 
+def _strip_yaml_comment(value):
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(value):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == '#' and not in_single and not in_double and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].strip()
+    return value.strip()
+
+
+def _parse_yaml_scalar_paths(text):
+    """Extract dotted key paths to scalar values from simple GitHub Actions YAML mappings."""
+    stack = []
+    scalars = {}
+    block_indent = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(' '))
+        if block_indent is not None:
+            if indent > block_indent:
+                continue
+            block_indent = None
+        if stripped.startswith('- '):
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            continue
+        if ':' not in stripped:
+            continue
+        key, rest = stripped.split(':', 1)
+        key = key.strip()
+        if not key or ' ' in key:
+            continue
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = '.'.join([*(k for _, k in stack), key])
+        val = _strip_yaml_comment(rest)
+        if val in ('|', '>', '|-', '>-', '|+', '>+'):
+            block_indent = indent
+            continue
+        if val:
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            scalars[path] = val
+        else:
+            stack.append((indent, key))
+    return scalars
+
+
+def _parse_yaml_bool(raw, *, source):
+    if isinstance(raw, bool):
+        return raw
+    if not isinstance(raw, str):
+        raise LedgerError(f'expected boolean value in {source}, got {raw!r}')
+    lowered = raw.strip().lower()
+    if lowered == 'true':
+        return True
+    if lowered == 'false':
+        return False
+    raise LedgerError(f'unsupported non-boolean value in {source}: {raw!r}')
+
+
+def expected_platforms_from_trusted_workflow(*, root=ROOT, event='pull_request', context='pr'):
+    """Derive expected validation platforms strictly from trusted workflow definitions.
+
+    For pull_request CI runs, reads trusted `.github/workflows/ci.yml` and
+    `.github/workflows/validate.yml` so expected platforms match the actual `validate.yml`
+    `inputs.release` matrix 100% (failing closed on missing or dynamic release expressions).
+    """
+    if event == 'pull_request':
+        wf_root = Path(root)
+        ci_path = wf_root / '.github/workflows/ci.yml'
+        validate_path = wf_root / '.github/workflows/validate.yml'
+        if not ci_path.is_file() or not validate_path.is_file():
+            raise LedgerError(
+                f'trusted workflow definitions missing under {wf_root}: '
+                f'{ci_path.name}, {validate_path.name}'
+            )
+        validate_scalars = _parse_yaml_scalar_paths(validate_path.read_text(encoding='utf-8'))
+        default_release_raw = validate_scalars.get('on.workflow_call.inputs.release.default')
+        if default_release_raw is None:
+            raise LedgerError('validate.yml missing on.workflow_call.inputs.release.default')
+        default_release = _parse_yaml_bool(
+            default_release_raw,
+            source='validate.yml on.workflow_call.inputs.release.default',
+        )
+
+        ci_scalars = _parse_yaml_scalar_paths(ci_path.read_text(encoding='utf-8'))
+        uses = ci_scalars.get('jobs.validation.uses')
+        if uses != './.github/workflows/validate.yml':
+            raise LedgerError(
+                f'ci.yml jobs.validation must invoke ./.github/workflows/validate.yml, got {uses!r}'
+            )
+        override_raw = ci_scalars.get('jobs.validation.with.release')
+        if override_raw is None:
+            is_release_matrix = default_release
+        else:
+            is_release_matrix = _parse_yaml_bool(
+                override_raw,
+                source='ci.yml jobs.validation.with.release',
+            )
+        return ['Linux', 'macOS'] if is_release_matrix else ['Linux']
+
+    if context in ('tagged_release', 'tagged_release_pr'):
+        return ['Linux', 'macOS']
+    return ['Linux']
+
+
+def _resolve_pr_trusted_base_sha(
+    pr,
+    *,
+    head_sha,
+    tested_sha=None,
+    commit_lookup_fn=None,
+    compare_commits_fn=None,
+):
+    """Resolve and verify the trusted base commit SHA for a PR run.
+
+    When tested_sha is a 2-parent GitHub synthetic merge commit descending from head_sha,
+    returns the verified base-branch parent (which must equal or be an ancestor of live PR base).
+    """
+    if not isinstance(pr, dict):
+        raise LedgerError('cannot resolve trusted base commit without live PR metadata')
+    pr_base_sha = (pr.get('base') or {}).get('sha')
+    if not isinstance(pr_base_sha, str) or not SHA_RE.fullmatch(pr_base_sha):
+        raise LedgerError(f'live PR metadata missing valid base.sha: {pr_base_sha!r}')
+    if tested_sha is None or tested_sha == head_sha:
+        return pr_base_sha
+    if not isinstance(tested_sha, str) or not SHA_RE.fullmatch(tested_sha):
+        raise LedgerError(f'candidate plan has invalid sha: {tested_sha!r}')
+    if commit_lookup_fn is None:
+        raise LedgerError(
+            f'cannot verify candidate plan sha {tested_sha} against head_sha {head_sha}'
+        )
+    commit = commit_lookup_fn(tested_sha)
+    parents = [
+        p.get('sha') for p in (commit.get('parents') or ())
+        if isinstance(p, dict) and p.get('sha')
+    ]
+    if len(parents) != 2 or head_sha not in parents:
+        raise LedgerError(
+            f'candidate plan sha {tested_sha} is not a 2-parent merge descending from candidate head {head_sha}'
+        )
+    other_parent = parents[1] if parents[0] == head_sha else parents[0]
+    if not isinstance(other_parent, str) or not SHA_RE.fullmatch(other_parent):
+        raise LedgerError(f'candidate merge commit has invalid base parent sha: {other_parent!r}')
+    if other_parent != pr_base_sha:
+        if compare_commits_fn is None:
+            raise LedgerError(
+                f'candidate plan sha {tested_sha} does not descend from live PR base {pr_base_sha}'
+            )
+        comparison = compare_commits_fn(other_parent, pr_base_sha)
+        if not isinstance(comparison, dict) or comparison.get('status') not in ('identical', 'ahead'):
+            raise LedgerError(
+                f'candidate plan sha {tested_sha} merge base {other_parent} is not an ancestor '
+                f'of live PR base {pr_base_sha} (status={comparison.get("status") if isinstance(comparison, dict) else None!r})'
+            )
+    return other_parent
+
+
+def _verify_candidate_validation_boundary(
+    client,
+    *,
+    head_sha,
+    trusted_base_sha,
+    tested_sha=None,
+    pr=None,
+):
+    """Fail closed if a candidate PR modifies CI workflows, validation scripts, or protected harness files."""
+    if not isinstance(trusted_base_sha, str) or not SHA_RE.fullmatch(trusted_base_sha):
+        raise LedgerError(f'cannot verify candidate diff without valid trusted_base_sha: {trusted_base_sha!r}')
+
+    files = None
+    pr_number = pr.get('number') if isinstance(pr, dict) else None
+    if isinstance(pr_number, int) and pr_number >= 1 and hasattr(client, 'list_pull_request_files'):
+        files = client.list_pull_request_files(pr_number)
+        if not isinstance(files, list):
+            raise LedgerError(f'unexpected PR file listing shape for PR #{pr_number}')
+        changed_count = pr.get('changed_files')
+        if isinstance(changed_count, int) and len(files) < changed_count:
+            raise LedgerError(
+                f'incomplete PR #{pr_number} file listing ({len(files)} < {changed_count}); '
+                'cannot certify candidate did not modify protected validation code'
+            )
+    elif hasattr(client, 'compare_commits'):
+        target_sha = tested_sha or head_sha
+        comparison = client.compare_commits(trusted_base_sha, target_sha)
+        if not isinstance(comparison, dict) or not isinstance(comparison.get('files'), list):
+            raise LedgerError(
+                f'cannot verify candidate changed files between trusted base {trusted_base_sha} '
+                f'and candidate {target_sha}'
+            )
+        files = comparison['files']
+        if len(files) >= 300:
+            raise LedgerError(
+                f'compare diff {trusted_base_sha}...{target_sha} reached GitHub 300-file truncation limit; '
+                'cannot certify candidate did not modify protected validation code'
+            )
+    else:
+        raise LedgerError(
+            'cannot verify candidate changed files against trusted base commit '
+            '(missing list_pull_request_files and compare_commits)'
+        )
+
+    touched = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise LedgerError('malformed changed-file entry while checking candidate validation boundary')
+        filename = entry.get('filename')
+        if not isinstance(filename, str) or not filename.strip():
+            raise LedgerError(f'malformed changed-file filename: {filename!r}')
+        if is_protected_validation_path(filename):
+            touched.add(filename)
+        prev = entry.get('previous_filename')
+        if isinstance(prev, str) and prev.strip() and is_protected_validation_path(prev):
+            touched.add(prev)
+
+    if touched:
+        raise LedgerError(
+            f'candidate modifies protected validation/harness code relative to trusted base '
+            f'{trusted_base_sha}: {sorted(touched)}; refusing candidate-produced receipts'
+        )
+
+
 def resolve_expected_plan_from_trusted_policy(
     run_obj,
     *,
@@ -2380,12 +2730,13 @@ def resolve_expected_plan_from_trusted_policy(
     event_context_fn=None,
     commit_lookup_fn=None,
     compare_commits_fn=None,
+    trusted_workflow_root=ROOT,
 ):
     """Independently recompute the required plan and platforms from trusted main policy.
 
     Never trusts labels, context, version, or selected classes from the candidate's plan.json
     alone; instead derives them from live GitHub PR metadata (or non-PR push context) and
-    requires candidate_plan to equal the independently resolved trusted plan.
+    trusted workflow files, requiring candidate_plan to equal the independently resolved plan.
     """
     if resolve_fn is None or event_context_fn is None:
         mod = _load_test_classes_module()
@@ -2408,44 +2759,29 @@ def resolve_expected_plan_from_trusted_policy(
             tested_sha = candidate_plan.get('sha')
             if not isinstance(tested_sha, str) or not SHA_RE.fullmatch(tested_sha):
                 raise LedgerError(f'candidate plan has invalid sha: {tested_sha!r}')
-            if tested_sha != head_sha:
-                if commit_lookup_fn is None:
-                    raise LedgerError(
-                        f'cannot verify candidate plan sha {tested_sha} against head_sha {head_sha}'
-                    )
-                commit = commit_lookup_fn(tested_sha)
-                parents = [
-                    p.get('sha') for p in (commit.get('parents') or ())
-                    if isinstance(p, dict) and p.get('sha')
-                ]
-                if len(parents) != 2 or head_sha not in parents:
-                    raise LedgerError(
-                        f'candidate plan sha {tested_sha} is not a 2-parent merge descending from candidate head {head_sha}'
-                    )
-                other_parent = parents[1] if parents[0] == head_sha else parents[0]
-                pr_base_sha = (pr.get('base') or {}).get('sha')
-                if pr_base_sha and other_parent != pr_base_sha:
-                    if compare_commits_fn is None:
-                        raise LedgerError(
-                            f'candidate plan sha {tested_sha} does not descend from live PR base {pr_base_sha}'
-                        )
-                    comparison = compare_commits_fn(other_parent, pr_base_sha)
-                    if not isinstance(comparison, dict) or comparison.get('status') not in ('identical', 'ahead'):
-                        raise LedgerError(
-                            f'candidate plan sha {tested_sha} merge base {other_parent} is not an ancestor '
-                            f'of live PR base {pr_base_sha} (status={comparison.get("status") if isinstance(comparison, dict) else None!r})'
-                        )
+            _resolve_pr_trusted_base_sha(
+                pr,
+                head_sha=head_sha,
+                tested_sha=tested_sha,
+                commit_lookup_fn=commit_lookup_fn,
+                compare_commits_fn=compare_commits_fn,
+            )
         else:
             tested_sha = head_sha
 
         trusted_plan = resolve_fn(live_labels, live_context, tested_sha, live_version)
-        is_release_matrix = (
-            live_context in ('release_pr', 'release', 'tagged_release', 'tagged_release_pr')
-            or (isinstance(pr_head_ref, str) and pr_head_ref.startswith('release/'))
+        platforms = expected_platforms_from_trusted_workflow(
+            root=trusted_workflow_root,
+            event='pull_request',
+            context=live_context,
         )
     else:
         trusted_plan = resolve_fn([], 'local', head_sha, None)
-        is_release_matrix = False
+        platforms = expected_platforms_from_trusted_workflow(
+            root=trusted_workflow_root,
+            event=event or 'push',
+            context=trusted_plan['context'],
+        )
 
     if candidate_plan is not None and candidate_plan != trusted_plan:
         raise LedgerError(
@@ -2454,7 +2790,6 @@ def resolve_expected_plan_from_trusted_policy(
             f'trusted={trusted_plan.get("context")}/{trusted_plan.get("selected")})'
         )
 
-    platforms = ['Linux', 'macOS'] if is_release_matrix else ['Linux']
     return trusted_plan, platforms
 
 
@@ -2549,10 +2884,15 @@ def _fetch_authenticated_state(
 ):
     """Read the newest trusted ci / gate-verdict check-run marker.
 
+    Requires a dedicated publisher identity and HMAC key (fails closed if absent).
     Returns (state_or_none, is_authenticated). Untrusted app check runs and markers that fail
     HMAC authentication are ignored so a candidate workflow cannot spoof state.
     """
-    auth_configured = bool(hmac_key or trusted_app_slug is not None or trusted_app_id is not None)
+    require_reconciler_trust_config(
+        hmac_key=hmac_key,
+        trusted_app_slug=trusted_app_slug,
+        trusted_app_id=trusted_app_id,
+    )
     checks = [
         c for c in client.list_check_runs(head_sha)
         if _is_trusted_check_run(
@@ -2568,7 +2908,7 @@ def _fetch_authenticated_state(
         except LedgerError:
             continue
         if parsed is not None:
-            return parsed, auth_configured
+            return parsed, True
     return None, False
 
 
@@ -2585,6 +2925,11 @@ def _reconcile_live_sha(
     skip_verified_downloads=False,
     check_only=False,
 ):
+    require_reconciler_trust_config(
+        hmac_key=hmac_key,
+        trusted_app_slug=trusted_app_slug,
+        trusted_app_id=trusted_app_id,
+    )
     workflow_ids = _resolve_workflow_map(client, DEFAULT_REQUIRED_WORKFLOWS)
 
     def fetch_current_state():
@@ -2710,6 +3055,7 @@ def _verify_ci_run_remotely(
     pr=None,
     expected_workflow_ref_sha=None,
     expected_harness_digest=None,
+    trusted_workflow_root=ROOT,
 ):
     """Fail-closed remote verification of a completed CI run from the Jobs + Artifacts API.
 
@@ -2720,11 +3066,27 @@ def _verify_ci_run_remotely(
     """
     try:
         jobs_by_attempt = client.list_all_attempt_jobs(run_id, current_attempt)
+        run_obj = None
+        if hasattr(client, 'get_workflow_run'):
+            try:
+                run_obj = client.get_workflow_run(run_id)
+            except LedgerError:
+                run_obj = None
+
+        is_pr = pr is not None or (run_obj or {}).get('event') == 'pull_request'
         pr_labels = {
             (item['name'] if isinstance(item, dict) else str(item))
             for item in (pr or {}).get('labels', [])
         }
         if 'nobuild' in pr_labels:
+            if is_pr:
+                trusted_base_sha = _resolve_pr_trusted_base_sha(pr, head_sha=head_sha)
+                _verify_candidate_validation_boundary(
+                    client,
+                    head_sha=head_sha,
+                    trusted_base_sha=trusted_base_sha,
+                    pr=pr,
+                )
             return (
                 verify_nobuild_ledger(
                     run_id=run_id,
@@ -2738,13 +3100,6 @@ def _verify_ci_run_remotely(
             )
 
         mod = _load_test_classes_module()
-        run_obj = None
-        if hasattr(client, 'get_workflow_run'):
-            try:
-                run_obj = client.get_workflow_run(run_id)
-            except LedgerError:
-                run_obj = None
-
         artifacts = client.list_run_artifacts(run_id)
         plan_prov = resolve_producer_attempt(
             jobs_by_attempt,
@@ -2775,7 +3130,25 @@ def _verify_ci_run_remotely(
             event_context_fn=mod.event_context,
             commit_lookup_fn=commit_lookup,
             compare_commits_fn=compare_commits,
+            trusted_workflow_root=trusted_workflow_root,
         )
+
+        trusted_base_sha = None
+        if is_pr:
+            trusted_base_sha = _resolve_pr_trusted_base_sha(
+                pr,
+                head_sha=head_sha,
+                tested_sha=plan.get('sha'),
+                commit_lookup_fn=commit_lookup,
+                compare_commits_fn=compare_commits,
+            )
+            _verify_candidate_validation_boundary(
+                client,
+                head_sha=head_sha,
+                trusted_base_sha=trusted_base_sha,
+                tested_sha=plan.get('sha'),
+                pr=pr,
+            )
 
         wf_ref_sha = expected_workflow_ref_sha or _derive_expected_workflow_ref_sha(
             run_obj, plan=plan, head_sha=head_sha,
@@ -2787,7 +3160,10 @@ def _verify_ci_run_remotely(
         if harness_digest is None:
             if not hasattr(client, 'get_commit_harness_digest'):
                 raise LedgerError('unable to compute expected harness_digest for remote verification')
-            harness_digest = client.get_commit_harness_digest(plan.get('sha') or head_sha)
+            # For PRs, always compute the protected harness digest from the trusted base commit
+            # (never the candidate commit) so candidate-modified harness files fail closed.
+            harness_ref_sha = trusted_base_sha if is_pr else (plan.get('sha') or head_sha)
+            harness_digest = client.get_commit_harness_digest(harness_ref_sha)
 
         expected_cells = expected_cells_for_plan(
             plan,
@@ -3077,8 +3453,17 @@ def _trust_args(args):
 
 
 def cmd_reconcile(args):
-    client = _client_from_args(args)
     hmac_key, trusted_app_slug, trusted_app_id = _trust_args(args)
+    require_reconciler_trust_config(
+        hmac_key=hmac_key,
+        trusted_app_slug=trusted_app_slug,
+        trusted_app_id=trusted_app_id,
+    )
+    if not getattr(args, 'api_fixture', None) and not (os.getenv('GH_TOKEN') or '').strip():
+        raise LedgerError(
+            'reconciler requires GH_TOKEN from secrets.AF_RECONCILER_TOKEN (no GITHUB_TOKEN fallback)'
+        )
+    client = _client_from_args(args)
     trigger_event = None
     shas = []
     if args.event_path:
@@ -3144,8 +3529,13 @@ def cmd_reconcile(args):
 
 
 def cmd_merge_admission(args):
-    client = _client_from_args(args)
     hmac_key, trusted_app_slug, trusted_app_id = _trust_args(args)
+    require_reconciler_trust_config(
+        hmac_key=hmac_key,
+        trusted_app_slug=trusted_app_slug,
+        trusted_app_id=trusted_app_id,
+    )
+    client = _client_from_args(args)
     workflow_ids = _resolve_workflow_map(client, DEFAULT_REQUIRED_WORKFLOWS)
     current_state, _ = _fetch_authenticated_state(
         client,

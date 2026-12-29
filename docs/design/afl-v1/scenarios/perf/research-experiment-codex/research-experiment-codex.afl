@@ -1,0 +1,234 @@
+afl 1
+
+import "@af/bench@1" as bench
+import "@af/git@1" as git
+import "@std/exec@1" as exec
+
+agent template review_worker {
+  provider: env.codex_terra
+  model: "gpt-6.1-terra"
+  result_schema: "@std/agent@1/ReviewReport"
+  read_only: true
+  timeout: 15m
+  retries: 0
+}
+
+workflow research_experiment_codex {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    metric: Identifier within policy.allowed_metrics
+    requirements: ArtifactRef
+    research_report: ArtifactRef
+    hypothesis: Text
+  }
+
+  policy {
+    target_branch: git.Branch
+  }
+
+  limits {
+    max_active_wall: 6h
+    max_wall: 6h
+    max_cost_usd: 10
+  }
+
+  agent implementer {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    role: "Use the accepted Codex research to select one release-build hypothesis and propose a bounded patch. Use any prior trial feedback. Leave measurement to the benchmark harness."
+    result_schema: "@af/git@1/PatchCandidate"
+    tools: [git.apply_patch, exec.run]
+    timeout: 15m
+    retries: 0
+  }
+
+  agent bugs from review_worker {
+    role: "Review the sealed patch for bugs and failure modes."
+  }
+
+  agent correctness from review_worker {
+    role: "Review the sealed patch for correctness and changes that could invalidate the experiment."
+  }
+
+  agent evaluator {
+    provider: env.codex_astra
+    model: "gpt-6.2-astra"
+    role: "Evaluate the exact reviewed candidate against the requirements and the recorded baseline, trial and comparison. Require explicit measurement evidence for every performance claim."
+    result_schema: "@std/agent@1/EvalVerdict"
+    read_only: true
+    timeout: 15m
+    retries: 0
+  }
+
+  // Match the legacy lower-is-better release build objective.
+  step baseline = call bench.run_suite@1(
+    repo_ref: in.repo
+    branch: policy.target_branch
+    metric: in.metric
+    timeout: 60m
+    retries: 0
+  )
+  require baseline.verified_metric == "release_build_elapsed_ms" else cancel("Use the release build elapsed time metric")
+  require baseline.score > 0 else cancel("Release build baseline must have positive elapsed time")
+
+  step base = call git.snapshot_repo@1(
+    repo: baseline.verified_repo
+    branch: policy.target_branch
+    history: "full"
+    timeout: 4m
+    retries: 0
+  )
+  // Local Git emits a raw object ID. The benchmark receipt uses the SHA-1 tag.
+  require base.commit_sha == baseline.resolved_commit || "sha1:" + base.commit_sha == "" + baseline.resolved_commit else cancel("Source changed since baseline measurement")
+
+  step search = revise(
+    initial: {
+      trials: 0
+      observation: {
+        meets_objective: false
+        commit_sha: baseline.resolved_commit
+        diff_digest: baseline.empty_diff_digest
+        tree_ref: baseline.tree_ref
+        diff_ref: baseline.empty_diff_ref
+        score: baseline.score
+        trial_report: baseline.report_digest
+        comparison_report: baseline.report_digest
+      }
+    }
+    max_iterations: 2
+    on_exhaust: emit_state
+  ) state {
+    context experiment_context {
+      include: [
+        "Research hypothesis: " + in.hypothesis
+        "Baseline elapsed ms: " + baseline.score
+        "Prior trials: " + state.trials
+        "Last observed elapsed ms: " + state.observation.score
+      ]
+      mounts: {
+        requirements: in.research_report
+        source_tree: base.tree_ref
+        prior_diff: baseline.empty_diff_ref
+      }
+      max_tokens: 16000
+      on_overflow: fail
+    }
+    step proposal = agent.run(
+      agent: implementer
+      context: experiment_context
+      input: {
+        round: state.trials + 1
+        base_sha: base.commit_sha
+        base_tree_ref: base.tree_ref
+        prior_sha: base.commit_sha
+      }
+    )
+    step trial = call bench.run_patch@1(
+      repo_ref: baseline.verified_repo
+      origin_base_sha: baseline.resolved_commit
+      base_ref: baseline.resolved_commit
+      patch_ref: proposal.patch_ref
+      metric: baseline.verified_metric
+      expected_worker_fingerprint: baseline.worker_fingerprint
+      timeout: 60m
+      retries: 0
+    )
+    require trial.score >= 0 else cancel("Release build trial must have nonnegative elapsed time")
+    step comparison = call bench.evaluate_delta@1(
+      baseline_report: baseline.report_digest
+      candidate_report: trial.report_digest
+      expected_worker_fingerprint: baseline.worker_fingerprint
+      actual_worker_fingerprint: trial.worker_fingerprint
+      harness_integrity_digest: trial.harness_integrity_digest
+      candidate_score: trial.score
+      best_score: baseline.score
+      timeout: 5m
+      retries: 0
+    )
+    // Round the required 10% reduction up to a whole millisecond.
+    let observation = {
+      meets_objective: comparison.is_improvement && baseline.score - comparison.measured_score >= (baseline.score - 1) / 10 + 1
+      commit_sha: trial.patch_sha
+      diff_digest: trial.diff_digest
+      tree_ref: trial.tree_ref
+      diff_ref: trial.diff_ref
+      score: comparison.measured_score
+      trial_report: trial.report_digest
+      comparison_report: comparison.report_digest
+    }
+
+    // A verified improvement becomes the benchmark search's winning baseline.
+    // Stop there, even if the improvement falls below the acceptance threshold.
+    branch comparison.is_improvement {
+      true => { break { trials: state.trials + 1, observation: observation } }
+      else => { continue { trials: state.trials + 1, observation: observation } }
+    }
+  }
+
+  step verdict = branch search.observation.meets_objective {
+    true => {
+      step checks = call exec.run@1(tree_ref: search.observation.tree_ref, profile: "task", timeout: 30m, retries: 0)
+      context review_context {
+        include: [in.hypothesis, checks.summary]
+        mounts: { requirements: in.requirements, diff_patch: search.observation.diff_ref }
+        max_tokens: 16000
+        on_overflow: fail
+      }
+      step reviews = parallel(max_concurrency: 2, fail_fast: false) {
+        bugs: agent.run(agent: bugs, context: review_context)
+        correctness: agent.run(agent: correctness, context: review_context)
+      }
+
+      step goal = branch checks.passed && reviews.bugs.blockers == 0 && reviews.correctness.blockers == 0 {
+        true => {
+          context evaluation_context {
+            include: [
+              "Candidate commit: " + search.observation.commit_sha
+              "Candidate diff digest: " + search.observation.diff_digest
+              "Checks digest: " + checks.checks_digest
+              reviews.bugs.summary
+              reviews.correctness.summary
+              "Baseline elapsed ms: " + baseline.score
+              "Candidate elapsed ms: " + search.observation.score
+              "Baseline report digest: " + baseline.report_digest
+              "Candidate report digest: " + search.observation.trial_report
+              "Comparison report digest: " + search.observation.comparison_report
+            ]
+            mounts: {
+              requirements: in.requirements
+              research_report: in.research_report
+              diff_patch: search.observation.diff_ref
+            }
+            max_tokens: 16000
+            on_overflow: fail
+          }
+          step evaluation = agent.run(agent: evaluator, context: evaluation_context)
+          emit evaluation.accepted
+        }
+        else => { emit false }
+      }
+      emit goal
+    }
+    else => { emit false }
+  }
+
+  step outcome = branch verdict {
+    true => { emit "accepted" }
+    else => { emit "changes_requested" }
+  }
+
+  outputs {
+    outcome: outcome
+    research_report: in.research_report
+    baseline_commit: baseline.resolved_commit
+    candidate_commit: search.observation.commit_sha
+    candidate_diff: search.observation.diff_ref
+    hypothesis: in.hypothesis
+    baseline_score: baseline.score
+    candidate_score: search.observation.score
+    trials: search.trials
+    baseline_report: baseline.report_digest
+    candidate_report: search.observation.trial_report
+    comparison_report: search.observation.comparison_report
+  }
+}

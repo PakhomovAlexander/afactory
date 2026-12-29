@@ -318,14 +318,15 @@ The controller fingerprints the reviewed workflow inputs and rendered catalog fr
 checkout and compares them with fetched source. The release workflow uses the reviewed
 target records for its build matrix and publication archive inventory.
 The controller waits for the latest exact-head `pull_request` CI run associated with this PR and
-approved main base. It downloads that run's `validation-plan-RUN_ID-ATTEMPT` artifact, verifies the advertised
-archive SHA256, and validates the plan through the existing resolver and source-bound catalog. The
+approved main base. It downloads the newest verified `validation-plan-RUN_ID-ATTEMPT` artifact
+through the current attempt of that run, verifies the advertised archive SHA256, and validates
+the plan through the existing resolver and source-bound catalog. The
 retained event plan must name this release version, context, authorized profile and exact classes;
 current PR labels cannot establish what an earlier run executed. An opened fast run while a full
-label event has yet to arrive remains waiting, as does a missing plan on the selected attempt.
-A cancelled first attempt with no retained plan can be skipped when another exact run supplies the
-authorized evidence. An in-progress newer run or a newer rerun still blocks selection of an earlier
-run. A cancellation or failure for the authorized profile still rejects the checks.
+label event has yet to arrive remains waiting, as does a run awaiting its plan. A cancelled or
+skipped run can be passed over when it has no plan in any attempt and another exact run supplies
+the authorized evidence. A cancelled or skipped rerun with a retained plan for the authorized
+profile blocks merge, as does a failure of required validation for that profile.
 [Release recovery decision](adr/2026-11-27-recover-release-ci-duplicates-and-inventory-reads.md).
 
 REST run and job `head_sha` identify the branch candidate. The retained plan's `sha` identifies the
@@ -333,14 +334,15 @@ tested PR merge commit: its ordered parents must be approved main and candidate,
 be the candidate tree. The workflow ID and canonical path must both match; bare and ref-qualified
 run paths are supported. Empty PR associations cannot authorize an open release check.
 
-The complete attempt roster includes resolve, Linux/macOS base, every selected class on both
-platforms, container probes, both telemetry smokes, lint and both platform check aggregates. The
+The complete release PR roster includes resolve, Linux base, every selected class on Linux,
+container probes, both telemetry smokes, lint and the Linux check aggregate. The
 existing catalog and aggregate contract determine exact hosted success/skip outcomes. Fast telemetry
 smokes must be skipped as declared exemptions; they are never measured passes. Full telemetry and
 all selected class legs must succeed. Missing, duplicate, unexpected or foreign-attempt jobs fail
 closed. Paginated collections must agree with their advertised total count and have unique IDs;
 partial pages cannot establish completion. Additional formally required statuses must also pass.
-Reruns use their latest attempt, rechecked after observation, never earlier successful attempts.
+For failed-jobs reruns, the controller takes each job's latest execution between the plan's
+attempt and the current attempt of the same run. A newer execution supersedes an earlier pass.
 Before accepting evidence, the controller re-observes the complete matching run collection and
 waits if the selected run or attempt is no longer latest under these rules. This client observation
 is not atomic with merging; server-side required status checks (with no non-owner bypass) and

@@ -718,6 +718,24 @@ fn validate_call(
             ));
         }
     }
+    if let Some(expected) = &mock.expect_filesystem {
+        let actual = args
+            .get("context")
+            .and_then(|context| context.get("filesystem"))
+            .and_then(Value::as_object);
+        let matches = actual.is_some_and(|actual| {
+            actual.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|(key, value)| actual.get(key) == Some(value))
+        });
+        if !matches {
+            return Err(fail(
+                "E0805",
+                format!("{frame}: expect_filesystem differs from evaluated filesystem"),
+            ));
+        }
+    }
     Ok(())
 }
 

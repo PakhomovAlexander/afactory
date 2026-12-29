@@ -117,7 +117,7 @@
   },
   {
    "path": ".config/devrec/.devrec/fragments/contract-families-afl-structural-replay.json",
-   "sha256": "sha256:0d3afff879d47aff72919946b28facbfc26724119e19d141df399f39fea132ab",
+   "sha256": "sha256:0bed079eb79f8ee96c07efde78f68c93014d741f8e088da68f3dac03aabd26f1",
    "size": 939
   },
   {
@@ -941,6 +941,11 @@
    "size": 585
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-416c0ef1b5b62eb66af58bdb72c8a0f5.json",
+   "sha256": "sha256:cdf932a1ffeea0bde3dd247c05fda83206f372793f861ac86bd7ba467f4ba7f0",
+   "size": 567
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-43c11f978262abed0ad9436459982eda.json",
    "sha256": "sha256:d78d172ace2bed19a316ab17b6a745df5e68ad11aa13b693a047e76f46279321",
    "size": 602
@@ -1136,6 +1141,11 @@
    "size": 797
   },
   {
+   "path": ".config/devrec/.devrec/fragments/docs-own-afl-offline-compiler-ir-v5.json",
+   "sha256": "sha256:f8523658006ed3e40687a3f14f492cd379e0a25de1972e6605e3009ffc7eb288",
+   "size": 1072
+  },
+  {
    "path": ".config/devrec/.devrec/fragments/docs-own-afl-offline-guide.json",
    "sha256": "sha256:e30ed0ced8a9e702c9fc3719e94bb76d6b92840c44006fda14cb331134817daf",
    "size": 690
@@ -1154,6 +1164,11 @@
    "path": ".config/devrec/.devrec/fragments/docs-own-afl-simulation-compiler-and-signed-host.json",
    "sha256": "sha256:2cd383bdca4c66709ccc2be13e6e484b27f99517aaf2cd462a7306b8aac10f18",
    "size": 1113
+  },
+  {
+   "path": ".config/devrec/.devrec/fragments/docs-own-afl-simulation-explicit-fs-v2.json",
+   "sha256": "sha256:09c884aa3da67c08634ae0a0eb340e96fc9cc626e14a4c710aa3ecb1111c740f",
+   "size": 1022
   },
   {
    "path": ".config/devrec/.devrec/fragments/docs-own-afl-simulation-retained-report.json",
@@ -4622,13 +4637,13 @@
   },
   {
    "path": "Cargo.lock",
-   "sha256": "sha256:a3a21b6b75ca2dee9e0c01d2f9c298d5d3b8a5b8e48c80d1a6eeaaf6ccd74996",
-   "size": 77752
+   "sha256": "sha256:01c4b110e7814e521a71efcc0eb34def39e8c9b56f49d5bcf211d083020de5d6",
+   "size": 77592
   },
   {
    "path": "Cargo.toml",
-   "sha256": "sha256:9c4f76e2af24b951f9903c3524fc54b954409f4cdb6f8d8a2ad3f0430abdbc13",
-   "size": 3220
+   "sha256": "sha256:e2a551c47723e030d6cc52b34e68941ba74258f3289a15e08cef1037392f17b4",
+   "size": 3214
   },
   {
    "path": "crates/af-attempt/Cargo.toml",
@@ -4847,8 +4862,8 @@
   },
   {
    "path": "crates/afl-ir/Cargo.toml",
-   "sha256": "sha256:a1bec9974c09a35fb56736a9b4d5fefbf8621cc6aaa59002082d49c7f2eaf6d6",
-   "size": 554
+   "sha256": "sha256:38d3b09e7951dd58846d4ec7dc26136951a83d5dd721242dd998207289975fe5",
+   "size": 587
   },
   {
    "path": "crates/afl-lang/Cargo.toml",
@@ -9096,7 +9111,7 @@
    "size": 9295
   }
  ],
- "harness_digest": "sha256:48390f39c157f81fc7432a7b1d23a2b90ae6b0a0c62bcfb9533c8a6dc9e18657",
+ "harness_digest": "sha256:35d89babf6a1f8fde6ee8b55c226ec67b6a2c4906c793ff9de33095bd0efa361",
  "inner_metric": "pending",
  "inner_metric_reason": "the selected inner metric is recorded in every Measurement but no staged objective selects it until the guard's real kernel integration and tampered-candidate tests are accepted on the sealed source and a reviewed human change installs and selects it",
  "objective_metric": "elapsed_ms",

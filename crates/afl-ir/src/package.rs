@@ -230,16 +230,31 @@ impl LoadedSource {
 pub fn load(file: &Path, mode: LockMode<'_>) -> Result<LoadedSource> {
     let (root, name) = descriptor::entry(file).map_err(LoadError::Source)?;
     let source = root.text(&name).map_err(LoadError::Source)?;
+    let label = file.to_string_lossy();
+    load_from_root(root, source, &label, mode)
+}
+
+/// Load an AFL workflow streamed on stdin, resolving relative packages and `afl.lock` from `cwd`.
+pub fn load_stdin(cwd: &Path, source: String, mode: LockMode<'_>) -> Result<LoadedSource> {
+    let (root, _) = descriptor::entry(&cwd.join("stdin.afl")).map_err(LoadError::Source)?;
+    load_from_root(root, source, "<stdin>", mode)
+}
+
+fn load_from_root(
+    root: Directory,
+    source: String,
+    label: &str,
+    mode: LockMode<'_>,
+) -> Result<LoadedSource> {
     let files = if matches!(mode, LockMode::Compile) {
         Files::Capture(&root)
     } else {
         Files::Directory(&root)
     };
     let lock = (!matches!(mode, LockMode::Generate)).then(|| root.text(&Relative::name(LOCK)));
-    let file = file.to_string_lossy();
     let source_mode = match mode {
         LockMode::Compile | LockMode::Check => SourceMode::Verify {
-            file: &file,
+            file: label,
             lock_absent: matches!(&lock, Some(Err(error)) if error.kind() == io::ErrorKind::NotFound),
         },
         LockMode::Generate => SourceMode::Generate,

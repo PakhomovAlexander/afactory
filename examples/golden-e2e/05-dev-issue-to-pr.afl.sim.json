@@ -1,5 +1,5 @@
 {
-  "schema": "afl/sim-suite@1",
+  "schema": "afl/sim-suite@2",
   "scenario": "05-dev-issue-to-pr.afl",
   "mocks_mode": "strict",
   "policy": {
@@ -36,23 +36,29 @@
           "requirements_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:256"
         },
         "worktree": {
-          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "expect_input": {"repo": "PakhomovAlexander/afactory", "branch": "main", "issue_number": 1474},
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64",
           "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
-          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
-          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
           "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "dev_loop@0/candidate": {
+          "expect_mounts": {
+            "source_tree": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
           "patch_ref": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@text/x-patch:128"
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "tree_ref": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.af.tree:256",
+          "tree_ref": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.afl.local-tree+json:256",
           "diff_ref": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@text/x-patch:128",
           "diff_digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
           "changed_paths": ["crates/af/src/tui/mod.rs"]
         },
         "dev_loop@0/checks": {
+          "expect_input": {"tree_ref": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.afl.local-tree+json:256", "profile": "task"},
           "passed": false,
           "summary": "1 unit test failed: missing Err branch coverage",
           "checks_digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777"
@@ -61,16 +67,21 @@
         "dev_loop@0/reviews/correctness": { "blockers": 0, "summary": "Error propagation looks good." },
         "dev_loop@0/gate": { "passed": false, "feedback": "Fix failing test and cover Err branch." },
         "dev_loop@1/candidate": {
+          "expect_mounts": {
+            "source_tree": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.afl.local-tree+json:256",
+            "prior_diff": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@text/x-patch:128"
+          },
           "patch_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256"
         },
         "dev_loop@1/snap": {
           "commit_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.af.tree:256",
+          "tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.afl.local-tree+json:256",
           "diff_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256",
           "diff_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
           "changed_paths": ["crates/af/src/tui/mod.rs"]
         },
         "dev_loop@1/checks": {
+          "expect_input": {"tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.afl.local-tree+json:256", "profile": "task"},
           "passed": true,
           "summary": "All focused TUI tests passed",
           "checks_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -94,7 +105,9 @@
         "pr_pub/opened_pr": {
           "pr_url": "https://github.com/PakhomovAlexander/afactory/pull/9999"
         },
-        "rm_wt": { "released": true }
+        "rm_wt": {
+          "expect_input": {"worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64"}
+        }
       },
       "expect": {
         "status": "succeeded",
@@ -147,23 +160,29 @@
           "requirements_ref": "artifact:sha256:1111111111111111111111111111111111111111111111111111111111111111@text/markdown:256"
         },
         "worktree": {
-          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.af.worktree:64",
+          "expect_input": {"repo": "PakhomovAlexander/afactory", "branch": "main", "issue_number": 1476},
+          "worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64",
           "base_sha": "sha1:e0788f599e0b2730b1e1f1cc646524a13dd6c9e1",
-          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.af.tree:256",
-          "empty_diff_ref": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@text/x-patch:0",
+          "tree_ref": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+          "empty_diff_ref": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0",
           "empty_diff_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
         "dev_loop@0/candidate": {
+          "expect_mounts": {
+            "source_tree": "artifact:sha256:3333333333333333333333333333333333333333333333333333333333333333@application/vnd.afl.local-tree+json:256",
+            "prior_diff": "artifact:sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855@text/x-patch:0"
+          },
           "patch_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256"
         },
         "dev_loop@0/snap": {
           "commit_sha": "sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.af.tree:256",
+          "tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.afl.local-tree+json:256",
           "diff_ref": "artifact:sha256:8888888888888888888888888888888888888888888888888888888888888888@text/x-patch:256",
           "diff_digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888",
           "changed_paths": ["crates/af/src/tui/mod.rs"]
         },
         "dev_loop@0/checks": {
+          "expect_input": {"tree_ref": "artifact:sha256:9999999999999999999999999999999999999999999999999999999999999999@application/vnd.afl.local-tree+json:256", "profile": "task"},
           "passed": true,
           "summary": "All tests passed",
           "checks_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -179,7 +198,9 @@
           "pr_body": "Fixes #1476\n<!-- af-task-report:v1 -->",
           "evidence_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         },
-        "rm_wt": { "released": true }
+        "rm_wt": {
+          "expect_input": {"worktree_ref": "artifact:sha256:2222222222222222222222222222222222222222222222222222222222222222@application/vnd.afl.worktree+json:64"}
+        }
       },
       "expect": {
         "status": "escalated",

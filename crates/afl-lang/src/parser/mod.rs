@@ -29,6 +29,7 @@ enum Fields {
     Inputs,
     Policy,
     Params,
+    Schema,
 }
 
 impl<'s> Parser<'s> {
@@ -80,6 +81,13 @@ impl<'s> Parser<'s> {
                     package: self.package_ref()?,
                     properties: self.properties(LBrace, RBrace, false)?,
                 }
+            }
+            "schema" => {
+                self.bump();
+                let name = self.identifier()?;
+                self.expect(LBrace, "'{'")?;
+                let fields = self.entries(RBrace, false, |p| p.field(Fields::Schema))?;
+                DeclarationKind::Schema { name, fields }
             }
             "agent" => {
                 self.bump();
@@ -195,7 +203,7 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
-        let default = if !matches!(mode, Fields::Policy) && self.eat(Eq) {
+        let default = if !matches!(mode, Fields::Policy | Fields::Schema) && self.eat(Eq) {
             Some(self.expression()?)
         } else {
             None
@@ -325,7 +333,11 @@ impl<'s> Parser<'s> {
         value: impl FnOnce(&mut Self, &Name<'s>) -> Result<Expression<'s>>,
     ) -> Result<Property<'s>> {
         let start = self.start();
-        let name = self.member()?;
+        let name = if self.at(crate::TokenKind::StringLiteral) {
+            self.take_name()
+        } else {
+            self.member()?
+        };
         self.expect(Colon, "':'")?;
         let value = value(self, &name)?;
         Ok(self.node(start, PropertyKind { name, value }))

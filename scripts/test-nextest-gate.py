@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -632,7 +633,15 @@ def main():
         ]), encoding='utf-8')
         (repo / 'scripts' / 'worker-admission.py').chmod(0o755)
         # The test recipe starts nextest through the quarantine exclusion, which reads these.
-        shutil.copyfile(ROOT / '.config/nextest.toml', repo / '.config/nextest.toml')
+        # Omit workspace-only [[profile.ci.overrides]] blocks whose binary_id(...) targets this
+        # miniature single-crate fixture does not build (nextest refuses unmatched binary_ids).
+        nextest_cfg = (ROOT / '.config/nextest.toml').read_text(encoding='utf-8')
+        nextest_cfg = re.sub(
+            r'\[\[profile\.ci\.overrides\]\]\n(?:(?!\[).*\n)*',
+            lambda m: '' if 'binary_id(' in m.group(0) else m.group(0),
+            nextest_cfg,
+        )
+        (repo / '.config/nextest.toml').write_text(nextest_cfg, encoding='utf-8')
         shutil.copyfile(ROOT / 'scripts/devrec_records.py', repo / 'scripts/devrec_records.py')
         shutil.copytree(ROOT / '.config/devrec', repo / '.config/devrec')
         shutil.copytree(ROOT / 'scripts/vendor/devrec', repo / 'scripts/vendor/devrec')

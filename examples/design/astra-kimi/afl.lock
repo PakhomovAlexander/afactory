@@ -1,0 +1,132 @@
+{
+  "schema": "afl-lock/1",
+  "closure": {
+    "source_digest": "sha256:044d5772e295d6163780cce4e949223871c46702aa4e300ee508fd7c9961f787",
+    "imports": {
+      "@af/git@1": "@af/git@1"
+    },
+    "packages": [
+      {
+        "selector": "@af/bench@1",
+        "path": null,
+        "source_digest": "sha256:0fbc869886d37073b4f5647baa8f59488a9075ed137ef07ca115e6cd55a51d83",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/calendar@1",
+        "path": null,
+        "source_digest": "sha256:456340458d3357ab909b0bc04c57b398b41765e1c8c6e530fc7a95fbfa0a35ff",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/git@1",
+        "path": null,
+        "source_digest": "sha256:730ca837123d1b450b1de2aa4cf9da9a3ba788928c9f849b4067ceed2124ed89",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/github@2",
+        "path": null,
+        "source_digest": "sha256:ea94e63b41b41c3decab6c91dc5b6990ca76aec80b5a88d72bdbacc5ddf6d413",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/ledger@1",
+        "path": null,
+        "source_digest": "sha256:901a5e8a02b7ac32da2804cd11e8f7cbe3ab19a1dc9777b87a15ca14e2db926d",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/media@1",
+        "path": null,
+        "source_digest": "sha256:53ddbb67a4d675a76fcc3014e66f09a19ae30eed5886e6c52f1847d63ba13436",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/podcast@1",
+        "path": null,
+        "source_digest": "sha256:7a7e66ceda38f47c3c4e004c09d35fdca65e3c79c71efec0a0ae3f5b0beeb451",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/release@1",
+        "path": null,
+        "source_digest": "sha256:73b43c7dabb4c3d756ab19c853a03db8b07b862554a825a1121fa7510fe3b29f",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/review@1",
+        "path": null,
+        "source_digest": "sha256:f1ee7c9d36aa93afd9de192e0e4c4035f0605967cbbe87002dc0fd350b7bcdda",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@ext/issue_sync_ref@1",
+        "path": null,
+        "source_digest": "sha256:15248d2647dd8a2d5fd6796cbea81ae3828b518f689a496953e3e08703817722",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/agent@1",
+        "path": null,
+        "source_digest": "sha256:190adb3fa034d2ac74c9c025834f5757af6c71a8be87d30ecc78f41295cb3d5a",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/exec@1",
+        "path": null,
+        "source_digest": "sha256:29c070b503f9f26ed7dff3d5e8cdd6856029faa07fe6041f72d6a921dcba6dea",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/fs@1",
+        "path": null,
+        "source_digest": "sha256:43e8bc8d91b01787bf13abaf243c55ce4836137a0def5ed7e928011201f60de8",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/notify@1",
+        "path": null,
+        "source_digest": "sha256:c50aa031bced0f8df60223a06db6d84358d2dd8321430e7f798b22e28206972a",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/types@1",
+        "path": null,
+        "source_digest": "sha256:0ab0df9592fc3654af1323b577a1694c44cc709346f76310ead5f5463e91bc1a",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      }
+    ]
+  },
+  "closure_digest": "sha256:f9846cd554d9b5c1056521a45c1540507902ed49ee7b4a000bf0b6be68683eb9"
+}

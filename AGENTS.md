@@ -21,12 +21,13 @@ contract, fixture, gate, budget, or sandbox boundary to make a test or review pa
 review corpora belong in consuming repositories, not here.
 
 - Every change to this repository is made through af Tasks: an implementation pipeline makes
-  it and a verification pipeline checks it. Its pull request description carries the `af task
-  report` of those Tasks, the block between `<!-- af-task-report:v1 -->` and
-  `<!-- /af-task-report -->` that `af task report TASK_ID...` prints; the `PR report` check
-  refuses a description without exactly one well-formed block, apart from Dependabot and
-  `release/` pull requests
-  ([ADR-0142](docs/adr/0142-carry-the-af-task-report-in-every-pull-request.md)).
+  it and a verification pipeline checks it. The `PR report` check accepts a signed AFL run
+  report verified by the read-only job in the same run. Otherwise the description needs exactly
+  one well-formed block from `af task report TASK_ID...` between `<!-- af-task-report:v1 -->`
+  and `<!-- /af-task-report -->`. Any legacy block present must pass validation. Dependabot and
+  this repository's `release/` pull requests are exempt from the native description check.
+  [ADR-0142](docs/adr/0142-carry-the-af-task-report-in-every-pull-request.md)
+  [Hosted AFL reports](docs/afl-publication.md#hosted-pull-request-verification)
 - When you meet a defect or gap, record a private Project backlog Report immediately and keep
   working on the current Task. From its registered checkout, run `af backlog record --report-id ID
   --title TITLE --observed FACT --json` with any available `--repro` and `--evidence-file`.
@@ -83,6 +84,27 @@ review corpora belong in consuming repositories, not here.
   the same change, and the old version fails closed; everything the current release writes it
   replays ([ADR-0145](docs/adr/0145-read-only-what-this-release-writes-and-version-every-changed-shape.md)). Self-management still installs and dispatches to pinned
   releases from 0.8.0 on, and verifies their bytes and signatures.
+
+## AFL and Afactory first
+
+- All reviews must go through AFL (`af lang`) wherever the pinned release and admitted host trust
+  support the required review evidence. Where acceptance, continuation, or the `ADR-0142` PR report
+  gate requires native Review Kernel receipts (`FindingSet@1` Ledgers, `af review continue`, or
+  `af task report`), use committed native `af review` / `af task` Pipelines (`af.pipeline/6` in
+  `.af/task-catalog.toml`). Never run ad-hoc review harnesses, custom reviewer services, or
+  standalone Python scripts in place of AFL or Afactory review workflows.
+- Everything that can be done through Afactory (`af`) and AFL as a language must be done through
+  them instead of custom services and custom Python scripts. Express multi-agent workflows,
+  implementation, review, repair, and verification flows in AFL (`af lang`) or committed native
+  `af task` / `af review` Pipelines (`af.pipeline/6`), and express cross-Task orchestration,
+  loops, and scheduled repeatable automation in AFL where supported or native `af scenario` /
+  `af ant` (`ADR-0274`), rather than building bespoke daemons, controllers, or custom Python glue.
+- When Afactory or AFL lacks a capability needed for a workflow, do not normalize a custom service
+  or Python workaround: record immediate gaps encountered during an active Task as a private
+  Project backlog Report (`af backlog record`, keeping the active Task scoped to its captured
+  requirements), propose standalone non-AFL Afactory design changes through
+  [`docs/adr/README.md`](docs/adr/README.md), and propose changes to AFL's observable behavior
+  through the [AFL Improvement Proposal registry](docs/aflip/README.md).
 
 ## Building
 

@@ -63,6 +63,21 @@ struct Merge {
 }
 
 impl Configuration {
+    pub(super) fn gh(&self) -> &Path {
+        &self.gh
+    }
+
+    pub(super) fn readonly_gh_config_dir(&self) -> Option<&Path> {
+        self.open
+            .as_ref()
+            .map(|open| open.gh_config_dir.as_path())
+            .or_else(|| {
+                self.merge
+                    .as_ref()
+                    .map(|merge| merge.gh_config_dir.as_path())
+            })
+    }
+
     pub(super) fn handles(&self, operation: &str) -> bool {
         match operation {
             OPEN => self.open.is_some(),
