@@ -16,3 +16,6 @@
 - Fail a suspended AFL call, and run the teardown, when its external callback is not valid JSON.
 - Escalate an AFL publication decision when a recorded denial leaves too few eligible approvers after a resume.
 - Refuse an AFL migration to a program with a cleanup where the engine cannot run it.
+- Run an AFL `on_drain` hook that another `on_drain` hook registered.
+- Keep the user grant of an AFL run reserved until its teardown has finished, so a denied run can be resumed.
+- Keep an AFL run resumable when required checks are unmet, or the pull request changed, while its merge approval is pending.
